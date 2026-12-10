@@ -13,6 +13,7 @@ from typing import Any, Dict
 
 from ouroboros.contracts.chat_id_policy import HIDDEN_CHAT_ID
 from ouroboros.cost_projection import carry_cost_meta, with_cost_aliases
+from ouroboros.host_notice import phrase
 from ouroboros.outcomes import (
     EXECUTION_DEGRADED,
     EXECUTION_INFRA_FAILED,
@@ -20,8 +21,10 @@ from ouroboros.outcomes import (
     normalize_outcome_axes,
 )
 from ouroboros.post_task_checkpoint import post_task_synthesis_is_open
-from ouroboros.host_notice import phrase
+from ouroboros.project_completion_facts import recorded_task_name
+from ouroboros.project_naming import summary_name_word
 from ouroboros.subagent_messages import requested_executor_route, subagent_message_meta
+from ouroboros.task_carrier import admitted_opening
 from ouroboros.task_finalization import quiet_finish, schedule_report_fields, send_provider_death_notice, work_label
 from ouroboros.task_results import (
     STATUS_CANCELLED,
@@ -403,12 +406,10 @@ def _stored_child(task_id: Any, result: Dict[str, Any]) -> bool:
 
 
 def _push_terminal_log(ctx: Any, event: dict, result: dict) -> None:
-    from ouroboros.terminal_projection import provider_completion_fields
+    from ouroboros.terminal_projection import live_terminal_event
 
     try:
-        for key, value in provider_completion_fields(result or {}).items():
-            event.setdefault(key, value)
-        ctx.bridge.push_log(event)
+        ctx.bridge.push_log(live_terminal_event(ctx.DRIVE_ROOT, event, result or {}))
     except Exception:
         log.warning("Failed to forward task_done to live logs (card may not finalize)", exc_info=True)
 
@@ -427,6 +428,7 @@ def _finish_task_done_dispatch(
 
     from ouroboros.post_task_checkpoint import settle_terminal_projection
     from ouroboros.project_dialogue import append_terminal_task_projection
+    from ouroboros.terminal_projection import provider_completion_fields
     from supervisor.ended_work_helpers import WORK_FINISHED, stored_helper_lineage
 
     # A helper closed with its ended work left the queue before this event: its card still needs the child's notice.
@@ -580,6 +582,9 @@ def _finish_task_done_dispatch(
                 progress_meta["outcome_axes"] = task_done_event["outcome_axes"]
             if task_done_event.get("reason_code"):
                 progress_meta["reason_code"] = str(task_done_event["reason_code"])
+            incident = provider_completion_fields(effective_result).get("completion_notice", {}).get("provider_incident")
+            if incident:
+                progress_meta["completion_notice"] = {"provider_incident": incident}
             # The row's CURRENT custody debt, an explicit empty list included: a stored stamp must not read as live debt.
             for source in (effective_result, task_done_event):
                 if isinstance(source.get("delegated_runs_unreconciled"), list):
@@ -680,6 +685,8 @@ def _finish_task_done_dispatch(
                 str(task_id or ""),
                 STATUS_FAILED,
                 reason_code="missing_task_result",
+                # A direct owner turn whose row never landed keeps its opening ref (``task_carrier.admitted_opening``).
+                _field_projector=lambda *row: admitted_opening(task or {}, *row),
                 outcome_axes=infra_failed_axes(
                     "missing_task_result", review_trigger="supervisor_fallback"
                 ),
@@ -798,11 +805,11 @@ def _resolve_lifecycle_fault(
                 **axes["execution"], "status": EXECUTION_INFRA_FAILED,
                 "reason_code": "task_done_lifecycle_fault",
             }
-            return {
+            return admitted_opening(task_row, current, {
                 "status": status, "reason_code": "task_done_lifecycle_fault", "outcome_axes": axes,
                 **({"result": detail} if not current.get("result") else {}),
                 **{key: value for key, value in known.items() if value and not current.get(key)},
-            }
+            })
 
         write_task_result(
             ctx.DRIVE_ROOT, task_id, STATUS_FAILED,
@@ -852,8 +859,10 @@ def _resolve_lifecycle_fault(
         ),
         "status": status,
         "wake_silent": stored.get("wake_silent") is True, **report, **work_label(stored, task_row),
+        **recorded_task_name(stored),
         **{key: stored[key] for key in ("wake_summary", "fold_read", "read_spans", "schedule_name")
            if stored.get(key) and not (report and key == "wake_summary")},
+        **({} if report else summary_name_word(stored)),
         "quiet_effective": quiet_finish(stored),
         "reason_code": str(stored.get("reason_code") or ""),
         "outcome_axes": normalize_outcome_axes(stored),
@@ -1125,8 +1134,10 @@ def _handle_task_done(evt: Dict[str, Any], ctx: Any) -> None:
         ),
         "status": str(final_task_result.get("status") or evt.get("status") or ""),
         "wake_silent": known_result.get("wake_silent") is True, **report, **work_label(known_result, task),
+        **recorded_task_name(known_result),
         **{key: known_result[key] for key in ("wake_summary", "fold_read", "read_spans", "schedule_name")
            if known_result.get(key) and not (report and key == "wake_summary")},
+        **({} if report else summary_name_word(known_result)),
         "quiet_effective": quiet_finish(known_result),
         # The direct-turn fact rides the rebuilt terminal so the chat block keys
         # its chrome on host truth: the worker frame carries it, the durable

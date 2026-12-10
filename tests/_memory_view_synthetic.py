@@ -61,6 +61,30 @@ def pages(count: int, chars: int, room: str = "1") -> List[Dict[str, Any]]:
              "status": "", "stamp": "", "fixes": []} for i in range(count)]
 
 
+def placed_pages(count: int, chars: int, room: str = "1") -> List[Dict[str, Any]]:
+    """``pages`` as ``memory_view._story_pages`` captures them for the floor: each with its lead rule and its place in
+    the story's order (``floor_order``: covered-period start, then the record's sequence), oldest first."""
+    from ouroboros.chronicle_lead import LEAD_RULE_VERSION
+
+    return [dict(page, lead_rule=LEAD_RULE_VERSION, floor_order=[1_000 + i, 100 + i])
+            for i, page in enumerate(pages(count, chars, room))]
+
+
+def held_plan(snapshot: mv.MemoryViewSnapshot, level: mv.FloorLevel, *, sequence: Optional[int] = 10_000) -> Any:
+    """A plan holding ``snapshot`` at ``level`` in every mode, as a parent's tool context carries its view
+    (``context_fit_plan``): the capture's JSON and chronicle sequence, one projection's floor fact and its receipt."""
+    from types import SimpleNamespace
+
+    from ouroboros import memory_floor
+
+    facts = memory_floor.view_receipt(snapshot, mv.render_story(snapshot, level), "", memory_floor.view_facts(
+        snapshot, level, window_tokens=None, mode="max", allowances={}))
+    shown = SimpleNamespace(memory_facts=facts)
+    core = SimpleNamespace(memory_view_json=mv.snapshot_json(snapshot), memory_view_sequence=sequence)
+    return SimpleNamespace(core=core, max_projection=shown, low_projection=shown, nano_projection=shown,
+                           projection=lambda _mode: shown)
+
+
 def marks(count: int = 12) -> List[Dict[str, Any]]:
     return [{"id": f"mark-{i:02d}", "scope": "global" if i % 3 else "room", "room": "Main",
              "text": f"Keep in view {i}: " + "a nomination of a durable lesson " * 4, "by": "the old dialogue writer",

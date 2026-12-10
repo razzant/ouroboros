@@ -178,7 +178,8 @@ def placed_source_handle_digest(ctx: Any, binding: ResolvedResourceBinding) -> s
     return handle[2] if handle else ""
 
 
-def _lineage_source_target(ctx: Any, root: ResourceRoot, target: pathlib.Path, defer_reads=None) -> pathlib.Path:
+def _lineage_source_target(ctx: Any, root: ResourceRoot, target: pathlib.Path, defer_reads=None, *,
+                           materialize: bool = True) -> pathlib.Path:
     """A READ, through artifact_store or runtime_data, of a lineage task's SHA-named source handle with no
     entry at the asked placement opens that task's own verified source (#2645: the writer kept it in the
     canonical store while an execution-drive artifact_store was advertised). An existing entry, a denied
@@ -191,17 +192,18 @@ def _lineage_source_target(ctx: Any, root: ResourceRoot, target: pathlib.Path, d
         os.lstat(target)
         return target
     except FileNotFoundError:
-        return _admitted_retained_target(ctx, task_id, relative, defer_reads) or target
+        return _admitted_retained_target(ctx, task_id, relative, defer_reads, materialize=materialize) or target
 
 
-def _admitted_retained_target(ctx: Any, task_id: str, relative: str, defer_reads=None) -> pathlib.Path | None:
+def _admitted_retained_target(ctx: Any, task_id: str, relative: str, defer_reads=None, *,
+                              materialize: bool = True) -> pathlib.Path | None:
     """Apply original-source admission; a multi-party read defers the byte check."""
     from ouroboros.source_retention import retained_actor_source_read_target
     from ouroboros.tools.recent_tasks import retained_focus_path_refusal
 
     return retained_actor_source_read_target(canonical_data_root(ctx), task_id, relative,
                                              target_refused=lambda target: retained_focus_path_refusal(ctx, target),
-                                             defer_reads=defer_reads)
+                                             defer_reads=defer_reads, materialize=materialize)
 
 
 def _effective_policy_profile(profile: ToolProfile) -> ToolProfile:
@@ -691,6 +693,7 @@ def _resolve_target_in_selected_base(
     alias: bool = True,
     literal: bool = False,
     defer_reads=None,
+    allow_virtual: bool = False,
 ) -> pathlib.Path:
     """Resolve one target inside an already-selected physical base; ``alias=False`` returns the address a READ
     asked for, without the re-anchors that open a capture or source where its writer kept it."""
@@ -742,7 +745,8 @@ def _resolve_target_in_selected_base(
                     from ouroboros.tool_access_reads import inherited_read_base
                     if (lineage_read_base(ctx, root, candidate) is not None
                             or inherited_read_base(ctx, root, candidate) is not None):
-                        return _lineage_source_target(ctx, root, candidate, defer_reads) if alias else candidate
+                        return (_lineage_source_target(ctx, root, candidate, defer_reads, materialize=not allow_virtual)
+                                if alias else candidate)
                     if root == "artifact_store":
                         from ouroboros.delegate_shared import orphan_capture_read_target
 
@@ -764,7 +768,8 @@ def _resolve_target_in_selected_base(
         if anchored is not None and anchored.exists():
             return anchored
         if anchored is not None or not (resolved_base / safe_relpath(path_text)).exists():
-            retained = _admitted_retained_target(ctx, task_id_for_artifacts(ctx), safe_relpath(path_text), defer_reads)
+            retained = _admitted_retained_target(ctx, task_id_for_artifacts(ctx), safe_relpath(path_text),
+                                                 defer_reads, materialize=not allow_virtual)
             if retained is not None:
                 return retained
         if anchored is not None:
@@ -774,7 +779,7 @@ def _resolve_target_in_selected_base(
         resolved.relative_to(resolved_base)
     except ValueError as exc:
         raise ValueError(f"path escapes {resolved_base}") from exc
-    return (_lineage_source_target(ctx, root, resolved, defer_reads)
+    return (_lineage_source_target(ctx, root, resolved, defer_reads, materialize=not allow_virtual)
             if alias and root == "runtime_data" and operation in _READ_OPS else resolved)
 
 
@@ -795,7 +800,9 @@ def build_resolved_resource_binding(
     skill_name: str = "",
     process_cwd: str | None = None,
     literal: bool = False,
+    review_reference_only: bool = False,
     defer_reads=None,
+    allow_virtual: bool | None = None,
 ) -> ResolvedResourceBinding:
     """Resolve policy, base and target. ``literal`` names a host-bound Git operand. ``defer_reads`` collects
     retained alias verification by target for a caller that still owes other admission decisions."""
@@ -915,6 +922,7 @@ def build_resolved_resource_binding(
             profile=profile,
             operation=operation,
             location=selected_bucket,
+            review_reference_only=review_reference_only and path == ".",
             skill_name=selected_skill,
             allow_missing=(
                 operation == "write"
@@ -927,6 +935,7 @@ def build_resolved_resource_binding(
         source = "project_room"
     else:
         base = resource_root_path(ctx, normalized)
+    effective_virtual = (operation in {"read", "list", "search"}) if allow_virtual is None else bool(allow_virtual)
     target = _resolve_target_in_selected_base(
         ctx,
         root=normalized,
@@ -935,6 +944,7 @@ def build_resolved_resource_binding(
         operation=operation,
         literal=literal,
         defer_reads=defer_reads,
+        allow_virtual=effective_virtual,
     )
     asked = (_resolve_target_in_selected_base(ctx, root=normalized, base_path=base, path=path, operation=operation,
                                               alias=False)

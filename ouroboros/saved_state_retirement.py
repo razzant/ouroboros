@@ -12,11 +12,14 @@ The work list is the ``worked_copies`` obligation rows: a task write that owes t
 """
 from __future__ import annotations
 
+import contextlib
+import errno
 import json
 import logging
 import os
 import pathlib
 import re
+import sqlite3
 import stat
 from typing import Any
 
@@ -30,11 +33,12 @@ log = logging.getLogger(__name__)
 RETIRED_COPIES = "retired_copies.jsonl"  # in a task's source_handles/: one line per retired saved state
 SAVED_STATES_JOB = "saved_states"  # its pass row: what it released and what it holds, on Storage → Task results
 WORKED_COPIES = "worked_copies"  # obligation rows: tasks whose folder may still hold saved states (finished or not)
+WORKED_COPY_FOLDERS = ("context_checkpoints", "working")
 _SEEDED = "worked_copies_seeded"  # this job row's fact: the walk that put the history's rows ran, under which body
 _OWNER_WAIT = re.compile(r"owner-wait-([0-9a-f]{32})-[0-9a-f]{64}\.json")  # the wait it saved
 _BUDGET_PAUSE = re.compile(r"budget-pause-((?:sleep-|owner-pause-)?[0-9a-f]{32})-[0-9a-f]{64}\.json")  # its pause_id
 _FROZEN_WORKING = re.compile(r"working-a(\d+)-s\d+-[0-9a-f]{64}\.json")  # the attempt it froze
-_ROLLING_WORKING = re.compile(r"working_checkpoint-a(\d+)\.json")  # its attempt
+_ROLLING_WORKING = re.compile(r"(?:retired-[0-9a-f]{32}-)?working_checkpoint-a(\d+)\.json")  # its attempt
 # The head ``owner_wait.continuation_state`` gives an owner-wait file (``json.dumps`` keeps its first two keys first); a
 # task id is at most 128 characters (``validate_task_id``), so the first bytes always hold it.
 _WAIT_HEAD = re.compile(rb'\{\s*"task_id"\s*:\s*"([A-Za-z0-9][A-Za-z0-9_.-]{0,127})"\s*,\s*"task_attempt"\s*:\s*(\d+)\s*[,}]')
@@ -63,6 +67,108 @@ class SavedStateRetired(FileNotFoundError):
     retired = True
 
 
+def _retired_rolling_path(path: pathlib.Path) -> pathlib.Path:
+    from uuid import uuid4
+
+    return path.with_name(f"retired-{uuid4().hex}-{path.name}")
+
+
+def first_kept_rolling_path(path: pathlib.Path, keep_at: str) -> pathlib.Path:
+    """The first pin of this attempt in the active Keep period, with the existing retired name shape."""
+    from uuid import NAMESPACE_OID, uuid5
+
+    token = uuid5(NAMESPACE_OID, f"ouroboros:rolling:keep:{keep_at}").hex
+    return path.with_name(f"retired-{token}-{path.name}")
+
+
+def _regular_rolling(path: pathlib.Path) -> os.stat_result:
+    observed = path.lstat()
+    if not stat.S_ISREG(observed.st_mode) or getattr(observed, "st_file_attributes", 0) & 0x400:
+        raise OSError(errno.EINVAL, "not a regular rolling checkpoint", path)
+    return observed
+
+
+def _keep_before_replace(path: pathlib.Path, retained: pathlib.Path) -> None:
+    """Pin the old inode until replacement, or keep its bytes on a linkless volume."""
+    from ouroboros.confined_files import open_regular_file
+    from ouroboros.utils import write_owner_only_bytes
+
+    _regular_rolling(path)
+    try:
+        os.link(path, retained, follow_symlinks=False)
+        return
+    except NotImplementedError:  # e.g. a platform without this no-follow hard link operation
+        pass
+    except OSError as exc:
+        linkless = {errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS, errno.EPERM, errno.EMLINK}
+        if exc.errno not in linkless and getattr(exc, "winerror", None) not in {1, 50}:
+            raise
+    with open_regular_file(path.parent, path.name)[0] as original:
+        write_owner_only_bytes(retained, original.read())
+
+
+def pin_rolling(path: pathlib.Path, *, keep_at: str = "") -> pathlib.Path:
+    """Retain the bytes currently named by the canonical rolling path, under task custody."""
+    retained = first_kept_rolling_path(path, keep_at) if keep_at else _retired_rolling_path(path)
+    _keep_before_replace(path, retained)
+    return retained
+
+
+def _retain_rolling(path: pathlib.Path) -> None:
+    try:
+        path.rename(_retired_rolling_path(path))
+    except FileNotFoundError:
+        pass
+
+
+def retire_rolling(root: Any, task_id: str, path: pathlib.Path) -> None:
+    from ouroboros.owner_keep import OWNER_KEEP, gate
+
+    with gate(root, task_id) as held:
+        if not held:
+            path.unlink(missing_ok=True)
+        elif held == OWNER_KEEP:
+            _retain_rolling(path)
+
+
+def write_first_rolling(root: Any, task_id: str, path: pathlib.Path, data: bytes) -> None:
+    """Serialize the first write with Keep, even before the canonical name exists."""
+    from ouroboros.owner_keep import OWNER_KEEP, gate
+    from ouroboros.utils import write_bytes_atomic
+
+    with gate(root, task_id, timeout_sec=0) as held:
+        if held and held != OWNER_KEEP:
+            raise BlockingIOError("Working checkpoint custody is unavailable for its first write")
+        if not held:
+            write_bytes_atomic(path, data)
+            return
+        from ouroboros.owner_keep import kept_at
+
+        keep_at = kept_at(root, task_id)  # a legacy/unreadable fact still protects displaced bytes
+        first = None
+        if keep_at:
+            with contextlib.suppress(FileNotFoundError):
+                first = _regular_rolling(first_kept_rolling_path(path, keep_at))
+        try:
+            live = _regular_rolling(path)
+        except FileNotFoundError:
+            write_bytes_atomic(path, data)
+            if first is None:  # Keep predates the first file; a pin failure leaves seq=0, not a saved boundary
+                pin_rolling(path, keep_at=keep_at)
+            return
+        # The old loop's last state can differ from the bytes the owner first kept. Keep that state too,
+        # unless the first pin already names this exact inode. A linkless copy need not share an inode.
+        retained = None if first is not None and live.st_ino and os.path.samestat(first, live) else pin_rolling(
+            path, keep_at=keep_at if first is None else "")
+        try:
+            write_bytes_atomic(path, data)
+        except Exception:  # the old canonical name is intact; do not add a copy on each retry
+            if retained is not None:
+                with contextlib.suppress(OSError):
+                    retained.unlink()
+            raise
+
+
 def worked_copy(folder: str, name: str):
     """The kind of a saved state only an exact return reads, else None: the whole names its writers mint, never a
     prefix (``owner-wait-<wait>-<sha256>.json``: ``owner_wait.store_continuation_source``;
@@ -83,9 +189,10 @@ def worked_copy(folder: str, name: str):
 
 
 def holds_worked_copy(folder: pathlib.Path) -> bool:
-    """Whether one task's folders hold a name ``worked_copy`` knows; the first such name answers. A folder this
-    process cannot read may hold one (True, so it stays owed); never raises: a terminal write asks."""
-    for name in ("context_checkpoints", "working"):
+    """Whether one task's folders or ``sources.sqlite`` hold a name ``worked_copy`` knows."""
+    from ouroboros import task_source_views as tsv
+
+    for name in WORKED_COPY_FOLDERS:
         try:
             with os.scandir(folder / "source_handles" / name) as listing:
                 if any(worked_copy(name, entry.name) for entry in listing):
@@ -94,25 +201,32 @@ def holds_worked_copy(folder: pathlib.Path) -> bool:
             continue
         except OSError:
             return True
-    return False
+    try:
+        return bool(tsv.container_worked_copies(folder, worked_copy, set()))
+    except (OSError, sqlite3.Error, ValueError):
+        return True
 
 
 def worked_copies_in(folder: pathlib.Path) -> list:
-    """``[(path, kind, lstat)]`` of the regular files ``worked_copy`` names in one task's two folders."""
-    found = []
-    for name in ("context_checkpoints", "working"):
+    """``[(path, kind, lstat)]`` of the worked copies in loose folders and ``sources.sqlite``."""
+    from ouroboros import task_source_views as tsv
+
+    found, seen = [], set()
+    for name in WORKED_COPY_FOLDERS:
         try:
             listing = list(os.scandir(folder / "source_handles" / name))
         except (FileNotFoundError, NotADirectoryError):
-            continue  # any other error (a folder the process may not read) is the caller's
+            continue
         for entry in listing:
             kind = worked_copy(name, entry.name)
             try:
                 info = os.lstat(entry.path) if kind else None
-            except FileNotFoundError:  # gone since the listing: only this name is skipped
+            except FileNotFoundError:
                 continue
             if info is not None and stat.S_ISREG(info.st_mode):
+                seen.add((name, entry.name))
                 found.append((pathlib.Path(entry.path), kind, info))
+    found.extend(tsv.container_worked_copies(folder, worked_copy, seen))
     return found
 
 
@@ -127,9 +241,14 @@ def _plain_directory(entry) -> bool:
 
 
 def _same_file(path: pathlib.Path, info) -> bool:
-    """Whether ``path`` is still the file ``worked_copies_in`` listed: a rewrite or a replacement moves its identity,
-    size or modification time. Its access time is no part of it: a read moves it on Linux (relatime, strictatime),
-    the pass's own read of an owner-wait head included."""
+    """Whether ``path`` (loose or in ``sources.sqlite``) still holds the listed identity."""
+    if getattr(info, "is_container", False):
+        from ouroboros import task_source_store as tss
+
+        current = tss.get_source_info(None, "", info.rel_path, container_path=info.container_path)
+        if current is None:
+            raise FileNotFoundError(str(path))
+        return current["sha256"] == info.sha256 and int(current["size"]) == info.st_size
     now = os.lstat(path)
     return all(getattr(now, key) == getattr(info, key) for key in ("st_mode", "st_ino", "st_dev", "st_size", "st_mtime_ns"))
 
@@ -271,19 +390,32 @@ def _ledger(root: pathlib.Path, task_id: str) -> pathlib.Path:
 
 
 def retired_lines(root: pathlib.Path, task_id: str) -> list:
-    """The task's record lines, oldest first (a torn or unreadable line is skipped; none when there is no file)."""
+    """The task's record lines, oldest first; none when there is no readable file.
+
+    A torn (non-UTF-8) line, a line that is not JSON, and a JSON value that is not an object with a ``name``
+    are skipped with a log line: a malformed line never fails the reader and never counts as a retirement.
+    """
     lines = []
+    ledger = _ledger(pathlib.Path(root), task_id)
     try:
-        text = _ledger(pathlib.Path(root), task_id).read_text(encoding="utf-8")
+        raw_bytes = ledger.read_bytes()
     except (OSError, ValueError):
         return lines
-    for raw in text.splitlines():
+    skipped = 0
+    for raw_b in raw_bytes.splitlines():
+        if not raw_b.strip():
+            continue
         try:
-            line = json.loads(raw)
-        except ValueError:
+            line = json.loads(raw_b.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            skipped += 1
             continue
         if isinstance(line, dict) and line.get("name"):
             lines.append(line)
+        else:
+            skipped += 1
+    if skipped:
+        log.warning("Skipped %d malformed line(s) in %s", skipped, ledger)
     return lines
 
 
@@ -314,6 +446,7 @@ def retired_note_for(path: Any) -> str:
 def _append_line(ledger: pathlib.Path, line: dict) -> None:
     """One durable line: a torn tail left by a crash gets its newline first, the file and its folder entry are synced
     before the caller removes anything (an earlier pass's folder sync may have failed after it made the file)."""
+    ledger.parent.mkdir(parents=True, exist_ok=True)
     with open(ledger, "ab+") as handle:
         handle.seek(0, os.SEEK_END)
         if handle.tell():
@@ -339,13 +472,13 @@ def _retire(root: pathlib.Path, path: pathlib.Path, kind: str, info, *, task_id:
     line of a pass that crashed before the removal is not written again: one generation is its name, size and
     modification time (the rolling file reuses its name)."""
     key = (path.name, info.st_size, info.st_mtime_ns)
+    sha, ended = _SHA_TAIL.search(path.name), "finished_at" in when
+    rebuild = (_REBUILD_PACKED if packed else _REBUILD) if ended else (_REBUILD_RUNNING_PACKED if packed else _REBUILD_RUNNING)
     if key in recorded:  # a crashed pass's line: make it and its folder entry durable before the file goes
         with open(_ledger(root, task_id), "ab") as handle:
             os.fsync(handle.fileno())
         fsync_folder(_ledger(root, task_id).parent)
     else:
-        sha, ended = _SHA_TAIL.search(path.name), "finished_at" in when
-        rebuild = (_REBUILD_PACKED if packed else _REBUILD) if ended else (_REBUILD_RUNNING_PACKED if packed else _REBUILD_RUNNING)
         _append_line(_ledger(root, task_id), {
             "name": path.name, "folder": path.parent.name, "kind": kind, "bytes": info.st_size,
             "sha256": sha.group(1) if sha else None,  # the digest the name carries; never re-hashed
@@ -353,7 +486,13 @@ def _retire(root: pathlib.Path, path: pathlib.Path, kind: str, info, *, task_id:
             "retired_at": _iso(time.time()), "window_days": days, "call_records": sources,
             **({"packed": packed} if packed else {}), "rebuild": rebuild})
         recorded.add(key)
-    path.unlink()
+    from ouroboros import task_source_store as tss
+
+    if getattr(info, "is_container", False) or (path.parent.name == "context_checkpoints" and tss.has_source_container(path.parents[2])):
+        rel_p = info.rel_path if getattr(info, "is_container", False) else f"source_handles/{path.parent.name}/{path.name}"
+        c_p = getattr(info, "container_path", None)
+        tss.retire_source(root, task_id, rel_p, reason=status, note=rebuild, container_path=c_p)
+    path.unlink(missing_ok=True)
 
 
 def _seed(root: pathlib.Path, body) -> None:
@@ -494,7 +633,7 @@ def prune_worked_copies(root, retention_days=None, *, now=None) -> dict:
                 continue
             from ouroboros.evidence_packs import packed_handle_packs
 
-            packed = packed_handle_packs(root, task_id, complete=True)  # a loose copy of packed bytes: its line names that generation
+            packed = packed_handle_packs(root, task_id, complete=True, include_container=False)  # .xz archives only
             if packed is None:  # a listing an unreadable sidecar left partial: "not kept" would be unproven
                 hold("packs_unknown", len(found))
                 continue
@@ -520,7 +659,7 @@ def prune_worked_copies(root, retention_days=None, *, now=None) -> dict:
                                 days=days, sources=sources, recorded=recorded_lines, packed=in_pack)
                     except FileNotFoundError:
                         continue
-                    except OSError:  # a Windows sharing violation, a refused unlink: the next pass tries again
+                    except (OSError, sqlite3.Error, ValueError):  # sharing violation, refused unlink, or container error: retry next pass
                         report["errors"] += 1
                         hold("removal_failed", 1)
                         left += 1
@@ -529,7 +668,7 @@ def prune_worked_copies(root, retention_days=None, *, now=None) -> dict:
                     report["removed_bytes"] += getattr(info, "st_blocks", 0) * 512 or info.st_size
             if not left:
                 done.append(task_id)
-        except OSError:
+        except (OSError, sqlite3.Error, ValueError):
             report["errors"] += 1
     if done or rewrite:
         with store.open_store(root, write=True) as txn:
@@ -602,7 +741,7 @@ def _prune_running(root, task_id, found, row, promoting, *, days, stamp, cutoff,
         hold("no_call_records", len(free))
     if not sources:
         return facts()
-    packed = packed_handle_packs(root, task_id, complete=True)
+    packed = packed_handle_packs(root, task_id, complete=True, include_container=False)
     if packed is None:  # a pack listing an unreadable sidecar left partial: "not kept" would be unproven
         hold("packs_unknown", len(free))
         return facts()
@@ -640,7 +779,7 @@ def _prune_running(root, task_id, found, row, promoting, *, days, stamp, cutoff,
             except FileNotFoundError:
                 names.discard(path.name)
                 continue
-            except OSError:  # a Windows sharing violation, a refused unlink: the next pass tries again
+            except (OSError, sqlite3.Error, ValueError):  # a Windows sharing violation, a refused unlink: the next pass tries again
                 report["errors"] += 1
                 hold("removal_failed", 1)
                 continue
@@ -667,12 +806,18 @@ def _held_by_row(name: str, document: dict) -> bool:
 
 
 def _wait_attempt(path: pathlib.Path, task_id: str):
-    """The attempt an owner-wait file was saved by, read from the head its one writer gives it (``_WAIT_HEAD``), never
-    from its time; ``None`` when that head is not there or names another task."""
+    """The attempt an owner-wait file was saved by, read from its head, or ``None``."""
     try:
-        with open(path, "rb") as handle:
-            head = _WAIT_HEAD.match(handle.read(_HEAD_BYTES))
-    except OSError:
+        if path.is_file():
+            with open(path, "rb") as handle:
+                raw = handle.read(_HEAD_BYTES)
+        else:
+            from ouroboros import task_source_views as tsv
+
+            folder = path.parents[2]
+            raw = tsv.read_source_head(folder, f"source_handles/{path.parent.name}/{path.name}", _HEAD_BYTES)
+        head = _WAIT_HEAD.match(raw)
+    except (OSError, sqlite3.Error, ValueError):
         return None
     return int(head.group(2)) if head and head.group(1).decode("ascii") == task_id else None
 
@@ -683,7 +828,7 @@ def _dead(path: pathlib.Path, kind: str, document: dict, superseded: dict, task_
     the row's, or by the row's attempt while that attempt is parked on another wait or held by a settled live pause
     (only the work's own loop parks or pauses it, so no park of it is in flight); a pause the row no longer names,
     unless a restart conversion to that name may still land (``budget-pause-sleep-<wait>`` while that sleep waits, an
-    ``owner-pause`` copy while an owner-pause park waits); a rolling file of an earlier attempt; a frozen point of an
+    ``owner-pause`` copy while an owner-pause park waits); a retired rolling file or a rolling file of an earlier attempt; a frozen point of an
     earlier attempt once the row's attempt has its own rolling file (``working_checkpoint._carry_recovery`` relays only
     while that file is absent)."""
     from ouroboros.budget_pause import LIVE_PAUSE_STATES, STATE_PAUSED, STATE_RESUME_GRANTED
@@ -711,6 +856,8 @@ def _dead(path: pathlib.Path, kind: str, document: dict, superseded: dict, task_
             or pause_id.startswith("owner-pause-") and wait.get("reason") == "owner_pause")
         return "" if pause.get("pause_id") == pause_id or converting else "pause_replaced"
     if kind == "working_rolling":
+        if path.name.startswith("retired-"):  # worked_copy already matched the complete name
+            return "rolling_retired"
         return "earlier_attempt" if int(_ROLLING_WORKING.fullmatch(path.name).group(1)) < attempt else ""
     frozen = int(_FROZEN_WORKING.fullmatch(path.name).group(1))
     return "earlier_attempt_continued" if frozen < attempt and _rolling(folder, attempt).exists() else ""
@@ -753,7 +900,7 @@ def task_written(txn, task_id, columns, current=None, document=None):
     if txn.root is None:
         return
     if columns.get("status") not in SETTLED_STATUSES:
-        _moved_on(txn, task_id, current, document)
+        _moved_on(txn, task_id, current, document, write_seq=columns.get("write_seq"))
         return
     if not holds_worked_copy(txn.root / "task_results" / "artifacts" / task_id):
         return
@@ -767,26 +914,26 @@ def task_written(txn, task_id, columns, current=None, document=None):
         schedule_in(txn, max(deadline, time.time()))
 
 
-def _moved_on(txn, task_id, current, document) -> None:
-    """An unfinished work's write that moved past a saved state, seen with the store's pristine ``current`` beside the
-    new ``document``: a new wait or pause replaced the one whose file the row named (``owner_wait.wait_id`` or
-    ``budget_pause.pause_id`` changed), so that file's name and the time go into the task's row (``superseded``, the
-    first time kept) and the pass is owed when the owner's days end; a new attempt began, so the row is put and the pass
-    owed now to date the earlier attempt's files. A state change of the same wait or pause (resumed, retained, a warm
-    grant rolled back to waiting) moves past nothing, and a write that moved nothing reads and writes nothing."""
+def _moved_on(txn, task_id, current, document, *, write_seq) -> None:
+    """One task write: a replaced wait or pause names its old file and starts its window; a newer attempt or
+    releasing Keep revisits its saved states now. A state change of the same wait or pause (resumed, retained,
+    a warm grant rolled back to waiting) moves past nothing. Other writes neither list files nor touch this row."""
     if not isinstance(current, dict) or not isinstance(document, dict):
         return  # a direct upsert (an import) has no pristine document: nothing was replaced by a writer
     names = [_ref_name(old.get("source_ref")) for old, new, key in (
         (_facts(current, "owner_wait"), _facts(document, "owner_wait"), "wait_id"),
         (_facts(current, "budget_pause"), _facts(document, "budget_pause"), "pause_id")) if old.get(key) != new.get(key)]
     names = [name for name in names if name]
-    visit = _number(document.get("task_attempt")) > _number(current.get("task_attempt"))
+    released = isinstance(current.get("owner_keep"), dict) and not isinstance(document.get("owner_keep"), dict)
+    visit = released or _number(document.get("task_attempt")) > _number(current.get("task_attempt"))
     if not names and not (visit and holds_worked_copy(txn.root / "task_results" / "artifacts" / task_id)):
         return
     from ouroboros.maintenance_retirement import schedule_in
 
     now, row = time.time(), txn.get_row(WORKED_COPIES, task_id) or {}
     superseded = {**{name: now for name in names}, **_facts(row, "superseded")}
+    if released:
+        row["write_seq"] = write_seq  # a concurrent pass cannot drop or rewrite this renewed obligation by old row equality
     txn.put_row(WORKED_COPIES, task_id, {**row, **({"superseded": superseded} if superseded else {})})
     schedule_in(txn, now if visit else now + get_gc_retention_days() * 86400)
 

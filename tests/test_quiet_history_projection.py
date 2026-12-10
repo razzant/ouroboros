@@ -124,6 +124,28 @@ def test_stored_wake_and_history_share_phase_and_quiet_facts(tmp_path, silent, n
     assert wake["note"] == document["result"]
 
 
+def test_a_quiet_run_that_failed_keeps_failed_and_its_cause_in_its_room_history(tmp_path):
+    """Only a clean quiet finish reads "Done · no message": a quiet run that failed stays quiet (no notification, no
+    Main mirror) while its room's history row says Failed with its cause, and quotes nothing it retained (here the
+    salvage a loud ending would label)."""
+    project = create_project(tmp_path, "checks", name="Scheduled checks")
+    task_id = "scheduled-check"
+    bind_task_to_project(tmp_path, task_id, project["id"], project["chat_id"], origin={"absent": "system"})
+    stored = write_task_result(tmp_path, task_id, "failed", chat_id=project["chat_id"], project_id=project["id"],
+                               root_task_id=task_id, delegation_role="root", result="Private retained words",
+                               terminal_origin="host_salvage", wake_silent=True, reason_code="provider_unavailable",
+                               outcome_axes={"lifecycle": {"status": "failed"},
+                                             "execution": {"status": "failed", "reason_code": "provider_unavailable"}})
+    terminal = _project_row(task_id, stored, {}, {"chat_id": project["chat_id"]})
+    dialogue_store.append(tmp_path, "chat", terminal)
+    response = json.loads(_assemble_history_response(tmp_path, project["chat_id"], 50, 200))
+    summary = next(row for row in response["messages"] if row.get("task_id") == task_id
+                   and row.get("system_type") == "task_summary" and "wake_silent" in row)
+    assert summary["quiet_effective"] is True and terminal["outcome_phase"] == "error"
+    assert summary["text"] == f"Failed. Root task {task_id}. {terminal['reason_detail']}"
+    assert "Private retained words" not in json.dumps(response)
+
+
 @pytest.mark.parametrize(("owner_sent", "summary", "retained"), [
     (True, "Проверил состояние системы.", True),
     (False, "", False),
@@ -232,9 +254,9 @@ def test_a_late_pass_gives_the_ending_row_the_current_outcome_beside_its_recorde
     reads = []
     lookup = late_review_marks.late_current_outcome
 
-    def counted(root, stored):
+    def counted(root, stored, **kwargs):
         reads.append(stored["task_id"])
-        return lookup(root, stored)
+        return lookup(root, stored, **kwargs)  # the page's one room resolver rides the same reading
 
     monkeypatch.setattr(late_review_marks, "late_current_outcome", counted)
     response = json.loads(_assemble_history_response(tmp_path, 1, 50, 200))

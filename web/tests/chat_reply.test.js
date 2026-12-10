@@ -1,14 +1,19 @@
 // Replies of one chat (chat_reply.js) over a DOM double: a row's quote and Reply control, the relay panel (shape F:
 // one Ouroboros bubble, his words above the note), the host-derived quote that repeats nothing directly under its
-// message, the composer strip and what the frame carries, the owner's echo adopting its address, the question
-// card's own answer door, and a missing fact leaving today's bubble.
+// message, the composer strip and what the frame carries, the owner's echo adopting its address, a question card
+// replied to from the composer with its asked words (its own answer untouched), and a missing fact leaving today's
+// bubble.
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import test from 'node:test';
+import vm from 'node:vm';
 import { createChatReplies } from '../modules/chat_reply.js';
 import { excerptBody } from '../modules/chat_reply_excerpt.js';
-import { createMessageActions } from '../modules/message_actions.js';
+import { createMessageActions, messageRow } from '../modules/message_actions.js';
+import { mountChatMarkdown } from '../modules/chat_markdown.js';
+import { fixture as decisionFixture, WS_MSG } from './chat_decision_fixture.js';
 import { createChatReadingPosition } from '../modules/chat_reading_position.js';
-import { installDomDouble } from './dom_double.js';
+import { appendHtml, installDomDouble } from './dom_double.js';
 import { applyPayload } from '../modules/i18n.js';
 import { fluentIcon } from '../modules/page_icons.js';
 
@@ -104,7 +109,7 @@ test('a quote landing clears the bar and its frosted edge; without an edge it cl
     assert.equal(await land('0px'), 600 - (80 + 12));
 });
 
-test('a drawn row is a destination app needs no read for; a portal or a row not drawn is not', async t => {
+test('a drawn card, including a quoted portal, is a destination app needs no read for', async t => {
     const env = installDomDouble();
     t.after(() => env.restore());
     const feed = env.el('div'), input = env.el('textarea');
@@ -117,7 +122,7 @@ test('a drawn row is a destination app needs no read for; a portal or a row not 
         history: () => ({ exact: (address) => drawn.get(address) || null, pin: (address, node) => pinned.push([address, node]) }) });
     t.after(() => replies.destroy());
     assert.equal(replies.draws('task:c0ffee42'), true);
-    assert.equal(replies.draws('task:d3adb33f'), false, 'its work lives in another room, which the read names');
+    assert.equal(replies.draws('task:d3adb33f'), true, 'a quote of the Main portal returns to the portal');
     assert.equal(replies.draws('task:0badf00d'), false);
     assert.deepEqual(pinned, [], 'draws() inspection never sets an explicit pin');
     assert.deepEqual(await replies.reveal('task:c0ffee42', () => false), null);
@@ -225,6 +230,98 @@ test('a quote that cannot land says why; only a read that may answer differently
     ]);
 });
 
+test('a link to a saved row in Ouroboros\'s words opens that row like a quote, by pointer or Enter, and says its own miss', async t => {
+    const env = installDomDouble();
+    t.after(() => env.restore());
+    const feed = env.el('div'), input = env.el('textarea');
+    const address = 'row:7@2025-01-02T03:04:05+00:00#0123456789ab';
+    // chat_markdown.js draws `[the full post](row:…)` so: its words inside a link that names the row.
+    const words = env.el('strong', { text: 'the full post' });
+    const link = env.el('a', { className: 'md-link md-row-link', dataset: { rowLink: address }, attrs: { role: 'link' } }, words);
+    const bubble = env.el('div', { className: 'chat-bubble assistant' }, env.el('div', { className: 'message' }, link));
+    const elsewhere = env.el('a', { dataset: { rowLink: address } });
+    env.doc.body.append(feed, input, elsewhere); feed.append(bubble);
+    const reads = [], moves = [];
+    let answer = { state: 'moved', chat_id: 9 };
+    const navigate = async (where, chatId, _current, _locate, continues) => { moves.push([where, chatId, continues]); return { state: 'found' }; };
+    const replies = createChatReplies({ feed, input, reading: () => ({ cancel() {}, scroll() {}, remember() {}, stick: false }),
+        history: () => ({ exact: () => null, async reference(where) { reads.push(where); return answer; } }), navigate });
+    const settle = () => new Promise(resolve => setImmediate(resolve));
+    const toast = () => env.doc.body.querySelectorAll('.toast').at(-1)?.textContent;
+
+    // A press on its words reads its exact address; the host names the row's room, where it opens.
+    words.click();
+    await settle();
+    assert.deepEqual([reads, moves, toast()], [[address], [[address, 9, null]], undefined], 'no door\'s claim to continue');
+    // The keyboard follows a link with Enter; another key passes by.
+    assert.equal(link.emit('keydown', { key: 'Tab' }).defaultPrevented, undefined);
+    answer = { state: 'absent' };
+    assert.equal(link.emit('keydown', { key: 'Enter' }).defaultPrevented, true);
+    await settle();
+    assert.deepEqual([reads.length, toast()], [2, 'The linked message was not found in saved history.']);
+    answer = { state: 'unknown' };
+    link.click();
+    await settle();
+    assert.deepEqual([reads.length, toast()], [3, 'Could not load the linked message. Try again.']);
+    // A door's landing (app.js) follows a moved row on as the door's own jump, by its claim; a link's press has none.
+    answer = { state: 'moved', chat_id: 9 };
+    const claim = { navigation: 1, layer: 'page-return-1' };
+    await replies.reveal(address, undefined, null, { continues: claim });
+    assert.deepEqual(moves, [[address, 9, null], [address, 9, claim]]);
+    // A press is a navigation of its own, begun at the click (app.js `navigate.claim(true)`), which its follow continues.
+    let generation = 3;
+    navigate.claim = (press) => ({ navigation: press ? ++generation : generation, layer: null });
+    navigate.current = (claim) => claim.navigation === generation;
+    words.click();
+    assert.equal(generation, 4, 'minted at the press, before any read');
+    await settle();
+    assert.deepEqual(moves.at(-1), [address, 9, { navigation: 4, layer: null }]);
+    // A row link outside this room's feed is not its control; a room that is gone follows nothing.
+    elsewhere.click();
+    replies.destroy();
+    link.click();
+    await settle();
+    assert.equal(reads.length, 5);
+});
+
+// The last press decides: a link's read still on its way when a door is pressed
+// (app.js openProjectPanel begins a navigation) lands nowhere and says nothing, whether it finds its row, misses it or
+// fails, and follows no moved row. The live edge it took is the reader's own and comes back.
+test('a link pressed before a door lands nowhere and says nothing once the door is pressed', async t => {
+    const env = installDomDouble();
+    t.after(() => env.restore());
+    const feed = env.el('div'), input = env.el('textarea');
+    const address = 'row:7@2025-01-02T03:04:05+00:00#0123456789ab';
+    const link = env.el('a', { className: 'md-link md-row-link', dataset: { rowLink: address }, attrs: { role: 'link' }, text: 'the post' });
+    const row = env.el('div', { className: 'chat-bubble assistant', dataset: { rowAddress: address } });
+    env.doc.body.append(feed, input); feed.append(env.el('div', { className: 'chat-bubble assistant' }, link), row);
+    let generation = 0, release = null, scrolls = 0;
+    const moves = [];
+    const navigate = async (where, chatId) => { moves.push([where, chatId]); return { state: 'found' }; };
+    navigate.claim = (press) => ({ navigation: press ? ++generation : generation, layer: null });
+    navigate.current = (claim) => claim.navigation === generation;
+    const position = { cancel() {}, scroll() { scrolls += 1; }, remember() {}, stick: true };
+    const replies = createChatReplies({ feed, input, reading: () => position, navigate,
+        history: () => ({ exact: () => null, reference: () => new Promise((resolve, reject) => { release = { resolve, reject }; }) }) });
+    t.after(() => replies.destroy());
+    const settle = () => new Promise(resolve => setImmediate(resolve));
+    const toasts = () => env.doc.body.querySelectorAll('.toast').length;
+    for (const outcome of [{ state: 'found', target: row }, { state: 'absent' }, new Error('offline'), { state: 'moved', chat_id: 9 }]) {
+        position.stick = true;
+        link.click();
+        generation += 1;  // a door pressed while the read awaits (app.js openProjectPanel)
+        if (outcome instanceof Error) release.reject(outcome); else release.resolve(outcome);
+        await settle();
+        assert.deepEqual([scrolls, row.classList.contains('is-quote-target'), toasts(), moves], [0, false, 0, []], String(outcome.state));
+        assert.equal(position.stick, true, 'the live edge it took comes back');
+    }
+    // Unsuperseded, the same read lands.
+    link.click();
+    release.resolve({ state: 'found', target: row });
+    await settle();
+    assert.deepEqual([scrolls, row.classList.contains('is-quote-target')], [1, true]);
+});
+
 test('a derived question quote that names another room is read at its address, never landed on the copy drawn under it', async t => {
     t.mock.timers.enable({ apis: ['setTimeout'] });
     const env = installDomDouble();
@@ -276,6 +373,40 @@ test('a derived question quote that names another room is read at its address, n
     copy.classList.remove('is-quote-target');
     assert.deepEqual(await press('ordinary'), [2, 1, 'The quoted message was not found in saved history.']);
     assert.deepEqual(ringed(), [copy]);
+});
+
+test('a row link to a Project question Main draws only as its pointer copy opens it where it lives; a real row lands at once', async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const env = installDomDouble();
+    t.after(() => env.restore());
+    const feed = env.el('div'), input = env.el('textarea');
+    // Main draws a Project's question as a pointer copy under the card's own address, beside a row of its own.
+    const copy = env.el('div', { className: 'chat-bubble assistant project-question', dataset: { rowAddress: 'row:1@q#1' } });
+    const real = env.el('div', { className: 'chat-bubble assistant', dataset: { rowAddress: 'row:1@r#2' } });
+    const link = (address, words) => env.el('a', { className: 'md-link md-row-link', dataset: { rowLink: address },
+        attrs: { role: 'link' } }, env.el('span', { text: words }));
+    const toQuestion = link('row:1@q#1', 'the question'), toReal = link('row:1@r#2', 'the plan');
+    env.doc.body.append(feed, input);
+    feed.append(real, copy, env.el('div', { className: 'chat-bubble assistant' }, env.el('div', { className: 'message' }, toQuestion, toReal)));
+    const reads = [], moves = [];
+    const replies = createChatReplies({ feed, input, reading: () => ({ cancel() {}, scroll() {}, remember() {}, stick: false }),
+        history: () => ({ exact: (address) => feed.children.find((node) => node.dataset.rowAddress === address) || null,
+            async reference(address) { reads.push(address); return { state: 'moved', chat_id: 7 }; } }),
+        navigate: async (address, chatId) => { moves.push([address, chatId]); return { state: 'found' }; } });
+    t.after(() => replies.destroy());
+    const settle = () => new Promise((resolve) => setImmediate(resolve));
+    const ringed = () => feed.children.filter((node) => node.classList.contains('is-quote-target'));
+
+    // A real row of this room lands here at once: nothing is read, it is ringed.
+    toReal.click();
+    await settle();
+    assert.deepEqual([reads, moves, ringed()], [[], [], [real]]);
+    real.classList.remove('is-quote-target');
+    // The question's copy is only its pointer: the read of the address names the Project, which opens the question.
+    toQuestion.click();
+    await settle();
+    assert.deepEqual([reads, moves, ringed()], [['row:1@q#1'], [['row:1@q#1', 7]], []]);
+    assert.notEqual(env.doc.activeElement, copy);
 });
 
 test('a saved row gets Reply beside Copy; a row without an address (an unsaved echo, an older host) stays as today', () => {
@@ -403,21 +534,85 @@ test('a staged strip is held shut through the first frame after staging and open
     }
 });
 
-test('a reply to a still-open question card answers in the card\'s own field, never a second path', () => {
+test('a reply to an open question card asks it back from the composer; the card\'s own answer stays untouched', () => {
+    // A question is replied to like any saved row, words about it from the composer; its field and buttons remain
+    // its answer.
     const f = fixture();
     try {
         const field = f.el('textarea', { className: 'chat-quiz-comment' });
-        const card = f.el('div', { className: 'chat-bubble assistant', dataset: { rowAddress: 'row:1@q#3' } },
+        field.value = 'a half-typed answer';
+        const card = f.el('div', { className: 'chat-bubble assistant' },
             f.el('div', { className: 'chat-quiz-card' }, f.el('div', { className: 'chat-quiz-question', text: 'Which project?' }), field));
         f.feed.append(card);
-        f.replies.start(f.replies.bubbleRef(card));
-        assert.equal(f.doc.activeElement, field);
-        assert.equal(f.strip(), null);
-        assert.equal(f.replies.bubbleRef(card).kind, 'question');
-        field.disabled = true;  // settled: the card takes no answer any more
-        f.replies.start(f.replies.bubbleRef(card));
-        assert.ok(f.strip(), 'a settled question is quoted like any row');
+        f.replies.stamp(card, { row_address: 'row:1@q#3' });
+        const reply = card.querySelector('.chat-message-reply');
+        assert.ok(reply, 'the question\'s bubble shows its own Reply, as a saved row does');
+        reply.click();
+        assert.equal(f.doc.activeElement, f.input, 'the composer takes the Reply, never the card\'s field');
+        assert.match(f.strip().textContent, /Which project\?/);
+        assert.deepEqual([f.replies.bubbleRef(card).address, f.replies.bubbleRef(card).kind], ['row:1@q#3', 'question']);
+        assert.deepEqual([field.value, field.disabled], ['a half-typed answer', false], 'the card\'s own answer is as it was');
     } finally { f.close(); }
+});
+
+test('a question copy that names its row but still lacks its text is not quotable; with the text it is, as before', () => {
+    // The stand-in line ("Open the original question for its text.") is not the question: Reply there would quote it.
+    const f = fixture();
+    try {
+        const stand = f.el('div', { className: 'chat-quiz-question', text: 'Open the original question for its text.' });
+        const bubble = f.el('div', { className: 'chat-bubble assistant', dataset: { rowAddress: 'row:1@q#9' } },
+            f.el('div', { className: 'chat-quiz-card', dataset: { textUnread: '1' } }, stand));
+        f.feed.append(bubble);
+        f.replies.stamp(bubble, { row_address: 'row:1@q#9' });
+        assert.deepEqual([f.replies.bubbleRef(bubble), bubble.querySelector('.chat-message-reply')], [null, null]);
+        delete bubble.querySelector('.chat-quiz-card').dataset.textUnread;
+        stand.textContent = 'Which project?';
+        f.replies.stamp(bubble, { row_address: 'row:1@q#9' });
+        assert.deepEqual([f.replies.bubbleRef(bubble).snippet, Boolean(bubble.querySelector('.chat-message-reply'))], ['Which project?', true]);
+    } finally { f.close(); }
+});
+
+// The real card builder, `mountChatMarkdown` as the room wires it, the vendored parser and its real code block. Node
+// has no browser: the sanitizer and the template are stood in, and the drawn nodes move into the host directly.
+test('a built question card is quoted and read as asked, never with a code block\'s label or Copy', () => {
+    const f = fixture();
+    const prior = { marked: globalThis.marked, DOMPurify: globalThis.DOMPurify };
+    vm.runInThisContext(readFileSync(new URL('../marked.min.js', import.meta.url), 'utf8'));
+    globalThis.DOMPurify = { sanitize: (html) => html };
+    let drawn;
+    const decision = decisionFixture({
+        frameNode: (_msg, card) => f.el('div', { className: 'chat-bubble assistant' }, card),
+        mountMarkdown: (host, text) => {
+            drawn = f.el('div');
+            mountChatMarkdown(host, text, { rowLinks: true });
+            host.append(...drawn.children);
+        },
+    });
+    try {
+        const create = f.doc.createElement;
+        f.doc.createElement = (tag) => (tag !== 'template' ? create(tag) : {
+            content: { querySelectorAll: (selector) => (selector === 'pre > code' ? drawn.querySelectorAll(selector) : []) },
+            set innerHTML(html) { appendHtml(drawn, html); },
+            get innerHTML() { return ''; },
+        });
+        globalThis.document = f.doc;
+        const asked = '```\necho Copy\n```\n[Then press Copy.](https://example.invalid/hidden)';
+        const bubble = decision.decision.buildQuizCard({ ...WS_MSG, question: asked, stake: '' });
+        f.feed.append(bubble);
+        f.replies.stamp(bubble, { row_address: 'row:1@q#4' });
+        const question = bubble.querySelector('.chat-quiz-question');
+        assert.deepEqual(['.md-code-language', '.md-code-copy'].map((own) => question.querySelector(own).textContent),
+            ['text', 'Copy'], 'the drawn block wears its own label and control');
+        assert.equal(f.replies.bubbleRef(bubble).snippet, 'echo Copy');
+        const row = messageRow(bubble);
+        assert.equal(row.text.replace(/\s+/g, ' ').trim(), 'echo Copy Then press Copy.',
+            'a text action receives the visible question, not UI labels, Markdown or a hidden link destination');
+        assert.equal(row.content, question, 'an action needing the node (Read aloud) still gets the drawn question');
+    } finally {
+        decision.restore();
+        Object.assign(globalThis, prior);
+        f.close();
+    }
 });
 
 test('the owner\'s reply shows his quote; an unresolved address says so; a quote jumps to its loaded row', () => {

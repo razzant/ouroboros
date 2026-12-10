@@ -4,7 +4,7 @@ I collect browser/CLI routes in `gateway/router.py`; `server.py` adds `/` and st
 
 `NetworkAuthGate` applies `browser_boundary.py` first (foreign/opaque: 403, WS 4403; passive files pass). `OUROBOROS_NETWORK_PASSWORD` gates non-loopback by HMAC cookie (WS 4401); unset is open. `X-Ouroboros-Link` reaches only letters (§12). POSIX peer-only `door.sock`: `/api/letters*` (channel announce resumes delivery; check only reads) and `POST /api/peer-links/introduce`. Widget leases cover their reads (CLIENT_CONTRACT §3).
 
-`server_web.ServedUI` (`server_web.py`) applies `OUROBOROS_UI_DIR` (§7) per generation to `/`, `/static/*`, `onboarding.html` and `auth/index.html`; one record feeds the auth gate, builtin index's response-only owner marker and `StateResponse.served_ui` (source and builtin commit, not digest). Builtin `/onboarding/static/*` and the author kit stay independent; builtin files revalidate `private` (ETag); Telegram phones keep only `GET /static/*`. `GzipText` gzips GET 200 text from 1 KiB (checked against declared `Content-Length`, else the first body chunk, so a stream without `Content-Length` whose first chunk is short passes uncompressed; weak ETag), excluding event streams, downloads and outside stored files (selection, `?builtin=1`, `/auth/*`, fallback: CLIENT_CONTRACT §2–4).
+`server_web.ServedUI` (`server_web.py`) applies `OUROBOROS_UI_DIR` (§7) per generation to `/`, `/static/*`, `onboarding.html` and `auth/index.html`; one record feeds the auth gate, builtin index's response-only owner marker and `StateResponse.served_ui` (source and builtin commit, not digest). Builtin `/onboarding/static/*` and the author kit stay independent; builtin files revalidate `private` (ETag); Telegram phones keep only `GET /static/*`. The builtin index names each program file by its content version (`ProgramVersions`: 12 hex of SHA-256; an import map with the exact address of every `.js`, `?v=` on its own tags), so a `/static` GET whose `v` is the digest of the bytes it carries (read once and checked, so a write mid-request is never kept) may be kept without asking again (`private, max-age=31536000, immutable`) and any other is revalidated; the Telegram bridge says it keeps that value (`X-Ouroboros-Telegram-Static-Versions`), and a Mini App index asked for without it carries no versions (it is still compressed: every bridge relays bodies raw). Program bytes a browser keeps after its session ends are the builtin program only: the index and every API call still need the session. `GzipText` gzips GET 200 text from 1 KiB (checked against declared `Content-Length`, else the first body chunk, so a stream without `Content-Length` whose first chunk is short passes uncompressed; weak ETag) and the builtin index, the one HTML page that opts in (`gzip_page`; the sign-in page reflects `next`), excluding event streams, downloads and outside stored files (selection, `?builtin=1`, `/auth/*`, fallback: CLIENT_CONTRACT §2–4).
 
 Files routes (`/api/files/*`, `gateway/files.py::file_browser_routes()`; parity: §11) resolve inside the configured root: in-root symlinks work, while outside links may list (`is_symlink: true`) but are never read, written, downloaded, deleted or traversed. Chat downloads (`?upload=<id>`) use `chat_uploads.open_upload` in `data/uploads`, independent of the Files root.
 
@@ -14,7 +14,7 @@ Files routes (`/api/files/*`, `gateway/files.py::file_browser_routes()`; parity:
 | GET | `/api/health` | 200 during boot; `boot` doc: §2 |
 | GET | `/api/contract` | |
 | GET | `/api/state` | |
-| GET | `/api/consciousness` | read-only: status, spend by cause, places, recent wakes |
+| GET | `/api/consciousness` | read-only: status, spend by cause, places, recent wakes; `switch` previews a turn (`localized=1`: install language) |
 | GET | `/api/extensions` | installed-skill projection; no fetch |
 | POST | `/api/skills/{skill}/publish-preflight` | |
 | GET | `/api/extensions/{skill}/manifest` | |
@@ -171,14 +171,14 @@ Files routes (`/api/files/*`, `gateway/files.py::file_browser_routes()`; parity:
 | GET | `/api/tasks/{task_id}/reviews/{record_id}/{seat_id}` | saved source; no paths |
 | GET | `/api/tasks/{task_id}/events` | integer rank |
 | POST | `/api/tasks/{task_id}/events` | read-only v2 cursor (§3) |
-| GET | `/api/tasks/{task_id}/artifacts/{name}` | own stores: POSIX no-follow/Windows NT relative handles; admission before child-store metadata; SVG `sandbox` CSP + `nosniff` (`gateway/task_archive.py`) |
+| GET | `/api/tasks/{task_id}/artifacts/{name}` | own stores: POSIX no-follow/Windows NT relative handles; admission before child-store metadata; SVG `sandbox` CSP + `nosniff`, an HTML/XML page also a download (`gateway/task_archive.py`) |
 | POST | `/api/tasks/{task_id}/cancel` | (§5) |
 | POST | `/api/tasks/{task_id}/hurry` | (§5) |
 | POST | `/api/tasks/{task_id}/model` | `ouroboros/gateway/task_model.py`: durable root primary; set/follow/return/wait/keep |
 | POST | `/api/tasks/{task_id}/pause` | (§6) |
 | POST | `/api/tasks/{task_id}/owner-keep` | `OwnerKeepRequest`; keep/release materials |
 | POST | `/api/tasks/{task_id}/continue` | (§6) |
-| POST | `/api/tasks/{task_id}/resume` | |
+| POST | `/api/tasks/{task_id}/resume` | (CLIENT_CONTRACT §8) |
 | POST | `/api/call/open` | live call as room turn when Calls (beta) is on (§13) |
 | POST | `/api/decisions` | Card presses distinguish choice, values and independently entered text; receipt recovery never records a new press ([CLIENT_CONTRACT](../CLIENT_CONTRACT.md), §7). |
 | POST | `/api/decisions/secret` | |
@@ -188,7 +188,7 @@ Files routes (`/api/files/*`, `gateway/files.py::file_browser_routes()`; parity:
 | DELETE | `/api/cards/{card_id}/pin` | |
 | GET | `/api/schedules` | |
 | POST | `/api/schedules` | |
-| POST | `/api/schedules/{schedule_id}/action` | explicit action/reason (§5) |
+| POST | `/api/schedules/{schedule_id}/action` | explicit action/reason; `make_owner` only at this owner door (§5) |
 | DELETE | `/api/schedules/{schedule_id}` | |
 | POST | `/api/command` | |
 | GET | `/api/reset` | status (CLIENT_CONTRACT §15) |
@@ -202,7 +202,9 @@ Files routes (`/api/files/*`, `gateway/files.py::file_browser_routes()`; parity:
 | POST | `/api/update/preflight` | |
 | POST | `/api/update/description` | |
 | POST | `/api/update/apply` | |
-| GET | `/api/cost-breakdown` | |
+| GET | `/api/cost-breakdown` | includes `route_preferences` (even on zero-spend/503), `period.models[].by_upstream`, `period.uncached_input` |
+| GET | `/api/route-observation` | bounded cross-lane route awareness snapshot (same backend as `inspect_route`) |
+| DELETE | `/api/route-preferences` | clears saved standing OpenRouter route preference(s) without altering Settings |
 | GET | `/api/storage` | passive; `?count=` omits held count |
 | POST | `/api/storage/measure` | start/join child count |
 | POST | `/api/storage/measure/cancel` | stop child; saved count stays |
@@ -233,7 +235,7 @@ Files routes (`/api/files/*`, `gateway/files.py::file_browser_routes()`; parity:
 | POST | `/api/local-model/stop` | |
 | GET | `/api/local-model/status` | |
 | POST | `/api/local-model/test` | |
-| POST | `/api/local-model/install-runtime` | |
+| POST | `/api/local-model/install-runtime` | installs llama-cpp-python `VERIFIED_RUNTIME_VERSION` (`local_model_launch`, the release Ouroboros's checks run against) where none is installed; where one is, upgrades to the newest, which Settings confirms first |
 | GET | `/api/mcp/status` | read-only listing |
 | POST | `/api/mcp/refresh` | list and publish |
 | POST | `/api/mcp/sign-in` | sign-in steps |
@@ -292,7 +294,7 @@ Offline frames queue in memory (`ws.js`; overflow drops the oldest, reload clear
 
 Outbound types follow `gateway.contracts.WS_MESSAGE_TYPES` minus `command`. `update_progress_changed` invalidates update observations without proving boot completion; progress carries additive `ChatOutbound` (`GET /api/contract`) where absent optional fields never mean no receipt, cost or result.
 
-Project panels take chat, typing, media and log frames by `chat_id` or `also_rooms` (Main: §3; `projects_changed` extends known ids pre-fetch). The bus stamps `project_thread` by registry membership, not ID range (Telegram unstamped); `chat_activity.mainThreadAccepts` honors web `room_echo` as display-only. `supervisor/log_addressing.py::address_task_event` stamps task log audiences at ingress (`0` is `HIDDEN_CHAT_ID`, not missing); conversation turns carry addresses by value since queued events can outlive a turn row. `message_annotation` updates one canonical owner row; `task_named` updates existing cards only.
+Project panels take chat, typing, media and log frames by `chat_id` or `also_rooms` (Main: §3; `projects_changed` extends known ids pre-fetch). The bus stamps `project_thread` by registry membership, not ID range (Telegram unstamped); `chat_activity.mainThreadAccepts` honors web `room_echo` as display-only. `supervisor/log_addressing.py::address_task_event` stamps task log audiences at ingress (`0` is `HIDDEN_CHAT_ID`, not missing); turns carry addresses by value since queued events can outlive a turn row. `message_annotation` updates one canonical owner row; `task_named` names but never mounts a card (wire meanings: CLIENT_CONTRACT §5).
 
 Extension WS traffic namespaces via `extension_loader.extension_surface_name()` so extensions cannot shadow built-ins. Each inbound frame resolves its skill and rechecks desired/reviewed/granted/enabled/live state; out-of-process handlers run in their extension child off the event loop, in-process synchronous ones off the ASGI loop, trusted in-process async ones on it; handler failure never ends the socket loop.
 

@@ -54,7 +54,7 @@ def _docker(monkeypatch, *, code=0, backend="completed", no_start=False, timeout
     real_popen, real_run = subprocess.Popen, subprocess.run
     calls = []
     class Client:
-        pid = 987654321
+        args, pid = "docker exec", 987654321
         returncode = code
         killed = False
         def communicate(self, **_kwargs):
@@ -63,6 +63,8 @@ def _docker(monkeypatch, *, code=0, backend="completed", no_start=False, timeout
             return "command output", ""
         def kill(self):
             self.killed = True
+        def poll(self):
+            return None if timeout and not self.killed else self.returncode
         def wait(self, **_kwargs):
             return self.returncode
     def popen(argv, **kwargs):
@@ -148,7 +150,7 @@ def test_docker_timeout_with_unreadable_backend_keeps_launch_custody(tmp_path, m
     if service:
         args["name"] = "writer"
     result = registry.execute_result("start_service" if service else "run_command", args)
-    assert result.status in {"error", "timeout"}
+    assert result.status in ({"error", "timeout"} if service else {"timeout"})  # a command's own deadline, never a fake's gap
     assert not result.meta.get("operation_outcome")
     if not service:
         assert len(_owned(tmp_path)) == 1

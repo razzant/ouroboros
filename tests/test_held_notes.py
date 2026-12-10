@@ -15,7 +15,7 @@ from ouroboros import (context, context_budget, context_fit, context_view_facts,
                        memory_floor, memory_view, memory_view_events)
 from ouroboros.agent import Env, _restore_saved_clocks
 from ouroboros.memory import Memory
-from ouroboros.memory_view_events import CARRIED_NAMES
+from ouroboros.memory_view_events import CARRIED_NAMES, CARRIED_PLACE_REVISION
 from ouroboros.owner_wait import checkpoint_owner_wait, continuation_state, load_owner_wait, set_owner_wait
 from ouroboros.projects_registry import create_project
 from ouroboros.realtime_setup import input_from_context_plan
@@ -157,7 +157,7 @@ def test_claimed_room_reaches_parent_under_low_and_nano_and_its_helpers_by_their
     parent = _plan(world, 300_000, mode="low", task=project_task)
     assert parent.initial_mode == "low"
     assert parent.low_projection.memory_facts["floor"]["target_missed"]
-    assert "Low's target (1,000 tokens) is not met" in _blocks(parent)[-1]["text"]
+    assert "Low's target (1,000 input tokens) is not met" in _blocks(parent)[-1]["text"]
     assert head in _held(parent) and not _cuts(parent)
     nano = _plan(world, 300_000, mode="nano", task=project_task)
     assert nano.initial_mode == "nano" and head in _held(nano) and not _cuts(nano)
@@ -237,15 +237,21 @@ def test_a_place_turns_helpers_hold_the_place_page_read_its_room_and_pass_its_na
     store.mark({"kind": "task", "task_id": "y"}, "Mark of Main", MIND, room_id="1")
     said = {"text": "Find the release figures", "source": "initial_user", "carrier": "ctx", "task_id": "place-turn",
             "ts": "2026-11-19T10:00:00+00:00", "ref": "chat 1 / msg-1"}
-    turn = _scheduler(world, "place-turn", {"root_task_id": "place-turn", "presence": {"place_id": "team-place", "event": route},
+    turn = _scheduler(world, "place-turn", {"root_task_id": "place-turn", "presence": {
+                                                "place_id": "team-place", "event": route, "place": {"revision": 7}},
                                             "focus": {"place_id": "team-place", "room_chat_id": 789, "transport": route},
                                             owner_words.FIELD: [said]})
 
     result, child = _scheduled(turn)
     assert child["metadata"][CARRIED_NAMES] == names
+    assert child["metadata"][CARRIED_PLACE_REVISION] == 7  # the connection the turn was admitted under travels with them
     assert result.endswith(f"\nheld notes: the child carries my situation names ({', '.join(names)}); it holds the heads "
-                           "of the notes that claim them and of the notes their heads link, read at its start (claiming "
-                           "now: place-page).")
+                           "of the notes that claim them and of the notes their heads link, read at its start; run here, "
+                           "it then hears their head changes and the new rows of the sources they link to its exact "
+                           "room; an external session hears nothing while it runs, and each of its starts, new or "
+                           "continued, can carry eligible linked rows whole. Only a fresh ASK start checks a matching "
+                           "catalog text limit: it refuses with ranges rather than cutting rows; otherwise the engine "
+                           "can refuse the complete input (claiming now: place-page).")
     without = {**child, "metadata": {key: value for key, value in child["metadata"].items() if key != CARRIED_NAMES}}
     plans = {"carried": _plan(world, task=child), "own facts": _plan(world, task=without)}
     facts = {kind: plan.projection(plan.initial_mode).memory_facts for kind, plan in plans.items()}
@@ -263,6 +269,7 @@ def test_a_place_turns_helpers_hold_the_place_page_read_its_room_and_pass_its_na
 
     _result, grandchild = _scheduled(_child_scheduler(world, child))
     assert grandchild["metadata"][CARRIED_NAMES] == names
+    assert grandchild["metadata"][CARRIED_PLACE_REVISION] == 7  # a helper passes on its carried admission
     assert "The place's working fact." in _held(_plan(world, task=grandchild))
 
 
@@ -329,6 +336,26 @@ def test_a_declared_start_whose_shelf_cannot_be_listed_names_no_omission_and_kee
     assert "because its input is declared" not in delivery and "could not be read here" not in delivery
 
 
+def test_shared_session_names_unread_heads_even_when_navigation_loads(world, monkeypatch):
+    from ouroboros import held_note_sources
+    from ouroboros.subagent_work_order import session_memory_references
+
+    _write(world, "main-page", "Working head must not masquerade as delivered.")
+    session = _scheduler(world, "session", {CARRIED_NAMES: ["room:1"]})
+
+    def unavailable(*_args, **_kwargs):
+        raise OSError(errno.EIO, "the selected heads were not readable")
+
+    monkeypatch.setattr(held_notes, "held_selection", unavailable)
+    selection = held_note_sources.session_selection(session)
+    prompt_heads = []
+    instructions = session_memory_references(session, prompt_heads=prompt_heads, selection=selection)
+    assert "main-page" in instructions and "Knowledge navigation unavailable" not in instructions
+    assert "[Host: some claimed or linked note heads could not be read (OSError).]" in instructions
+    assert "Working head must not masquerade" not in instructions and not prompt_heads
+    assert session._session_held_heads is None
+
+
 def test_a_zero_character_head_reaches_the_parents_receipt_and_the_overview_reference_does_not(world):
     """A claimed note that starts with `## Details` holds a zero-character head: its session start names its title
     and revision, and its start row and the run's terminal receipt name it as ``{topic, revision, chars: 0}`` beside
@@ -362,9 +389,12 @@ def test_a_zero_character_head_reaches_the_parents_receipt_and_the_overview_refe
     custody._CUSTODY.clear()
 
 
-def test_with_no_recorded_claim_helpers_start_and_are_scheduled_as_before(world, actors, monkeypatch):
-    """No claim on the install: nothing is carried, said or held, and a helper's start is byte-equal to one built
-    without held heads at all, for a child and a nanny, in a Project room and in a place turn's room."""
+def test_with_no_recorded_claim_helpers_carry_the_names_silently_and_hold_nothing(world, actors, monkeypatch):
+    """No claim on the install: the parent is told nothing and nothing is held, so a helper's start is byte-equal to
+    one built without held heads at all, for a child and a nanny, in a Project room and in a place turn's room; the
+    names still travel, so a claim written while the helper waits or runs reaches it (``held_note_relay``)."""
+    from ouroboros.memory_view_events import helper_names
+
     project = create_project(world[0].drive_root, "nova", name="Nova")
     for number in range(3):
         _write(world, f"ordinary-{number}", "Ordinary durable understanding.", claims=())
@@ -376,7 +406,8 @@ def test_with_no_recorded_claim_helpers_start_and_are_scheduled_as_before(world,
     for parent in parents:
         for subagent_id in ("api-builder", "session-builder"):
             result, child = _scheduled(parent, subagent_id=subagent_id)
-            assert "held notes:" not in result and CARRIED_NAMES not in child["metadata"]
+            assert "held notes:" not in result
+            assert child["metadata"][CARRIED_NAMES] == list(helper_names(parent, world[0].drive_root))
             with monkeypatch.context() as patch:
                 patch.setattr(held_notes, "turn_sections", lambda *_a, **_kw: [])
                 baseline = _plan(world, task=child)
@@ -419,16 +450,21 @@ def test_a_note_claiming_wake_stands_in_each_own_clock_wake_and_not_in_main_or_t
 
 
 def test_reviewers_councils_safety_and_writers_never_reach_the_held_heads():
-    """Held heads enter a request at two seams only: the worker's context builder (the agent imports it, nothing
-    else does) and a session's memory delivery (delegate_start). Reviewers, plan councils, Safety, the chooser, the
-    Light fallback and the fold and story writers build their own requests, so a note's head never reaches them."""
+    """Workers and called sessions receive held heads. Updates join the ordinary round, live input, or delegated
+    start; the separate review, council, Safety, chooser and memory-writer requests have no such producer."""
     repo = Path(held_notes.__file__).resolve().parents[1]
     sources = {path.relative_to(repo).as_posix(): path.read_text(encoding="utf-8")
                for folder in ("ouroboros", "supervisor") for path in (repo / folder).rglob("*.py")}
     seams = {"import build_llm_messages": {"ouroboros/agent.py"},
-             "held_notes.turn_sections(": {"ouroboros/context.py", "ouroboros/subagent_work_order.py"},
+             "held_notes.turn_sections(": {"ouroboros/context.py"},
+             "session_selection(": {"ouroboros/held_note_sources.py", "ouroboros/subagent_work_order.py",
+                                     "ouroboros/tools/delegate.py",
+                                     "ouroboros/delegate_pending.py"},  # the pending send's one recheck of its recorded heads
+             "append_held_changes(": {"ouroboros/held_note_relay.py", "ouroboros/live_context_view.py"},
+             "held_note_relay.append_round_changes(": {"ouroboros/loop_round_limits.py"},
              "session_memory_references(": {"ouroboros/subagent_work_order.py"},
-             "session_host_references(": {"ouroboros/subagent_work_order.py", "ouroboros/tools/delegate.py"}}
+             "session_host_references(": {"ouroboros/subagent_work_order.py"},
+             "session_host(": {"ouroboros/subagent_work_order.py", "ouroboros/tools/delegate.py"}}
     for needle, owners in seams.items():
         assert {path for path, text in sources.items() if needle in text} == owners, needle
 
@@ -1760,13 +1796,9 @@ def test_a_saved_form_replays_only_at_the_same_density_and_request_cost(world, m
 
 
 @pytest.mark.parametrize("preferred,window", [("low", 48_000), ("max", 200_000)], ids=["summary", "lower_mode"])
-def test_the_next_start_preview_of_a_cold_return_is_a_fresh_start_while_the_return_keeps_its_frame(
-        world, monkeypatch, preferred, window):
-    """#3649: ``memory_read``'s pairwise start (``memory_floor.counterfactual_starts``) of a cold return fits a fresh
-    start of the same material. The return replays what its saved frame sent: the head's summary, and Low in the
-    owner's Max. A fresh start at that window holds the head whole and keeps the owner's mode, and so does the arm
-    whose request prices like that frame (saved before any reply); an arm with a changed story is fresh either way.
-    The preview writes nothing and leaves the return's capture as it was."""
+def test_a_cold_return_keeps_the_frame_it_saved_in_the_owners_mode(world, monkeypatch, preferred, window):
+    """#3649: a cold return replays what its saved frame sent, the head's summary and Low in the owner's Max, and keeps
+    the capture it saved."""
     head = "The held head before the frame changed. " * 1_200
     _write(world, "saved", head, summary="An authored summary.")
     ctx = ToolContext(repo_dir=world[0].repo_dir, drive_root=world[0].drive_root, task_id=TASK["id"])
@@ -1779,23 +1811,7 @@ def test_the_next_start_preview_of_a_cold_return_is_a_fresh_start_while_the_retu
     returned = _plan(world, window, mode=preferred, core=replace(tight.core, held_note_resume=capture))
     cold = context_fit.restored_start(returned, list(tight.start))
     assert cold.initial_mode == "low" and _cuts(cold) == _cuts(carried) and _held(cold) == _held(carried)
-
-    now = memory_view.snapshot_from_json(tight.core.memory_view_json)
-    arms = {"now": now, "with this selection": replace(now, story=synthetic.pages(2, 3_000))}
-    assert memory_view.story_chars(arms["with this selection"]) > memory_view.story_chars(now)  # another price
-    files = sorted(path for path in Path(world[0].drive_root).rglob("*") if path.is_file())
-    pairwise = memory_floor.counterfactual_starts(cold, arms)
-    assert sorted(path for path in Path(world[0].drive_root).rglob("*") if path.is_file()) == files
     assert cold.core.held_note_resume == capture
-    for name in ("with this selection", "now"):
-        fresh = _plan(world, window, mode=preferred,
-                      core=replace(tight.core, memory_view_json=memory_view.snapshot_json(arms[name])))
-        facts = fresh.projection(fresh.initial_mode).memory_facts
-        assert pairwise["arms"][name] == {
-            "mode": fresh.initial_mode, "max_room": facts.get("max_room"),
-            "steps": dict((facts.get("floor") or {}).get("steps") or {}),
-            "host": [(row["section_id"], row["tokens_saved"]) for row in facts.get("host_sections_addressed", ())]}, name
-    assert pairwise["arms"]["now"]["mode"] == preferred and not pairwise["arms"]["now"]["host"]
 
 
 def test_cold_replay_prices_the_restored_tail_and_resident_schemas(world, monkeypatch):

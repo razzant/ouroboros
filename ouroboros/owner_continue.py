@@ -24,7 +24,6 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
-import logging
 import math
 import pathlib
 import re
@@ -43,15 +42,13 @@ from ouroboros.owner_source import (_retained_start_quote as _retained_start_quo
                                     start_answer_source as _start_answer_source, start_citations as _start_citations)
 from ouroboros.owner_words import (OWNER_CARD_INPUT, OWNER_PRESS, OWNER_SOURCES, SCHEDULE_ITEM_IDS, SCHEDULE_TEXT,
                                    answered_card, answered_card_reply, attachments_line, carded,
-                                   reply_target, scheduled_text_items)
+                                   reply_target)
 from ouroboros.peer_letters import continued_letter_lines
 from ouroboros.review_evidence_sections import renders_exactly
 from ouroboros.safety_evidence import closure_notice, mailbox_mail_kind, opening_card_mail_kind, trusted_mail_kind
 from ouroboros.utils import utc_now_iso
 from ouroboros.task_results import require_writable_task_result_schema, stamp_task_result_schema
 from ouroboros.task_store import patch_document
-
-log = logging.getLogger(__name__)
 
 VERB = "continue"
 BINDING_VERSION = 1
@@ -154,9 +151,7 @@ def _same_opening(row, ref, address, original, words, index, *, typed=False):
     if row.get("row_sha256") and ref.get("row_sha256"):
         return row["row_sha256"] == ref["row_sha256"]
     msg_id = row.get("msg_id") or ""
-    if msg_id.startswith("row:"):
-        return msg_id == address
-    if row.get("client_message_id"):
+    if not msg_id.startswith("row:") and row.get("client_message_id"):
         if typed and not ref.get("row_sha256"):
             return (row["client_message_id"] == ref.get("client_message_id")
                     and str(row.get("chat_id")) == str(ref.get("chat_id")))
@@ -251,7 +246,9 @@ def continuation_eligibility(result: Dict[str, Any], task_id: str) -> Dict[str, 
     from ouroboros.extension_late_result import restricted_return
     from ouroboros.outcomes import recorded_cause
     from ouroboros.review_records import recorded_stop_rationale
+    from ouroboros.task_finalization import quota_continue_cause
     from ouroboros.task_status import SETTLED_STATUSES
+    from ouroboros.working_checkpoint import REASON_FINALIZATION_INCOMPLETE
 
     status = str(result.get("status") or "")
     if not result:
@@ -285,8 +282,21 @@ def continuation_eligibility(result: Dict[str, Any], task_id: str) -> Dict[str, 
     consumed = (carry or {}).get("execution_consumed_sec")
     if consumed is not None and consumed >= carry["execution_timeout_sec"]:
         return {"eligible": False, "cause": "execution_deadline", "refusal": "hard_limit_reached"}
+    if reason == REASON_FINALIZATION_INCOMPLETE:
+        # A matching delivery changes the refusal, never permission to repeat an adopted final.
+        recovery = result.get("finalization_recovery")
+        if (result.get("reason_code") == reason and result.get("terminal_origin") == "model_final"
+                and isinstance(recovery, dict) and recovery.get("delivery_bound") is True
+                and type(recovery.get("attempt")) is int and type(result.get("task_attempt")) is int
+                and recovery["attempt"] == result["task_attempt"]):
+            return {"eligible": False, "cause": f"{reason}_delivered", "refusal": "final_answer_delivered"}
+        return {"eligible": False, "cause": reason, "refusal": "finalization_delivery_unconfirmed"}
     if source in TECHNICAL_CANCEL_SOURCES or str(origin.get("reason") or "") == "server_shutdown":
         cause = source or "server_shutdown"
+    elif reason == "resource_refusal_no_resend":
+        cause = quota_continue_cause(result)
+        if origin or not cause:
+            return {"eligible": False, "cause": reason, "refusal": "resource_refusal_continue_unconfirmed"}
     elif not origin and reason in TECHNICAL_REASON_CODES:
         cause = reason
     elif author_stopped:
@@ -296,7 +306,7 @@ def continuation_eligibility(result: Dict[str, Any], task_id: str) -> Dict[str, 
                 "refusal": "interruption_cause_unrecorded"}
     if carry is not None and consumed is None:
         return {"eligible": False, "cause": cause, "refusal": "execution_budget_unknown"}
-    if cause == AUTHOR_STOP_CAUSE and deadline and seconds_until(deadline) is None:
+    if cause in {AUTHOR_STOP_CAUSE, "subscription_window_exhausted"} and deadline and seconds_until(deadline) is None:
         return {"eligible": False, "cause": cause, "refusal": "deadline_unknown"}
     # Where Continue would be offered: a deep self-review saves no midpoint, so a successor would be an ordinary task
     # (a finished or owner-stopped one keeps its own refusal above).
@@ -457,25 +467,19 @@ def _agent_note_opening(root: pathlib.Path, result: Dict[str, Any], task_id: str
     from ouroboros.dialogue_provenance import admission_note, agent_note_text, declared_author, program_source
     from ouroboros.store import StoreError
 
-    note = admission_note(result)
-    if not note:
-        gaps.append("agent_note_unreadable")
-        return None
-    opening = {"source": AGENT_NOTE_OPENING, "task_id": task_id, "author": dict(note["author"]),
-               "row_address": str(note.get("row_address") or "")}
-    row = None
-    if opening["row_address"]:
+    if (note := admission_note(result)) and (address := note["row_address"]):
         try:
-            row, _found = resolve_row(root, opening["row_address"])
+            row, _found = resolve_row(root, address)
         except (OSError, ValueError, TypeError, StoreError):
             row = None
-    if declared_author(row) == note["author"] and program_source(row) == "late_result":
-        return {**opening, "words": "", "late_result": True}
-    words = agent_note_text(row) if declared_author(row) == note["author"] else ""
-    if not words:
-        gaps.append("agent_note_unreadable")
-        return None
-    return {**opening, "words": words}
+        if declared_author(row) == note["author"]:
+            opening = {"source": AGENT_NOTE_OPENING, "task_id": task_id, "author": dict(note["author"]), "row_address": address}
+            if program_source(row) == "late_result":
+                return {**opening, "words": "", "late_result": True}
+            if words := agent_note_text(row):
+                return {**opening, "words": words}
+    gaps.append("agent_note_unreadable")
+    return None
 
 
 def valid_agent_note(opening: Any) -> bool:
@@ -533,28 +537,6 @@ def inputs_text(predecessor_task_id: str, copied: List[Dict[str, Any]], authorit
             f"each copy matched the identity its row records:\n[ATTACHMENTS]\n{render_attachment_lines(authority)}\n"
             "[END_ATTACHMENTS]" + (f"\nMissing (their recorded bytes were gone when a Continue copied this work's "
                                    f"inputs): {lost}." if lost else ""))
-
-
-def _keep_schedule_text(kept: List[Dict[str, Any]], item: Dict[str, Any]) -> None:
-    """One ``SCHEDULE_TEXT`` row per schedule, field and words, under the supplier the host recorded for it."""
-    row = {"source": SCHEDULE_TEXT, "content": item["content"],
-           **{key: str(item[key]) for key in SCHEDULE_ITEM_IDS if item.get(key)}}
-    if not any((old.get("schedule_id"), old.get("field"), old["content"])
-               == (row.get("schedule_id"), row.get("field"), row["content"]) for old in kept):
-        kept.append(row)
-
-
-def occurrence_schedule_text(result: Dict[str, Any], task_id: str) -> List[Dict[str, Any]]:
-    """The text a scheduled occurrence was accepted with (its frozen admission receipt) as ``SCHEDULE_TEXT`` rows;
-    empty for work no schedule admitted: a successor's copy rides its chained corpus (``owner_corpus``)."""
-    from ouroboros.schedule_continuation import admission_basis, valid_basis
-    kept: List[Dict[str, Any]] = []
-    if valid_basis(admission_basis(result, task_id)):
-        frozen = result["schedule_admission"]["task"]
-        for item in scheduled_text_items(frozen.get("metadata"), frozen.get("task_contract")
-                                         or (frozen.get("metadata") or {}).get("task_contract")):
-            _keep_schedule_text(kept, item)
-    return kept
 
 
 def restore_original_opening(root, original, snapshot, held_messages):
@@ -799,6 +781,19 @@ def _retain_predecessor_mail(root: pathlib.Path, task_id: str, result: Dict[str,
     return {**agreed, **exact}, attached, quoted, peers
 
 
+def _captured_owner_corpus(result, container, gaps) -> list:
+    """Read the retained capture and report its section gaps before comparing corpus identities."""
+    malformed = "retained_owner_corpus_malformed"
+    evidence = container(result, "review_evidence", dict, malformed)
+    inputs = container(evidence, "task_inputs", dict, malformed)
+    unavailable = container(inputs, "unavailable_sections", list, malformed)
+    if any(not isinstance(section, str) for section in unavailable):
+        gaps.append(malformed)
+    if "owner_requirements_and_decisions" in unavailable:
+        gaps.append("owner_corpus_capture_unavailable")
+    return container(inputs, "owner_requirements_and_decisions", list, malformed)
+
+
 def owner_sources(drive_root: Any, result: Dict[str, Any], task_id: str) -> Dict[str, Any]:
     """The predecessor's owner sources, authored note pointer and peer context, apart.
 
@@ -826,11 +821,9 @@ def owner_sources(drive_root: Any, result: Dict[str, Any], task_id: str) -> Dict
     chained = container(continuation, "owner_sources", dict, "chained_owner_source_malformed")
     from ouroboros.consciousness_authority import wake_cause
     from ouroboros.dialogue_provenance import admission_note
-    from ouroboros.schedule_continuation import admission_basis, valid_basis
-    schedule = chained.get("schedule") or admission_basis(result, task_id)
-    if schedule is not None and not valid_basis(schedule):
-        gaps.append("schedule_source_malformed")
-        schedule = None
+    from ouroboros.schedule_continuation import continuation_schedule, keep_schedule_text, scoped_owner_corpus
+    from ouroboros.schedule_contract import SCOPED_EXCERPT_REFS
+    schedule, frozen, schedule_text, schedule_place = continuation_schedule(result, task_id, chained, gaps)
     openings: Dict[str, Optional[Dict[str, Any]]] = dict.fromkeys(("start", "wake", "api", "note"))
     chained_kind = next((kind for kind in openings if chained.get(kind) is not None), "")
     origin_ref = result.get("origin_message_ref", metadata.get("origin_message_ref", {}))
@@ -888,7 +881,6 @@ def owner_sources(drive_root: Any, result: Dict[str, Any], task_id: str) -> Dict
     exact: Dict[str, str] = {}  # this task's own exact rows by msg_id: the mailbox pass fills it after reading drives
     delivery_rows: Dict[str, str] = {}
 
-    schedule_text = occurrence_schedule_text(result, task_id)  # then the chained corpus's: one per schedule/field/words
     def named(identity: str, words: str, owner: bool, corpus: Optional[Dict[str, Any]] = None, *,
               mail: str = "", raw: Optional[Dict[str, Any]] = None) -> Optional[bool]:
         """None on first sight, True on a compatible repeat, False and a gap on conflict. Compare the form data
@@ -986,7 +978,7 @@ def owner_sources(drive_root: Any, result: Dict[str, Any], task_id: str) -> Dict
             words = row.get("words", text)  # the exact text a rendered row was delivered as; the rendering stays
             client, identity = str(row.get("client_message_id") or ""), row_identity(row)
             if source in CORPUS_SCHEDULE_SOURCES:  # the assignment's text, carried whole beside the words, never theirs
-                _keep_schedule_text(schedule_text, row)
+                keep_schedule_text(schedule_text, row)
                 continue
             if source not in CORPUS_INITIAL_SOURCES | CORPUS_OWNER_SOURCES | CORPUS_TASK_SOURCES | CORPUS_PLACE_SOURCES:
                 gaps.append("owner_source_provenance_unknown")  # never promoted to owner text
@@ -1046,7 +1038,8 @@ def owner_sources(drive_root: Any, result: Dict[str, Any], task_id: str) -> Dict
                       **({"card": card} if card else {}), **({"words": words} if "words" in row else {})}, identity, raw=raw)
             elif source in CORPUS_PLACE_SOURCES:  # carried whole: its ids, provider identity, times and reply target
                 confirmed.append({"source": source, "content": text, "msg_id": msg_id,
-                                  **{key: row[key] for key in PLACE_ROW_FACTS if row.get(key)},
+                                  **{key: row[key] for key in (*PLACE_ROW_FACTS, "chat_id", "client_message_id", "row_sha256")
+                                     if row.get(key)},
                                   **({"reply_to": row["reply_to"]} if isinstance(row.get("reply_to"), dict) else {})})
             elif source in CORPUS_TASK_SOURCES:
                 peers.append({"msg_id": msg_id, "ts": "", "source_task_id": str(row.get("source_task_id") or ""),
@@ -1056,8 +1049,10 @@ def owner_sources(drive_root: Any, result: Dict[str, Any], task_id: str) -> Dict
 
     # The start's own corpus (``metadata.owner_corpus``, which the producer persisted) keeps
     # the owner words this root began with even when no terminal corpus was captured.
-    corpus_pass(with_cited_events(container(metadata, "owner_corpus", list, "start_owner_corpus_malformed"),
-                                  continuation_line(root, metadata)),  # an older cite's event, while its line proves it
+    started, scope = scoped_owner_corpus(frozen, chained, container(metadata, "owner_corpus", list, "start_owner_corpus_malformed"))
+    if scope is None:
+        gaps.append("schedule_source_malformed")
+    corpus_pass(with_cited_events(started, continuation_line(root, metadata)),
                 "start_owner_corpus_row_malformed", carried=True)
     rows, drives, live_by_drive, owner_held, unread_held, unread_complete = _predecessor_mail(
         root, task_id, result, container, gaps)
@@ -1066,6 +1061,7 @@ def owner_sources(drive_root: Any, result: Dict[str, Any], task_id: str) -> Dict
     exact.update(mailed)
     peers += mail_peers
     base_relays = result["open_relays"] if "open_relays" in result else chained.get("open_relays", {})
+    from ouroboros.owner_held_state import merge_rows
     from ouroboros.work_reply import unread_work_replies
     unread_relays, unread_held_rows = unread_work_replies(
         root, task_id, live_by_drive, unread_held, owner_rows=owner_held,
@@ -1075,24 +1071,19 @@ def owner_sources(drive_root: Any, result: Dict[str, Any], task_id: str) -> Dict
     # rules; an exact mailbox row outranks its projection (a rendered row's words, a
     # late answer's frame of that typed row or a pre-``words`` rendering: no rival text),
     # and the chat row its delivered copy verified is shown beside it (``delivered``), never adopted as its identity.
-    evidence = container(result, "review_evidence", dict, "retained_owner_corpus_malformed")
-    inputs = container(evidence, "task_inputs", dict, "retained_owner_corpus_malformed")
-    unavailable = container(inputs, "unavailable_sections", list, "retained_owner_corpus_malformed")
-    if any(not isinstance(section, str) for section in unavailable):
-        gaps.append("retained_owner_corpus_malformed")
-    if "owner_requirements_and_decisions" in unavailable:
-        gaps.append("owner_corpus_capture_unavailable")
-    corpus_pass(container(inputs, "owner_requirements_and_decisions", list, "retained_owner_corpus_malformed"),
-                "retained_owner_corpus_row_malformed")
+    corpus_pass(_captured_owner_corpus(result, container, gaps), "retained_owner_corpus_row_malformed")
     export = next((str(row["path"]) for row in result.get("artifacts") or [] if isinstance(row, dict)
                    and row.get("kind") == "memory_export" and pathlib.Path(str(row.get("path") or "")).is_file()), "")
     from ouroboros.task_custody import task_artifact_stores
     readable = (*(drive / "task_drives" / task_id for drive in drives), *task_artifact_stores(root, task_id))
+    held = merge_rows(container(chained, "held_owner_messages", dict, "chained_owner_source_malformed"), unread_held_rows)
+    held = merge_rows(held, container(result, "held_owner_messages", dict, "retained_owner_corpus_malformed"))
     return {"original": original, "schedule": schedule, **openings, "later": later,
-            "peer_context": peers, "confirmed_place": confirmed, "schedule_text": schedule_text,
+            "peer_context": peers, "confirmed_place": confirmed, "schedule_text": schedule_text, "schedule_place": schedule_place,
+            **({SCOPED_EXCERPT_REFS: scope} if scope else {}),
             "gaps": list(dict.fromkeys(gaps)), "drives": drives, "memory_export": export,
             "open_relays": {**unread_relays, **(base_relays if isinstance(base_relays, dict) else {})},
-            "held_owner_messages": {**chained.get("held_owner_messages", {}), **unread_held_rows, **result.get("held_owner_messages", {})},
+            "held_owner_messages": held,
             "attached": attached, "quoted": quoted + _answer_inputs(root, task_id, quizzes, later, exact),
             "readable": ", ".join(str(path) for path in readable if path.is_dir()),
             "predecessor_note": {"task_id": task_id, "reader": "get_task_result",
@@ -1159,17 +1150,18 @@ def _relay_owner_inputs(root, entry: dict):
 
 
 def continuation_room(drive_root: Any, predecessor_task_id: str, result: Dict[str, Any]) -> Dict[str, Any]:
-    """The room a FRESH Continue is admitted to: ``{"chat_id", "project_id"}``.
+    """The current Project binding outranks the interrupted row's old room; the original words and folder stay.
 
-    "Turn into project" writes only the immutable task<->Project binding, the one truth about a task's room (owner
-    decision B4=A); the interrupted worker's own result keeps the chat and project copy it started with, so the
-    binding outranks that copy and unbound work keeps its own row. Only the room moves: the original owner message,
-    its ref and the prepared folder stay the predecessor's. An unreadable store or a malformed row raises, so the
-    caller refuses before its claim instead of admitting the work to Main.
-    """
+    Unreadable or changed facts required for an offer refuse before the claim (B4=A)."""
     from ouroboros.projects_registry import project_binding_for_task
+    from ouroboros.task_finalization import moved_presence_quota_project
 
     bound = project_binding_for_task(drive_root, predecessor_task_id, strict=True)
+    if moved := moved_presence_quota_project(result):
+        if not bound or bound.get("origin_bound") or moved != {
+            "project_id": bound.get("project_id"), "chat_id": bound.get("project_chat_id"),
+        }:
+            raise ValueError("Moved Presence Project binding no longer matches the refused attempt")
     if not bound:
         return {"chat_id": result.get("chat_id"), "project_id": str(result.get("project_id") or "")}
     chat = bound.get("project_chat_id")
@@ -1218,12 +1210,6 @@ def owner_corpus_rows(sources: Dict[str, Any]) -> List[Dict[str, Any]]:
                 rows.append({"source": source, "content": row["content"],
                              **{key: row[key] for key in keys if row.get(key)}})
     return rows
-
-
-def _host_notice(row: Dict[str, Any]) -> bool:
-    """A later row the host wrote, never my human's words: the record of a card input whose submission is unavailable,
-    or the notice that my human closed a question unanswered (its writer's kind, ``safety_evidence.closure_notice``)."""
-    return row.get("source") == OWNER_CARD_INPUT or closure_notice(row)
 
 
 def _later_time(row: Dict[str, Any]) -> str:
@@ -1421,16 +1407,18 @@ def work_order_text(predecessor_task_id: str, cause: str, sources: Dict[str, Any
                       agent_note_heading(note["author"], address=note["row_address"]), note["words"]]
     if later:
         # A mail row whose writer's kind was never kept may be my human's words or the host's record of their act.
-        untyped = [row.get("source") == "owner_mailbox" and not trusted_mail_kind(row.get("mail_kind")) for row in later]
-        has_notice = any(untyped) or any(_host_notice(row) for row in later)
+        # Unavailable form submissions and unanswered closures are the host's records, not the owner's words.
+        kinds = [(row.get("source") == "owner_mailbox" and not trusted_mail_kind(row.get("mail_kind")),
+                  row.get("source") == OWNER_CARD_INPUT or closure_notice(row)) for row in later]
+        has_notice = any(unknown or notice for unknown, notice in kinds)
         lines += ["", "Later inputs in that task's record (in order):" if has_notice else
                       "Other owner words in that task's record (verbatim, in order):"]
-        for row, unknown in zip(later, untyped):
+        for row, (unknown, notice) in zip(later, kinds):
             if isinstance(row.get("card"), dict):
                 lines.extend(_card_lines(row))
             else:
                 text, prefix = row["content"], f"- {_later_time(row)} "
-                if _host_notice(row):
+                if notice:
                     text = "Host record: " + text
                 elif row.get("source") == OWNER_PRESS:
                     text = press_record(text, row.get("source_task_id"), who="the owner", card=row)

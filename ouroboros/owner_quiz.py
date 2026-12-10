@@ -87,6 +87,16 @@ def quiz_needs_retention(block: Any) -> bool:
          and not delivery_dismissed(block)))
 
 
+_PUBLICATION_WITNESSES = frozenset({"pre_exposure", "history"})
+
+
+def proven_publication(block: Any) -> Optional[int]:
+    """The chat a question's card was published in, when ``record_publication`` bound it before exposure or from
+    exact history; None otherwise (an ask-time chat or today's binding proves no address)."""
+    chat = block.get("publication_chat_id") if isinstance(block, dict) else None
+    return chat if type(chat) is int and block.get("publication_evidence") in _PUBLICATION_WITNESSES else None
+
+
 def delivery_dismissed(block: Any) -> bool:
     """The owner removed an accepted answer of unknown delivery from current questions: nothing
     was delivered or resent, and the answer, its unknown outcome and its history stay."""
@@ -282,6 +292,27 @@ def mark_published(drive_root: Any, task_id: str, quiz_id: str) -> None:
 _KEEP = object()
 
 
+def _projection(raw: Any) -> Dict[str, Dict[str, Any]]:
+    """The ``owner_quiz`` map as its writer reads it: only object entries are questions."""
+    return {str(k): dict(v) for k, v in raw.items() if isinstance(v, dict)} if isinstance(raw, dict) else {}
+
+
+def asked_or_full(drive_root: Any, task_id: str, quiz_id: str) -> bool:
+    """Whether ``record_asked`` would keep no new words for ``quiz_id``, read as its transaction reads the row: a row
+    another schema owns refuses (``require_writable_task_result_schema``), it meets the id as already asked, or the
+    open questions are at their cap (``open_quiz_cap``). An unreadable or refused record raises before anything is
+    repaired or registered: a store's error is the ask's own refusal (``QUIZ_MEMBERSHIP_UNAVAILABLE``), so a retry
+    reads again."""
+    from ouroboros.task_results import require_writable_task_result_schema
+    from ouroboros.task_store import read_document
+
+    document = read_document(drive_root, str(task_id)) or {}
+    require_writable_task_result_schema(document)
+    quizzes = _projection(document.get("owner_quiz"))
+    return bool(quizzes.get(str(quiz_id))) or sum(
+        1 for row in quizzes.values() if str(row.get("state") or STATE_OPEN) == STATE_OPEN) >= _QUIZ_CAP
+
+
 def _mutate_projection(
     drive_root: Any, task_id: str,
     mutator: Callable[[Dict[str, Dict[str, Any]]], Any],
@@ -304,10 +335,7 @@ def _mutate_projection(
         # ABI 7.0 (hurry idiom): never write over a row another schema owns;
         # every write stamps the row (stamp-on-write, not a converter).
         require_writable_task_result_schema(current)
-        raw = current.get("owner_quiz")
-        quizzes = {
-            str(k): dict(v) for k, v in raw.items() if isinstance(v, dict)
-        } if isinstance(raw, dict) else {}
+        quizzes = _projection(current.get("owner_quiz"))
         outcome = mutator(quizzes)
         if outcome is _KEEP:
             view.update(quizzes)
@@ -442,7 +470,7 @@ def record_publication(drive_root: Any, task_id: str, quiz_id: str, chat_id: int
     """
     if not isinstance(chat_id, int) or isinstance(chat_id, bool):
         raise ValueError("quiz publication requires an integer chat_id")
-    if evidence not in {"pre_exposure", "history"}:
+    if evidence not in _PUBLICATION_WITNESSES:
         raise ValueError("quiz publication requires a strict pre-exposure or exact history witness")
 
     def mutate(quizzes: Dict[str, Dict[str, Any]]) -> Any:

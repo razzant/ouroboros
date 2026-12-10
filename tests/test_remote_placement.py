@@ -570,12 +570,27 @@ def test_an_empty_preflight_without_a_digest_or_without_sudo_false_installs_noth
     assert ec.install_engine("vps", _DIGEST)["code"] == "preflight_changed"
 
 
+def _offline_preparation(monkeypatch) -> list:
+    """This Mac has no Claudexor CLI and preparing one fails as it does offline; the presses that tried are counted."""
+    from ouroboros import claudexor_runtime
+
+    prepared = []
+
+    def offline(self):
+        prepared.append(1)
+        raise claudexor_runtime.ClaudexorRuntimeError("runtime_download_failed", "offline: the release host is unreachable")
+
+    monkeypatch.setattr(claudexor_runtime.ClaudexorRuntimeManager, "resolve_cli_command", lambda self, **kw: [])
+    monkeypatch.setattr(claudexor_runtime.ClaudexorRuntimeManager, "ensure", offline)
+    return prepared
+
+
 def test_a_missing_install_command_is_never_a_success(tmp_path, monkeypatch):
     from ouroboros import claudexor_runtime, remote_engines
     from ouroboros.gateway import engine_connections as ec
 
     monkeypatch.setenv(remote_engines.ENGINE_CONNECTIONS_KEY, json.dumps([{"name": "vps", "ssh_host": "build.invalid"}]))
-    monkeypatch.setattr(claudexor_runtime.ClaudexorRuntimeManager, "resolve_cli_command", lambda self, **kw: [])
+    _offline_preparation(monkeypatch)
     assert ec.preflight("vps")["code"] == "engine_install_unavailable"
     command, _record = _fake_cli(tmp_path, {})  # an older CLI: prints nothing a preflight reads
     monkeypatch.setattr(claudexor_runtime.ClaudexorRuntimeManager, "resolve_cli_command", lambda self, **kw: list(command))
@@ -583,17 +598,22 @@ def test_a_missing_install_command_is_never_a_success(tmp_path, monkeypatch):
     assert unread["ok"] is False and unread["code"] in ("engine_install_unavailable", "install_answer_unreadable")
 
 
-def test_a_missing_local_command_names_the_step_that_prepares_it(monkeypatch):
-    from ouroboros import claudexor_runtime, remote_engines
+def test_a_missing_local_command_is_prepared_by_the_press_and_a_failure_says_what_failed(monkeypatch):
+    """Check is an explicit owner action: a missing CLI is prepared by the press itself (the runtime manager's
+    ``ensure``), never by a detour through Accounts; a preparation that fails is the press's typed refusal naming what
+    failed and the way that remains, and nothing runs on the server."""
+    from ouroboros import remote_engines
     from ouroboros.gateway import engine_connections as ec
 
     monkeypatch.setenv(remote_engines.ENGINE_CONNECTIONS_KEY, json.dumps([{"name": "vps", "ssh_host": "build.invalid"}]))
-    monkeypatch.setattr(claudexor_runtime.ClaudexorRuntimeManager, "resolve_cli_command", lambda self, **kw: [])
+    prepared = _offline_preparation(monkeypatch)
     monkeypatch.setattr(ec, "_SHOWN", {})
     monkeypatch.setattr(ec, "_UNKNOWN_INSTALLS", {})
-    monkeypatch.setattr(remote_engines, "run_tracked", lambda *a, **kw: pytest.fail("an unavailable command runs nothing"))
+    monkeypatch.setattr(remote_engines, "run_tracked", lambda *a, **kw: pytest.fail("an unprepared command runs nothing"))
 
     result = ec.preflight("vps")
-    assert result["ok"] is False and result["code"] == "engine_install_unavailable"
-    assert "Accounts and keys → Codex" in result["message"]
-    assert "Check accounts (starts the agent daemon)" in result["message"] and "No sign-in" in result["message"]
+    assert result["ok"] is False and result["code"] == "engine_install_unavailable" and prepared == [1]
+    assert "runtime_download_failed: offline: the release host is unreachable" in result["message"]
+    assert "Nothing was run on the server" in result["message"]
+    assert "install Claudexor separately on the server" in result["message"]
+    assert "Check accounts" not in result["message"] and "Accounts and keys" not in result["message"]

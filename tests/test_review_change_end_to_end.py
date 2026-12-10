@@ -735,18 +735,24 @@ def _dies_right_after_the_reservation(monkeypatch):
     monkeypatch.setattr(review_change_mod, "install_paid_stamp", install)
 
 
-def _restart(monkeypatch, *, dead_pid: int):
+def _restart(monkeypatch, drive_root, *, dead_pid: int):
     """The next server generation: a new custody session, the old process proven dead,
     and the process-local registries of the old one gone with it."""
     import ouroboros.platform_layer as platform_layer
     import ouroboros.process_custody as process_custody
     from ouroboros import review_custody
+    from ouroboros.review_owner_custody import reconcile_review_custody_on_process_start
 
     monkeypatch.setattr(process_custody, "current_custody_session_id", lambda: "next-generation")
-    monkeypatch.setattr(platform_layer, "pid_is_alive", lambda pid: int(pid) != dead_pid)
     with review_custody._ACTIVE_LOCK:
         review_custody._ACTIVE.clear()
         review_custody._NO_RESEND.clear()
+    alive = platform_layer.pid_is_alive
+    with monkeypatch.context() as boot:
+        boot.setattr(platform_layer, "pid_is_alive", lambda pid: int(pid) != dead_pid and alive(pid))
+        result = reconcile_review_custody_on_process_start(drive_root)
+    assert platform_layer.pid_is_alive(dead_pid)  # the test process now represents the new generation
+    return result
 
 
 def test_a_wave_lost_to_process_death_is_closed_at_startup_and_a_new_wave_may_pay(tmp_path, monkeypatch):
@@ -757,8 +763,6 @@ def test_a_wave_lost_to_process_death_is_closed_at_startup_and_a_new_wave_may_pa
     wave instead of forever collecting an open operation nobody can finish. A wave lost
     before its first send spent no paid cycle (#2410)."""
     import os
-
-    from ouroboros.review_owner_custody import reconcile_review_custody_on_process_start
 
     ctx, project = _foreign_project(tmp_path, monkeypatch)
     (project / "app.py").write_text("VALUE = 2  # staged\n", encoding="utf-8")
@@ -777,8 +781,7 @@ def test_a_wave_lost_to_process_death_is_closed_at_startup_and_a_new_wave_may_pa
     assert all(not row.get("pending_invocation_id") for row in rows[0].triad_raw_results)  # tokenless
     lost_record = rows[0].review_record_id
 
-    _restart(monkeypatch, dead_pid=os.getpid())
-    outcome = reconcile_review_custody_on_process_start(ctx.drive_root)
+    outcome = _restart(monkeypatch, ctx.drive_root, dead_pid=os.getpid())
     assert [row.review_record_id for row in outcome["reconciled"]] == [lost_record], outcome
     rows = _paid_rows(ctx.drive_root, project, paid_only=False)
     assert (rows[0].status, rows[0].block_reason, rows[0].late_result_pending) == ("failed", "infra_failure", False)
@@ -794,13 +797,247 @@ def test_a_wave_lost_to_process_death_is_closed_at_startup_and_a_new_wave_may_pa
         ("failed", False), ("reviewed", True)]
 
 
+@pytest.mark.parametrize("interrupt_at", ["collect", "start"])
+def test_an_interrupted_caller_keeps_the_checkout_its_seat_still_reads(tmp_path, monkeypatch, interrupt_at):
+    """The wave runs in the caller's thread. Interrupted once its seat is registered (while
+    collecting, or right as the seat's own thread starts), the caller leaves without joining;
+    the registered seat keeps the frozen checkout it reads and is sent exactly once."""
+    import threading
+
+    from ouroboros import review_wave
+
+    class Interrupted(BaseException):
+        pass
+
+    ctx, project = _foreign_project(tmp_path, monkeypatch)
+    (project / "app.py").write_text("VALUE = 2  # staged\n", encoding="utf-8")
+    shared.git(project, "add", "app.py")
+    sends, seen = [], []
+    registered, release, finished = threading.Event(), threading.Event(), threading.Event()
+    seam = shared.golden_physical_seam(sends)
+
+    def reading(self, request, slot, **kwargs):
+        try:
+            if slot.slot_id == "s1":
+                registered.set()
+                assert release.wait(10)
+                checkout = Path(request.session_root)
+                assert checkout != project
+                seen.append((checkout / "app.py").read_text(encoding="utf-8") if checkout.exists() else None)
+            return seam(self, request, slot, **kwargs)
+        finally:
+            if slot.slot_id == "s1":
+                finished.set()
+    monkeypatch.setattr(substrate.ReviewCoordinator, "_run_slot", reading)
+
+    if interrupt_at == "collect":
+        def collect(self, *args, **kwargs):
+            assert registered.wait(10)
+            raise Interrupted()
+        monkeypatch.setattr(review_wave.ReviewWave, "collect", collect)
+    else:
+        start = threading.Thread.start
+
+        def starting(thread):
+            start(thread)
+            if thread.name.startswith("ouroboros-review-") and thread.name.endswith("-s1"):
+                assert registered.wait(10)
+                raise Interrupted()  # the seat's thread runs; its caller is interrupted
+        monkeypatch.setattr(threading.Thread, "start", starting)
+    try:
+        with pytest.raises(Interrupted):
+            run_review_change(ctx, subject="index", goal="Bump", scope="app.py")
+        # Only the frozen checkout can now supply the staged bytes: the author moved on.
+        (project / "app.py").write_text("VALUE = 3  # later\n", encoding="utf-8")
+    finally:
+        release.set()
+        assert finished.wait(10)
+    assert seen == ["VALUE = 2  # staged\n"] and [send["slot_id"] for send in sends].count("s1") == 1
+
+
+def test_commit_gate_interruption_before_first_seat_keeps_frozen_reading_only(staged_body, tmp_path, monkeypatch):
+    """Interrupted after its stamp, frozen checkout and write-ahead roster but before the one paid dispatch,
+    the gate sends and pays nothing and unbinds its stamp and roster on the caller's own ctx in its finally.
+    The reserved round stays recorded: re-issuing the same call collects it and never sends a seat again."""
+    from ouroboros.review_state import load_state
+    from ouroboros.tools import review
+
+    class Interrupted(BaseException):
+        pass
+
+    set_review_pool(monkeypatch, shared.golden_pool())
+    monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "cyber_pro")
+    monkeypatch.setattr(git_mod, "get_runtime_mode", lambda: "cyber_pro")
+    project = Path(staged_body["repo"])
+    ctx = _receptive_author(ToolContext(repo_dir=project, drive_root=tmp_path / "gate-drive", task_id="task-gate"))
+    head = shared.git(project, "rev-parse", "HEAD")
+    checkouts = ctx.drive_root / "state" / CHECKOUT_SUBDIR
+    sends, bound = [], []
+    dispatch = review._dispatch_unified_review
+
+    def before_first_seat(*args):
+        bound.append((ctx._review_paid_stamp is not None, [path.name for path in checkouts.iterdir()]))
+        if len(bound) == 1:
+            raise Interrupted
+        return dispatch(*args)  # the re-issued call reaches the real dispatch, as a collection
+
+    monkeypatch.setattr(review, "_dispatch_unified_review", before_first_seat)
+    monkeypatch.setattr(substrate.ReviewCoordinator, "_run_slot", shared.golden_physical_seam(sends))
+    args = dict(goal=GOAL, scope=SCOPE, reviewers=["s1"], reason=REASON)
+    with pytest.raises(Interrupted):
+        git_mod._commit_reviewed(ctx, COMMIT_MESSAGE, **args)
+    assert bound[0][0] and bound[0][1], "stamped and frozen before the dispatch"
+    assert not sends and shared.git(project, "rev-parse", "HEAD") == head
+    assert (ctx._review_paid_stamp, ctx._review_reserved_roster) == (None, None)
+    assert not any(checkouts.iterdir()), "no seat registered, so the frozen checkout went with the caller"
+    assert not any(attempt.paid for attempt in load_state(ctx.drive_root).attempts)
+
+    [row] = load_state(ctx.drive_root).attempts[0].triad_raw_results
+    assert (row["slot_id"], row["late_result_pending"]) == ("s1", True), "its reserved roster stays recorded"
+
+    # Pre-dispatch is not proven by a typed cause, so the same call collects; it never sends again.
+    again = git_mod._commit_reviewed(ctx, COMMIT_MESSAGE, **args)
+    assert not sends and "no second dispatch" in again
+    assert not any(attempt.paid for attempt in load_state(ctx.drive_root).attempts)
+    assert shared.git(project, "rev-parse", "HEAD") == head
+
+
+@pytest.mark.parametrize("point", ["start", "wait"])
+def test_commit_gate_caller_leaving_a_started_review_run_leaves_it_its_own_call(point, staged_body, tmp_path,
+                                                                               monkeypatch):
+    """The gate's review run has started in its own thread but has not yet built its coordinator or
+    registered a seat when the caller is interrupted: in ``Thread.start`` once its target already runs,
+    or in its wait. The caller leaves without joining and unbinds its call; the next call on the same
+    ctx binds its own. The started run still sends its one seat on the operation id the gate reserved,
+    under the gate's stamp, from the frozen checkout, and never touches the next call's fields;
+    re-issuing the call collects that answer without a send and returns it to its author."""
+    import asyncio
+    import copy
+    import threading
+    from types import SimpleNamespace
+
+    from ouroboros import review_wave
+    from ouroboros.review_state import load_state
+
+    class Interrupted(BaseException):
+        pass
+
+    set_review_pool(monkeypatch, shared.golden_pool())
+    monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "cyber_pro")
+    monkeypatch.setattr(git_mod, "get_runtime_mode", lambda: "cyber_pro")
+    project = Path(staged_body["repo"])
+    note = project / "docs" / "new_note.md"
+    ctx = _receptive_author(ToolContext(repo_dir=project, drive_root=tmp_path / "gate-drive", task_id="task-gate"))
+    head, staged = shared.git(project, "rev-parse", "HEAD"), note.read_text(encoding="utf-8")
+    wanted = shared.git(project, "show", ":docs/new_note.md") + "\n"
+    stage = shared.git(project, "ls-files", "--stage")  # every path's mode and blob, the reviewed index
+    started, release = threading.Event(), threading.Event()
+    sends, seen, runs = [], [], []
+    seam, run_request = shared.golden_physical_seam(sends), substrate.run_review_request
+    submit = review_wave.start_observed
+
+    def held(*args, **kwargs):  # inside the started run: before its coordinator and its first seat
+        started.set()
+        assert release.wait(10)
+        return run_request(*args, **kwargs)
+
+    def reading(self, request, slot, **kwargs):
+        checkout = Path(request.session_root)
+        seen.append((checkout / "docs" / "new_note.md").read_text(encoding="utf-8") if checkout.exists() else None)
+        return seam(self, request, slot, **kwargs)
+
+    class Waited:  # the caller's wait on the run it started, interrupted once that run is running
+        def __init__(self, future):
+            self._future = future
+
+        def result(self, timeout=None):
+            assert started.wait(10)
+            raise Interrupted
+
+        def __getattr__(self, name):
+            return getattr(self._future, name)
+
+    class Raising(threading.Thread):  # the caller's start of its run, interrupted once that run is running
+        def start(self):
+            super().start()
+            assert started.wait(10)
+            raise Interrupted
+
+    def observed(fn, *args, **kwargs):
+        if fn is not asyncio.run or runs:  # only the first run's caller is interrupted
+            return submit(fn, *args, **kwargs)
+        runs.append(kwargs["done"])  # the handoff's own future, known before the handoff
+        if point == "wait":
+            return Waited(submit(fn, *args, **kwargs))
+        with monkeypatch.context() as local:
+            local.setattr(review_wave, "threading", SimpleNamespace(**{**vars(threading), "Thread": Raising}))
+            return submit(fn, *args, **kwargs)
+
+    monkeypatch.setattr(substrate, "run_review_request", held)
+    monkeypatch.setattr(substrate.ReviewCoordinator, "_run_slot", reading)
+    monkeypatch.setattr(review_wave, "start_observed", observed)
+    args = dict(goal=GOAL, scope=SCOPE, reviewers=["s1"], reason=REASON)
+    stamped = []
+    try:
+        with pytest.raises(Interrupted):
+            git_mod._commit_reviewed(ctx, COMMIT_MESSAGE, **args)
+        assert runs and not runs[0].done() and not sends and shared.git(project, "rev-parse", "HEAD") == head
+        assert shared.git(project, "ls-files", "--stage") == stage, "the caller left the index as reviewed"
+        [row] = load_state(ctx.drive_root).attempts[0].triad_raw_results
+        reserved = row["operation_id"]
+        assert reserved and row["late_result_pending"]
+        # The next call on this ctx binds its own stamp, roster and wave; the author moves the file on.
+        ctx._review_paid_stamp = lambda: stamped.append("next")
+        ctx._review_reserved_operations = {"multi_model_review": {"s1": "next-call-operation"}}
+        ctx._review_reserved_roster = {"multi_model_review": [{"slot_id": "s1", "operation_id": "next-call-operation"}]}
+        ctx._last_triad_raw_results = [{"seat_id": "next-wave"}]
+        nxt = {name: value for name, value in vars(ctx).items() if name.startswith(("_review", "_last_"))}
+        before = copy.deepcopy({name: value for name, value in nxt.items() if name != "_review_paid_stamp"})
+        note.write_text("a later working-tree version\n", encoding="utf-8")
+    finally:
+        release.set()
+        for future in runs:
+            future.result(timeout=10)
+    assert [(send["slot_id"], send["operation_id"]) for send in sends] == [("s1", reserved)]
+    assert seen == [wanted], "the started run read the frozen checkout, not the author's later file"
+    assert load_state(ctx.drive_root).attempts[0].paid, "the gate's own stamp marked its reserved attempt"
+    assert not stamped and all(getattr(ctx, name) is value for name, value in nxt.items())
+    assert before == copy.deepcopy({name: getattr(ctx, name) for name in before}), "the next call's fields stay its own"
+    assert shared.git(project, "ls-files", "--stage") == stage, "the ended run left the index as reviewed"
+
+    # The same call, re-issued, collects the late answer on its reserved operation and sends nothing.
+    ctx._review_paid_stamp = ctx._review_reserved_roster = None
+    ctx._review_reserved_operations, ctx._last_triad_raw_results = {}, []
+    note.write_text(staged, encoding="utf-8")
+    again = git_mod._commit_reviewed(ctx, COMMIT_MESSAGE, **args)
+    assert len(sends) == 1 and reserved in again and "late_settled" in again, again
+    assert shared.git(project, "rev-parse", "HEAD") == head, "the collected outcome goes to its author first"
+
+
+def test_a_collectors_copy_of_a_review_call_is_isolated_from_its_live_author(tmp_path):
+    """``collect_recorded_commit_actor`` copies its ctx before marking a live join or a continuation;
+    given the run's view of its caller, that copy stays apart from the author's own call."""
+    import copy
+
+    from ouroboros.review_wave import ReviewCallView
+
+    ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path / "drive", task_id="task-author")
+    ctx.task_attempt, ctx.task_metadata = 3, {"root_task_id": "task-author"}
+    view = ReviewCallView(ctx)
+    collector = copy.copy(view)
+    assert collector.task_attempt == 3 and collector.task_metadata == {"root_task_id": "task-author"}
+    collector._review_live_join_only = True
+    collector.task_attempt, collector.task_metadata = 1, {"root_task_id": "original-payer"}
+    assert not getattr(ctx, "_review_live_join_only", False), "the author's next exact recovery stays enabled"
+    assert (ctx.task_attempt, ctx.task_metadata) == (3, {"root_task_id": "task-author"})
+    assert view.task_attempt == 3, "the run's own view still reads its caller"
+
+
 def test_the_same_restart_keeps_a_tokened_pending_round_for_its_exact_rejoin(tmp_path, monkeypatch):
     """Control for the owner stamp: a round whose delegated seat holds a durable start
     token is NOT closed by the dead owner's reconciliation — the token is the recoverable
     fact — and the restarted process rejoins exactly it."""
     import os
-
-    from ouroboros.review_owner_custody import reconcile_review_custody_on_process_start
 
     ctx, project = _foreign_project(tmp_path, monkeypatch)
     (project / "app.py").write_text("VALUE = 2  # staged\n", encoding="utf-8")
@@ -815,8 +1052,7 @@ def test_the_same_restart_keeps_a_tokened_pending_round_for_its_exact_rejoin(tmp
     rows = _paid_rows(ctx.drive_root, project)
     assert rows[0].review_owner_pid == os.getpid() and rows[0].late_result_pending
 
-    _restart(monkeypatch, dead_pid=os.getpid())
-    assert reconcile_review_custody_on_process_start(ctx.drive_root)["reconciled"] == []
+    assert _restart(monkeypatch, ctx.drive_root, dead_pid=os.getpid())["reconciled"] == []
     rows = _paid_rows(ctx.drive_root, project)
     assert rows[0].late_result_pending and rows[0].review_record_id == first["record_id"]
 
@@ -1319,9 +1555,18 @@ def test_a_cyber_pro_commit_adviser_still_running_keeps_its_own_round_beside_the
         assert (adviser_root / "docs" / "new_note.md").read_text(encoding="utf-8") == staged_note, "the adviser's stays"
 
     if collect == "reference":  # its settled record is read back at $0; the operation stays in its own custody
+        repo = Path(staged_body["repo"])
+        # #4987: the handback keeps the hand-staged bytes, so the hand unstages them to read the record back
+        # without the paid gate; a plain mixed reset (the cherry-pick ran with --no-commit and left no sequencer state)
+        assert not (repo / ".git" / "CHERRY_PICK_HEAD").exists()
+        assert shared.git(repo, "write-tree") == staged_body["staged_tree_sha"], "the handback kept the staged tree"
+        shared.git(repo, "reset", "-q")
         read = git_mod._commit_reviewed(ctx, review_reference=returned_reference(first))
         assert '"aggregate": "NOT_PERFORMED"' in read and "no new reviewer was sent" in read and len(sends) == 3, read
         assert not receptive or adviser_root.is_dir(), "the read-back leaves the adviser's custody and checkout"
+        assert shared.git(repo, "write-tree") == shared.git(repo, "rev-parse", "HEAD^{tree}"), "the read staged nothing"
+        shared.git(repo, "add", "-A")
+        assert shared.git(repo, "write-tree") == staged_body["staged_tree_sha"]
     again = call(**ask)
     later = sends[3:]
     assert [send["slot_id"] for send in later] == ["t2"] and later[0]["reconcile_only"] is True, (again, later)

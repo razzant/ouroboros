@@ -87,7 +87,10 @@ def test_direct_lane_refusals_name_their_submission(tmp_path, monkeypatch):
     spares = isolate_lane_pool(monkeypatch, tmp_path, spares=2)  # one carrier per turn
     finals = []
     monkeypatch.setattr(workers, "send_with_budget", lambda *a, **k: finals.append((a, k)))
-    monkeypatch.setattr(state_mod, "budget_remaining", lambda _state, *, strict: 0)
+    from tests._usage_store_testing import fresh_tariff_reads
+
+    fresh_tariff_reads(monkeypatch)  # no catalog answers Main's tariff: unknown, so paid
+    monkeypatch.setattr("ouroboros.settings_setup_contract.resolve_total_budget_usd", lambda: 0.0)  # the live limit too
     monkeypatch.setattr(state_mod, "load_state", lambda: {})
     worker_chat_lane.handle_chat_direct(1, "hi", task_metadata={"client_message_id": "cm-1"})
     ref = {"chat_id": 1, "client_message_id": "cm-2", "ts": "2026-10-13T00:00:00+00:00", "text_sha256": "0" * 64}
@@ -103,10 +106,9 @@ def test_direct_lane_refusals_name_their_submission(tmp_path, monkeypatch):
         receipts = [row for row in frames if row.get("type") == "typing" and row.get("activity_id") == task_id]
         assert receipts
         assert all(row["client_message_id"] == client_id and row["chat_id"] == 1 for row in receipts)
-    # The carrier finds the budget exhausted before any model work: the turn's own terminal.
+    # The carrier finds the budget exhausted before any model work: the turn's own terminal, returned (never raised).
     for spare in spares:
-        with pytest.raises(Exception, match="budget_exhausted"):
-            carry(workers, spare, agent)
+        carry(workers, spare, agent)
     step = STEPS["raise_total_budget"]
     assert step.strip()
     for task_id in (first, second):
@@ -162,7 +164,7 @@ def test_review_rows_name_the_owner_submission(monkeypatch, reviewer):
     monkeypatch.setattr(queue, "load_state", lambda: {"owner_chat_id": 1})
     monkeypatch.setattr(queue, "persist_queue_snapshot", lambda **_k: None)
     queued = []
-    monkeypatch.setattr(queue, "enqueue_with_admission_receipt", lambda task: queued.append(task) or {**task})
+    monkeypatch.setattr(queue, "enqueue_with_admission_receipt", lambda task, **_kw: queued.append(task) or {**task})
     queue.queue_deep_self_review_task("owner:/review", force=True, chat_id=1, reviewer=reviewer,
                                       client_message_id="cm-review")
     (args, kwargs), = sent

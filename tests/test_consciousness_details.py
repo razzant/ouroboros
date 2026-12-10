@@ -35,6 +35,7 @@ def test_primary_endpoint_and_state_fallback_share_status(monkeypatch, tmp_path,
     clock._drive_root = tmp_path
     monkeypatch.setattr(clock, "status_snapshot", lambda: dict(snapshot))
     monkeypatch.setattr(server, "_consciousness", clock)
+    monkeypatch.setattr(server, "_supervisor_ready", SimpleNamespace(is_set=lambda: True))
     monkeypatch.setattr(state, "load_state", lambda: {"bg_consciousness_enabled": True})
     def wakes(root, places, *, live_wake_task_id, ids):
         assert live_wake_task_id == snapshot.get("live_wake_task_id", "")
@@ -107,31 +108,55 @@ def test_explained_outcomes_label_future_and_overdue_attempts(monkeypatch, outco
     assert result["status"] not in {"due", "sleeping"}
 
 
-@pytest.mark.parametrize("constructed", [False, True])
-@pytest.mark.parametrize("enabled,status,failed", [(None, "unknown", None), (False, "disabled", None),
-                                                   (True, "starting", None), (True, "stopped", "Supervisor init failed: boom")])
-def test_stored_control_and_unconstructed_clock_are_visible(monkeypatch, tmp_path, constructed, enabled, status, failed):
+@pytest.mark.parametrize(("outcome", "status", "head"), [
+    ("skipped:owner_chat_unknown", "owner_chat_unknown", "The owner chat could not be read"),
+    ("skipped:allowance_unknown", "allowance_unknown", "The usage ledger could not be read"),
+])
+def test_an_unread_skip_keeps_its_error_a_value_beside_the_template(monkeypatch, outcome, status, head):
+    monkeypatch.setattr(view, "time", SimpleNamespace(time=lambda: NOW))
+    monkeypatch.setattr(view, "_DISPLAY_ZONE", dt.timezone.utc)
+    why, at = "Teapot ledger offline", "2027-01-15T13:00:00Z"
+    clock = view._clock_of(at)
+    facts = {"last_wake_outcome": outcome, "last_error": why, "next_wake_at": at}
+    shown = view.describe_consciousness_state(facts, True)
+    assert (shown["status"], shown["detail"]) == (status, f"{head} ({why}); retry at {clock}.")
+    notice = shown["detail_notice"]
+    assert notice["template"] == f"{head} ({{reason}}); retry at {{time}}." and why not in notice["template"]
+    assert notice["values"] == {"reason": why, "time": clock}
+    bare = view.describe_consciousness_state({**facts, "last_error": ""}, True)
+    assert bare["detail"] == f"{head} (unknown error); retry at {clock}."
+    assert "reason" not in bare["detail_notice"]["values"]
+
+
+@pytest.mark.parametrize("phase", ["missing", "constructed", "ready", "failed"])
+@pytest.mark.parametrize("enabled", [None, False, True])
+def test_stored_control_and_unconstructed_clock_are_visible(monkeypatch, tmp_path, phase, enabled):
     import server
     from supervisor import state
 
+    ready = phase == "ready"
     clock = object.__new__(BackgroundConsciousness)
     clock._drive_root = tmp_path
-    monkeypatch.setattr(clock, "status_snapshot", lambda: {"enabled": not enabled})
-    monkeypatch.setattr(view, "place_views", lambda root: [])
-    monkeypatch.setattr(view, "recent_wakes", lambda root, places, **kw: [])
-    monkeypatch.setattr(server, "_consciousness", clock if constructed else None)
-    monkeypatch.setattr(server, "_supervisor_error", failed)
+    observations, history_reads = [], []
+    monkeypatch.setattr(clock, "status_snapshot", lambda: observations.append(1) or {"enabled": enabled is True})
+    monkeypatch.setattr(view, "wake_ids", lambda *args: history_reads.append(1) or [])
+    monkeypatch.setattr(view, "recent_wakes", lambda *args, **kw: [])
+    monkeypatch.setattr(server, "_consciousness", None if phase == "missing" else clock)
+    monkeypatch.setattr(server, "_supervisor_ready", SimpleNamespace(is_set=lambda: ready))
+    monkeypatch.setattr(server, "_supervisor_error", "init failed" if phase == "failed" else None)
     monkeypatch.setattr(state, "load_state", lambda: {} if enabled is None else {"bg_consciousness_enabled": enabled})
-    response = asyncio.run(api_consciousness(Request({"type": "http", "query_string": b"", "app": server.app.app})))
-    panel = json.loads(response.body)
-    fallback = server.app.app.state.describe_bg_consciousness_state(enabled)
-    assert panel["status"] == ("sleeping" if constructed and enabled else status)
-    assert panel["enabled"] is enabled
-    assert {key: panel[key] for key in fallback} == fallback
-    # Without a clock the owner reads why: Ouroboros is still starting, or its start failed and only a restart helps.
-    if not constructed and enabled is True:
-        assert panel["detail"] == ("Cannot wake: Ouroboros did not finish starting. Restart Ouroboros." if failed
-                                   else "Waits for Ouroboros to finish starting.")
+    request = Request({"type": "http", "query_string": b"", "app": server.app.app})
+    panel = json.loads(asyncio.run(api_consciousness(request)).body)
+    compact = server.app.app.state.describe_bg_consciousness_state(enabled)
+    on_status = {"missing": "starting", "constructed": "starting", "ready": "sleeping", "failed": "stopped"}
+    assert panel["status"] == ("unknown" if enabled is None else on_status[phase] if enabled else "disabled")
+    assert panel["enabled"] is (None if not ready and enabled is True else enabled)
+    assert {key: panel[key] for key in compact} == compact
+    assert observations == ([1, 1] if ready else []) and history_reads == ([1] if ready else [])
+    if not ready and enabled is True:
+        assert panel["saved_enabled"] is True and panel["position"] == view.SAVED_ON
+        assert panel["detail"] == ("Cannot wake: Ouroboros did not finish starting. Restart Ouroboros."
+                                   if phase == "failed" else "Waits for Ouroboros to finish starting.")
     assert "alarm clock" not in panel["detail"] and "supervisor" not in panel["detail"].lower()
 
 
@@ -150,6 +175,9 @@ def test_recent_wake_coverage_names_the_selection_cap_even_with_pruned_documents
     assert len(reads) == 1 and len(panel["recent_wakes"]) == bool(selected_count)
     expected = ("The latest 50 wakes" if selected_count == 50 else "Wakes") + " that reached a model call in the last 48 h"
     assert panel["recent_wakes_coverage"] == expected
+    notice = panel["recent_wakes_coverage_notice"]
+    assert notice["values"] == ({"count": "50"} if selected_count == 50 else {})
+    assert notice["template"].format(**notice["values"]) == expected
 
 
 @pytest.mark.parametrize("own,places", [(50, 0), (0, 50), (49, 1)])

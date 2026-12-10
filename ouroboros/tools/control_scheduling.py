@@ -24,7 +24,11 @@ from ouroboros.artifacts import attachment_manifest_projection, resolve_attachme
 from ouroboros.config import get_max_subagent_depth
 from ouroboros.consciousness_authority import consciousness_origin_metadata
 from ouroboros.depth_evidence import parse_task_depth
-from ouroboros.dialogue_provenance import presence_binding_authority_metadata
+from ouroboros.dialogue_provenance import (
+    PRESENCE_BINDING_AUTHORITY_KEY,
+    presence_binding_authority_metadata,
+    presence_caller_binding,
+)
 from ouroboros.contracts.task_contract import (
     build_task_contract,
     effective_acceptance_claims,
@@ -283,25 +287,38 @@ def _finalize_schedule_emission(ctx: ToolContext, emission: Dict[str, Any]) -> s
         if legacy_selection else ""
     )
     from ouroboros.helper_receipt import build, render
+    from ouroboros.memory_floor import story_tokens_held  # D07->D03 is lazy-only
+    from ouroboros.section_floor import kept_view
 
+    from ouroboros.tools.control_route_options import child_serving_note
+
+    ro_note = child_serving_note(configured)
+    plan = getattr(ctx, "context_fit_plan", None)
+    held = story_tokens_held(plan, getattr(ctx, "active_context_mode", None))
+    facts = _schedule_receipt_facts(emission, route_kind, selected_name, held=held, kept=kept_view(plan)[1] is not None)
     return (
         f"Subagent request queued {task_ids[0]}: {objective} "
         f"(subagent_id={selected_name}, route={route_kind}, {commitment})"
-        f"{worker_note}{pool_note}{legacy_note}\n{render(build(_schedule_receipt_facts(emission, route_kind, selected_name)))}"
+        f"{worker_note}{pool_note}{legacy_note}\n{render(build(facts))}"
         f"{_effort_request_note(configured, str(emission.get('requested_effort') or ''), getattr(ctx, 'task_metadata', None))}"
+        f"{ro_note}"
         f"{emission.get('held_note') or ''}"
         + "".join(f"\n{note}" for note in emission.get("knowledge_notes_feedback") or ())
     )
 
 
-def _schedule_receipt_facts(emission: Dict[str, Any], route_kind: str, selected_name: str) -> Dict[str, Any]:
+def _schedule_receipt_facts(emission: Dict[str, Any], route_kind: str, selected_name: str, *,
+                            held: Optional[int] = None, kept: bool = False) -> Dict[str, Any]:
     """What a scheduled child will receive, as the request and the copies retained before queueing state it
     (``helper_receipt``). The tool profile is the child's predicted AUTHORITY (v6.57.0, 1.6: a prober child hit
     workspace_blocked because neither side knew shell was off); it carries no lane, which is not resolved yet.
     A session leaf's access, folder and reading are decided at its first start, so they are said as requested.
     The write root is a SCHEDULE-TIME fact (the caller's, the host-minted shared coop tree or the parent
     workspace; a self_worktree or genesis root is provisioned at admission): withholding it forced every wave to
-    rediscover its own tree (the submarine waves' 'user_files path blocked' loop)."""
+    rediscover its own tree (the submarine waves' 'user_files path blocked' loop). ``held``: my story's tokens as
+    the view I hold now draws it (0 none, None unknown; ``memory_floor.story_tokens_held``), which the memory view's
+    line names beside the story the child starts with, as the level its intent carries says (``story_floor``);
+    ``kept``: the start in my view was kept from before a sleep, so that level is my memory's fit now."""
     from ouroboros.helper_receipt import REQUESTED
     from ouroboros.tool_access import predicted_subagent_profile, summarize_subagent_profile
 
@@ -344,7 +361,10 @@ def _schedule_receipt_facts(emission: Dict[str, Any], route_kind: str, selected_
             facts["access_lowering"] = (requested, row_access)
     if session and not write_surface:
         workspace = str(emission.get("workspace_root") or "").strip()
-        folderless = (emission.get("resource_intent") or {}).get("kind") == "explicit_none"
+        # Folderless as its start makes it (``folderless_scratch_dir``): a place's child has no scratch of its own
+        # whatever its intent says, so its selection stays outside and no lineage copy is promised.
+        folderless = ((emission.get("resource_intent") or {}).get("kind") == "explicit_none"
+                      and not emission.get("place_bound"))
         facts["folder"] = (f"workspace_root={workspace}, one directory" if workspace else
                            ("none, folderless " + ("selected files" if selected else "task/artifact lineage"))
                            if folderless else "inherited repository/folder")
@@ -354,8 +374,10 @@ def _schedule_receipt_facts(emission: Dict[str, Any], route_kind: str, selected_
                                 + (". Selected input_files replace automatic folderless lineage copies" if selected and folderless else ""))
     if emission.get("knowledge_notes") is not None:
         facts["knowledge_notes"] = {"named": emission["knowledge_notes"], "session": session}
+    contract = (emission.get("owner_task") or {}).get("task_contract") or {}
     facts["memory_view"] = {"view": emission.get("memory_view"), "role": "nanny" if session else "child",
-                            "session_leaf": session}
+                            "session_leaf": session, "held": held, "floor": bool(emission.get("story_floor")), "kept": kept,
+                            "declared": contract.get("input_sources") == "declared"}
     asked = [str(emission.get(key) or "") for key in ("objective", "expected_output", "context", "constraints")]
     facts["assignment"] = (f"{sum(map(len, asked))} chars given (objective, output, context, constraints)", REQUESTED)
     return facts
@@ -568,6 +590,28 @@ def _request_origin(ctx: ToolContext) -> Dict[str, Any]:
         _REQUEST_ORIGIN.clear()
         _REQUEST_ORIGIN.update(key=key, facts=facts)
     return dict(_REQUEST_ORIGIN["facts"])
+
+
+def _child_project(ctx: ToolContext, metadata: Dict[str, Any], current_task_id: str,
+                   status_drive_root: Path) -> tuple[str, str]:
+    """The room a child scheduled now belongs to, read before its drive and inputs are prepared.
+
+    A move binds the moved root alone, and a running worker keeps the room it started in
+    (``ctx.project_id``): the room the lineage's nearest binding names now wins, else that
+    scope. An unreadable or damaged binding refuses this call before anything is prepared."""
+    from ouroboros.project_admission import lineage_project
+
+    lineage = [current_task_id, *(metadata.get(key) for key in (
+        "original_task_id", "timeout_retry_from", "parent_task_id", "root_task_id"))]
+    try:
+        bound = lineage_project(status_drive_root, lineage)
+    except Exception as exc:  # the store's typed errors and a damaged row alike: not an unbound lineage
+        return "", _publish_scheduling_refusal(
+            ctx, "unavailable", "TOOL_ADMISSION_UNAVAILABLE",
+            f"⚠️ TOOL_ADMISSION_UNAVAILABLE: this task's Project could not be read ({type(exc).__name__}: {exc}). "
+            "The subagent was not scheduled; nothing was prepared for it.",
+            reason="project_routing_fence_lookup_failed")
+    return bound or str(getattr(ctx, "project_id", "") or "").strip(), ""
 
 
 def _prepare_child_drive(tid, status_drive_root, memory_mode, parent_project_id):
@@ -808,13 +852,27 @@ def _inherited_execution_allowance(ctx: ToolContext) -> Any:
     return explicit_execution_window_remaining(ctx)
 
 
-def _schedule_resource_intent(ctx: ToolContext, metadata: Dict[str, Any], workspace_root: str) -> Dict[str, Any]:
-    """Resolve the requested child's resource scope once, before its requested row is persisted."""
+def _schedule_resource_intent(ctx: ToolContext, metadata: Dict[str, Any], workspace_root: str,
+                              parent_workspace: Optional[dict] = None, project_id: str = "") -> Dict[str, Any]:
+    """Resolve the requested child's resource scope once, before its requested row is persisted. A folder given is
+    the child's own choice; a real folderless scratch (``folderless_scratch_dir``, which a place's own work never
+    has) makes the child folderless. Otherwise work acting for a place (its turn, root, follow-up or helper;
+    ``presence_caller_binding``) writes no intent of its own beyond an explicit one it carries (a folder, none or
+    the system repository): its child keeps the place's binding, capabilities and default, never an inherited room
+    default or a system repository nothing chose, wherever its parent's room has moved. For other work an inherited
+    room default names the child's own room (``project_id``, ``_child_project``) or none; a child inheriting the
+    folder of a parent at work in the system repository by default (``capture_parent_workspace``) keeps it by name,
+    since a move of its room since admits the child there, whose own default would be its scratch."""
     if workspace_root:
         return {"kind": "explicit_resource", "root": workspace_root}
     if folderless_scratch_dir(ctx) is not None:
         return {"kind": "explicit_none"}
-    return dict(metadata.get("resource_intent") or {})
+    inherited = dict(metadata.get("resource_intent") or {})
+    if presence_caller_binding(ctx) is not None:  # an explicit choice it carries, of any kind but a room default
+        return inherited if inherited.get("kind") in {"explicit_resource", "explicit_none", "system_repo"} else {}
+    if inherited.get("kind") == "room_default" and inherited.get("project_id") != project_id:
+        inherited = {"kind": "room_default", "project_id": project_id} if project_id else {}
+    return inherited or ({"kind": "system_repo"} if (parent_workspace or {}).get("source") == "system_repo" else {})
 
 
 def _route_refusal(fields: Dict[str, Any], route: Dict[str, Any]) -> tuple[str, str]:
@@ -840,6 +898,40 @@ def _route_refusal(fields: Dict[str, Any], route: Dict[str, Any]) -> tuple[str, 
             ",".join(code for code, _problem in found if code))
 
 
+def _apply_route_checks(ctx: ToolContext, fields: Dict[str, Any], configured_subagent: Dict[str, Any]):
+    """Check route compatibility and optional ``route_options``; returns ``(route, configured, refusal, reason)``."""
+    route = configured_subagent.get("route") if isinstance(configured_subagent.get("route"), dict) else {}
+    route_refusal, route_reason = _route_refusal(fields, route)
+    if route_refusal:
+        return route, configured_subagent, route_refusal, route_reason
+    if "route_options" in fields:
+        from ouroboros.tools.control_route_options import attach_subagent_route_options
+
+        configured_subagent, ro_err = attach_subagent_route_options(ctx, fields, route, configured_subagent)
+        if ro_err:
+            return route, configured_subagent, ro_err, "invalid_route_options"
+    return route, configured_subagent, "", ""
+
+
+def _story_floor_intent(ctx: ToolContext, fields: Dict[str, Any], *, session: bool) -> Dict[str, Any]:
+    """``{"story_floor": …}``: the level I hold my story at now, the start of a default API child (owner, 6 Dec
+    2026; ``memory_floor.story_floor_of``), decided here alone: the schedule receipt reads what this carried. Nothing for
+    a session row's nanny (its view holds no story), a declared child (no story) or a ``memory_view`` the view takes
+    that names the story (true starts it whole, false leaves it out), nor where I hold my story whole: that child's own
+    start fits it, as before. A ``memory_view`` the view refuses leaves the child its role default (``view_spec_for_task``),
+    whose story starts at my level as a default child's does."""
+    from ouroboros.memory_view import _explicit_problem  # D07->D03 is lazy-only
+
+    view = fields.get("memory_view")
+    named = isinstance(view, dict) and "story" in view and not _explicit_problem(view)  # my own choice of its story
+    if session or named or fields.get("input_sources") == "declared":
+        return {}
+    from ouroboros.memory_floor import story_floor_of  # D07->D03 is lazy-only
+
+    floor = story_floor_of(getattr(ctx, "context_fit_plan", None), getattr(ctx, "active_context_mode", None))
+    return {"story_floor": floor} if floor else {}
+
+
 def _schedule_task(ctx: ToolContext, internal: Dict[str, Any] | None = None, /, **params: Any) -> str:
     allowed_params = schedule_subagent_param_names() | HIDDEN_LEGACY_SCHEDULE_PARAMS
     unsupported = sorted(str(key) for key in params if key not in allowed_params)
@@ -862,12 +954,10 @@ def _schedule_task(ctx: ToolContext, internal: Dict[str, Any] | None = None, /, 
     if execution_left is not None and execution_left <= 0:
         return _publish_scheduling_refusal(ctx, "error", "TOOL_ERROR", _EXECUTION_SPENT, reason="task_lifetime_exhausted")
     try:
-        from ouroboros.supervisor_route import capture_cognitive_route
+        from ouroboros.supervisor_route import capture_cognitive_route, work_effort, work_tier
 
         _require_room_subagents()
         settings = runtime_subagent_settings(settings_reader=_ctl().load_settings)
-        from ouroboros.supervisor_route import work_tier
-
         configured_subagent, legacy_selection = select_subagent_snapshot(
             settings, work_tier=work_tier(ctx, settings),
             subagent_id=str(params.get("subagent_id") or ""), access=params.get("access"),
@@ -884,10 +974,11 @@ def _schedule_task(ctx: ToolContext, internal: Dict[str, Any] | None = None, /, 
             return _computer_schedule_refusal(ctx, exc)
         parent_cognitive_route = capture_cognitive_route(
             ctx, configured_subagent, settings, **({"supervisor": params["supervisor"]} if "supervisor" in params else {}))
+        if level := work_effort(ctx):  # an Auto leaf's start at dispatch, whichever supervisor cognition it gets
+            configured_subagent = {**configured_subagent, "work_effort": level}
     except SubagentSelectionError as exc:
         return _publish_scheduling_refusal(ctx, "error", "TOOL_ARG_ERROR", f"⚠️ {exc.code}: {exc.detail}", reason=exc.code)
-    route = configured_subagent.get("route") if isinstance(configured_subagent.get("route"), dict) else {}
-    route_refusal, route_reason = _route_refusal(fields, route)
+    route, configured_subagent, route_refusal, route_reason = _apply_route_checks(ctx, fields, configured_subagent)
     if route_refusal:
         return _publish_scheduling_refusal(ctx, "error", "TOOL_ARG_ERROR", route_refusal, reason=route_reason)
     requested_model_lane = "auto"  # bounded historical projection only
@@ -916,7 +1007,8 @@ def _schedule_task(ctx: ToolContext, internal: Dict[str, Any] | None = None, /, 
     # Only the root authors this fact; a legacy child's local fallback is not it.
     root_cost_ceiling_usd = (getattr(getattr(ctx, "_cost_ceiling", None), "ceiling_usd", None)
                             if root_task_id_seed == current_task_id else metadata.get("root_cost_ceiling_usd"))
-    if refusal := schedule_delegation_refusal(parent_contract, status_drive_root, parent_task_id):
+    parent_project_id, refusal = _child_project(ctx, metadata, current_task_id, status_drive_root)
+    if refusal or (refusal := schedule_delegation_refusal(parent_contract, status_drive_root, parent_task_id)):
         return refusal
     workspace_root, workspace_mode, parent_workspace, folder_error = _child_workspace(ctx, metadata, params)
     if folder_error:
@@ -928,7 +1020,6 @@ def _schedule_task(ctx: ToolContext, internal: Dict[str, Any] | None = None, /, 
     except ValueError as exc:
         return _computer_schedule_refusal(ctx, exc)
     tid = new_task_id()
-    parent_project_id = str(getattr(ctx, "project_id", "") or "").strip()
     requested_surface = str(params.get("write_surface") or "").strip().lower()
     # The explicit read-only alias selects the same authority as omission.
     if requested_surface == "read_only":
@@ -947,7 +1038,7 @@ def _schedule_task(ctx: ToolContext, internal: Dict[str, Any] | None = None, /, 
                 "⚠️ PRESENCE_DELEGATION_BLOCKED: mutative delegation requires an exact "
                 "selected write root for this surface in the inherited capability ceiling."
             )
-    resource_intent = _schedule_resource_intent(ctx, metadata, workspace_root)
+    resource_intent = _schedule_resource_intent(ctx, metadata, workspace_root, parent_workspace, parent_project_id)
     named = (fields, (tid, status_drive_root, resource_intent), requested_executor == "harness")
     effective_write_root, caller_profile, task_constraint = _child_constraint(
         ctx, params, requested_surface, (workspace_root, workspace_mode), metadata, named)
@@ -1032,6 +1123,7 @@ def _schedule_task(ctx: ToolContext, internal: Dict[str, Any] | None = None, /, 
         **{key: fields[key] for key in ("directory_strategy", "scope_paths", "delegated_mode", "workspace",
                                         "attachment_paths", "attachment_import", "document_import_intent",
                                         "prepared_input_files", "memory_view", "knowledge_notes") if key in fields},
+        **_story_floor_intent(ctx, fields, session=requested_executor == "harness"),
         **({ORIGINAL_INPUTS_FACT: True} if fields.get("prepared_input_files") else {}),
         "resource_intent": resource_intent,
     }
@@ -1118,8 +1210,8 @@ def _schedule_task(ctx: ToolContext, internal: Dict[str, Any] | None = None, /, 
         return _publish_scheduling_refusal(ctx, "error", "TOOL_ERROR", f"⚠️ SUBTASK_STATUS_ERROR: failed to persist requested status for {tid}; subagent was not scheduled.")
 
     return _finalize_schedule_emission(ctx, {
+        **intent_fields,  # as the child carries them, the level of my story among them: what the receipt reads
         "task_ids": [tid],
-        "requested_model_lane": requested_model_lane,
         "objective": objective,
         "role": role,
         "depth": new_depth,
@@ -1128,14 +1220,12 @@ def _schedule_task(ctx: ToolContext, internal: Dict[str, Any] | None = None, /, 
         "emitted_modes": [_emit_control_event(ctx, evt)],
         "write_surface": requested_surface,
         **{"workspace_root": workspace_root, "workspace_mode": workspace_mode,
-           "resource_intent": evt["resource_intent"]},
-        "configured_subagent": configured_subagent, "parent_cognitive_route": parent_cognitive_route,
+           "place_bound": PRESENCE_BINDING_AUTHORITY_KEY in evt},
         "legacy_selection": legacy_selection,
         "requested_access": params.get("access"),
-        "requested_effort": fields["requested_effort"], "input_files": fields.get("prepared_input_files"), "held_note": held_note,
-        "memory_view": fields.get("memory_view"), "owner_task": {**owner_origin, "task_contract": child_contract},
-        **{key: fields.get(key) for key in ("knowledge_notes", "knowledge_notes_feedback")},
-        "delegated_mode": fields.get("delegated_mode"),
+        "input_files": fields.get("prepared_input_files"), "held_note": held_note,
+        "owner_task": {**owner_origin, "task_contract": child_contract},
+        "knowledge_notes_feedback": fields.get("knowledge_notes_feedback"),
         **{"expected_output": expected_output, "context": context, "constraints": constraints},
         "write_root": (task_constraint.get("write_root") or "", "caller" if str(params.get("write_root") or "").strip()
                        else "host-minted coop tree" if str(effective_write_root or "").strip() else "parent workspace"),

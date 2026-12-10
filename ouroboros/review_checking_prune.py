@@ -27,7 +27,9 @@ write, the attempts that custody still holds whose seats are proven closed (#271
 of an old writer is released by its own proof, never by age. Its owner is the task its ``checkout.json`` names;
 a checkout made before the marker is owned only through a recorded round of that state, and goes
 only once older than the retention period. Targeted ``git worktree remove`` retires only this
-checkout's registration. A rejoin rebuilds a retired checkout at its frozen tree. Before every POST of a read-only
+checkout's registration. One whose marker still says ``preparing`` and that has no ``.git`` stays whatever
+its task (``preparation_unconfirmed``): Git shows nothing that could prove its writer ended. A rejoin rebuilds
+a retired checkout at its frozen tree. Before every POST of a read-only
 seat's explicit continuation (``review_subject.restore_released_subject``) its checkout is put back under the
 custody locks of its marker's task and the deciding task, the locks this removal takes (``owner_keep.gate``), with a
 marker naming the deciding task (a live Continue successor holds it as ``task_live``); a removal re-reads the
@@ -75,7 +77,7 @@ def seat_scratch_released(data_root: Any, key: str) -> bool:
 
 def seat_capture_owed(data_root: Any, row: Any) -> bool:
     """Whether the seat copy a custody ``row`` ran in (``execution_root``) still waits for its capture receipt: until
-    one stands, a remote run's host copy keeps what that capture brings home (``remote_workspace.copy_hold``). A run in
+    one stands, a remote run's host copy keeps what that capture brings home (``remote_retirement.copy_hold``). A run in
     no seat copy owes nothing here; an unreadable marker or receipt is owed (a host copy goes only on a receipt)."""
     root = str(getattr(row, "execution_root", "") or "")
     try:
@@ -230,6 +232,8 @@ def _checkout_hold(data_root: Any, entry: pathlib.Path, *, rounds: tuple, source
         return "marker_unreadable"
     task_id = str(marker.get("task_id") or "") if marker is not None else owners.get(entry.name, "")
     repo = unindexed(entry, "repo").resolve(strict=False)
+    if marker is not None and marker.get("preparing") and not (repo / ".git").is_file():
+        return "preparation_unconfirmed"  # its writer may still run, and no .git lets Git show or end it (#2602)
     if not task_id:
         return "owner_unknown"
     if is_kept(data_root, task_id):
@@ -304,9 +308,10 @@ def _remove_unless_kept(data_root: Any, entry: pathlib.Path, rounds: tuple, judg
 
 
 def _remove_checkout(entry: pathlib.Path) -> str:
-    """Remove this checkout after Git unregisters it or its registration is already gone."""
+    """Remove this checkout after Git unregisters it or its registration is already gone. One with no ``.git`` whose
+    marker does not say its preparation ended stays: Git shows nothing that could prove its writer ended."""
     from ouroboros.subagent_worktrees import _force_rmtree
-    from ouroboros.tools.review_subject import _git_bytes
+    from ouroboros.tools.review_subject import _git_bytes, _preparation_left
 
     repo, common = unindexed(entry, "repo"), None
     if (repo / ".git").is_file():
@@ -318,8 +323,18 @@ def _remove_checkout(entry: pathlib.Path) -> str:
                 return f"{entry.name}: Git common directory unavailable: {err.strip()}"
         else:
             rc, _out, err = _git_bytes(common, ["--git-dir", str(common), "worktree", "remove", "--force", str(repo)])
+            err_text = err.decode("utf-8", "replace") if isinstance(err, (bytes, bytearray)) else str(err)
+            from ouroboros.workspace_residual import is_initializing_worktree_lock
+            # An add Git never finished is forced out, unless the marker says a preparation may still be writing.
+            if rc and is_initializing_worktree_lock(repo, err_text) and not _preparation_left(entry):
+                rc, _out, err = _git_bytes(common, ["--git-dir", str(common), "worktree", "remove", "--force", "--force", str(repo)])
+                if rc:
+                    _git_bytes(common, ["--git-dir", str(common), "worktree", "unlock", str(repo)])
+                    rc, _out, err = _git_bytes(common, ["--git-dir", str(common), "worktree", "remove", "--force", "--force", str(repo)])
             if rc:
                 return f"{entry.name}: Git worktree removal failed: {err.strip()}"
+    elif left := _preparation_left(entry):
+        return f"{entry.name}: no .git, and {left}"
     _force_rmtree(entry)
     if entry.exists() or entry.is_symlink():
         return f"{entry.name}: the checkout survived its removal"
@@ -570,10 +585,15 @@ def prune_review_checkouts(data_root: Any, live_task_ids: Any, *, views_since: O
                 holds.note("run_open" if over is False else "task_live", home.name)
                 return True
             receipt = _receipt(data_root, task_id, operation) if operation else {}
+            # A local Git seat's own residual capture is the fallback; a remote seat's work exists only on its host,
+            # and one whose frozen tree is not recorded keeps its copy: a capture against the parent would take the
+            # author's staged candidate for the reviewer's work.
+            basis = marker.get("source") or {}
+            local_git = basis.get("kind") == "git_tree" and bool(basis.get("tree")) and not marker.get("remote")
             if (over or receipt.get("status") == "capture_failed") and operation and receipt.get("status") not in _RECEIPTED:
-                _capture_locked(data_root, task_id, operation)  # the run ended unobserved
+                _capture_locked(data_root, task_id, operation, release=False)  # the run ended unobserved
                 receipt = _receipt(data_root, task_id, operation)  # only a durable receipt counts
-                if not receipt:  # nothing was saved (a full volume): the copy waits for a later pass
+                if not receipt and not (over and local_git):  # nothing was saved (a full volume): a later pass
                     report["capture_failed"] += 1
                     holds.note("capture_failed", home.name)
                     return True
@@ -585,7 +605,36 @@ def prune_review_checkouts(data_root: Any, live_task_ids: Any, *, views_since: O
                         return True
                     receipt = _release_area(area, receipt, marker.get("git"))
                     if not receipt.get("cleanup_error"):
+                        from ouroboros.review_checking import _clear_kept_summary
+
+                        receipt = _clear_kept_summary(data_root, receipt)
                         scratch(home, task_id)  # the seat's scratch goes with its copy (#2706, #2707)
+                if receipt.get("cleanup_error"):
+                    report["errors"].append(receipt["cleanup_error"])
+                    holds.note("removal_failed", home.name)
+                    return True
+                report["released"] += 1
+                return False
+            if over and local_git and receipt.get("status") not in _RECEIPTED:
+                if _last_use(area) >= cutoff:
+                    report["kept"] += 1
+                    holds.note("younger_than_retention", home.name)
+                    return True
+                with gate(data_root, task_id, timeout_sec=0) as held:
+                    if held:
+                        report["kept"] += 1
+                        holds.note(held, home.name)
+                        return True
+                    from ouroboros.workspace_residual_seat import prepare_review_seat_release
+
+                    auto = prepare_review_seat_release(pathlib.Path(data_root), task_id, area, home, marker=marker)
+                    if not auto.get("ok"):
+                        report["kept"] += 1
+                        holds.note(str(auto.get("reason") or "capture_unproven"), home.name)
+                        return True
+                    receipt = _release_area(area, auto["receipt"], marker.get("git"))
+                    if not receipt.get("cleanup_error"):
+                        scratch(home, task_id)
                 if receipt.get("cleanup_error"):
                     report["errors"].append(receipt["cleanup_error"])
                     holds.note("removal_failed", home.name)

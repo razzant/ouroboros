@@ -645,7 +645,7 @@ WORK_LIVES = {
                  _ON_A + r" entered_model@opus( append@opus)+ returned_to_model@a( append@a)*",
                  {"entered_model": CX, "returned_to_model": OPUS}, 0),
     # The account that takes over admits less than the request holds: the view narrows, to the room line.
-    # Calibrated for the standing 46-tool schema envelope (~28.5k tokens lighter than full catalog).
+    # Calibrated for the standing 49-tool (52 with sessions) schema envelope.
     "a_real_outage": (Life(places=(_A, Place("b", CX, "account-b", window=165_000)), fallbacks=("b",),
                            reads=(8_000,) * 4, acts=((2, ("lost",)),)),
                       r"first_request@a system_changed@b( append@b)*", {}, 0),

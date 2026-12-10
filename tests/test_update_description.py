@@ -325,7 +325,7 @@ def door(tmp_path, monkeypatch):
     monkeypatch.setattr(queue, "RUNNING", {})
     monkeypatch.setattr(queue, "QUEUE_SEQ_COUNTER_REF", {"value": 0})
     state.update_state(lambda live: live.update(owner_chat_id=1))
-    monkeypatch.setattr(state, "TOTAL_BUDGET_LIMIT", 0.0)
+    monkeypatch.setenv("TOTAL_BUDGET", "0")  # no global limit
     monkeypatch.setattr(queue, "persist_queue_snapshot", lambda reason="": None)
     pool = {"available": True, "disabled_reason": ""}
     monkeypatch.setattr("supervisor.workers._worker_pool_execution_state", lambda: dict(pool))
@@ -582,6 +582,31 @@ def test_a_refused_admission_and_a_range_nobody_offered_record_nothing(door):
     stranger = _request(door, target=NEWER)
     assert stranger.status_code == 409 and stranger.json()["legal_ranges"] == [_key()] and door.pending == []
     assert _request(door, mode="publish").status_code == 400 and door.frames == []
+
+
+def test_an_unconfirmed_admission_keeps_its_request_and_its_outcome_is_unknown(door, monkeypatch):
+    """#2799: an admission neither confirmed nor refused is no refusal: the request keeps its task id, range and
+    revision, and the answer is the page's unknown-status 503 for that task (its reason and task id) marked as this
+    press's own (``admission_outcome: unconfirmed``, which a second press refused over an earlier unknown never has),
+    so the page keeps that id and shows these words: nothing refused, and no advice to ask again. Its ordinary mark
+    goes with the admission, never after."""
+    from supervisor import queue
+
+    _offer(door.root)
+    asked = []
+    monkeypatch.setattr(queue, "enqueue_with_admission_receipt", lambda task, **kw: asked.append((task, kw)) or {
+        **task, "_admission_uncertain": "its removal from the saved queue was not confirmed"})
+    answer = _request(door)
+    [(task, kwargs)] = asked
+    assert kwargs.get("mark") == "update_description_requested"
+    body = answer.json()
+    assert answer.status_code == 503 and body == {"error": body["error"], "reason": "task_status_unknown",
+                                                  "task_id": task["id"], "task_status": "unknown",
+                                                  "admission_outcome": "unconfirmed"}
+    assert task["id"] in body["error"] and "nothing" not in body["error"] and "again" not in body["error"]
+    request = json.loads(ul.record_path(door.root).read_text())["request"]
+    assert (request["task_id"], request["key"], request["revision_at_request"]) == (task["id"], _key(), 0)
+    assert door.frames == []
 
 
 def test_a_failed_request_keeps_the_saved_text_and_nothing_repeats(door, tmp_path):
@@ -957,9 +982,18 @@ def test_missing_receipt_checks_the_admitted_queue_row_before_allowing_another_w
     with monkeypatch.context() as failure:
         failure.setattr(task_admission, "write_task_result", unavailable)
         failure.setattr(task_admission, "load_task_result", unavailable)
-        handle = _request(door).json()["task_id"]
-    assert ul.project_letter_for_panel(status, drive_root=door.root)["request"]["status"] == "scheduled"
-    assert _describe(door).json()["task_id"] == handle and len(door.pending) == 1
+        unconfirmed = _request(door)
+    handle = unconfirmed.json()["task_id"]  # this press's own writer, neither accepted nor refused: its id is kept
+    assert unconfirmed.status_code == 503 and unconfirmed.json()["admission_outcome"] == "unconfirmed"
+    assert unconfirmed.json()["reason"] == "task_status_unknown"
+    # A queued row without its receipt reads unknown, never scheduled by its presence alone; GET and the next press
+    # keep its id, and the next press is refused over it without a new task.
+    view = ul.project_letter_for_panel(status, drive_root=door.root)["request"]
+    assert (view["task_id"], view["status"]) == (handle, "unknown")
+    assert door.client.get("/api/update/status").json()["letter"]["request"]["status"] == "unknown"
+    refused = _describe(door)
+    assert refused.status_code == 503 and refused.json()["reason"] == "task_status_unknown"
+    assert refused.json()["task_id"] == handle and "admission_outcome" not in refused.json() and len(door.pending) == 1
     queue.RUNNING[handle] = {"task": door.pending.pop()}
     assert _request(door).json()["task_status"] == "running" and not door.pending
     del queue.RUNNING[handle]
@@ -967,6 +1001,89 @@ def test_missing_receipt_checks_the_admitted_queue_row_before_allowing_another_w
         failure.setattr(queue, "owns_live_queue", lambda root: False)
         assert _request(door).json()["reason"] == "task_status_unknown"
     assert ul.project_letter_for_panel(status, drive_root=door.root)["request"]["status"] == "missing"
+    assert _request(door).json()["status"] == "queued" and len(door.pending) == 1
+
+
+def test_a_control_s_pending_seed_of_the_writer_reads_unknown_and_keeps_its_id(door, monkeypatch):
+    """#2799: a control's ``pending`` seed of the writer (made while its durable admission still wrote) is never its
+    receipt: GET reads that writer's id as unknown, never ``scheduled``, and the next press is refused over it with
+    that id kept and no new task."""
+    from ouroboros.task_results import write_task_result
+
+    original = {"task_id": "seeded", "key": _key(), "mode": "write"}
+    _offer(door.root, request=original)
+    _checked(monkeypatch)
+    write_task_result(door.root, "seeded", "scheduled", chat_id=1, host_admission={"token": "t", "status": "pending"})
+    projected = door.client.get("/api/update/status").json()["letter"]["request"]
+    assert (projected["task_id"], projected["status"]) == ("seeded", "unknown")
+    response = _describe(door)
+    assert response.status_code == 503 and response.json()["reason"] == "task_status_unknown"
+    assert response.json()["task_id"] == "seeded" and "admission_outcome" not in response.json() and not door.pending
+    assert ul.read_record(door.root)["request"] == original
+
+
+def test_a_writer_row_still_held_for_its_receipt_reads_unknown_until_that_hold_ends(door, monkeypatch):
+    """#2799: the writer's scheduled card can carry its admission's own accepted receipt while this queue still holds
+    the writer's row for that receipt (read back unknown, or held past a returning stop's list): GET reads that id as
+    unknown, never scheduled, and the next press is refused over it with that id kept and no new task. Once the hold
+    ends the same card reads scheduled and the press finds that writer at work."""
+    from ouroboros.task_results import write_task_result
+    from supervisor import queue
+    from supervisor.task_admission import ADMISSION_RECEIPT_HOLD
+
+    original = {"task_id": "held", "key": _key(), "mode": "write"}
+    _offer(door.root, request=original)
+    status = _checked(monkeypatch)
+    write_task_result(door.root, "held", "scheduled", chat_id=1, host_admission={"token": "t", "status": "accepted"})
+    row = {"id": "held", "type": "task", "chat_id": 1, "text": "describe", ADMISSION_RECEIPT_HOLD: "t"}
+    door.pending.append(row)
+    projected = door.client.get("/api/update/status").json()["letter"]["request"]
+    assert (projected["task_id"], projected["status"]) == ("held", "unknown")
+    response = _describe(door)
+    assert response.status_code == 503 and response.json()["reason"] == "task_status_unknown"
+    assert response.json()["task_id"] == "held" and door.pending == [row]
+    with queue._queue_lock:
+        row.pop(ADMISSION_RECEIPT_HOLD)  # its own receipt read accepted (``queue.release_read_receipts``)
+    assert ul.project_letter_for_panel(status, drive_root=door.root)["request"]["status"] == "scheduled"
+    assert _describe(door).json()["status"] == "writing" and door.pending == [row]
+    assert ul.read_record(door.root)["request"] == original
+
+
+@pytest.mark.parametrize("custody", ["withdrawing", "stop_intent", "intents_unreadable", "card_meanwhile"])
+def test_a_cardless_writer_out_of_the_queue_is_missing_only_once_nothing_decides_it(door, monkeypatch, custody):
+    """#2799: a writer id in no queue row and without a card is ``missing`` only once nothing still decides it: not
+    while its admission's withdrawal is being saved (``queue.WITHDRAWING``), nor while a Stop that took its row holds
+    its active intent (claimed before that removal, settled only after its terminal card) or that projection cannot be
+    read; a card that landed before an intent's settlement is read after the intent. Each reads unknown and refuses the
+    press with that id kept; once settled, the writer reads as it is and a later explicit request is admitted."""
+    from ouroboros import cancel_intents
+    from supervisor import queue
+
+    original = {"task_id": "gone", "key": _key(), "mode": "write"}
+    _offer(door.root, request=original)
+    status = _checked(monkeypatch)
+    real = cancel_intents.active_intents
+
+    def intents(root, **kwargs):  # what a Stop of the writer's row leaves for the next strict read
+        if custody == "intents_unreadable" and kwargs.get("strict"):
+            raise OSError("cancel-intent projection unreadable")
+        if custody == "card_meanwhile":  # the Stop wrote its terminal card, then settled, just before this read
+            _finish(door.root, "gone", "cancelled")
+        found = real(root, **kwargs)
+        return {**found, "gone": {"state": "claimed"}} if custody == "stop_intent" else found
+
+    with monkeypatch.context() as deciding:
+        if custody == "withdrawing":
+            deciding.setitem(queue.WITHDRAWING, "gone", "its-admission")
+        else:
+            deciding.setattr(cancel_intents, "active_intents", intents)
+        assert ul.project_letter_for_panel(status, drive_root=door.root)["request"]["status"] == "unknown"
+        if custody != "card_meanwhile":  # its card stays absent: the press is refused over the same id
+            refused = _describe(door)
+            assert refused.status_code == 503 and refused.json()["reason"] == "task_status_unknown"
+            assert refused.json()["task_id"] == "gone" and not door.pending
+    expected = "cancelled" if custody == "card_meanwhile" else "missing"
+    assert ul.project_letter_for_panel(status, drive_root=door.root)["request"]["status"] == expected
     assert _request(door).json()["status"] == "queued" and len(door.pending) == 1
 
 

@@ -19,12 +19,15 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests._tool_result_delivery_shared import read_ceiling as _ceiling
+
 from ouroboros import artifacts, config
 from ouroboros.loop_tool_execution import StatefulToolExecutor, handle_tool_calls, process_tool_results
 from ouroboros.tool_result_delivery import FULL_SOURCE_MARKER, FULL_SOURCE_UNAVAILABLE, RESULT_VIEW_MARKER
 from ouroboros.tools import browser
 from ouroboros.tools.registry import ToolContext, ToolRegistry
 from tests._browser_fakes import close_generations
+from tests._safety_fixtures import disable_safety
 from tests._tool_result_delivery_shared import measured_fit
 
 HEAD, MIDDLE, TAIL = "HEAD_MARKER_41d2", "MIDDLE_MARKER_7f3a", "TAIL_MARKER_9c1d"
@@ -243,6 +246,7 @@ def test_browse_page_output_is_whole_and_its_middle_and_tail_are_readable(tmp_pa
 
 
 def test_browser_evaluate_output_is_whole_and_retained(tmp_path, monkeypatch, _browser_ctx_closing):
+    disable_safety(monkeypatch)  # the handler itself, outside a call Safety reads
     ctx = _browser_ctx_closing
     text = _large(25_000)
     _bind_page(monkeypatch, _LargePage(evaluated=text))
@@ -321,8 +325,10 @@ def test_a_cut_check_output_is_readable_whole_from_the_same_run(registry, tmp_pa
     # matcher, or zero with a failing one. The handled FAIL is a completed call, not a tool error.
     assert errors == 0 and "FAIL: exit=%d" % code in content
     assert (receipt["status"], receipt["returncode"], receipt["matched"]) == ("fail", code, matched)
-    view = content.split("Host-attested receipt recorded.\n\n", 1)[1]  # the header repeats `expected`, the output does not
-    assert receipt["summary"].count("…[truncated") == 1 and TAIL_LINE not in receipt["summary"] and TAIL_LINE not in view.split("\nFull masked output")[0]
+    view = content.split("Receipt recorded.\n\n", 1)[1]  # the header repeats `expected`, the output does not
+    # Head+tail view keeps the start and tail failure summary visible while cutting the middle and retaining whole bytes.
+    inline_view = view.split("\nFull masked output")[0]
+    assert receipt["summary"].count("…[truncated") == 1 and TAIL_LINE in receipt["summary"] and TAIL_LINE in inline_view
     # Nothing of the Settings secret survives in any cut view, though it straddles the inline cutoff.
     for shown in (content, receipt["summary"], json.dumps(receipt)):
         assert SECRET not in shown and SECRET[:8] not in shown and TOKEN not in shown
@@ -353,9 +359,9 @@ def test_a_check_output_between_the_two_bounds_is_cut_in_the_reply_only(registry
     args, _counter = _check_args(tmp_path, half=2_000)  # about 8 000 masked characters: over the reply's 4 000, under the receipt's 20 000
     _errors, content, _row = _run(registry, tmp_path, "verify_and_record", args)
     receipt = _receipts(registry)[-1]
-    # The reply is cut and links the whole text; the receipt summary is not cut, so it holds the last stderr line itself.
-    view = content.split("Host-attested receipt recorded.\n\n", 1)[1].split("\nFull masked output")[0]
-    assert view.count("…[truncated") == 1 and TAIL_LINE not in view
+    # The reply cuts the middle (keeping head+tail inline) and links the whole text; the receipt summary stays uncut.
+    view = content.split("Receipt recorded.\n\n", 1)[1].split("\nFull masked output")[0]
+    assert view.count("…[truncated") == 1 and TAIL_LINE in view
     assert "…[truncated" not in receipt["summary"] and receipt["summary"].endswith(TAIL_LINE)
     assert receipt["output_source"]["size"] == len(receipt["summary"])  # uncut: the retained copy and the summary are one text
     assert TAIL_LINE in registry.execute("read_file", _reader_args(content, receipt["output_source"]["path"]))
@@ -547,7 +553,7 @@ def test_bytes_equal_note_is_shown_beside_the_process_output_never_in_it(registr
     result = registry.execute_result("verify_and_record", {
         "contract_kind": "explicit_command", "check": ["true"], "expected_match": "bytes_equal", "artifact_paths": ["a.bin", "b.bin"]})
     receipt = _receipts(registry)[-1]
-    view = result.text.split("Host-attested receipt recorded.\n\n", 1)[1]
+    view = result.text.split("Receipt recorded.\n\n", 1)[1]
     # The note is shown, whatever the output's length; it takes nothing from it and is in no durable copy of it.
     assert "[bytes_equal] bytes differ at offset 0 (sizes 4 vs 5).\na.bin @0: 73 61 6d 65\nb.bin @0: 6f 74 68 65 72" in view
     assert "[bytes_equal]" not in receipt["summary"] and (size > 20_000 or receipt["summary"].endswith(TAIL_LINE))
@@ -560,7 +566,8 @@ def test_bytes_equal_note_is_shown_beside_the_process_output_never_in_it(registr
     source = receipt["output_source"]
     body = artifacts.read_actor_source_bytes(registry._ctx.drive_root, registry._ctx.task_id, {**source, "kind": "task_source"}).decode()
     assert body == out and source["size"] == len(out)
-    assert receipt["summary"] == out if size <= 20_000 else receipt["summary"] == out[:20_000] + f"\n…[truncated {size - 20_000} of {size} chars]"
+    from ouroboros.tools.process_facts import _head_tail_view
+    assert receipt["summary"] == _head_tail_view(out, 20_000)
     assert view.index("read_file(") < view.index("[bytes_equal]") and TAIL_LINE in registry.execute(
         "read_file", _reader_args(result.text, source["path"]))
 
@@ -684,7 +691,7 @@ def test_a_timeout_whose_wait_returned_no_stream_says_its_output_is_unknown(regi
     from ouroboros.tools import shell
 
     def timed_out(cmd, **_kwargs):
-        raise subprocess.TimeoutExpired(cmd, 5)  # as the Stop-aware wait and Windows raise it: neither stream attached
+        raise subprocess.TimeoutExpired(cmd, 5)  # as a wait whose reads returned neither stream raises it
 
     monkeypatch.setattr(shell, "_tracked_subprocess_run", timed_out)
     _errors, content, _row = _run(registry, tmp_path, "verify_and_record", {"contract_kind": "explicit_command", "check": ["true"]})
@@ -695,22 +702,65 @@ def test_a_timeout_whose_wait_returned_no_stream_says_its_output_is_unknown(regi
     assert "read_file(" not in content and not {"output_source", "output_source_unavailable"} & set(receipt)
 
 
+@pytest.mark.parametrize("tool", ["run_command", "run_script"])
+@pytest.mark.parametrize("read", [False, True], ids=["no-stream-read", "streams-read-empty"])
+def test_a_timed_out_command_calls_its_output_unknown_only_when_no_stream_was_read(registry, tmp_path, monkeypatch, tool,
+                                                                                    read):
+    """A wait whose reads returned neither stream is not "no output": the result says whether the command wrote
+    anything is unknown. Streams that were read and are empty show as empty, never as unknown."""
+    import subprocess
+
+    from ouroboros.tools import shell
+
+    def timed_out(cmd, **_kwargs):
+        raise subprocess.TimeoutExpired(cmd, 5, output=b"" if read else None, stderr=b"" if read else None)
+
+    monkeypatch.setattr(shell, "_tracked_subprocess_run", timed_out)
+    args = {"cmd": ["true"]} if tool == "run_command" else {"script": "print(1)", "interpreter": sys.executable}
+    _errors, content, _row = _run(registry, tmp_path, tool, args)
+    assert content.startswith(f"⚠️ TOOL_TIMEOUT ({tool}): command exceeded the per-command timeout"), content
+    assert ("whether it wrote any is unknown" in content) is not read and ("STDOUT:\n(empty)" in content) is read, content
+
+
+@pytest.mark.parametrize("ending", ["timeout", "stop"])
+def test_verify_masks_an_ambiguous_join_before_receipt_reply_and_retention(registry, tmp_path, monkeypatch, ending):
+    import subprocess
+
+    from ouroboros.tools import shell
+    from ouroboros.tools.shell_process import CommandStopped
+
+    # Each stream alone contains only diagnostic text. The combined view resembles a complete key, directly on
+    # timeout and after receipt line folding on Stop. The conservative omission belongs in every copy of the output.
+    stdout = "stdout: command started\n-----BEGIN PRIVATE KEY-----"
+    end = "-----END PRIVATE KEY-----"
+    ordinary = "stderr: ordinary diagnostic\n" + "continued diagnostic\n" * 220 + TAIL_LINE
+    ambiguous = "word" * 8  # invented text, not a private key
+    separator = "\n" if ending == "timeout" else "\u2028"
+    stderr = f"{ambiguous}{separator}{end}\n{ordinary}"
+
+    def interrupted(cmd, **_kwargs):
+        if ending == "timeout":
+            raise subprocess.TimeoutExpired(cmd, 5, output=stdout.encode(), stderr=stderr.encode())
+        raise CommandStopped(cmd, stdout, stderr, exit_observed=True)
+
+    monkeypatch.setattr(shell, "_tracked_subprocess_run", interrupted)
+    _errors, content, _row = _run(registry, tmp_path, "verify_and_record", {"contract_kind": "explicit_command", "check": ["true"]})
+    receipt = _receipts(registry)[-1]
+    assert (receipt["status"], receipt["returncode"], receipt["matched"]) == ("fail", None, None)
+    assert ("timed out" if ending == "timeout" else "Stop now") in content
+    note = "[Part of the combined output was masked because it resembles credential material.]"
+    safe = f"{note}\n{stdout}\n[REDACTED_PRIVATE_KEY]\n{end}\n{ordinary}"
+    captured = "Captured masked output:\n"
+    assert receipt["summary"].split("\n", 1)[1] == captured + safe
+    from ouroboros.tools.process_facts import _head_tail_view
+    assert captured + _head_tail_view(safe, 4000) in content and ambiguous not in content
+    source = receipt["output_source"]
+    stored = artifacts.read_actor_source_bytes(registry._ctx.drive_root, registry._ctx.task_id, {**source, "kind": "task_source"})
+    assert stored.decode() == safe and hashlib.sha256(stored).hexdigest() == source["sha256"]
+    assert TAIL_LINE in registry.execute("read_file", _reader_args(content, source["path"]))
+
+
 # --- the offered call is this task's own dispatch: Presence bindings and grants, consulted once, never executed -----
-
-def _ceiling(read_file=True, bindings=(), roots=("artifact_store",)):
-    """A synthetic Presence ceiling: ``read_file`` granted (with ``bindings``) or not, and read grants over ``roots``."""
-    from ouroboros.presence_authority import (PresenceArgumentBinding, PresenceCapabilityCeiling, PresenceResourceGrant,
-                                              PresenceToolGrant, presence_ceiling_payload)
-
-    zero = "0" * 64
-    provisional = PresenceCapabilityCeiling(
-        skill_name="synthetic-presence", skill_content_hash=zero, profile_fingerprint=zero, state_fingerprint=zero,
-        selection_fingerprint=zero, model_slot="main", inline_max_rounds=1,
-        tool_grants=(PresenceToolGrant("read_file", tuple(PresenceArgumentBinding((key,), "static", static_value=value)
-                                                          for key, value in bindings)),) if read_file else (),
-        resource_grants=tuple(PresenceResourceGrant(root, ("read",), ".") for root in roots), digest=zero)
-    return presence_ceiling_payload(provisional)
-
 
 # (stdout, stderr) of a stubbed check; the final marker is the check's own stderr, joined after "\n" as verify does.
 THREE_LINES = ("a" * 12_000 + "\n" + "b" * 12_000, TAIL_LINE)  # the natural reader starts at line 2
@@ -760,7 +810,7 @@ def test_a_reader_this_task_would_rebind_or_refuse_is_not_offered(registry, tmp_
     content, receipt, calls = _check_under(registry, tmp_path, monkeypatch, ceiling)
     assert "read_file(" not in content and receipt["output_source_call_unavailable"] == code
     assert "cannot read its end through the named call: " in content and said in content
-    assert "output_source_unavailable" not in receipt and TAIL_LINE not in receipt["summary"] and len(calls) == 1
+    assert "output_source_unavailable" not in receipt and "…[truncated" in receipt["summary"] and len(calls) == 1
 
 
 # The cursor the view proposes for THREE_LINES: 4 000 characters before the end, counted inside line 2's window.

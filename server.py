@@ -168,7 +168,6 @@ def _restart_current_process(host: str, port: int) -> None:
 
 from ouroboros.config import (
     SERVER_GRACEFUL_SHUTDOWN_TIMEOUT_SEC,
-    SETTINGS_DEFAULTS,
     SettingsIntegrityError,
     load_settings, save_settings, verify_settings_integrity, apply_settings_to_env as _apply_settings_to_env,
 )
@@ -201,8 +200,14 @@ _dialogue_lock = threading.Lock()
 from ouroboros.consciousness_view import _clock_of as _clock_of, describe_consciousness, describe_consciousness_state
 
 
+def _ready_consciousness() -> Any:
+    return _consciousness if _supervisor_ready.is_set() else None
+
+
 def _describe_bg_consciousness_state(requested_enabled: bool | None) -> dict:
-    return describe_consciousness_state(_consciousness.status_snapshot() if _consciousness else {}, requested_enabled, supervisor_failed=bool(_supervisor_error))
+    clock = _ready_consciousness()
+    return describe_consciousness_state(clock.status_snapshot() if clock is not None else {}, requested_enabled,
+                                        supervisor_failed=bool(_supervisor_error))
 
 
 def _start_supervisor_if_needed(settings: dict) -> bool:
@@ -568,12 +573,11 @@ def _bootstrap_supervisor_repo(settings: dict, git_ops_module=None):
     return False, f"Local-dev import test failed (rc={import_result.get('returncode', -1)})"
 
 
-def _initialize_runtime_state(settings: dict, *, stop_requested=None) -> None:
+def _initialize_runtime_state(*, stop_requested=None) -> None:
     """Initialize before ingress; unavailable controls stay unknown while independent work continues."""
     from supervisor.state import init as state_init, init_state
 
-    state_init(DATA_DIR, float(settings.get("TOTAL_BUDGET", SETTINGS_DEFAULTS["TOTAL_BUDGET"])),
-               stop_requested=stop_requested)
+    state_init(DATA_DIR, stop_requested=stop_requested)
     boot_state = init_state()
     if boot_state.quality not in {"current", "recovered"}:
         log.critical("Runtime state is %s (%s): owner binding, evolution and consciousness "
@@ -597,7 +601,7 @@ def _dialogue_cutover(root: pathlib.Path) -> None:
     BOOT.step_ended("dialogue_cutover")
 
 
-def _open_dialogue(settings: dict, *, stop_requested=None):
+def _open_dialogue(settings: dict, *, stop_requested=None, drive_root=None):
     """Publish the chat bridge and bus once per process: from then on an owner message is
     accepted durably (its canonical chat row is written and the turn waits for its executor),
     which is ``dialogue_ready``. The boot runs this at the store's publication, before any
@@ -609,12 +613,13 @@ def _open_dialogue(settings: dict, *, stop_requested=None):
     with _dialogue_lock:
         if _dialogue_bridge is not None and try_get_bridge() is _dialogue_bridge:
             return _dialogue_bridge
-        _initialize_runtime_state(settings, stop_requested=stop_requested)
+        _initialize_runtime_state(stop_requested=stop_requested)
         from supervisor.state import load_state
 
         bridge = LocalChatBridge(settings)
         bridge.startup_owner_command = _startup_owner_command
-        bridge.panic = PanicIngress(_startup_owner_command("/panic"))
+        root = DATA_DIR if drive_root is None else drive_root  # its door and its stop: one folder (#5015)
+        bridge.panic = PanicIngress(_startup_owner_command("/panic", data_dir=root), root)
         bridge.panic.observe_owner(load_state())
         bridge._broadcast_fn = broadcast_ws_sync
 
@@ -750,7 +755,7 @@ def _run_supervisor(settings: dict) -> None:
             drive_root=DATA_DIR, repo_dir=REPO_DIR, owner_chat_id_fn=lambda: owner_chat_of(load_state()),
             routing_metadata_fn=lambda cid: main_lane_routing_metadata(_event_ctx, cid))  # _event_ctx is built below
         from supervisor.panic_choice import bind_launcher_start
-        bind_launcher_start(lambda: _consciousness if _supervisor_ready.is_set() else None)
+        bind_launcher_start(_ready_consciousness)
         # A boot grant needs a KNOWN True and no unconsumed Panic flag (#1307).
         from ouroboros.installation_stop import installation_panic
         if control_is(load_state(), "bg_consciousness_enabled", True) and not installation_panic(DATA_DIR):
@@ -805,7 +810,7 @@ def _run_supervisor(settings: dict) -> None:
 
     offset = 0
     crash_count = 0
-    _last_custody_reap = [0.0]  # recovered checking copies become eligible off-loop after readiness
+    _last_custody_reap = [0.0]  # due on the first tick, off-loop: the generation's first delegated reconcile, recovered checking copies
     _last_review_job_reconcile = [time.time()]
     # The watchdog was started before startup recovery; never start another here.
     tick_publisher_started()  # queue marks publish on this loop's tick while it lives (queue_publication)
@@ -985,16 +990,11 @@ def _boot_managed_update_tasks() -> None:
         log.debug("boot managed-update tasks failed", exc_info=True)
 
 
-def _execute_panic_stop(consciousness, kill_workers_fn) -> None:
-    _execute_panic_stop_impl(
-        consciousness,
-        kill_workers_fn,
-        data_dir=DATA_DIR,
-        panic_exit_code=PANIC_EXIT_CODE,
-        log=log,
-    )
+def _execute_panic_stop(consciousness, kill_workers_fn, data_dir=None) -> None:
+    _execute_panic_stop_impl(consciousness, kill_workers_fn, data_dir=DATA_DIR if data_dir is None else data_dir,
+                             panic_exit_code=PANIC_EXIT_CODE, log=log)  # the accepting door's folder, end to end (#5015)
 
-def _startup_owner_command(command: str, *, send_kwargs=None, source="web", user_id=0, chat_id=0, reply=None):
+def _startup_owner_command(command: str, *, send_kwargs=None, source="web", user_id=0, chat_id=0, reply=None, data_dir=None):
     """Bind the emergency owner directly; startup Restart retains normal routing."""
     verb = str(command).strip().lower()
     if verb not in {"/panic", "/restart"}:
@@ -1005,11 +1005,11 @@ def _startup_owner_command(command: str, *, send_kwargs=None, source="web", user
             and _supervisor_ready.is_set() and try_get_bridge() is not None):
         return None  # Preserve the ready transport's ordinary metadata/acceptance path.
 
-    def execute():
+    def execute(accepted=None):  # a Panic door's other folder than the one it was built for (#5015)
         from supervisor import workers
 
         if verb == "/panic":
-            _execute_panic_stop(_consciousness, workers.kill_workers)
+            _execute_panic_stop(_consciousness, workers.kill_workers, data_dir if accepted is None else accepted)
             return True
         if source != "web":
             from ouroboros.server_control import external_owner_binding
@@ -1034,7 +1034,7 @@ def _startup_owner_command(command: str, *, send_kwargs=None, source="web", user
         state.init(DATA_DIR)
         branch_dev, branch_stable = _runtime_branch_defaults()
         git_ops.init(REPO_DIR, DATA_DIR, "", branch_dev, branch_stable)
-        context = SimpleNamespace(safe_restart=git_ops.safe_restart,
+        context = SimpleNamespace(safe_restart=git_ops.safe_restart, PENDING=workers.PENDING,
                                   RUNNING=workers.RUNNING, kill_workers=workers.kill_workers)
         if reply is not None:
             reply("♻️ Restarting." + restart_gate_line(REPO_DIR, DATA_DIR), "")
@@ -1158,7 +1158,7 @@ async def lifespan(app):
         if (startup_provider_ready or has_dialogue) and not body_stop.is_set() and live:
             _dialogue_cutover(lifespan_drive_root)
         if startup_provider_ready and not body_stop.is_set() and live:
-            _open_dialogue(settings, stop_requested=lambda: any(
+            _open_dialogue(settings, drive_root=lifespan_drive_root, stop_requested=lambda: any(
                 e.is_set() for e in (body_stop, _supervisor_stop, _restart_requested, _exit_signalled)))
 
     def _after_extensions() -> None:
@@ -1345,7 +1345,7 @@ app.app.state.supervisor_ready_event = _supervisor_ready  # type: ignore[attr-de
 app.app.state.supervisor_init_done_event = _supervisor_init_done  # type: ignore[attr-defined]
 app.app.state.get_supervisor_error = lambda: _supervisor_error  # type: ignore[attr-defined]
 app.app.state.describe_bg_consciousness_state = _describe_bg_consciousness_state  # type: ignore[attr-defined]
-app.app.state.describe_consciousness = lambda: describe_consciousness(_consciousness, supervisor_failed=bool(_supervisor_error))  # type: ignore[attr-defined]
+app.app.state.describe_consciousness = lambda: describe_consciousness(_ready_consciousness(), supervisor_failed=bool(_supervisor_error))  # type: ignore[attr-defined]
 app.app.state.startup_owner_command = _startup_owner_command
 app.app.state.request_restart = _request_restart_exit  # type: ignore[attr-defined]
 app.app.state.runtime_branch_defaults = _runtime_branch_defaults  # type: ignore[attr-defined]

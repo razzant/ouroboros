@@ -176,6 +176,67 @@ def test_transient_source_io_retries_without_a_file_metadata_change(tmp_path, mo
     assert observability.retry_pending_child_ref_promotions(parent)["completed"] == [task]
 
 
+@pytest.mark.parametrize("backing", ["loose", "container"])
+def test_task_source_unavailable_memo_survives_absent_or_empty_wal_and_rewalks_on_repair(tmp_path, monkeypatch, backing):
+    """Task-source refs watch ``sources.sqlite-wal``; a missing or 0-byte ``-wal`` preserves the memo."""
+    from ouroboros import evidence_packs as packs, task_source_store as tss
+
+    parent, child, task = tmp_path / "canonical", None, f"src-{backing}"
+    child = headless.prepare_task_drive(parent, task, "empty")
+    raw = b'{"source_payload": "exact_original_bytes"}\n'
+    ref = artifacts.store_actor_source_bytes(
+        child, task, category="tool_results" if backing == "loose" else "context_checkpoints",
+        source_id="src1", data=raw, extension="json", loose=(backing == "loose"),
+    )
+    if backing == "loose":
+        loose_p = artifacts.task_artifact_dir_path(child, task) / ref["path"]
+        loose_p.unlink()
+    else:
+        db_p = tss.container_path_for_task(child, task)
+        with tss._container_lock(db_p, create_parent=False):
+            conn = tss._connect(db_p, create=False)
+            assert conn is not None
+            conn.execute("UPDATE source SET sha256 = ? WHERE rel_path = ?", ("0" * 64, ref["path"]))
+            conn.close()
+        tss.seal_container(db_p, strict=True)
+    observability.persist_call(child, task_id=task, call_id="c1", call_type="tool_call", payload={"source_ref": ref})
+    write_task_result(child, task, "completed", result="answer", artifact_status="ready")
+    headless.copy_child_task_result(parent, {"id": task, "drive_root": str(child)})
+
+    reads = []
+    real_read = source_retention.RetentionWalk._read_source
+
+    def spy_read(self, node):
+        reads.append(node)
+        return real_read(self, node)
+
+    monkeypatch.setattr(source_retention.RetentionWalk, "_read_source", spy_read)
+    assert observability.retry_pending_child_ref_promotions(parent)["retried"] == [task]
+    assert reads
+    first_reads = len(reads)
+    # Second pass: -wal is absent -> memo MUST suppress re-walk.
+    assert observability.retry_pending_child_ref_promotions(parent)["unchanged"] == [task]
+    assert len(reads) == first_reads
+    # Leave an empty 0-byte -wal (e.g. read-only SQLite open side-effect) -> still unchanged.
+    for r in (parent, child):
+        wal = r / "task_results" / "artifacts" / task / "source_handles" / "sources.sqlite-wal"
+        wal.parent.mkdir(parents=True, exist_ok=True)
+        wal.write_bytes(b"")
+    assert observability.retry_pending_child_ref_promotions(parent)["unchanged"] == [task]
+    assert len(reads) == first_reads
+    # Repair source -> memo invalidates and task completes.
+    if backing == "loose":
+        loose_p.write_bytes(raw)
+    else:
+        with tss._container_lock(db_p, create_parent=False):
+            conn = tss._connect(db_p, create=False)
+            conn.execute("UPDATE source SET sha256 = ? WHERE rel_path = ?", (ref["sha256"], ref["path"]))
+            conn.close()
+        packs.handle_info(child, task, ref["path"])
+    assert observability.retry_pending_child_ref_promotions(parent)["completed"] == [task]
+    assert len(reads) > first_reads
+
+
 def test_closed_generation_retries_without_remembering_partial_work(tmp_path, monkeypatch):
     parent, child, task, _blob, _exact = _inventory(tmp_path, "healthy")
     counts = _observe(monkeypatch)
@@ -496,28 +557,50 @@ def test_a_transient_failure_of_the_same_source_stays_retryable(tmp_path, monkey
     assert observability.retry_pending_child_ref_promotions(parent)["unchanged"] == [task]
 
 
-def test_a_source_whose_place_cannot_be_learned_now_stays_owed_and_is_retried(tmp_path, monkeypatch):
+@pytest.mark.parametrize("sharing_violation", [False, True], ids=["io", "sharing"])
+def test_a_source_whose_place_cannot_be_learned_now_stays_owed_and_is_retried(tmp_path, monkeypatch, sharing_violation):
     """``EvidenceUnavailable`` (where the bytes lie cannot be learned now: the packs catalog is busy or awaits its
     rebuild) is neither a missing nor a damaged source. The walk keeps the reference owed at its address
     (``pending_refs`` with its child path, the child drive retained), records no unavailable source and remembers
     nothing, so the next retry reads it again and promotes the exact bytes once they can be located. A source truly
     missing keeps its own remembered gap (``test_unchanged_missing_inventory_waits_for_real_repair...``)."""
     from ouroboros import evidence_packs as packs
+    from tests._packed_read_probe import release_pack_readers
 
     parent, task = tmp_path / "canonical", "unknown-place"
     child = headless.prepare_task_drive(parent, task, "empty")
     call = observability.persist_call(child, task_id=task, call_id="call", call_type="tool_call",
                                       payload={"tool": "read_file", "result": "exact bytes behind a busy catalog"})
     payload = json.loads(Path(call["manifest_ref"]["path"]).read_text(encoding="utf-8"))["full_payload_ref"]
-    exact, real = packs.read_loose_gzip(Path(payload["path"])), packs.blob_bytes
+    loose = Path(payload["path"])
+    exact = packs.read_loose_gzip(loose)
+    canonical = Path(observability.write_blob_bytes(parent, exact, kind=payload["kind"])["path"])
+    packs.ensure_index(child)  # usable, but built before this generation was published
+    packs.write_pack(child, task, 1, [payload])
+    loose.unlink()  # the child now holds only the packed copy
+    sidecar = packs.packs_dir(child) / packs.sidecar_name(task, 1)
+    read_loose, read_text = packs.read_loose_gzip, Path.read_text
+    read_failures = set()
 
-    def unlocatable(root, ref, **kwargs):
-        if ref.get("sha256") == payload["sha256"]:
-            raise packs.EvidenceUnavailable("evidence_unavailable: the packs catalog cannot answer now", reason="busy")
-        return real(root, ref, **kwargs)
+    def fail_canonical(path, *args, **kwargs):
+        if path == canonical:
+            read_failures.add("canonical")
+            raise OSError("transient canonical blob read failure")
+        return read_loose(path, *args, **kwargs)
+
+    def fail_sidecar(path, *args, **kwargs):
+        if path == sidecar:
+            read_failures.add("child")
+            if sharing_violation:
+                error = PermissionError(13, "fixture sidecar temporarily in use")
+                error.winerror = 32
+                raise error
+            raise OSError("transient child sidecar read failure")
+        return read_text(path, *args, **kwargs)
 
     with monkeypatch.context() as busy:
-        busy.setattr(packs, "blob_bytes", unlocatable)
+        busy.setattr(packs, "read_loose_gzip", fail_canonical)
+        busy.setattr(Path, "read_text", fail_sidecar)
         write_task_result(child, task, "completed", result="answer", artifact_status="ready")
         headless.copy_child_task_result(parent, {"id": task, "drive_root": str(child)})
         assert observability.retry_pending_child_ref_promotions(parent)["pending"] == [task]  # the deferred walk
@@ -525,12 +608,17 @@ def test_a_source_whose_place_cannot_be_learned_now_stays_owed_and_is_retried(tm
         assert state["status"] == "incomplete" and not state["unavailable_refs"], json.dumps(state)
         owed = [row for row in state["pending_refs"] if row.get("sha256") == payload["sha256"]]
         assert owed and owed[0]["path"] == payload["path"] and "EvidenceUnavailable" in owed[0]["reason"], json.dumps(state)
+        assert read_failures == {"canonical", "child"}
+        assert "placement sidecar cannot be read now" in owed[0]["reason"] and "evidence_corrupt" not in owed[0]["reason"]
         assert task_custody.settle_child_drive(parent, task, child, live=lambda _: False)["status"] == "retained"
         report = observability.retry_pending_child_ref_promotions(parent)
         assert report["retried"] == [task] and not report["unchanged"], report  # nothing remembered: read again
         assert task not in (maintenance_jobs.job(parent, source_retention.MEMO_JOB) or {}).get("observed", {})
+        canonical.unlink()
     assert observability.retry_pending_child_ref_promotions(parent)["completed"] == [task]
     assert packs.blob_bytes(parent, {**payload, "path": ""}) == exact
+    # This fixture retries and settles in one process. Close its reader so Windows can move the child directory.
+    assert release_pack_readers(child) == 1
     assert task_custody.settle_child_drive(parent, task, child, live=lambda _: False)["status"] == "removed"
 
 

@@ -15,7 +15,7 @@ import { fluentIcon } from '../modules/page_icons.js';
 
 const menuRows = (menu) => menu?.querySelector(':scope > .ui-popup-body')?.children || [];
 
-function fixture({ actions = undefined, selectText, phone = false } = {}) {
+function fixture({ actions = undefined, selectText, phone = false, addressRow = undefined } = {}) {
     const env = installDomDouble();
     const { doc, el } = env;
     const feed = el('div', { className: 'chat-messages' });
@@ -27,7 +27,7 @@ function fixture({ actions = undefined, selectText, phone = false } = {}) {
     }
     const started = [];
     const replies = {
-        bubbleRef: (row) => (row.dataset.rowAddress ? { address: row.dataset.rowAddress } : null),
+        bubbleRef: (row) => (row.dataset.rowAddress && !row.querySelector('[data-text-unread]') ? { address: row.dataset.rowAddress } : null),
         cardRef: (record) => (record.replyable ? { address: `task:${record.groupId}` } : null),
         start: (ref) => started.push(ref.address),
         canSelect: row => Boolean(selectText && row.dataset.rowAddress), selectText,
@@ -53,7 +53,7 @@ function fixture({ actions = undefined, selectText, phone = false } = {}) {
     // chat.js's own wiring: the card's Stop… items come from its work, else from the card's own task controls.
     const menu = createChatRowMenu({ feed, replies, cardOf: (id) => cards.get(id),
         readControls: (record) => ({ ...cardControls(works, record.groupId), activity, legacy: true,
-            episode: episode.token, resume: Boolean(record.resumeRunBtn) }), actions });
+            episode: episode.token, resume: Boolean(record.resumeRunBtn) }), actions, addressRow });
     const openMenu = () => doc.body.children.find((node) => node.classList.contains('chat-row-menu')) || null;
     const items = () => menuRows(openMenu()).map((node) => node.dataset.rowAction);
     const touch = (node, type, extra = {}) => node.emit(type, { pointerType: 'touch', isPrimary: true, pointerId: 1,
@@ -962,4 +962,186 @@ test('a child\'s unaddressed line offers that child\'s own doors, never its root
         assert.equal(open().defaultPrevented, undefined);
         assert.equal(f.openMenu(), null);
     } finally { f.close(); }
+});
+
+
+test('the row menu mirrors Turn into project exactly when the card offers it, and hides it when absent', () => {
+    const f = fixture();
+    try {
+        const { card, record, pressed } = workCard(f, { stop: false });
+        const convertBtn = f.el('button', { className: 'btn btn-sm btn-default', text: 'Turn into project' });
+        convertBtn.addEventListener('click', () => pressed.push('convert'));
+        card.append(convertBtn);
+        record.turnProjectBtn = convertBtn;
+
+        card.emit('contextmenu', { clientX: 12, clientY: 16 });
+        assert.ok(f.items().includes('turn-into-project'), 'Turn into project appears in card row menu');
+        menuRows(f.openMenu()).find((item) => item.dataset.rowAction === 'turn-into-project').click();
+        assert.deepEqual(pressed.splice(0), ['convert'], 'row menu activates the same Turn into project button');
+
+        convertBtn.remove();
+        record.turnProjectBtn = null;
+        card.emit('contextmenu', { clientX: 12, clientY: 16 });
+        assert.ok(!f.items().includes('turn-into-project'), 'absent button disappears from row menu');
+    } finally { f.close(); }
+});
+
+// A question card the census showed before any history page, published before cards were named: its bubble names no
+// row until one detail read does (chat_decision.addressRow, as chat.js hands it over; its own half is in
+// question_mirrors.test.js). `reads` are the reads begun; each settles when the test says, naming `named` or nothing.
+function questionRoom(t, { phone = false, actions } = {}) {
+    const reads = [];
+    const addressRow = (row) => {
+        const card = row.querySelector(':scope > .chat-quiz-card');
+        if (!card || (row.dataset.rowAddress && !card.dataset.textUnread)) return null;
+        return new Promise((resolve) => reads.push({ row, settle: ({ named = '', holds = true } = {}) => {
+            if (named) row.dataset.rowAddress = named;
+            resolve(holds);
+        } }));
+    };
+    const f = fixture({ addressRow, phone, actions });
+    const { el } = f;
+    const question = (quizId, { project = true } = {}) => {
+        const asked = el('div', { className: 'chat-quiz-question', text: 'Which survey route should the counters walk?' });
+        const field = el('textarea', { className: 'chat-quiz-comment' });
+        const reference = el('button', { className: 'chat-quiz-project', attrs: { 'data-intent': 'open-project' } });
+        const bubble = el('div', { className: 'chat-bubble system' },
+            el('div', { className: 'sender', text: 'Ouroboros' }), el('div', { className: 'chat-bubble-voice' }, ...(project ? [reference] : [])),
+            el('div', { className: 'chat-quiz-card', dataset: { taskId: 't-1', quizId } }, asked, field));
+        f.feed.append(bubble);
+        return { bubble, asked, field };
+    };
+    t.after(() => f.close());
+    return { ...f, reads, question, settled: () => new Promise((resolve) => setImmediate(resolve)) };
+}
+
+const heldReply = (f) => menuRows(f.openMenu()).find((node) => node.dataset.rowAction === 'reply');
+
+test('a right-click on a question card opens its menu at once; a read that settles after 1.5 s enables Reply in that same menu', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const f = questionRoom(t);
+    const { asked, field } = f.question('qz-1');
+    field.value = 'half-typed';
+    const own = 'row:1@2026-08-31T10:00:00+00:00#aaaaaaaaaaaa';
+    const event = asked.emit('contextmenu', { clientX: 40, clientY: 50 });
+    assert.equal(event.defaultPrevented, true);
+    assert.deepEqual([f.reads.length, f.items()], [1, ['reply', 'project']], 'one read; the menu is open with Reply held');
+    const menu = f.openMenu();
+    assert.equal(heldReply(f).disabled, true, 'inactive while the row is read');
+    assert.equal(f.doc.activeElement, menuRows(menu)[1], 'focus is on the usable door, not the held one');
+    t.mock.timers.tick(5000);  // a slow read: nothing closes or opens a second menu meanwhile
+    assert.equal(f.openMenu(), menu);
+    f.reads[0].settle({ named: own });
+    await f.settled();
+    assert.equal(f.openMenu(), menu, 'the same menu');
+    assert.deepEqual([heldReply(f).disabled, f.doc.activeElement], [false, menuRows(menu)[1]], 'Reply enabled, focus not moved');
+    heldReply(f).click();
+    assert.deepEqual([f.started, field.value], [[own], 'half-typed'], 'one click: Reply quotes the card\'s row; the draft stays');
+    asked.emit('contextmenu', { clientX: 40, clientY: 50 });
+    assert.deepEqual([f.reads.length, f.items()], [1, ['reply', 'project']], 'a row that names itself reads nothing again');
+});
+
+test('Shift+F10 and the early touch contextmenu share that menu; no named row drops Reply, a sole Reply closes, a closed menu stays closed', async (t) => {
+    const f = questionRoom(t);
+    const { asked, field } = f.question('qz-1');
+    assert.equal(field.emit('contextmenu', { clientX: 1, clientY: 1 }).defaultPrevented, undefined, 'a field keeps its native menu');
+    assert.equal(f.reads.length, 0);
+    f.touch(asked, 'pointerdown');  // the contextmenu comes before the long press time
+    asked.emit('contextmenu', { clientX: 1, clientY: 1 });
+    assert.deepEqual([f.reads.length, f.items()], [1, ['reply', 'project']]);
+    f.reads[0].settle();  // the detail names no row
+    await f.settled();
+    assert.deepEqual([f.items(), f.started], [['project'], []], 'Reply leaves the same menu; nothing is guessed');
+    f.openMenu().emit('keydown', { key: 'Escape', target: menuRows(f.openMenu())[0] });
+    f.touch(asked, 'pointerup');  // the finger lifts
+
+    const other = f.question('qz-2', { project: false });
+    other.bubble.tabIndex = -1;
+    other.bubble.focus();
+    other.bubble.emit('keydown', { key: 'F10', shiftKey: true });
+    assert.equal(f.doc.activeElement, f.openMenu(), 'when its only command is pending, the menu still takes Escape or Tab');
+    f.reads[1].settle();
+    await f.settled();
+    assert.equal(f.openMenu(), null, 'its only possible door was not confirmed: the menu closes');
+
+    const third = f.question('qz-3');
+    third.asked.emit('contextmenu', { clientX: 1, clientY: 1 });
+    f.openMenu().emit('keydown', { key: 'Escape', target: menuRows(f.openMenu())[0] });
+    f.reads[2].settle({ named: 'row:1@c#cccccccccccc' });
+    await f.settled();
+    assert.equal(f.openMenu(), null, 'a menu the person closed is not reopened');
+});
+
+test('a legacy question gains the same message actions as a fresh menu, without a second press or lost focus', async (t) => {
+    const actions = createMessageActions(), ran = [];
+    for (const key of ['read_aloud', 'choose_voice']) actions.register({ key, label: key,
+        surface: key === 'choose_voice' ? 'menu' : undefined, run: (row) => ran.push([row.address, row.text]) });
+    const f = questionRoom(t, { actions });
+    const { asked } = f.question('qz-1');
+    const own = 'row:1@2026-08-31T10:00:00+00:00#aaaaaaaaaaaa';
+    const press = () => asked.emit('contextmenu', { clientX: 40, clientY: 50 });
+    press();
+    assert.deepEqual(f.items(), ['reply', 'project']);
+    const menu = f.openMenu(), focused = f.doc.activeElement;
+    f.reads[0].settle({ named: own });
+    await f.settled();
+    assert.equal(f.openMenu(), menu);
+    assert.equal(f.doc.activeElement, focused);
+    const ready = f.items();
+    assert.deepEqual(ready, ['reply', 'read_aloud', 'project', 'choose_voice']);
+    menuRows(menu).find((item) => item.dataset.rowAction === 'choose_voice').click();
+    assert.deepEqual(ran, [[own, 'Which survey route should the counters walk?']]);
+    press();
+    assert.deepEqual(f.items(), ready);
+});
+
+test('a question copy whose frame names its row but not yet its text opens with Reply held until the read gives the text', async (t) => {
+    const f = questionRoom(t);
+    const { bubble, asked } = f.question('qz-1');
+    const own = 'row:1@2026-08-31T10:00:00+00:00#aaaaaaaaaaaa';
+    bubble.dataset.rowAddress = own;
+    asked.parentElement.dataset.textUnread = '1';
+    asked.emit('contextmenu', { clientX: 40, clientY: 50 });
+    assert.deepEqual([f.reads.length, f.items(), heldReply(f).disabled], [1, ['reply', 'project'], true],
+        'the address alone is not a quote: one read, Reply held');
+    delete asked.parentElement.dataset.textUnread;  // the read's repaint drew the question
+    f.reads[0].settle();
+    await f.settled();
+    assert.equal(heldReply(f).disabled, false);
+    heldReply(f).click();
+    assert.deepEqual(f.started, [own]);
+});
+
+test('registered message actions wait for a question\'s text like Reply: the stand-in line is never their words', async (t) => {
+    const actions = createMessageActions(), ran = [];
+    actions.register({ key: 'read_aloud', label: 'Read aloud', run: (row) => ran.push([row.address, row.text]) });
+    const f = questionRoom(t, { actions });
+    const { bubble, asked } = f.question('qz-1');
+    const own = 'row:1@2026-08-31T10:00:00+00:00#aaaaaaaaaaaa';
+    bubble.dataset.rowAddress = own;
+    asked.parentElement.dataset.textUnread = '1';
+    asked.textContent = 'Open the original question for its text.';
+    asked.emit('contextmenu', { clientX: 40, clientY: 50 });
+    assert.deepEqual(f.items(), ['reply', 'project'], 'the address alone gives no Read aloud while the text is unread');
+    asked.textContent = 'Which survey route should the counters walk?';
+    delete asked.parentElement.dataset.textUnread;  // the read's repaint drew the question
+    f.reads[0].settle();
+    await f.settled();
+    assert.deepEqual(f.items(), ['reply', 'read_aloud', 'project']);
+    menuRows(f.openMenu()).find((item) => item.dataset.rowAction === 'read_aloud').click();
+    assert.deepEqual(ran, [[own, 'Which survey route should the counters walk?']]);
+});
+
+test('the keyboard menu of a question still without its text returns focus to the bubble the read redraws', async (t) => {
+    const f = questionRoom(t);
+    const { bubble, asked } = f.question('qz-1');
+    asked.parentElement.dataset.textUnread = '1';
+    asked.tabIndex = -1;
+    asked.focus();
+    asked.emit('keydown', { key: 'F10', shiftKey: true });
+    asked.parentElement.remove();  // the read's late-text repaint replaces the card
+    f.reads[0].settle({ named: 'row:1@2026-08-31T10:00:00+00:00#aaaaaaaaaaaa' });
+    await f.settled();
+    f.openMenu().emit('keydown', { key: 'Escape', target: menuRows(f.openMenu())[0] });
+    assert.equal(f.doc.activeElement, bubble);
 });

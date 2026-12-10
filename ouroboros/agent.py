@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from ouroboros.task_carrier import conversation_origin, execution_kind, inline_execution
+from ouroboros.task_carrier import admitted_opening, conversation_origin, execution_kind, inline_execution
 
 from ouroboros.config import runtime_setting
 
@@ -66,7 +66,9 @@ from ouroboros.subagents import (
     envelope_from_task,  # noqa: F401 -- the agent module keeps its historical import surface for the dispatch leaf
 )
 from ouroboros.settings_setup_contract import resolve_total_budget_usd
-from ouroboros.subagent_messages import initiator_meta, subagent_message_meta
+from ouroboros.usage_origin import payer_root
+from ouroboros.project_placement import live_card_origin_meta
+from ouroboros.subagent_messages import subagent_message_meta
 
 
 _worker_boot_logged = False
@@ -140,8 +142,8 @@ def _task_exception_terminal(env: Any, task: Dict[str, Any], exc: Exception, dri
         loop_outcome = derive_loop_outcome(text, usage, llm_trace)
         write_task_result(
             env.drive_root, str(task.get("id") or ""), STATUS_FAILED,
-            _field_projector=(lambda current, incoming: None if current.get("status") in _TRULY_TERMINAL_STATUSES
-                              else incoming) if keep_terminal else None,
+            _field_projector=lambda row, new: (None if keep_terminal and row.get("status") in _TRULY_TERMINAL_STATUSES
+                                               else admitted_opening(task, row, new)),
             _terminal_observed=True, result=text, reason_code="task_exception", loop_outcome={k: v for k, v in loop_outcome.items() if k != "trace_refs"},
             # A start that failed before its own record (``_persist_running_record``) left no row naming this attempt, and
             # copy-back refuses a replica naming none beside a canonical row that does (``replica_attempt_matches``).
@@ -674,8 +676,8 @@ class OuroborosAgent:
         from types import SimpleNamespace
         from ouroboros.settings_integrity import restore_cognition
         saved_start = _load_start_continuation(SimpleNamespace(
-            task_id=str(task.get("id") or ""), task_attempt=task.get("_attempt"),
-            drive_root=self.env.drive_root, budget_drive_root=task.get("budget_drive_root"),
+            task_id=str(task.get("id") or ""), task_attempt=task.get("_attempt"), drive_root=self.env.drive_root,
+            budget_drive_root=payer_root(task, getattr(self.env, "budget_drive_root", None)),  # as the ToolContext below
             task_metadata=task.get("metadata") or {}, task_contract=task.get("task_contract") or {},
         ), task)
         restore_cognition(saved_start.get("cognition"))
@@ -781,7 +783,8 @@ class OuroborosAgent:
             else None,
             workspace_mode=str(task.get("workspace_mode") or ""),
             memory_mode=str(task.get("memory_mode") or ""),
-            budget_drive_root=str(task.get("budget_drive_root") or ""),
+            # The payer bound at start: the task's, else this runner's own budget root (empty: the drive is the payer).
+            budget_drive_root=str(payer_root(task, getattr(self.env, "budget_drive_root", None)) or ""),
             project_id=_resolved_project_id,
             task_metadata=task_metadata,
             executor_ref=task_metadata.get("executor_ref") if isinstance(task_metadata.get("executor_ref"), dict) else {},
@@ -909,12 +912,11 @@ class OuroborosAgent:
         try:
             from ouroboros.usage_accounting import usage_projection
 
-            budget_root_text = str(task.get("budget_drive_root") or "").strip()
-            budget_root = pathlib.Path(budget_root_text) if budget_root_text else self.env.drive_root
+            budget_root = pathlib.Path(ctx.budget_drive_root) if ctx.budget_drive_root else self.env.drive_root
             total_budget = resolve_total_budget_usd()
             projection = usage_projection(budget_root, global_limit_usd=total_budget)
-            if total_budget is not None:  # room above KNOWN spend, the admission rule's own number (#1487)
-                budget_remaining = max(0.0, total_budget - float(projection.get("settled_usd") or 0.0))
+            if total_budget is not None:  # the reservation's own room above KNOWN spend: 0 where its fence says reached
+                budget_remaining = float(projection.get("remaining_known_usd") or 0.0)
         except Exception:
             budget_accounting_status = "unavailable"
             log.error("Budget authority unavailable while building task context", exc_info=True)
@@ -943,7 +945,7 @@ class OuroborosAgent:
     def _bind_task_progress_for_task(self, task: Dict[str, Any]) -> Callable[[str], Any]:
         task_id = str(task.get("id") or "")
         task_meta = subagent_message_meta(self._current_task_metadata, task_id=task_id, event="progress")
-        task_meta.update(initiator_meta(self._current_task_metadata))
+        task_meta.update(live_card_origin_meta(task, self._current_task_metadata))
         return self._bind_task_progress(task_id, self._current_chat_id, task_meta, task.get("_attempt"),
                                         record_only=schedule_report_run(task))
 
@@ -985,20 +987,24 @@ class OuroborosAgent:
                                    worker_slot_held=in_worker_process()) as waiter:
             self._bind_turn(task)  # a turn that waits for storage stays the live target of its own controls
             try:
-                settings_snapshot, scope = self._prepare_task_start(task, start_settings)
-                # A read can wait inside SQLite and then succeed without unwinding
-                # through retry_presend. Observe controls accepted during that read
-                # before starting the body; only this bounded probe may repeat.
+                prepared = self._prepare_task_start(task, start_settings)  # None: the spent budget refuses it
+                # A read can wait inside SQLite and succeed without unwinding through retry_presend: observe
+                # controls accepted during that read before starting the body or concluding the spent budget's
+                # refusal (an accepted Stop, Pause or deadline decides first); only this bounded probe may repeat.
                 from ouroboros._usage_wait import retry_presend
                 from ouroboros.model_wait import dispatch_control_reason
                 from ouroboros.llm_attempt import PhysicalDispatchInterrupted
                 from ouroboros.deployment_extensions import hold_reason  # a required extension not running HERE
                 reason = retry_presend(lambda: dispatch_control_reason(waiter, before_task_start=True),
-                                       check=False, before_task_start=True) or hold_reason()
+                                       check=False, before_task_start=True) or (
+                    "budget_exhausted" if prepared is None else hold_reason())
                 if reason:
                     raise PhysicalDispatchInterrupted(reason)
+                settings_snapshot, scope = prepared
             except Exception as exc:
                 exc.before_task_start = True  # this attempt's body never ran; a continuation it resumes still governs
+                exc.control_cause = getattr(waiter, "control_cause", "")  # a selected finalization's typed cause
+                exc.control_origin = getattr(waiter, "control_origin", {})  # a selected immediate Stop's own origin
                 from ouroboros.budget_pause import prestart_pause_event
                 if event := prestart_pause_event(task, exc, waiter):
                     if not task.get("_is_direct_chat"):
@@ -1011,46 +1017,47 @@ class OuroborosAgent:
             with task_settings_scope(settings_snapshot), usage_scope(scope):
                 return self._handle_task_scoped(task)
 
-    def _prepare_task_start(self, task: Dict[str, Any], start_settings: Any) -> tuple:
+    def _prepare_task_start(self, task: Dict[str, Any], start_settings: Any) -> Optional[tuple]:
         """The task's room and billing binding: its unsent preparation, inside its own wait owner.
 
         Positive storage contention keeps the unstarted input waiting visibly under its controls and
         clocks, with no direct-turn idle window (owner 2026-10-21, A); only these reads repeat and the
-        body runs once afterwards. The direct lane's strict money gate now shares this owner."""
+        body runs once afterwards. The direct lane's money gate shares this owner and the payer root below; it
+        judges a fresh input only, since a continuation's loop or reservation parks it with its saved work. None:
+        the spent budget refuses this input before anything else is prepared; ``handle_task`` concludes it."""
         from ouroboros._usage_wait import retry_presend
         from ouroboros.config import task_settings_scope
+        from ouroboros.owner_wait import fresh_input
+        from ouroboros.place_intake import budget_asked_at_door
         from ouroboros.settings_integrity import actor_settings_snapshot
         from ouroboros.usage_origin import task_usage_scope
 
-        if task.get("_is_direct_chat"):
-            from supervisor.state import budget_remaining, load_state
-            from supervisor.worker_assignment import needs_paid_admission
-            from ouroboros.llm_attempt import PhysicalDispatchInterrupted
-            if retry_presend(lambda: budget_remaining(load_state(), strict=True),
-                             check=False, before_task_start=True) <= 0 and needs_paid_admission(task):
-                raise PhysicalDispatchInterrupted("budget_exhausted")  # a $0 route still answers at the limit
+        metadata = task.get("metadata") if isinstance(task.get("metadata"), dict) else {}
+        budget_root = payer_root(task, getattr(self.env, "budget_drive_root", None) or self.env.drive_root)
+        if task.get("_is_direct_chat") and fresh_input(task) and not budget_asked_at_door(task):
+            from ouroboros.usage_admission import start_gate_refuses
+            if start_gate_refuses(task, budget_root, start_settings):  # a $0 route still answers at the limit
+                return None
         settings_snapshot = retry_presend(lambda: actor_settings_snapshot(
             start_settings, task, getattr(self.env, "budget_drive_root", None) or self.env.drive_root),
             check=False, before_task_start=True)
         with task_settings_scope(settings_snapshot):
-            metadata = task.get("metadata") if isinstance(task.get("metadata"), dict) else {}
             task_id = str(task.get("id") or metadata.get("task_id") or "")
             root_task_id = str(task.get("root_task_id") or metadata.get("root_task_id") or task_id)
             parent_task_id = str(task.get("parent_task_id") or metadata.get("parent_task_id") or "")
-            budget_root = task.get("budget_drive_root") or metadata.get("budget_drive_root") or self.env.drive_root
             try:
                 root_limit = float(runtime_setting("OUROBOROS_PER_TASK_COST_USD", "0") or 0)
             except (TypeError, ValueError):
                 root_limit = 0.0
             from ouroboros.usage_admission import task_billing_fields
             from ouroboros.usage_ledger import BillingAuthorityUnavailable
-            from ouroboros.owner_wait import fresh_input
             if task.get("_fresh_identity") and task_id == root_task_id and fresh_input(task):
                 # An id the host minted for this input starts with the proven-empty fan-out base, so
                 # finalization reads no unrelated history; an absent row alone proves nothing (#1528).
                 from ouroboros.task_results import STATUS_REQUESTED, write_task_result
                 try:
-                    retry_presend(lambda: write_task_result(budget_root, task_id, STATUS_REQUESTED, create_only=True),
+                    retry_presend(lambda: write_task_result(budget_root, task_id, STATUS_REQUESTED, create_only=True,
+                                                            _field_projector=lambda *row: admitted_opening(task, *row)),
                                   check=False, before_task_start=True)
                 except ValueError:  # a quarantined identity: the pin below refuses it as before
                     log.warning("Fresh fan-out base not written for %s", task_id, exc_info=True)
@@ -1299,8 +1306,9 @@ class OuroborosAgent:
             task_id = str(task.get("id") or "")
             physical_calls = _physical_calls_after_budget_rail(
                 task.get("budget_drive_root") or self.env.drive_root, task_id)
+            direct = conversation_origin(task)
             # Direct chats cannot honestly advertise the queued-task resume contract.
-            replay_safe = physical_calls == 0 and not conversation_origin(task)
+            replay_safe = physical_calls == 0 and not direct
             resource_limit = {
                 "status": "paused_before_dispatch" if replay_safe else "resource_limited",
                 "scope": str(getattr(exc, "limit_scope", "global") or "global"),
@@ -1310,15 +1318,14 @@ class OuroborosAgent:
                 "auto_resume": False,
                 "resume_policy": _budget_resume_policy(
                     replay_safe=replay_safe,
-                    direct_chat=conversation_origin(task),
+                    direct_chat=direct,
                 ),
             }
             from ouroboros.budget_pause import RAIL_DISPATCH_REFUSED
             from ouroboros.consciousness_hold import own_clock_spending_stop
             own_stop = own_clock_spending_stop(self.tools._ctx, RAIL_DISPATCH_REFUSED, resource_limit["scope"])
-            if resource_limit["scope"] == "root" and not replay_safe and not conversation_origin(task) and not own_stop:
-                self._pending_events.append({
-                    "type": "budget_root_fence",
+            if not direct and not own_stop and (replay_safe or resource_limit["scope"] == "root"):
+                fields = {
                     "task_id": task_id,
                     "task_type": str(task.get("type") or "task"),
                     "worker_id": task.get("worker_id"),
@@ -1326,20 +1333,12 @@ class OuroborosAgent:
                     "root_task_id": resource_limit["root_task_id"],
                     "resource_limit": resource_limit,
                     "ts": utc_now_iso(),
-                })
-            if replay_safe and not own_stop:
-                self._pending_events.append({
-                    "type": "budget_pause",
-                    "task_id": task_id,
-                    "task_type": str(task.get("type") or "task"),
-                    "worker_id": task.get("worker_id"),
-                    "chat_id": task.get("chat_id"),
-                    "root_task_id": resource_limit["root_task_id"],
-                    "resource_limit": resource_limit,
-                    "ts": utc_now_iso(),
-                })
-                return list(self._pending_events)
-            message_fn = _budget_exhausted_message if conversation_origin(task) else _queued_budget_exhausted_message
+                }
+                if replay_safe:
+                    self._pending_events.append({"type": "budget_pause", **fields})
+                    return list(self._pending_events)
+                self._pending_events.append({"type": "budget_root_fence", **fields})
+            message_fn = _budget_exhausted_message if direct else _queued_budget_exhausted_message
             text = message_fn()
             usage = {
                 "execution_status": "cancelled" if own_stop else "failed",
@@ -1516,7 +1515,7 @@ class OuroborosAgent:
         task_id = str(self._current_task_id or metadata.get("subagent_task_id") or metadata.get("task_id") or "")
         meta = subagent_message_meta(metadata, task_id=task_id, event=event or "progress")
         # The origin label rides every progress/heartbeat frame of the turn.
-        meta.update(initiator_meta(metadata))
+        meta.update(live_card_origin_meta(None, metadata))
         return meta
 
     def _start_task_heartbeat_loop(self, task_id: str) -> Optional[threading.Event]:

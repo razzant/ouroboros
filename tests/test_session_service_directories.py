@@ -40,6 +40,7 @@ from tests._delegated_transport_shared import (  # noqa: F401 -- autouse transpo
     _owned_gateway_uses_each_test_transport,
     _select_transport_access,
 )
+from tests._shared import suite_python
 
 GRANTED = {"accessControl": {"auxiliaryWritableRoots": True}}
 CACHES = (("uv", "UV_CACHE_DIR"), ("pip", "PIP_CACHE_DIR"), ("npm", "npm_config_cache"))
@@ -195,6 +196,27 @@ def test_a_full_access_scratch_that_cannot_be_made_is_a_typed_gap(tmp_path):
     assert "no disposable scratch could be made for this run (scratch_unavailable:" in text
     assert f"({scratch_fact()}), where nothing owns or removes it, and report that gap" in text
     assert "your engine grants this run none" not in text
+
+
+def test_a_remote_engines_facts_name_its_own_host_folders_and_never_a_shared_cache(tmp_path):
+    """On a remote engine every folder the facts name is this run's own on that host, made empty and removed with
+    it: a granted scratch and download caches, or the full-access scratch beside a cache this computer keeps to
+    itself. Nothing there is called shared or durable, as this computer's own cache is."""
+    data = tmp_path / "data"
+    grant = _prepare(tmp_path, _Catalog(GRANTED))
+    owned = _prepare(tmp_path, _Catalog(GRANTED), access="full")
+    assert grant.roots and owned.scratch and not owned.roots
+    own = "this run's own folder on the engine's host, removed with its host folder and never captured."
+    for service in (grant, owned):
+        here, there = (workspace_preflight.session_service_facts(service, data, remote=remote) for remote in (0, 1))
+        assert "Shared download cache" in here and "Shared download cache" not in there
+        assert own in there and own not in here and f"the scratch {service.scratch} for disposable" in there
+    there = workspace_preflight.session_service_facts(grant, data, remote=True)
+    assert ("- Download caches on the engine's host: this run's own folders, empty at start, removed with its host "
+            "folder and never shared across sessions: " + ", ".join(
+                f"{variable}={root}" for (_name, variable), root in zip(CACHES, grant.roots[1:]))) in there
+    assert ("- Download cache: the Ouroboros host's package-download cache is local to that computer and is not "
+            "mounted on this remote engine") in workspace_preflight.session_service_facts(owned, data, remote=True)
 
 
 POSIX = pytest.mark.skipif(os.name != "posix", reason="the private scratch home is a macOS and Linux path")
@@ -586,7 +608,7 @@ def test_real_bus_through_safe_test_uses_the_actual_short_grant(tmp_path, monkey
     repo = pathlib.Path(__file__).resolve().parents[1]
     evidence = evidence_directory(repo)  # the outer safe_test's durable destination, not tmp_path
     command = [sys.executable, "-I", "-S", str(repo / "scripts/safe_test.py"), "--temp-parent", str(scratch),
-               "--evidence-dir", str(evidence / "consumer"), "--timeout", "90", "--", sys.executable,
+               "--evidence-dir", str(evidence / "consumer"), "--timeout", "90", "--", suite_python(),
                "-m", "pytest", "-q", "-o", "addopts=", "tests/test_replay_membership_real_bus.py"]
     (evidence / "consumer-command.json").write_text(json.dumps(command), encoding="utf-8")
     (evidence / "start-request.json").write_text(json.dumps(request), encoding="utf-8")

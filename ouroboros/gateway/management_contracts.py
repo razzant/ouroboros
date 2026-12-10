@@ -8,6 +8,7 @@ from typing import Any, Dict, List, Optional, Union
 
 from ouroboros.gateway.claudexor_contracts import ClaudexorStatusResponse
 from ouroboros.gateway.reference_contracts import ReplyExcerpt
+from ouroboros.gateway.skill_mcp_contracts import SkillMcpServerFact
 from ouroboros.gateway.widgets import ExtensionLiveSnapshot
 from ouroboros.gateway.contributions import UiContributionsResponse
 
@@ -23,20 +24,6 @@ class ExtensionHealthChangedOutbound(TypedDict):
     """Invalidates the Skills listing; the frame carries no health data."""
 
     type: Literal["extension_health_changed"]
-
-
-class SkillMcpServerFact(TypedDict):
-    """One declared server's passive state in an installed skill's ``mcp_servers`` list."""
-
-    id: str
-    title: str
-    conflict: bool
-    bound: bool  # the saved row belongs to this skill, even when off
-    configured: bool  # bound and both the row and MCP are on
-    tool_count: int
-    listed: bool
-    error: str  # skill refusal or failed listing
-    notes: str  # diagnostics from a successful listing
 
 
 class InstalledSkill(TypedDict, total=False):
@@ -301,12 +288,24 @@ class SkillReviewResponse(TypedDict, total=False):
     """``POST /api/skills/{skill}/review`` (200 once the review ran, which takes minutes) and
     ``POST /api/owner/skills/{skill}/attest-review`` (200 when ``ok``, else 409). A missing skill or
     a review already running for the same revision answers ``status: "pending"`` with ``error``; for
-    a running review ``job_id`` names it. ``GET /api/skills/{skill}/review-history/{job_id}`` reads a
-    finished one."""
+    a running review ``job_id`` names it. A conflicting revision or continuation record returns 409 with
+    ``busy_content_hash``. ``GET /api/skills/{skill}/review-history/{job_id}`` reads a finished review."""
 
     skill: Required[str]
     status: Required[str]  # clean | warnings | blockers | pending
     content_hash: str
+    busy_content_hash: str
+    panel: Dict[str, Any]
+    turn_on_when_ready: str
+    dispatch_refusal_code: str
+    code: str
+    awaiting_checkpoint: bool
+    started_at: str
+    progress: Dict[str, Any]  # running: rounds, total_tokens and total_usd of the calls settled so far; priced_usd beside a null total_usd
+    total_usd: Optional[float]  # finished: the wave's complete bill; running: progress.total_usd; null when unknown, never the upper bound
+    total_tokens: Optional[int]
+    other_author: bool
+    rejoin_record: bool
     error: str
     ok: bool  # attest only
     status_code: int  # attest refusal only
@@ -338,6 +337,7 @@ class SkillReviewResponse(TypedDict, total=False):
     seats: List[Dict[str, Any]]
     governance: Dict[str, Any]
     continuable_seats: List[Dict[str, Any]]  # this review's stopped seats its own author may continue
+    continuation_unavailable: List[Dict[str, Any]]  # checked gaps (seat, operation, run, reason, message)
     job_id: str
     job_status: str
     group_id: str
@@ -582,8 +582,9 @@ class ClaudexorRestartRuns(TypedDict):
 
 
 class ClaudexorRestartWarning(TypedDict):
-    """``engine_pin_below_serving``: this checkout pins an older engine than the one serving. Engine
-    data only moves forward, so the pinned engine may refuse it and not start after the restart."""
+    """``engine_pin_below_serving``: this checkout pins an older engine than the one serving. Engine data only moves
+    forward, so the pin cannot open what that engine served (a recovery-only answer proves no floor: it may refuse);
+    ``message`` says what the restart's start runs: the kept copy of the release that served this data, or nothing."""
 
     code: str
     message: str
@@ -954,6 +955,7 @@ class ModelCatalogItem(TypedDict, total=False):  # the local row: `id` names it;
     use_local: bool
     price: ModelPrice  # OpenRouter rows only, when the catalog states a whole token price (llm_pricing.openrouter_catalog_price)
     price_condition: str  # DeepSeek rows whose published entry prices them only off-peak in USD: ``off_peak_usd``
+    conditional_charges: List[str]  # Positive opt-in/media meters on an OpenRouter text tariff (e.g. image, web_search)
 
 
 class ModelCatalogApiSource(TypedDict):
@@ -983,15 +985,14 @@ class ModelCatalogResponse(TypedDict, total=False):
 
 
 class ModelProcessingEndpoint(TypedDict):
-    """One endpoint of an OpenRouter model: ``service_tier`` as its record states it (null = Standard; ``flex``,
-    ``priority``, ``ultrafast``; another string kept with no ``mode``; absent when the record has no such field or a
-    non-string), ``mode`` the host tier that reads as, ``price`` only where its figure is honest (USD per 1M,
-    input-length tiers, no cache tier, no fee or time condition)."""
+    """One endpoint of an OpenRouter model: ``service_tier`` (null=Standard, ``flex``, ``priority``, ``ultrafast``),
+    ``mode`` (host tier), ``price`` (USD per 1M text tokens), ``conditional_charges`` (positive opt-in/media meters)."""
 
     tag: str
     service_tier: NotRequired[Optional[str]]
     mode: NotRequired[Literal["standard", "fast", "economy", "ultrafast"]]
     price: NotRequired[ModelPrice]
+    conditional_charges: NotRequired[List[str]]
 
 
 class ModelProcessing(TypedDict):
@@ -1064,7 +1065,7 @@ class McpServerStatus(TypedDict, total=False):
     cwd: str
     env_from_settings: Any
     configuration_warnings: List[str]
-    schemas_at_start: bool  # the owner's pin: call schemas in every request from task start
+    schemas_at_start: bool  # the owner's pin: ask for call schemas from task start (Low/Max); grants and model limits apply
     task_session: bool  # stdio: one task loop's calls share one session (listings stay per call)
     browser_policy: bool  # that session's process may ask the host's browser policy per request
     skill: str  # owning skill name, or "" for a server configured directly
@@ -1355,9 +1356,12 @@ class AgentNoteResponse(TypedDict):
 
 
 class CommandResponse(TypedDict, total=False):
-    """``{status: "ok"}``: queued, except Panic acknowledges its latch. ``{ok, deduped, task_id}`` for a deduped repeat."""
+    """``{status: "ok"}``: queued, except Panic: ``{status: "ok", persisted: true}``, latched and saved for the next
+    start; an older core's bare ``{status: "ok"}`` answered Panic before its save. ``{ok, deduped, task_id}`` for a
+    deduped repeat."""
 
     status: str
+    persisted: bool  # Panic only, always true: its stop is saved (#5015)
     ok: bool
     deduped: bool
     task_id: str
@@ -1375,6 +1379,7 @@ class CommandRefusal(TypedDict):
 
 class GitRollbackRequest(TypedDict):
     target: str  # a commit or tag
+    label: NotRequired[str]  # what the person chose (a release name), naming the switch while ``target`` is executed
 
 
 class GitRollbackResponse(TypedDict):
@@ -1487,11 +1492,14 @@ class CostBreakdownResponse(TypedDict, total=False):
     # ``?period=24h|7d|30d`` only (``gateway/cost_period.cost_period``): ``{available, period, since, until,
     # tariff_observed_at, models: [{model, calls, cost (null: no recorded price), priced_rows, open_rows, unpriced_rows,
     # unshared_cost, unshared_calls, uncounted_calls, uncounted_input_tokens, tokens (all calls), tokens_shared (the
-    # calls in by_class: a money line's tokens), by_class, write_price_in_reads, write_price_lifetime}], cache_writes:
-    # [{class, detail, calls, write_tokens, write_cost, unshared_calls, shared_write_tokens (the tokens write_cost is
-    # of)}]}``, or ``{available: false, period, error_code}`` (``unknown_period`` adds ``periods``).
+    # calls in by_class: a money line's tokens), by_class, by_upstream (emitted when >1 upstream served: [{provider,
+    # calls, cost, prompt_tokens, cached_tokens, completion_tokens, effective_usd_per_m (all-in per M priced prompt
+    # tokens), cache_hit_rate (0..1)}]), write_price_in_reads, write_price_lifetime}], cache_writes: [...],
+    # uncached_input: [{class, detail, calls, uncached_tokens}]}``, or ``{available: false, period, error_code}``
+    # (``unknown_period`` adds ``periods``).
     period: Dict[str, Any]
     project_days: Union[ProjectDaysView, ProjectDaysUnavailable]  # ``?project_days=<selector>&days=7|30`` only
+    route_preferences: List[Dict[str, Any]]  # saved per-route provider preferences (even on zero-spend/offline routes)
 
 
 class CostProjectDaysResponse(TypedDict):
@@ -1514,7 +1522,32 @@ class CostBreakdownUnavailableResponse(TypedDict):
 
     error: str  # "Physical-attempt accounting unavailable"
     accounting: CostAccountingUnavailable
+    route_preferences: NotRequired[List[Dict[str, Any]]]
     project_days: NotRequired[ProjectDaysUnavailable]
+
+
+class RouteObservationResponse(TypedDict, total=False):
+    """``GET /api/route-observation``: bounded cross-lane route awareness snapshot (same backend as ``inspect_route``)."""
+
+    ok: Required[bool]
+    inspected_at: str
+    target: Dict[str, Any]
+    controls: Dict[str, Any]
+    catalog_claims: Dict[str, Any]
+    empirical: Dict[str, Any]
+    configured: Dict[str, Any]
+    start: Dict[str, Any]
+    measurements: Dict[str, Any]
+
+
+class RoutePreferencesClearResponse(TypedDict):
+    """``DELETE /api/route-preferences``: clears Ouroboros's saved per-route serving preferences without touching Settings."""
+
+    ok: bool
+    cleared: bool
+    route: str
+    route_preferences: List[Dict[str, Any]]
+    note: str
 
 
 __all__ = [
@@ -1547,4 +1580,5 @@ __all__ = [
     "GitRollbackRequest", "GitRollbackResponse", "GitPromoteResponse",
     "ResetRequest", "ResetResponse", "CostBreakdownResponse", "CostAccountingUnavailable", "CostBreakdownUnavailableResponse",
     "CostProjectDaysResponse", "ProjectDayCost", "ProjectDaysView", "ProjectDaysUnavailable",
+    "RouteObservationResponse", "RoutePreferencesClearResponse",
 ]

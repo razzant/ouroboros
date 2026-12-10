@@ -17,9 +17,11 @@ from typing import Any, Dict, Optional
 
 from ouroboros.model_wait import budget_paused_seconds, native_sleep_started_at, settle_execution_carry
 from ouroboros.task_carrier import EXECUTOR_WORKER, LANE_CONVERSATION, LANE_PROJECT
+from ouroboros.usage_origin import payer_root
 from supervisor.events_budget import budget_fence_selected, budget_hold_fact
-from ouroboros.work_stop import continuation_refusal
+from ouroboros.work_stop import archive_source_state, continuation_refusal
 from supervisor.queue import _queue_lock
+from supervisor.task_admission import ADMISSION_RECEIPT_HOLD
 
 
 def _pool():
@@ -37,6 +39,7 @@ def _pool():
 
 
 log = logging.getLogger(__name__)
+_CONVERSATION_ONLY = object()
 
 
 def _direct_actor_still_registered(task_id: str) -> bool:
@@ -54,10 +57,9 @@ def _direct_actor_still_registered(task_id: str) -> bool:
 
 
 def _tick_parked_work(queue: Any) -> None:
-    """Before this tick assigns: grant cold model sleeps whose own selected source
-    is ready (``supervisor/sleep_wake.py``; each grant persists its own snapshot,
-    a failure keeps them asleep), and re-check owner Pauses still waiting on sent
-    work (``owner_pause_control.settle_requested_owner_pauses``, observe-only)."""
+    """Before assigning: grant cold model sleeps whose own selected source is ready (``supervisor/sleep_wake.py``;
+    each grant persists its own snapshot, a failure keeps them asleep), re-check owner Pauses still waiting on sent work
+    (``owner_pause_control.settle_requested_owner_pauses``, observe-only) and read unread admission receipts again."""
     # Repair a lost consumption notification from durable authority. Until
     # consumed, the live exclusion continues through capacity/persistence waits.
     from supervisor.events_budget import _handle_budget_pause
@@ -74,6 +76,7 @@ def _tick_parked_work(queue: Any) -> None:
     from supervisor.worker_owner_wait import retry_pending_owner_waits
 
     retry_pending_owner_waits(_pool())
+    queue.release_read_receipts()  # a written receipt read back unknown: read again off Q, decided once under Q
     try:
         from supervisor.sleep_wake import wake_ready_sleepers
 
@@ -644,44 +647,80 @@ def _foreign_roots_refused(candidate) -> bool:
     return True
 
 
-def needs_paid_admission(task: Dict[str, Any]) -> bool:
-    """Owner 2A at the queue: whether a row's next attempt needs PAID admission, which alone a reached
-    global limit refuses (``usage_accounting.paid_admission`` before any price is known). The worker's own
-    opening rules name the route (``route_choice``) over what its dispatch resolves: a delegated child's frozen
-    row selects its route (``subagent_runtime.configured_actor_route``), never Main. A continuation saved on
-    another route, or a subscription route whose receipts carried cash, is admitted here and refused by its
-    first reservation, which is the authority. An unresolvable route keeps the money stop."""
-    from types import SimpleNamespace
-    from ouroboros import route_choice
-    from ouroboros.provider_models import provider_for_model
-    from ouroboros.usage_accounting import paid_admission
+_PAID_AT_LIMIT: Dict[str, Optional[bool]] = {}  # this tick's off-Q answers by task id (``_price_queue_at_limit``)
+# The (payer root, error type, a lock's reason, else the error's words) whose unanswered ledger the pass warned of: a
+# lock by its kind, its words carrying the wait a busy store measured (``usage_store._typed``). Never evicted.
+_UNANSWERED_LOGGED: set = set()
 
-    metadata = task.get("metadata") if isinstance(task.get("metadata"), dict) else {}
-    try:
-        actor = task.get("configured_subagent")
-        if str(task.get("delegation_role") or "").lower() == "subagent" and isinstance(actor, dict):
-            from ouroboros.subagent_runtime import configured_actor_route, validate_subagent_snapshot
-            from ouroboros.supervisor_route import validate_cognitive_route
 
-            model, local = configured_actor_route(validate_subagent_snapshot(actor),
-                                                  validate_cognitive_route(task.get("parent_cognitive_route")))
-            metadata = {**metadata, "model": model, "use_local_model": local}
-        ctx = SimpleNamespace(task_metadata=metadata, primary_route=None)
-        route_choice.bind_task_route(ctx, metadata, presence=bool(task.get("_presence_turn")))
-        model, use_local, _choice = route_choice.open_route(ctx, None)
-    except Exception:
-        log.warning("Route of queued %s unresolved; the money stop holds it", task.get("id"), exc_info=True)
-        return True
-    return paid_admission(provider_for_model(model, use_local=use_local), None)
+def _payer(row: Dict[str, Any]) -> pathlib.Path:
+    """The ledger a queued row's money is decided on: its payer (``usage_origin.payer_root``: the row's, else its
+    metadata's, as its worker reads it), else the pool's own root."""
+    return pathlib.Path(payer_root(row, _pool().DRIVE_ROOT))
+
+
+def _asked(row: Dict[str, Any], remaining: float) -> bool:
+    """Whether this tick decides a queued row's money (``_price_queue_at_limit``): its payer is the pool's own root at
+    this tick's reached limit (``remaining``) or another root, whose own read answers; unless another owner decides it:
+    its pause, a hold (no second pause row over it; an admission's: no receipt), its owner wait (the checkpoint
+    restores; the loop keeps its budget stop) or the owner's fresh input, its worker's start gate's
+    (``usage_admission.start_gate_owns``)."""
+    named, pool = payer_root(row), _pool().DRIVE_ROOT  # a funded tick asks nothing of a row its pool pays
+    if remaining > 0 and (not named or str(named) == str(pool) or pathlib.Path(named) == pathlib.Path(pool)):
+        return False  # (a path only for the pool's root named in another spelling)
+    from ouroboros.usage_admission import start_gate_owns
+
+    return not (isinstance(row.get("_budget_pause"), dict) or row.get("_owner_wait_resume") or start_gate_owns(row)
+                or budget_hold_fact(row) is not None or continuation_refusal(row) or row.get(ADMISSION_RECEIPT_HOLD))
+
+
+def _price_queue_at_limit(remaining: float) -> bool:
+    """Off Q, once a tick: owner 2A's one question for every queued row this tick decides (``_asked``), on that row's
+    own payer root: one ``usage_admission.global_limit_refusals`` per distinct root (``read="warm"``: no tariff is read
+    on this thread), whose quick read answers a root with room with no tariff at all. Under Q the pause sweep and the
+    chooser read only this map: a row it does not name, or whose tariff is being read, waits this tick. Another payer's
+    ledger is read within the display wait, never the loop's exact deadline, and one that cannot answer leaves only its
+    own rows waiting, warned of once per root and error in this process (``_UNANSWERED_LOGGED``), its repeats at
+    debug. A row whose roots name another install is never priced: the chooser's ownership decision
+    (``install_identity.foreign_task_refusal``) comes first, so no read touches that install's ledger, and the chooser
+    refuses and names the row as before. False: the pool's own money read failed, and the tick stops as for an
+    unavailable money authority."""
+    from ouroboros.install_identity import foreign_task_refusal
+    from ouroboros.runtime_limits import USAGE_DISPLAY_LOCK_TIMEOUT_SEC
+    from ouroboros.usage_admission import global_limit_refusals
+
+    _PAID_AT_LIMIT.clear()
+    pool = pathlib.Path(_pool().DRIVE_ROOT)
+    roots: Dict[pathlib.Path, Dict[str, Any]] = {}
+    with _queue_lock:
+        for row in _pool().PENDING:
+            if _asked(row, remaining):
+                roots.setdefault(_payer(row), {})[str(row.get("id") or "")] = dict(row)
+    for root, rows in roots.items():
+        rows = {key: row for key, row in rows.items() if foreign_task_refusal(row) is None}
+        if not rows:
+            continue  # no row to answer: no read
+        try:
+            _PAID_AT_LIMIT.update(global_limit_refusals(
+                rows, root=root, read="warm", wait=None if root == pool else USAGE_DISPLAY_LOCK_TIMEOUT_SEC))
+        except Exception as exc:
+            if root == pool:
+                log.error("Task assignment blocked: monetary authority unavailable", exc_info=True)
+                return False
+            seen = (str(root), type(exc).__name__, getattr(exc, "reason", None) or str(exc))
+            (log.debug if seen in _UNANSWERED_LOGGED else log.warning)(
+                "Queued rows paying from %s wait this tick: its ledger did not answer (%s)", root, exc)
+            _UNANSWERED_LOGGED.add(seen)
+    return True
 
 
 def _candidate_ineligible(queue, candidate, remaining, running, *, selected=(), refused=(), holders=None,
-                          leased=None, unresolved_invalid_id_set=(), own_claim: str = "", stat: bool = True) -> bool:
+                          unresolved_invalid_id_set=(), own_claim: str = "", stat: bool = True) -> bool:
     """The chooser's memory gates over one queued row, cheapest first, then the few stat reads a row they admitted
     pays (``stat``; the store gates are ``dispatch_choice``'s, read outside Q); also the launch's revalidation under Q
     (``own_claim``: the revalidating launch's own token, the one claim that does not exclude the row). Side-effect free
-    except that a moved room's binding refreshes the row's lease identity and a foreign root is named once, off Q."""
-    from ouroboros.project_lease import candidate_is_leasable, lane_holders, running_project_ids
+    except that a moved room's binding refreshes the row's room and folder and a foreign root is named once, off Q."""
+    from ouroboros.project_lease import candidate_is_leasable, lane_holders
     from ouroboros.project_placement import refresh_pending_placement
     from ouroboros.config import get_max_active_subagents_per_root
     from supervisor.conversation_lane import resumes_on_lane
@@ -693,7 +732,8 @@ def _candidate_ineligible(queue, candidate, remaining, running, *, selected=(), 
     root_task_id = str(candidate.get("root_task_id") or "").strip()
     claim = candidate.get(_LAUNCH_CLAIM) or {}
     if (task_id in refused or task_id in selected or candidate.get("_owner_hold")
-            or candidate.get("_project_admission_restore_hold") or claim and claim.get("token") != own_claim):
+            or candidate.get("_project_admission_restore_hold") or candidate.get(ADMISSION_RECEIPT_HOLD)
+            or claim and claim.get("token") != own_claim):
         return True
     if _pool()._invalid_depth_deferred(candidate, unresolved_invalid_id_set):
         return True
@@ -702,9 +742,9 @@ def _candidate_ineligible(queue, candidate, remaining, running, *, selected=(), 
     if queue_held():  # a deployment's hold: queued work waits for its required extensions; the carrier rechecks
         return True
     if (isinstance(candidate.get("_budget_pause"), dict) or budget_hold_fact(candidate) is not None
-            or continuation_refusal(candidate)):
-        # Durable #1196 hold: sibling unselected after root release, unrestorable
-        # continuation or failed grant revocation. Selection must be recorded before assignment.
+            or continuation_refusal(candidate) or archive_source_state(candidate)):
+        # Durable #1196 hold: sibling unselected after root release, unrestorable continuation, failed grant
+        # revocation or saved work its archive still owes or lost. Selection must be recorded before assignment.
         return True
     if (root_task_id in queue.BUDGET_ROOT_FENCES
             and not candidate.get("_owner_wait_resume")
@@ -727,18 +767,19 @@ def _candidate_ineligible(queue, candidate, remaining, running, *, selected=(), 
             return True
     if stat and not refresh_pending_placement(_pool().DRIVE_ROOT, candidate, lane=True):  # a moved room's binding first
         return True
-    if not resumes_on_lane(candidate):  # my human's returned turn holds no project lease (its lane's carrier takes it)
+    if not resumes_on_lane(candidate):  # my human's returned turn takes no folder lane (its lane's carrier takes it)
         holders = holders if holders is not None else lane_holders(running, _pool().PENDING)
-        if not candidate_is_leasable(candidate, leased if leased is not None else running_project_ids(running),
-                                     holders=holders):
+        if not candidate_is_leasable(candidate, holders):
             return True
     if not stat:
         return False
     if (_foreign_roots_refused(candidate) or not autonomous_work_enabled(candidate, _pool().DRIVE_ROOT)
             or not _pool().repo_writer_task_allowed(candidate)):
         return True
-    # Owner 2A: $0 work keeps running at the limit; its every send still meets reserve_attempt.
-    return remaining <= 0 and not candidate.get("_owner_wait_resume") and needs_paid_admission(candidate)
+    # Owner 2A: $0 work keeps running at the limit; its every send still meets reserve_attempt. The tick's off-Q answer
+    # on the row's own payer decides (``_price_queue_at_limit``): one it asks but does not name, or whose tariff is
+    # being read, waits.
+    return _asked(candidate, remaining) and _PAID_AT_LIMIT.get(task_id) is not False
 
 
 def _assign_returned_turns(queue, remaining, unresolved_invalid_id_set) -> bool:
@@ -746,7 +787,7 @@ def _assign_returned_turns(queue, remaining, unresolved_invalid_id_set) -> bool:
 
     The one predicate of queued work (``dispatch_choice.choose`` over this lane's rows: holds, money, Stop,
     placement, the launch's store gates, C2 and its repair), the launch and its revalidation, without what binds the
-    project pool alone: its fence, the owner's cap and the project lease. A dispatchable turn left without an idle
+    project pool alone: its fence, the owner's cap and the folder lane. A dispatchable turn left without an idle
     carrier is the lane's to start one for. False: the chooser blocked. The caller holds no lock."""
     from supervisor.conversation_lane import note_returns_waiting, ready_idle_carrier, resumes_on_lane
     from supervisor.dispatch_choice import choose
@@ -780,19 +821,9 @@ def _assign_returned_turns(queue, remaining, unresolved_invalid_id_set) -> bool:
 
 
 def assign_tasks() -> None:
-    """One tick's assignment: warm returns, queue hygiene under Q, my human's returned turns onto the conversation
-    lane's carriers (``_assign_returned_turns``, under a fenced project pool too), then ``dispatch_choice.run_pass``
-    over free capacity (nothing is chosen or read when no worker is idle and no process may start; the machine is
-    read only when chosen work needs a new process), then growth to the demand that pass found, admitted by that
-    pass's reading."""
-    from ouroboros.store_hot_facts import statuses_ahead
-    from ouroboros.task_results import (STATUS_CANCELLED, STATUS_FAILED, STATUS_SCHEDULED,
-                                        observed_cancel_axes, write_task_result)
-    from supervisor import queue
-    from supervisor.dispatch_choice import run_pass
-    from supervisor.state import budget_remaining
+    """Grant warm returns, assign returned turns and project work, then reconcile the eligible lanes."""
+    from supervisor.conversation_lane import reconcile_without_project_assignment
     from supervisor.worker_owner_wait import grant_warm_returns
-    from supervisor.conversation_lane import note_returns_waiting, reconcile_under_project_fence, resumes_on_lane
     from supervisor.worker_pool_lifecycle import _WORKER_LIFECYCLE_LOCK, reconcile_worker_capacity
 
     # The loop never waits behind an off-loop respawn or generation stop holding the lifecycle
@@ -802,10 +833,30 @@ def assign_tasks() -> None:
         return
     try:
         grant_warm_returns()
-        if _pool()._WORKER_POOL_DISABLED_REASON:
-            reconcile_under_project_fence()
     finally:
         _WORKER_LIFECYCLE_LOCK.release()
+    passed = _assign_before_capacity()
+    if passed is None or not _WORKER_LIFECYCLE_LOCK.acquire(blocking=False):
+        return
+    try:
+        if passed is _CONVERSATION_ONLY:
+            reconcile_without_project_assignment()
+        else:
+            reconcile_worker_capacity(*passed)
+    finally:
+        _WORKER_LIFECYCLE_LOCK.release()
+
+
+def _assign_before_capacity():
+    """Return None to stop the tick, _CONVERSATION_ONLY for the project fence, else the project pass."""
+    from ouroboros.store_hot_facts import statuses_ahead
+    from ouroboros.task_results import (STATUS_CANCELLED, STATUS_FAILED, STATUS_SCHEDULED,
+                                        observed_cancel_axes, write_task_result)
+    from supervisor import queue
+    from supervisor.conversation_lane import note_returns_waiting, resumes_on_lane
+    from supervisor.dispatch_choice import run_pass
+    from supervisor.state import budget_remaining
+
     _tick_parked_work(queue)  # custody observation may wait on a remote operation
     st = _pool().load_state()  # the state file, and below the money projection, are read outside Q
     # The cancel hygiene's one statuses() SELECT is read here, before Q; rows queued since are read under it.
@@ -815,7 +866,7 @@ def assign_tasks() -> None:
         if not _pool()._drop_cancelled_pending():
             log.error("Task assignment blocked: cancellation authority or custody state is indeterminate")
             queue.persist_queue_snapshot(reason="cancellation_authority_indeterminate")
-            return
+            return None
         _pool()._retry_terminalization_pending_for_assignment(queue)
         from supervisor.task_admission import revalidate_project_holds
         revalidate_project_holds()
@@ -834,26 +885,22 @@ def assign_tasks() -> None:
         fenced = bool(_pool()._WORKER_POOL_DISABLED_REASON)  # the project pool's fence, never the lane's
         if fenced and not any(resumes_on_lane(task) for task in _pool().PENDING):
             note_returns_waiting(0)
-            return
+            return _CONVERSATION_ONLY
     try:  # every loop tick: ride the snapshot; a refusal re-reads exactly, reserve_attempt is the gate
         remaining = budget_remaining(st, strict=True, allow_stale=True)  # this tick refuses at zero
     except Exception:
         log.error("Task assignment blocked: monetary authority unavailable")
-        return
+        return None
+    if not _price_queue_at_limit(remaining):
+        return None
     with _queue_lock:
-        if remaining <= 0:
+        if any(answer is True for answer in _PAID_AT_LIMIT.values()):  # a payer's reached limit refuses a row
             planned = []
             for task in _pool().PENDING:
                 if fenced and not resumes_on_lane(task) or _pool()._invalid_depth_deferred(task, unresolved_invalid_id_set):
                     continue  # (a fenced pool's own rows wait for Restart)
-                if isinstance(task.get("_budget_pause"), dict):
-                    continue
-                if budget_hold_fact(task) is not None or continuation_refusal(task):
-                    continue  # Held, not paused: no second pause row over the hold.
-                if task.get("_owner_wait_resume"):
-                    continue  # Restore the checkpoint; the loop still owns its budget stop.
-                if not needs_paid_admission(task):
-                    continue  # owner 2A: $0 work is neither paused nor stripped of its grant at the limit
+                if not _asked(task, remaining) or _PAID_AT_LIMIT.get(str(task.get("id") or "")) is not True:
+                    continue  # owner 2A: $0 work is neither paused nor stripped of its grant; undecided waits a tick
                 if isinstance(task.get("_budget_pause_resume"), dict):
                     # Money vanished between the grant and this dispatch: the
                     # single-use grant returns to its exact pause, never to a
@@ -864,13 +911,10 @@ def assign_tasks() -> None:
                     queue.persist_queue_snapshot(reason="budget_exact_resume_revoked")
                     continue
                 task_id = str(task.get("id") or "")
-                cost_fields = _pool().reconstruct_task_cost(
-                    task_id, fields=True,
-                    drive_root=pathlib.Path(task.get("budget_drive_root") or _pool().DRIVE_ROOT),
-                )
+                cost_fields = _pool().reconstruct_task_cost(task_id, fields=True, drive_root=_payer(task))
                 if cost_fields.get("cost_accounting_status") != "available":
                     log.error("Budget pause blocked: task attempt history unavailable for %s", task_id)
-                    return
+                    return None
                 from supervisor.restart_retention import returned_before_body
 
                 seed = bool((returned_before_body(task) or {}).get("seed_return"))  # D5: its given-back attempt never put
@@ -902,7 +946,7 @@ def assign_tasks() -> None:
             newly_paused, held_ids, terminal_ids = [], [], []
             for task, pause, cost_fields in planned:
                 task_id = str(task.get("id") or "")
-                result_root = pathlib.Path(task.get("budget_drive_root") or _pool().DRIVE_ROOT)
+                result_root = _payer(task)
                 try:
                     if pause["replay_safe"]:
                         task["_budget_pause"] = pause
@@ -955,8 +999,8 @@ def assign_tasks() -> None:
                     _pool().send_with_budget(
                         int(st["owner_chat_id"]),
                         "🚫 Model budget reached. Queued tasks that need paid model calls are paused before "
-                        "dispatch; subscription and local work continues. Raising the limit does not resume "
-                        "them automatically: Resume continues each one.",
+                        "dispatch; work whose next call can still run free continues. Raising the limit does not "
+                        "resume them automatically: Resume continues each one.",
                         role="system", system_type="budget_notice")
                 queue.persist_queue_snapshot(reason="budget_paused_before_dispatch")
             # Selection still runs (and repairs stale grants); capacity upkeep stays possible at zero money.
@@ -982,13 +1026,6 @@ def assign_tasks() -> None:
                 _pool().send_with_budget(int(st["owner_chat_id"]), evo_block, role="system", system_type="evolution_notice")
             queue.persist_queue_snapshot(reason="evolution_blocked_light")
 
-    if not _assign_returned_turns(queue, remaining, unresolved_invalid_id_set) or fenced:
-        return  # a fenced project pool assigns only my human's returned turns, and grows nothing
-    passed = run_pass(queue, remaining, unresolved_invalid_id_set)
-    if passed is None:
-        return  # a malformed depth whose terminal could not be written stops this pass, growth included
-    if _WORKER_LIFECYCLE_LOCK.acquire(blocking=False):
-        try:
-            reconcile_worker_capacity(*passed)  # the demand, and the pass's reading of the machine
-        finally:
-            _WORKER_LIFECYCLE_LOCK.release()
+    if not _assign_returned_turns(queue, remaining, unresolved_invalid_id_set):
+        return None
+    return _CONVERSATION_ONLY if fenced else run_pass(queue, remaining, unresolved_invalid_id_set)

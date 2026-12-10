@@ -42,9 +42,10 @@ from ouroboros.review_slot_cancel import (  # noqa: F401 — re-exported seam su
 from ouroboros.review_dispatch import bind_api_review_paid_stamp, invoke_late_review_paid_stamp, invoke_review_paid_stamp, review_operation_binding
 from ouroboros.usage_accounting import POSITIVE_PHYSICAL_ATTEMPT_STATES, BillingAuthorityUnavailable
 from ouroboros.delegate_custody_usage import (
-    ReviewAttemptCosts, model_identity_delta, observe_failed_review_send, observe_session_usage, run_names,
+    ReviewAttemptCosts, observe_failed_review_send, observe_session_usage, run_names, session_model_delta,
 )
 from ouroboros.delegate_start_instructions import READONLY_SOURCE_SCOPE
+from ouroboros.review_frames import frames_for_send, send_with_frames
 from ouroboros.triad_review import (
     TWO_PART_SESSION_OUTPUT_SCHEMA,
     default_output_contract,
@@ -153,9 +154,6 @@ class ReviewSessionWaitingOnUser(RuntimeError):
     deliberate non-goal (owner: no host-wait for a review lane; see docs/ARCHITECTURE.md).
     """
 
-_DELIVERY_RANK = {"api_chat": 0, "native_tool_rounds": 1, "agent_session": 2}
-
-
 def slot_delivery(slot: Any) -> str:
     """The delivery a slot runs on — `api_chat` (packet), `native_tool_rounds`
     (an api row bound to a configured subagent) or `agent_session` — the same
@@ -163,13 +161,6 @@ def slot_delivery(slot: Any) -> str:
     if getattr(slot, "route", None) is ReviewRouteKind.AGENT_SESSION:
         return "agent_session"
     return "native_tool_rounds" if getattr(slot, "retrieves", False) else "api_chat"
-
-
-def panel_delivery_class(slots: Any) -> str:
-    """A panel's delivery CLASS is its slowest delivery: session over native
-    over packet, and an empty panel is a packet panel. TELEMETRY classification
-    only (owner R52) — it labels the timing row and paces nothing."""
-    return max((slot_delivery(slot) for slot in slots or ()), key=_DELIVERY_RANK.__getitem__, default="api_chat")
 
 
 # Policy keys a retrieving executor consumes itself (`review_native_episode`,
@@ -408,7 +399,6 @@ class ApiChatReviewExecutor(ReviewSlotExecutor):
         request, slot = self.assignment.request, self.assignment.slot
         if self._chat_kwargs is None:
             self._chat_kwargs = {
-                "messages": self.messages,
                 "model": slot.model,
                 "chat_conversation_id": self.assignment.call_id,
                 "model_role": slot.model_role,
@@ -436,9 +426,14 @@ class ApiChatReviewExecutor(ReviewSlotExecutor):
         )
         self._chat_kwargs.update(caller_deadline_arguments(getattr(request, "deadline_at", ""),
                                 getattr(self, "_logical_deadline_monotonic", None), reserve_sec=get_finalization_grace_sec()))
+        # The author's frames join this physical send only; the prompt record keeps the text messages.
+        self._chat_kwargs["messages"] = frames_for_send(self)
         return self._chat_kwargs
 
     def execute(self) -> ReviewAttemptResult:
+        return send_with_frames(self, self._send)
+
+    def _send(self) -> ReviewAttemptResult:
         chat_kwargs = self._kwargs()
         chat = getattr(self.llm, "chat", None)
         async_chat = getattr(self.llm, "chat_async", None)
@@ -463,7 +458,7 @@ class ApiChatReviewExecutor(ReviewSlotExecutor):
                 # cannot double-charge a route that already marked dispatch.
                 capture = getattr(exc, "physical_attempt_capture", None)
                 if str(getattr(capture, "state", "") or "") in POSITIVE_PHYSICAL_ATTEMPT_STATES:
-                    invoke_late_review_paid_stamp(self.assignment.dispatch_stamp)
+                    self._stamp_failed = invoke_late_review_paid_stamp(self.assignment.dispatch_stamp)
                 self.attempt_costs.failed(observe_failed_review_send(self.usage_observer, exc))
                 raise
         # Null/non-object provider messages follow the caller's empty-response rail.
@@ -687,7 +682,7 @@ def run_delegated_review_session(*, prompt: str, root: str, custody_drive: Any,
     from ouroboros.delegate_pending import store_facts
     from ouroboros.gateways.claudexor import ClaudexorUnavailable, final_attempt_facts
     from ouroboros.remote_deadline import start_proven_unrun
-    from ouroboros.subagents import delegated_run_shape
+    from ouroboros.subagents import delegated_run_shape, family_admission, family_refusal_detail
     from ouroboros.usage_accounting import current_usage_scope
     from ouroboros.review_checking import bind_checking_thread, session_checking, terminal_seat_evidence
     task_id, surface, slot_id, timeout_sec, logical_key_extra, output_schema, \
@@ -747,12 +742,15 @@ def run_delegated_review_session(*, prompt: str, root: str, custody_drive: Any,
             require_delegated_review_threads(gateway)
         if not recovering and not run_id and not (use_thread and thread_id):
             _require_route_headroom(gateway, route, shape)
+        elif not run_id and (unadmitted := family_admission(gateway, route.model)):  # a turn or a recovery resend too
+            raise ReviewRouteUnavailable(f"delegated review route unavailable: {unadmitted}. "
+                                         f"{family_refusal_detail(unadmitted)}", code=unadmitted)
         if not recovering:
             from ouroboros.delegate_registration_policy import minted_root, resolve_for_start
             if shape.investigation:  # a thread advances its own clone; a run gets a copy per operation
-                checking = session_checking(gateway, facts=checking, custody_drive=custody_drive, task_id=task_id,
-                    operation_id=str(invocation.operation_id or ""), root=root, source=invocation.checking_source,
-                    shape=shape, thread_seat=f"{surface}:{slot_id}" if use_thread else "", thread_id=thread_id, route_id=route.route_id)
+                checking = session_checking(gateway, facts=checking, custody_drive=custody_drive, task_id=task_id, root=root,
+                    operation_id=str(invocation.operation_id or ""), source=invocation.checking_source, shape=shape, route_id=route.route_id,
+                    thread_seat=f"{surface}:{slot_id}" if use_thread else "", thread_id=thread_id, delivery_facts=delivery_facts)
             invocation_id = custody.new_invocation_id()
             schema_asked = bool(output_schema) and _effective_route_carries_schema(gateway, route.route_id)
             key = custody.idempotency_key(
@@ -800,7 +798,7 @@ def run_delegated_review_session(*, prompt: str, root: str, custody_drive: Any,
                     **({"project_persistent": persistent} if registration_resolution is not None else {}),
                     route=route.route_id, surface=surface, slot_id=slot_id,
                     **store_facts({"handshake_store_id": getattr(gateway, "store_identity", ""), "store_identity_unproven": True}),
-                    root_task_id=root_task_id, parent_task_id=parent_task_id, review_source_delivery=delivery_facts,  # #112: recovery replays the row's lineage
+                    root_task_id=root_task_id, parent_task_id=parent_task_id,  # #112: recovery replays the row's lineage
                     work_order_source_request=delivery_facts, prompt_cache_ttl=delivery_facts.get("prompt_cache_ttl"),
                     **usage_custody, **checking.get("custody", {}), **seat_engine)
             except BillingAuthorityUnavailable as exc:  # raised before any row or POST: unsent, unpaid, unrequested
@@ -977,7 +975,7 @@ def _require_route_headroom(gateway: Any, route: Any, shape: Any) -> None:
     """A fresh seat starts only on a route with headroom: a spent subscription window fails the slot
     typed, never a silent fallback onto metered API spend."""
     from ouroboros.gateways.claudexor import WINDOW_EXHAUSTED_CODES, ClaudexorSubscriptionWindowExhausted
-    from ouroboros.subagents import route_health
+    from ouroboros.subagents import family_refusal_detail, route_health
 
     unavailable, reset_at = route_health(gateway, route.route_id, shape, route_model=route.model,
                                          pinned_profile=str(getattr(route, "profile_id", "") or ""))
@@ -990,7 +988,9 @@ def _require_route_headroom(gateway: Any, route: Any, shape: Any) -> None:
             + "; this slot fails typed — never a silent fallback onto metered API spend",
             reset_at=reset_at, code=(unavailable or "subscription_window_exhausted"))
     if unavailable:
-        raise ReviewRouteUnavailable(f"delegated review route unavailable: {unavailable}", code=unavailable)
+        detail = family_refusal_detail(unavailable)
+        raise ReviewRouteUnavailable(f"delegated review route unavailable: {unavailable}"
+                                     + (f". {detail}" if detail else ""), code=unavailable)
 
 
 def _session_thread_receipt(gateway: Any, thread_id: str, run_id: str, turn_id: str, route: Any,
@@ -1166,26 +1166,18 @@ def session_identity_deltas(slot: Any, facts: Dict[str, Any]) -> List[Dict[str, 
     """Disclose final-attempt identity versus the frozen request, also during pure collection."""
     deltas = []
     effective_routes = facts.get("effective_route_ids") or []
+    pinned = {"kind": "capability_delta", "requested": f"route {facts['route_id']} (pinned pool)"}
     if not effective_routes:
-        deltas.append({
-            "kind": "capability_delta",
-            "requested": f"route {facts['route_id']} (pinned pool)",
-            "effective": "final-attempt route observation unavailable; pinned pool could not be verified",
-            "reason": "session_route_observation_unavailable",
-        })
+        deltas.append({**pinned, "reason": "session_route_observation_unavailable",
+                       "effective": "final-attempt route observation unavailable; pinned pool could not be verified"})
     elif facts["route_id"] and set(effective_routes) != {facts["route_id"]}:
         # Belt over the pin: the request names exactly one eligible
         # harness, so the engine's receipt disagreeing is drift that must
         # surface loudly, never a quietly accepted substitute route.
-        deltas.append({
-            "kind": "capability_delta",
-            "requested": f"route {facts['route_id']} (pinned pool)",
-            "effective": "route(s) " + ", ".join(effective_routes),
-            "reason": "session_ran_off_pinned_route",
-        })
+        deltas.append({**pinned, "effective": "route(s) " + ", ".join(effective_routes),
+                       "reason": "session_ran_off_pinned_route"})
     slot_model = str(slot.model or "")
     session_target = str(getattr(slot, "session_target", "") or "")
-    from ouroboros.provider_models import normalize_model_identity
     if session_target:
         # Structured rows keep the opaque ``harness[=model]`` target in
         # ``slot.model`` for row identity/display, while the daemon sees
@@ -1196,11 +1188,8 @@ def session_identity_deltas(slot: Any, facts: Dict[str, Any]) -> List[Dict[str, 
 
         parsed_target = parse_subagent_harness(session_target)
         slot_model = str(getattr(parsed_target, "model", "") or "")
-    if (
-        slot_model and facts["model"]
-        and normalize_model_identity(slot_model) != normalize_model_identity(facts["model"])
-    ):
-        deltas.append(model_identity_delta(slot_model, facts["model"]))
+    if (delta := session_model_delta(slot_model, {**(facts.get("observed_attempt") or {}), "model": facts["model"]})):
+        deltas.append(delta)
     return deltas
 
 
@@ -1345,6 +1334,8 @@ class AgentSessionReviewExecutor(ReviewSlotExecutor):
         return drive
 
     def _run_session(self) -> None:
+        from ouroboros.review_continuation import PREFIX
+
         request, slot = self.assignment.request, self.assignment.slot
         try:  # Local argument preparation, before any delegated transport can run.
             root, drive, prompt = str(request.session_root or "").strip(), self._custody_drive(), self.session_prompt
@@ -1380,7 +1371,8 @@ class AgentSessionReviewExecutor(ReviewSlotExecutor):
                 checking_source=getattr(request, "checking_source", None) or None,
                 answer_binding=(review_operation_binding(request, slot, self.assignment.call_id)
                                 if request.surface == "multi_model_review" else None),
-                first_send_only=bool(self._first_send_only and not self._handoff_entered),
+                first_send_only=(request.surface == "plan_review" and self.assignment.call_id.startswith(PREFIX)
+                                 or (self._first_send_only and not self._handoff_entered)),
             )
         except BaseException as exc:
             if not self._retry_state and not request.reconcile_only:

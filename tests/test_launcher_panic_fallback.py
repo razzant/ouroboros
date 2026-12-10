@@ -15,10 +15,11 @@ import pytest
 def test_real_launcher_stop_and_next_boot_keep_panic_authority(tmp_path, server_mode, surface):
     from ouroboros.test_environment import isolated_environment
     from ouroboros.platform_layer import pid_is_alive
+    from tests._shared import suite_python
     repo = pathlib.Path(__file__).resolve().parents[1]
     env = isolated_environment(tmp_path, repo)
     root = pathlib.Path(env['OUROBOROS_DATA_DIR'])
-    command = [sys.executable, '-m', 'tests.test_launcher_panic_fallback', server_mode, surface]
+    command = [suite_python(), '-m', 'tests.test_launcher_panic_fallback', server_mode, surface]
     output = root / 'launcher-test.log'
     try:
         with output.open('w') as log:
@@ -36,7 +37,7 @@ def test_real_launcher_stop_and_next_boot_keep_panic_authority(tmp_path, server_
         with acting_as(root):  # this test launched the isolated installation
             stop_ledgered_processes(root, {'test_hung_server', 'test_work'}, timeout_sec=2)
     # A new isolated interpreter exercises the real boot consumer, never server.main.
-    boot = subprocess.run([sys.executable, '-m', 'tests.test_launcher_panic_fallback', 'next-boot'],
+    boot = subprocess.run([suite_python(), '-m', 'tests.test_launcher_panic_fallback', 'next-boot'],
                           cwd=repo, env=env, capture_output=True, text=True, timeout=20)
     assert boot.returncode == 0, boot.stdout + boot.stderr
     assert 'BOOT_CONTROLS_OFF_NO_RETURN' in boot.stdout
@@ -54,13 +55,14 @@ def _exercise(mode, surface="tray"):
         workers.PENDING, workers.RUNNING = [], {}
         queue.init_queue_refs(workers.PENDING, workers.RUNNING, {'value': 0})
         from supervisor.worker_chat_lane import auto_resume_after_restart
+        queue.restore_pending_from_snapshot()  # server boot's order: the restore holds work by the input first
         auto_resume_after_restart()
         saved = state.load_state()
         assert saved['bg_consciousness_enabled'] is False
         assert saved['evolution_mode_enabled'] is False
         assert saved['evolution_owner_stopped'] is True
         assert not workers.PENDING
-        assert not (root / 'state/panic_stop.flag').exists()
+        assert (root / 'state/panic_stop.flag').read_bytes() == b''  # received: that file emptied in place
         print('BOOT_CONTROLS_OFF_NO_RETURN')
         return
     state.init_state()
@@ -99,7 +101,7 @@ def _exercise(mode, surface="tray"):
     else:
         api = background.DesktopApi()
         api._background = bg
-        assert api.panic_stop() == {'status': 'stopping'}
+        assert api.panic_stop() == {'status': 'stopping', 'persisted': True}
     assert bg.shutdown.is_set() and bg.quit.is_set()
     # The real non-daemon emergency owner must persist and hard-exit this interpreter.
     threading.Event().wait(20)

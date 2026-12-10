@@ -21,14 +21,15 @@ from types import SimpleNamespace
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Tuple
 
 from ouroboros import context_budget
+from ouroboros.context_input_selection import SENT_POINTER_KEY
 from ouroboros.context_timing import timed_section
 from ouroboros import memory_view as mv
 from ouroboros import memory_view_conversations as conversations
 from ouroboros import memory_view_legacy as legacy
 from ouroboros.memory_forms import (LADDER, list_elements as _list_elements, ordinary_pairs, normalized, swallowed,
                                     form_counts, holding_room, NormalizedLevels, Selection, supersedes, WorkPrices, restore,
-                                    ORDINARY_STAGES, TELLING_STAGES, ROOM_STEPS)
-from ouroboros.memory_form_facts import holding_lines, telling_emergency, physical_floor
+                                    ORDINARY_STAGES, STAGES, TELLING_STAGES, ROOM_STEPS)
+from ouroboros.memory_form_facts import forms_text, holding_lines, telling_emergency, physical_floor
 from ouroboros.memory_view_work import PROGRAM_HISTORY_HEAD, has_program_history, model_room as model_room
 from ouroboros.chat_chain import parse_address
 from ouroboros.context_layout import WHOLE_OR_OUTLINE_STEPS
@@ -107,17 +108,17 @@ class ViewFit:
         return mv.room_chars(self.snapshot, self.level, floor_note=self.note)
 
     def model_parts(self, opening_address: str) -> Tuple[str, str]:
-        """The room a send carries: its system part and program data (``model_room``), drawn once per opening note."""
+        """The room a send carries: its system part and program data (``model_room``), drawn once per opening note,
+        and where that part's closed pages of the record end (``room_pages``, read by ``capture_system_projection``)."""
         drawn = self.__dict__.setdefault("_model_parts", {})
         if opening_address not in drawn:
             from ouroboros.context_assembly_trace import RoomWitness
 
-            witness = RoomWitness(self.snapshot)
-            room, data = model_room(self.snapshot, self.level, floor_note=self.note,
-                                    opening_address=opening_address, observe=witness.observe, witness=witness.part)
-            drawn[opening_address] = (room, data, witness.pieces)
-        room, data, pieces = drawn[opening_address]
-        self.room_pieces = pieces
+            witness, pages = RoomWitness(self.snapshot), {}
+            room, data = model_room(self.snapshot, self.level, floor_note=self.note, opening_address=opening_address,
+                                    observe=witness.observe, witness=witness.part, pages=pages)
+            drawn[opening_address] = (room, data, witness.pieces, pages)
+        room, data, self.room_pieces, self.room_pages = drawn[opening_address]
         return room, data
 
 
@@ -181,7 +182,8 @@ class _Elements:
 
     def level(self, taken, by_budget: int = 0) -> mv.FloorLevel:
         """The level of ``(step, id)`` pairs, each step's ids in ladder order."""
-        chosen = ((step, tuple(i for i in self.ids.get(step, ()) if (step, i) in taken)) for step in LADDER)
+        steps = {step for step, _ in taken}
+        chosen = ((step, tuple(i for i in self.ids.get(step, ()) if (step, i) in taken)) for step in LADDER if step in steps)
         return mv.FloorLevel(tuple((step, ids) for step, ids in chosen if ids), by_budget=by_budget)
 
 
@@ -211,17 +213,19 @@ def degradable_elements(snapshot: mv.MemoryViewSnapshot) -> Tuple[Tuple[str, str
 
 def floor_allowances(*, window_tokens: Optional[int], output_reserve_tokens: Optional[int], non_memory_tokens: int,
                      target_tokens: Optional[int] = None, calibration_ratio: float = 1.0,
-                     work_room_levels: int = 1, boundary_tokens: Optional[int] = None) -> Dict[str, Optional[int]]:
+                     work_room_levels: int = 1, boundary_tokens: Optional[int] = None, target_input_only: bool = False) -> Dict[str, Optional[int]]:
     """One start bound for all unsolicited material; a physical bound for uncovered owner rows."""
     frame = dict(output_reserve_tokens=output_reserve_tokens, non_memory_tokens=non_memory_tokens,
                  calibration_ratio=calibration_ratio, margin_count=work_room_levels, boundary_tokens=boundary_tokens)
     physical = context_budget.request_context_budget(window_tokens=window_tokens, **frame)
-    start = context_budget.request_context_budget(window_tokens=window_tokens, target_tokens=target_tokens, **frame)
+    start = context_budget.request_context_budget(window_tokens=window_tokens, target_tokens=target_tokens, target_input_only=target_input_only, **frame)
     # A target names its cuts only where it is tighter than the window's own start bound, never the window's cut
     window = physical["with_margin_tokens"]  # None: an unknown window, the target alone bounds the start
-    budget = start["with_margin_tokens"] if target_tokens and (window is None or start["with_margin_tokens"] < window) else None
+    bounds = context_budget.target_bounds_start(
+        target_tokens, window_tokens, output_reserve_tokens,
+        margin_count=work_room_levels, boundary_tokens=boundary_tokens, input_only=target_input_only)
     return {"margin": start["with_margin_tokens"], "physical": physical["without_margin_tokens"], "window": window,
-            "budget": budget}
+            "budget": start["with_margin_tokens"] if bounds else None}
 
 
 def max_room_fact(snapshot: Optional[mv.MemoryViewSnapshot], core: Any, governance: Iterable[str], *, story: int, fixed: int,
@@ -604,25 +608,30 @@ def fit_memory_view(snapshot: mv.MemoryViewSnapshot, allowances: Mapping[str, Op
     # A Max view floored at my tellings keeps my human's words while the Body Map is whole: when the window cannot
     # hold it, the Map steps down to its parts first (the next frame), and only there may the window take them (4A).
     physical = None if floor is not None and floor_bound is None else allowances.get("physical")
+    # A kept range may be mine: it cannot cover open owner words newly shortened by the window.
+    # Sealed project words render separately; a range newly selected by the window may still grow.
+    room = snapshot.room or {}
+    form = ("F7a", str(room.get('room_id')))
+    kept_range = form in old
+    open_rows = ({row['address'] for row in room.get('lane1') or ()}
+                 if kept_range and physical is not None and current > physical else set())
     for step, ident, _whole, _short in uncovered:
         if physical is None or current <= physical:
             break
         if (step, ident) not in taken:
             taken.add((step, ident))
+            if kept_range and ident in open_rows:
+                taken.discard(form)
             forced.update([(step, ident)] if floor is not None else ())  # the window's cut, never a floored target's
             current = measure(level(taken))
-            if current > physical:
-                form = ("F7a", str((snapshot.room or {})['room_id']))
-                if form[1] not in table.ids.get("F7a", ()):
-                    continue
-                had_form = form in taken
+            if current > physical and form not in taken and form[1] in table.ids.get("F7a", ()):
+                marked = floor is not None and form not in forced
                 taken.add(form)
-                marked = floor is not None and not had_form and form not in forced
                 forced.update([form] if marked else ())  # priced as the window's cut, its receipt included
                 after = measure(level(taken))
                 if after < current:
-                    current = after
-                elif not had_form:
+                    current, kept_range = after, False
+                else:
                     taken.discard(form)
                     if marked:
                         forced.discard(form)
@@ -631,11 +640,13 @@ def fit_memory_view(snapshot: mv.MemoryViewSnapshot, allowances: Mapping[str, Op
 
 def ordinary_level(snapshot, stages_of=ORDINARY_STAGES):
     """All ordinary replacements, retaining every source that has no in-view telling; with ``TELLING_STAGES``
-    (``telling_level``) every form down to my telling or a conversation's line, nothing below it."""
+    (``telling_level``) every form down to my telling or a conversation's line, nothing below it. A child that starts
+    at its parent's level of my story holds those forms beside them (``inherited_pairs``)."""
     table, key = _elements(snapshot), "_ordinary_level" if stages_of is ORDINARY_STAGES else "_telling_level"
     previous, level = snapshot.__dict__.get(key, (None, None))
     if previous is not table:
-        level = table.level(normalized(ordinary_pairs(snapshot, table.listed, stages_of), table.replacements[0]))
+        level = table.level(normalized(ordinary_pairs(snapshot, table.listed, stages_of) | inherited_pairs(snapshot),
+                                       table.replacements[0]))
         object.__setattr__(snapshot, key, (table, level))
     return level
 
@@ -680,66 +691,197 @@ def kept_level(snapshot: mv.MemoryViewSnapshot, facts: Mapping[str, Any]) -> mv.
     return mv.FloorLevel(by_budget=budget)
 
 
+# A default child starts with my story no finer than I hold it when I schedule it (owner, 6 Dec 2026): the story
+# forms of my view as ranges of their places (``story_floor_of``), carried as the child's ``story_floor`` intent and
+# held on its captured view (``MemoryViewSnapshot.story_floor``), where every start walk reads them
+# (``inherited_pairs``). A default, never a ceiling: ``memory_view`` story true sends the story whole, false none.
+PLACED_STEPS = ("F5l", "F5", "F7")  # found again by their records' places; a retold room (F3) by id, F5a as a flag
+PARENT_LEVEL = "the level my parent sent my story at"  # what a child's floor note names for those forms
+
+
+def _story_places(snapshot: mv.MemoryViewSnapshot) -> Dict[Tuple[str, str], List[int]]:
+    """Each story form's place in its step's order (``memory_forms.list_elements``), from what its record keeps in every
+    capture of the same chronicle: its stage, its ``floor_order`` (covered-period start, then sequence) and, for a
+    carried human quote (F7), its index on the page. A form whose record keeps no order has no place."""
+    table = _elements(snapshot)
+    previous, places = snapshot.__dict__.get("_story_places", (None, None))
+    if previous is not table:
+        orders = {str(entry["id"]): entry["floor_order"] for entry in snapshot.story
+                  if isinstance(entry.get("floor_order"), list)}
+        places = {}
+        for step in PLACED_STEPS:
+            for ident in table.ids.get(step, ()):
+                record, _sep, index = ident.removeprefix("quote:").rpartition(":") if step == "F7" else (ident, "", "")
+                if (step != "F7" or ident.startswith("quote:")) and record in orders:
+                    places[step, ident] = [STAGES.index(table.stages[step, ident]), *orders[record],
+                                           *([int(index)] if step == "F7" else [])]
+        object.__setattr__(snapshot, "_story_places", (table, places))
+    return places
+
+
+def story_floor_of(plan: Any, mode: Optional[str]) -> Dict[str, Any]:
+    """My story's forms in my own view (``own_view``) in ``mode``, as each placed step's runs of its order named by their
+    first and last places (``_story_places``), each retold room shown as one line by its id and the story list as a
+    flag, with ``sequence``, the newest chronicle record my capture read: the level a default child starts from
+    (``inherited_pairs``). Places and ids only, no text or revision. ``{}`` where I hold my story whole, hold none,
+    or no captured view of mine says how I hold it (that child then starts whole, as before)."""
+    core = getattr(plan, "core", None)
+    if core is None or not core.memory_view_json or str(mode or "") not in MODES:
+        return {}
+    plan = own_view(plan)
+    sequence, snapshot = plan.core.memory_view_sequence, mv.snapshot_from_json(plan.core.memory_view_json)
+    if type(sequence) is not int:
+        return {}
+    table, places, chosen = _elements(snapshot), _story_places(snapshot), {}
+    for step, ids in kept_level(snapshot, plan.projection(mode).memory_facts).addressed:
+        chosen.setdefault(step, set()).update(ids)
+    floor: Dict[str, Any] = {"F3": sorted(chosen.get("F3", ()))}
+    for step in PLACED_STEPS:
+        runs: List[List[List[int]]] = []
+        last = None  # the position of the run's last form in this step's order; a run never spans two stages
+        for n, ident in enumerate(table.ids.get(step, ())):
+            if ident in chosen.get(step, ()) and (step, ident) in places:
+                if last == n - 1 and places[step, ident][0] == runs[-1][1][0]:
+                    runs[-1][1] = places[step, ident]
+                else:
+                    runs.append([places[step, ident], places[step, ident]])
+                last = n
+        floor[step] = runs
+    floor["F5a"] = bool(floor["F5"] and chosen.get("F5a"))
+    floor = {step: value for step, value in floor.items() if value}
+    return {"forms": FORMS_VERSION, "sequence": sequence, **floor} if floor else {}
+
+
+def carried_story_floor(value: Any) -> Dict[str, Any]:
+    """A carried ``story_floor`` (``story_floor_of``, its only writer) that names these forms (``FORMS_VERSION``), else
+    ``{}``, named once in the log: a floor carried across an update that changed the forms is not read, and that child's
+    story starts whole, as its own start fits it."""
+    if isinstance(value, Mapping) and value.get("forms") == FORMS_VERSION and type(value.get("sequence")) is int:
+        return dict(value)
+    if value:
+        log.warning("A carried story floor of other forms is not read; the story starts whole: %.300r", value)
+    return {}
+
+
+def inherited_pairs(snapshot: Optional[mv.MemoryViewSnapshot]) -> frozenset:
+    """The story forms my parent sent when it scheduled me (``MemoryViewSnapshot.story_floor``), found again in this
+    capture: each form whose place lies in a carried range and whose record my parent's capture had read (its
+    ``sequence``), each retold room it sent as one line (by id: a transfer published there since joins its line), and
+    the story list with them. A page or part sealed since and every form no range names stay whole, so nothing is finer
+    than my parent sent. Empty for any other view. These forms are the slice my role names (BIBLE P1), never the
+    window's cut: every start walk begins from them."""
+    floor = getattr(snapshot, "story_floor", None)
+    if not floor:
+        return frozenset()
+    table = _elements(snapshot)
+    previous, pairs, _level = snapshot.__dict__.get("_inherited", (None, None, None))
+    if previous is not table:
+        pairs = {("F3", ident) for ident in floor.get("F3", ()) if ident in table.positions.get("F3", {})}
+        pairs |= {pair for pair, place in _story_places(snapshot).items() if place[2] <= floor["sequence"]
+                  and any(first <= place <= last for first, last in floor.get(pair[0], ()))}
+        if floor.get("F5a") and any(step == "F5" for step, _ident in pairs):
+            pairs.add(("F5a", "story"))
+        pairs = frozenset(normalized(pairs, table.replacements[0]))
+        object.__setattr__(snapshot, "_inherited", (table, pairs, table.level(pairs) if pairs else mv.FULL_VIEW))
+    return pairs
+
+
+def inherited_level(snapshot: Optional[mv.MemoryViewSnapshot]) -> mv.FloorLevel:
+    """The level a start walks from: my parent's story forms (``inherited_pairs``) for a child that starts at them,
+    the whole view (``mv.FULL_VIEW``) for every other capture."""
+    return snapshot.__dict__["_inherited"][2] if inherited_pairs(snapshot) else mv.FULL_VIEW
+
+
+def floor_forms(snapshot: mv.MemoryViewSnapshot, level: mv.FloorLevel) -> Tuple[mv.FloorLevel, Dict[str, Any]]:
+    """The forms of ``level`` my own walk took and its reduced forms as my floor note counts them, which a child's floor
+    fact keeps as ``note_forms``: the forms a child's parent sent (``inherited_pairs``) in one bin of their own
+    (``sent``), never among the ``form_counts`` of its own cuts; a level holding none of them is my walk's alone."""
+    held, parent = {(step, ident) for step, ids in level.addressed for ident in ids}, inherited_pairs(snapshot)
+    if not held & parent:
+        return level, form_counts(snapshot, level)
+    own, sent = _elements(snapshot).level(held - parent), form_counts(snapshot, _elements(snapshot).level(held & parent))
+    return own, {"sent": {label: fact for kind in ("retold", "host", "emergency") for label, fact in sent[kind].items()},
+                 **form_counts(snapshot, own)}
+
+
+def story_tokens_held(plan: Any, mode: Optional[str]) -> Optional[int]:
+    """My story's tokens as my own view (``own_view``) in ``mode`` draws it (that projection's receipt, ``view_receipt``): 0
+    where my view holds no story, None where no captured view of mine gives a level (none says, or its capture read no
+    chronicle sequence: ``story_floor_of`` carries none). What a schedule receipt names beside a default child's story
+    (owner, 6 Dec 2026), never an estimate of the child's own start."""
+    core = getattr(plan, "core", None)
+    if core is None or str(mode or "") not in MODES:
+        return None
+    if not core.memory_view_json:
+        return 0
+    plan = own_view(plan)
+    tokens = ((plan.projection(mode).memory_facts or {}).get("blocks") or {}).get("story_tokens")
+    return tokens if type(tokens) is int and (not tokens or type(plan.core.memory_view_sequence) is int) else None
+
+
 def level_with(snapshot: mv.MemoryViewSnapshot, kept: mv.FloorLevel, addresses: Iterable[str], *,
-               owner_note: bool = False) -> mv.FloorLevel:
-    """Select exact inspected forms; a note's :whole address restores its captured source."""
-    table = _elements(snapshot)  # listed once per snapshot: a receipt prices many levels
-    eligible = table.eligible
+               owner_note: bool = False, refused: Optional[List[str]] = None) -> mv.FloorLevel:
+    """Select exact inspected forms; a note's :whole restores its captured source. A replay (``refused``) names there
+    only what this capture lacks; a list in it stands at its end beside its parts, unless a later note label unfolded it."""
+    table, lists = _elements(snapshot), set()  # one table per snapshot: a receipt prices many levels
+    eligible, note_lists = table.eligible, {('F8a', ident) for ident in table.ids.get('F8a', ())}
     taken = {(step, ident) for step, ids in kept.addressed for ident in ids}
     for address in addresses:
         if address.endswith(':whole') and address[:-6] in eligible and eligible[address[:-6]][0] == 'F8':
             taken.discard(eligible[address[:-6]])
-            if not any(s == 'F8' for s, _ in taken):
-                taken = {(s, i) for s, i in taken if s != 'F8a'}
+            taken.difference_update(() if any(s == 'F8' for s, _ in taken) else note_lists)  # no label left, no list
             continue
-        if address not in eligible:
-            raise ValueError(f"Unknown or protected view_address: {address}")
-        step, ident = eligible[address]
-        if step in _LIST_FORMS:
-            if not any(s in _LIST_FORMS[step] for s, _ in taken):
-                raise ValueError('Aggregate forms require already addressed rows, pages or notes')
-            if step == 'F7a' and not owner_note and any(
-                    ('F7', row['address']) in taken and not row.get('carried') for row in snapshot.room['lane1']):
-                raise ValueError('Uncovered owner commitments require an authored working_note before changing their form')
-        if step == "F7" and not owner_note and not owner_rows(snapshot)[ident].get("carried"):
+        step, ident = eligible.get(address, ('', ''))
+        if not step:  # an address this capture lacks: a replay names it, a selection refuses it
+            if refused is None:
+                raise ValueError(f"Unknown or protected view_address: {address}")
+            refused.append(address)
+            continue
+        if refused is None and step in _LIST_FORMS and not any(s in _LIST_FORMS[step] for s, _ in taken):
+            raise ValueError('Aggregate forms require already addressed rows, pages or notes')  # a replay's list waits
+        lists.update([(step, ident)] if refused is not None and step in _LIST_FORMS else ())
+        if not owner_note and (step == 'F7a' and any(
+                ('F7', row['address']) in taken and not row.get('carried') for row in snapshot.room['lane1'])
+                or step == 'F7' and not owner_rows(snapshot)[ident].get('carried')):
             raise ValueError("Uncovered owner commitments require an authored working_note before changing their form")
         taken.add((step, ident))
         if step in ('F5l', 'F5'):
             taken.discard(('F5' if step == 'F5l' else 'F5l', ident))
         if step == 'F8':
-            taken = {(s, i) for s, i in taken if s != 'F8a'}  # an explicit label selection unfolds the note list
+            taken.difference_update(note_lists)  # an explicit label selection unfolds the note list
+    taken.difference_update([pair for pair in lists if not any(s in _LIST_FORMS[pair[0]] for s, _ in taken)])
     return table.level(normalized(taken), kept.by_budget)
 
 
-def select_view(plan, mode: str, addresses: Iterable[str], *, owner_note: bool = False, tool_names=None):
+def select_view(plan, mode: str, addresses: Iterable[str], *, owner_note: bool = False, tool_names=None, refused=None):
     """Render selected forms, preserving other projections and the tail.
 
     The boundary's fit callback decides publication. Ordinary Main accepts an
     authored restore with an advisory capacity deficit; dispatch fits it later.
     ``tool_names``: the schemas the next request sends, which its floor note reads; else those its start priced.
-    """
+    ``refused``: a replay of forms I chose earlier, which collects there the addresses this capture lacks (``level_with``)."""
     from ouroboros.context_fit import _governance_blocks, _request_tokens
+    from ouroboros.context_measurement import BOOK_NOTE_KEY
 
     if plan is None or getattr(plan, "core", None) is None or not plan.core.memory_view_json:
         raise ValueError("This actor has no captured memory view")
     plan = own_view(plan)
     snapshot = mv.snapshot_from_json(plan.core.memory_view_json)
     shown = plan.projection(mode)
-    level = level_with(snapshot, kept_level(snapshot, shown.memory_facts), addresses, owner_note=owner_note)
+    level = level_with(snapshot, kept_level(snapshot, shown.memory_facts), addresses, owner_note=owner_note, refused=refused)
     old = shown.memory_facts.get("floor") or {}
     switched = old.get("mode_switch") or {}
-    max_room = shown.memory_facts.get("max_room")  # the start's fact: a selection keeps its frame
     names = tool_names if tool_names is not None else plan.start_schema_names(mode)  # None: no claim
     note = floor_note(level, window_tokens=old.get("window_tokens"), mode=mode, tool_names=names,
                       target_tokens=old.get("target_tokens"), budget_mode=plan.preferred_mode,
-                      lowered_from=switched.get("from"), max_room=max_room, snapshot=snapshot,
-                      preference=old.get("preference"))
+                      lowered_from=switched.get("from"), max_room=shown.memory_facts.get("max_room"),  # the start's frame
+                      snapshot=snapshot, preference=old.get("preference"))
     facts = view_facts(snapshot, level, window_tokens=old.get("window_tokens"), mode=mode,
                        allowances={"margin": old.get("allowance_tokens"), "physical": old.get("physical_allowance_tokens"),
                                    "budget": old.get("budget_allowance_tokens")},
                        target_tokens=old.get("target_tokens"), lowered_from=switched.get("from"))
-    facts.update({key: value for key in ("max_room", "first_contact_preference")  # the start's facts, carried as they are
-                  if (value := shown.memory_facts.get(key))})
+    facts.update({key: value for key in ("max_room", "first_contact_preference", "held_note_request_tokens", SENT_POINTER_KEY)
+                  if (value := shown.memory_facts.get(key))})  # the start's facts; a held note's price counts no form
     # Low's missed target was the start's: what its request took with no memory stays its fact (3A)
     facts["floor"].update({key: old[key] for key in ("no_memory_tokens", "preference") if key in old})
     governance = _governance_blocks(None, plan.core, mode="low" if mode == "nano" else mode)
@@ -751,16 +893,40 @@ def select_view(plan, mode: str, addresses: Iterable[str], *, owner_note: bool =
     selected = ViewFit(snapshot, level, note, facts)
     story = selected.story
     room, data = selected.model_parts(plan.core.opening_program_address)
+    book_note = ""
+    if shown.book_placement is not None and shown.book_placement.note_span is not None:
+        # A redraw does not plan the start again. Move its exact notice with the book's measured placement.
+        first, end = shown.book_placement.note_span
+        book_note = shown.system_message()["content"][-1]["text"][first:end]
+        room = "\n\n".join(filter(None, (room, book_note)))
+        facts[BOOK_NOTE_KEY] = shown.memory_facts[BOOK_NOTE_KEY]
     system, observation = capture_system_projection(plan.core, governance, story, room, mode,
         section_views(sections, receipts), receipts, mv.story_is_whole(level), shown=selected,
-        facts=view_receipt(snapshot, story, room, facts, room_data=data))
+        facts=view_receipt(snapshot, story, room, facts, room_data=data), book_note_chars=len(book_note))
     tokens = _request_tokens(system, shown.user_content_json or plan.user_content_json,
                             current_messages=plan.messages_for(mode), room_data=data,
-                            provider=plan.provider, base_url=plan.route_base_url)
+                            provider=plan.provider, base_url=plan.route_base_url, api_surface=getattr(plan, "route_api_surface", ""))
     projection = dataclasses.replace(shown, system_content_json=json.dumps(system, ensure_ascii=False, sort_keys=True),
         estimated_tokens=tokens, calibrated_tokens=int(tokens * shown.calibration_ratio),
         room_data=data, **projection_fields(system, observation))
     return dataclasses.replace(plan, **{f"{mode}_projection": projection})
+
+
+def capsule_rows(plan, addresses, mode="max") -> Dict[str, str]:
+    """My human's uncovered rows a note of mine keeps with the forms ``addresses`` select on ``plan``'s view in ``mode``
+    (``owner_note_capsule``), by id with their lines: the rows I name (``F7``) and, beside a range of rows (``F7a``),
+    the open rows the selected range actually groups, the window's cut included. Sealed words stand outside the range."""
+    wanted = {address[3:] for address in addresses if address.startswith("F7:")}
+    ranged = any(address.startswith("F7a:") for address in addresses)
+    memory = getattr(getattr(plan, "core", None), "memory_view_json", "")
+    if not memory or not (wanted or ranged):
+        return {}
+    snap = mv.snapshot_from_json(memory)
+    if ranged and f"F7a:{(snap.room or {}).get('room_id')}" in addresses:
+        shown = set(dict(kept_level(snap, own_view(plan).projection(mode).memory_facts).addressed).get("F7", ()))
+        wanted.update(row["address"] for row in (snap.room or {}).get("lane1", ())
+                      if row["address"] in shown and not row.get("immune"))
+    return {ident: row["line"] for ident, row in owner_rows(snap).items() if ident in wanted and not row.get("carried")}
 
 
 def owner_note_capsule(plan, addresses, note, request, *, drive_root, task_id, mode="max", written_at=None):
@@ -769,15 +935,7 @@ def owner_note_capsule(plan, addresses, note, request, *, drive_root, task_id, m
     from ouroboros import context_compaction as cc
     from ouroboros.context_budget import _Selection
 
-    wanted = {address[3:] for address in addresses if address.startswith("F7:")}
-    if any(address.startswith("F7a:") for address in addresses):
-        wanted.update(dict(kept_level(mv.snapshot_from_json(plan.core.memory_view_json),
-                                     plan.projection(mode).memory_facts).addressed).get("F7", ()))
-    if not wanted:
-        return None
-    snap = mv.snapshot_from_json(plan.core.memory_view_json)
-    rows = [{"role": "user", "content": row["line"]} for ident, row in owner_rows(snap).items()
-            if ident in wanted and not row.get("carried")]
+    rows = [{"role": "user", "content": line} for line in capsule_rows(plan, addresses, mode).values()]
     if not rows:
         return None
     if not note.strip():
@@ -839,33 +997,33 @@ def floor_note(level: mv.FloorLevel, *, window_tokens: Optional[int], mode: str,
     or not (``### Memory check``). The receipt is priced with every candidate and preserves a held view's frame.
     ``preference``: the steps the window and the mode budget took before a first send's preference asked for more
     (``render_view_for_mode``'s ``start_saving``), None when no such ask took a step; the window is named only for its own.
+    A child that started at its parent's level of my story names that level (``PARENT_LEVEL``) and its forms apart: the
+    bins, the window and the sources holding the room count only what its own walk took, as ``untold_forms`` does.
     """
     names = None if tool_names is None else tuple(tool_names)
     counts = dict(level.steps)
     asked = set(counts) - set(_COLLAPSING)
-    forms = form_counts(snapshot, level) if snapshot else {}
-    holding = snapshot and (telling_emergency(snapshot, level) or lowered_from and crowded_by_memory(max_room))
+    own, forms = floor_forms(snapshot, level) if snapshot else (level, {})  # my walk's cuts, never my parent's level
+    holding = snapshot and (telling_emergency(snapshot, own) or lowered_from and crowded_by_memory(max_room))
     path = memory_read_path(names) if mode == "nano" else ""
     if not asked and not lowered_from and not holding:
         return f"### Memory check\nAddresses this view shows read with memory_read.\n{path}" if path else ""
     lines, name = ["### Physical floor"], mode.capitalize()  # a Low the window took from Max is Low (21.11)
     if asked:
-        own = asked if preference is None else set(preference) - set(_COLLAPSING)
-        bounds = ([f"the window ({window_tokens} tokens)"]
-                  if window_tokens is not None and own else []) + (
+        took = dict(own.steps) if preference is None else {  # a preference counts my parent's forms too: not the window's
+            step: count - sum(kind == step for kind, _ident in inherited_pairs(snapshot)) for step, count in preference.items()}
+        bounds = ([PARENT_LEVEL] if "sent" in forms else []) + ([f"the window ({window_tokens} tokens)"]
+                  if window_tokens is not None and {s for s, n in took.items() if n > 0} - set(_COLLAPSING) else []) + (
             [f"the {(budget_mode or mode).capitalize()} mode budget ({target_tokens} tokens)"] if level.by_budget else []) + (
             ["this first send's smaller view, preferred after a comparable request was refused"]
             if preference is not None else [])
         subject = " and ".join(bounds)
-        def describe(kind):
-            return ", ".join(f"{label}: {fact['lines']} lines/{fact['sources']} sources" for label, fact in forms.get(kind, {}).items()) or "none"
-        shown = (f"my telling: {describe('retold')}; host facts: {describe('host')}; "
-                 f"emergency without my telling: {describe('emergency')}" if forms else addressed_text(counts))
+        shown = forms_text(forms) if forms else addressed_text(counts)
         lines.append(f"{name} cuts{' for ' + subject if subject else ''}. Reduced forms — {shown}. Read sources with memory_read.")
         if forms.get("window"):
-            lines.append(f"Window emergency over unread words: {describe('window')}; not a failure of my telling.")
+            lines.append(f"{forms_text(forms, ('window',))}; not a failure of my telling.")
     if holding:
-        lines.extend(holding_lines(holding_room(snapshot, level), short=physical_floor(snapshot, level, mode)))
+        lines.extend(holding_lines(holding_room(snapshot, level), short=physical_floor(snapshot, own, mode)))
     if lowered_from:
         lines.append(lowered_line(mode, lowered_from, max_room))
     return "\n".join(lines + [path] if path else lines)
@@ -879,7 +1037,7 @@ def view_facts(snapshot: mv.MemoryViewSnapshot, level: mv.FloorLevel, *, window_
     ``runs`` are each step's addressed elements as index runs in its element order, which ``element_order``
     fingerprints, of the forms ``forms_version`` names (``kept_level``); ``newest_addressed_row`` is the newest row of
     this room that F1, F2 or F7 shows only by address; ``pointer_records`` the records F4 and F5 show by a pointer.
-    No list of rows.
+    ``forms`` counts the visible lines and sources; a child's ``note_forms`` is ``floor_forms``. No list of rows.
     """
     gone = {step: set(ids) for step, ids in level.addressed}
     room = snapshot.room or {}
@@ -889,7 +1047,7 @@ def view_facts(snapshot: mv.MemoryViewSnapshot, level: mv.FloorLevel, *, window_
     from ouroboros.memory_view_work import folded_work_rows
     addressed |= folded_work_rows(room, gone)[0]
     rows += [(item["pos"], item["address"]) for item in room.get("lane1") or () if item["address"] in addressed]
-    status = snapshot.legacy_blocks or {}
+    status, noted = snapshot.legacy_blocks or {}, floor_forms(snapshot, level)[1]
     return {"role": snapshot.spec.role, "room_id": snapshot.spec.room_id,
             "floor": {"steps": dict(level.steps), "runs": _elements(snapshot).runs(level), "forms_version": FORMS_VERSION,
                       "element_order": _elements(snapshot).order, "window_tokens": window_tokens, "mode": mode,
@@ -897,6 +1055,7 @@ def view_facts(snapshot: mv.MemoryViewSnapshot, level: mv.FloorLevel, *, window_
                       "target_tokens": target_tokens, "budget_allowance_tokens": allowances.get("budget"),
                       "by_budget": level.by_budget, "mode_switch": {"from": lowered_from, "to": mode} if lowered_from else None,
                       "forms": form_counts(snapshot, level), "holding": holding_room(snapshot, level),
+                      **({"note_forms": noted} if "sent" in noted else {}),  # a child's, as its floor note counts
                       "newest_addressed_row": parse_address(max(rows)[1]) if rows else None,
                       "folded_rooms": conversations.folded_rooms(snapshot.conversations, gone),
                       "pointer_records": [ident for step, ids in level.addressed if step in ("F4", "F5l", "F5") for ident in ids]},
@@ -914,7 +1073,7 @@ def render_view_for_mode(snapshot: mv.MemoryViewSnapshot, *, mode: str, owner_mo
                          shortest: bool = False, level: Optional[mv.FloorLevel] = None,
                          report_nano_miss: bool = False, start_saving: int = 0, telling_only: bool = False,
                          telling_floor: bool = False, request_limit: Optional[int] = None,
-                         prices: Optional[Dict[Any, Any]] = None) -> ViewFit:
+                         prices: Optional[Dict[Any, Any]] = None, choose_level: Optional[Callable] = None) -> ViewFit:
     """One mode's projection, the floor decided once.
 
     The window counts only when known and fresh (``known_window``). An owner target binds
@@ -922,7 +1081,8 @@ def render_view_for_mode(snapshot: mv.MemoryViewSnapshot, *, mode: str, owner_mo
     none. The reply reserve is the mode's (Nano keeps its own headroom). ``tool_names`` are
     the schemas this mode's request sends, which the floor note reads (``memory_read_path``).
     ``kept`` narrows a view already shown: from its level, against the window minus the reply
-    reserve alone -- no working margin, no target -- so nothing it addressed comes back.
+    reserve alone -- no working margin, no target -- so nothing it addressed comes back. A start
+    walks from the whole view, a child's from its parent's level of my story (``inherited_level``).
     What ``kept.by_budget`` counts the owner's mode target took (only it carries one), so the note
     and the fact name that budget in whatever mode the view is narrowed, hop after hop.
     ``shortest``: where this walk ends when only uncovered owner rows are left to address, with its
@@ -943,13 +1103,13 @@ def render_view_for_mode(snapshot: mv.MemoryViewSnapshot, *, mode: str, owner_mo
     named = int(stated_window_tokens) if window is not None and stated_window_tokens else window  # as the note names it
     allowances = floor_allowances(window_tokens=window, output_reserve_tokens=reserve, non_memory_tokens=non_memory_tokens,
                                   target_tokens=None if kept is not None else target, calibration_ratio=ratio,
-                                  work_room_levels=snapshot.spec.work_room_levels, boundary_tokens=boundary_tokens)
+                                  work_room_levels=snapshot.spec.work_room_levels, boundary_tokens=boundary_tokens, target_input_only=owner_mode == "low" and mode == "low")
     if kept is not None and not start_work:
         allowances = {**allowances, "margin": allowances["physical"]}
     # Owner 15.11.2026 (3A, 4A): Low's target never takes memory below my shortest telling of the whole horizon and
     # never takes this room, and Max on the telling rung never goes below it either; only the window's own
     # start bound may. A miss of the target is its own fact. Nano's number still governs all memory (owner 11.10, 13.10).
-    binds = kept is None and target is not None and owner_mode == "low" and (window is None or target < window)
+    binds = kept is None and target is not None and owner_mode == "low" and (window is None or allowances["budget"] is not None)
     reports_miss = binds or (report_nano_miss and kept is None and mode == owner_mode == "nano"
                              and target is not None and (window is None or target < window))
     floor, keeps = ((TARGET_FLOOR, TARGET_KEEPS) if binds else (TELLING_STAGES, frozenset())  # the one order (4A)
@@ -960,7 +1120,7 @@ def render_view_for_mode(snapshot: mv.MemoryViewSnapshot, *, mode: str, owner_mo
     owned = {("F7", ident) for _step, ident, *_ in uncovered}  # level_with of every uncovered row, owner_note given
     def total(level, note):  # the whole request with this view and its receipt, as the target counts it
         return math.ceil((non_memory_tokens + measure_text(mv.story_chars(snapshot, level),
-                                                           mv.room_chars(snapshot, level, floor_note=note))) * ratio) + reserve
+                                                           mv.room_chars(snapshot, level, floor_note=note))) * ratio) + (0 if binds else reserve)
     asked_at = None  # the level a first send's soft ask (``start_saving``) walks on from, so its own cuts are named
     def softly(level):
         return dict(asked_at.steps) if asked_at is not None and level.steps != asked_at.steps else None
@@ -982,9 +1142,9 @@ def render_view_for_mode(snapshot: mv.MemoryViewSnapshot, *, mode: str, owner_mo
             budget_mode=owner_mode, max_room=max_room, snapshot=snapshot, preference=preference))
         if reports_miss and (need := total(level, note)) > target:
             telling = " with my memory in its shortest tellings" if binds else ""
-            note += (f"\n{mode.capitalize()}'s target ({target:,} tokens) is not met at this start: this request needs "
+            note += (f"\n{mode.capitalize()}'s target ({target:,} {'input ' if binds else ''}tokens) is not met at this start: this request needs "
                      f"about {need:,}{telling}, "
-                     f"{math.ceil(non_memory_tokens * ratio) + reserve:,} with no memory at all.")
+                     f"{math.ceil(non_memory_tokens * ratio) + (0 if binds else reserve):,} with no memory at all.")
         if room_bound is not None and once(("size", id(snapshot), level), lambda: size(level)) > room_bound:
             shown = set(dict(level.addressed).get("F7", ()))  # every uncovered owner row is an F7 element
             held = [f"F7:{ident}" for _step, ident, *_ in uncovered if ident not in shown]
@@ -999,10 +1159,12 @@ def render_view_for_mode(snapshot: mv.MemoryViewSnapshot, *, mode: str, owner_mo
     measure_text = measure_text or (lambda story_chars, room_chars: tokens_of(story_chars) + tokens_of(room_chars))
     def measure(level):  # the two texts this level adds to a request, its receipt included
         return measure_text(mv.story_chars(snapshot, level), mv.room_chars(snapshot, level, floor_note=receipt(level)))
-    walk = dict(kept=kept or mv.FULL_VIEW, measure=measure, floor=floor, keeps=keeps,
-                floor_bound=allowances["window"] if binds else None)
+    select = (lambda level: choose_level(snapshot, level)) if choose_level is not None else (lambda level: level)
+    priced = (lambda level: measure(select(level))) if choose_level is not None else measure  # every cut with my forms
+    walk = dict(kept=select(kept or inherited_level(snapshot)), measure=priced,
+                floor=floor, keeps=keeps, floor_bound=allowances["window"] if binds else None)
     if telling_only:  # TELLING_STAGES also prices openings and conversation forms that omit untold words.
-        level = fit_memory_view(snapshot, {}, kept=level or walk['kept'], measure=measure, floor=ORDINARY_STAGES, saving=math.inf)
+        level = fit_memory_view(snapshot, {}, kept=level or walk['kept'], measure=priced, floor=ORDINARY_STAGES, saving=math.inf)
     elif shortest and level is None:  # A saving no form can pay takes every form in walk order; no physical bound
         # stops it before owner rows. The physical judgment of host forms never stops at a Max start's telling floor:
         # what the window cannot hold beside the Body Map is the Map's own step (``context_fit``), not an outline's.
@@ -1015,16 +1177,17 @@ def render_view_for_mode(snapshot: mv.MemoryViewSnapshot, *, mode: str, owner_mo
     if start_saving:
         # Another chat's refusal is not physical pressure: only memory with an in-view telling can pay this ask.
         asked_at = level
-        level = fit_memory_view(snapshot, {}, kept=level, saving=start_saving, measure=measure, floor=TELLING_STAGES,
+        level = fit_memory_view(snapshot, {}, kept=level, saving=start_saving, measure=priced, floor=TELLING_STAGES,
                                 keeps=ROOM_STEPS if owner_mode == "low" else frozenset())
+    level = select(level)
     facts = view_facts(snapshot, level, window_tokens=named, mode=mode, allowances=allowances,
                        target_tokens=target, lowered_from=lowered_from)
     facts["floor"].update({"preference": soft} if (soft := softly(level)) is not None else {})
     bound, note = allowances["margin"], receipt(level)
-    facts["floor"]["ordinary_unfit"] = bound is not None and measure(ordinary_level(snapshot)) > bound
+    facts["floor"]["ordinary_unfit"] = bound is not None and priced(ordinary_level(snapshot)) > bound
     facts["floor"]["target_missed"] = reports_miss and total(level, note) > target
     if facts["floor"]["target_missed"]:  # where the mode is chosen it says what the rest of the request took (3A)
-        facts["floor"]["no_memory_tokens"] = math.ceil(non_memory_tokens * ratio) + reserve
+        facts["floor"]["no_memory_tokens"] = math.ceil(non_memory_tokens * ratio) + (0 if binds else reserve)
     return ViewFit(snapshot, level, note, facts)
 
 
@@ -1073,9 +1236,12 @@ def untold_forms(snapshot, level, told=ORDINARY_STAGES):
     """The forms of a walk's ``level`` outside the ordinary stages, each of which keeps my telling in view: they cut what
     I have not told (the end of a reply of mine F2, a page to its opening F5). Only Nano's number, which governs all my
     memory, takes them without the window. With ``TELLING_STAGES``: the forms below my shortest telling of the whole
-    horizon, the level the Max gate prices (an opening, an address, a range or a count)."""
-    stages = _elements(snapshot).stages
-    return frozenset((step, ident) for step, ids in level.addressed for ident in ids if stages[step, ident] not in told)
+    horizon, the level the Max gate prices (an opening, an address, a range or a count). A child's forms from its
+    parent's level of my story (``inherited_pairs``) are not among them: they are the slice its role names (BIBLE P1),
+    so only what a walk takes itself is judged here (the Body Map's test, ``map_test``)."""
+    stages, parent = _elements(snapshot).stages, inherited_pairs(snapshot)
+    return frozenset((step, ident) for step, ids in level.addressed for ident in ids
+                     if stages[step, ident] not in told and (step, ident) not in parent)
 
 
 def map_test(told, mode, budget, *, start, walk):
@@ -1420,7 +1586,8 @@ def step_book_map(plan: Any, mode: str, *, maps: Optional[bool] = None) -> Optio
     tail = json.loads(shown.continuation_messages_json) if shown.continuation_messages_json is not None else None
     old, size = (_request_tokens(blocks, shown.user_content_json or plan.user_content_json, current_messages=tail,
                                  supplementary_messages_json=core.supplementary_messages_json,
-                                 room_data=shown.room_data, provider=plan.provider, base_url=plan.route_base_url)
+                                 room_data=shown.room_data, provider=plan.provider, base_url=plan.route_base_url,
+                                 api_surface=getattr(plan, "route_api_surface", ""))
                  for blocks in (system, new))
     if size >= old:
         return None
@@ -1430,171 +1597,3 @@ def step_book_map(plan: Any, mode: str, *, maps: Optional[bool] = None) -> Optio
         book_placement=(shown.book_placement.after_rehead(len(new[-1]['text']) - len(system[-1]['text']))
                         if shown.book_placement is not None else None),
         memory_facts={**shown.memory_facts, "host_sections_addressed": stepped})})
-
-
-# --- a pairwise start fit of other memories in one captured frame ------------------------------------------------
-
-STORY_FIELDS = ("legacy", "under_parts", "told")  # this room's records whose form my story decides
-
-
-def reprojected(captured: mv.MemoryViewSnapshot, fresh: mv.MemoryViewSnapshot) -> mv.MemoryViewSnapshot:
-    """The captured view with only what my story decides read again (``fresh``, a capture of the same spec with no
-    lanes, conversations or marks): the story, its status and refusals, this room's retold records, pages under parts
-    and told records. Rows, conversations, marks, notes and every other fact stay as this task captured them."""
-    room = captured.room
-    if room is not None and fresh.room is not None:
-        room = {**room, **{key: fresh.room[key] for key in STORY_FIELDS if key in fresh.room}}
-    return dataclasses.replace(captured, story=fresh.story, legacy_blocks=fresh.legacy_blocks,
-                               store_status=fresh.store_status, fallback_refusals=fresh.fallback_refusals, room=room)
-
-
-def counterfactual_starts(plan: Any, snapshots: Mapping[str, mv.MemoryViewSnapshot]) -> Dict[str, Any]:
-    """Each named memory fitted as a fresh start of this plan's one captured frame by the start's own fitter
-    (``context_fit._view_projections``): the same core, books, assignment, tool schemas in the shape the start priced, window
-    record, reply and working reserves, density and owner mode; nothing else is read. A host step's section is
-    priced at the address its capture would publish (``section_floor.predicted_section``) and nothing is written: no
-    view receipt, calibration, checkpoint or plan. When no view holds the whole input, the start's own rescue applies
-    as production's (``context_input_selection.rescued_start``) to the deliveries this start captured, in its order
-    (``rescued_inputs``); an arm on one says ``"input": "rescued"``. ``{"measured": False, "missing": [...]}`` names
-    inputs this plan lacks; each arm is ``{"mode", "max_room", "steps", "host"}`` (plus ``"local_admission_deferred":
-    True`` where a local route deferred required-handbook admission to its exact count), ``{"refused": reason}`` when no
-    start view fits, or ``{"unmeasured": reason}`` (a further rescue this start never captured included, and every
-    arm of a start a fresh chat's first-send preference shaped: its sizes are not this plan's, so no arm repeats it)."""
-    from ouroboros import context_fit as cf
-    from ouroboros.section_floor import predicted_section
-
-    core, record = getattr(plan, "core", None), getattr(plan, "window_record", None)
-    missing = [name for name, held in (
-        ("the captured context core and memory view", core is not None and bool(getattr(core, "memory_view_json", ""))),
-        ("the tool schemas its start priced", getattr(plan, "start_tool_schemas_json", None) is not None),
-        ("its window record", record is not None)) if not held]
-    if missing:
-        return {"measured": False, "missing": missing}
-    if core.held_note_resume is not None:  # a cold return's held frame, receipts and listed maps are its own, never a fresh start's
-        core = dataclasses.replace(core, held_note_resume=None)
-    shape, schema_count = cf.counterfactual_start_shape(plan)
-    governance = {form: cf._governance_blocks(None, core, mode=form) for form in ("max", "low")}
-    rescues, last = rescued_inputs(plan)
-    started, cause = plan.start or ("", "")
-    if not started:
-        started, cause = plan.initial_mode, start_cause(plan.projection(plan.initial_mode).memory_facts)
-    advised = cause in cf.FIRST_CONTACT_START.values()
-    physical_maps = started == "low" and bool(cause and not advised)
-    # The window can choose the maps while a separate first-send preference folds memory within them.
-    has_preference = advised or (
-        physical_maps and plan.projection("low").memory_facts.get("first_contact_preference") is True)
-    arms: Dict[str, Any] = {}
-    for name, snapshot in snapshots.items():
-        if started == "unknown":
-            arms[name] = {"unmeasured": "the original start did not survive its continuation"}
-            continue
-        if not snapshot.active or has_preference:
-            arms[name] = {"unmeasured": "its start took a first send's preference this fit does not repeat" if has_preference
-                          else "memory capture unavailable: " + str(snapshot.store_status.get("state"))}
-            continue  # an unreadable journal is not an empty history that fits Max
-        def fit(user_content_json: str, snapshot=snapshot) -> Tuple[Dict[str, Any], str]:
-            return cf._view_projections(
-                dataclasses.replace(core, memory_view_json=mv.snapshot_json(snapshot)), governance,
-                user_content_json, preferred=plan.preferred_mode,
-                window_tokens=record.total_equivalent, known_window=record.usable is not None,
-                output_reserve=plan.output_reserve_tokens, window_record=record,
-                working_reserve_tokens=plan.working_reserve_tokens, work_room_levels=snapshot.spec.work_room_levels,
-                retain=predicted_section, provider=plan.provider, nano_base=getattr(plan, "start_nano_base", None),
-                reasoning_effort=getattr(plan, "start_reasoning_effort", ""), base_url=getattr(plan, "route_base_url", ""), **shape)
-        rescued = False
-        try:
-            try:
-                contents, mode = fit(core.user_content_json)
-            except cf.MinimumViewUnfit as unfit:
-                if not unfit.physical or unfit.required_book_tokens or not rescues:
-                    raise  # a refusal production names too; or, with no captured rescue, unknown below
-                for rescue in rescues:  # production's order; the last refusal stands as its own
-                    try:
-                        contents, mode = fit(rescue)
-                        break
-                    except cf.MinimumViewUnfit as refused:
-                        unfit = refused
-                else:
-                    if not last:
-                        raise _UncapturedRescue("every rescue this start captured is refused; its further forms "
-                                                "were never captured") from unfit
-                    raise unfit
-                rescued = True
-        except cf.MinimumViewUnfit as unfit:
-            arms[name] = ({"unmeasured": "the whole input does not fit and this start captured no rescue of it"}
-                          if unfit.physical and not unfit.required_book_tokens and not rescues else {"refused": str(unfit)})
-            continue
-        except Exception as exc:  # the read keeps its other answers; this arm is unknown, never a mode
-            if not (uncaptured := isinstance(exc, (_UncapturedRescue, cf.UncapturedStartToolShape))):
-                log.warning("pairwise start fit of %s not measured", name, exc_info=True)
-            arms[name] = {"unmeasured": str(exc) if uncaptured else type(exc).__name__}
-            continue
-        facts = contents[mode][1]
-        deferred = plan.provider == "local" and record.usable is not None and bool(core.required_book_tokens())
-        arms[name] = {"mode": mode, "max_room": facts.get("max_room"), "steps": dict((facts.get("floor") or {}).get(
-            "steps") or {}), "host": [(row["section_id"], row["tokens_saved"]) for row in facts.get(
-                "host_sections_addressed", ())], **({"input": "rescued"} if rescued else {}),
-            **({"local_admission_deferred": True} if deferred else {})}
-    frame = {"core": plan.core_sha256[:12], "preferred": plan.preferred_mode, "window": record.total_equivalent,
-             "known": record.usable is not None, "reserve": plan.output_reserve_tokens, "ratio": shape["ratio"],
-             "schemas": schema_count, "started": started,  # the start's own mode
-             "unmeasured": (started, cause) == ("max", "unmeasured"),
-             "maps": physical_maps or (started == "low" and cause == cf.FIRST_CONTACT_START["maps"]),
-             "advised": advised}
-    return {"measured": True, "frame": frame, "arms": arms}
-
-
-class _UncapturedRescue(Exception):
-    """A pairwise start fit reached past the rescues its start captured: unknown, never a refusal."""
-
-
-def rescued_inputs(plan: Any) -> Tuple[List[str], bool]:
-    """The deliveries this plan's start used in place of its whole input (``context_input_selection.rescued_start``,
-    held on its projections), in production's rescue order: a wake's bound form (every mode's) first, owner-Nano's
-    exact input pointer (Nano's alone) last; and whether that last is production's last rescue, so its refusal is
-    one. Nothing is read or written: what the start did not capture is not here."""
-    held = {mode: plan.projection(mode).user_content_json for mode in MODES}
-    wake = held["max"] or held["low"]
-    pointer = held["nano"] if held["nano"] and held["nano"] != wake else None
-    rescues = [text for text in (wake, pointer) if text]
-    return rescues, bool(pointer) and plan.preferred_mode == "nano"
-
-
-def counterfactual_lines(fit: Mapping[str, Any]) -> List[str]:
-    """``counterfactual_starts`` as the reader's lines: the frame, then each arm's start mode and Max room in the
-    host's measured parts (``measure_text``), its floor steps and predicted host steps; a missing input is named."""
-    head = "## The next start in this task's captured frame (a pairwise fit; nothing written)"
-    if not fit.get("measured"):
-        return ["", head, "not measured: this task's plan does not hold " + "; ".join(fit.get("missing") or ()) + "."]
-    f = fit["frame"]
-    started = (f"{TEMPORARY_LOW} after a refusal recorded on its connection" if f.get("maps") and f.get("advised") else
-               TEMPORARY_LOW if f.get("maps") else "Max, window not measured at the start" if f.get("unmeasured")
-               else f["started"])
-    lines = ["", head, (
-        f"frame: core {f['core']}, owner mode {f['preferred']}, window {f['window']:,}"
-        f"{'' if f['known'] else ' (not known: no window bound applies)'}, reply reserve {f['reserve']:,}, density "
-        f"{f['ratio']:.3f}, tool schemas for this fit: {f['schemas'] if f['schemas'] is not None else 'unmeasured'}; my story, its status and this "
-        "room's retold records read now, everything else as this task captured it. "
-        + ("This task's original start is not known: its continuation did not carry it."
-           if f["started"] == "unknown" else f"This task started in {started} (its start projection, a separate "
-           "fact: my chronicle may have changed since)."))]
-    for name, arm in fit["arms"].items():
-        if "refused" in arm or "unmeasured" in arm:
-            lines.append(f"- {name}: no start view fits ({arm['refused']})" if "refused" in arm
-                         else f"- {name}: not measured ({arm['unmeasured']}); its mode is unknown")
-            continue
-        room = arm["max_room"]
-        steps = ", ".join(f"{step} {count}" for step, count in arm["steps"].items()) or "none"
-        host = ", ".join(f"{section} ~{saved:,}" for section, saved in arm["host"])
-        maps = arm["mode"] == "low" and f["preferred"] == "max"  # Low, temporarily, for the window: my human's Max
-        mode_text = TEMPORARY_LOW if maps else arm["mode"].capitalize()
-        lead = (f"projected {mode_text} (local required-handbook admission deferred: actual admission and final "
-                "navigation are unknown until a matching exact local count)"
-                if arm.get("local_admission_deferred") else f"starts {mode_text}")
-        lines.append(f"- {name}: {lead}"
-                     + (" on the input this start rescued" if arm.get("input") == "rescued" else "")
-                     + (f"; Max room {'held' if room['cause'] == 'held' else 'lost, cause ' + lowered_cause(room)}: "
-                        f"{measure_text(room)}" if room else "; no Max room measured")
-                     + f"; floor steps {steps}"
-                     + (f"; host sections by address, if their capture succeeds: {host}" if host else ""))
-    return lines

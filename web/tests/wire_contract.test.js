@@ -22,6 +22,7 @@ import test from 'node:test';
 import { accountRows } from '../modules/harness_accounts.js';
 import { accountName, nextUpAccount } from '../modules/claudexor_status_store.js';
 import { indexProfilesByHarness } from '../modules/route_editor_primitives.js';
+import { childCauseFacts } from '../modules/log_events.js';
 import { terminalChildFrame } from '../modules/settled_card.js';
 
 // Source pins below delimit across line breaks; normalize CRLF so a Windows
@@ -166,7 +167,9 @@ test('the live progress path forwards every progress field the endpoint emits an
         'no terminalChildFrame frame builder found — update this test');
     for (const chunk of frameBuilders) {
         const forwarded = forwardedFields(chunk);
-        assert.match(chunk, /reason_code: evt\.reason_code \|\| ''/);
+        // The reason code travels through the shared cause-fact reader (a literal `reason_code:` line here would
+        // only restate it); the behavioural pin below proves both that it arrives and that an unstated one stays absent.
+        assert.match(chunk, /\.\.\.childCauseFacts\(evt\)/, 'the frame carries the cause facts the source stated, reason_code included');
         for (const key of DELEGATION_KEYS) {
             assert.ok(forwarded.has(key),
                 `the synthesized subagent terminal drops ${key}: a log-channel-only terminal cannot upgrade the chip`);
@@ -185,11 +188,13 @@ test('the live progress path forwards every progress field the endpoint emits an
         status: 'failed', reason_code: 'delegated_custody_unreconciled', ...delegationSample,
     });
     assert.equal(frame.reason_code, 'delegated_custody_unreconciled');
+    assert.equal(childCauseFacts({ reason_code: 'x' }).reason_code, 'x', 'the cause-fact reader is what carries reason_code');
     assert.equal(frame.subagent_event, 'failed');
     for (const key of DELEGATION_KEYS) assert.deepEqual(frame[key], delegationSample[key], key);
     // A frame that never recorded one carries none: absence stays absence (unavailable, never `unknown`).
     const sparse = terminalChildFrame('child-wire', { parentId: 'root-wire', role: 'scout' }, { status: 'completed' });
     for (const key of DELEGATION_KEYS) assert.equal(sparse[key], undefined, key);
+    assert.equal(Object.hasOwn(sparse, 'reason_code'), false, 'a source that stated no reason code gives the frame none');
 });
 
 test('both consumers of the credential-profiles wire read the SAME shape', () => {
@@ -310,8 +315,9 @@ test('live structured delivery frames keep additive grouping and size fields', (
     // chat.js draws it before final handling).
     const chat = moduleFile('chat.js');
     assert.match(moduleFile('chat_media.js'), /quiz: appendQuizMessage,/);
-    // The card gets the SAME sanitizing markdown pipeline as assistant bubbles.
-    assert.match(chat, /mountMarkdown: mountChatMarkdown/);
+    // The card gets the SAME sanitizing markdown pipeline as assistant bubbles, a saved row's links its jumps as theirs.
+    assert.match(chat, /mountMarkdown: \(host, text\) => mountChatMarkdown\(host, text, \{ rowLinks: true \}\)/);
+    assert.match(moduleFile('chat_text_bubble.js'), /renderChatMarkdown\(painted, \{ rowLinks: true,/);
     assert.match(chat, /enhanceMarkdown: enhanceMountedMarkdown/);
     assert.match(contracts, /WS_MESSAGE_TYPES[\s\S]*?"links"/);
 });

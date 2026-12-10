@@ -167,6 +167,7 @@ html[data-layout="docked"] .shell-back[data-named] {
     gap: var(--space-1);
     flex: 0 1 auto;
     font-size: var(--type-meta);
+    line-height: inherit;
     font-weight: 600;
 }
 html[data-layout="docked"] .shell-back[data-named] > svg { flex: none; translate: var(--return-nudge, var(--back-nudge)); }
@@ -543,18 +544,10 @@ html[data-layout="docked"] #primary-sidebar {
     box-sizing: border-box;
     padding-top: var(--window-chrome-row);
 }
-/* Each room's header floats over its transcript and lets a press between its groups through to the row beneath, a
-   link or button the owner cannot see: inside the header's row this strip takes such a press for the title bar. The
-   header's groups stay above it; the feed keeps its scrollbar (the global 6px ::-webkit-scrollbar). */
+/* In the band a room's bar strip (A room's edges) is the title bar's too: it spans at least the band's row, so a press
+   there between the bar's groups drags the window. */
 :root[data-window-chrome="integrated"] :is(.chat-page-header, .project-panel-bar)::after {
-    content: "";
-    position: absolute;
-    top: 0;
-    left: 0;
-    right: 6px;
-    height: var(--window-chrome-row);
-    z-index: -1;
-    pointer-events: auto;
+    height: max(var(--window-chrome-row), var(--edge-chips-end));
 }
 /* On a desk a room's bar (Main's, a docked Project's) is the band's row too, as every page's header is
    (.app-page-header[data-lead] below): its capsules are centred on the lights' line at every Interface size, the
@@ -1438,6 +1431,7 @@ html[data-layout="stack"] .resize-handle { display: none; }
 .files-crumb-sep {
     color: var(--text-muted);
     font-size: 12px;
+    line-height: inherit;
 }
 
 .files-list {
@@ -1502,6 +1496,7 @@ html[data-layout="stack"] .resize-handle { display: none; }
 .files-entry-meta {
     color: var(--text-muted);
     font-size: var(--type-meta);
+    line-height: inherit;
 }
 
 /* The list's own sentence (an empty folder, no match, what Hidden files leaves out) is the shared empty state: quiet
@@ -1548,6 +1543,7 @@ html[data-layout="stack"] .resize-handle { display: none; }
 .files-preview-meta {
     margin-top: 4px;
     font-size: 12px;
+    line-height: var(--line-meta);
     color: var(--text-secondary);
 }
 
@@ -1852,7 +1848,7 @@ html[data-layout="docked"] .app-page-header[data-lead] {
    residual room floor the same row scrolls, so Paste cannot squeeze the rail to zero. */
 html[data-layout="docked"] .app-page-header[data-lead][data-return] { grid-template-columns: minmax(min(14rem, 40%), 1fr) auto; }
 /* A section place's band holds no actions (its page's controls stand in the page column's lead), so it keeps no end
-   column: Settings' search and Logs' Clear end where the cards end, with or without a return. */
+   column: Settings' search, Logs' Clear and Costs' Refresh end where the cards end, with or without a return. */
 html[data-layout="docked"] .section-place > .app-page-header[data-lead] { grid-template-columns: minmax(0, 1fr); grid-template-areas: "title"; }
 html[data-layout="docked"] .app-page-header[data-lead]::-webkit-scrollbar { display: none; }
 /* In the macOS window the row is the window's band, so its tabs and actions sit level with the traffic lights at every
@@ -2251,6 +2247,7 @@ html[data-layout="stack"] .chat-find {
 .status-badge {
     padding: 4px 10px;
     font-size: var(--type-meta);
+    line-height: inherit;
     font-weight: 500;
     background: rgba(var(--composer-rgb), 0.78);
     backdrop-filter: var(--glass);
@@ -2297,6 +2294,7 @@ html[data-layout="stack"] .chat-find {
     color: var(--text-primary);
     box-shadow: var(--elev-rest);
     font-size: var(--type-meta);
+    line-height: inherit;
     padding: 5px 14px;
     cursor: pointer;
     transition: var(--motion-tone);
@@ -2308,9 +2306,10 @@ html[data-layout="stack"] .chat-find {
 .chat-load-older-btn:not(:disabled):active { filter: var(--press); }
 .chat-load-older-btn:disabled { opacity: 0.6; cursor: default; box-shadow: none; }
 
-/* A completed Continue is a persistent reference, still readable when inert. */
+/* Continued is a record, still readable when inert. */
 .btn[data-continue-successor]:disabled {
     opacity: 1;
+    background: transparent;
     color: var(--text-secondary);
     cursor: default;
 }
@@ -2456,8 +2455,15 @@ html[data-layout="stack"] :is(.project-panel, .chat-instance-panel) {
     overflow-x: hidden;
     /* A feed mounted outside a room (the card gallery's stand) keeps the ordinary inset. */
     padding-inline: var(--room-gutter, var(--space-4)) calc(var(--room-gutter, var(--space-4)) - var(--chat-feed-lane, 0px));
-    /* The room's bar, its edge and its note, and while its search is open what the sheet covers below them (chat_reply.js). */
-    padding-top: calc(var(--chat-top-reserve, var(--chat-header-reserve, 56px)) + var(--chat-find-reserve, 0px));
+    /* The room's bar, its edge and its note, and while its search is open what the sheet covers below them (chat_reply.js);
+       a control reached by the keyboard is scrolled clear of the same reserve (one value, --chat-feed-top, wherever a
+       room sets its feed's top), and at the feed's end of the composer and of ↓ where it floats above the composer's
+       capsule row (its height and gap past the composer's air), whichever reaches higher (--chat-input-reserve). */
+    --chat-feed-top: calc(var(--chat-top-reserve, var(--chat-header-reserve, 56px)) + var(--chat-find-reserve, 0px));
+    padding-top: var(--chat-feed-top);
+    scroll-padding-top: var(--chat-feed-top);
+    scroll-padding-bottom: max(var(--chat-input-reserve, 108px),
+        var(--chat-composer-height, 92px) + var(--control-h-float) + var(--space-2) - var(--composer-air, 24px));
     padding-bottom: 0;
     display: flex;
     flex-direction: column;
@@ -2611,6 +2617,7 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
 .chat-empty-welcome-label {
     color: var(--text-secondary);
     font-size: var(--type-meta);
+    line-height: inherit;
     font-weight: 600;
 }
 .chat-empty-welcome p {
@@ -2645,6 +2652,7 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
 
 .chat-bubble .sender {
     font-size: var(--type-meta);
+    line-height: inherit;
     font-weight: 600;
     margin-bottom: 4px;
 }
@@ -2769,6 +2777,7 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
     gap: 10px;
     color: var(--text-meta);
     font-size: var(--type-meta);
+    line-height: inherit;
 }
 
 .skill-review-meta {
@@ -2887,6 +2896,7 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
 /* Air is spacing, never paleness: a timestamp keeps its meta ink. */
 .msg-time {
     font-size: var(--type-meta);
+    line-height: inherit;
     color: var(--text-secondary);
     opacity: 1;
     margin-top: 6px;
@@ -2927,6 +2937,7 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
 
 .chat-bubble.progress .sender {
     font-size: var(--type-meta);
+    line-height: inherit;
 }
 
 .chat-bubble.progress .message {
@@ -3093,6 +3104,7 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
 
 /* The whole name wraps at the reading measure of the line under it (a portal keeps its own two lines). */
 .chat-live-card:not(.subagent):not([data-portal="1"]) > .chat-live-summary-button .chat-live-title {
+    font-weight: 600;
     line-height: 1.45;
 }
 
@@ -3146,6 +3158,7 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
     color: var(--text-secondary);
     font-size: var(--type-meta);
     line-height: var(--line-meta);
+    font-variant-numeric: tabular-nums;
     white-space: nowrap;
 }
 
@@ -3212,6 +3225,7 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
     background: var(--status-neutral-bg);
     color: var(--text-secondary);
     font-size: var(--type-meta);
+    line-height: var(--line-meta);
     font-weight: 600;
     text-transform: none;
 }
@@ -3224,7 +3238,6 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
     gap: calc(var(--space-1) * 1.5);
     padding-block: calc(var(--space-1) / 2);
     padding-inline: var(--space-2) var(--space-3);
-    line-height: var(--line-meta);
     font-weight: 500;
     white-space: nowrap;
 }
@@ -3362,9 +3375,19 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
     gap: 0 var(--space-1);
     flex: 1 1 auto;
     min-width: 0;
-    color: var(--text-disabled);
+    color: var(--text-secondary);
     font-size: var(--type-meta);
     line-height: var(--line-meta);
+    font-variant-numeric: tabular-nums;
+}
+
+.chat-live-meta-text.chat-live-meta-error {
+    color: var(--status-error-fg);
+    font-weight: 500;
+}
+.chat-live-meta-text.chat-live-meta-error > .chat-live-meta-sep {
+    color: var(--text-secondary);
+    font-weight: 400;
 }
 
 .chat-live-card:not([data-expanded="1"]) > .chat-live-foot > .chat-live-meta {
@@ -3427,21 +3450,39 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
     margin-inline-start: auto;
 }
 
+/* The work's model fact stands on its own full-width row in the foot, above the telemetry and actions band
+   (card_model.js; DESIGN "A work's model on its card"). Hidden when the card has no live model fact, so
+   finished history cards keep one compact line. */
+.chat-live-model {
+    flex: 0 0 100%;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-1) var(--space-2);
+    min-width: 0;
+    font-size: var(--type-meta);
+    line-height: var(--line-meta);
+}
+
+.chat-live-model[hidden] {
+    display: none;
+}
+
 /* A Swarm root's receipt stays one line of its own, first in the foot (DESIGN "Composer owner controls"), the band under
    it; with no fact beside it, the empty meta adds no line. */
 .chat-live-card:not(.subagent):not([data-portal="1"]) > .chat-live-foot > .chat-live-swarm-receipt {
     flex: 0 0 100%;
 }
 
-.chat-live-card:not(.subagent):not([data-portal="1"]) > .chat-live-foot > .chat-live-swarm-receipt ~ .chat-live-meta:empty {
+.chat-live-card:not(.subagent):not([data-portal="1"]) > .chat-live-foot > .chat-live-meta:empty {
     display: none;
 }
 
-.chat-live-card:not(.subagent):not([data-portal="1"]) > .chat-live-foot:not(:has(> .chat-live-swarm-receipt, > .chat-live-meta > *, > .chat-live-foot-end > .chat-live-actions > *)) {
+.chat-live-card:not(.subagent):not([data-portal="1"]) > .chat-live-foot:not(:has(> .chat-live-swarm-receipt, > .remote-session-line, > .chat-live-model:not([hidden]), > .chat-live-meta > *, > .chat-live-foot-end > .chat-live-actions > *)) {
     display: none;
 }
 
-.chat-live-card:not(.subagent):not([data-portal="1"]) > .chat-live-summary-button:not(:has(~ .chat-live-foot > .chat-live-swarm-receipt, ~ .chat-live-foot > .chat-live-meta > *, ~ .chat-live-foot > .chat-live-foot-end > .chat-live-actions > *)) {
+.chat-live-card:not(.subagent):not([data-portal="1"]) > .chat-live-summary-button:not(:has(~ .chat-live-foot > .chat-live-swarm-receipt, ~ .chat-live-foot > .remote-session-line, ~ .chat-live-foot > .chat-live-model:not([hidden]), ~ .chat-live-foot > .chat-live-meta > *, ~ .chat-live-foot > .chat-live-foot-end > .chat-live-actions > *)) {
     padding-bottom: var(--space-4);
 }
 
@@ -3449,9 +3490,14 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
    area (ui.css .ui-hit-area), which reaches out above and below; rows that wrap on a phone part by that overshoot, so a
    finger's targets never overlap. A root's doors stand in its head, a row away from them. */
 @media (pointer: coarse) {
+    .chat-live-card:not(.subagent):not([data-portal="1"]) > .chat-live-foot,
     .chat-live-foot-end,
     .chat-live-foot-end > .chat-live-actions {
         row-gap: calc(var(--touch-target-min) - var(--space-5) - var(--space-1));
+    }
+
+    .chat-live-card:not(.subagent):not([data-portal="1"]) > .chat-live-foot:has(> .chat-live-model:not([hidden])) {
+        padding-top: var(--space-2);
     }
 }
 
@@ -3507,6 +3553,7 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
     padding-block: var(--space-2);
     color: var(--text-meta);
     font-size: var(--type-meta);
+    line-height: var(--line-meta);
     overflow-wrap: anywhere;
 }
 .chat-episode-history > summary:focus-visible { outline: 2px solid var(--focus-accent-border); outline-offset: 2px; }
@@ -3571,6 +3618,7 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
     align-items: center;
     color: var(--text-secondary);
     font-size: var(--type-meta);
+    line-height: inherit;
 }
 
 .chat-live-meta-part {
@@ -3763,6 +3811,7 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
     align-self: center;
     color: var(--text-secondary);
     font-size: var(--type-meta);
+    line-height: inherit;
 }
 
 .review-seat-name {
@@ -3839,6 +3888,7 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
     margin-inline-end: var(--space-1);
     color: var(--text-meta);
     font-size: var(--type-meta);
+    line-height: inherit;
     font-weight: 600;
 }
 
@@ -4308,6 +4358,7 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
 .chat-live-line-repeat {
     color: var(--text-muted);
     font-size: var(--type-meta);
+    line-height: inherit;
 }
 
 .chat-live-line-time {
@@ -4430,6 +4481,7 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
 .chat-live-line-loading {
     margin-top: 6px;
     font-size: var(--type-meta);
+    line-height: inherit;
     font-style: italic;
     color: var(--text-meta);
 }
@@ -4659,6 +4711,7 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
     text-underline-offset: 2px;
 }
 .md-link:focus-visible { outline: 2px solid var(--focus-accent-border); outline-offset: 2px; }
+.md-row-link { cursor: pointer; }
 
 /* Prevent wide tables from breaking bubble layout. */
 .md-table-wrap {
@@ -5125,7 +5178,7 @@ html[data-layout="stack"] .chat-page-header > .app-page-actions {
     display: flex;
     flex-direction: column;
     gap: 4px;
-    --composer-air: 24px;  /* above the capsule row: the room's bottom edge clears at its end */
+    /* --composer-air (the room's, so its feed reserves the same): above the capsule row, the bottom edge clears at its end */
     padding: var(--composer-air) var(--room-gutter, var(--space-4)) max(16px, var(--inset-bottom));
     align-items: stretch;
     position: absolute;
@@ -5213,11 +5266,81 @@ html[data-layout="stack"] .chat-page-header > .app-page-actions {
     container: composer / inline-size;
 }
 
-#chat-input-area.drag-active .chat-input-wrap,
-.chat-input-area.drag-active .chat-input-wrap {
-    border-radius: 24px;
-    box-shadow: 0 0 0 1px var(--accent-45), 0 0 0 4px var(--accent-10);
+/* A file dragged from the desktop (window_file_drop.js; DESIGN "Composer owner controls"). Only the receiving room's
+   field lights, in the soft crimson of a choice (under forced colours, which drop the fill, in the highlight's
+   outline), and says where the file goes: where the placeholder stands in an empty field (in two small lines there,
+   where one line does not fit), and beside a typed draft in a small line of its own, the field's first line: under a
+   staged reply and above the draft, whose box it never enters. The field grows by that line while the drag runs; the
+   draft, "+", Send and the transcript keep their places. The module measures the words and writes the ones that show whole, so they
+   are laid out at rest too, unseen: it can ask before a field lights. The words keep to the part of the field that
+   shows (--file-drop-covered: what a docked Project's panel covers of Main's) and end before Send. */
+:is(#chat-input-area, .chat-input-area).drag-active .chat-field { background: var(--tone-crimson-soft); }
+@media (forced-colors: active) {
+    :is(#chat-input-area, .chat-input-area).drag-active .chat-field { outline: 2px solid Highlight; outline-offset: -2px; }
 }
+.chat-drop-hint {
+    visibility: hidden;
+    position: absolute;
+    inset: 5px 4px auto;  /* the words' own padding (#chat-input) */
+    right: calc(4px + var(--file-drop-covered, 0px));
+    overflow: hidden;
+    color: var(--tone-crimson-soft-ink);
+    font-size: var(--type-section);
+    line-height: 1.45;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    pointer-events: none;
+}
+.drag-active .chat-drop-hint { visibility: visible; }
+:is(#chat-input-area, .chat-input-area).drag-active textarea::placeholder { color: transparent; }
+textarea:placeholder-shown + .chat-drop-hint[data-wraps] {
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
+    inset-block-start: 50%;
+    transform: translateY(-50%);
+    font-size: var(--type-meta);
+    line-height: var(--line-meta);
+    white-space: normal;
+}
+textarea:not(:placeholder-shown) + .chat-drop-hint {
+    font-size: var(--type-meta);
+    line-height: var(--line-meta);
+}
+.drag-active .chat-text-box { flex-wrap: wrap; }
+.drag-active textarea:not(:placeholder-shown) + .chat-drop-hint {
+    position: static;
+    order: -1;
+    flex: none;
+    width: calc(100% - 8px - var(--file-drop-covered, 0px));
+    height: var(--space-4);
+    /* Half of the text row's upper padding is the line's. What the panel covers is at the field's right in either
+       writing direction, as for the words over an empty field: the sides are physical. */
+    margin: calc(var(--space-1) - var(--space-2)) calc(4px + var(--file-drop-covered, 0px)) 0 4px;
+    line-height: var(--space-4);
+}
+/* The composer rises by what that line adds to the field (its height less the padding it takes), into the air above
+   its capsule row: its box keeps its height, so the room's reserve and the transcript stay where they are. */
+.drag-active .chat-input-wrap:has(textarea:not(:placeholder-shown)) {
+    margin-top: calc(var(--space-2) - var(--space-1) - var(--space-4));
+}
+/* Meanwhile the window softens around that field (DESIGN principle 2): what the sidebar and the rooms show and the
+   other room's field take the disabled opacity. No layer is added, so nothing stands between the pointer and the
+   page, and the lit field lies in no softened box. A room bar's groups soften, never the bar, and so does what a
+   room's open sheets hold (the Model sheet, the "+" menu, room search, Back to reading, a voice offer), never the
+   sheet: its surface still hides the rows that pass under it. Main beside a docked Project lies under the Project's
+   scrim: while Main's field receives, the scrim lifts. */
+:root[data-file-drop] :is(#primary-sidebar, .chat-panel-statusbar, #chat-messages, .chat-messages, .chat-toolbar-row,
+    .chat-attachment-preview, #toast-stack),
+:root[data-file-drop] :is(.chat-page-header, .project-panel-bar) > :is(.app-page-leading, .app-page-title-block,
+    .app-page-toolbar, .app-page-trailing, .rw-shade-anchor),
+:root[data-file-drop] :is(.model-sheet, .chat-plus-menu, .chat-find, .rw-back, .voice-offer) > *,
+:root[data-file-drop] :is(#chat-input-area, .chat-input-area):not(.drag-active) .chat-field {
+    opacity: var(--control-disabled-opacity);
+    transition: opacity var(--motion-fade) ease;
+}
+:root[data-file-drop="main"] .project-panel-backdrop.open { opacity: 0; }
 
 /* "+": the composer's actions menu, a flow item at the left of the text row (no absolute float). A finger-sized
    target whose negative margin keeps the row's height and the field's place. */
@@ -5264,6 +5387,7 @@ html[data-layout="stack"] .chat-page-header > .app-page-actions {
     padding: var(--space-2) var(--space-3) var(--space-1);
     color: var(--text-meta);
     font-size: var(--type-meta);
+    line-height: inherit;
     font-weight: 500;
 }
 /* An engine named where it matters (computers.js): the monitor for This Mac, the one server glyph for an engine on a
@@ -5293,7 +5417,7 @@ html[data-layout="stack"] .chat-page-header > .app-page-actions {
 .remote-session-note { display: block; color: var(--text-meta); }
 .remote-session-files { margin: 0; padding: 0; list-style: none; }
 /* Each delegated row's own computer, once one of the card's sessions runs on another computer. */
-.remote-run-place { display: inline-flex; margin-inline-start: var(--space-2); color: var(--text-meta); font-size: var(--type-meta); }
+.remote-run-place { display: inline-flex; margin-inline-start: var(--space-2); color: var(--text-meta); font-size: var(--type-meta); line-height: inherit; }
 /* Under the room's bar, in flow (Main's note reserves its height; a Project's status bar is in the column): the
    product's floating surface, the computer's glyph, the line, Check at its end. */
 .remote-outage { display: flex; flex-direction: column; gap: var(--space-1); }
@@ -5376,7 +5500,7 @@ html[data-layout="stack"] .chat-page-header > .app-page-actions {
     -webkit-backdrop-filter: var(--glass);
     backdrop-filter: var(--glass);
 }
-.voice-offer-note { margin: 0 0 var(--space-1); color: var(--text-meta); font-size: var(--type-meta); }
+.voice-offer-note { margin: 0 0 var(--space-1); color: var(--text-meta); font-size: var(--type-meta); line-height: var(--line-meta); }
 .voice-offer-text { margin: 0; max-height: 6.5em; overflow-y: auto; overflow-wrap: anywhere; white-space: pre-wrap; }
 .voice-offer-actions { display: flex; align-items: center; gap: var(--space-2); margin-top: var(--space-2); }
 .voice-offer-close {
@@ -5400,9 +5524,9 @@ html[data-layout="stack"] .chat-page-header > .app-page-actions {
 .ui-popup .voice-menu-item[aria-checked="true"] { background: var(--accent-12); }
 .voice-menu-item[aria-checked="true"] .voice-menu-name { color: var(--accent-light); }
 .voice-menu-name { font-weight: 500; }
-.voice-menu-line { color: var(--text-meta); font-size: var(--type-meta); }
-.voice-menu-hint { color: var(--accent-light); font-size: var(--type-meta); font-weight: 600; }
-.voice-menu-head { padding: var(--space-2) var(--space-3) var(--space-1); color: var(--text-meta); font-size: var(--type-meta); font-weight: 500; }
+.voice-menu-line { color: var(--text-meta); font-size: var(--type-meta); line-height: inherit; }
+.voice-menu-hint { color: var(--accent-light); font-size: var(--type-meta); line-height: inherit; font-weight: 600; }
+.voice-menu-head { padding: var(--space-2) var(--space-3) var(--space-1); color: var(--text-meta); font-size: var(--type-meta); line-height: inherit; font-weight: 500; }
 .chat-composer-chips {
     display: flex;
     flex: 1 1 0;
@@ -5511,6 +5635,15 @@ html[data-layout="stack"] .chat-page-header > .app-page-actions {
     max-width: min(220px, 56vw);
 }
 
+/* The words' box between "+" and Send: the textarea, and over it what the field says during a file drag. The textarea
+   keeps its own height in it, never the box's: chat_input_sizing.js holds the box's height while it measures the words. */
+.chat-text-box {
+    position: relative;
+    display: flex;
+    align-items: flex-end;
+    flex: 1 1 auto;
+    min-width: 0;
+}
 #chat-input,
 textarea.chat-input {
     /* Bare text surface inside the field (.chat-field owns the surface and the
@@ -6297,8 +6430,10 @@ body.keyboard-open .model-sheet[data-sheet="bottom"] {
     padding: var(--space-2) var(--space-3) 2px;
     color: var(--text-meta);
     font-size: var(--type-meta);
+    line-height: var(--line-meta);
 }
-.chat-model-section { font-weight: 500; }
+/* A section's label is one line: it keeps its context's leading; the sheet's notes and lead wrap at the scale's. */
+.chat-model-section { font-weight: 500; line-height: inherit; }
 /* The tier strip at the sheet's foot (processing_choice.js): the shared strip, Default beside it while there is a
    choice to leave, then what the choice applies to and what the tier under the mouse or focus means on this route,
    in a box as tall as its tallest explanation (hidden copies stacked in its one cell), so nothing jumps while a
@@ -6318,7 +6453,7 @@ body.keyboard-open .model-sheet[data-sheet="bottom"] {
 .model-tier :is(.model-tier-seg, .model-tier-default)[aria-disabled="true"] { cursor: default; opacity: var(--control-disabled-opacity); }
 .model-tier[aria-busy="true"] [data-tier] { cursor: progress; }
 .model-tier-scope, .model-tier-means, .model-tier-sizer { margin: 0; overflow-wrap: anywhere; }
-.model-tier-scope { margin-top: var(--space-2); color: var(--text-secondary); font-size: var(--type-meta); }
+.model-tier-scope { margin-top: var(--space-2); color: var(--text-secondary); font-size: var(--type-meta); line-height: var(--line-meta); }
 .model-tier-meansbox { display: grid; margin-top: 2px; }
 .model-tier-meansbox > *, .model-tier-sizer > * { grid-area: 1 / 1; }
 .model-tier-means, .model-tier-sizer {
@@ -6331,72 +6466,85 @@ body.keyboard-open .model-sheet[data-sheet="bottom"] {
 /* A fact line in the shared confirm dialog's content: what an Ultrafast is asked for (processing_choice.js). */
 .chat-model-sheet-fact { margin: 0 0 2px; color: var(--text-secondary); font-size: var(--type-meta); line-height: var(--line-meta); }
 
-/* A work's model on its card (card_model.js; DESIGN "A work's model on its card"): the first fact of the meta line,
-   in a node of its own before the rest of the line, whose parts stay items of the line itself. Where the server
-   offers the control it is a quiet capsule in the line's own ink, stronger for a model of the work's own; the words
-   beside it say why this model. On a narrow card what leads (the source) gives way before the model's name. */
-.card-model-rest { display: contents; }
+/* A work's model on its card (card_model.js; DESIGN "A work's model on its card"): its own row in the foot above
+   the telemetry and actions band. Where the server offers the control it uses the shared `.btn.btn-sm.btn-default`
+   capsule (`.btn-warn` while on an amber fallback); without the control it is plain text. On a narrow card what
+   leads (the source, when shown) gives way before the model's name. */
 .chat-live-meta-part.card-model {
     display: inline-flex;
     flex-wrap: wrap;
     align-items: center;
-    gap: 5px 6px;
+    gap: var(--space-1) var(--space-2);
     max-width: 100%;
+    min-width: 0;
 }
-.card-model-fact-group { display: inline-flex; align-items: center; gap: var(--space-1); min-width: 0; max-width: 100%; }
-.card-model-fact-group > .chat-live-meta-sep { flex: 0 0 auto; }
 .card-model-fact {
     display: inline-flex;
     align-items: center;
-    gap: 5px;
+    gap: 6px;
     min-width: 0;
     max-width: 100%;
-    color: var(--text-secondary);
-    font: inherit;
+    font-size: var(--type-meta);
+    line-height: var(--line-meta);
     letter-spacing: inherit;
 }
+span.card-model-fact {
+    font-weight: 500;
+}
+span.card-model-fact:not(.model-fallback) {
+    color: var(--text-primary);
+}
 button.card-model-fact {
-    min-height: 22px;
-    margin-block: -3px;
-    padding: 0 7px;
-    border: 0;
-    border-radius: var(--radius-inner);
-    background: rgba(var(--neutral-rgb), 0.08);
-    cursor: pointer;
+    justify-content: flex-start;
     text-align: start;
-    transition: var(--motion-tone);
+    font-weight: 500;
 }
-button.card-model-fact[aria-expanded="true"] { background: rgba(var(--neutral-rgb), 0.16); }
-@media (hover: hover) {
-    button.card-model-fact:hover { background: rgba(var(--neutral-rgb), 0.16); }
+.card-model[data-basis="own"] .card-model-fact,
+.card-model[data-basis="fallback"] .card-model-fact {
+    font-weight: 600;
 }
-button.card-model-fact:focus-visible { outline: 2px solid var(--focus-accent-border); outline-offset: 1px; }
-.card-model[data-basis="own"] .card-model-fact { color: var(--text-primary); font-weight: 600; }
-.card-model[data-basis="fallback"] .card-model-fact { font-weight: 600; }
+.card-model[data-basis="fallback"] button.card-model-fact {
+    --control-h: auto;
+    --control-pad-y: var(--space-1);
+    --control-radius: var(--radius-inner);
+}
 /* Amber for a work that went to a fallback by itself, until that is resolved (owner 10.11, «4. A»): the card's fact,
    and the same work's word in the Main sheet's list. Its end is the server's fact, never a timer here. */
 .model-fallback { color: var(--status-warn-fg); }
-.card-model-mark { display: inline-flex; flex: 0 0 auto; }
+.card-model-mark { display: inline-flex; flex: 0 0 auto; color: var(--text-secondary); }
+.card-model[data-basis="fallback"] .card-model-mark { color: currentColor; }
 .card-model-mark .model-source-mark { width: 13px; height: 13px; }
-.card-model-name { display: flex; min-width: 0; white-space: nowrap; }
-.card-model-lead { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.card-model-name { display: flex; column-gap: var(--space-1); min-width: 0; white-space: nowrap; }
+.card-model-lead { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--text-secondary); font-weight: 400; }
+.card-model[data-basis="fallback"] .card-model-lead { flex-shrink: 0; color: currentColor; font-weight: inherit; }
 .card-model-id { flex: 0 0 auto; min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
 .card-model-tail { flex: 0 0 auto; }
-/* A fallback's line is read whole: it wraps instead of giving way. */
-.card-model[data-basis="fallback"] .card-model-name { flex-wrap: wrap; }
-.card-model[data-basis="fallback"] .card-model-lead { flex-shrink: 0; }
-.card-model-caret { display: inline-flex; flex: 0 0 auto; color: var(--text-meta); }
+.card-model-pill-tier { flex: 0 0 auto; white-space: nowrap; color: var(--text-secondary); font-weight: 400; }
+.card-model-computer { display: inline-flex; align-items: center; gap: var(--space-1); flex: 0 1 auto; min-width: 0; white-space: nowrap; color: var(--text-secondary); font-weight: 400; }
+.card-model-computer .computer-mark { min-width: 0; }
+.card-model[data-basis="fallback"] .card-model-computer { color: currentColor; }
+/* A fallback's line is read whole: it wraps instead of giving way, keeping 28px height on 1 line. */
+.card-model[data-basis="fallback"] .card-model-name {
+    flex-wrap: wrap;
+    min-height: calc(var(--control-h-sm) - 2 * var(--space-1) - 2px);
+    align-items: center;
+}
+.card-model[data-basis="fallback"] .card-model-id { white-space: normal; overflow-wrap: anywhere; }
+.card-model-caret { display: inline-flex; flex: 0 0 auto; color: var(--text-secondary); }
+.card-model[data-basis="fallback"] .card-model-caret { color: currentColor; }
+.card-model-why { color: var(--text-secondary); }
 .card-model-pending { color: var(--text-primary); }
 /* Its sheet's head (the Model sheet, model_sheet.js): whose model this is, a refusal said where it was pressed, then
    this work's own acts while it runs on a fallback. */
 .card-model-head { display: flex; flex: 0 0 auto; flex-direction: column; }
-.card-model-tier { color: var(--text-meta); }
+.card-model-tier { color: var(--text-secondary); }
 .card-model-pop-title {
     flex: 0 0 auto;
     margin: 0;
     padding: var(--space-2) var(--space-3) var(--space-1);
     color: var(--text-meta);
     font-size: var(--type-meta);
+    line-height: var(--line-meta);
     overflow-wrap: anywhere;
 }
 .card-model-pop-line { margin: 0; }
@@ -6405,6 +6553,7 @@ button.card-model-fact:focus-visible { outline: 2px solid var(--focus-accent-bor
     padding: 0 var(--space-3) var(--space-1);
     color: var(--text-meta);
     font-size: var(--type-meta);
+    line-height: var(--line-meta);
     overflow-wrap: anywhere;
 }
 .card-model-served:empty::before { content: "\00a0"; }  /* a held line keeps its height until its receipt arrives */
@@ -6426,6 +6575,7 @@ button.card-model-fact:focus-visible { outline: 2px solid var(--focus-accent-bor
     padding: var(--space-1) var(--space-3) var(--space-2);
     color: var(--status-error-fg);
     font-size: var(--type-meta);
+    line-height: var(--line-meta);
 }
 .card-model-refusal-words { flex: 1 1 16ch; min-width: 0; overflow-wrap: anywhere; }
 .card-model-acts { display: flex; flex: 0 0 auto; flex-direction: column; }
@@ -6455,7 +6605,7 @@ button.card-model-fact:focus-visible { outline: 2px solid var(--focus-accent-bor
 .card-model-act:focus-visible { outline: 2px solid var(--focus-accent-border); outline-offset: -2px; }
 .card-model-act-label { flex: 0 0 auto; font-weight: 500; }
 /* What the act does goes under its name where the line cannot hold both. */
-.card-model-act-sub { flex: 1 1 14ch; min-width: 0; color: var(--text-meta); font-size: var(--type-meta); overflow-wrap: anywhere; }
+.card-model-act-sub { flex: 1 1 14ch; min-width: 0; color: var(--text-meta); font-size: var(--type-meta); line-height: inherit; overflow-wrap: anywhere; }
 
 
 /* Trays (DESIGN.md design bible; an object is ui.css .ui-card, which every card takes in its markup). Inside an object
@@ -6505,6 +6655,7 @@ button.card-model-fact:focus-visible { outline: 2px solid var(--focus-accent-bor
 
 .form-field label {
     font-size: 12px;
+    line-height: inherit;
     color: var(--text-secondary);
 }
 
@@ -6662,6 +6813,7 @@ html[data-layout="stack"] .logs-card { padding: 0; background: none; box-shadow:
     font-weight: 500;
     color: var(--text-muted);
     font-size: var(--type-meta);
+    line-height: var(--line-meta);
     padding: 4px 8px;
     border-bottom: 1px solid var(--divider);
 }
@@ -6695,7 +6847,7 @@ html[data-layout="stack"] .logs-card { padding: 0; background: none; box-shadow:
 .evo-campaign-main, .evo-campaign-lines, .evo-campaign-side { display: grid; gap: 3px; min-width: 0; }
 .evo-campaign-main { flex: 2 1 24rem; min-width: min(100%, 24rem); }
 .evo-campaign-line { display: flex; align-items: center; gap: var(--space-2); flex-wrap: wrap; }
-.evo-campaign-chip { height: 20px; padding: 0 8px; font-size: var(--type-meta); font-weight: 500; }
+.evo-campaign-chip { height: 20px; padding: 0 8px; font-size: var(--type-meta); line-height: inherit; font-weight: 500; }
 .evo-campaign-side { flex: 1 1 17rem; }
 .evo-campaign-side .ui-status { margin: 0; }
 /* The pointer to the Consciousness tab is a quiet link with its state's dot (U071). Its state wraps on a narrow card
@@ -6776,7 +6928,7 @@ html[data-layout="stack"] .logs-card { padding: 0; background: none; box-shadow:
 
 .evo-chart { position: relative; margin: 2px 0 0; }
 .evo-chart svg { display: block; width: 100%; overflow: visible; }
-.evo-chart text { font-family: var(--font-sans); font-size: var(--type-meta); fill: var(--text-meta); }
+.evo-chart text { font-family: var(--font-sans); font-size: var(--type-meta); line-height: inherit; fill: var(--text-meta); }
 .evo-chart .evo-ch-strong { fill: var(--text-primary); font-weight: 600; }
 .evo-chart .evo-ch-label { fill: var(--text-primary); font-weight: 600; paint-order: stroke; stroke: var(--evo-ring); stroke-width: 4px; stroke-linejoin: round; }
 .evo-chart .evo-ch-mlabel { fill: var(--text-meta); font-weight: 500; paint-order: stroke; stroke: var(--evo-ring); stroke-width: 4px; stroke-linejoin: round; }
@@ -6804,7 +6956,7 @@ html[data-layout="stack"] .logs-card { padding: 0; background: none; box-shadow:
 .evo-detail { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; padding: 14px 16px 16px; border-radius: var(--radius-inner); background: var(--surface-tray); }
 .evo-detail-top { display: flex; align-items: center; gap: var(--space-2); flex-wrap: wrap; }
 .evo-detail-top .evo-meta { flex: 1 1 auto; min-width: 0; }
-.evo-detail-version { color: var(--text-primary); font-size: var(--type-meta); font-weight: 600; font-variant-numeric: tabular-nums; }
+.evo-detail-version { color: var(--text-primary); font-size: var(--type-meta); line-height: inherit; font-weight: 600; font-variant-numeric: tabular-nums; }
 .evo-detail-nav { display: flex; gap: 2px; margin-left: auto; }
 /* Under a finger the two arrows part by their sideways reaches. */
 @media (pointer: coarse) {
@@ -6934,6 +7086,7 @@ html[data-layout="stack"] .logs-card { padding: 0; background: none; box-shadow:
 .costs-period-head { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: var(--space-1) var(--space-3); }
 .costs-period-name { color: var(--text-primary); font-weight: 600; overflow-wrap: anywhere; }
 .costs-period-sum { color: var(--text-secondary); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.costs-period-bar[hidden] { display: none; }
 .costs-period-bar { display: flex; gap: 2px; height: 10px; border-radius: var(--pill-radius); overflow: hidden; }
 .costs-period-bar > i { flex: var(--share) 0 0; min-width: 2px; }
 .costs-period-parts { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr)); gap: var(--space-1) var(--space-5); margin: 0; }
@@ -6949,9 +7102,28 @@ html[data-layout="stack"] .logs-card { padding: 0; background: none; box-shadow:
 [data-cost-class="uncached_input"] { background: var(--text-meta); }
 [data-cost-class="unclassified"], [data-cost-class="unsplit"] { background: var(--text-meta); opacity: 0.4; }  /* outside the four classes */
 .costs-period-writes td:first-child { overflow-wrap: anywhere; }
+.costs-period-upstreams { margin-top: var(--space-1); }
+.costs-period-upstream-table td:first-child { overflow-wrap: anywhere; }
+.costs-route-prefs { display: flex; flex-direction: column; gap: var(--space-3); min-width: 0; }
+.costs-route-prefs[hidden] { display: none; }
+.costs-route-prefs-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-2); }
+.costs-pref-list { display: grid; gap: var(--space-2); margin: 0; padding: 0; list-style: none; }
+.costs-pref-row { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: var(--space-2) var(--space-3); padding: var(--space-2) 0; border-bottom: 1px solid rgba(var(--neutral-rgb), 0.06); min-width: 0; }
+.costs-pref-row:last-child { border-bottom: 0; }
+.costs-pref-body { display: grid; gap: var(--space-1); flex: 1 1 14rem; min-width: 0; }
+.costs-pref-route { color: var(--text-primary); font-weight: 600; overflow-wrap: anywhere; }
+.costs-pref-summary { color: var(--text-secondary); font-size: var(--type-meta); line-height: var(--line-meta); overflow-wrap: anywhere; }
+.costs-pref-meta { color: var(--text-meta); font-size: var(--type-meta); line-height: var(--line-meta); overflow-wrap: anywhere; }
+.costs-pref-refusal, .settings-key-refusal { overflow-wrap: anywhere; }
+.costs-pref-error { margin: 0; font-size: var(--type-meta); line-height: var(--line-meta); overflow-wrap: anywhere; }
+.costs-pref-error[hidden] { display: none; }
+.costs-pref-clear { flex: none; align-self: center; }
 /* The period choice wraps on a narrow card: under a finger it takes the touch minimum as its height. */
 @media (pointer: coarse) {
     .costs-period-choice { --control-h: var(--touch-target-min); }
+    .costs-period-upstreams > summary,
+    .costs-pref-clear,
+    .costs-pref-settings { min-height: var(--touch-target-min); }
 }
 /* Costs › the widgets their authors place here (costs_widgets.js): one card per widget in the Widgets board's own
    anatomy, its head (title; status and Start/Stop; the door to its board card) over its frame, which lies on the card
@@ -6999,7 +7171,7 @@ html[data-layout="stack"] .logs-card { padding: 0; background: none; box-shadow:
 .costs-room-day:last-child { border-bottom: 0; }
 .costs-room-date { color: var(--text-secondary); white-space: nowrap; }
 .costs-room-day[data-counting] .costs-room-date { color: var(--text-primary); font-weight: 600; }
-.costs-room-sofar { color: var(--text-meta); font-size: var(--type-meta); font-weight: 400; }
+.costs-room-sofar { color: var(--text-meta); font-size: var(--type-meta); line-height: inherit; font-weight: 400; }
 .costs-room-none { grid-column: 2 / -1; color: var(--text-meta); font-size: var(--type-meta); line-height: var(--line-meta); }
 .costs-room-bar { display: flex; height: 8px; border-radius: var(--pill-radius); background: rgba(var(--neutral-rgb), 0.06); overflow: hidden; }
 .costs-room-bar > i { flex: 0 0 var(--share); min-width: 2px; background: var(--tone-crimson); }
@@ -7055,13 +7227,25 @@ html[data-layout="stack"] .logs-card { padding: 0; background: none; box-shadow:
     .cost-table.costs-period-writes :is(th, td) { border-bottom: 0; white-space: normal; }
     .costs-period-writes tr > :first-child { grid-column: 1 / -1; }
     .costs-period-writes tr > :nth-child(2) { text-align: left; }
+    .costs-period-writes.costs-period-uncached tr { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+    .costs-period-upstream-table, .costs-period-upstream-table :is(thead, tbody, th, td) { display: block; }
+    .costs-period-upstream-table tr {
+        display: grid;
+        grid-template-columns: repeat(4, minmax(0, 1fr));
+        column-gap: var(--space-2);
+        border-bottom: 1px solid rgba(var(--neutral-rgb), 0.04);
+    }
+    .costs-period-upstream-table thead tr { border-bottom-color: var(--divider); }
+    .cost-table.costs-period-upstream-table :is(th, td) { border-bottom: 0; white-space: normal; }
+    .costs-period-upstream-table tr > :first-child { grid-column: 1 / -1; }
+    .costs-period-upstream-table tr > :nth-child(2) { text-align: left; }
 }
 
 /* Dashboard Storage (the owner-started count and the free-space tray): shared card, type, spacing
    and tone tokens; only the bar's measured share arrives at runtime (--storage-share). */
-/* The summary's words are the hero's own rows (.dashboard-hero), repainted as one region beside the kept actions. */
+/* The summary's kept words and separate detail region share the hero's grid rows. */
 .storage-summary-text { display: contents; }
-.dashboard-hero > .storage-summary-text > * { grid-column: 1; min-width: 0; margin: 0; }
+.dashboard-hero .storage-summary-text > * { grid-column: 1; min-width: 0; margin: 0; }
 /* The tab's one live region: screen readers hear its phase sentence; sighted owners read the summary. */
 .storage-announce { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
 .storage-total.is-unknown,
@@ -7322,8 +7506,9 @@ details.storage-folder-fold > summary { display:grid; grid-template-columns:var(
 .dashboard-shell:not(.section-shell) { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
 .dashboard-row-mark[hidden] { display: none; }
 @container sectionplace (min-width: 40rem) {
-    /* Beside the list a page's first card stands on the line of the list's first row (ui.css --section-top). */
-    .dashboard-shell .dashboard-body { padding-top: var(--section-top); padding-inline-start: var(--space-4); }
+    /* Beside the list a page's first card stands on the line of the list's first row (ui.css --section-top), under
+       either list that shows it (Settings' floating band adds its row, settings.css). */
+    :is(.dashboard-shell, .settings-shell) .dashboard-body { padding-top: var(--section-top); padding-inline-start: var(--space-4); }
     /* An automatic page beside the list is shown by ui.css's shared rule, which draws a pane as a grid: the Dashboard's
        pane stays the flex column its panels fill (below), as on a chosen page. */
     .dashboard-shell[data-section-view="auto"] > .dashboard-panels { display: flex; }
@@ -7363,7 +7548,7 @@ details.storage-folder-fold > summary { display:grid; grid-template-columns:var(
    list, or to Settings) and the page's name in the header's title style, where ☰ and the place's name stood. Only a
    page that REPLACED the list gives ☰ up: a drawer-width window that still holds the list beside its page (40rem up
    to the shell's switch) has no Back, so there ☰ stays the way to every other destination. */
-html[data-layout="stack"] #page-settings > .app-page-header:not([data-return]) .app-page-lead {
+html[data-layout="stack"] #page-settings > .app-page-header:not([data-return]):not([data-controls]) .app-page-lead {
     position: absolute;
     width: 1px;
     height: 1px;
@@ -7522,10 +7707,8 @@ html[data-layout="stack"] #page-skills > .app-page-header[data-return] { grid-te
 .dashboard-settings-lead { margin: calc(-1 * var(--space-2)) 0 var(--space-3); color: var(--text-meta); font-size: var(--type-body); line-height: var(--line-body); }
 .dashboard-settings-fold { margin-top: var(--space-3); }
 .costs-limits .settings-row-field > .ui-control { width: 5.25rem; }  /* money: room for a larger limit than a row's short number */
-/* A limit that may be lifted (More limits): the field takes a number, and "No limit" beside it lifts the limit and,
-   chosen, says so. The field's own "No limit" placeholder read as a second switch of the same name beside it, so here
-   the empty field draws none, and a quiet "or" between the two reads the row as one sentence: [ 40 ] s or No limit. */
-.costs-limits .settings-row[data-no-limit] .settings-row-field > .ui-control::placeholder { color: transparent; }
+/* A limit that may be lifted (More limits): the field takes a number without a "No limit" placeholder,
+   and a quiet "or" between the two reads the row as one sentence: [ 40 ] s or No limit. */
 .costs-limits .settings-row[data-no-limit] .settings-row-field::after {
     content: "or";
     margin-inline-start: var(--space-1);
@@ -7631,6 +7814,7 @@ html[data-layout="stack"] .dashboard-shell { padding-inline: 0; }
 
 .activity-tag {
     font-size: var(--type-meta);
+    line-height: inherit;
     color: var(--text-meta);
 }
 
@@ -7745,6 +7929,7 @@ html[data-layout="stack"] .dashboard-shell { padding-inline: 0; }
     user-select: none;
     color: var(--text-meta);
     font-size: 12px;
+    line-height: inherit;
     list-style: none;
     display: inline-flex;
     align-items: center;
@@ -7773,6 +7958,7 @@ html[data-layout="stack"] .dashboard-shell { padding-inline: 0; }
 .skills-load-error {
     color: var(--status-error-fg);
     font-size: 12px;
+    line-height: var(--line-meta);
     margin-bottom: 8px;
 }
 
@@ -7887,6 +8073,13 @@ html[data-layout="stack"] .dashboard-shell { padding-inline: 0; }
     overflow-y: auto;
     overscroll-behavior: contain;
 }
+/* Docked, the column is the room's: it starts where the sidebar ends, so neither a notice nor the column's shadow room,
+   nor its scrollbar once cut, covers the sidebar; the notices wrap inside it. Its width is a share of the box a fixed
+   element spans (100%), not of 100vw, which is wider where the Interface size scales the page. A docked page without a
+   sidebar (first-run setup, onboarding.css) states a sidebar of no width, so its notices keep their own. */
+html[data-layout="docked"] #toast-stack {
+    max-inline-size: calc(100% - var(--app-inset-start) - var(--sidebar-effective-width));
+}
 /* Cut (toast.js names it a region), the column takes the pointer itself, as any scrolling box does: a wheel or a finger
    anywhere over it scrolls it in every engine (Linux WebKit finds a scroller only where it takes pointer events).
    Uncut, its empty box lets the page through and it does not scroll: a wheel or a finger over a whole notice would
@@ -7924,8 +8117,11 @@ html[data-layout="stack"] .dashboard-shell { padding-inline: 0; }
    only the measured shift). */
 .toast { transition: transform var(--motion-close) var(--ease-sheet); }
 .toast[data-gliding] { transform: translateY(var(--toast-shift, 0px)); transition: none; }
+/* Under reduced motion a notice appears and leaves at once: a leaving one is already out of flow with its siblings in
+   its place, so it stops showing and taking presses while it waits to be removed. */
 @media (prefers-reduced-motion: reduce) {
-    .toast { transition: none; }
+    .toast { transition: none; animation: none; }
+    .toast.is-hiding { animation: none; visibility: hidden; }
 }
 
 .skills-tab-panel {
@@ -8036,6 +8232,7 @@ button.skills-mark { cursor: pointer; min-height: 0; }
     color: var(--text-primary);
     font: inherit;
     font-size: var(--type-meta);
+    line-height: inherit;
     font-weight: 600;
     cursor: pointer;
 }
@@ -8065,6 +8262,7 @@ button.skills-mark { cursor: pointer; min-height: 0; }
     color: var(--text-primary);
     font: inherit;
     font-size: var(--type-meta);
+    line-height: inherit;
     font-weight: 600;
 }
 .ui-chip.skills-chip { padding: 3px 10px; font-size: var(--type-meta); line-height: var(--line-meta); font-weight: 500; }
@@ -8111,19 +8309,19 @@ button.skills-mark { cursor: pointer; min-height: 0; }
     font-size: var(--type-meta);
     line-height: var(--line-meta);
 }
-.skills-detail-label { min-width: 72px; color: var(--text-meta); font-size: var(--type-meta); font-weight: 500; }
+.skills-detail-label { min-width: 72px; color: var(--text-meta); font-size: var(--type-meta); line-height: inherit; font-weight: 500; }
 .skills-detail-value { min-width: 0; flex: 1 1 240px; overflow-wrap: anywhere; color: var(--text-primary); }
 .skills-detail-row[data-contribution-row] .skills-detail-value { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-1) var(--space-2); }
 .skills-detail-row[data-skill-standing-row] .skills-detail-value { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
 .skills-detail-row[data-skill-standing-row] .skills-detail-note { color: var(--text-meta); font-size: var(--type-meta); line-height: var(--line-meta); }
-.skills-detail-row code { padding: 1px 6px; border-radius: var(--radius-inner); background: rgba(var(--neutral-rgb), 0.05); font-size: var(--type-meta); }
+.skills-detail-row code { padding: 1px 6px; border-radius: var(--radius-inner); background: rgba(var(--neutral-rgb), 0.05); font-size: var(--type-meta); line-height: inherit; }
 .skills-review-block { display: grid; gap: var(--space-1); color: var(--text-meta); font-size: var(--type-meta); line-height: var(--line-meta); }
 .skills-review-block:empty { display: none; }
-.skills-review-current { color: var(--text-meta); font-size: var(--type-meta); }
+.skills-review-current { color: var(--text-meta); font-size: var(--type-meta); line-height: var(--line-meta); }
 .skills-review-history ol,
 .skills-review-findings ul,
 .skills-card-warnings ul { margin: var(--space-1) 0 0; padding-left: 18px; color: var(--text-meta); font-size: var(--type-meta); line-height: var(--line-meta); }
-.skills-review-reason { color: var(--text-meta); font-size: var(--type-meta); overflow-wrap: anywhere; white-space: pre-wrap; }
+.skills-review-reason { color: var(--text-meta); font-size: var(--type-meta); line-height: var(--line-meta); overflow-wrap: anywhere; white-space: pre-wrap; }
 
 /* Page chrome: the Installed search and quiet filters; Browse search, Source, Sort and Official only. */
 .skills-search-chrome .skills-search { flex: 1 1 260px; min-width: min(200px, 100%); }
@@ -8153,11 +8351,17 @@ html[data-layout="stack"] .skills-filter-strip { flex-basis: calc(100% + 2 * var
 .skills-category-strip[hidden] { display: none; }
 .skills-browse-controls { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2) var(--space-3); }
 .skills-browse-filter { display: inline-flex; align-items: center; gap: var(--space-2); flex: 0 0 auto; }
-.skills-browse-filter > span { color: var(--text-meta); font-size: var(--type-meta); }
+.skills-browse-filter > span { color: var(--text-meta); font-size: var(--type-meta); line-height: inherit; }
 .skills-browse-filter > select.ui-control { width: auto; min-width: 0; }
 .skills-list-status:empty { display: none; }
 .skills-list-status { margin-bottom: var(--space-2); }
 /* The organization's required extensions that are not running: one tray above the list, a missing one included. */
+/* The card that starts Skills: one row per page module that stopped or is held here (skill_card_renderer.js
+   paintPageModuleCases), the owner's dot before its words. */
+.skills-page-modules { margin-bottom: var(--space-3); }
+.skills-page-modules .ui-row-title > .status-mark { margin-inline-end: var(--space-2); vertical-align: middle; }
+/* A case says what happened whatever its name's length: its words wrap whole, as on Ouroboros's card in Settings. */
+.skills-page-modules .ui-row-title { display: block; overflow: visible; }
 .skills-org-requirements { margin-bottom: var(--space-3); padding: var(--space-3) var(--space-4); border-radius: var(--radius-inner); background: var(--surface-tray); }
 .skills-org-requirements-lead { margin: 0; color: var(--text-primary); font-size: var(--type-body); line-height: var(--line-body); }
 .skills-org-requirements-list { margin: var(--space-1) 0 0; padding-left: var(--space-5); color: var(--text-primary); font-size: var(--type-body); line-height: var(--line-body); overflow-wrap: anywhere; }
@@ -8172,7 +8376,7 @@ html[data-layout="stack"] .skills-filter-strip { flex-basis: calc(100% + 2 * var
 
 /* Browse: groups and the masonry board (masonry.js writes only custom properties; these rules apply them). */
 .skills-browse { display: flex; flex-direction: column; gap: var(--space-2); min-width: 0; }
-.skills-browse-status { margin-bottom: var(--space-1); color: var(--text-meta); font-size: var(--type-meta); }
+.skills-browse-status { margin-bottom: var(--space-1); color: var(--text-meta); font-size: var(--type-meta); line-height: var(--line-meta); }
 .skills-browse-more { display: flex; justify-content: center; margin-top: var(--space-2); }
 .skills-browse-more[hidden] { display: none; }
 .skills-group-head {
@@ -8256,7 +8460,7 @@ html[data-layout="stack"] .skills-filter-strip { flex-basis: calc(100% + 2 * var
 .skills-dialog-lead { margin: var(--space-2) 0 0; color: var(--text-primary); font-size: var(--type-body); font-weight: 600; }
 .skills-dialog-error { margin: 0; }
 .skills-add-field { display: grid; gap: var(--space-1); }
-.skills-add-field > span { color: var(--text-meta); font-size: var(--type-meta); font-weight: 600; }
+.skills-add-field > span { color: var(--text-meta); font-size: var(--type-meta); line-height: inherit; font-weight: 600; }
 /* Add source: the optional revision and folder open under their own summary; a build's suggestions are offered cards. */
 .skills-add-more > summary { width: fit-content; cursor: pointer; color: var(--text-primary); font-size: var(--type-body); font-weight: 600; }
 .skills-add-more-fields { display: grid; gap: var(--space-2); margin-top: var(--space-2); }
@@ -8309,8 +8513,8 @@ html[data-layout="stack"] .skills-filter-strip { flex-basis: calc(100% + 2 * var
 .skills-sheet-details { max-width: 720px; margin: 0 auto; }
 .skills-sheet-facts { display: grid; gap: var(--space-1); margin: var(--space-2) 0 0; }
 .skills-sheet-facts div { display: grid; grid-template-columns: minmax(110px, 0.35fr) minmax(0, 1fr); gap: var(--space-2); }
-.skills-sheet-facts dt { color: var(--text-primary); font-size: var(--type-meta); font-weight: 600; }
-.skills-sheet-facts dd { margin: 0; color: var(--text-meta); font-size: var(--type-meta); overflow-wrap: anywhere; }
+.skills-sheet-facts dt { color: var(--text-primary); font-size: var(--type-meta); line-height: inherit; font-weight: 600; }
+.skills-sheet-facts dd { margin: 0; color: var(--text-meta); font-size: var(--type-meta); line-height: var(--line-meta); overflow-wrap: anywhere; }
 
 
 /* The confirm dialog (confirm_dialog.js), composed on the shared dialog (ui.css .ui-modal).
@@ -8837,6 +9041,7 @@ dialog .confirm-dialog.is-simple {
 .widgets-card-source {
     color: var(--text-meta);
     font-size: 12px;
+    line-height: inherit;
 }
 
 .widgets-card-body > :first-child {
@@ -9016,7 +9221,7 @@ dialog .confirm-dialog.is-simple {
 
 .widget-group > h4,
 .widget-group > p { margin: 0 0 8px; }
-.widget-group > p { color: var(--text-secondary); font-size: 12px; }
+.widget-group > p { color: var(--text-secondary); font-size: 12px; line-height: var(--line-meta); }
 .widget-group-components { min-width: 0; }
 .widget-group-components > * { margin-top: 0; }
 .widget-group-stack > .widget-group-components { display: flex; flex-direction: column; gap: 10px; }
@@ -9051,9 +9256,9 @@ dialog .confirm-dialog.is-simple {
 }
 
 .widget-metric { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; }
-.widget-metric > span { color: var(--text-secondary); font-size: 12px; }
+.widget-metric > span { color: var(--text-secondary); font-size: 12px; line-height: var(--line-meta); }
 .widget-metric > strong { font-size: 18px; }
-.widget-metric small { color: var(--text-secondary); font-size: var(--type-meta); font-weight: 500; }
+.widget-metric small { color: var(--text-secondary); font-size: var(--type-meta); line-height: var(--line-meta); font-weight: 500; }
 .widget-callout { font-size: var(--type-body); line-height: 1.45; background: var(--surface-tray); }
 .widget-metric[data-tone="ok"], .widget-callout[data-tone="ok"] { border-left-color: var(--status-ok-fg); }
 .widget-metric[data-tone="warn"], .widget-callout[data-tone="warn"] { border-left-color: var(--status-warn-fg); }
@@ -9155,8 +9360,8 @@ figure.widget-media {
     min-height: 120px;
 }
 .widget-kanban-col.is-empty { min-height: 72px; }
-.widget-kanban-col-head { margin-bottom: 8px; font-size: 12px; color: var(--text-secondary); }
-.widget-kanban-empty { color: var(--text-muted); font-size: var(--type-meta); }
+.widget-kanban-col-head { margin-bottom: 8px; font-size: 12px; line-height: var(--line-meta); color: var(--text-secondary); }
+.widget-kanban-empty { color: var(--text-muted); font-size: var(--type-meta); line-height: var(--line-meta); }
 .widget-kanban-card {
     display: flex;
     flex-direction: column;
@@ -9168,6 +9373,7 @@ figure.widget-media {
     margin: 4px 0;
     cursor: grab;
     font-size: 12px;
+    line-height: var(--line-meta);
 }
 .widget-kanban-card:active { cursor: grabbing; }
 
@@ -9178,6 +9384,8 @@ figure.widget-media {
     gap: 6px;
     color: var(--text-secondary);
     font-size: var(--type-meta);
+    /* One line inside a card whose words wrap at the scale: the label keeps the leading it had there before. */
+    line-height: normal;
 }
 
 .widget-kanban-move select { min-width: 0; max-width: 112px; }
@@ -9204,6 +9412,7 @@ figure.widget-media {
 .widget-code-label {
     color: var(--text-meta);
     font-size: 12px;
+    line-height: var(--line-meta);
     margin-bottom: 6px;
 }
 
@@ -9218,7 +9427,7 @@ figure.widget-media {
 .widget-chart-canvas canvas { display: block; width: 100%; }
 .widget-chart-fallback { min-height: 0; }
 .widget-chart-data { margin-top: 8px; }
-.widget-chart-data > summary { color: var(--text-secondary); cursor: pointer; font-size: 12px; }
+.widget-chart-data > summary { color: var(--text-secondary); cursor: pointer; font-size: 12px; line-height: var(--line-meta); }
 
 /* SWR refresh (v6.71.0): content stays; a thin pulsing indicator marks the
    background refetch instead of a loading swap. */
@@ -9314,6 +9523,7 @@ figure.widget-media {
         content: attr(data-label);
         color: var(--text-secondary);
         font-size: var(--type-meta);
+        line-height: var(--line-meta);
     }
     .widget-table th[scope="row"] { display: block; padding: 6px 0; }
 
@@ -9402,7 +9612,7 @@ html[data-layout="stack"] .chat-send-inline {
 
 /* Main's transcript clears the taller phone header and the absolute composer. */
 html[data-layout="stack"] #chat-messages {
-    padding-top: calc(var(--chat-top-reserve, var(--chat-header-reserve, 80px)) + var(--chat-find-reserve, 0px));
+    --chat-feed-top: calc(var(--chat-top-reserve, var(--chat-header-reserve, 80px)) + var(--chat-find-reserve, 0px));
     padding-bottom: 0;
     overflow-x: hidden;
 }
@@ -9420,9 +9630,11 @@ html[data-layout="stack"] #chat-messages::after {
    drops its composer air, keeps one field line and leaves the rest to the feed. While typing the composer keeps only
    its typing air, and the feed's end clears the measured composer: the newest line and its time rest just above it.
    The composer never rises above the bar's reading band: its staged files give way first (their strip scrolls). */
-body.keyboard-open :is(#chat-input-area, .chat-input-area) {
+body.keyboard-open :is(#page-chat, .chat-instance-panel) {
     --composer-typing-pad: var(--space-2);
     --composer-air: var(--composer-typing-pad);
+}
+body.keyboard-open :is(#chat-input-area, .chat-input-area) {
     padding-top: var(--composer-air);
     padding-bottom: var(--composer-typing-pad);
     max-height: calc(var(--vvh) - var(--chat-top-reserve, 56px));
@@ -9508,8 +9720,8 @@ body.keyboard-open :is(#chat-input-area, .chat-input-area) .chat-input-wrap {
 body.keyboard-open :is(#chat-input-area, .chat-input-area) .chat-text-row {
     padding-block: var(--space-2);
 }
+body.keyboard-open :is(#page-chat, .chat-instance-panel)[data-short-room] { --composer-typing-pad: var(--space-1); }
 body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room] :is(#chat-input-area, .chat-input-area) {
-    --composer-typing-pad: var(--space-1);
     --message-field-max-height: calc(1.45em + 10px);
 }
 body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room] .chat-input-wrap {
@@ -9564,6 +9776,11 @@ body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-sh
     --staged-menu-position: absolute;
     --staged-menu-start: calc(var(--room-gutter, var(--space-4)) + 6px);
     --staged-menu-bottom: calc(var(--composer-typing-pad) + var(--space-1) + var(--fold-menu-dy, 0px));
+}
+/* A file drag's rise for the words' own line above a typed draft holds here too: this wrap's margins would set it back
+   and the feed would move by that line. */
+body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room] .drag-active .chat-input-wrap:has(> .chat-attachment-preview.visible):has(> .chat-field > .chat-quote--composer:not([data-motion="shut"])):has(textarea:not(:placeholder-shown)) {
+    margin-top: calc(var(--space-2) - var(--space-1) - var(--space-4));
 }
 body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room] .chat-input-wrap:has(> .chat-attachment-preview.visible):has(> .chat-field > .chat-quote--composer:not([data-motion="shut"]))::-webkit-scrollbar { display: none; }
 body.keyboard-open :is(#page-chat, .chat-instance-panel, .project-panel)[data-short-room] .chat-input-wrap > .chat-attachment-preview.visible:has(~ .chat-field > .chat-quote--composer:not([data-motion="shut"])) { flex-shrink: 0; order: 3; }
@@ -9724,6 +9941,7 @@ html .nav-projects-list[data-finding] .nav-project-row[data-solo] { padding-bloc
     color: var(--text-primary);
     font: inherit;
     font-size: var(--type-meta);
+    line-height: inherit;
     font-weight: 600;
     text-align: left;
     cursor: pointer;
@@ -10263,6 +10481,7 @@ html[data-layout="stack"] .nav-project-row { height: 52px; }
     padding: 6px 10px;
     border-bottom: 1px solid var(--divider);
     font-size: 12px;
+    line-height: var(--line-meta);
 }
 .new-project-browser-path > strong { min-width: 0; overflow-wrap: anywhere; }
 .new-project-browser-path > button { flex: 0 0 auto; white-space: nowrap; }
@@ -10295,6 +10514,7 @@ html[data-layout="stack"] .nav-project-row { height: 52px; }
     padding: 8px 10px;
     color: var(--text-muted);
     font-size: 12px;
+    line-height: var(--line-meta);
 }
 
 /* A warning on a row whose body cannot show it (DESIGN principle 3): the warning's tint in light, a neutral body with
@@ -10362,7 +10582,9 @@ html[data-layout="stack"] .nav-project-row { height: 52px; }
     background: transparent;
     pointer-events: none;
 }
-.project-panel-bar > * {
+/* Its controls take presses only while the Project is open: a leaving bar slides its Panic under the point where ×
+   was pressed (#4814, owner 2026-12-08, 1A). The file-drop strip below (::after) stays the bar's while it leaves. */
+.project-panel.open > .project-panel-bar > * {
     pointer-events: auto;
 }
 
@@ -10392,13 +10614,13 @@ html[data-layout="stack"] .nav-project-row { height: 52px; }
     backdrop-filter: var(--scrim-filter);
     -webkit-backdrop-filter: var(--scrim-filter);
     opacity: 0;
-    pointer-events: none;
+    /* It takes presses until it is hidden, also while it fades with a leaving Project: a press where the Project
+       stood reaches nothing of the room it uncovers (#4814, owner 2026-12-08, 1A). */
     transition: opacity 180ms ease;
 }
 
 .project-panel-backdrop.open {
     opacity: 1;
-    pointer-events: auto;
 }
 
 .project-panel-backdrop[hidden] {
@@ -10438,10 +10660,10 @@ html[data-layout="stack"] .nav-project-row { height: 52px; }
     flex: 1;
     overflow-y: auto;
     min-height: 0;
-    padding-top: 8px;
+    --chat-feed-top: 8px;
 }
 .project-panel .chat-instance-panel .chat-messages {
-    padding-top: calc(var(--chat-feed-reserve, var(--chat-top-reserve, var(--chat-header-reserve, 56px))) + var(--chat-find-reserve, 0px));
+    --chat-feed-top: calc(var(--chat-feed-reserve, var(--chat-top-reserve, var(--chat-header-reserve, 56px))) + var(--chat-find-reserve, 0px));
     /* Reserve the real scrollbar lane from the first layout: WebKit's auto-overflow transition can leave rows
        wider than the content box until a resize, covering the focus corners. Overlay scrollbars take no space. */
     overflow-y: scroll;
@@ -10516,13 +10738,16 @@ html[data-layout="docked"] .project-panel-backdrop.open {
    stays beside it and live (its own handle too), and no width handle of the panel's own: the panel fills the column, so
    a drag would move nothing and would store the column's width as the panel width every device of the install shares.
    Its geometry and its slide from the window's right edge stay the docked ones (owner 20.10, Q2 A); a desk with a mouse
-   keeps the panel beside Main at its own width (owner 18.10, 4A; 06.11). Nothing here writes the stored width. */
+   keeps the panel beside Main at its own width (owner 18.10, 4A; 06.11). Nothing here writes the stored width.
+   Its scrim is away only while the Project is open: once it is closed the scrim stands clear over the column until the
+   panel is hidden, so a Project closed while it was still coming in (Main not yet inert) leaves no press to Main
+   either (#4814, owner 2026-12-08, 1A). */
 html[data-layout="docked"][data-pointer="coarse"] .project-panel {
     width: 100%;
     border-left: none;
     box-shadow: none;
 }
-html[data-layout="docked"][data-pointer="coarse"] .project-panel-backdrop,
+html[data-layout="docked"][data-pointer="coarse"] body.project-panel-open .project-panel-backdrop,
 html[data-layout="docked"][data-pointer="coarse"] .project-panel > .resize-handle {
     display: none;
 }
@@ -10957,6 +11182,7 @@ html[data-layout="stack"] .project-panel {
 }
 .updates-branch {
     font-size: var(--type-meta);
+    line-height: var(--line-meta);
     color: var(--text-meta);
     margin: 0 0 var(--space-2);
 }
@@ -11016,6 +11242,7 @@ html[data-layout="stack"] .project-panel {
 }
 .updates-empty {
     font-size: var(--type-meta);
+    line-height: var(--line-meta);
     color: var(--text-meta);
     padding: var(--space-2);
 }
@@ -11140,6 +11367,7 @@ html[data-layout="stack"] .project-panel {
    the shared meta token like the rest of the migrated chat surface. */
 .chat-live-executor-chip {
     font-size: var(--type-meta);
+    line-height: var(--line-meta);
     padding: 0 6px;
     /* No trailing margin: the meta line now carries a real ' \00b7 ' text part
        between the chip and the next fact, so this boundary is spaced by the
@@ -11179,6 +11407,7 @@ html[data-layout="stack"] .project-panel {
     margin-bottom: 8px;
     color: var(--text-meta);
     font-size: var(--type-meta);
+    line-height: inherit;
     font-weight: 600;
 }
 
@@ -11394,6 +11623,7 @@ html[data-layout="stack"] .project-panel {
     margin-top: 2px;
     color: var(--text-meta);
     font-size: var(--type-meta);
+    line-height: inherit;
 }
 
 .chat-file-more { display: inline-flex; align-items: center; color: var(--text-meta); }
@@ -11460,6 +11690,7 @@ html[data-layout="stack"] .project-panel {
 .chat-file-more.is-read {
     color: var(--accent-light);
     font-size: var(--type-meta);
+    line-height: inherit;
     font-weight: 600;
 }
 
@@ -11640,12 +11871,6 @@ html[data-layout="stack"] .project-panel {
 /* Headings take the chat reading ladder (with the rich-answer rules above). */
 .document-reader-markdown > :first-child { margin-block-start: 0; }
 
-/* A relative or refused link has no destination here: it reads as its words. */
-.document-reader-markdown a.md-link:not([href]) {
-    color: inherit;
-    text-decoration: none;
-}
-
 .document-reader-source {
     margin-block: 0;
     color: var(--text-primary);
@@ -11808,7 +12033,7 @@ html[data-layout="stack"] .project-panel {
 .room-archive-speaker { color: var(--text-meta); font-size: var(--type-meta); line-height: var(--line-meta); }
 .room-archive-text { color: var(--text-primary); font-size: var(--type-section); line-height: var(--line-body); white-space: pre-wrap; overflow-wrap: anywhere; }
 .room-archive-row.is-system .room-archive-text { color: var(--text-secondary); font-size: var(--type-body); }
-.room-archive-files { margin-top: var(--space-1); color: var(--text-meta); font-size: var(--type-meta); overflow-wrap: anywhere; }
+.room-archive-files { margin-top: var(--space-1); color: var(--text-meta); font-size: var(--type-meta); line-height: var(--line-meta); overflow-wrap: anywhere; }
 .room-archive-status { display: grid; justify-items: start; gap: var(--space-2); margin-block: var(--space-3); color: var(--text-meta); }
 .room-archive-status p { margin: 0; }
 .room-archive-status [hidden] { display: none; }
@@ -12295,6 +12520,7 @@ html[data-layout="stack"] .project-panel {
 .chat-quiz-option-chosen-cue {
     margin-inline-start: var(--space-2, 8px);
     font-size: var(--type-meta);
+    line-height: inherit;
     font-weight: 600;
 }
 .chat-quiz-option-recommended { color: var(--tone-recommended); }
@@ -12399,6 +12625,7 @@ html[data-layout="stack"] .project-panel {
     background: none;
     color: var(--accent-light);
     font-size: var(--type-meta);
+    line-height: inherit;
     cursor: pointer;
 }
 .chat-quiz-assumption {
@@ -12572,6 +12799,11 @@ html[data-layout="stack"] .project-panel {
 .chat-bubble.has-copy .msg-time { margin-inline-end: var(--space-5); }
 .chat-bubble.has-reply .msg-time {
     margin-inline-end: calc((var(--space-5) + var(--chat-message-actions-gap)) * (2 + var(--chat-message-extra-actions, 0))
+        - var(--chat-message-actions-gap));
+}
+/* A question card's row has no Copy (its words are a form): Reply and the registered actions alone. */
+.chat-bubble.has-reply:not(.has-copy) > .chat-quiz-card ~ .msg-time {
+    margin-inline-end: calc((var(--space-5) + var(--chat-message-actions-gap)) * (1 + var(--chat-message-extra-actions, 0))
         - var(--chat-message-actions-gap));
 }
 
@@ -12857,6 +13089,72 @@ html[data-layout="stack"] .project-panel {
 .chat-relay-note .chat-relay-more:hover { background: none; box-shadow: none; }
 .chat-relay-note .chat-relay-more:focus-visible { outline: 2px solid var(--focus-accent-border); outline-offset: 2px; }
 
+/* Clean completed background root cards stacked in Main (chat_relay_deck.js; DESIGN "Replies"):
+   reuses the relay deck's exact face, bottom ledges, native card surface, and reduced-motion rules
+   without shrinking text or overriding open-card reading/selection behavior. */
+.chat-live-card.chat-bg-deck-card[data-deck] {
+    --relay-reserve: 0px;
+    position: relative;
+    isolation: isolate;
+    overflow: visible;
+    padding: 0 0 var(--relay-reserve) 0;
+    border: 0;
+    background: transparent;
+    box-shadow: none;
+}
+.chat-live-card.chat-bg-deck-card[data-deck-edges="1"] { --relay-reserve: 8px; }
+.chat-live-card.chat-bg-deck-card[data-deck-edges="2"] { --relay-reserve: 16px; }
+.chat-live-card.chat-bg-deck-card[data-deck-tucked="1"] { display: none !important; }
+.chat-live-card.chat-bg-deck-card[data-deck="open"]:not([data-deck-first="1"]) { margin-top: -6px; }
+.chat-live-card.chat-bg-deck-card[data-deck][data-deck-span="1"] [data-live-when] { display: none; }
+.chat-live-card.chat-bg-deck-card[data-deck]:not(.subagent):not([data-portal="1"]):is([data-deck-edges], [data-deck-first="1"]) > .chat-live-foot,
+.chat-live-card.chat-bg-deck-card[data-deck]:not(.subagent):not([data-portal="1"]):is([data-deck-edges], [data-deck-first="1"]) > .chat-live-foot > .chat-live-foot-end { display: flex; }
+.chat-live-card.chat-bg-deck-card[data-deck]:not(.subagent):not([data-portal="1"]):is([data-deck-edges], [data-deck-first="1"]) > .chat-live-summary-button { padding-bottom: var(--space-3); }
+.chat-live-card.chat-bg-deck-card > .chat-relay-words-inside { margin: 0 20px var(--space-3); }
+.chat-live-card.chat-bg-deck-card:not([data-deck]) > :is(.chat-relay-face, .chat-relay-ledge) { display: none; }
+.chat-live-card.chat-bg-deck-card[data-deck] > :is(.chat-relay-face, .chat-relay-ledge) {
+    position: absolute;
+    border-radius: var(--radius-object);
+    background: var(--voice-ouroboros-card);
+    box-shadow: var(--elev-rest);
+    pointer-events: none;
+}
+.chat-live-card.chat-bg-deck-card[data-deck] > .chat-relay-face { inset: 0 0 var(--relay-reserve) 0; z-index: -1; transition: var(--motion-tone); }
+.chat-live-card.chat-bg-deck-card[data-deck] > .chat-relay-ledge {
+    display: none;
+    left: 12px;
+    right: 12px;
+    top: 24px;
+    bottom: calc(var(--relay-reserve) - 8px);
+    z-index: -2;
+    background: var(--relay-ledge-1);
+    transform-origin: 50% 0;
+}
+.chat-live-card.chat-bg-deck-card[data-deck] > .chat-relay-ledge[data-level="2"] {
+    left: 24px;
+    right: 24px;
+    top: 48px;
+    bottom: 0;
+    z-index: -3;
+    background: var(--relay-ledge-2);
+}
+.chat-live-card.chat-bg-deck-card[data-deck-edges="1"] > .chat-relay-ledge[data-level="1"],
+.chat-live-card.chat-bg-deck-card[data-deck-edges="2"] > .chat-relay-ledge { display: block; }
+@media (hover: hover) {
+    .chat-live-card.chat-bg-deck-card[data-deck="closed"] { cursor: pointer; }
+    .chat-live-card.chat-bg-deck-card[data-deck="closed"]:hover > .chat-relay-face { filter: brightness(1.06); }
+    html[data-theme="light"] .chat-live-card.chat-bg-deck-card[data-deck="closed"]:hover > .chat-relay-face { filter: none; background: var(--voice-ouroboros); }
+}
+.chat-live-card.chat-bg-deck-card[data-deck="closed"]:active > .chat-relay-face:not(:has(button:active)) { filter: var(--press); }
+.chat-live-card.chat-bg-deck-card[data-deck].is-quote-target { animation: none; }
+.chat-live-card.chat-bg-deck-card[data-deck].is-quote-target > .chat-relay-face { animation: chat-relay-target 1.4s ease-out; }
+@media (prefers-reduced-motion: reduce) {
+    .chat-live-card.chat-bg-deck-card[data-deck].is-quote-target > .chat-relay-face { animation: none; box-shadow: var(--elev-rest), 0 0 0 3px var(--accent-25); }
+}
+.chat-live-card.chat-bg-deck-card[data-deck][data-row-press] { box-shadow: none; }
+.chat-live-card.chat-bg-deck-card[data-deck][data-row-press] > .chat-relay-face { box-shadow: var(--elev-rest), 0 0 0 100vmax transparent; transition: box-shadow 0.24s ease-out; }
+.chat-live-card.chat-bg-deck-card[data-deck][data-row-press="lift"] > .chat-relay-face { box-shadow: var(--elev-float), 0 0 0 100vmax var(--scrim); }
+
 /* His words lie in tucked cards: the blue mark after the excerpt says so, on the closed front card. */
 .chat-relay-words-inside {
     display: flex;
@@ -13131,10 +13429,11 @@ html[data-telegram-fullscreen][data-layout="docked"] #primary-sidebar { --sideba
    no edge (room_work.js), and its measured reserve stands alone. */
 :is(#page-chat, .chat-instance-panel) {
     --chat-input-reserve: max(92px, var(--chat-composer-height, 92px) + 16px);
+    --composer-air: 24px;  /* the composer's air above its capsule row, read by the composer and the feed's end reserve */
     --chat-top-reserve: max(var(--chat-header-reserve, 56px), var(--chat-header-bar, 56px) + var(--edge-reach, 0px));
 }
 /* Each side of a room is three nodes (page_header.js ROOM_EDGE_HTML, in the bar and in the composer's area; the bar's
-   ::after is the native title band's hit target), direct children of the bar or area, no holder that could become
+   ::after is the capsule row's strip that takes its presses), direct children of the bar or area, no holder that could become
    their backdrop root: the two blur steps, then the tint above them (a blur samples what is painted before it). Each is
    --edge-curve over its far run beside a solid part that overlaps it by a pixel, so no seam and no end line show. The
    soft step clears over the outer half of the taper; the deep one, full where the taper begins, has cleared by the time
@@ -13185,6 +13484,20 @@ html[data-telegram-fullscreen][data-layout="docked"] #primary-sidebar { --sideba
 :is(.chat-page-header, .project-panel-bar) {
     --edge-taper: var(--control-h-float);
     --edge-chips-end: var(--edge-chips-measured, calc(50% + var(--control-h-float) / 2));
+}
+/* A room's bar floats over its transcript and would let a press between its capsules through to the row beneath, a
+   link or button the owner cannot see: this strip across the capsule row takes it for the bar, from the top down to the
+   capsules' lower side and no further, so a control just below them, in the bar's padding, keeps its press. The bar's
+   groups stand above it; the feed keeps its scrollbar lane at the inline end: the lane the room measures
+   (--chat-feed-lane, chat.js), at least the global 6px ::-webkit-scrollbar (an overlay scrollbar measures none). */
+:is(.chat-page-header, .project-panel-bar)::after {
+    content: "";
+    position: absolute;
+    inset-block-start: 0;
+    inset-inline: 0 max(6px, var(--chat-feed-lane, 0px));
+    height: var(--edge-chips-end);
+    z-index: -1;
+    pointer-events: auto;
 }
 :is(.chat-page-header, .project-panel-bar) > .room-edge[data-edge="tint"] { --edge-run: var(--edge-taper); }
 :is(.chat-page-header, .project-panel-bar) > .room-edge {

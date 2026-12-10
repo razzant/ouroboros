@@ -116,12 +116,15 @@ class UpdateDescriptionErrorResponse(TypedDict):
     """400 malformed; 409 a request still running (``task_id``, ``task_status``), a range nobody
     offered (``legal_ranges``) or, for ``latest``, an update whose exact range is unknown
     (``reason: range_unavailable``); 503 record busy (``reason: record_busy``) or the task not
-    admitted (``reason``), including ``task_status_unknown`` with the existing ``task_id`` and
-    ``task_status: unknown``. Each establishes that nothing new was admitted; any other failure
-    (a 500, a gateway's answer, none at all) leaves the outcome unknown."""
+    admitted (``reason``), each establishing that nothing new was admitted, except
+    ``task_status_unknown`` (``task_id``, ``task_status: unknown``): a second writer refused while the
+    earlier one's status is unread, or, with ``admission_outcome: unconfirmed``, this press's own writer,
+    recorded in ``letter.request`` but not confirmed accepted; neither is replayed. Any other failure (a
+    500, a gateway's answer, none at all) leaves the outcome unknown."""
     error: str
     task_id: NotRequired[str]
     task_status: NotRequired[str]
+    admission_outcome: NotRequired[str]  # ``unconfirmed`` only: this press's own writer, its acceptance unknown
     legal_ranges: NotRequired[List[Dict[str, Any]]]
     reason: NotRequired[str]
 

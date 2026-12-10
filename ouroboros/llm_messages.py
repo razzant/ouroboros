@@ -16,11 +16,12 @@ from __future__ import annotations
 import copy
 import json
 import math
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from ouroboros.anthropic_native_custody import custody_private_key, scrub_native_custody
 from ouroboros.context_budget import ROW_ONLY_HOST_KEYS
 from ouroboros.llm_attempt import _VALID_CACHE_TTLS
+from ouroboros.local_request_pages import paged_rows
 from ouroboros.provider_models import normalize_model_identity
 from ouroboros.review_history_view import REVIEW_CONTEXT_INDEX_KEY, REVIEW_HISTORY_MESSAGE_KEY
 from ouroboros.tool_result_record import TOOL_RESULT_RECORD_KEY
@@ -69,6 +70,25 @@ HOST_ONLY_MESSAGE_KEYS = frozenset({
     DISPLAY_KEY,
 })
 DELIVERY_MESSAGE_KEYS = frozenset({"_call_frame_source", "_call_frame_digest"})
+# What a string-only role's text blocks are folded with in a send copy (``_copy_messages_with_cache_policy``).
+STRING_ROLE_JOIN = ""
+
+
+def system_spans(message: Any, separator: str) -> List[list]:
+    """Where a sender that folds a leading system message's blocks into one string with ``separator`` puts each:
+    ``[start, end]``, then the role its assembler gave the block where it gave one (``BLOCK_ROLE_KEY``), the record
+    the readers of the sent copy locate a block by (``wire_layout["system_spans"]``, ``context_assembly_trace``).
+    Read before the copy strips the roles; ``[]`` unless every block is a text block the fold takes whole."""
+    blocks = message.get("content") if isinstance(message, dict) and message.get("role") == "system" else None
+    if not isinstance(blocks, list) or not blocks or not all(
+            isinstance(block, dict) and str(block.get("type") or "text") == "text"
+            and isinstance(block.get("text"), str) for block in blocks):
+        return []
+    spans, start = [], 0
+    for block in blocks:
+        spans.append([start, start + len(block["text"]), *([block[BLOCK_ROLE_KEY]] if BLOCK_ROLE_KEY in block else [])])
+        start = spans[-1][1] + len(separator)
+    return spans
 
 
 def project_wire_messages(messages, *, delivery_marks=False):
@@ -107,12 +127,12 @@ def _utf8_ok(text: str) -> bool:
         return False
 
 
-def _safe_raw_text(value: Any) -> str:
+def _safe_raw_text(value: Any) -> Tuple[str, bool]:
     try:
         text = value if isinstance(value, str) else repr(value)
     except RecursionError:
-        return "<unrepresentable nested arguments>"
-    return text if _utf8_ok(text) else json.dumps(text, ensure_ascii=True)
+        return "<unrepresentable nested arguments>", True
+    return (text if _utf8_ok(text) else json.dumps(text, ensure_ascii=True)), False
 
 
 def _strict_json_dumps(value: Any) -> Optional[str]:
@@ -130,9 +150,9 @@ def _strict_json_value_ok(value: Any) -> bool:
     return _strict_json_dumps(value) is not None
 
 
-def _decode_strict_json(raw: str) -> Tuple[bool, Any]:
+def _decode_strict_json(raw: str, object_pairs_hook: Any = None) -> Tuple[bool, Any]:
     try:
-        parsed = json.loads(raw, parse_constant=_reject_non_json_constant)
+        parsed = json.loads(raw, parse_constant=_reject_non_json_constant, object_pairs_hook=object_pairs_hook)
     except (ValueError, RecursionError):
         return False, None
     if isinstance(parsed, float) and not math.isfinite(parsed):
@@ -140,37 +160,45 @@ def _decode_strict_json(raw: str) -> Tuple[bool, Any]:
     return (_strict_json_value_ok(parsed), parsed)
 
 
-def normalize_tool_call_arguments_object(raw_args: Any) -> Dict[str, Any]:
-    """Project historical function tool-call arguments to a strict-JSON object mapping on a send copy.
+def project_tool_call_arguments_object(raw_args: Any) -> Tuple[Dict[str, Any], bool]:
+    """Return the send-copy argument object and whether its representation was lost.
 
     Canonical history stays untouched. Empty/missing text becomes ``{}``; valid non-object JSON becomes
-    ``{"value": parsed}``; truncated, malformed, non-finite (NaN/Infinity/overflow), lone-surrogate, or
-    overly deep inputs become ``{"raw": raw_text}`` without losing the original bytes.
+    ``{"value": parsed}``; invalid inputs use ``{"raw": raw_text}``. The representation is lost when even the
+    raw text cannot be rendered, or when an object at any depth repeats a key: the object keeps its last value
+    (what a native-object lane sends) while the string itself stays whole (what a string-preserving lane
+    sends). Callers must not infer either fact from a literal value in the object.
     """
     if raw_args is None:
-        return {}
-    if isinstance(raw_args, dict):
-        dumped = _strict_json_dumps(raw_args)
-        if dumped is not None:
-            try:
-                return json.loads(dumped)
-            except (ValueError, RecursionError):
-                pass
-        return {"raw": _safe_raw_text(raw_args)}
+        return {}, False
     if isinstance(raw_args, str):
         if not raw_args.strip():
-            return {}
-        ok, parsed = _decode_strict_json(raw_args)
-        if not ok:
-            return {"raw": _safe_raw_text(raw_args)}
-        return parsed if isinstance(parsed, dict) else {"value": parsed}
-    dumped = _strict_json_dumps(raw_args)
-    if dumped is not None:
+            return {}, False
+        repeated: List[bool] = []
+
+        def keep_last(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
+            decoded = dict(pairs)  # the default decoder's object: a repeated key keeps its first place, last value
+            if len(decoded) < len(pairs):
+                repeated.append(True)
+            return decoded
+
+        ok, parsed = _decode_strict_json(raw_args, keep_last)
+        if ok:
+            return (parsed if isinstance(parsed, dict) else {"value": parsed}), bool(repeated)
+    elif (dumped := _strict_json_dumps(raw_args)) is not None:
         try:
-            return {"value": json.loads(dumped)}
+            parsed = json.loads(dumped)
         except (ValueError, RecursionError):
             pass
-    return {"raw": _safe_raw_text(raw_args)}
+        else:
+            return (parsed if isinstance(raw_args, dict) else {"value": parsed}), False
+    text, lost = _safe_raw_text(raw_args)
+    return {"raw": text}, lost
+
+
+def normalize_tool_call_arguments_object(raw_args: Any) -> Dict[str, Any]:
+    """The strict-JSON wire object, without its host-only representation fact."""
+    return project_tool_call_arguments_object(raw_args)[0]
 
 
 def normalize_tool_call_arguments_json(raw_args: Any) -> str:
@@ -188,7 +216,7 @@ def normalize_tool_call_arguments_json(raw_args: Any) -> str:
         ok, parsed = _decode_strict_json(raw_args)
         if ok and isinstance(parsed, dict) and _utf8_ok(raw_args):
             return raw_args
-        envelope = {"value": parsed} if ok else {"raw": _safe_raw_text(raw_args)}
+        envelope = {"value": parsed} if ok else {"raw": _safe_raw_text(raw_args)[0]}
         return _strict_json_dumps(envelope) or json.dumps(envelope, ensure_ascii=True, allow_nan=False)
     obj = normalize_tool_call_arguments_object(raw_args)
     return _strict_json_dumps(obj) or json.dumps(obj, ensure_ascii=True, allow_nan=False)
@@ -280,10 +308,15 @@ def local_notice_end(*texts: str) -> str:
     return end
 
 
+def local_notice_head(end: str = LOCAL_NOTICE_END) -> str:
+    """The notice's opening: the ``[SYSTEM NOTICE]`` marker and ``HOST_CONTEXT_NOTICE_LOCAL`` naming ``end``."""
+    return f"[SYSTEM NOTICE]\n{_LOCAL_LEAD}{end}{_LOCAL_TRAIL}\n\n"
+
+
 def local_notice(body: str, end: str = LOCAL_NOTICE_END) -> str:
     """The host context a local server's send puts before the task (``split_local_system_prefix``), bounded on
-    both sides: the ``[SYSTEM NOTICE]`` marker and ``HOST_CONTEXT_NOTICE_LOCAL`` naming ``end``, ``body``, then ``end``."""
-    return f"[SYSTEM NOTICE]\n{_LOCAL_LEAD}{end}{_LOCAL_TRAIL}\n\n{body}\n{end}"
+    both sides: ``local_notice_head`` naming ``end``, ``body``, then ``end``."""
+    return f"{local_notice_head(end)}{body}\n{end}"
 
 
 def local_notice_body(text: Any, notice: Any) -> Optional[Tuple[int, int]]:
@@ -293,7 +326,7 @@ def local_notice_body(text: Any, notice: Any) -> Optional[Tuple[int, int]]:
     end, chars = (notice.get("end"), notice.get("chars")) if isinstance(notice, dict) else (None, None)
     if not isinstance(text, str) or not isinstance(end, str) or type(chars) is not int:
         return None
-    head, stop = f"[SYSTEM NOTICE]\n{_LOCAL_LEAD}{end}{_LOCAL_TRAIL}\n\n", chars - len(end) - 1
+    head, stop = local_notice_head(end), chars - len(end) - 1
     return (len(head), stop) if stop > len(head) and text.startswith(head) and text[stop:chars] == "\n" + end else None
 
 
@@ -411,7 +444,7 @@ def split_local_system_prefix(messages: List[Dict[str, Any]], *, end: str = "") 
 
 
 def project_local_system_prefix(
-    messages: List[Dict[str, Any]], *, end: str = "",
+    messages: List[Dict[str, Any]], *, end: str = "", layered: bool = False,
 ) -> tuple[List[Dict[str, Any]], int, Optional[Dict[str, Any]]]:
     """Project a declared leading system message for a local server's message-boundary cache.
 
@@ -436,6 +469,12 @@ def project_local_system_prefix(
     ``"alone"`` a message of its own), the notice's length and its end line. The sender carries it on
     the call's ``wire_layout`` to every reader of the sent copy, which never infers a notice from text
     a record or task could quote.
+
+    ``layered``: the paged form where C's head declares the room's closed pages and the first row is the person's
+    plain text (``local_request_pages.paged_rows``: each page a user message of its own, the changing rest, the one
+    end line, the person's words and the host rows glued after them in the last); its fact adds where each piece of C
+    and each glued row stands. A sender passes it only for a route whose template takes several user turns (a strict
+    one is decided before, ``local_role_order``) and a window that keeps the reply's floor beside the frames.
     """
     found = _declared_leading(messages)
     if found is None:
@@ -459,7 +498,12 @@ def project_local_system_prefix(
     system["content"] = kept
     body, rest = "\n\n".join(moved), [copy.deepcopy(m) for m in messages[1:]]
     first = rest[0] if rest and isinstance(rest[0], dict) and str(rest[0].get("role") or "") == "user" else None
-    notice = local_notice(body, end or local_notice_end(body, *_text_parts(first and first.get("content"))))
+    end = end or local_notice_end(body, *_text_parts(first and first.get("content")))
+    pages = bound.get("pages") if isinstance(bound, dict) else None  # the room's closed pages, in C after its head
+    if layered and len(moved) == 1 and (paged := paged_rows(local_notice_head(end), body, end, pages, first, rest[1:])):
+        rows, placed, taken = paged
+        return [system, *rows, *rest[1 + taken:]], len(moved), placed
+    notice = local_notice(body, end)
     opened = None if first is None else _opened_by_notice(notice, first.get("content"))
     if opened is None:
         rest.insert(0, {"role": "user", "content": notice})
@@ -477,8 +521,22 @@ def project_local_system_prefix(
 TURN_SEPARATOR = "\n\n---\n\n"
 TURN_BRIDGE: Dict[str, Any] = {"role": "assistant", "content": " "}
 ALTERNATING_TURNS_KEY = "alternating_turns"  # ``wire_layout``'s fact of that copy: its merges and where its bridges stand
+NOTE_ROWS_KEY = "note_rows"  # ``wire_layout``'s rows of a local copy that each stand for a note (``note_rows``)
 # The fields an answer keeps the reasoning it retained in, by route: Chat's string, a native Ollama row's, a gateway's.
 _REASONING_FIELDS = ("reasoning_content", "reasoning", "thinking", "reasoning_details")
+
+
+def note_row(message: Any) -> bool:
+    """Whether ``message`` is a capsule row (a note, a source view: ``context_compaction``), by its block's marker,
+    which a send copy strips once it has turned blocks into the strings a local server is sent."""
+    content = message.get("content") if isinstance(message, dict) else None
+    return isinstance(content, list) and any(isinstance(part, dict) and "_context_capsule" in part for part in content)
+
+
+def note_rows(messages: List[Any]) -> List[int]:
+    """The rows of a send copy that stand for capsules (``note_row``), counted from its end (-1 the last), so they hold
+    for the forms of that copy whose head differs (a paged copy's one notice) and for its clock-free twin."""
+    return [index - len(messages) for index, message in enumerate(messages) if note_row(message)]
 
 
 def _turn(message: Any) -> str:
@@ -524,7 +582,7 @@ def _joined(earlier: Dict[str, Any], later: Dict[str, Any]) -> Optional[Dict[str
                                               if key in later}, **thought}
 
 
-def alternating_turns(messages: List[Any]) -> Tuple[List[Any], Dict[str, Any]]:
+def alternating_turns(messages: List[Any], apart: Sequence[int] = ()) -> Tuple[List[Any], Dict[str, Any]]:
     """The send copy of ``messages`` whose turns alternate as a strict chat template requires; ``(messages, fact)``.
 
     Strict templates (old Mistral GGUF copies, Ministral 3, Devstral 2, Mistral Nemo) count user turns and answers
@@ -536,14 +594,20 @@ def alternating_turns(messages: List[Any]) -> Tuple[List[Any], Dict[str, Any]]:
     has, or after a native row with images, is bridged instead of merged. Roles, order and every text stay; no user
     turn is invented. Pure, idempotent, and unchanged input comes back as the same list: the canonical transcript is
     never touched. ``fact``: ``user_merges``, ``assistant_merges``, and the indices in the copy of the turns it joined
-    (``joined``) and of its ``bridges``: places the copy made, where no row of the transcript stands whole."""
+    (``joined``) and of its ``bridges``: places the copy made, where no row of the transcript stands whole.
+
+    ``apart``: the positions in ``messages`` (as ``note_rows`` counts them) of user turns that each stand for a note
+    the mind can name, a string on this copy: joined to a neighbour, the exposure counter could not prove it shown nor
+    the next fold name it, so a bridge stands on either side instead, and ``fact["apart"]`` says where each stands in
+    the copy, for the clock line's place (``send_clock``)."""
     out: List[Any] = []
     fact: Dict[str, Any] = {"user_merges": 0, "assistant_merges": 0, "joined": [], "bridges": []}
-    last = ""
-    for message in messages:
+    whole, kept, last = {index % len(messages) for index in apart if -len(messages) <= index < len(messages)}, [], ""
+    for index, message in enumerate(messages):
         turn = _turn(message)
         if turn and turn == last:
-            joined = _joined(out[-1], message) if _turn(out[-1]) == turn else None
+            alone = turn == "user" and (index in whole or len(out) - 1 in kept)
+            joined = _joined(out[-1], message) if _turn(out[-1]) == turn and not alone else None
             if joined is not None:
                 out[-1] = joined
                 fact[f"{turn}_merges"] += 1
@@ -552,8 +616,10 @@ def alternating_turns(messages: List[Any]) -> Tuple[List[Any], Dict[str, Any]]:
             if turn == "user":
                 fact["bridges"].append(len(out))
                 out.append(dict(TURN_BRIDGE))
+        kept += [len(out)] if index in whole and turn == "user" else []
         out.append(message)
         last = turn or last
+    fact.update({"apart": kept} if kept else {})
     changed = fact["user_merges"] or fact["assistant_merges"] or fact["bridges"]
     return (out if changed else messages), fact
 
@@ -642,6 +708,22 @@ def whole_system_blocks(blocks: Any, parts: Any) -> Any:
         return [{"type": "text", "text": "".join(blocks[at]["text"] for at in held)} for held in parts] if parts else blocks
     except (IndexError, KeyError, TypeError):
         return blocks
+
+
+# The message fields the OpenAI SDK's ``model_dump()`` writes on every reply, None when the reply has none of them.
+SDK_EMPTY_FIELDS = ("refusal", "annotations", "audio", "function_call", "tool_calls")
+
+
+def strip_empty_sdk_fields(message: Dict[str, Any]) -> Dict[str, Any]:
+    """``message`` without the ``SDK_EMPTY_FIELDS`` that are None, in place, returned. A strict server refuses them
+    when the message goes back as history: llama-cpp-python 0.3.38's request model answered ``function_call: None``
+    with seven validation errors and HTTP 500 on the built-in model's second round. A field with a value (a real
+    ``function_call``, calls) and every other field stay; the response's other parts are not this helper's (a whole
+    ``model_dump(exclude_none=True)`` would also drop usage facts such as ``cached_tokens: None``)."""
+    for field in SDK_EMPTY_FIELDS:
+        if field in message and message[field] is None:
+            del message[field]
+    return message
 
 
 class _MessageShapingMixin:
@@ -754,7 +836,7 @@ class _MessageShapingMixin:
                 # String-only roles: text blocks fold into one string, so host
                 # metadata and block markers never reach the wire either; a row's
                 # seal mark renders after the fold (only that row becomes one block).
-                msg["content"] = "".join(
+                msg["content"] = STRING_ROLE_JOIN.join(
                     block.get("text", "") if isinstance(block, dict) else str(block)
                     for block in msg["content"]
                 )
@@ -1091,3 +1173,21 @@ def shown_content(message: Dict[str, Any]) -> Any:
     projected = _MessageShapingMixin._strip_openrouter_roundtrip_metadata([{"role": "assistant", "content": content}])
     blocks = projected[0]["content"]
     return [block for block in blocks if not (isinstance(block, dict) and block.get("thought") is True)]
+
+
+def route_only_block(block: Any) -> bool:
+    """An assistant block only its own route reads, one ``shown_content`` omits: a reasoning type or a thought part."""
+    return isinstance(block, dict) and (block.get("thought") is True or str(block.get("type") or "").strip().lower()
+                                        in _MessageShapingMixin._REASONING_CONTENT_BLOCK_TYPES)
+
+
+def text_part(part: Any) -> bool:
+    """A shown part that says only its text, whichever adapter flattens it: a string, or a text type (or none) with
+    nothing beside ``text`` but host keys, route marks and empty fields. Any other shown part is content of its own."""
+    from ouroboros.context_compaction import WIRE_TEXT_TYPES
+
+    if not isinstance(part, dict):
+        return isinstance(part, str)
+    said = {key for key, value in part.items() if value not in (None, "", [], {})} - HOST_ONLY_MESSAGE_KEYS
+    return (said <= {"type", "text", "thought", "signature"} and str(part.get("type") or "text") in WIRE_TEXT_TYPES
+            and isinstance(part.get("text") or "", str))

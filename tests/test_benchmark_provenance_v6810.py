@@ -63,7 +63,9 @@ def test_a_settings_mapping_with_no_slots_fails_OPEN_and_discloses_it(monkeypatc
 # that stops the vocabulary from being hand-copied beside the check again.
 _TRUNCATION_DECISIONS: dict[str, tuple[bool, str]] = {
     "task_model_invalid": (False, "gateway/task_model.py: malformed model act refused before admission; no execution is truncated"),
-    "presence_model_unsupported": (False, "owner_model.py: this control is unavailable for a Presence turn; the turn continues"),
+    "presence_model_unsupported": (False, "owner_model.py (retired): historical Presence refusal before transport-based eligibility; the turn continues"),
+    "live_call_model_unsupported": (False, "owner_model.py: realtime voice calls run outside the text loop and keep their start model; the call continues"),
+    "wait_model_unsupported": (False, "owner_model.py: turns without an owner wait surface (direct/moved Presence, bounded returns) cannot wait for a model; the turn continues"),
     "not_a_root_task": (False, "owner_model.py: a delegated actor cannot move a root primary; no execution ends"),
     "model_control_unavailable": (False, "owner_model.py: no durable record for a primary act; execution is unchanged"),
     "cancel_pending": (False, "owner_model.py: a pending cancellation excludes this model act; the cancellation owns any terminal"),
@@ -88,7 +90,9 @@ _TRUNCATION_DECISIONS: dict[str, tuple[bool, str]] = {
     "card_recovery_invalid": (False, "gateway/card_decision.py: a recovery with values/entered or a non-true recover; HTTP 400, never a task terminal"),
     "project_routing_fence_lookup_failed": (False, "gateway/tasks.py: Project authority unreadable before admission; HTTP 409, no running attempt truncated"),
     "invalid_panic_selection": (False, "gateway/tasks.py: malformed Panic selection returns HTTP 400 before Resume is attempted; no task attempt is truncated"),
+    "invalid_reason_type": (False, "gateway/tasks.py: HTTP 400 rejects a non-string reason before invoking Resume; no task attempt is truncated"),
     "missing_resume_reason": (False, "gateway/tasks.py: a Resume that accepts an unknown delegated start risk without a written reason is refused with HTTP 400 before the task resumes; no execution is truncated"),
+    "resume_outcome_unknown": (False, "gateway/tasks.py: HTTP 503 reports an indeterminate outcome of the Resume request; not a terminal reason proving a task attempt was cut short"),
     "input_source_selection_unsupported": (False, "HTTP 400 before root-task admission; no execution was truncated"),
     "task_source_invalid": (False, "gateway/task_archive.py: source selector basename differs from the requested artifact; HTTP 400, not a task terminal or trial truncation"),
     "artifact_archive_empty": (False, "gateway/task_archive.py: no eligible recorded directory member; HTTP refusal, not a task terminal"),
@@ -543,7 +547,8 @@ def _runtime_reason_code_literals() -> dict[str, str]:
 
 # Historical reason codes keep their recorded decision, truncating or not, after their producing rail is retired:
 # old records still carry them.
-_RETIRED_REASON_CODES = {"children_unabsorbed", "delegated_custody_unreconciled", "finalize_control_pending"}
+_RETIRED_REASON_CODES = {"children_unabsorbed", "delegated_custody_unreconciled", "finalize_control_pending",
+                         "presence_model_unsupported"}
 
 
 def test_every_runtime_reason_code_has_a_recorded_truncation_decision():

@@ -173,6 +173,23 @@ def test_round_progress_is_the_only_narration_producer(content, msg, expected, f
     assert seen == [(expected, facts)]
 
 
+def test_a_fold_publishes_no_words_and_a_quoted_note_is_still_the_models_words():
+    """A round whose only words are a fold's ``working_note`` argument puts nothing on the card: the note returns to the
+    window (ARCHITECTURE §10 invariant 33). Words the model writes beside the fold, a verbatim quote of that very note
+    included, are its narration like any other: no filter compares them with the note."""
+    from ouroboros.loop import _emit_round_progress
+
+    note = "Checked the three readers; the second still pins the old role."
+    fold = {"tool_calls": [{"id": "fold", "type": "function", "function": {
+        "name": "compact_context", "arguments": json.dumps({"working_note": note})}}]}
+    seen = []
+    _emit_round_progress("", fold, lambda text, **meta: seen.append((text, meta)), {"reasoning_notes": []})
+    assert seen == []
+    _emit_round_progress(note, {**fold, "content": note}, lambda text, **meta: seen.append((text, meta)),
+                         {"reasoning_notes": []})
+    assert seen == [(note, {"narration": True})]
+
+
 def test_the_loop_callable_contract_names_the_reasoning_fact():
     """``loop_transport``'s callable contract: a sink of the documented shape takes a reasoning round;
     one of the older shape refuses it loudly instead of losing the fact."""

@@ -212,11 +212,11 @@ async def api_command(request: Request) -> JSONResponse:
             except AssertionError:
                 bridge = None
             if str(cmd).strip().lower().startswith("/panic"):
-                from ouroboros.server_control import request_panic
-
-                if request_panic(bridge, cmd, evidence=panic_evidence,
+                from ouroboros.server_control import PANIC_UNCONFIRMED, panic_input_confirmed, request_panic
+                if request_panic(bridge, cmd, evidence=panic_evidence, data_dir=(root := request_drive_root(request)),
                                  startup_owner_command=getattr(request.app.state, "startup_owner_command", None)):
-                    return JSONResponse({"status": "ok"})
+                    return (JSONResponse({"status": "ok", "persisted": True}) if await panic_input_confirmed(data_dir=root)
+                            else json_error(PANIC_UNCONFIRMED, 503, code="panic_unconfirmed"))  # it runs either way
                 return json_error("Panic emergency owner is unavailable.", 503)
             if (refused := boot_precondition(body)) is not None:
                 return refused
@@ -325,10 +325,11 @@ def _body_refusal() -> dict:
     return {"error": refusal, "code": MANAGED_BY_DEPLOYMENT} if refusal else {}
 
 
-def rollback_through_door(target: str, *, door: str, request_restart: Callable[[], bool]) -> tuple[int, dict]:
-    """UI and ``vcs_rollback`` (P4-S): lock, resolve, interrupt writers; restore now or defer
-    the store switch until restart exit. Index lock refusal (409 ``restore_not_applied``)
-    does not restart; the aborted-update path decides task readmission."""
+def rollback_through_door(target: str, *, door: str, request_restart: Callable[[], bool],
+                          label: str = "") -> tuple[int, dict]:
+    """UI and ``vcs_rollback`` (P4-S): lock, resolve, interrupt writers; restore now or defer the store switch until
+    restart exit, named by ``label`` (what the person or the mind chose; ``target`` is the commit it previewed). Index
+    lock refusal (409 ``restore_not_applied``) does not restart; the aborted-update path decides task readmission."""
     from supervisor.git_ops import DRIVE_ROOT, REPO_DIR, git_capture, rollback_to_version
     from supervisor.git_ops_reset import IndexLockRefusal, refusal_parts
     from ouroboros.store_switch import HistoryHandoff, reset_profile_refusal, switch_or_reset
@@ -355,8 +356,8 @@ def rollback_through_door(target: str, *, door: str, request_restart: Callable[[
         handoff = HistoryHandoff()
         try:
             ok, msg, deferred = switch_or_reset(
-                DRIVE_ROOT, REPO_DIR, target_sha=target_sha.strip(), target_ref=target, reason=reason, door=door,
-                reset=lambda: rollback_to_version(target_sha, reason=reason), handoff=handoff)
+                DRIVE_ROOT, REPO_DIR, target_sha=target_sha.strip(), target_ref=label or target, reason=reason,
+                door=door, reset=lambda: rollback_to_version(target_sha, reason=reason), handoff=handoff)
         except IndexLockRefusal as exc:
             if not exc.before_tree_effects:
                 raise
@@ -381,25 +382,19 @@ def rollback_through_door(target: str, *, door: str, request_restart: Callable[[
         _release_repo_mutation_lock(lock_fh)
 
 
-def _git_rollback_fenced(request: Request, target: str) -> JSONResponse:
-    """Run the complete restore transaction off the gateway event loop."""
+async def api_git_rollback(request: Request) -> JSONResponse:
+    """Roll back to a commit or tag, then restart: the complete restore transaction runs off the gateway event loop
+    on ``target``, named by ``label`` (what the person chose, the release a row shows)."""
     try:
-        status, payload = rollback_through_door(target, door="ui_rollback", request_restart=lambda: _request_restart(request))
+        body = await request.json()
+        target, label = body.get("target", "").strip(), str(body.get("label") or "").strip()
+        if not target:
+            return json_error("missing target", 400)
+        status, payload = await asyncio.to_thread(rollback_through_door, target, door="ui_rollback", label=label,
+                                                  request_restart=lambda: _request_restart(request))
         return JSONResponse(payload, status_code=status)
     except Exception as exc:
         return json_exception(exc)
-
-
-async def api_git_rollback(request: Request) -> JSONResponse:
-    """Roll back to a specific commit or tag, then restart."""
-    try:
-        body = await request.json()
-        target = body.get("target", "").strip()
-    except Exception as exc:
-        return json_exception(exc)
-    if not target:
-        return json_error("missing target", 400)
-    return await asyncio.to_thread(_git_rollback_fenced, request, target)
 
 
 async def api_git_promote(request: Request) -> JSONResponse:
@@ -504,7 +499,7 @@ async def api_update_description(request: Request) -> JSONResponse:
     if not named and (mode != "latest" or base_sha or target_sha):
         return json_error("mode write or rewrite with base_sha and target_sha, or mode latest alone, is required.", 400)
     try:
-        from ouroboros.update_letter import RecordBusy, RecordUnreadable, request_description
+        from ouroboros.update_letter import AdmissionUnconfirmed, RecordBusy, RecordUnreadable, request_description
 
         try:
             if named:
@@ -517,6 +512,9 @@ async def api_update_description(request: Request) -> JSONResponse:
                               reason="record_busy")
         except RecordUnreadable as exc:
             return json_error(f"{exc}; nothing was requested.", 503, reason="request_not_recorded")
+        except AdmissionUnconfirmed as exc:  # the request keeps this task id: the page keeps it and shows these words
+            return json_error(str(exc), 503, reason="task_status_unknown", task_id=exc.task_id, task_status="unknown",
+                              admission_outcome="unconfirmed")  # this press's own writer, never a refused second one
         if outcome["outcome"] == "in_flight":
             return json_error("A description is already being written.", 409,
                               task_id=outcome["task_id"], task_status=outcome["status"])
@@ -560,28 +558,27 @@ def _describe_latest() -> tuple[dict[str, Any], dict[str, Any]]:
 
 
 def _admit_description_task(task_id: str, text: str, metadata: Dict[str, Any]) -> str:
-    """Admit the owner's description request as an ordinary root task in the owner chat;
-    returns ``""`` or the refusal reason. Nothing else is started or stopped. Typed as a root
-    like every host-started one, so a host retry stays this request's own attempt. The press
-    is the web panel's: while the binding is known empty (no owner message yet) the task is
-    Main's, where the panel's door opens it; a bound or unreadable binding is used as read."""
+    """Admit the owner's description request as an ordinary root task in the owner chat; return ``""`` or the refusal
+    reason, or raise ``AdmissionUnconfirmed`` when neither is known. Nothing else is started or stopped. Typed as a
+    root like every host-started one, so a host retry stays this request's own attempt. The press is the web panel's:
+    while the binding is known empty (no owner message yet) the task is Main's, where the panel's door opens it; a
+    bound or unreadable binding is used as read."""
     from ouroboros.contracts.chat_id_policy import WEB_UI_CHAT_ID
-    from supervisor.queue import enqueue_with_admission_receipt, persist_queue_snapshot
+    from ouroboros.update_letter import AdmissionUnconfirmed
+    from supervisor.queue import enqueue_with_admission_receipt
     from supervisor.state import control_value, load_state
 
     st = load_state()
     unbound = control_value(st, "owner_chat_id") == (True, None)
-    admitted = enqueue_with_admission_receipt({
+    admitted = enqueue_with_admission_receipt({  # its mark covers a row kept unconfirmed; a durable one is saved
         "id": task_id, "type": "task", "chat_id": WEB_UI_CHAT_ID if unbound else int(st.get("owner_chat_id") or 0),
-        "root_task_id": task_id, "delegation_role": "root",
-        "text": text, "metadata": metadata, "_require_worker_pool": True, "_require_unique_task_id": True,
-    })
-    if not isinstance(admitted, dict):
-        return "refused"
-    if admitted.get("_admission_blocked"):
-        return str(admitted.get("_worker_pool_disabled_reason") or admitted["_admission_blocked"])
-    persist_queue_snapshot(reason="update_description_requested")
-    return ""
+        "root_task_id": task_id, "delegation_role": "root", "text": text, "metadata": metadata,
+        "_require_worker_pool": True, "_require_unique_task_id": True}, mark="update_description_requested")
+    answer = admitted if isinstance(admitted, dict) else {"_admission_blocked": "refused"}
+    if answer.get("_admission_uncertain"):  # neither queued nor refused: the request keeps this task id
+        raise AdmissionUnconfirmed(task_id)
+    blocked = answer.get("_admission_blocked")
+    return str(answer.get("_worker_pool_disabled_reason") or blocked) if blocked else ""
 
 
 _KNOWN_UPDATE_PLAN_KINDS = frozenset({"clean", "conflicting"})
@@ -657,7 +654,7 @@ def _stop_repo_writers(reason: str) -> list[str]:
         open_repo_writer_admission()
         return [f"active:{label}" for label in blocked]
     from supervisor import workers as worker_state
-    from supervisor.restart_retention import capture_update_returns
+    from supervisor.restart_retention import capture_update_returns, name_late_returns, prepare_restart_returns
 
     try:
         with worker_state._queue_lock:
@@ -684,10 +681,11 @@ def _stop_repo_writers(reason: str) -> list[str]:
                 restart_transaction_id=restart_transaction_id,
                 additional_task_ids=owner_wait_ids,
             )
-            from supervisor.restart_retention import prepare_restart_returns
+            from supervisor.queue import name_queue_returns
 
-            # The update's restart returns active work and the runnable queue (#1563).
-            return_ids = prepare_restart_returns(DRIVE_ROOT, worker_state.RUNNING, list(worker_state.PENDING),
+            # The update's restart returns active work and the runnable queue (#1563), its list taken once the
+            # durable admissions already writing settled; it names no RETURNS_NAMED (#2799).
+            return_ids = prepare_restart_returns(DRIVE_ROOT, worker_state.RUNNING, name_queue_returns(worker_state.PENDING),
                                                 transaction_id=restart_transaction_id,
                                                 direct=worker_state.direct_chat_turns(),
                                                 owner_wait_ids=owner_wait_ids)
@@ -730,9 +728,7 @@ def _stop_repo_writers(reason: str) -> list[str]:
     blockers = [f"service:{label}" for label in failed] + custody_blockers
     update_returns["quiesced"] = not blockers
     if not blockers and reason != "manual_rollback":  # a helper started after the returns were named (#3192);
-        from supervisor.restart_retention import name_late_returns  # a stop that did not quiesce adds no names
-
-        name_late_returns(DRIVE_ROOT, restart_transaction_id)
+        name_late_returns(DRIVE_ROOT, restart_transaction_id)  # a stop that did not quiesce adds no names
     return blockers
 
 
@@ -970,22 +966,26 @@ def _unwind_stashed_update(tx: dict, context: str) -> str:
     return note
 
 
-def _assisted_update_pays() -> bool:
-    """Whether an assisted update needs paid admission, all a reached global limit refuses: its resolver
-    (a root task, opening on Main) or a seat of the commit-review wave it asks for. The API rows of the
-    review pool are answered at the global axis by ``review_wave_admission`` (the reservation's own rule);
-    session rows ride subscriptions. An unknown answer pays; every send still meets its reservation."""
+def _assisted_update_pays() -> bool | None:
+    """Whether the reached global limit refuses an assisted update: True when an actor it starts pays, None when its
+    ledger cannot be read (no spent budget). Each asks the one question (``usage_admission``) on this request's thread:
+    the resolver (a root task opening on Main), then each API seat of its commit-review wave, which has no packet yet:
+    its route's size-free zero tariff and its model's cash decide (the wave's numeric estimate only discloses); session
+    rows ride subscriptions. An unknown price pays; a roster that cannot be read is no money answer: it raises."""
     from ouroboros.tools.review_admission import managed_update_wave_inputs
-    from ouroboros.usage_admission import review_wave_admission
+    from ouroboros.usage_accounting import UsageAccountingError
+    from ouroboros.usage_admission import global_limit_refusals, needs_paid_admission
     from supervisor import state
-    from supervisor.worker_assignment import needs_paid_admission
 
-    if needs_paid_admission({"metadata": {}}):
-        return True
-    wave = managed_update_wave_inputs()
-    return bool(wave["models"]) and review_wave_admission(
-        **wave, drive_root=state.DRIVE_ROOT,
-        global_limit_usd=float(state.TOTAL_BUDGET_LIMIT or 0.0)).get("fits") is not True
+    try:
+        if needs_paid_admission({"metadata": {}}, root=state.DRIVE_ROOT):
+            return True
+        wave = managed_update_wave_inputs()
+        seats = {slot: (model, local, tier, False) for slot, model, local, tier in zip(
+            wave["slot_ids"], wave["models"], wave["use_local"], wave["processing_preferences"])}
+        return bool(seats) and any(global_limit_refusals(seats, root=state.DRIVE_ROOT, read="fetch").values())
+    except UsageAccountingError:
+        return None
 
 
 def _start_assisted_merge_fenced(plan: dict, tx: dict) -> JSONResponse:
@@ -1022,21 +1022,17 @@ def _start_assisted_merge_fenced(plan: dict, tx: dict) -> JSONResponse:
              **({"stash_note": note} if note else {})},
             status_code=409,
         )
-    try:
+    try:  # Main's money read; one that fails, as an actor's unreadable ledger (None), is no spent budget
         remaining = budget_remaining(load_state() or {}, strict=True)
     except Exception:
+        remaining = None
+    pays = None if remaining is None else remaining <= 0 and _assisted_update_pays()  # a roster error raises
+    if pays is not False:  # True: an actor pays at the reached limit; None: the budget authority is unavailable
         note = _unwind_stashed_update(tx, "assisted_admission_failed")
         _respawn_workers_after_failed_update()
         return JSONResponse(
-            {"error": "Assisted update cannot start because model budget authority is unavailable.",
-             **({"stash_note": note} if note else {})},
-            status_code=409,
-        )
-    if remaining <= 0 and _assisted_update_pays():
-        note = _unwind_stashed_update(tx, "assisted_admission_failed")
-        _respawn_workers_after_failed_update()
-        return JSONResponse(
-            {"error": "Assisted update needs model budget to review local changes; nothing was changed.",
+            {"error": "Assisted update needs model budget to review local changes; nothing was changed." if pays
+             else "Assisted update cannot start because model budget authority is unavailable.",
              **({"stash_note": note} if note else {})},
             status_code=409,
         )

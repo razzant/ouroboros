@@ -32,12 +32,15 @@ mid-production makes the next probe differ: one more production, never a stale b
              ``checkout`` the runtime checkout's identity and, when another tree, that of the checkout the builtin
              interface's ``web/`` resolves into, observed once per refresh for the key and the body alike;
 ``live``     the in-memory census inputs no revision covers: the direct turns (``_direct_turns_source``,
-             the one seam for their source), the post-task owners still running, the budget limit;
+             the one seam for their source), the post-task owners still running, the resolved budget limit
+             (``settings.json``'s stamp covers a save, not an environment or run-cap answer);
 ``presence`` the live Presence authors' witnesses (``conversation_lease.live_presence_roots``): who holds one,
              and whether every held one could be read (a released unreadable one makes the census whole again),
              and the cancel intents (``state/cancel_intents.json``): a recorded Stop a live turn has not taken yet
              is its work's ``stop_requested``, which no queue or store revision announces.
-``panic_recovery_ready`` whether task startup and saved queue custody were established before the census.
+``panic_recovery_ready`` whether task startup and saved queue custody were established before the census, and if not why
+             (``_panic_queue_state``): an unreadable saved queue is a different publication from an unowned one.
+``consciousness_stop_here`` the serving clock's local veto, which still changes when saving Stop fails.
 
 A component that cannot prove itself unchanged (a registry file written within the clock tick, a
 service file likewise) makes the key unequal to every other, so it is never reused. A store that
@@ -85,6 +88,7 @@ class Publication:
     settings_revision: int = 0  # acknowledged app writes preceding this production
     member_run_activity: dict = field(default_factory=dict)  # addressed observer facts used by nested cards
     panic_recovery_complete: bool = False  # complete census, measured after task and queue readiness
+    panic_recovery_reason: Optional[str] = "not_ready"  # why not complete (None when complete): see _panic_queue_state
     park_clock_range: tuple[float | None, float | None] = (None, None)
     builtin_revision: Optional[str] = None  # ``served_ui.revision`` as this production read it; None: no ServedUI
 
@@ -304,7 +308,8 @@ def probe(drive_root: str, roots=frozenset(), *, direct: Optional[Tuple[list, bo
     """The revision of everything the body reads (module docstring), read before the production; ``checkout`` is a
     refresh's observation (``checkout_identities``), read here when absent."""
     from ouroboros.cancel_intents import _intents_path_read
-    from supervisor.state import TOTAL_BUDGET_LIMIT
+    from ouroboros.settings_setup_contract import resolve_total_budget_usd
+    from supervisor.consciousness_carriers import observed_stop_here
 
     every = sorted({str(drive_root), *map(str, roots)})
     direct_rows, complete = direct if direct is not None else _direct_turns_source()
@@ -315,27 +320,46 @@ def probe(drive_root: str, roots=frozenset(), *, direct: Optional[Tuple[list, bo
         ("dialogue", _dialogue_revision(str(drive_root))),
         ("bindings", _bindings_revision(str(drive_root))),
         ("files", _file_stamps(_service_files())),
+        ("consciousness_stop_here", observed_stop_here(drive_root)),
         ("places", _file_stamps(_place_files(str(drive_root)))),
         ("checkout", *(checkout if checkout is not None else checkout_identities(builtin_dir))),
         ("live", json.dumps(direct_rows, sort_keys=True, default=str), complete, _post_task_owners(str(drive_root)),
-         TOTAL_BUDGET_LIMIT),
+         resolve_total_budget_usd()),
         ("presence", _presence_authors(str(drive_root)), _file_stamps([_intents_path_read(drive_root)])),
     )
 
 
 # ---- the single-flight publisher -------------------------------------------------------------
 
-def _panic_queue_ready(drive_root: str, tasks_ready: bool) -> bool:
+def _panic_queue_state(drive_root: str, tasks_ready: bool) -> str:
+    """Whether the Panic census may speak for the saved queue: ``ready``, or why not: ``not_ready`` (tasks are
+    starting), ``queue_unowned`` (the saved queue is not in this process's custody, so its census says nothing about
+    it either way) or ``read_failed`` (the saved queue could not be read, or this process failed to read or restore
+    it: a known failure, never reported as unowned)."""
     from supervisor import queue
-    from supervisor.queue_snapshot import saved_queue_unowned
+    from supervisor.queue_snapshot import saved_queue_unowned, saved_queue_unread
 
+    if not tasks_ready:
+        return "not_ready"
     # A providerless boot may finish its file recovery without adopting the supervisor queue.
-    if not tasks_ready or not queue.owns_live_queue(drive_root):
-        return False
+    if not queue.owns_live_queue(drive_root):
+        return "queue_unowned"
     try:
-        return not saved_queue_unowned(require_readable=True)
+        if not saved_queue_unowned(require_readable=True):
+            return "ready"
+        return "read_failed" if saved_queue_unread() else "queue_unowned"
     except (OSError, ValueError):
-        return False
+        return "read_failed"
+
+
+def panic_recovery_reason(queue_state: str, census_complete: bool) -> Optional[str]:
+    """Why the list is not whole, None when it is. A known failure (the queue's read, a census sub-read or a hold
+    without a durable identity, which the census reports as incomplete) is never hidden behind an unowned queue."""
+    if queue_state == "ready" and census_complete:
+        return None
+    if queue_state == "not_ready":
+        return "not_ready"
+    return "read_failed" if queue_state == "read_failed" or not census_complete else "queue_unowned"
 
 
 class Publisher:
@@ -356,16 +380,16 @@ class Publisher:
             self._settings_revision += 1
 
     def refresh(self, produce: Callable[..., Dict[str, Any]], *, tasks_ready: bool = False,
-                builtin_dir: Any = None) -> Publication:
+                supervisor_failed: bool = False, builtin_dir: Any = None) -> Publication:
         """Probe, then reuse the held publication or produce a new one (the executor job). The checkouts are observed
         once: the key and the production (``produce(direct, checkout)``) carry the same observation."""
         with self._lock:
             held, settings_revision = self.held, self._settings_revision
-        panic_ready = _panic_queue_ready(self.drive_root, tasks_ready)
+        panic_queue = _panic_queue_state(self.drive_root, tasks_ready)
         direct = _direct_turns_source()
         checkout = checkout_identities(builtin_dir)
         key = (*probe(self.drive_root, held.roots if held else frozenset(), direct=direct, checkout=checkout),
-               ("panic_recovery_ready", panic_ready))
+               ("panic_recovery_ready", panic_queue), ("supervisor_start", tasks_ready, supervisor_failed))
         if (held is not None and held.key == key and held.settings_revision == settings_revision
                 and held.covers_clock(time.time())):
             if not held.member_run_activity:
@@ -385,15 +409,18 @@ class Publisher:
                 roots=frozenset(map(str, produced.get("roots") or ())) - {self.drive_root},
                 jobs=dict(produced.get("jobs") or {}), member_run_activity=produced.get("member_run_activity") or {},
                 settings_revision=settings_revision,
-                panic_recovery_complete=panic_ready and produced.get("panic_recovery_complete") is True,
+                panic_recovery_complete=panic_queue == "ready" and produced.get("panic_recovery_complete") is True,
+                panic_recovery_reason=panic_recovery_reason(panic_queue, produced.get("panic_recovery_complete") is True),
                 park_clock_range=produced.get("park_clock_range", (None, None)),
                 builtin_revision=produced.get("builtin_revision"))
             self.held = publication
         return publication
 
     async def current(self, produce: Callable[..., Dict[str, Any]], *, tasks_ready: bool = False,
-                      builtin_dir: Any = None) -> Publication:
-        """Share a flight at least as new as this request's acknowledged settings; cancellation leaves it alive."""
+                      supervisor_failed: bool = False, builtin_dir: Any = None) -> Publication:
+        """Share a flight with this request's startup state, current local Stop and acknowledged settings."""
+        from supervisor.consciousness_carriers import observed_stop_here
+
         loop = asyncio.get_running_loop()
         with self._lock:
             minimum = self._settings_revision
@@ -401,13 +428,17 @@ class Publisher:
             flight = self._flight
             if flight is None or flight[0] is not loop or flight[1].done():
                 future = asyncio.ensure_future(asyncio.to_thread(self.refresh, produce, tasks_ready=tasks_ready,
-                                                                 builtin_dir=builtin_dir))
+                                                                 supervisor_failed=supervisor_failed, builtin_dir=builtin_dir))
                 self._flight = (loop, future)
                 future.add_done_callback(_retrieve)
             else:
                 future = flight[1]
             value = await asyncio.shield(future)  # a cancelled waiter leaves; the shared refresh goes on
-            if value.settings_revision >= minimum:
+            stop = observed_stop_here(self.drive_root)
+            same_stop = all(part[1:] == (stop,) for part in value.key
+                            if isinstance(part, tuple) and part[:1] == ("consciousness_stop_here",))
+            if (value.settings_revision >= minimum and same_stop
+                    and ("supervisor_start", tasks_ready, supervisor_failed) in value.key):
                 return value
 
 
@@ -483,6 +514,8 @@ def live_fields(request: Any, publication: Publication) -> Dict[str, Any]:
         "supervisor_error": get_supervisor_error() if callable(get_supervisor_error) else None,
         "boot": boot,
         "panic_recovery_complete": publication.panic_recovery_complete and boot["tasks_ready"],
+        # Startup now speaks over whatever the held census found, whole or failed.
+        "panic_recovery_reason": publication.panic_recovery_reason if boot["tasks_ready"] else "not_ready",
         "runtime_mode": get_runtime_mode(),
         "context_mode": get_context_mode(),
         # Frozen one-window compatibility field. Persistent auto-Low is retired.
@@ -531,7 +564,12 @@ def produced_fields(snap: Dict[str, Any]) -> Dict[str, Any]:
     # A read that is not current never renders its controls as known (#1307).
     state_read = st.get(STATE_READ_KEY) if isinstance(st.get(STATE_READ_KEY), dict) else {}
     evolution_known, evolution_enabled = control_value(st, "evolution_mode_enabled")
-    bg_known, bg_requested = control_value(st, "bg_consciousness_enabled")
+    bg = snap.get("bg_state")
+    if not bg:
+        from ouroboros.consciousness_view import describe_consciousness_state
+
+        bg_known, bg_requested = control_value(st, "bg_consciousness_enabled")
+        bg = describe_consciousness_state({}, bg_requested if bg_known and type(bg_requested) is bool else None)
     return {
         "pending_count": snap["pending_count"],
         "running_count": snap["running_count"],
@@ -543,13 +581,14 @@ def produced_fields(snap: Dict[str, Any]) -> Dict[str, Any]:
         "branch": runtime_branch,
         "sha": (runtime_sha or "")[:8],
         "evolution_enabled": bool(evolution_enabled) if evolution_known else None,
-        "bg_consciousness_enabled": bool(bg_requested) if bg_known else None,
+        # Older clients read only the effective position; a saved On is not an effective On.
+        "bg_consciousness_enabled": bg.get("enabled"),
         "state_quality": {"quality": str(state_read.get("quality") or "current"),
                           "source": str(state_read.get("source") or "primary"),
                           "unconfirmed": list(state_read.get("unconfirmed") or [])},
         "evolution_cycle": int(st.get("evolution_cycle") or 0),
         "evolution_state": snap["evolution_state"],
-        "bg_consciousness_state": snap.get("bg_state") or {},
+        "bg_consciousness_state": bg,
         "spent_calls": int(snap["breakdown"].get("physical_calls") or 0) if available else None,
         "subagents_mode": snap["subagents_mode"],
         "subagents_availability": snap["subagents_availability"],

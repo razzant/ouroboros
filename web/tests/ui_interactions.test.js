@@ -370,6 +370,11 @@ test('a returnFocus function is read at close: an opener a repaint replaced is s
     current = node('button'); doc.body.append(current);
     dispose();
     assert.equal(doc.activeElement, current);
+    let asked = 0;
+    const away = bindDialogFocus(dialog, { initialFocus: input, returnFocus: () => { asked += 1; return current; } });
+    const elsewhere = node('button'); doc.body.append(elsewhere); elsewhere.focus();  // the owner went on outside it
+    away();
+    assert.deepEqual([asked, doc.activeElement === elsewhere], [0, true], 'a close that gives no focus back never asks for the opener');
 });
 
 function menuFixture() {
@@ -712,4 +717,15 @@ test('the shared dialog body fades while mounted and releases its binding on clo
     assert.ok(body.listenerCount() > quiet, 'the cue is bound on the body itself');
     dispose();
     assert.equal(body.listenerCount(), quiet, 'closing the dialog releases the body cue');
+});
+
+test('an owner that moved its own anchor places the menu again and keeps it through the following scroll', () => {
+    const { doc, anchor, closed, binding } = menuFixture();
+    anchor.rect = { ...anchor.rect, top: 150, bottom: 238, height: 88 };  // its content grew
+    binding.reposition();
+    doc.defaultView.emit('scroll');
+    assert.deepEqual(closed, []);
+    anchor.rect = { ...anchor.rect, top: 120, bottom: 208 };
+    doc.defaultView.emit('scroll');
+    assert.deepEqual(closed, ['scroll'], 'a later scroll that moves the anchor still closes it');
 });

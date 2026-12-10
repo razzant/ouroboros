@@ -627,16 +627,19 @@ def resolved_terminal_payload(run_id, detail, authority, entry=None, gateway=Non
             full["promotion"] = dict(entry.promotion)
         if entry.superseded_by:  # its snapshot and work belong to that continuation's one capture now
             full["superseded_by"] = entry.superseded_by
-    # Requested-vs-applied model, the review lane's own record (``model_identity_delta``,
-    # AgentSessionReviewExecutor's too): compared only when BOTH are non-empty —
-    # the engine writes aliases ('sonnet' beside 'claude-opus-5'), so a
-    # mismatch is an advisory disclosure, never a failure of the run.
-    requested_model = str(getattr(entry, "model", "") or "") if entry is not None else ""
-    applied_model = str(full.get("model") or "")
-    if requested_model and applied_model and requested_model != applied_model:
-        from ouroboros.delegate_custody_usage import model_identity_delta
+    # Requested-vs-applied model, the review lane's own record (``session_model_delta``,
+    # AgentSessionReviewExecutor's too): compared only when BOTH are known — the engine writes
+    # aliases ('sonnet' beside 'claude-opus-5'), so a mismatch is an advisory disclosure, never a
+    # failure of the run. A family selector stays the request beside the member and the observation.
+    from ouroboros.delegate_custody_usage import session_model_delta
+    from ouroboros.route_spec import is_model_family_selector
 
-        full["capability_delta"] = [model_identity_delta(requested_model, applied_model)]
+    requested_model = str(getattr(entry, "model", "") or "") if entry is not None else ""
+    if is_model_family_selector(requested_model):
+        full["requested_model"] = requested_model
+    if (delta := session_model_delta(requested_model, {**(full.get("observed_attempt") or {}), "model": full.get("model")},
+                                     exact=True)):
+        full["capability_delta"] = [delta]
     withheld = str(_delegate().custody.summary_of(detail).get("contentWithheld") or "")
     if withheld:
         full["primary_output"] = None

@@ -395,22 +395,23 @@ def test_v2_answers_once_its_prepared_author_takes_mail_and_keeps_capacity_until
 
 def test_a_v2_author_answers_only_after_its_real_preparation_passed(v2, monkeypatch):
     """The production ``handle_task`` binds its turn for Stop before preparing, but it answers early only once
-    its loop is prepared. A global budget refusal in that preparation ends the author before any loop: its
-    event gets that refusal, never ``continuing``, so a sequential transport hands no follower to a consumer
-    that will never read it, and its next event meets ordinary admission. Nothing reaches a model."""
-    import supervisor.state
+    its loop is prepared. A refusal in that preparation that holds for a place turn (a deployment's required
+    extension not running in this process) ends the author before any loop: its event gets that refusal, never
+    ``continuing``, so a sequential transport hands no follower to a consumer that will never read it, and its next
+    event meets ordinary admission. Nothing reaches a model."""
+    from ouroboros import deployment_extensions
 
     h, entered, refuse = v2, threading.Event(), threading.Event()
 
-    def exhausted(_state, **_kwargs):  # the production check's own refusal: no room left in the global budget
+    def unmet(*_args, **_kwargs):  # the production check's own refusal: this process must not start ordinary work
         entered.set()
-        assert refuse.wait(BARRIER), "the test never let the budget read answer"
-        return 0.0
+        assert refuse.wait(BARRIER), "the test never let the hold read answer"
+        return deployment_extensions.HOLD_REASON
 
-    monkeypatch.setattr(supervisor.state, "budget_remaining", exhausted)
+    monkeypatch.setattr(deployment_extensions, "hold_reason", unmet)
     thread, box = post_later(h, 1)
     ref = turn_ref(h, 1)
-    assert entered.wait(BARRIER), "the author never reached its budget check"
+    assert entered.wait(BARRIER), "the author never reached its preparation's last check"
     agent, = h.agents
     assert agent._busy and agent._current_task_id == ref  # Stop, Pause and steering address it already
     thread.join(0.5)
@@ -832,14 +833,21 @@ def test_a_carried_version_2_author_answers_early_from_its_carrier(v2, monkeypat
     Here the v2 event is admitted to a READY conversation-lane carrier (executor ``worker``), never the degraded
     executor a TestClient Host otherwise uses; this test is that carrier: it runs the real worker body, which
     re-admits the turn and runs the production agent, and hands its frames to the server's handlers. The Host
-    answers ``continuing`` while the author's first model call is still in flight."""
+    answers ``continuing`` before the author's first model call finishes. As in a booted server, the
+    process owns this root's live queue before its pool arms (``queue.init`` precedes ``spawn_workers``), so the
+    admitted row really lands in this root's snapshot before the carrier takes it."""
+    import os
+
     from ouroboros.presence_carrier import handle_presence_turn_initial, handle_presence_turn_settled
-    from supervisor import conversation_lane, workers
+    from supervisor import conversation_lane, queue as supervisor_queue, workers
     from supervisor.worker_process import run_worker_task
     from tests.conversation_carrier_support import isolate_lane_pool
 
     h = v2
     slot, = isolate_lane_pool(monkeypatch, h.root, spares=1)
+    monkeypatch.setattr(supervisor_queue, "INITIALIZED", True)  # undoes host_lane's queueless Host
+    monkeypatch.setattr(supervisor_queue, "OWNER_PID", os.getpid())
+    monkeypatch.setattr(supervisor_queue, "QUEUE_PUBLICATION", None)  # no other test's last write; restored after
     monkeypatch.setattr(conversation_lane, "_ARMED_TABLE", id(workers.WORKERS))  # a started pool generation
     monkeypatch.setattr(conversation_lane, "replenish_after_claim", lambda: None)  # this test is the only carrier
 
@@ -876,6 +884,7 @@ def test_a_carried_version_2_author_answers_early_from_its_carrier(v2, monkeypat
             assert "response" in box and not release.is_set(), "no early answer while the carried author was working"
             assert box["response"].status_code == 200 and box["response"].json()["status"] == "continuing"
             assert carried and carried[0]["_execution_owner"]["executor"] == "worker"  # a carrier, not degraded
+            wait_until(lambda: len(h.calls) == 1, "the carried author's first model call")
         finally:
             release.set()
             request.join(BARRIER)

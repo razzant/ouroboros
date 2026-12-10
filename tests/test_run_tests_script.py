@@ -17,6 +17,7 @@ from ouroboros.preflight_inventory import SELECT
 from ouroboros.preflight_runner import LANE_EXCLUSION_EXPR, PARALLEL_PASS_FLAGS, SERIAL_PASS_FLAGS
 from ouroboros.safe_test_supervisor import _GRACE_SEC as SAFE_TEST_INT_WINDOW_SEC
 from tests import conftest
+from tests._shared import suite_python
 from tests.test_selected_test_cli import plugin_scope
 
 REPO = pathlib.Path(__file__).resolve().parents[1]
@@ -641,7 +642,7 @@ def test_lane_pass_retry_file_uses_the_external_callers_directory(tmp_path):
     for spelling, path in (("absolute", argsfile), ("relative", argsfile.name)):
         report_dir = evidence / spelling
         result = subprocess.run(
-            [sys.executable, str(REPO / "scripts/run_tests.py"), "--lane-pass", "parallel", f"@{path}",
+            [suite_python(), str(REPO / "scripts/run_tests.py"), "--lane-pass", "parallel", f"@{path}",
              "-q", "--tb=short", f"--ci-evidence-dir={report_dir}"],
             cwd=caller, env=env, capture_output=True, encoding="utf-8", timeout=90,
         )
@@ -1007,6 +1008,7 @@ def test_a_real_xdist_pass_runs_a_resources_tests_in_its_group_on_one_worker(tmp
         argv = _started(command, workers)
         if "-n" in argv:
             argv[argv.index("-n") + 1] = str(workers)
+        argv[0] = suite_python()  # this isolated child imports pytest and xdist although its user site is empty
         child = subprocess.run([*argv, "-p", "tests.conftest", "--rootdir", str(suite), "--confcutdir", str(suite),
                                 "-o", "addopts=", "-p", "no:cacheprovider"], cwd=cwd, env=env, text=True,
                                capture_output=True, timeout=300)
@@ -1267,7 +1269,7 @@ def test_runner_evidence_stays_with_its_controller_across_nested_and_sequential_
         f"runner = runpy.run_path({str(REPO / 'scripts/run_tests.py')!r})\n"
         f"raise SystemExit(runner['main']({arguments!r}))\n", encoding="utf-8")
     command = [sys.executable, "-I", "-S", str(REPO / "scripts/safe_test.py"),
-               "--temp-parent", str(tmp_path), "--", sys.executable, str(entry)]
+               "--temp-parent", str(tmp_path), "--", suite_python(), str(entry)]
     # Reuse only after the preceding controller exited. The third run reaches pytest but loses its final export.
     history = set()
     for failed_export in (False, False, True):

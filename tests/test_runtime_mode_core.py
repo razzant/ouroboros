@@ -540,6 +540,7 @@ def test_light_mode_does_not_block_skill_exec_at_registry_layer(tmp_path, monkey
 
 @pytest.mark.parametrize("path", [
     "ouroboros/safety.py",
+    "ouroboros/safety_evidence.py",  # a leaf carved out of a protected module keeps its label
     "ouroboros/contracts/plugin_api.py",
     ".github/workflows/ci.yml",
 ])
@@ -561,15 +562,20 @@ def test_dot_github_workflow_is_release_invariant():
     assert protected_path_category("./.github/workflows/ci.yml") == "release-invariant"
 
 
-def test_advanced_mode_allows_non_critical_write_calls_through(tmp_path, monkeypatch):
+@pytest.mark.parametrize("path", [
+    "docs/README.md",
+    "ouroboros/safety_config.py",  # a safety sibling deliberately left editable
+])
+def test_advanced_mode_allows_non_critical_write_calls_through(path, tmp_path, monkeypatch):
     monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "advanced")
     reg = _registry(tmp_path)
     result = reg.execute(
         "write_file",
-        {"path": "docs/README.md", "content": "x"},
+        {"path": path, "content": "x"},
     )
     assert "CORE_PROTECTION_BLOCKED" not in result
     assert "LIGHT_MODE_BLOCKED" not in result
+    assert (tmp_path / path).read_text(encoding="utf-8") == "x"
 
 
 # ----- Pro mode: protected edits allowed with CORE_PATCH_NOTICE -----
@@ -1661,6 +1667,7 @@ def test_data_settings_path_wins_over_stale_bucket_skill_name(tmp_path, monkeypa
     repo.mkdir()
     (drive / "skills" / "external" / "alpha").mkdir(parents=True)
     (drive / "settings.json").write_text('{"TOTAL_BUDGET": 10}\n', encoding="utf-8")
+    disable_safety(monkeypatch)
     monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "advanced")
     monkeypatch.setattr(cfg, "DATA_DIR", drive)
     monkeypatch.setattr(cfg, "SETTINGS_PATH", drive / "settings.json")
@@ -1690,6 +1697,7 @@ def test_data_settings_case_variant_wins_over_stale_bucket_skill_name(tmp_path, 
     repo.mkdir()
     (drive / "skills" / "external" / "alpha").mkdir(parents=True)
     (drive / "settings.json").write_text('{"TOTAL_BUDGET": 10}\n', encoding="utf-8")
+    disable_safety(monkeypatch)
     monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "advanced")
     monkeypatch.setattr(cfg, "DATA_DIR", drive)
     monkeypatch.setattr(cfg, "SETTINGS_PATH", drive / "settings.json")
@@ -1717,6 +1725,7 @@ def test_explicit_data_skills_path_wins_over_stale_bucket_skill_name(tmp_path, m
     skill = drive / "skills" / "external" / "alpha"
     skill.mkdir(parents=True)
     (skill / "SKILL.md").write_text("# alpha\n", encoding="utf-8")
+    disable_safety(monkeypatch)
     monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "advanced")
     reg = ToolRegistry(repo_dir=repo, drive_root=drive)
 

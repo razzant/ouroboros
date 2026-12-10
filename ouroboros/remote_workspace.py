@@ -20,7 +20,7 @@ unreadable entry or a special file refuses), a declared one that is gone refuses
 travels. Documents go through the engine's import API (``delegate_documents``). Its size on a small install: every
 remote run and every writable remote reviewer seat keeps one full copy of its private copy's files and inputs, plus
 one Git commit of them and a bare clone of it beside the copy (``base.git``, its own copy of the commit's objects, none
-shared with the session's ``.git``), on the host until that run's retention ends (the remover: retirement below).
+shared with the session's ``.git``), on the host until that run's retention ends (the remover: ``remote_retirement``).
 
 Identity is proven on the host before anything starts: the copy becomes a fresh repository whose one commit is the
 staged baseline, committed by Git with nothing of the host's choosing (``remote_collector.neutral_git``) only when the
@@ -54,9 +54,9 @@ where every capture block's ``returned_outputs`` points its readers (``remote_re
 into the capture folder. Its staged post-images and the patch share the session's allowance; free space in the
 receiving copy is checked before writing it. A file short only of room here waits on the host by name while the rest
 comes home and the patch applies; the reconcile sweep brings it into the same capture once there is room left in the
-session's allowance (``room_owed``, ``remote_returns.bring_waiting_home``), with no new model run, unless the owner
-let the files go; the run's evidence short of room instead keeps the capture owed until a later try places it. Until
-then the host copy (retired only after the capture's disposition) still holds them. The existing
+session's allowance (``remote_retirement.room_owed``, ``remote_returns.bring_waiting_home``), with no new model run,
+unless the owner let the files go; the run's evidence short of room instead keeps the capture owed until a later try
+places it. Until then the host copy (retired only after the capture's disposition) still holds them. The existing
 capture and the owner's conflict-checked integration then read that local copy as for a local run. A patch that does
 not apply is kept as evidence and refuses typed; one already applied is recognised by its reverse check, so a repeated
 capture is idempotent. A continuation in the same private copy has its hand-over make that capture first
@@ -64,8 +64,8 @@ capture is idempotent. A continuation in the same private copy has its hand-over
 recorded binding (connection, address, engine home, store: ``remote_engines.bound_gateway``; the engine's own SSH user)
 first and works in the folder that binding recorded. The host copy is
 retired by the reconcile sweep under the run's disposition lock and the owner's Keep gate, only when the run's own
-retention has ended (``copy_hold``). A reviewer seat's checking copy comes home the same way through that seat's own
-capture (``mirror_seat_result``, ``review_checking``), whose receipt the retirement waits for
+retention has ended (``remote_retirement.copy_hold``). A reviewer seat's checking copy comes home the same way through
+that seat's own capture (``mirror_seat_result``, ``review_checking``), whose receipt the retirement waits for
 (``review_capture_owed``); nothing of a reviewer's work is applied to the reviewed product.
 """
 
@@ -81,11 +81,9 @@ import pathlib
 import posixpath
 import re
 import shlex
-import shutil
 import stat
 import subprocess
 import tarfile
-import time
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
 
 from ouroboros import remote_collector as collector
@@ -103,12 +101,6 @@ _GIT = ("git", "-c", "core.quotepath=false")
 # either side's global configuration says (the tree's own ``.gitattributes`` apply on both).
 _NEUTRAL = ("-c", "core.autocrlf=false", "-c", "core.safecrlf=false", "-c", "core.fileMode=true",
             "-c", "core.symlinks=true")
-# A host folder whose removal was not confirmed is asked again only after this long (doubling per failure, capped),
-# keyed by its invocation: a sweep never repeats an SSH command that just failed. Process-local; the next asks once.
-_RETIRE_RETRY_SEC, _RETIRE_RETRY_MAX_SEC = 300.0, 6 * 3600.0
-_RETIRE_DUE: Dict[str, Tuple[float, float]] = {}
-
-
 _unavailable = ClaudexorUnavailable  # (code, message)
 
 
@@ -507,7 +499,10 @@ def _tar_feed(root: Optional[pathlib.Path], files: List[str], extra: Iterable[Tu
 
 
 # The host's re-check of the inputs it unpacked into "$tmp": the same blobs, the same links, the same entries.
-_INPUTS_CHECK = (
+def inputs_check(parts: Tuple[str, ...] = ("inputs", "refs")) -> str:
+    """Host side, shared: the files, links and entry list unpacked under ``parts`` re-hashed against what was
+    sent (a plain folder copy adds its ``work``, ``remote_directory``)."""
+    return (
     'cd "$tmp"; '
     'if [ -s meta/inputs_files ]; then git hash-object --no-filters --stdin-paths < meta/inputs_files > meta/seen_blobs; '
     'else : > meta/seen_blobs; fi; '
@@ -516,10 +511,10 @@ _INPUTS_CHECK = (
     'while IFS="$(printf \'\\t\')" read -r p t; do printf \'%s\\t%s\\n\' "$p" "$(readlink "$p")" >> meta/seen_links; '
     'done < meta/inputs_links; '
     f'cmp -s meta/seen_links meta/inputs_links || {{ echo "the input links unpacked differ" >&2; exit {STAGE_MISMATCH_EXIT}; }}; '
-    '{ for part in inputs refs; do if [ -d "$part" ]; then find "$part" \\( -type f -o -type l \\) -print; fi; done; } '
+    f'{{ for part in {" ".join(parts)}; do if [ -d "$part" ]; then find "$part" \\( -type f -o -type l \\) -print; fi; done; }} '
     '| LC_ALL=C sort > meta/seen_entries; '
     f'cmp -s meta/seen_entries meta/inputs_entries || {{ echo "the input entries unpacked differ" >&2; exit {STAGE_MISMATCH_EXIT}; }}; '
-)
+    )
 
 
 def _unpack(folder: str) -> str:
@@ -543,7 +538,7 @@ def _inputs_script(folder: str) -> str:
     return ("set -e; umask 077; "
             f"if [ -f {marker} ]; then cat >/dev/null; cat {marker}; exit 0; fi; "
             "command -v git >/dev/null 2>&1 || { echo 'git is not installed on this host' >&2; exit 69; }; "
-            f"{_unpack(folder)}{_INPUTS_CHECK}cd /; {_move_inputs(folder)}"
+            f"{_unpack(folder)}{inputs_check()}cd /; {_move_inputs(folder)}"
             f"cat \"$tmp/meta/identity\" > {marker}.tmp; mv {marker}.tmp {marker}; cat {marker}")
 
 
@@ -562,7 +557,7 @@ def _stage_script(folder: str, aux: List[str], *, raw_index: bool = False) -> st
         "set -e; umask 077; "
         f"if [ -f {marker} ]; then cat >/dev/null; cat {marker}; exit 0; fi; "
         "command -v git >/dev/null 2>&1 || { echo 'git is not installed on this host' >&2; exit 69; }; "
-        f"{_unpack(folder)}{_INPUTS_CHECK}H=\"$tmp/home\"; mkdir \"$H\"; {collector.neutral_git(_NEUTRAL)}"
+        f"{_unpack(folder)}{inputs_check()}H=\"$tmp/home\"; mkdir \"$H\"; {collector.neutral_git(_NEUTRAL)}"
         "mkdir -p \"$tmp/work\"; cd \"$tmp/work\"; ng -c init.defaultObjectFormat=sha1 init -q; "
         f"{attributes}if [ -s \"$tmp/meta/manifest\" ]; then ng --literal-pathspecs add -f "
         "--pathspec-from-file=\"$tmp/meta/manifest\" --pathspec-file-nul; fi; "
@@ -666,6 +661,7 @@ def _workspace_request(gateway: Any, request: Dict[str, Any], folder: str, key: 
     """A start in a declared remote workspace: every root the request names is that folder and the project stays
     there; the declared inputs still travel, beside it under ``<remote_root>/<key>/``, with their own identity."""
     from ouroboros.remote_engines import engine_connection
+    from ouroboros.subagent_work_order import append_remote_workspace_note
 
     facts = gateway.tunnel
     name = facts["connection"]
@@ -677,33 +673,32 @@ def _workspace_request(gateway: Any, request: Dict[str, Any], folder: str, key: 
     scope = staged.get("scope") if isinstance(staged.get("scope"), dict) else {}
     execution = staged.get("execution") if isinstance(staged.get("execution"), dict) else {}
     local = [str(path) for path in (execution.get("workspaceRoot"), scope.get("root")) if path]
-    path_map: List[Tuple[str, str]] = [(path, folder) for path in local]
-    created = False
+    note = (f"\n\nREMOTE ENGINE (host fact): this run works directly in the remote workspace {folder} on the engine "
+            f"{name!r}; its tools run on that host and what you change there stays there.")
+    path_map = [(path, folder) for path in local]
     if staged.get("_host_inputs"):
         inputs_folder = run_folder(str(facts.get("remote_root") or ""), key)
         if refusal := _user_refusal(facts, name):
             raise refusal
         entries, input_map = _input_entries(staged, inputs_folder, [])
+        path_map += input_map
+        append_remote_workspace_note(staged, note + _path_map_note(path_map))
         meta = _inputs_meta(entries)
         identity = _identity(b"inputs", *(meta[key_] for key_ in sorted(meta)))
         marker = posixpath.join(inputs_folder, INPUTS_MARKER)
         seen = _read_marker(facts, marker, f"Reading the run's inputs on {name}").decode("utf-8", "replace").strip()
-        if not seen:
+        created = not seen
+        if created:
             seen = _send(facts, _inputs_script(inputs_folder),
                          _tar_feed(None, [], [*meta.items(), ("identity", identity.encode())], members=entries),
                          f"Sending the run's inputs to {name}").decode("utf-8", "replace").strip()
-            created = True
         if seen.splitlines()[-1:] != [identity]:
             raise _changed(name, inputs_folder)
-        path_map += input_map
         staged["_staged_folder"] = {"folder": inputs_folder, "created": created}
-    staged.pop("_host_inputs", None)
-    staged.pop("_prepared_copy", None)
-    note = (f"\n\nREMOTE ENGINE (host fact): this run works directly in the remote workspace {folder} on the engine "
-            f"{name!r}; its tools run on that host and what you change there stays there.") + _path_map_note(path_map)
-    staged["instructions"] = f"{staged.get('instructions') or ''}{note}"
-    if staged.get("continueFrom"):  # as for a staged copy: this start's own inputs, for a resumed session
-        staged["prompt"] = f"{staged.get('prompt') or ''}{note}"
+    else:
+        append_remote_workspace_note(staged, note + _path_map_note(path_map))
+    for key_ in ("_host_inputs", "_prepared_copy", "_host_scratch"):
+        staged.pop(key_, None)
     staged["scope"] = {**scope, "root": folder}
     staged["scope"].pop("ephemeral", None)
     if execution:
@@ -718,6 +713,7 @@ def staged_request(gateway: Any, request: Dict[str, Any], *, idempotency_key: st
     workspace, that folder. The prompt and instructions keep their words; a path map is appended."""
     from ouroboros.config import CLAUDEXOR_EPHEMERAL_SCOPE_MIN_VERSION
     from ouroboros.gateways.claudexor import engine_at_least
+    from ouroboros.subagent_work_order import append_remote_workspace_note
 
     facts, name = gateway.tunnel, gateway.tunnel["connection"]
     workspace = str((gateway.engine_ref or {}).get("workspace") or "")
@@ -757,18 +753,24 @@ def staged_request(gateway: Any, request: Dict[str, Any], *, idempotency_key: st
     remote_source = work if inside in ("", ".") else posixpath.join(work, inside)
     aux = [str(path) for path in execution.get("auxiliaryWritableRoots") or [] if path]
     remote_aux = [posixpath.join(folder, "aux", str(index)) for index in range(len(aux))]
+    scratch = str(staged.pop("_host_scratch", "") or "")
+    scratch_map = [(scratch, posixpath.join(folder, "scratch"))] if scratch and scratch not in aux else []
+    mkdirs = [*remote_aux, *(remote for _, remote in scratch_map)]
     entries, input_map = _input_entries(staged, folder, [str(copy_root)], staged_files=set(files))
     staged.pop("_host_inputs", None)
+    path_map = [(str(copy_root), work), (str(local), remote_source), (source, remote_source),
+                *zip(aux, remote_aux), *scratch_map, *input_map]
+    append_remote_workspace_note(staged, remote_note(name, work, excluded) + _path_map_note(path_map))
     manifest = b"".join(path + b"\0" for path in sorted(rel.encode("utf-8", "surrogateescape") for rel in files))
     index = _expected_index(copy_root, files, git=top is not None and not selected_only)
     meta = _inputs_meta(entries)
     identity = _identity(b"work", manifest, index, inside.encode("utf-8", "surrogateescape"),
-                         json.dumps(remote_aux).encode("utf-8"), *(meta[key] for key in sorted(meta)))
+                         json.dumps(mkdirs).encode("utf-8"), *(meta[key] for key in sorted(meta)))
     baseline, seen = _marker_facts(_read_marker(facts, posixpath.join(folder, STAGED_MARKER),
                                                 f"Reading the staged copy on {name}"))
     created = not baseline
     if created:
-        baseline, seen = _marker_facts(_send(facts, _stage_script(folder, remote_aux, raw_index=selected_only), _tar_feed(
+        baseline, seen = _marker_facts(_send(facts, _stage_script(folder, mkdirs, raw_index=selected_only), _tar_feed(
             copy_root, files, [("manifest", manifest), ("index", index), *meta.items(),
                                ("identity", identity.encode())], members=entries), f"Staging the run copy on {name}"))
         if not baseline:
@@ -776,12 +778,6 @@ def staged_request(gateway: Any, request: Dict[str, Any], *, idempotency_key: st
                                "baseline; nothing was started.")
     if seen != identity:
         raise _changed(name, folder)
-    path_map = [(str(copy_root), work), (str(local), remote_source), (source, remote_source),
-                *zip(aux, remote_aux), *input_map]
-    note = remote_note(name, work, excluded) + _path_map_note(path_map)
-    staged["instructions"] = f"{staged.get('instructions') or ''}{note}"
-    if staged.get("continueFrom"):  # a resumed session may keep its first instructions: its prompt names THIS copy
-        staged["prompt"] = f"{staged.get('prompt') or ''}{note}"
     staged["scope"] = {**scope, "root": work, "ephemeral": True}
     if execution:
         staged["execution"] = {**execution, **({"workspaceRoot": remote_source} if "workspaceRoot" in execution else {}),
@@ -904,8 +900,8 @@ def mirror_result(entry: Any, ref: Mapping[str, Any], capture_dir: pathlib.Path,
     to capture; every other state keeps the capture owed (and so the host copy) with its ``retry`` class
     (``remote_returns.retry_for``). Every name that arrived whole and was not brought back verified waits as a debt,
     whichever step stopped, and so does what a stopped step never read whole (``remote_returns.stopped``); one that
-    waits only for room here holds the host copy, never the patch, and comes later (``room_owed``), except the run's
-    evidence, which keeps the capture owed (``no_room_here``) until it is in. ``patch_state``
+    waits only for room here holds the host copy, never the patch, and comes later (``remote_retirement.room_owed``),
+    except the run's evidence, which keeps the capture owed (``no_room_here``) until it is in. ``patch_state``
     says what became of the result patch and ``returned_here`` how many of the run's files came back here, so a patch
     not applied never reads as nothing returned."""
     from ouroboros import remote_returns as returns
@@ -927,8 +923,8 @@ def mirror_result(entry: Any, ref: Mapping[str, Any], capture_dir: pathlib.Path,
         return stop({"state": "refused", "code": exc.code, "note": str(exc)})
     if top is None:
         return stop({"state": "local_copy_not_git", "note": f"The local copy {local} is not a Git folder, so the "
-                     "host's result cannot be applied to it; it stays on the host. (A folder run is refused before it "
-                     "starts on a remote engine.)"})
+                     "host's result cannot be applied to it; it stays on the host. (A folder run that could apply its "
+                     "edits is refused before it starts on a remote engine.)"})
     event = getattr(entry, "request_event", None) or {}
     binding = ((event.get("request_shape") or {}).get("prepared_copy")
                or (event.get("request") or {}).get("_prepared_copy"))
@@ -1418,164 +1414,6 @@ def _retain_workspace_returns(drive: Any, entry: Any, client: Any, ref: Mapping[
     return out
 
 
-# --- retirement ---------------------------------------------------------------------------------------------
-
-def retire_staged(ref: Mapping[str, Any], key: str) -> bool:
-    """Remove one invocation's host folder (a staged copy, or a remote workspace run's ``inputs/`` and ``refs/``;
-    the declared workspace itself is the host owner's and never touched); False when unconfirmed. Only the folder
-    the recorded binding names (re-proven) is touched."""
-    from ouroboros.remote_engines import run_ssh
-    from ouroboros.runtime_limits import REMOTE_ENGINE_SSH_COMMAND_SEC
-
-    if not ref.get("remote_root"):
-        return True  # this connection stages nothing: no folder of ours exists there
-    try:
-        host = _bound_host(ref)
-        folder = run_folder(host["remote_root"], key)
-        run_ssh(host, f"rm -rf {shlex.quote(folder)}", timeout_sec=REMOTE_ENGINE_SSH_COMMAND_SEC,
-                what=f"Removing the staged copy on {host['connection']}")
-    except ClaudexorUnavailable:
-        log.warning("The staged copy %s on %s was not removed", key, ref.get("connection"), exc_info=True)
-        return False
-    return True
-
-
-def owns_remote_copy(row: Any) -> bool:
-    """Whether a custody row still holds a remote run's host folder (``REMOTE_COPY_RETIRED`` not yet written)."""
-    return ((getattr(row, "engine_ref", None) or {}).get("kind") == "remote" and bool(getattr(row, "run_id", ""))
-            and bool(getattr(row, "invocation_id", "")) and not getattr(row, "remote_copy_retired", False))
-
-
-def _row_hold(row: Any) -> str:
-    """What the run's own row says keeps its host folder; a superseded run's, until its result is captured here."""
-    from ouroboros.remote_returns import hold
-
-    return ("not_settled" if not row.settled else
-            "result_not_disposed" if row.snapshot_id and not row.patch_disposed else
-            "result_not_returned" if row.superseded_by and not row.patch_captured else
-            hold(str(getattr(row, "invocation_id", "") or "")))
-
-
-def copy_hold(drive_root: Any, row: Any, *, live_task_ids: Any = None, recoverable_handles: Any = ()) -> str:
-    """Why a remote run's host folder must stay (``""``: its retention has ended), from the run's own lifecycle."""
-    from ouroboros.delegate_continuation import still_continuable
-    from ouroboros.owner_keep import is_kept
-    from ouroboros.review_checking_prune import seat_capture_owed
-
-    try:
-        return _row_hold(row) or (
-            # a reviewer seat's work comes home through its own capture (``review_checking``), receipt first
-            "review_capture_owed" if seat_capture_owed(drive_root, row) else
-            "owner_keep" if is_kept(drive_root, row.task_id) else
-            "continuable" if still_continuable(drive_root, row, live_task_ids,
-                                               recoverable_handles=recoverable_handles) else "")
-    except Exception:  # an unreadable fact never authorizes a removal
-        return "unreadable"
-
-
-def room_owed(drive_root: Any, row: Any) -> bool:
-    """Whether files a captured run left on its host only for want of room here may come into its capture now
-    (``remote_returns.bring_waiting_home``): its host copy holds them, it settled and its capture was made, it is no
-    reviewer seat (whose outputs stay named in its own copy), no failed try pauses it, and this Mac has room for one
-    of them (``remote_returns.room_for_waiting``). Read here alone; an unreadable fact says no."""
-    from ouroboros import remote_returns as returns
-
-    try:
-        return bool(owns_remote_copy(row) and row.settled and row.patch_captured
-                    and not getattr(row, "review_owned", False)
-                    and _RETIRE_DUE.get(row.invocation_id, (0.0, 0.0))[0] <= time.monotonic()
-                    and returns.room_for_waiting(drive_root, row))
-    except Exception:  # an unreadable fact never opens the host
-        return False
-
-
-def copy_due(drive_root: Any, row: Any, **facts: Any) -> str:
-    """``copy_hold``, or ``retry_not_due`` while an unconfirmed removal pauses (the sweep then opens no engine)."""
-    paused = _RETIRE_DUE.get(row.invocation_id, (0.0, 0.0))[0] > time.monotonic()
-    return "retry_not_due" if paused else copy_hold(drive_root, row, **facts)
-
-
-def _recorded_hold(drive_root: Any, row: Any) -> str:
-    """The recorded facts re-read at the effect, under the run's disposition lock and the owner's Keep gate: the row
-    as custody holds it now, and no continuation claim pending on it (claims are written under the same lock)."""
-    from ouroboros import delegate_custody as custody
-    from ouroboros.delegate_custody_current import run as current_run
-
-    fresh = current_run(drive_root, row.run_id)
-    if fresh is None or not owns_remote_copy(fresh) or _row_hold(fresh):
-        return "custody_changed"
-    if any(str(item.get("continuation_of") or "") == row.run_id for item in custody.pending_invocations(drive_root)):
-        return "continuation_pending"
-    return ""
-
-
-def retire_settled_copies(drive_root: Any, rows: List[Any], *, live_task_ids: Any = None,
-                          recoverable_handles: Any = ()) -> List[Dict[str, Any]]:
-    """Retire the host folders of remote runs whose retention has ended (``copy_hold``: settled, its result disposed,
-    and captured here when a successor superseded it, not kept, not continuable). The decision is taken again at the
-    effect under the run's disposition lock (where a continuation claims it) and the owner's Keep gate. A removal that
-    is not confirmed writes nothing and is asked again only after a growing pause. The run's final fact snapshots stay
-    (``remote_engines.fact_mirror_root``: what its settlement recorded and later readers reopen); its live ones go.
-    First, files a captured run left on its host only for want of room here come into its capture once there is room
-    (``room_owed``, ``remote_returns.bring_waiting_home``); a try that does not bring them all pauses the same way."""
-    from ouroboros import delegate_custody as custody
-    from ouroboros import remote_returns as returns
-    from ouroboros.owner_keep import gate
-    from ouroboros.platform_layer import acquire_exclusive_file_lock, release_exclusive_file_lock
-
-    outcomes = []
-    for row in rows:
-        base = {"run_id": row.run_id, "task_id": row.task_id}
-        if room_owed(drive_root, row):
-            brought = returns.bring_waiting_home(drive_root, row)
-            outcomes.append({**base, "action": "remote_files_returned", **brought})
-            if brought["state"] != "returned" or brought["waiting"]:
-                step = min(max(_RETIRE_DUE.get(row.invocation_id, (0.0, 0.0))[1] * 2, _RETIRE_RETRY_SEC),
-                           _RETIRE_RETRY_MAX_SEC)
-                _RETIRE_DUE[row.invocation_id] = (time.monotonic() + step, step)
-        pause = _RETIRE_DUE.get(row.invocation_id, (0.0, 0.0))[1]
-        why = copy_due(drive_root, row, live_task_ids=live_task_ids, recoverable_handles=recoverable_handles)
-        if why:
-            outcomes.append({**base, "action": "remote_copy_kept", "reason": why})
-            continue
-        lock_path = custody.disposition_lock_path(drive_root, row)
-        try:
-            lock_path.parent.mkdir(parents=True, exist_ok=True)
-            held = acquire_exclusive_file_lock(lock_path, timeout_sec=1.0, owner_aware_stale=True)
-        except Exception:
-            held = None
-        if held is None:
-            outcomes.append({**base, "action": "remote_copy_kept", "reason": "disposition_busy"})
-            continue
-        try:
-            with gate(drive_root, row.task_id) as kept:
-                why = kept or _recorded_hold(drive_root, row)
-                if not why and not retire_staged(row.engine_ref, row.invocation_id):
-                    pause = min(max(pause * 2, _RETIRE_RETRY_SEC), _RETIRE_RETRY_MAX_SEC)
-                    _RETIRE_DUE[row.invocation_id] = (time.monotonic() + pause, pause)
-                    why = "removal_unconfirmed"
-                if not why:
-                    _RETIRE_DUE.pop(row.invocation_id, None)
-                    custody.emit(drive_root, custody.REMOTE_COPY_RETIRED, {
-                        **base, "invocation_id": row.invocation_id,
-                        "connection": str(row.engine_ref.get("connection") or "")})
-        finally:
-            release_exclusive_file_lock(lock_path, held)
-        if why:
-            outcomes.append({**base, "action": "remote_copy_kept", "reason": why})
-            continue
-        _drop_live_snapshots(row)
-        outcomes.append({**base, "action": "remote_copy_retired"})
-    return outcomes
-
-
-def _drop_live_snapshots(row: Any) -> None:
-    """A retired run's live fact snapshots (``RemoteEngineGateway.mirror_run_facts``); its final ones stay."""
-    from ouroboros.remote_engines import fact_mirror_root
-
-    shutil.rmtree(fact_mirror_root(row.engine_ref or {}, row.run_id) / "live", ignore_errors=True)
-
-
 def remove_unstarted_folder(facts: Mapping[str, Any], staged: Mapping[str, Any]) -> str:
     """After a refusal before the POST, or the engine's definite refusal of it (``start_run``), the host folder THIS
     call created for the start goes again (nothing can be running in it); a folder an earlier call made is left as it
@@ -1594,7 +1432,6 @@ def remove_unstarted_folder(facts: Mapping[str, Any], staged: Mapping[str, Any])
     return f" The copy staged for it at {record['folder']} was removed again."
 
 
-__all__ = ["INPUTS_MARKER", "RESULT_PATCH_NAME", "STAGED_MARKER", "copy_due", "copy_hold", "declared_workspace",
-           "mirror_result", "mirror_seat_result", "owns_remote_copy", "remote_note", "remote_workspace_block",
-           "remove_unstarted_folder", "retire_settled_copies", "retire_staged", "room_owed", "run_folder",
+__all__ = ["INPUTS_MARKER", "RESULT_PATCH_NAME", "STAGED_MARKER", "declared_workspace", "mirror_result",
+           "mirror_seat_result", "remote_note", "remote_workspace_block", "remove_unstarted_folder", "run_folder",
            "staged_request", "staged_result_unreturned"]

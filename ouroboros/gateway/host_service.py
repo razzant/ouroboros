@@ -15,7 +15,7 @@ import pathlib
 import threading
 import time
 from collections import defaultdict, deque
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 from typing import Any, Callable, Deque, Dict, Optional
 
 from starlette.applications import Starlette
@@ -29,7 +29,7 @@ from ouroboros.deployment_extensions import admission_refusal
 from ouroboros.event_bus import get_global_event_bus
 from ouroboros.config import WS_RELAY_BURST, WS_RELAY_REFILL_PER_SEC
 from ouroboros.gateway._helpers import run_sync_to_completion
-from ouroboros.server_control import dispatch_accepted_restart
+from ouroboros.server_control import dispatch_accepted_restart, pin_panic_root
 from ouroboros import chat_uploads
 from ouroboros.chat_uploads import store_upload
 from ouroboros.presence_delivery import (
@@ -206,8 +206,12 @@ class HostServiceContext:
         tool_schemas_getter: Optional[Callable[[], list[dict[str, Any]]]] = None,
         ws_broadcaster_getter: Optional[Callable[[], Callable[[dict], None]]] = None,
         presence_runner: Optional[Callable[..., Any]] = None,
+        managed_queue: bool = False,
     ):
         self.data_dir = pathlib.Path(data_dir)
+        with suppress(Exception):  # Panic's data folder, pinned before this door serves (#5015)
+            pin_panic_root(self.data_dir)
+        self.managed_queue = managed_queue
         self.bridge_getter = bridge_getter or self._default_bridge
         self.tool_schemas_getter = tool_schemas_getter or self._default_tool_schemas
         self.ws_broadcaster_getter = ws_broadcaster_getter or self._default_ws_broadcaster
@@ -524,13 +528,16 @@ async def _api_chat_inject(request: Request) -> JSONResponse:
         panic_text = str(payload.get("text") or payload.get("image_caption") or "")
         is_panic = panic_text.strip().lower().startswith("/panic")
         from ouroboros.panic_source import source_evidence
-        from ouroboros.server_control import request_panic
+        from ouroboros.server_control import PANIC_UNCONFIRMED, panic_input_confirmed, request_panic
         if is_panic and request_panic(
-            ctx.bridge_getter(), panic_text, source=f"skill:{skill_name}",
+            ctx.bridge_getter(), panic_text, source=f"skill:{skill_name}", data_dir=ctx.data_dir,
             user_id=int(payload.get("user_id") or 0), chat_id=int(payload.get("chat_id") or 0),
             evidence=source_evidence(request, "telegram" if skill_name == "telegram" else "host_service", skill_name=skill_name),
         ):
-            return JSONResponse({"ok": True, "status": "accepted"}, status_code=202)
+            if await panic_input_confirmed(data_dir=ctx.data_dir):  # 202 only once its stop is saved (#5015)
+                return JSONResponse({"ok": True, "status": "accepted"}, status_code=202)
+            # Its stop runs. Never code not_accepted: a skill resends only an attempt the host did not record.
+            return JSONResponse({"ok": False, "error": PANIC_UNCONFIRMED, "code": "panic_unconfirmed"}, status_code=503)
         if is_panic:
             return _json_error("Panic emergency owner unavailable or sender not authorized.", 503)
     except json.JSONDecodeError:
@@ -1492,6 +1499,7 @@ def create_host_service_app(
     tool_schemas_getter: Optional[Callable[[], list[dict[str, Any]]]] = None,
     ws_broadcaster_getter: Optional[Callable[[], Callable[[dict], None]]] = None,
     presence_runner: Optional[Callable[..., Any]] = None,
+    managed_queue: bool = False,
 ) -> Starlette:
     # host_notify imports this module's helpers; mounted here, imported lazily.
     from ouroboros.gateway.host_notify import _api_notify
@@ -1527,7 +1535,7 @@ def create_host_service_app(
     # The data root's one context: a linked Ouroboros's messages share it, also one that came before this service.
     app.state.host_service_context = host_service_context(
         data_dir, bridge_getter=bridge_getter, tool_schemas_getter=tool_schemas_getter,
-        ws_broadcaster_getter=ws_broadcaster_getter, presence_runner=presence_runner)
+        ws_broadcaster_getter=ws_broadcaster_getter, presence_runner=presence_runner, managed_queue=managed_queue)
     return app
 
 

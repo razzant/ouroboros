@@ -1,6 +1,6 @@
 # 1. High-Level Architecture
 
-This part gives me the shape of my body: how the launcher, server, web client, supervisor and agent core fit together, the gateway and CLI/headless boundaries, the devtools boundary, the runtime topology (desktop, systemd, Android, platform substrate) and where my data lives under the data root. Launcher recovery needs an importable shell (§2). The server admits, routes, observes and kills, doing work bounded by logical change; every focus of my mind runs in a custodied worker (§5 Conversation lane). The curated, hand-kept module directory is §1.1 (`docs/architecture/01-module-directory.md`).
+I map my launcher, server, client, supervisor and agent core across desktop, systemd, Android and the platform substrate. This chapter maps their topology, gateway, CLI/headless and devtools boundaries and data root. Launcher recovery needs an importable shell (§2). The server admits, routes, observes and kills with work bounded by logical change. Every focus runs in a custodied worker (§5 Conversation lane). Curated module directory: §1.1 (`docs/architecture/01-module-directory.md`).
 
 ### Code navigation
 
@@ -9,6 +9,8 @@ This part gives me the shape of my body: how the launcher, server, web client, s
 ### Devtools boundary
 
 `devtools/` stays outside runtime imports and package discovery; review applies and outputs stay external. Throwaway benchmarks stamp `.ouroboros_isolated_benchmark` in their data root to disable JSONL rotation (`supervisor/state.py`). Each devtool's README keeps its module map and methodology: `devtools/benchmarks/cybergym/` pauses dispatch on typed gates (`cybergym_dispatch.py`); `devtools/benchmarks/cowork_bench/` keeps scoring authority in its audit (`METHODOLOGY.md`); `devtools/benchmarks/osworld/` splits runners from their owner leaves; `devtools/macos_wkwebview/` is the optional system-WKWebView composer check. `devtools/e2e_live/` is the live E2E stand (DEVELOPMENT "Live E2E stand").
+
+The [PLE adapter](../../devtools/benchmarks/ple/README.md) runs the same server and native task tree in an evaluator container, with fresh trial state, one injected model route and task-side MCP tools. Its entry builder exports a pinned source snapshot; runtime code never imports the adapter.
 
 ### Gateway Boundary v1
 
@@ -34,7 +36,7 @@ Host sign-in startup is an owner opt-in (Host computer, §3) whose only authorit
 
 `launcher.py` owns PID lock, bootstrap, server, presentation, restart and cleanup outside the managed repo; `server.py` is the self-editable inner runtime (readiness wait has no clock, §2). Opt-in systemd passes `--launch-intent automatic` so Panic survives, with no restart policy: the launcher owns restarts and the crash fuse ([packaging/systemd/README.md](../../packaging/systemd/README.md)). Spawn custody: POSIX starts a new session/group; Windows creates the server suspended in a kill-on-close Job and refuses without Job custody (only the shared daemon requests breakaway). `data/state/server_process.json` pins birth/command identity: signals re-prove identity, an unmeasurable or unconfirmed predecessor keeps its record and blocks the next generation, and forced cleanup/`kill_worker_tree` spare the daemon subtree (§9).
 
-Every server entry (`server.main`, imported app lifespan) holds `<data>/state/server.lock` for life (`server_entrypoint.admit_data_root`), enforcing one server per data root regardless of repo, PID file or port (records and bindings stay evidence; pre-lock servers go undetected). Under the PID lock, each generation first runs `launcher_server_reaper.py` to reap this install's launcher-started strays on `/proc` hosts only (report-only elsewhere), never on panic or close.
+Every server entry (`server.main`, imported app lifespan) holds `<data>/state/server.lock` for life (`server_entrypoint.admit_data_root`), enforcing one server per data root regardless of repo, PID file or port (records and bindings stay evidence; pre-lock servers go undetected). Under the PID lock, each generation first runs `launcher_server_reaper.py` to reap this install's launcher-started strays on `/proc` hosts only (elsewhere it names the same-install candidates it cannot prove, kills none and stays silent when there are none; Windows does not sweep), never on panic or close.
 
 Durable custody (`process_custody.py`; §9): `spawn_supervised()` ledgers `task|session|daemon` in `process_ledger.jsonl`; the reaper kills dead-owner entries by strict `(pid, start_time, cmd_sha256)` or launch identity, never command class, so dev and packaged installs coexist (daemons stay; companions reap on uninstall or foreign generation; log-only default: `process_would_reap`). `start_parent_lifeline()` group-suicides Python entrypoints on spawner death; multiprocessing children await the parent sentinel. At start (`_orphaned_at_start`), `ppid` 1 is live for a multiprocessing child only as a direct `spawn`/`fork` child of PID 1 (ignoring env, so forkserver adoption stays orphaned), and for a plain subprocess only when `OUROBOROS_PARENT_PID` names it.
 
@@ -112,6 +114,7 @@ Default root (overrides: §7). This tree orients; `docs/PERSISTENCE.md` register
 │   │   ├── scheduled_tasks.json ← cron/one-shot, `kind:"notify"` (§5)
 │   │   ├── claudexor_rotation_provisioning.json
 │   │   ├── claudexor_route_health.json
+│   │   ├── route_health.json ← revision-bound API connection refusal episodes (§6)
 │   │   ├── subscription_census.json ← `.request` triggers read
 │   │   ├── subagent_last_delegation.json ← not dispatch authority
 │   │   ├── update_letter.json

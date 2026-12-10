@@ -12,10 +12,12 @@ from ouroboros.config import runtime_setting
 from ouroboros.model_wait import monotonic_now
 
 from dataclasses import asdict, replace
+from functools import partial
+import copy
 import logging
 import pathlib
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 log = logging.getLogger("review_substrate")
 
@@ -177,14 +179,8 @@ def build_review_usage_scope(
         or base_scope.drive_root
         or drive_root
     )
-    if base_scope.global_limit_usd is not None:
-        global_limit = base_scope.global_limit_usd
-    else:
-        try:
-            from ouroboros.settings_setup_contract import resolve_total_budget_usd
-            global_limit = resolve_total_budget_usd()
-        except Exception:
-            global_limit = None
+    # A caller's own cap passes through with its source and revision; none is copied from the settings, so a wave's
+    # every reservation resolves the live total budget (``usage_accounting._global_limit``), a raise included.
     if own_caps and (base_scope.root_limit_source or base_scope.root_limit_usd is not None):
         root_limit = base_scope.root_limit_usd
     elif not own_caps or continuing:
@@ -210,10 +206,9 @@ def build_review_usage_scope(
         review_skill=str(meta.get("review_skill") or base_scope.review_skill or ""),
         review_wave_id=review_wave_id,
         cache_wave=str(meta.get("review_wave_id") or base_scope.cache_wave or ""),
-        global_limit_usd=global_limit,
-        global_limit_source=(base_scope.global_limit_source if base_scope.global_limit_usd is not None
-                             else "settings_budget_resolver"),
-        global_limit_revision=(base_scope.global_limit_revision if base_scope.global_limit_usd is not None else None),
+        global_limit_usd=base_scope.global_limit_usd,
+        global_limit_source=base_scope.global_limit_source,
+        global_limit_revision=base_scope.global_limit_revision,
         root_limit_usd=root_limit,
         # A reviewer spends from its task's whole-work group, the original root's included.
         **({key: getattr(base_scope, key) for key in ("billing_group_id", "billing_group_limit_usd",
@@ -266,15 +261,11 @@ def admit_continuation_starts(
         return None
 
     def _gate(group: List[tuple]) -> Optional[Dict[str, Any]]:
+        # Only a session seat continues (``review_continuation``): it rides the subscription, counted as a session seat
+        # as every review wave counts one (``usage_admission.review_slot_wave_fields``), never priced as an API model.
         return review_wave_budget_gate(
-            ctx,
-            surface=str(group[0][1]["surface"]),
-            models=[model for _seat, _dec, model, _tokens, _chars in group],
-            prompt_chars=[chars for *_rest, chars in group],
-            max_completion_tokens=[int(tokens or 65536) for _seat, _dec, _model, tokens, _chars in group],
-            categories=[review_usage_category(str(dec["surface"])) for _seat, dec, *_rest in group],
-            slot_ids=[seat for seat, *_rest in group],
-            extra={"continuation": True},
+            ctx, surface=str(group[0][1]["surface"]), models=[], prompt_chars=[], session_slots=len(group),
+            extra={"continuation": True, "seats": [seat for seat, *_rest in group]},
         )
 
     by_payer: Dict[tuple, tuple] = {}
@@ -337,7 +328,8 @@ class ReviewCoordinator:
             )
         )
 
-    def run(self, request: ReviewRequest, slots: List[ReviewSlot]) -> ReviewRunResult:
+    def run(self, request: ReviewRequest, slots: List[ReviewSlot], *,
+            bind_pending_invocation: Callable[[str, str, str], None] | None = None) -> ReviewRunResult:
         from ouroboros.review_records import apply_review_model_override
         from ouroboros.model_wait import current_model_wait
 
@@ -357,7 +349,11 @@ class ReviewCoordinator:
 
         if not request.reconcile_only and not request.checking_source:
             from ouroboros.review_checking import wave_checking_source
-            request.checking_source = wave_checking_source(request.session_root, slots, data_root=self._custody_drive_root())
+            request.checking_source = wave_checking_source(
+                request.session_root, slots, data_root=self._custody_drive_root(),
+                plan_reading=request.surface == "plan_review")
+            if request.surface == "plan_review" and request.checking_source and request.policy.get("plan_attachment_sources"):
+                request.checking_source["plan_attachment_sources"] = request.policy["plan_attachment_sources"]
 
         base_scope = current_usage_scope() or UsageScope()
         usage_meta = (
@@ -379,7 +375,7 @@ class ReviewCoordinator:
             self.usage_ctx,
             drive_root=self.drive_root,
             task_id=task_id,
-            surface=request.surface,
+            surface=request.reporting_surface,
             continuing=bool(getattr(self.usage_ctx, "_review_receptive_continuation", False)),
             review_meta=review_meta,
             review_wave_id=resolve_review_wave(request, review_meta, base_scope.review_wave_id),
@@ -403,6 +399,9 @@ class ReviewCoordinator:
             # Timing and worker lifetime belong to review_custody. This inner
             # scope preserves the landed per-row Skill Review attribution on
             # delegated start, recovery and settlement rows.
+            if bind_pending_invocation is not None:
+                # The caller's callback belongs to this wave, not to the shared ToolContext.
+                checkpoint = partial(bind_pending_invocation, slot.slot_id, operation_id)
             with usage_scope(replace(review_usage_scope, review_slot_id=slot.slot_id)):
                 return self._run_slot(
                     request,
@@ -574,6 +573,7 @@ class ReviewCoordinator:
         executor.usage_observer = lambda usage: self._emit_usage(request, slot, usage, prompt_chars=executor.prompt_chars())
         executor._logical_deadline_monotonic = logical_deadline_monotonic
         executor._first_send_only = bool(getattr(self.usage_ctx, "_review_continuation_first_send_only", False))
+        executor._retry_cancelled = lambda: review_retry_cancelled(self.usage_ctx)  # the stop fence of any resend it makes itself
         # The physical session and the logical waiter must share this exact
         # mutable cell.  A fresh cell is normally empty, so ``state or {}``
         # would silently replace it and hide a just-started invocation from a
@@ -595,21 +595,27 @@ class ReviewCoordinator:
         response_ref: Dict[str, Any] = {}
         start = time.time()
         attempt_history = _ReviewAttemptHistory(incoming_capture=last_physical_attempt_capture())
+        prompt_write: Optional[Dict[str, Any]] = None
         try:
             # A collector must not replace the original immutable prompt with
             # today's reconstruction or a redacted projection of the raw request.
-            prompt_ref = read_call_payload(self._custody_drive_root(), task_id=request.task_id or "review",
-                                           call_id=f"{call_id}_prompt")[2] if exact_recovery else persist_call(
-                self._custody_drive_root(),
-                task_id=request.task_id or "review",
-                call_id=f"{call_id}_prompt",
-                call_type=f"{base_call_type}_prompt",
-                payload={"request": asdict(request), "slot": asdict(slot), **prompt_projection},
-                manifest={"surface": request.surface, "slot_id": slot.slot_id, "model": slot.model,
-                          "review_operation_binding": binding},
-            )
+            if exact_recovery:
+                prompt_ref = read_call_payload(self._custody_drive_root(), task_id=request.task_id or "review",
+                                               call_id=f"{call_id}_prompt")[2]
+            else:
+                prompt_write = {
+                    "call_type": f"{base_call_type}_prompt",
+                    "payload": {"request": asdict(request), "slot": asdict(slot), **prompt_projection},
+                    "manifest": {"surface": request.surface, "slot_id": slot.slot_id, "model": slot.model,
+                                 "review_operation_binding": binding},
+                }
+                prompt_ref = persist_call(self._custody_drive_root(), task_id=request.task_id or "review",
+                                          call_id=f"{call_id}_prompt", **prompt_write)
+                prompt_write = None
         except Exception:
             prompt_ref = {}
+            # Its first write failed: these exact pre-send words are saved before the outcome counts as saved.
+            prompt_write = copy.deepcopy(prompt_write) if prompt_write else None
         owner_deadline = str(getattr(request, "deadline_at", "") or "")
         from ouroboros.config import get_finalization_grace_sec
         from ouroboros.deadline_utils import owner_deadline_exhausted
@@ -718,6 +724,7 @@ class ReviewCoordinator:
             )
             finalize_review_actor(actor, operation_id=call_id)
             self._finalize_outcome(request, slot, actor)
+            self._save_held_prompt(request, slot, actor, prompt_write)
             actor.response_ref = self._persist_producer_outcome(
                 request, actor, call_id, base_call_type, {"message": msg, "usage": usage})
             return actor
@@ -757,6 +764,7 @@ class ReviewCoordinator:
             # A stopped session's whole output is retained evidence (``session_transcript``), never a verdict.
             partial = {key: value for key, value in (("session_transcript", getattr(exc, "review_partial_output", "")),
                        ("session_transcript_gap", getattr(exc, "review_partial_output_gap", ""))) if value}
+            self._save_held_prompt(request, slot, actor, prompt_write)
             actor.response_ref = self._persist_producer_outcome(
                 request, actor, call_id, base_call_type,
                 {"error_type": type(exc).__name__, "error": actor.error, **({"message": {"content": "", **partial}} if partial else {})})
@@ -773,9 +781,15 @@ class ReviewCoordinator:
         from ouroboros.review_seat_outcome import ensure_producer_prompt, publish_seat_execution
 
         complete = bool(actor.outcome and actor.response_ref)
+        held_prompt = getattr(actor, "_unsaved_prompt", None)
         self._finalize_outcome(request, slot, actor)
+        if producer and (not complete or held_prompt):
+            # A saved answer whose prompt is still unsaved is not settled: only the prompt is written
+            # (from its pre-send words); a failure here keeps the answer held, never sent again.
+            actor.prompt_ref = ensure_producer_prompt(self._custody_drive_root(), request, slot, actor,
+                                                      original=held_prompt, write=persist_call)
+            actor._unsaved_prompt = None
         if producer and not complete:
-            actor.prompt_ref = ensure_producer_prompt(self._custody_drive_root(), request, slot, actor)
             actor.response_ref = self._persist_producer_outcome(
                 request, actor, actor.operation_id, request.call_type or f"{request.surface}_review",
                 getattr(actor, "_producer_payload", {"message": {"content": actor.raw_text}, "error": actor.error}))
@@ -789,6 +803,20 @@ class ReviewCoordinator:
                 review_execution(request, slot, actor, self.usage_ctx, fallback_root=self._custody_drive_root())
             except Exception:
                 log.debug("review measurement unavailable", exc_info=True)
+
+    def _save_held_prompt(self, request, slot, actor, prompt_write):
+        """Retry a prompt whose first write failed, with its own pre-send words, before its outcome is written."""
+        if not prompt_write:
+            return
+        from ouroboros.review_seat_outcome import ensure_producer_prompt
+
+        actor._unsaved_prompt = prompt_write
+        try:
+            actor.prompt_ref = ensure_producer_prompt(self._custody_drive_root(), request, slot, actor,
+                                                      original=prompt_write, write=persist_call)
+            actor._unsaved_prompt = None
+        except Exception:
+            log.warning("Review %s prompt is still unsaved; its answer waits for it", actor.operation_id, exc_info=True)
 
     def _persist_producer_outcome(self, request, actor, call_id, call_type, payload):
         """Stamp the completed producer beside its existing full response body."""
@@ -849,12 +877,13 @@ def run_review_request(
     drive_root: pathlib.Path | None = None,
     llm: LLMClient | None = None,
     usage_ctx: Any = None,
+    bind_pending_invocation: Callable[[str, str, str], None] | None = None,
 ) -> ReviewRunResult:
     """Run ONE review wave on ``slots`` — the rows the caller took from the pool
     (``review_pool_slots`` / ``triad_delivery_slots``) or composed for its wave;
     the substrate never picks reviewers itself."""
     coordinator = ReviewCoordinator(llm=llm, drive_root=drive_root, usage_ctx=usage_ctx)
-    return coordinator.run(request, slots)
+    return coordinator.run(request, slots, bind_pending_invocation=bind_pending_invocation)
 
 
 # v7next F2.3a (D06): moved spans live in their owner leaves; re-exported

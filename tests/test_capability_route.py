@@ -337,11 +337,14 @@ def test_main_probe_does_not_resolve_again_after_metadata_returns(tmp_path, monk
 
 
 @pytest.mark.parametrize('model,settings,fields', [
-    # A compatible dispatch also reads its key's consent for a private server that names no program.
+    # A compatible dispatch also reads its key's consent for a private server that names no program, and how long an
+    # Ollama there keeps the model loaded.
     ('openai-compatible::fixture', {'OPENAI_BASE_URL': 'http://127.0.0.1:18080/v1', 'OPENAI_API_KEY': 'fixture'},
-        {'OPENAI_COMPATIBLE_BASE_URL', 'OPENAI_BASE_URL', 'OPENAI_API_KEY', 'OPENAI_COMPATIBLE_CONTINUE_UNCONFIRMED'}),
+        {'OPENAI_COMPATIBLE_BASE_URL', 'OPENAI_BASE_URL', 'OPENAI_API_KEY', 'OPENAI_COMPATIBLE_CONTINUE_UNCONFIRMED',
+         'OPENAI_COMPATIBLE_OLLAMA_KEEP_ALIVE'}),
     ('openai-compatible::fixture', {'OPENAI_COMPATIBLE_BASE_URL': 'http://127.0.0.1:18080/v1', 'OPENAI_COMPATIBLE_API_KEY': 'fixture'},
-        {'OPENAI_COMPATIBLE_BASE_URL', 'OPENAI_COMPATIBLE_API_KEY', 'OPENAI_COMPATIBLE_CONTINUE_UNCONFIRMED'}),
+        {'OPENAI_COMPATIBLE_BASE_URL', 'OPENAI_COMPATIBLE_API_KEY', 'OPENAI_COMPATIBLE_CONTINUE_UNCONFIRMED',
+         'OPENAI_COMPATIBLE_OLLAMA_KEEP_ALIVE'}),
     # Direct OpenAI dispatch reads its key and its connection's API (``OPENAI_API_SURFACE``: Chat or Responses body).
     ('openai::fixture', {'OPENAI_BASE_URL': 'http://127.0.0.1:18080/v1',
         'OPENAI_API_KEY': 'fixture'}, {'OPENAI_API_KEY', 'OPENAI_API_SURFACE'}),
@@ -400,9 +403,8 @@ def test_transport_scopes_and_client_caches_ignore_metadata_changes(monkeypatch,
     monkeypatch.setattr(config, 'runtime_settings', lambda: settings)
     target = llm_routing.resolve_target('openai::fixture', settings)
     client = LLMClient()
-    monkeypatch.setattr(client, '_new_remote_client', lambda target: object())
     monkeypatch.setattr(llm_routing, '_remote_http_client', lambda *a, **kw: (None, {}))
-    monkeypatch.setattr(net_transport, 'openai_client_class', lambda *a, **kw: lambda **kwargs: object())
+    monkeypatch.setattr(net_transport, 'new_openai_client', lambda *a, **kw: object())
     monkeypatch.setattr(net_transport, 'extra_ca_bundle', lambda: '')
 
     def identities(target):

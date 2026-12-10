@@ -125,14 +125,21 @@ def register_catalog(prefix: str, table: CatalogTable, note: str) -> None:
 
 def _core_catalogs() -> Dict[str, Tuple[Dict[str, str], str]]:
     from ouroboros import project_dialogue as pd
+    from ouroboros.consciousness_view import SWITCH_PREVIEW_COPY
     from ouroboros.host_notice import step_catalog
 
     return {
+        "consciousness.preview": (SWITCH_PREVIEW_COPY,
+                                  "Consciousness switch consequences; names are supplied as written; n is a count"),
         "notice.step": (step_catalog(), "the next step said after a System notice: a control or a place in the interface"),
         "task.headline": ({**pd.OUTCOME_PHASE_HEADLINE, "quiet": pd.QUIET_RUN_HEADLINE},
                           "the one-word status headline of a task card (Working, Done, Failed…)"),
-        "task.cause": (pd.TASK_CAUSE_PHRASES,
+        # The historical translation key names a registry read failure, not a generic unknown delivery.
+        "task.cause": ({**pd.TASK_CAUSE_PHRASES,
+                        "terminal_delivery_unknown": pd.TERMINAL_DELIVERY_REGISTRY_UNREADABLE},
                        "one sentence under a finished task explaining why its answer was or was not signed off"),
+        "task.delivery": ({"unconfirmed": pd.TASK_CAUSE_PHRASES["terminal_delivery_unknown"]},
+                          "delivery of a final answer is unconfirmed, with no established cause"),
         "question.status": (pd.QUESTION_STATUS,
                             "the status line of a question Ouroboros asked its human"),
         "routing.refusal": (pd.ROUTING_REFUSAL_CAUSES,
@@ -210,12 +217,11 @@ def _timeout_sec() -> float:
 
 
 def _usage_scope(drive_root: pathlib.Path):
-    from ouroboros.settings_setup_contract import resolve_total_budget_usd
+    """No copy of the total budget: each reservation resolves the live limit (``usage_accounting._global_limit``)."""
     from ouroboros.usage_accounting import UsageScope
 
     return UsageScope(drive_root=drive_root, task_id=SYSTEM_TASK_ID, root_task_id=SYSTEM_TASK_ID,
-                      category=USAGE_CATEGORY, source=USAGE_CATEGORY, non_task_operation=True,
-                      global_limit_usd=resolve_total_budget_usd())
+                      category=USAGE_CATEGORY, source=USAGE_CATEGORY, non_task_operation=True)
 
 
 def _finish_label(usage: Any, msg: Any) -> str:

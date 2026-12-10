@@ -591,20 +591,29 @@ console.log(JSON.stringify(JSON.parse(text).map(([row, late]) => [taskOutcomeSev
     return json.loads(checked.stdout)
 
 
-def test_a_late_current_outcome_reads_like_its_whole_row_in_the_host_and_the_browser():
+def test_a_late_current_outcome_reads_like_its_whole_row_in_the_host_and_the_browser(tmp_path):
     """The late projection keeps every fact a finished card's status and cause readers take (``current_outcome``):
     each record of the browser/host parity fixture reads alike whole and projected, through ``outcome_phase`` and
     ``_completion_verdict`` and through their twins ``taskOutcomeSeverity``, ``taskReasonDetail`` and the terminal
-    summary; an exhausted delivery keeps its saved-answer pointer."""
+    summary; a reread keeps the delivery reason and any saved-answer pointer."""
     import pathlib
+    from unittest.mock import patch
 
-    from ouroboros.late_review_marks import current_outcome
+    from ouroboros.late_review_marks import current_card_outcome, current_outcome
     from ouroboros.outcomes import _merge_objective_warning
     from ouroboros.project_dialogue import _completion_verdict, outcome_phase
+    from ouroboros.terminal_projection import completion_notice
 
     fixture = pathlib.Path(__file__).resolve().parents[1] / "web" / "tests" / "fixtures" / "outcome_phase_parity.json"
     records = [case["record"] for case in json.loads(fixture.read_text(encoding="utf-8"))["cases"]]
     pairs = [(record, current_outcome(record, record.get("terminal_delivery"))) for record in records]
+    quota = {"status": "failed", "reason_code": "final_message", "outcome_axes": {
+        "execution": {"status": "infra_failed", "reason_code": "resource_refusal_no_resend"}},
+        "model_execution": {"used_model": "prior-model", "source": "usable_solve_response", "resource_refusal": {
+            "transport_reason": "quota", "reason": "private diagnostic", "unstarted_request": {"attempt": 1, "round": 2}}}}
+    card = current_outcome(quota)
+    assert card["card_quota_refusal"] is True and "model_execution" not in card and card["reason_code"] == "final_message"
+    pairs.append((quota, card))
     for whole, projected in pairs:
         assert (outcome_phase(projected, {}), _completion_verdict(projected, {})) == (
             outcome_phase(whole, {}), _completion_verdict(whole, {}))
@@ -616,7 +625,24 @@ def test_a_late_current_outcome_reads_like_its_whole_row_in_the_host_and_the_bro
               "terminal_delivery": {"state": "exhausted", "preserved_path": "/saved/answer.md"}}
     pairs.append((ending, current_outcome(stored, {"state": "exhausted", "delivery_id": "d1",
                                                    "preserved_path": "/saved/answer.md"})))
-    views = _js_views([[row, None] for pair in pairs for row in pair])
+    sample = {**stored, "task_id": "delivery-parity", "chat_id": 1}
+    with patch("supervisor.terminal_delivery.lineage_chat_id", side_effect=ValueError("room unavailable")) as lookup:
+        unknown = current_card_outcome(tmp_path, sample, {"state": "unknown"})
+    lookup.assert_called_once()
+    registry = tmp_path / "state" / "terminal_deliveries.json"
+    registry.parent.mkdir(exist_ok=True)
+    registry.write_text('{"pending": []}', encoding="utf-8")  # invalid registry shape
+    cases = [
+        (unknown, "Delivery of this final answer is unconfirmed. The result is in task details."),
+        (current_card_outcome(tmp_path, sample),
+         "Delivery of the final answer could not be confirmed because the delivery registry could not be read. "
+         "The result is in task details."),
+    ]
+    views = _js_views([[row, None] for row, _ in cases] + [[row, None] for pair in pairs for row in pair])
+    probe_views, views = views[:len(cases)], views[len(cases):]
+    for (card, expected), (phase, detail, _) in zip(cases, probe_views, strict=True):
+        notice = completion_notice(card)
+        assert (notice["phase"], notice["detail"]) == (phase, detail) == ("warn", expected)
     assert views[0::2] == views[1::2] and len(views) == 2 * len(pairs) > 300
     assert views[-1][:2] == ["warn", views[-1][1]] and "/saved/answer.md" in views[-1][1]
 
@@ -807,6 +833,113 @@ def test_a_failed_publication_stays_owed_and_one_replay_after_restart_places_it_
     assert _late_marks(tmp_path) == [], "a replay never resurrects a released mark"
 
 
+# --- K04 late: who can no longer collect a held wave, and publications no mark holds yet -------------------------
+
+def _held_world(tmp_path, monkeypatch, task_id, *, pid=2_000_000_001, tool="commit_reviewed", state="dead"):
+    """A paid commit wave with no panel record, held by its reserving process, of ``task_id``; that process reads
+    ``state`` and every seat answered."""
+    from ouroboros import review_operation, review_pause
+    from ouroboros.review_state import update_state
+    from tests.test_unwaited_review_settlement import _commit_world, _saved, _seat
+
+    world = _commit_world(tmp_path, monkeypatch)
+
+    def own(current):
+        row = current.attempts[-1]
+        row.task_id, row.tool_name, row.review_record_id = task_id, tool, ""
+        row.review_owner_pid, row.review_owner_session_id = pid, "earlier-server" if pid else ""
+    update_state(world.data, own)
+    monkeypatch.setattr(review_operation, "controller_state", lambda identity, **_kw: state)
+    monkeypatch.setattr(review_pause, "_left_seats", lambda _record, **_: (_saved(world), [_seat("s1"), _seat("s2")], ""))
+    world.held = lambda: _saved(world).late_result_pending or _saved(world).status == "reviewing"
+    return world
+
+
+@pytest.mark.parametrize("owner", ["alive", "unknown", "no_pid", "dead"])
+def test_a_pseudo_owners_wave_is_judged_by_its_owner_process_alone_and_its_unplaced_mark_stays_owed(
+        tmp_path, monkeypatch, owner):
+    """The Skills API buys under a literal task id whose row reads ``failed``: that row proves nothing. Only its owner
+    process gone frees the wave; its room is not proven, so the publication stays owed as a frozen row (never placed
+    in another room, not rewritten by a later pass) while the attempt closes as infrastructure."""
+    from ouroboros.late_review_marks import replay_owed_late_reviews
+    from ouroboros.task_results import write_task_result
+    from tests.test_unwaited_review_settlement import _saved
+
+    world = _held_world(tmp_path, monkeypatch, "api_skill_review", tool="review_skill",
+                        pid=0 if owner == "no_pid" else 2_000_000_001, state="alive" if owner == "no_pid" else owner)
+    write_task_result(world.data, "api_skill_review", "failed")
+    report = replay_owed_late_reviews(world.data)
+    if owner != "dead":
+        assert report["waiting"] == report["settled"] == 0 and world.held() and _owed_rows(world.data) == {}
+        return
+    assert report == {"settled": 0, "waiting": 1, "retired": 0, "failed": 0} and not world.held()
+    assert _saved(world).phase == "infra" and "its publication stays owed" in _saved(world).block_details
+    assert "in room" not in _saved(world).block_details, "a mark is said to be in a room only once it was placed"
+    [(mark_id, row)] = _owed_rows(world.data).items()
+    assert row["status"] == "not_activated" and "the process that bought it ended" in row["record"]["lines"][0]
+    assert "finishes requested setup" not in row["record"]["lines"][0], "the job that would have died with its process"
+    assert _late_marks(world.data) == [] and mark_id in _saved(world).block_details
+    with monkeypatch.context() as writes:
+        writes.setattr("ouroboros.late_review_marks._owed", lambda *_a, **_k: pytest.fail("an unchanged row was rewritten"))
+        assert replay_owed_late_reviews(world.data)["waiting"] == 1
+    assert list(_owed_rows(world.data)) == [mark_id]
+
+
+@pytest.mark.parametrize("owner", ["unknown", "dead"])
+def test_a_wave_with_no_task_row_waits_until_the_process_that_bought_it_is_gone(tmp_path, monkeypatch, owner):
+    from ouroboros.late_review_marks import replay_owed_late_reviews
+
+    world = _held_world(tmp_path, monkeypatch, "no-task-row", state=owner)
+    replay_owed_late_reviews(world.data)
+    assert world.held() is (owner == "unknown")
+    rows = _owed_rows(world.data)
+    assert (rows == {}) is (owner == "unknown")
+    if owner == "dead":
+        [row] = rows.values()
+        assert "the process that bought it ended and no task holds it" in row["record"]["lines"][0]
+        assert "none can be formed from these answers now; a new review is a new purchase" in row["record"]["lines"][0]
+
+
+def test_a_publication_waiting_for_memory_is_placed_once_memory_is_activated(tmp_path, monkeypatch, caplog):
+    """Kept owed as its frozen row, warned once when that row is written and not on the passes that find it unchanged,
+    then placed once memory is activated."""
+    import logging
+
+    from ouroboros.late_review_marks import replay_owed_late_reviews
+
+    shared.world(tmp_path)
+    seed_result(tmp_path, "main1", {"status": "completed", "chat_id": 1})
+    record = _record(tmp_path, "main1", 1, "WAITING-FOR-MEMORY")
+
+    def warned():
+        return sum("kept no mark in view" in entry.getMessage() for entry in caplog.records)
+    with monkeypatch.context() as inactive, caplog.at_level(logging.WARNING, logger="ouroboros.late_review_marks"):
+        inactive.setattr(ChronicleStore, "ensure_activated", lambda self: {"kind": "import_failed", "reason": "x"})
+        first = publish_late_review(tmp_path, record)
+        assert first.status == "memory_not_activated" and warned() == 1
+        assert _owed_rows(tmp_path)[first.mark_id]["status"] == "memory_not_activated"
+        assert replay_owed_late_reviews(tmp_path)["waiting"] == 1 and list(_owed_rows(tmp_path)) == [first.mark_id]
+        assert replay_owed_late_reviews(tmp_path)["waiting"] == 1 and warned() == 1
+    assert replay_owed_late_reviews(tmp_path)["settled"] == 1 and _owed_rows(tmp_path) == {}
+    assert [mark["id"] for mark in _late_marks(tmp_path)] == [first.mark_id]
+
+
+def test_a_mark_id_held_by_another_kind_of_mark_deletes_no_owed_row(tmp_path, monkeypatch):
+    from ouroboros import late_review_marks as late
+
+    shared.world(tmp_path)
+    seed_result(tmp_path, "main1", {"status": "completed", "chat_id": 1})
+    record = _record(tmp_path, "main1", 1, "COLLIDING")
+    mark_id = late_review_mark_id(record["surface"], "main1", record["publication_id"])
+    assert late.owe_after_end(tmp_path, mark_id, {"left_review": {"task_id": "main1", "surface": "change"}})
+    foreign = {"id": mark_id, "kind": "mark", "room_id": "1", "author": {"kind": "mind"}}
+    monkeypatch.setattr(ChronicleStore, "get", lambda self, wanted: foreign if wanted == mark_id else None)
+    assert late.replay_settled_late_review(tmp_path, mark_id).status == "conflict"
+    monkeypatch.setattr(late, "_publish", lambda root, wanted, facts: late.LateReviewMark("conflict", wanted, "1"))
+    assert publish_late_review(tmp_path, record).status == "conflict"
+    assert list(_owed_rows(tmp_path)) == [mark_id], "the colliding wave keeps its only durable address"
+
+
 # --- real publisher: a plan council reply that settles after its task ended (the planning organ) ---------
 
 from ouroboros import plan_record  # noqa: E402
@@ -831,6 +964,7 @@ class _Council:
 
     def __init__(self, replies):
         self.replies, self.calls = dict(replies), []
+        self.workers = []
         self.gates = {model: threading.Event() for model in replies}
 
     def __call__(self):  # LLMClient()
@@ -839,6 +973,7 @@ class _Council:
     def chat(self, **kwargs):
         model = kwargs["model"]
         self.calls.append(model)
+        self.workers.append(threading.current_thread())
         assert self.gates[model].wait(30), f"{model} was never released"
         return {"content": self.replies[model]}, {"prompt_tokens": 10, "completion_tokens": 5, "cost": 0.01,
                                                   "resolved_model": model}
@@ -851,7 +986,7 @@ class _Council:
 @pytest.fixture
 def council(harness, monkeypatch):  # noqa: F811
     """An ask to the whole council (s1/m-a, s2/m-b, s3/m-c) still pending at the dispatch barrier."""
-    from ouroboros import review_custody
+    from ouroboros import review_substrate, review_wave
 
     rooms = shared.projects(harness.drive)  # Main and two Projects: the room a mark lands in is a proven one
     replies = {"m/a": _reply("The rollback path is missing.", objections=[("o1", "Add the rollback step.")]),
@@ -860,21 +995,35 @@ def council(harness, monkeypatch):  # noqa: F811
     monkeypatch.setattr("ouroboros.tools.plan_review_runtime.LLMClient", transport)
     ctx = harness.make_ctx()
     workers = []
-    make_thread = review_custody.threading.Thread
+    run_request = review_substrate.run_review_request
 
-    def owned_worker(*args, **kwargs):
-        worker = make_thread(*args, **kwargs)
-        workers.append(worker)
-        return worker
+    def capture_dispatch(request, **kwargs):
+        if kwargs.get("llm") is not transport or kwargs.get("usage_ctx") is not ctx:
+            return run_request(request, **kwargs)
+        launcher = threading.current_thread()
+        thread_api = review_wave.threading
+
+        def owned_worker(*args, **thread_kwargs):
+            worker = thread_api.Thread(*args, **thread_kwargs)
+            if threading.current_thread() is launcher:
+                workers.append(worker)
+            return worker
+
+        # Observe the real launcher in the executor, before any producer can write its prompt.
+        with monkeypatch.context() as launch:
+            launch.setattr(review_wave, "threading", SimpleNamespace(**{**vars(thread_api), "Thread": owned_worker}))
+            return run_request(request, **kwargs)
 
     try:
-        # Capture this dispatch's real workers, not other tests' threads or a pending-seat projection.
         with monkeypatch.context() as dispatch:
-            dispatch.setattr(review_custody, "threading", SimpleNamespace(Thread=owned_worker))
+            dispatch.setattr(review_substrate, "run_review_request", capture_dispatch)
             _write(ctx, ask="council")
+        # A pending row alone does not prove that its producer reached the transport.
+        _until(lambda: len(transport.workers) >= len(replies))
         record = plan_record_now(harness)
         assert [p["status"] for p in record["asks"][0]["participants"]] == ["pending"] * 3, record["asks"][0]
-        assert len(workers) == len(replies) and all(worker.ident is not None for worker in workers)
+        assert sorted(transport.calls) == sorted(replies) and len(set(transport.workers)) == len(replies)
+        assert len(workers) == len(replies) and set(workers) == set(transport.workers)
         yield SimpleNamespace(h=harness, ctx=ctx, transport=transport, rooms=rooms)
     finally:
         # A reply in the plan record can precede the worker's final publication and bookkeeping.

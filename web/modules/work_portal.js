@@ -18,20 +18,21 @@
  * the predecessor's own record (its admitted link) is read again when the owner presses Continue on a
  * card here, or when the census lists a new root that may be its successor. A successor whose frames
  * reach this chat (a room, Main's own work) then joins its card (task_episodes.js); Main sees none of a
- * portal's successor's frames, so that successor's census row is its whole present there.
+ * portal's successor's ordinary frames, so that successor's census row is its live present there.
  */
 import { apiClient, fetchTaskDetailStrict } from './api_client.js';
 import { tr } from './i18n.js';
 import { showToast } from './toast.js';
-import { isTerminalTaskDetail, normalizeLogTs, taskPresentation } from './log_events.js';
+import { isTerminalTaskDetail, lateOutcomeIsCurrent, normalizeLogTs, taskPresentation } from './log_events.js';
 import { censusTaskFacts, liveCardLabel, syncParkedPhase } from './task_phase_chip.js';
 import { boundActivityPreview, refitCollapsedActivity, renderCollapsedActivity, taskCostProjection } from './chat_activity.js';
 import { DURABLE_RECEIPTS, receiptNotice } from './project_handoff.js';
 import { nameProjectReference, projectReference } from './project_reference.js';
-import { admittedSuccessor } from './task_episodes.js';
-import { noteOrigin } from './task_origin.js';
+import { admittedSuccessor, durableStart, roomEpisodeAttempt, workerStart } from './task_episodes.js';
+import { isCardConvertible, noteOrigin, syncBackgroundFoldable } from './task_origin.js';
 import { continueControlSuccessor, READ_EPOCH } from './task_continue.js';
-import { attemptOf, closingLine, observePortalOutcome, readCardDetail } from './settled_card.js';
+import { acceptLiveFrame, attemptOf, closingLine, observePortalOutcome, readCardDetail } from './settled_card.js';
+import { deliveredAnswerCause, taskReasonPhrase } from './task_reason_words.js';
 import { applyPortalWorkView, noteControlQueue } from './work_status.js';
 
 const key = (value) => String(value || '').trim();
@@ -123,8 +124,8 @@ export function reconcilePortalNotes(feed, scope = feed) {
  * `append(row, text, opts)` draws an ordinary Project row, `remember(key)` keeps a history key, `actionsOf(record)`
  * is the card's own action row.
  */
-export function createWorkPortals({ isMain, feed, records, card, onDomWrite, isConnected = () => true, onConverted = () => {},
-    append, remember = () => {}, actionsOf }) {
+export function createWorkPortals({ isMain, chatId = MAIN_CHAT_ID, feed, records, card, onDomWrite, isConnected = () => true, onConverted = () => {},
+    append, remember = () => {}, actionsOf, predecessorOf = () => undefined }) {
     const census = new Map();
     let censusComplete = false;
     let projectedEpisodes = null;
@@ -133,8 +134,10 @@ export function createWorkPortals({ isMain, feed, records, card, onDomWrite, isC
     const projects = new Map();
     // History reads newest pages first: a final can arrive before the older row that binds its card.
     const completions = new Map();
-    // An admitted successor of a portal's work -> that portal's record, until the successor's card is here.
+    // Main portals waiting for their admitted successor to appear. In a Project the episode chain knows the edge.
     const follows = new Map();
+    // One addressed worker start per admitted Project successor, independent of the next census and both cards' DOM.
+    const roomStarts = new Map();
     // Followed successors whose own record is being read (one read at a time each).
     const hydrating = new Set();
     // `predecessor|root` pairs whose record already said whether that root is its Continue.
@@ -214,6 +217,73 @@ export function createWorkPortals({ isMain, feed, records, card, onDomWrite, isC
         return renderCollapsedActivity(record, line);
     }
 
+    // A record read after a receipt holds that receipt's own delivered answer: its attempt, binding and send.
+    const holdsReceipt = (detail, data, recovery) => {
+        const held = detail?.finalization_recovery;
+        return detail?.task_id === data.task_id && attemptOf(detail) === data.task_attempt
+            && Boolean(deliveredAnswerCause(detail, detail.reason_code))
+            && held?.delivery_bound === true && held.attempt === data.task_attempt && held.chat_id === recovery.chat_id
+            && held.delivery_id === recovery.delivery_id;
+    };
+
+    // The owner socket already carries the addressed room's revision. Only the outcome of the exact
+    // mounted portal crosses this presentation boundary; no Project timeline, words or delivery details do.
+    // A portal that cannot place the receipt on the attempt it shows reads its own record after the receipt.
+    // Matching delivery proves that attempt directly, even if a census repaint barred the read from painting
+    // ordinary detail. A later attempt, another address, a newer answered read or a newer ending still wins.
+    function reflectRecoveredOutcome({ chat_id: room, data }) {
+        const record = records.get(data.task_id), outcome = data.current_outcome, recovery = outcome?.finalization_recovery;
+        if (!isMain || data._historical || data.parent_task_id || !isPortal(record)
+                || !record.root.isConnected || !Number.isSafeInteger(room) || room !== data.chat_id
+                || outcome?.outcome_phase !== 'done' || outcome.task_id !== data.task_id
+                || !Number.isSafeInteger(data.task_attempt) || outcome.task_attempt !== data.task_attempt
+                || outcome.status !== 'failed' || recovery?.delivery_bound !== true || recovery.attempt !== data.task_attempt
+                || !Number.isSafeInteger(recovery.chat_id) || recovery.chat_id <= 0) return false;
+        const cause = deliveredAnswerCause(outcome, outcome.reason_code);
+        if (!cause) return false;
+        const project = record.root.dataset.projectId, attempt = data.task_attempt;
+        const known = () => Math.max(record.cardAttempt ?? -1, presentSources(record).attempt ?? -1);
+        const stillCurrent = () => {
+            const binding = bindings[record.groupId];
+            return records.get(data.task_id) === record && record.root.isConnected && record.root.dataset.projectId === project
+                && currentRoom(record) === room && (binding?.origin_bound || !binding?.project_id || binding.project_id === project)
+                && known() <= attempt;
+        };
+        if (!stillCurrent()) return false;
+        const current = { task_id: outcome.task_id, task_attempt: attempt, revision: outcome.revision,
+            status: outcome.status, outcome_phase: outcome.outcome_phase };
+        const frame = { type: data.type, task_id: data.task_id, task_attempt: attempt,
+            outcome_final: true, current_outcome: current };
+        const paint = (confirmedAttempt) => onDomWrite(() => {
+            if (!stillCurrent() || !lateOutcomeIsCurrent(record, frame, confirmedAttempt)
+                    || !acceptLiveFrame(frame, false, () => record)) return false;
+            record.portalProof = { epoch: record.readEpoch ?? 0, ended: true };
+            observePortalOutcome(record, current, current.outcome_phase, current);
+            record.collapsedActivity = boundActivityPreview(taskReasonPhrase(cause));
+            record.collapsedActivityLead = '';
+            record.causeHeld = true;
+            const ended = card.finish(record.groupId, current.outcome_phase);  // an open card's closing line follows its end
+            return dropLine(record) || ended;
+        });
+        if (!record.finished && (record.cardAttempt ?? known()) !== attempt) {
+            return onDomWrite(() => {
+                const barrier = record.readEpoch ?? 0;
+                record.portalProof = { ...record.portalProof, epoch: barrier };
+                card.missing(record.groupId);  // join its ordinary GET, but commit the matched receipt independently
+                const confirmReceiptRead = (again) => readCardDetail(record, { after: barrier }).then((detail) => {
+                    if (!stillCurrent()) return;
+                    // A superseding read may already have answered; keep the existing one-read retry, never a poll.
+                    if (detail === undefined && again) return confirmReceiptRead(false);
+                    const epoch = detail?.[READ_EPOCH];
+                    if (epoch > barrier && epoch === record.answeredEpoch && holdsReceipt(detail, data, recovery)) paint(attempt);
+                }, () => {});
+                void confirmReceiptRead(true);
+                return false;
+            });
+        }
+        return paint();
+    }
+
     // A portal's title is renamed by its naming owner (task_episodes.js `renamed`), and any other writer is met at the
     // next census: the Project reference names itself again, `Project` beside the same words.
     function relabel(record) {
@@ -266,10 +336,8 @@ export function createWorkPortals({ isMain, feed, records, card, onDomWrite, isC
             changed = card.meta(record) || changed;
             return Boolean(card.controls(record) || changed);
         }
-        // Only a managed task's row a worker holds dates its start (worker_assignment._bind_running); any other row's
-        // started_at may be when it was queued (gateway/state.py), so the card keeps its first row's time instead.
-        const startedSec = row.kind === 'managed_task' && row.carrier === 'worker' ? Number(row.started_at) : 0;
-        record.startedAt = Number.isFinite(startedSec) && startedSec > 0 ? startedSec * 1000 : 0;
+        // Only a worker's row dates its start (`workerStart`); else the card keeps its first row's time.
+        record.startedAt = Date.parse(workerStart(row)) || 0;
         // Its census row also says which place called the work (task_origin.js): a portal has no frame to say it.
         changed = noteOrigin(record, row) || changed;
         const now = portalPresent(row);
@@ -297,7 +365,7 @@ export function createWorkPortals({ isMain, feed, records, card, onDomWrite, isC
             completions.set(id, row);
             while (completions.size > 200) completions.delete(completions.keys().next().value);
             // A final of a work Main holds no card for may be a portal's Continue that ended unseen.
-            if (!record?.root?.isConnected) askAbout(id, key(row.project_id));
+            if (!record?.root?.isConnected) askAll(askAbout(id, key(row.project_id)));
             return false;
         }
         completions.delete(id);
@@ -342,9 +410,9 @@ export function createWorkPortals({ isMain, feed, records, card, onDomWrite, isC
         follows.delete(successorId);
         const record = card.get(successorId);
         if (!record || record.isSubagent) return false;
-        // A queued row may not know its start (0): stamping that would pin the card above the whole feed.
-        const startedSec = Number(row.started_at);
-        if (startedSec > 0) card.reanchor(record, startedSec * 1000);
+        // A queued row's time is its queue time, or 0, which would pin the card above the whole feed: only a start places it.
+        const started = workerStart(row);
+        if (started) card.reanchor(record, started);
         const changed = bind(record, { id: projectId, name: key(row.project_name) });
         card.show(record);
         return Boolean(changed || record.root.isConnected);
@@ -371,68 +439,121 @@ export function createWorkPortals({ isMain, feed, records, card, onDomWrite, isC
         follows.delete(successorId);
         const record = projectId ? card.get(successorId) : null;
         if (!record || record.isSubagent) return false;
-        const startedAt = Date.parse(String(detail.terminal_time?.attempt?.started_at || ''));
-        if (Number.isFinite(startedAt)) card.reanchor(record, startedAt);
+        const started = durableStart(detail.terminal_time?.attempt?.started_at);
+        if (started) card.reanchor(record, started);
         let changed = bind(record, { id: projectId, name: key(detail.project_name) });
         if (!record.finished && isTerminalTaskDetail(detail)) changed = card.summary({ ...detail, task_id: successorId }) || changed;
         card.show(record);
         return Boolean(changed || record.root.isConnected);
     }
 
-    /** The episode chain's hand-off: a portal's admitted successor, which runs where Main sees no frame of it. */
+    /** The episode chain's hand-off: a portal's admitted successor, which runs where Main sees no frame of it; in a room,
+     *  any card's successor, whose frames reach it (`adoptHere`). */
     function follow(successorId, predecessor) {
         const id = key(successorId);
-        if (!isMain || !id || !isPortal(predecessor)) return false;
+        if (!id || !predecessor) return false;
+        if (isMain !== isPortal(predecessor)) return false;
+        if (!isMain) return Boolean(onDomWrite(() => adoptHere(id, predecessor.groupId)));
         follows.set(id, predecessor);
         const adopted = Boolean(onDomWrite(() => adopt(id)));
         if (!adopted) hydrate(id);
         return adopted;
     }
 
-    // Read a settled card's own record once for one root that may be its Continue; the card's normal detail path
-    // (`card.note`) then folds an admitted link. An absent record is an answer; a failed read, or a claim on this
-    // root still bound, asks again.
-    function ask(record, rootId) {
-        const pair = `${record?.groupId}|${rootId}`;
-        if (!record || !rootId || asked.has(pair)) return;
-        asked.add(pair);
-        void readCardDetail(record, { fresh: true }).then((detail) => {
-            if (detail?.continued_by?.successor_task_id === rootId && !admittedSuccessor(detail)) asked.delete(pair);
-            if (detail && record.root?.isConnected) onDomWrite(() => card.note(record, detail));
-        }, () => asked.delete(pair));
+    // The census can prove a start without owning a card. Only draw a new card while its predecessor is held.
+    function adoptHere(id, predecessorId) {
+        const row = census.get(id), held = records.get(id);
+        if (held?.isSubagent) return false;
+        const started = roomStart(row);
+        if (started) {
+            const attempt = attemptOf(row) ?? 1, prior = roomStarts.get(id);
+            if (attempt < roomEpisodeAttempt(held, prior)) return false;
+            if (attempt !== prior?.attempt) {
+                roomStarts.delete(id); // a newer observation earns the newest slot in the bounded room cache
+                roomStarts.set(id, { started, attempt });
+                while (roomStarts.size > 200) roomStarts.delete(roomStarts.keys().next().value);
+            } else if (held?.root.isConnected) return false;
+        }
+        if (!held && !records.has(predecessorId)) return false;
+        if (!started) {
+            if (!held?.root?.dataset.ts || held.root.isConnected) return false;
+            card.show(held);
+            return Boolean(held.root.isConnected);
+        }
+        const record = held || card.get(id);
+        const { ts, tsTail } = record.root.dataset, mounted = record.root.isConnected;
+        if (!held) card.restore(record, row.project_admission_hold);
+        card.show(record);
+        return mounted ? ts !== record.root.dataset.ts || tsTail !== record.root.dataset.tsTail
+            : Boolean(card.controls(record) || record.root.isConnected);
     }
+
+    function roomStart(row) { return !row?.parent_task_id && row?.chat_id === chatId ? workerStart(row) : ''; }
+
+    // Reading does not retire evidence or the admitted link. The timing owner selects the attempt and its start together.
+    const observedRoomAttempt = (record) => roomStarts.get(record.groupId);
+
+    // Read a settled card's own record once for the roots that may be its Continue, all those one census names in one
+    // read; the card's normal detail path (`card.note`) then folds an admitted link. An absent record is an answer; a
+    // failed read, or a claim on a root still bound, asks again.
+    function ask(record, roots, confirmedPress = false) {
+        const pair = (rootId) => `${record.groupId}|${rootId}`;
+        const asking = record ? roots.filter((rootId) => rootId && (confirmedPress || !asked.has(pair(rootId)))) : [];
+        if (!asking.length) return;
+        for (const rootId of asking) asked.add(pair(rootId));
+        void readCardDetail(record, { fresh: true }).then((detail) => {
+            const claimed = detail?.continued_by?.successor_task_id;
+            if (asking.includes(claimed) && !admittedSuccessor(detail)) asked.delete(pair(claimed));
+            if (detail && record.root?.isConnected) onDomWrite(() => card.note(record, detail));
+        }, () => asking.forEach((rootId) => asked.delete(pair(rootId))));
+    }
+    const askAll = (wanted) => wanted.forEach((roots, record) => ask(record, roots));
 
     // The owner's own press on a card here (task_continue.js) names its successor at once: read the record now, so
     // the successor joins the same card when its first frame lands, not at the next census.
     feed?.addEventListener?.('ouro:task-continued', (event) => {
         const record = records.get(key(event?.detail?.taskId));
-        if (record?.root?.isConnected) ask(record, key(event.detail.successorId));
+        if (record?.root?.isConnected) ask(record, [key(event.detail.successorId)], true);
     });
+    /** The host's `owner_continue_admitted`, which every socket hears wherever Continue was pressed. It is written only once
+     *  the successor is durably admitted, whatever the predecessor's own record still says, so it is the episode edge
+     *  itself (`card.admit`, task_episodes.js). Then the one predecessor it names, if this chat draws it, reads its record
+     *  once, for its facts and Continue control, however soon the successor ends. Nothing else is asked. */
+    function continued(event = {}) {
+        const record = records.get(key(event.predecessor_task_id));
+        if (!record?.root?.isConnected || record.isSubagent) return;
+        onDomWrite(() => card.admit?.(record.groupId, key(event.task_id)));
+        ask(record, [key(event.task_id)]);
+    }
 
     // A Continue made anywhere else (another chat or tab, the mind) is written on the predecessor's own record. A work
     // that may be its successor (a new root in the census, or, for a portal, a new binding or a final of a work Main
     // holds no card for) is when a settled card here asks: one whose Continue control names no successor yet, or that
-    // work. A root whose frames reach this chat (a room, Main's own work) pairs with a card of this chat; a cardless one
-    // only with a Main portal of the Project it names. Project membership alone never joins the cards: only the
-    // record's admitted link does.
-    function askAbout(rootId, projectId = '') {
-        if (!rootId || follows.has(rootId)) return;
+    // work. A root with a frame here or a known start in this room may ask the local cards; a root of another room
+    // may ask only its Project's Main portals. Only the predecessor's admitted link joins the cards. Each card's roots
+    // gather in `wanted` (card -> roots), for one read of its record however many roots one census lists.
+    function askAbout(rootId, projectId = '', startsHere = false, wanted = new Map()) {
+        if (!rootId || (isMain ? follows.has(rootId) : predecessorOf(rootId))) return wanted;
         const candidate = records.get(rootId);
-        const here = Boolean(candidate?.root?.isConnected);
+        const here = startsHere || candidate?.root?.isConnected;
         for (const record of records.values()) {
             if (record.isSubagent || !record.finished || !record.root?.isConnected || record.root.dataset.episodeOf
                 || record === candidate) continue;
-            const scoped = here ? !isPortal(record) && !candidate.episodeName
+            const scoped = here ? !isPortal(record) && !candidate?.episodeName
                 : isMain && isPortal(record) && Boolean(projectId) && projectId === record.root.dataset.projectId;
             const named = scoped ? continueControlSuccessor(record) : null;
-            if (named !== null && (!named || named === rootId)) ask(record, rootId);
+            if (named !== null && (!named || named === rootId)) wanted.set(record, [...(wanted.get(record) || []), rootId]);
         }
+        return wanted;
     }
 
-    function askContinued() {
+    function askContinued(wanted = new Map()) {
         for (const row of census.values()) {
-            if (row?.kind === 'managed_task' && !row.parent_task_id) askAbout(key(row.activity_id), key(row.project_id));
+            if (row?.kind === 'managed_task' && !row.parent_task_id) {
+                askAbout(key(row.activity_id), key(row.project_id), !isMain && Boolean(roomStart(row)), wanted);
+            }
         }
+        askAll(wanted);
     }
 
     /** `/api/state`: the census of EVERY chat (a portal's work runs in its room's chat), bindings and names (Main). */
@@ -451,7 +572,16 @@ export function createWorkPortals({ isMain, feed, records, card, onDomWrite, isC
             const workReadComplete = data.works_complete === true || (!Array.isArray(data.works) && data.works_complete == null);
             censusComplete = data.active_chat_activities_complete === true && data.supervisor_ready === true && workReadComplete;
         }
-        if (!isMain) return askContinued();  // a room has no portals; its cards still follow a Continue
+        if (!isMain) {
+            // Look up admitted edges only for roots this census named. Paging a card does not unsubscribe its ID.
+            const waiting = [...census.keys()].map(id => [id, predecessorOf(id)]).filter(([, predecessor]) => predecessor);
+            if (waiting.length) onDomWrite(() => {
+                let changed = false;
+                for (const [id, predecessor] of waiting) changed = adoptHere(id, predecessor) || changed;
+                return changed;
+            });
+            return askContinued();
+        }
         if (Array.isArray(data.projects)) for (const project of data.projects) if (project?.id) projects.set(project.id, project);
         let fresh = [];
         if (data.task_bindings && typeof data.task_bindings === 'object') {
@@ -460,8 +590,9 @@ export function createWorkPortals({ isMain, feed, records, card, onDomWrite, isC
             bindingsKnown = true;
         }
         reconcile({ retry: current });
-        for (const id of fresh) if (!records.get(id)?.root?.isConnected) askAbout(id, key(bindings[id]?.project_id));
-        askContinued();
+        const wanted = new Map();
+        for (const id of fresh) if (!records.get(id)?.root?.isConnected) askAbout(id, key(bindings[id]?.project_id), false, wanted);
+        askContinued(wanted);
     }
 
     // Every mounted card against the census and bindings last read; a census also reads again the followed successors
@@ -477,6 +608,14 @@ export function createWorkPortals({ isMain, feed, records, card, onDomWrite, isC
                 if (!isPortal(record) && projectId) {
                     changed = bind(record, { id: projectId, name: key(row?.project_name) }) || changed;
                 } else changed = present(record) || changed;
+                const work = projectedEpisodes?.get(record.groupId);
+                if (record.turnProjectBtn && !isCardConvertible(record, work)) {
+                    changed = syncConvert(record, false) || changed;
+                } else if (!record.turnProjectBtn && work?.convertible_to_project === true && card.hasWork?.(record)) {
+                    changed = syncConvert(record, true) || changed;
+                } else {
+                    changed = syncBackgroundFoldable(record, isMain) || changed;
+                }
             }
             for (const successorId of [...follows.keys()]) changed = adopt(successorId) || changed;
             return reconcilePortalNotes(feed) || changed;
@@ -587,16 +726,24 @@ export function createWorkPortals({ isMain, feed, records, card, onDomWrite, isC
         }
     }
 
-    /** The card's Turn into project, wanted on a Main root card with work whose origin is not bound yet. */
-    function syncConvert(record, wanted) {
-        if (wanted === Boolean(record.turnProjectBtn)) return false;
+    /** The card's Turn into project, wanted on an unbound convertible Main root card with work (server truth). */
+    function syncConvert(record, hasWork) {
+        const projected = projectedEpisodes?.get(record.groupId);
+        if (typeof projected?.convertible_to_project === 'boolean') {
+            record.convertibleToProject = projected.convertible_to_project;
+        }
+        const bgChanged = syncBackgroundFoldable(record, isMain);
+        const bound = Boolean((globalThis.window?.__ouroTaskBindings || {})[record.groupId] || bindings[record.groupId]);
+        const wanted = Boolean(isMain && hasWork && !record.isSubagent && !isPortal(record) && !bound
+            && isCardConvertible(record, projected));
+        if (wanted === Boolean(record.turnProjectBtn)) return bgChanged;
         if (!wanted) {
             record.turnProjectBtn.remove();
             record.turnProjectBtn = null;
             return true;
         }
         const actions = actionsOf(record);
-        if (!actions) return false;
+        if (!actions) return bgChanged;
         const btn = document.createElement('button');
         btn.type = 'button';
         btn.className = 'btn btn-sm btn-default ui-hit-area';
@@ -627,6 +774,6 @@ export function createWorkPortals({ isMain, feed, records, card, onDomWrite, isC
         return added;
     }
 
-    return { activity, workOf, acceptsDetail, observeDetail, summary, bind, bindRow, follow, present, refresh, relabel, retire, row, settle,
-        sync, syncConvert, turnIntoProject };
+    return { activity, workOf, acceptsDetail, observeDetail, summary, bind, bindRow, continued, follow, observedRoomAttempt, present, refresh, reflectRecoveredOutcome,
+        relabel, retire, row, settle, sync, syncConvert, turnIntoProject };
 }

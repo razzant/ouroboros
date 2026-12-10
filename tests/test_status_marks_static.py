@@ -33,6 +33,8 @@ AMBER_REGISTRY = """
 # The owner's move: a question to answer or an action only the owner can take (sign in, a spending limit, a
 # suggested trust to confirm, local changes before an update, an Evolution chip that needs the owner).
 owner | web/ui.css | .status-mark[data-hue="owner"] | color
+owner | web/ui.css | .btn-warn | background, color
+owner | web/ui.css | .btn-warn:not(:disabled):hover | background
 owner | web/style.css | .chat-budget-pill[data-attention="1"] .chat-budget-bar | background
 owner | web/style.css | .chat-budget-pill[data-attention="1"] .chat-budget-bar-fill | background
 owner | web/style.css | .chat-budget-pill[data-attention="1"] .chat-budget-text | color
@@ -55,6 +57,7 @@ owner | web/room_work.css | .rw-row[data-tone="wait"] .rw-state | color
 owner | web/room_work.css | .rw-trigger[data-tone="wait"] | color
 owner | web/room_work.css | .rw-question | color
 owner | web/room_work.css | .rw-row .rw-pill-question:not(:disabled):hover | background
+owner | web/onboarding.css | .skills-starter-recheck | color
 # A warning worth reading: warn sentences and chips, toasts, notes, warnings inside timelines, reviews, delegated
 # work, Logs events, widget tones, account quota and spent windows, unsaved settings and file drafts, and a work that
 # went to a fallback route by itself (`.model-fallback`: its card's model fact and its word in the Main sheet).

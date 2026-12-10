@@ -228,10 +228,18 @@ def test_the_state_projection_places_a_held_dependency_only_on_the_nested_waiter
 
 
 _AT = "2026-11-03T18:05:00+00:00"
-_NAMED, _TIME = {"kind": "task", "name": "Draft the notes"}, {"kind": "time", "at": _AT}
+_NAMED, _TIME = {"kind": "task_or_writes", "name": "Draft the notes"}, {"kind": "time", "at": _AT}
 @pytest.mark.parametrize(("sleep", "text", "wake"), [
-    ({"tasks": ["kid"]}, "Sleeping until \u201c\u2068Draft the notes\u2069\u201d finishes", [_NAMED]),
-    ({"tasks": ["gone"]}, "Sleeping until the task it chose finishes", [{"kind": "tasks", "count": 1}]),
+    # One list (#4536): a named task's letter or end wakes the sleep, said once; an older row's senders read the same.
+    ({"tasks": ["kid"]}, "Sleeping until \u201c\u2068Draft the notes\u2069\u201d writes or finishes", [_NAMED]),
+    ({"senders": ["kid"]}, "Sleeping until \u201c\u2068Draft the notes\u2069\u201d writes or finishes", [_NAMED]),
+    ({"tasks": ["gone"]}, "Sleeping until the task it chose writes or finishes", [{"kind": "tasks_or_writes", "count": 1}]),
+    ({"tasks": ["kid"], "senders": ["gone"]}, "Sleeping until one of 2 tasks writes or finishes",
+     [{"kind": "tasks_or_writes", "count": 2}]),
+    # A task wait keeps its own terminal rule and wakes on any message besides.
+    ({"tasks": ["kid"], "any_mail": True, "task_wait": {"mode": "any_terminal"}},
+     "Sleeping until \u201c\u2068Draft the notes\u2069\u201d finishes or a message arrives",
+     [{"kind": "task", "name": "Draft the notes"}, {"kind": "mail"}]),
     # Every source it chose is said, joined by "or", its time last: a time alone also wakes on any message.
     ({"wake_at": _AT, "any_mail": True}, f"Sleeping until a message arrives or {_AT}", [{"kind": "mail"}, _TIME]),
     ({"mode": "warm"}, "Sleeping until it is woken", None),
@@ -283,9 +291,9 @@ def test_a_name_inside_a_waiting_sentence_stands_in_quotes_and_in_its_own_direct
     breaks the sentence; the quotes are the product's own and the name is set apart in its own direction (U+2068 …
     U+2069), whatever its script. The structured name the browser composes from stays as written."""
     for name in ("Подготовить релиз", "إعداد ملاحظات الإصدار", "Release «7.12» notes"):
-        said = ws.sleep_reason({"tasks": ["kid"], "senders": ["mail"]}, {"kid": name, "mail": name})
-        assert said["text"] == f"Sleeping until \u201c\u2068{name}\u2069\u201d finishes or \u201c\u2068{name}\u2069\u201d writes"
-        assert said["wake"] == [{"kind": "task", "name": name}, {"kind": "sender", "name": name}]
+        said = ws.sleep_reason({"tasks": ["kid"]}, {"kid": name})
+        assert said["text"] == f"Sleeping until \u201c\u2068{name}\u2069\u201d writes or finishes"
+        assert said["wake"] == [{"kind": "task_or_writes", "name": name}]
     counted = ws.sleep_reason({"tasks": ["a", "b"]}, {})["text"]
     assert not set(counted) & {"\u201c", "\u201d", "\u2068", "\u2069"}, "a clause without a name adds neither"
 
@@ -300,11 +308,11 @@ def test_the_projection_names_a_sleeps_helper_from_its_own_census_row():
                                                     "sleep": sleep}},
            "kid": {"running": True, "suggested_name": "Continue: Draft the notes"}}
     (work,) = work_fields(owners, raw)["works"]
-    assert work["because"] == [{"code": "sleeping", "text": "Sleeping until \u201c\u2068Draft the notes\u2069\u201d finishes or writes",
+    assert work["because"] == [{"code": "sleeping", "text": "Sleeping until \u201c\u2068Draft the notes\u2069\u201d writes or finishes",
                                 "wake": [{"kind": "task_or_writes", "name": "Draft the notes"}]}]
     # A helper the census does not hold is counted, never named by its id.
     (work,) = work_fields(owners[:1], {"root": raw["root"]})["works"]
-    assert work["because"][0]["text"] == "Sleeping until the task it chose finishes or a message arrives"
+    assert work["because"][0]["text"] == "Sleeping until the task it chose writes or finishes"
 
 
 def test_a_queued_root_says_the_work_it_stands_behind_by_that_works_name_and_nothing_else():
@@ -313,7 +321,6 @@ def test_a_queued_root_says_the_work_it_stands_behind_by_that_works_name_and_not
     from ouroboros.gateway.state import _raw_work_facts
     from tests._work_projection_shared import work_fields
 
-    project = {"lane": "project", "task_id": "holder", "project_id": "p"}
     folder = {"lane": "folder", "task_id": "holder", "project_id": "other", "folder": "/work/shared"}
     assert _raw_work_facts({"id": "q", "lane_wait": folder})["lane_wait"] == folder  # the census carries the wait
     assert "lane_wait" not in _raw_work_facts({"id": "q", "_lane_wait": folder, "_folder_wait": folder})
@@ -324,16 +331,14 @@ def test_a_queued_root_says_the_work_it_stands_behind_by_that_works_name_and_not
         (queued,) = [work for work in work_fields(owners, raw)["works"] if work["activity"] == "queued"]
         return queued["because"]
 
-    for wait, behind in ((project, {"task_id": "holder", "lane": "project", "name": "Add Ollama support"}),
-                         (folder, {"task_id": "holder", "lane": "folder", "name": "Add Ollama support",
-                                   "folder": "/work/shared"})):
-        assert queued_of([holder, row("q", "queued", chat_id=1)], {**live, "q": {"lane_wait": wait}}) == [
-            {"code": "queued", "text": "behind \u201c\u2068Add Ollama support\u2069\u201d", "behind": behind}]
+    behind = {"task_id": "holder", "lane": "folder", "name": "Add Ollama support", "folder": "/work/shared"}
+    assert queued_of([holder, row("q", "queued", chat_id=1)], {**live, "q": {"lane_wait": folder}}) == [
+        {"code": "queued", "text": "behind \u201c\u2068Add Ollama support\u2069\u201d", "behind": behind}]
     # A retried tree (its row is the retry, the wait names the tree) and a holder whose queue row holds no title or
     # name of its own (the census row's derived name) are named as their work reads in the list.
     retry = row("holder-r2", original_task_id="holder", root_task_id="holder")
     retried = {"holder-r2": {"running": True, "original_task_id": "holder", "root_task_id": "holder",
-                             "suggested_name": "Add Ollama support"}, "q": {"lane_wait": project}}
+                             "suggested_name": "Add Ollama support"}, "q": {"lane_wait": folder}}
     assert queued_of([retry, row("q", "queued", chat_id=1)], retried)[0]["behind"]["name"] == "Add Ollama support"
     # Review round 2 (Astra B3, Carbon A1): a helper queued before its root never lends the work its name, and a
     # retry named only by its request (its census row's derived name) is named under either id the wait carries.
@@ -341,32 +346,32 @@ def test_a_queued_root_says_the_work_it_stands_behind_by_that_works_name_and_not
     attempt = row("holder-r2", original_task_id="holder", root_task_id="holder")
     helped = {"kid": {"parent_task_id": "holder", "root_task_id": "holder", "title": "Scan one file"},
               "holder-r2": {"running": True, "original_task_id": "holder", "root_task_id": "holder",
-                            "title": "Build index"}, "q": {"lane_wait": project}}
+                            "title": "Build index"}, "q": {"lane_wait": folder}}
     assert queued_of([kid, attempt, row("q", "queued", chat_id=1)], helped)[0]["behind"]["name"] == "Build index"
     by_request = row("holder-r2", original_task_id="holder", root_task_id="holder", suggested_name="Build from source")
     for held_by in ("holder", "holder-r2"):
         said = queued_of([by_request, row("q", "queued", chat_id=1)],
                          {"holder-r2": {"running": True, "original_task_id": "holder", "root_task_id": "holder"},
-                          "q": {"lane_wait": {**project, "task_id": held_by}}})
+                          "q": {"lane_wait": {**folder, "task_id": held_by}}})
         assert said[0]["text"] == "behind \u201c\u2068Build from source\u2069\u201d", held_by
     bare = queued_of([row("holder", suggested_name="Derived from the request"), row("q", "queued", chat_id=1)],
-                     {"holder": {"running": True}, "q": {"lane_wait": project}})
+                     {"holder": {"running": True}, "q": {"lane_wait": folder}})
     assert bare[0]["text"] == "behind \u201c\u2068Derived from the request\u2069\u201d"
     # A holder the list does not hold or cannot name, or no wait at all: no cause, as before.
-    for owners, raw in (([row("q", "queued")], {"q": {"lane_wait": project}}),
+    for owners, raw in (([row("q", "queued")], {"q": {"lane_wait": folder}}),
                         ([row("holder"), row("q", "queued", chat_id=1)], {"holder": {"running": True},
-                                                                          "q": {"lane_wait": project}}),
+                                                                          "q": {"lane_wait": folder}}),
                         ([holder, row("q", "queued", chat_id=1)], live)):
         assert queued_of(owners, raw) == [{"code": "queued", "text": ""}]
     # Only Queued says it: a waiting, paused or working row never does; a sleep keeps naming by ``names``.
     works = {"holder": "Add Ollama support"}
     for member in (row("t", "queued", project_admission_hold={"label": "Waiting for Project verification"}),
                    row("t", "budget_paused", pause_cause="owner", can_resume=False), row("t")):
-        said = ws.classify_member(member, {"lane_wait": project}, {}, works)["reasons"]
+        said = ws.classify_member(member, {"lane_wait": folder}, {}, works)["reasons"]
         assert all("behind" not in entry and "Add Ollama" not in entry["text"] for entry in said), member["phase"]
-    assert ws.classify_member(row("t", "queued"), {"lane_wait": project}, {}, works)["reasons"][0]["behind"]["lane"] \
-        == "project"
-    assert ws.classify_member(row("t", "queued"), {"lane_wait": project}, works)["reasons"] == [
+    assert ws.classify_member(row("t", "queued"), {"lane_wait": folder}, {}, works)["reasons"][0]["behind"]["lane"] \
+        == "folder"
+    assert ws.classify_member(row("t", "queued"), {"lane_wait": folder}, works)["reasons"] == [
         {"code": "queued", "text": ""}], "the sleep's names never name a lane holder"
 
 def test_under_a_settling_pause_only_running_helpers_are_said_still_working():
@@ -492,6 +497,35 @@ def test_held_continue_waiting_on_external_runs_or_on_nothing_visible():
     alone = ws.roll_up_work("p", [current], episode={"task_id": "c", "state": current})
     assert alone["activity"] == "waiting" and alone["because"][0]["code"] == "earlier_work_unconfirmed"
     assert alone["release"] == "self"
+
+
+@pytest.mark.parametrize("cause", ["project_assignment_unproven", "project_dispatch_unconfirmed",
+                                   "project_routing_fence_lookup_failed", "ending"])
+def test_a_project_hold_a_resume_left_is_said_beside_the_writer_wait(cause):
+    """Both waits outlive an accepted Resume, so the work says both, the Project hold first: while it stands no
+    settling of the earlier attempt starts the Continue, so no "Continue starts when..." sentence is made of the writer
+    wait (its subagents stay tails), whether the hold promises no start, is retried by itself or is already ending.
+    A real Pause keeps its own word first."""
+    from ouroboros.project_admission import project_hold_fact
+
+    held = {"_project_admission_restore_hold": {"reason": "deadline" if cause == "ending" else cause,
+                                                "detail": "recorded"},
+            **({"_terminalization_retry": {"status": "failed", "trigger": "deadline"}} if cause == "ending" else {})}
+    hold = project_hold_fact(held)
+    current = ws.classify_member(row("c", "budget_paused", pause_cause="unknown", project_admission_hold=hold),
+                                 {"hold": {"reason": "continuation_writer_unsettled"}})
+    said = [(entry["code"], entry["text"]) for entry in current["reasons"]]
+    wait = ("earlier_work_unconfirmed", ws.REASON_TEXT["earlier_work_unconfirmed"])
+    assert current["activity"] == "waiting" and said == [("project_admission", hold["label"]), wait]
+    work = ws.roll_up_work("p", [current, *_helpers(2)], episode={"task_id": "c", "state": current})
+    codes = [entry["code"] for entry in work["because"]]
+    assert work["activity"] == "waiting" and codes == ["project_admission", "earlier_work_unconfirmed"]
+    assert work["because"][0]["text"] == hold["label"] and work["tails"]  # its subagents are still said
+    paused = ws.classify_member(row("c", "budget_paused", pause_cause="unknown", project_admission_hold=hold),
+                                {"hold": {}})
+    assert paused["activity"] == "paused" and paused["reasons"][-1] == {**ws.reason("project_admission"),
+                                                                        "text": hold["label"]}
+    assert paused["reasons"][0]["code"] != "project_admission"
 
 
 def test_helpers_of_an_ended_attempt_keep_the_work_working_with_its_outcome():
@@ -1493,15 +1527,18 @@ def test_a_technical_pause_is_said_in_the_hosts_words_only():
     assert said["reason"] == "After a technical problem" and said["reason_code"] == "technical_pause"
 
 
-def test_a_project_holds_three_labels_are_told_apart_by_their_text(monkeypatch):
+def test_a_project_holds_labels_are_told_apart_by_their_text(monkeypatch):
     from ouroboros import project_admission as admission
 
     labels = set()
     for unscoped in (True, False):
         monkeypatch.setattr(admission, "host_unscoped", lambda _task, value=unscoped: value)
         labels |= {admission.project_hold_fact({"_project_admission_restore_hold": {"reason": cause}})["label"]
-                   for cause in ("project_dispatch_unconfirmed", "project_routing_fence_lookup_failed")}
-    assert labels == set(ws._SHARED_CODE_TEXTS["project_admission"])
+                   for cause in ("project_dispatch_unconfirmed", "project_routing_fence_lookup_failed",
+                                 admission.ASSIGNMENT_UNPROVEN)}
+        labels.add(admission.project_hold_fact({"_project_admission_restore_hold": {"reason": "deadline"},
+                                                "_terminalization_retry": {"status": "failed"}})["label"])
+    assert labels == set(ws._SHARED_CODE_TEXTS["project_admission"]) and len(labels) == 5
 
 
 @pytest.mark.parametrize("kind,raw,marked", [("presence", {}, True), ("managed_task", {"_presence_turn": True}, True),

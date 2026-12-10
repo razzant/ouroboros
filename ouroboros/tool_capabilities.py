@@ -37,7 +37,9 @@ GATEWAY_TOOL_NAMES: frozenset[str] = frozenset({TOOL_GATEWAY_NAME, MCP_GATEWAY_T
 
 # Unified standing built-in residency seeds (SSOT re-exported by ``ouroboros.tool_policy``).
 # Every new built-in defaults to on-demand automatically unless added here by explicit review.
-# Nano holds the 13-tool floor; Low and Max share the 46-tool standing seed (Nano 13 + 33).
+# Nano holds the 13-tool floor; Low and Max share the 49-tool standing seed (Nano 13 + 36), and stand
+# the session trio (delegate_start, delegate_wait, delegate_message) where external sessions are configured
+# (tool_policy.agent_sessions_configured).
 NANO_STANDING_SEED: tuple[str, ...] = (
     "finish_task",
     "compact_context",
@@ -48,19 +50,20 @@ NANO_STANDING_SEED: tuple[str, ...] = (
     "run_command", "memory_read", "knowledge_read",
 )
 STANDARD_STANDING_SEED: tuple[str, ...] = NANO_STANDING_SEED + (
-    # Coding & verification (5)
-    "vcs_read", "run_script", "query_code", "apply_patch", "verify_and_record",
+    # Coding, archives & verification (6)
+    "read_archive", "vcs_read", "run_script", "query_code", "apply_patch", "verify_and_record",
     # Main 1-turn chat routing & owner delivery (6)
     "send_user_message", "start_task", "tell_task", "move_to_project", "update_focus", "continue_in_background",
-    # Memory, journal, workpad & structured data (5)
-    "knowledge_write", "journal_write", "workpad_read", "workpad_write", "query_data",
-    # Web, browser, vision, batch edit, GitHub & model switching (7)
-    "web_search", "browse_page", "browser_action", "view_image", "edit_batch", "github_read", "switch_model",
-    # Delegation & task-tree coordination (10)
+    # Memory, history, journal, workpad & structured data (7)
+    "knowledge_write", "chat_history", "journal_read", "journal_write", "workpad_read", "workpad_write", "query_data",
+    # Web, browser, vision, batch edit, GitHub, route inspection & model switching (8)
+    "web_search", "browse_page", "browser_action", "view_image", "edit_batch", "github_read", "inspect_route",
+    "switch_model",
+    # Delegation & task-tree coordination (9; session trio stands conditionally via tool_policy)
     "schedule_subagent", "wait_task", "wait_tasks", "get_task_result", "peek_task",
-    "forward_to_worker", "tree_note", "await_messages", "delegate_wait", "delegate_message",
+    "forward_to_worker", "tree_note", "tree_read", "await_messages",
 )
-# Historical compatibility facade (``ouroboros.tools.registry`` re-exports it): equals the 46 standing built-ins.
+# Historical compatibility facade (``ouroboros.tools.registry`` re-exports it): equals the 49 standing built-ins.
 CORE_TOOL_NAMES: frozenset[str] = frozenset(STANDARD_STANDING_SEED)
 
 # An actor's own working form: which model thinks (switch_model) and how its own
@@ -79,6 +82,7 @@ LOCAL_READONLY_SUBAGENT_MODE: str = "local_readonly_subagent"
 # by explicit product decision, so this mode is not a remote website sandbox.
 LOCAL_READONLY_SUBAGENT_TOOL_NAMES: frozenset[str] = frozenset({
     "inspect_harness",
+    "inspect_route",
     "inspect_subagent",
     "finish_task",
     *OWN_FORM_TOOL_NAMES,
@@ -116,11 +120,13 @@ LOCAL_READONLY_SUBAGENT_TOOL_NAMES: frozenset[str] = frozenset({
     "delegate_start", "delegate_wait", "delegate_cancel", "delegate_answer",
     "delegate_message",
     "web_search", "browse_page", "browser_action", "analyze_screenshot", "vlm_query", "view_image",
-    # Bounded media projection: writes derived frames only under artifact_store/video_frames.
+    # Bounded media projection: writes derived frames only under artifact_store/video_frames (a native review
+    # episode's: under its own scratch, removed when the episode ends).
     "ocr_pdf", "extract_pdf_text", "youtube_transcript", "extract_video_frames", "read_archive",
     # This child's own callable catalog (the name-miss answer points here) and the loader
     # of a permitted schema a route's ceiling or Nano left out; neither grants a tool.
-    "list_available_tools", "enable_tools", "list_image_models",
+    # Installed and connected-source skill discovery (read-only; mutations stay with root).
+    "list_available_tools", "enable_tools", "list_image_models", "list_skills", "skill_search",
     TOOL_GATEWAY_NAME, MCP_GATEWAY_TOOL_NAME,
 })
 
@@ -141,6 +147,7 @@ ACTING_SUBAGENT_MODE: str = "acting_subagent"
 # explicitly granted per-child via TaskConstraint.external_tool_grants.
 ACTING_SUBAGENT_TOOL_NAMES: frozenset[str] = frozenset({
     "inspect_harness",
+    "inspect_route",
     "inspect_subagent",
     "finish_task",
     *OWN_FORM_TOOL_NAMES,
@@ -174,6 +181,7 @@ ACTING_SUBAGENT_TOOL_NAMES: frozenset[str] = frozenset({
     "web_search", "browse_page", "browser_action", "analyze_screenshot", "vlm_query", "view_image",
     "ocr_pdf", "extract_pdf_text", "youtube_transcript", "extract_video_frames", "read_archive",
     "list_available_tools", "enable_tools", "list_image_models", "generate_image", "recover_image",
+    "list_skills", "skill_search",
     TOOL_GATEWAY_NAME, MCP_GATEWAY_TOOL_NAME,
 })
 
@@ -209,8 +217,10 @@ READ_ONLY_PARALLEL_TOOLS: frozenset[str] = frozenset({
 # (owner 06.11, A; _outcome_tool_errors.warns_without_review). Every parallel-safe read, plus reads that cannot run in
 # parallel. A tool not named here stays loud unless its leftover is details-only (a command that ran and failed, a call
 # refused before running: _outcome_tool_errors).
+# Note: inspect_route stays in PURE_READ_TOOLS (not INERT_READ_TOOLS / READ_ONLY_PARALLEL_TOOLS)
+# because refresh_catalog=True performs an outbound HTTP fetch to public OpenRouter /endpoints.
 PURE_READ_TOOLS: frozenset[str] = READ_ONLY_PARALLEL_TOOLS | frozenset({
-    "browse_page", "view_image", "github_read", "knowledge_read", "youtube_transcript", "workpad_read",
+    "inspect_route", "browse_page", "view_image", "github_read", "knowledge_read", "youtube_transcript", "workpad_read",
 })
 
 # Enqueue-only tools safe to emit in parallel within one tool-call round.
@@ -406,11 +416,9 @@ RESULT_VIEW_TAIL_ARG = "view_tail_chars"
 # The one schema fragment the process tools splice into their parameters.
 RESULT_VIEW_PARAMS: dict[str, dict[str, Any]] = {
     RESULT_VIEW_HEAD_ARG: {"type": "integer", "minimum": 0, "description": (
-        "Chars of the output's head to show in this turn when the complete output cannot be "
-        "delivered whole (pair with view_tail_chars). The complete output is kept as an exact, "
-        "readable source either way; this only shapes the first view.")},
+        "First-view head chars when complete output cannot be delivered whole (full output stays kept as an exact readable source; pair with view_tail_chars).")},
     RESULT_VIEW_TAIL_ARG: {"type": "integer", "minimum": 0,
-                           "description": "Chars of the output's tail to show in this turn (see view_head_chars)."},
+                           "description": "First-view tail chars (see view_head_chars)."},
 }
 
 # Declared range parameters (and read_file's accepted end_line) where a non-null value means the caller
@@ -568,7 +576,7 @@ OBSERVE_WORLD_MUTATION_TOOLS: frozenset[str] = frozenset({
     # the world beyond the repository: forms, skills, project notes, the owner's interface wording
     # and the update description shown to the owner
     "browser_action", "submit_skill_to_hub", "toggle_skill", "skill_owner_action",
-    "skill_install", "skill_update",
+    "skill_install", "skill_update", "skill_sources",
     "journal_write", "workpad_write", "pin_ui_translation", "record_update_description",
     "github_write", "pr_merge",
     "remote_mcp_sign_in",  # stores or revokes the owner's sign-in to a remote MCP server

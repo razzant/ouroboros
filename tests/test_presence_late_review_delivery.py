@@ -17,7 +17,6 @@ import json
 import os
 import re
 import subprocess
-import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -34,6 +33,7 @@ from ouroboros.tools import review_result
 from ouroboros.tools.chronicle import _memory_read
 from ouroboros.tools.registry import ToolContext
 from tests._memory_view_context import room_text
+from tests._shared import suite_python
 from tests._store_shared import as_install
 from tests.test_presence_contact_wait import start as start_focus
 from tests.test_presence_continuation import ANSWER, NEW_WORDS, author, deliver, parked, review, wait_for
@@ -382,8 +382,8 @@ def test_a_saved_whole_receipt_ends_the_duty_whatever_then_ends_the_turn(owner_s
         publish = review_waiting.publish_delivery
         policy = "finalize_then_cancel" if ending == "wrap_up_final" else "immediate"
 
-        def publishing(ctx, text, record, rendered_rows=None):
-            returned = publish(ctx, text, record, rendered_rows)
+        def publishing(ctx, text, record, **rendered):
+            returned = publish(ctx, text, record, **rendered)
             stops.append(press(ctx.task_id, cascade=True, policy=policy))
             return returned
 
@@ -432,15 +432,16 @@ def test_a_receipt_short_of_whole_or_of_saved_keeps_the_duty_and_its_mark(contac
 
         monkeypatch.setattr(loop_tool_execution, "_deliver_tool_results", shortened)
     if gap == "lost_publication":
-        monkeypatch.setattr(review_waiting, "publish_delivery", lambda _ctx, text, _record, rendered_rows=None: text)
+        monkeypatch.setattr(review_waiting, "publish_delivery", lambda _ctx, text, _record, **_rendered: text)
     if gap == "failed_saves":
         monkeypatch.setenv("OUROBOROS_MAX_ROUNDS", "2")  # the forced final takes no tool batch, whose save would hold it
         steps = [re_review, forced_final]
         publish, write, published = review_waiting.publish_delivery, working_checkpoint._write, []
 
-        def publishing(ctx, text, record, rendered_rows=None):
+        def publishing(ctx, text, record, **rendered):
+            returned = publish(ctx, text, record, **rendered)
             published.append(record["record_id"])
-            return publish(ctx, text, record, rendered_rows)
+            return returned
 
         def failing(*args, **kwargs):
             if published:
@@ -464,6 +465,8 @@ def test_a_receipt_short_of_whole_or_of_saved_keeps_the_duty_and_its_mark(contac
     tid = h.agents[0].tools._ctx.task_id
     first = host_owed_record(r.root, tid)
     assert h.owed_at_call[2] == [first] and len(h.reviews) == 1
+    if gap == "failed_saves":
+        assert published == [first], "the whole receipt was published; the saves after it are what failed"
     assert load_task_result(r.root, tid)["status"] == ("failed" if gap == "failure_exit" else "completed")
     if gap == "partial_view":  # the review call's own row: the host's decision rows carry findings of their own
         assert not [word for word in WORDS if word in [str(row.get("content")) for row in h.inputs[2]
@@ -513,7 +516,7 @@ def test_a_process_that_dies_before_the_checkpoint_keeps_the_duty_and_its_mark(t
             "die(pathlib.Path(sys.argv[1]))")
     env = isolated_environment(tmp_path, repo)
     assert Path(env["OUROBOROS_DATA_DIR"]) == data
-    done = subprocess.run([sys.executable, "-c", code, str(data)], cwd=repo, env=env, capture_output=True, text=True, timeout=240)
+    done = subprocess.run([suite_python(), "-c", code, str(data)], cwd=repo, env=env, capture_output=True, text=True, timeout=240)
     (tmp_path / "child.log").write_text(done.stdout + done.stderr, encoding="utf-8")
     assert done.returncode == 137, done.stdout[-2000:] + done.stderr[-2000:]
     died = json.loads((tmp_path / "died.json").read_text(encoding="utf-8"))
@@ -567,7 +570,6 @@ def test_saved_wait_cursors_do_not_prove_receipt_of_a_settled_presence_outcome(t
     from tests.test_review_ledger import BOTH, _raw
     from tests.test_review_waiting import _author, _duties, _receipt, _result_record
 
-    monkeypatch.setattr(review_result, "_blocking_enforcement", lambda: False)
     ctx = _author(tmp_path)
     record = _result_record(tmp_path, settled=("a",) if delivered in {
         "pending_then_partial", "mail_left_then_paused_rejoin"} else ("a", "b"))
@@ -646,3 +648,36 @@ def test_saved_wait_cursors_do_not_prove_receipt_of_a_settled_presence_outcome(t
         with store.open_store(tmp_path, write=False) as txn:
             [duty] = list(txn.set_rows(OWED_SET).values())
         assert ended_left_review(dict(duty["left_review"])) != "collected"
+
+
+@pytest.mark.parametrize("index", ["unreadable", "absent"])
+def test_a_presence_review_settled_with_its_record_unreadable_owes_its_mark(tmp_path, monkeypatch, index):
+    """Presence speech departs at once, so a settled review whose record cannot be read now has no reader in the
+    turn: it owes its mark as unread feedback (``left="unread"``), which a saved whole receipt retires as before. A
+    delivery that learned of no such record owes nothing here."""
+    from ouroboros.review_pause import retire_unread_review
+
+    for sub in ("logs", "locks", "state"):
+        (tmp_path / sub).mkdir(parents=True, exist_ok=True)
+    ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="speech-turn")
+    told = []
+
+    def settled(ctx, _sha, rows=None, refusal=False):
+        ctx._result_review_unread = "rl-unread" if index == "unreadable" else ""
+        return None
+    monkeypatch.setattr(review_result, "_reserve_refused", lambda *_a, **_k: False)
+    monkeypatch.setattr("ouroboros.tools.review_change.run_review_change", lambda *_a, **_k: {"state": "settled"})
+    monkeypatch.setattr(review_result, "settled_result_record", settled)
+    monkeypatch.setattr(review_result, "_result_rows", lambda _ctx: [
+        {"record_id": "rl-unread", "review_wave_id": "round-unread", "verdict": {"aggregate": "FAIL"}, "subject": {}}])
+    monkeypatch.setattr(review_result, "_unread_review", lambda *a, **k: told.append(a[4]) or False)
+    subject = SimpleNamespace(diff_sha="d" * 64, tree_sha="t" * 64)
+    assert review_result._presence_result_review(ctx, "spoken", {}, subject, None, owed=True) is False
+    if index == "absent":
+        assert unread_duties(tmp_path) == [] and told == []
+        return
+    assert unread_duties(tmp_path) == ["rl-unread"] and told[0]["record_id"] == "rl-unread"
+    with store.open_store(tmp_path, write=False) as txn:
+        [duty] = [row["left_review"] for row in txn.set_rows(OWED_SET).values()]
+    assert (duty["retry_key"], duty["task_id"], duty["surface"]) == ("round-unread", "speech-turn", "result")
+    assert retire_unread_review(ctx, surface="result", record_id="rl-unread") is True and unread_duties(tmp_path) == []

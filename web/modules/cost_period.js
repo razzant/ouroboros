@@ -5,7 +5,7 @@
 // them (by tokens the input in no class, by money the cost not split): none of them is a verdict, and the card raises no signal. The page's totals and tables above stay all-time; the period governs this card alone.
 import { formatUsd, number } from './storage_format.js';
 import { apiFetch } from './api_client.js';
-import { escapeHtmlAttr } from './ui_primitives.js';
+import { patchRows, rowFrom, writeHtml, writeText } from './kept_rows.js';
 
 export const COST_PERIODS = [['24h', '24 hours'], ['7d', '7 days'], ['30d', '30 days']];
 const CLASS_WORDS = [['cache_write', 'Cache writes'], ['cache_read', 'Cache reads'], ['output', 'Output'], ['uncached_input', 'Uncached input']];
@@ -13,6 +13,7 @@ const CLASS_WORDS = [['cache_write', 'Cache writes'], ['cache_read', 'Cache read
 const WRITE_WORDS = Object.freeze({
     first_request: 'First request of a task',
     entered_model: 'A running task switched to this model',
+    moved_upstream: 'Another provider served it',
     tools_changed: 'The tool list changed',
     system_changed: 'A part of the request start changed',
     history_rewritten: 'Earlier history was rewritten',
@@ -44,7 +45,7 @@ const percent = (share) => {
 /** The card's words for one period view: models by cost, each with its parts, and the cache writes by what they followed. */
 export function costPeriodPresentation(view) {
     if (!view || view.available !== true) {
-        return { state: 'unavailable', models: [], writes: [], note: 'This period could not be read.' };
+        return { state: 'unavailable', models: [], writes: [], uncached: [], note: 'This period could not be read.' };
     }
     const models = (view.models || []).filter((row) => row.calls || row.cost || row.open_rows).map((row) => {
         const split = row.by_class ? CLASS_WORDS.map(([key, label]) => ({ key, label, usd: Number(row.by_class[key]) || 0 })) : null;
@@ -99,6 +100,15 @@ export function costPeriodPresentation(view) {
             const share = unclassified / counted;
             parts.push({ key: 'unclassified', label: 'Unclassified input', share, text: `${compactTokens(unclassified)} tokens · ${percent(share)}` });
         }
+        const upstreams = Array.isArray(row.by_upstream) && row.by_upstream.length > 1
+            ? row.by_upstream.map((item) => ({
+                provider: String(item.provider || 'unknown'),
+                calls: number(item.calls),
+                cost: item.cost === null || item.cost === undefined ? '—' : formatUsd(item.cost),
+                perM: Number.isFinite(item.effective_usd_per_m) ? `${formatUsd(item.effective_usd_per_m)}/M` : '—',
+                cacheHit: Number.isFinite(item.cache_hit_rate) ? `${Math.round(item.cache_hit_rate * 100)}%` : '—',
+            }))
+            : [];
         return {
             name: row.model,
             // No call with a recorded price: the amount is unknown (a subscription, a route without a price list), never $0.
@@ -107,6 +117,7 @@ export function costPeriodPresentation(view) {
             split: byMoney,
             bar: byMoney || counted > 0,
             notes,
+            upstreams,
         };
     });
     const writes = (view.cache_writes || []).map((row) => ({
@@ -119,11 +130,17 @@ export function costPeriodPresentation(view) {
             : `${formatUsd(row.write_cost)}${row.unshared_calls > 0
                 ? ` for ${compactTokens(row.shared_write_tokens)} tokens · ${number(row.unshared_calls)} not split` : ''}`,
     }));
+    const uncached = (view.uncached_input || []).map((row) => ({
+        label: `${WRITE_WORDS[row.class] || row.class}${writeDetail(row.class, row.detail)}`,
+        calls: number(row.calls),
+        tokens: compactTokens(row.uncached_tokens),
+    }));
     const observed = String(view.tariff_observed_at || '').slice(0, 10);
     return {
         state: models.length ? 'available' : 'empty',
         models,
         writes,
+        uncached,
         note: models.length
             ? `Each call’s recorded cost is shared among the four classes by the model’s price list${observed ? ` (as recorded on ${observed})` : ''}: `
                 + 'a share of the recorded cost, not the provider’s invoice lines. A period holds the model calls started in it; '
@@ -132,17 +149,80 @@ export function costPeriodPresentation(view) {
     };
 }
 
-const modelHtml = (model) => `<article class="costs-period-model">
-        <div class="costs-period-head"><span class="costs-period-name">${escapeHtmlAttr(model.name)}</span><span class="costs-period-sum">${escapeHtmlAttr(model.sum)}</span></div>
-        ${model.bar ? `<div class="costs-period-bar" role="img" aria-label="${escapeHtmlAttr(model.parts.map((part) => `${part.label} ${percent(part.share)}`).join(', '))}">${
-        model.parts.filter((part) => part.share > 0).map((part) => `<i data-cost-class="${part.key}" style="--share:${part.share * 100}"></i>`).join('')}</div>` : ''}
-        <dl class="costs-period-parts">${model.parts.map((part) => `<div><dt><i data-cost-class="${part.key}"></i>${part.label}</dt><dd>${escapeHtmlAttr(part.text)}</dd></div>`).join('')}</dl>
-        ${model.notes.length ? `<p class="costs-copy">${escapeHtmlAttr(model.notes.join(' '))}</p>` : ''}
+const MODEL_HTML = `<article class="costs-period-model">
+        <div class="costs-period-head"><span class="costs-period-name"></span><span class="costs-period-sum"></span></div>
+        <div class="costs-period-bar" role="img"></div>
+        <dl class="costs-period-parts"></dl>
+        <details class="ui-disclosure costs-period-upstreams"><summary></summary>
+            <table class="cost-table costs-period-upstream-table"><thead><tr><th>Provider</th><th class="cost-cell-right">Calls</th><th class="cost-cell-right">Cost</th><th class="cost-cell-right">All-in</th><th class="cost-cell-right">Cache</th></tr></thead><tbody></tbody></table>
+        </details>
+        <p class="costs-copy"></p>
     </article>`;
+const WRITES_HTML = `<h4 class="costs-period-subtitle">Cache writes by what they followed</h4>
+        <table class="cost-table costs-period-writes"><thead><tr><th>Before the write</th><th class="cost-cell-right">Calls</th><th class="cost-cell-right">Written</th><th class="cost-cell-right">Share of cost</th></tr></thead><tbody></tbody></table>`;
 
-const writesHtml = (writes) => (writes.length ? `<h4 class="costs-period-subtitle">Cache writes by what they followed</h4>
-        <table class="cost-table costs-period-writes"><thead><tr><th>Before the write</th><th class="cost-cell-right">Calls</th><th class="cost-cell-right">Written</th><th class="cost-cell-right">Share of cost</th></tr></thead>
-        <tbody>${writes.map((row) => `<tr><td>${escapeHtmlAttr(row.label)}</td><td class="cost-cell-right">${row.calls}</td><td class="cost-cell-right">${row.tokens}</td><td class="cost-cell-right">${escapeHtmlAttr(row.cost)}</td></tr>`).join('')}</tbody></table>` : '');
+const UNCACHED_HTML = `<h4 class="costs-period-subtitle">Uncached input by what preceded it</h4>
+        <table class="cost-table costs-period-writes costs-period-uncached"><thead><tr><th>Before the uncached input</th><th class="cost-cell-right">Calls</th><th class="cost-cell-right">Uncached</th></tr></thead><tbody></tbody></table>`;
+
+const partRow = {
+    key: (part) => part.key,
+    make: (part) => rowFrom(`<div><dt><i data-cost-class="${part.key}"></i>${part.label}</dt><dd></dd></div>`),
+    write: (row, part) => writeText(row.querySelector('dd'), part.text),
+};
+// A table's row kept by its first field: its cells say `fields` of the item, the first at the left and the rest at the right.
+const cellRow = (fields) => ({
+    key: (row) => row[fields[0]],
+    make() {
+        const tr = document.createElement('tr');
+        fields.forEach((_, at) => { tr.appendChild(document.createElement('td')).className = at ? 'cost-cell-right' : ''; });
+        return tr;
+    },
+    write: (tr, row) => fields.map((field, at) => writeText(tr.children[at], row[field])).some(Boolean),
+});
+const writeRow = cellRow(['label', 'calls', 'tokens', 'cost']);
+const uncachedRow = cellRow(['label', 'calls', 'tokens']);
+const upstreamRow = cellRow(['provider', 'calls', 'cost', 'perM', 'cacheHit']);
+const MORE_MODELS = Symbol('more models');
+
+// A model's article keeps its nodes by its name. Its fold of providers opens as the owner last left it (`openUpstreams`)
+// when the article is made; while the article stays, the fold's own state is the owner's. The list's More is a row of it.
+const modelRows = (openUpstreams) => ({
+    key: (item) => (item.more ? MORE_MODELS : item.name),
+    make(item) {
+        if (item.more) return rowFrom('<button type="button" class="btn btn-ghost btn-sm ui-list-more costs-period-more" data-cost-period-more="1"></button>');
+        const article = rowFrom(MODEL_HTML);
+        const fold = article.querySelector('.costs-period-upstreams');
+        fold.setAttribute('data-cost-upstreams', item.name);
+        fold.open = openUpstreams.has(item.name);
+        return article;
+    },
+    write(article, model) {
+        if (model.more) return writeText(article, model.more);
+        const [name, sum, bar, parts, fold, notes] = ['.costs-period-name', '.costs-period-sum', '.costs-period-bar', '.costs-period-parts',
+            '.costs-period-upstreams', '.costs-copy'].map((selector) => article.querySelector(selector));
+        const providers = model.upstreams?.length > 1 ? model.upstreams : [];
+        bar.hidden = !model.bar;
+        bar.setAttribute('aria-label', model.parts.map((part) => `${part.label} ${percent(part.share)}`).join(', '));
+        patchRows(parts, model.parts, partRow);
+        fold.hidden = !providers.length;
+        patchRows(fold.querySelector('tbody'), providers, upstreamRow);
+        notes.hidden = !model.notes.length;
+        return [writeText(name, model.name), writeText(sum, model.sum), writeText(notes, model.notes.join(' ')),
+            writeText(fold.querySelector('summary'), providers.length ? `By provider (${number(providers.length)})` : ''),
+            writeHtml(bar, model.parts.filter((part) => part.share > 0)
+                .map((part) => `<i data-cost-class="${part.key}" style="--share:${part.share * 100}"></i>`).join(''))].some(Boolean);
+    },
+});
+// The writes host's two captioned tables, each there while it has rows: a section keeps its heading, table and rows.
+const WRITE_SECTIONS = [['writes', WRITES_HTML, writeRow], ['uncached', UNCACHED_HTML, uncachedRow]];
+function paintWrites(host, writes, uncached = []) {
+    const rows = { writes, uncached };
+    patchRows(host, WRITE_SECTIONS.filter(([name]) => rows[name].length), {
+        key: ([name]) => name,
+        make: ([, html]) => rowFrom(`<div>${html}</div>`),
+        write(section, [name, , spec]) { patchRows(section.querySelector('tbody'), rows[name], spec); return false; },
+    });
+}
 
 async function fetchPeriod(period, signal) {
     const response = await apiFetch(`/api/cost-breakdown?period=${encodeURIComponent(period)}`, { signal });
@@ -167,9 +247,27 @@ export function mountCostPeriod(host, { load = fetchPeriod, period = '24h' } = {
     const modelsEl = host.querySelector('.costs-period-models');
     const writesEl = host.querySelector('.costs-period-writes-host');
     const noteEl = host.querySelector('.costs-period-note');
+    const MODEL_PAGE_CAP = 20;
     let chosen = period;
     let read = 0;
     let pending = null;  // the read out; a later choice or the page's leaving gives its connection back at once
+    let showAllModels = false;
+    let lastModels = [];
+    const openUpstreams = new Set();  // survives Refresh and period re-renders (DESIGN §10)
+    const captureOpenUpstreams = () => {
+        modelsEl.querySelectorAll?.('details[data-cost-upstreams]').forEach((el) => {
+            const name = el.dataset?.costUpstreams || el.getAttribute?.('data-cost-upstreams') || '';
+            if (!name) return;
+            if (el.open) openUpstreams.add(name); else openUpstreams.delete(name);
+        });
+    };
+    const modelRow = modelRows(openUpstreams);
+    const paintModels = () => {
+        const visible = showAllModels || lastModels.length <= MODEL_PAGE_CAP ? lastModels : lastModels.slice(0, MODEL_PAGE_CAP);
+        const hiddenCount = lastModels.length - visible.length;
+        const more = lastModels.length > MODEL_PAGE_CAP ? [{ more: showAllModels ? 'Show fewer' : `Show all (${number(hiddenCount)} more)` }] : [];
+        patchRows(modelsEl, [...visible, ...more], modelRow);
+    };
     async function reload({ ifIdle = false } = {}) {
         if (ifIdle && pending) return;
         const mine = ++read;
@@ -186,16 +284,31 @@ export function mountCostPeriod(host, { load = fetchPeriod, period = '24h' } = {
         try { view = await load(chosen, control?.signal); } catch { view = null; }
         if (mine !== read) return;  // a later choice owns the card, or the page was left
         pending = null;
+        captureOpenUpstreams();
         const shown = costPeriodPresentation(view);
         status.textContent = '';
-        modelsEl.innerHTML = shown.models.map(modelHtml).join('');
-        writesEl.innerHTML = writesHtml(shown.writes);
-        noteEl.textContent = shown.note;
+        lastModels = shown.models;
+        paintModels();
+        paintWrites(writesEl, shown.writes, shown.uncached);
+        writeText(noteEl, shown.note);
     }
+    host.addEventListener('toggle', (event) => {
+        const el = event.target;
+        const name = el?.dataset?.costUpstreams || el?.getAttribute?.('data-cost-upstreams') || '';
+        if (!name) return;
+        if (el.open) openUpstreams.add(name); else openUpstreams.delete(name);
+    }, true);
     host.addEventListener('click', (event) => {
+        if (event.target.closest?.('[data-cost-period-more]')) {
+            captureOpenUpstreams();
+            showAllModels = !showAllModels;
+            paintModels();
+            return;
+        }
         const button = event.target.closest('[data-cost-period]');
         if (!button || button.dataset.costPeriod === chosen) return;
         chosen = button.dataset.costPeriod;
+        showAllModels = false;
         reload();
     });
     function leave() {

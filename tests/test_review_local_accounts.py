@@ -13,13 +13,14 @@ import pytest
 
 from ouroboros import review_history_view as view
 from ouroboros import review_resident_rows as resident
-from ouroboros.artifacts import read_actor_source_bytes, task_artifact_dir_path
+from ouroboros.artifacts import read_actor_source_bytes
 from ouroboros.context_compaction import context_units, unit_kind
 from ouroboros.loop_round_limits import _run_authored_context_view
 from ouroboros.loop_tool_execution import process_tool_results
 from ouroboros.task_results import load_task_result
 from ouroboros.tools.compact_context import _compact_context, record_context_view
 from tests import _legacy_plan_shared as legacy
+from tests._tool_result_delivery_shared import read_menu_json
 from tests.test_main_authored_context import call
 from tests.test_review_view_integration import _three, _capture, _index, harness as _harness, staged_body as _staged_body
 from tests.test_review_history_view import record_view
@@ -64,7 +65,8 @@ def apply_local(ctx, messages, note, *, remove=(), all_units=False, fit_check=No
 
 
 def actor_notes(messages):
-    return [row for row in messages if row.get("role") == "assistant"
+    """The mind's notes in view: host input rows (``user``), never turns of the mind's."""
+    return [row for row in messages if row.get("role") == "user"
             and isinstance(row.get("content"), list)
             and (row["content"][0].get("_context_capsule") or {}).get("authorship") == "actor"]
 
@@ -192,9 +194,11 @@ def test_grouped_closed_history_keeps_current_open_fact_and_exact_paid_artifacts
     observed = _capture(ctx)
     record_context_view(ctx, observed, [])
     inspection = json.loads(_compact_context(ctx, inspect=True))
-    entries = inspection["review_decisions"]["entries"]
+    menu = inspection["review_decisions"]
+    assert menu["source_status"] == "retained"
+    entries = read_menu_json(ctx, menu["source"])["entries"]
     group = [e["decision_ref"] for e in entries if e["groupable"]]
-    current = [e for e in entries if not e["groupable"] and e["bound_decision"]]
+    current = [e for e in entries if not e["groupable"] and e["decision_ref"]]
     assert group and current
     after, receipt, _ = apply_local(ctx, observed, FIRST, all_units=True, review_notes=[
         {"bound_decisions": group, "remark": "Earlier presentation alternatives.", "reason": "I chose charts under the prior owner contract; new accessibility needs may reopen that choice."},
@@ -215,10 +219,11 @@ def test_grouped_closed_history_keeps_current_open_fact_and_exact_paid_artifacts
 
 
 def test_multiple_note_selection_loss_restores_sources_with_gap(harness):
+    from ouroboros import task_source_store as tss
     ctx, _ = _three(harness)
     before, _, _, _, receipt, _ = two_folds(ctx)
     ref = receipt["selected_review_history_view"]["source_ref"]
-    (task_artifact_dir_path(ctx.drive_root, ctx.task_id, create=False) / ref["path"]).unlink()
+    tss.delete_source(ctx.drive_root, ctx.task_id, ref["path"])
     cold = _capture(harness.make_ctx())
     assert "REVIEW_HISTORY_VIEW_SOURCE_UNAVAILABLE" in str(cold)
     assert [row for row in cold if view.REVIEW_HISTORY_MESSAGE_KEY in row] == [

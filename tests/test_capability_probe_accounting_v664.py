@@ -8,6 +8,12 @@ import time
 from tests._usage_store_testing import ledger_rows
 
 
+def _get_time_call():
+    """The call the probe asks the model for: one ``get_time``, as the SDK returns it."""
+    return types.SimpleNamespace(id="call_0", type="function",
+                                 function=types.SimpleNamespace(name="get_time", arguments="{}"))
+
+
 def _queue_records(root, suffix):
     return list((root / "state" / "model_concurrency").glob(f"*/*.{suffix}"))
 
@@ -44,7 +50,7 @@ def test_local_capability_probes_take_the_builtin_servers_slot_and_keep_its_coun
             with mc.measurement_slot(wait=False) as admitted:  # the server's own count, now
                 counted.append(admitted)
             if payload.get("tools"):
-                message = types.SimpleNamespace(content="", tool_calls=[object()])
+                message = types.SimpleNamespace(content="", tool_calls=[_get_time_call()])
             else:
                 message = types.SimpleNamespace(content="hello", tool_calls=[])
             return types.SimpleNamespace(
@@ -76,6 +82,67 @@ def test_local_capability_probes_take_the_builtin_servers_slot_and_keep_its_coun
     mc.reset_for_tests()
 
 
+def test_the_settings_test_is_the_owners_own_action_and_a_background_holder_gives_way(monkeypatch, tmp_path):
+    """The owner pressed Test and waits for its answer: its sends rank as a turn the owner awaits
+    (``model_concurrency.owner_action_calls``), so each probe's ticket sorts as theirs, and a background generation
+    holding the built-in server's one slot gives way to it (its send is cut) instead of the Test waiting for it to end.
+    No cut is armed for the Test itself."""
+    import threading
+
+    from ouroboros import config, llm_attempt
+    from ouroboros import model_concurrency as mc
+    from ouroboros.local_model import LocalModelManager
+    from ouroboros.utils import atomic_write_json
+
+    monkeypatch.setenv("OUROBOROS_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("TOTAL_BUDGET", "10")
+    monkeypatch.delenv("OUROBOROS_MODEL_MAX_CONCURRENCY", raising=False)
+    monkeypatch.setattr(config, "SETTINGS_PATH", tmp_path / "settings.json")
+    monkeypatch.setattr(llm_attempt, "require_physical_dispatch_window", lambda: None)
+    atomic_write_json(tmp_path / "settings.json", {})  # no number chosen: the server's one slot
+    mc.reset_for_tests()
+    ordinals, watches = [], []
+    watch = mc._YieldWatch
+    monkeypatch.setattr(mc, "_YieldWatch", lambda waiter, cut: watches.append(waiter.awaited) or watch(waiter, cut))
+
+    class Completions:
+        def create(self, **payload):
+            ordinals.extend(int(path.name.split("-")[0]) for path in _queue_records(tmp_path, "slot"))
+            message = (types.SimpleNamespace(content="", tool_calls=[_get_time_call()]) if payload.get("tools")
+                       else types.SimpleNamespace(content="hello", tool_calls=[]))
+            return types.SimpleNamespace(choices=[types.SimpleNamespace(message=message)],
+                                         usage=types.SimpleNamespace(completion_tokens=1))
+
+    class Cut:  # ``net_transport.SendCut`` as the queue sees it
+        def __init__(self):
+            self.done = threading.Event()
+
+        def cut(self):
+            self.done.set()
+
+    monkeypatch.setitem(sys.modules, "openai", types.SimpleNamespace(
+        OpenAI=lambda **_kwargs: types.SimpleNamespace(chat=types.SimpleNamespace(completions=Completions()))))
+    manager, cut, holding = LocalModelManager(), Cut(), threading.Event()
+
+    def background():  # a background generation on the server the Test reaches, its send cuttable
+        with mc.model_call_slot("local-model", True, route=mc.built_in_route(int(manager._port)), cut=cut):
+            holding.set()
+            cut.done.wait(10)  # it ends once its connection is shut
+
+    holder = threading.Thread(target=background, name="background")
+    holder.start()
+    try:
+        assert holding.wait(30)
+        assert manager.test_tool_calling()["success"] is True
+    finally:
+        holder.join(30)
+    assert cut.done.is_set(), "the background generation did not give way to the Test"
+    assert len(ordinals) == 2 and all(ordinal < mc._BACKGROUND for ordinal in ordinals)  # the Test's slots: awaited
+    assert watches == [False], "only the background holder's send can be cut"
+    assert not _queue_records(tmp_path, "slot") and not _queue_records(tmp_path, "ticket")
+    mc.reset_for_tests()
+
+
 def test_local_model_capability_checks_are_accounted_and_inherit_task_scope(
     monkeypatch,
     tmp_path,
@@ -89,7 +156,7 @@ def test_local_model_capability_checks_are_accounted_and_inherit_task_scope(
         def create(self, **payload):
             provider_calls.append(payload)
             if payload.get("tools"):
-                message = types.SimpleNamespace(content="", tool_calls=[object()])
+                message = types.SimpleNamespace(content="", tool_calls=[_get_time_call()])
             else:
                 message = types.SimpleNamespace(content="hello", tool_calls=[])
             usage = types.SimpleNamespace(completion_tokens=1)
@@ -194,7 +261,7 @@ def test_the_settings_probe_queues_at_the_endpoint_its_own_client_reaches(monkey
                 # held that queue instead ends here as ModelSlotTimeout, never as an unbounded wait.
                 other_entered.append("entered")
             if payload.get("tools"):
-                message = types.SimpleNamespace(content="", tool_calls=[object()])
+                message = types.SimpleNamespace(content="", tool_calls=[_get_time_call()])
             else:
                 message = types.SimpleNamespace(content="hello", tool_calls=[])
             return types.SimpleNamespace(

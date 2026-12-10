@@ -251,11 +251,16 @@ def test_driver_late_caption_playback_evidence(packages, evidence, timing):
             await asyncio.wait_for(running, 2)
             assert host.results == [None] and transport.closed
             evidence.update(timing=timing, rows=host.rows, sent=transport.sent)
-            assert len(host.rows) == 1
+            played = timing == "played_before_caption"  # the page's report of the exact 100 ms, before its receipt
+            assert len(host.rows) == (2 if played else 1)
             row = host.rows[0]
-            assert row["completed"] is (timing == "played_before_caption")
+            assert row["completed"] is False  # written before the answer's terminal receipt proved it whole
             assert row["interrupted"] is (timing == "interrupted_before_caption")
-            assert row["played_ms"] == (100 if timing == "played_before_caption" else 0)
+            assert row["played_ms"] == (100 if played else 0)
+            if played:  # that receipt brings the page's proof once, beside the same words
+                proof = host.rows[1]
+                assert (proof["text"], proof["item_id"], proof["completed"]) == (row["text"], row["item_id"], True)
+                assert (proof["played_by"], proof["played_ms"]) == ("owner", 100)
         finally:
             host.hub.close("fixture_done")
             if not running.done():

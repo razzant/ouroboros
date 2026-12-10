@@ -939,6 +939,18 @@ def test_rejected_wake_is_typed_and_retried_on_its_schedule(clock):
     assert clock.clock.next_wake_at == now + DEFAULT * 4
 
 
+def test_a_wake_whose_tariff_is_being_read_is_due_again_at_the_next_tick(clock):
+    """#5062: at a reached limit the own wake's tariff may still be read off the loop (``tariff_reading``): no
+    back-off, no rejection record, the outcome unchanged; the next tick asks again and launches once it is known."""
+    now = T0 + FLOOR + 1
+    clock.receipt.update({"admitted": False, "task_id": "", "reason": "tariff_reading"})
+    assert clock.clock.tick(now) == "rejected:tariff_reading"
+    assert clock.clock.next_wake_at <= now and clock.clock.status_snapshot()["last_wake_outcome"] != "rejected:tariff_reading"
+    assert not [row for row in _events(clock.root) if row["type"] == "consciousness_wake_rejected"]
+    clock.receipt.update({"admitted": True, "task_id": "wake0001", "reason": ""})
+    assert clock.clock.tick(now + 0.5) == "launched"
+
+
 # --- finish -----------------------------------------------------------------------
 
 
@@ -1209,6 +1221,7 @@ def test_unknown_or_unwritable_state_refuses_the_mind_and_the_owners_stop_still_
         raise StateUnavailable("lock_timeout", "update")
 
     monkeypatch.setattr(held.state, "update_state", unwritable)
+    assert clock.start().startswith("The clock was already on. This Start was not saved") and clock.enabled
     said = clock.stop(source=OWNER_STOP)
     assert said.startswith("Consciousness off") and clock.enabled is False
     assert " Not saved (runtime state unavailable, lock_timeout): the stop holds in this process only." in said
@@ -1222,6 +1235,37 @@ def test_unknown_or_unwritable_state_refuses_the_mind_and_the_owners_stop_still_
     clock.stop(source=AGENT_STOP)  # the mind's next stop saves the stop this process holds as the owner's
     assert held.saved() == ((True, False), (True, "owner"))
     assert clock.start(source=AGENT_STOP) == held_stop_text("owner")
+
+
+def test_a_test_clocks_local_stop_and_the_own_time_gate_agree(held, monkeypatch):
+    from ouroboros.consciousness import OWNER_STOP
+    from ouroboros.consciousness_view import describe_consciousness_state
+    from supervisor import panic_choice
+    from supervisor.consciousness_carriers import observe_own_time, own_time_enabled
+    from supervisor.queue_schedules import own_time_waits
+    from supervisor.state import StateUnavailable
+
+    monkeypatch.setattr(panic_choice, "_START_HANDLER", [lambda: held.clock])
+    row = {"writer_kind": "consciousness", "assignment_writer_recorded": True,
+           "writer_origin": {"work_kind": "consciousness", "initiator": "consciousness"}}
+    assert own_time_enabled(held.root) and not own_time_waits(row, held.root)
+    real = held.state.update_state
+
+    def refuse_write(*_args, **_kwargs):
+        raise StateUnavailable("lock_timeout")
+
+    monkeypatch.setattr(held.state, "update_state", refuse_write)
+    assert "holds in this process only" in held.clock.stop(source=OWNER_STOP)
+    assert held.saved()[0] == (True, True)  # the synthetic store still reports the old value
+    assert observe_own_time(held.root) == "off" and own_time_waits(row, held.root)
+    from supervisor.consciousness_carriers import _stopped_here
+
+    assert not _stopped_here(held.root / "other-profile")  # a different profile has no local veto from this clock
+    assert not own_time_waits({"writer_kind": "owner", "assignment_writer_recorded": True}, held.root)
+    assert describe_consciousness_state(held.clock.status_snapshot(), True)["enabled"] is False
+    monkeypatch.setattr(held.state, "update_state", real)
+    assert held.clock.start().startswith("Consciousness on:")
+    assert observe_own_time(held.root) == "on" and not own_time_waits(row, held.root)
 
 
 def test_a_backup_only_failure_says_what_was_saved_and_the_next_tick_agrees(held, monkeypatch):
@@ -1254,6 +1298,41 @@ def test_a_backup_only_failure_says_what_was_saved_and_the_next_tick_agrees(held
     assert clock.enabled is False and restarted.enabled is False, "the stop the reply named is the saved one"
 
 
+@pytest.mark.parametrize("action", ["start", "stop"])
+@pytest.mark.parametrize("failure", ["recovery_backup", "decision_primary"])
+def test_switch_receipt_requires_the_requested_decision_on_disk(held, monkeypatch, action, failure):
+    from ouroboros.consciousness import OWNER_STOP
+
+    state, clock = held.state, held.clock
+    if action == "start":
+        clock.stop(source=OWNER_STOP)
+    assert clock.enabled is (action == "stop")
+    prior = state.STATE_PATH.read_bytes()
+    real_write = state.atomic_write_text
+    recovering = failure == "recovery_backup"
+    failed_path = state.STATE_LAST_GOOD_PATH if recovering else state.STATE_PATH
+    if recovering:
+        state.STATE_PATH.unlink()  # the next write restores the old primary before it runs the switch mutator
+
+    def fail_one_copy(path, content):
+        if path == failed_path:
+            raise OSError("unwritable")
+        return real_write(path, content)
+
+    monkeypatch.setattr(state, "atomic_write_text", fail_one_copy)
+    said = getattr(clock, action)(source=OWNER_STOP)
+    reason = "backup_write_failed" if recovering else "primary_write_failed"
+    assert reason in said and "Saved, but" not in said, said
+    assert ("nothing was started" if action == "start" else "the stop holds in this process only") in said, said
+    assert clock.enabled is False
+    current = state.STATE_PATH.read_bytes()
+    if recovering:
+        assert json.loads(current)["bg_consciousness_enabled"] is (action == "stop")
+        assert held.saved() == ((False, None), (False, None)), "restoring a copy confirms neither switch control"
+    else:
+        assert current == prior
+
+
 def test_a_queued_tool_start_meets_the_stop_the_owner_placed_after_it(held):
     """The tool only queues; the clock decides when the supervisor runs the event, against the stop standing then."""
     from ouroboros.consciousness import OWNER_STOP, held_stop_text
@@ -1278,9 +1357,10 @@ def test_status_snapshot_carries_the_alarm_facts(clock):
         "last_wake_outcome", "last_error", "spent_24h_usd", "daily_usd", "allowance_resets_at",
         "tasks_running", "max_tasks", "live_wake_task_id", "unknown_unmetered", "integrity_degraded",
         "spend_by_cause", "counted_roots", "places_brief", "appointment_at", "live_wake_held",
-        "live_wake_hold", "allowance_status", "allowance_open_rows", "allowance_room_after", "model_route",
+        "live_wake_hold", "allowance_status", "allowance_open_rows", "allowance_room_after", "model_route", "stop_held_here",
     }
     assert snapshot["enabled"] is True and snapshot["level"] == "act"
+    assert snapshot["stop_held_here"] is False
     assert snapshot["unknown_unmetered"] == 0 and snapshot["integrity_degraded"] is False
     assert snapshot["next_wake_at"].startswith("2027-") and snapshot["last_wake_at"] == ""
     assert snapshot["spent_24h_usd"] == 2.5 and snapshot["daily_usd"] == 20.0
@@ -1473,6 +1553,7 @@ def test_off_names_the_roots_it_leaves_running_on_my_humans_cited_words(clock, m
     """Owner 06.11 (3A): the switch stops autonomous work, not work started on a verified cite of my human's words,
     and its one Main row says which roots keep running and on which words; without such roots it adds nothing."""
     import supervisor.consciousness_carriers as carriers
+    from ouroboros.schedule_contract import keep_corpus_text
     from supervisor import queue as q
 
     cited = {"source": "place_owner", "content": "Проверь экономику", "basis": "cited", "carried": True}
@@ -1487,6 +1568,10 @@ def test_off_names_the_roots_it_leaves_running_on_my_humans_cited_words(clock, m
     schedules = [{"id": "sched-1", "enabled": True, "writer_kind": "owner", "task": {"metadata": {"owner_corpus": [span]}}},
                  {"id": "sched-off", "enabled": False, "writer_kind": "owner", "task": {"metadata": {"owner_corpus": [span]}}},
                  {"id": "sched-own", "enabled": True, "writer_kind": "consciousness", "task": {"metadata": {"owner_corpus": [span]}}}]
+    schedules.append({**schedules[0], "id": "edited", "task": {"text": "Prepare a different report.", "metadata": {
+        "owner_corpus": [span], "objective_author": {"kind": "schedule_api"}}}})
+    schedules[0]["task"]["text"] = "Prepare the requested report."
+    keep_corpus_text(schedules[0])
     monkeypatch.setattr(q, "list_scheduled_tasks", lambda _root=None: {"tasks": schedules})
     assert carriers.cited_owner_schedules(None) == [("sched-1", "Проверь экономику")]
     stopped = []

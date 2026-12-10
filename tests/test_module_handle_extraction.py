@@ -66,7 +66,7 @@ LEAVES: dict[str, tuple[str, str, frozenset[str]]] = {
     # The lane's doors admit only (owner decision 1A): the actor and the event bus are the
     # carrier's (``inline_carrier`` reads them for the two inline executors), not this leaf's.
     "supervisor/worker_chat_lane.py": ("supervisor/workers.py", "_pool", frozenset({
-        "DRIVE_ROOT", "REPO_DIR", "_repo_writer_gate_lock",
+        "DRIVE_ROOT", "REPO_DIR", "_repo_writer_gate_lock", "_repo_writer_gate_reason",
         "_origin_from_mapping", "_repo_writer_turn_allowed",
         "_report_binding_failure", "load_state",
         "repo_writer_admission_closed", "send_with_budget",
@@ -107,9 +107,9 @@ LEAVES: dict[str, tuple[str, str, frozenset[str]]] = {
     # L5 (server-saturation sprint): publication left the restore leaf for its own owner; the
     # capture reads the live maps and the publication record through the same handle.
     "supervisor/queue_publication.py": ("supervisor/queue.py", "_queue", frozenset({
-        "ACCEPTANCE_FENCES", "BUDGET_ROOT_FENCES", "DRIVE_ROOT", "INITIALIZED", "PENDING", "PRIOR_DIRECT_ROOTS",
-        "QUEUE_PUBLICATION", "QUEUE_SNAPSHOT_PATH", "RUNNING", "_queue_lock", "atomic_write_text",
-        "persist_queue_snapshot",
+        "ACCEPTANCE_FENCES", "BUDGET_ROOT_FENCES", "DRIVE_ROOT", "DURABLE_ADMISSIONS", "INITIALIZED",
+        "PENDING", "PRIOR_DIRECT_ROOTS", "QUEUE_PUBLICATION", "QUEUE_SNAPSHOT_PATH", "RETURNS_NAMED",
+        "RUNNING", "_DURABLE_SETTLED", "_queue_lock", "atomic_write_text", "persist_queue_snapshot",
     })),
     "supervisor/queue_timeouts.py": ("supervisor/queue.py", "_queue", frozenset({
         "BUDGET_ROOT_FENCES", "DRIVE_ROOT", "FINALIZATION_GRACE_SEC", "HEARTBEAT_STALE_SEC", "PENDING",
@@ -180,7 +180,8 @@ LEAVES: dict[str, tuple[str, str, frozenset[str]]] = {
         "note_override_landing", "record_bound_commit_success", "run_cmd",
     })),
     "ouroboros/tools/git_plumbing.py": ("ouroboros/tools/git.py", "_git", frozenset({
-        "_BINARY_EXTENSIONS", "acquire_exclusive_file_lock", "format_protected_paths",
+        "_BINARY_EXTENSIONS", "_authorized_managed_update_resolver", "_unstage_candidate",
+        "acquire_exclusive_file_lock", "format_protected_paths",
         "get_runtime_mode", "run_cmd", "system_repo_dir_for", "unlink_lockfile",
         "write_text",
     })),
@@ -200,7 +201,7 @@ LEAVES: dict[str, tuple[str, str, frozenset[str]]] = {
         "_acquire_git_lock",
         "_aggregate_review_verdict",
         "_authorized_managed_update_resolver", "_check_overlapping_review_attempt",
-        "_current_runtime_mode", "_ensure_gitignore", "_finalize_blocked_review",
+        "_current_runtime_mode", "_finalize_blocked_review",
         "_finalize_pending_review", "_fingerprint_staged_diff", "_free_cycle_gate",
         "_handle_revalidation_failure", "_install_paid_dispatch_stamp",
         "_preflight_and_tests_gate",
@@ -210,7 +211,7 @@ LEAVES: dict[str, tuple[str, str, frozenset[str]]] = {
         "_review_binding_precondition_error", "_review_custody_pending",
         "_review_cycle_infra_failure", "_run_parallel_review",
         "_run_reviewed_stage_cycle", "_stage_candidate_for_review", "_staged_index",
-        "_subject_binding_mismatch_outcome", "_unstage_binaries", "_unstage_candidate",
+        "_subject_binding_mismatch_outcome",
         "classify_review_block", "handle_revalidation_failure",
         "mode_allows_protected_write",
         "protected_paths_in", "run_cmd", "safe_relpath",
@@ -347,6 +348,7 @@ LEAVES: dict[str, tuple[str, str, frozenset[str]]] = {
     "ouroboros/delivery_facts.py": ("ouroboros/loop.py", "_loop", frozenset({
         "_arm_delivery_control", "_append_or_merge_user_message", "_publish_delivery_candidate",
         "_emit_round_progress", "_delivery_evidence_state", "_replace_delivery_candidate",
+        "_unaccepted_delivery_binding",  # a repaired kept answer's new display hash (``show_repaired``)
     })),
     "ouroboros/loop_delivery.py": ("ouroboros/loop.py", "_loop", frozenset({
         'TERMINAL_ORIGIN_MODEL_FINAL', '_LoopExitContext',
@@ -379,7 +381,7 @@ LEAVES: dict[str, tuple[str, str, frozenset[str]]] = {
         '_publish_delivery_candidate', '_record_forced_finalization', '_release_for_owner_followup',
         '_replace_delivery_candidate', '_resolve_forced_delivery_control_body', '_retire_main_reasoning',
         '_server_web_allowed_by_task',
-        'call_llm_with_retry',
+        'call_llm_with_retry', 'final_request',
         '_rebind_context_fit_plan',  # fit the forced candidate's acting route before pricing or sending
         'last_physical_attempt_capture',  # a usable wrap-up answers its own send's start hint (#3896)
     })),
@@ -406,6 +408,7 @@ LEAVES: dict[str, tuple[str, str, frozenset[str]]] = {
     "ouroboros/loop_routes.py": ("ouroboros/loop.py", "_loop", frozenset({
         "_apply_runtime_overrides", "_rebind_context_fit_plan",
         "_measure_round_main_fit",  # a start hint's rebound resend (#3896)
+        "_append_or_merge_user_message",  # the host line on a Max I asked back (#3343)
     })),
     "ouroboros/loop_nudges.py": ("ouroboros/loop.py", "_loop", frozenset({
         "_TREE_ACCOUNTING_MAX_STALE_SEC", "_append_or_merge_user_message",

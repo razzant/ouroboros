@@ -331,7 +331,7 @@ def test_owner_reconnect_retries_a_paused_channel_only_and_never_past_a_panic(
     monkeypatch.setattr(peer_links, "read_registry", lambda _root: {"links": {lid: dict(row)}, "accepting": {}})
     monkeypatch.setattr(places, "place_records", lambda *_a, **_k: records)
     monkeypatch.setattr(place_projection, "switch_state", lambda *_a, **_k: switch)
-    monkeypatch.setattr("ouroboros.consciousness.panic_blocks_wake", lambda _root: False)
+    monkeypatch.setattr("ouroboros.consciousness.panic_blocks_wake", lambda _root, **_kw: False)
     monkeypatch.setattr(peer_ssh, "_MODULE_PANIC_REQUESTED", False)
     mgr = peer_ssh_manager._PeerSshManager(tmp_path)
     mgr._owner_reconnected.add(lid)  # left by an earlier Reconnect while Active: this retry never reads it
@@ -363,7 +363,7 @@ def test_an_earlier_active_reconnect_admits_nothing_on_pause_or_during_a_panic(
            "ssh_alias": "box", "remote_door_dir": "/fixture"}
     records = places.PlaceRecords(revision=1, places={"p": place}, circles=(), choices={})
     monkeypatch.setattr(peer_channel, "door_status", lambda _: {"listening": True})
-    monkeypatch.setattr("ouroboros.consciousness.panic_blocks_wake", lambda _root: panicking)
+    monkeypatch.setattr("ouroboros.consciousness.panic_blocks_wake", lambda _root, **_kw: panicking)
     monkeypatch.setattr(peer_ssh, "_MODULE_PANIC_REQUESTED", False)
     mgr = peer_ssh_manager._PeerSshManager(tmp_path)
     mgr._owner_reconnected.add(lid)
@@ -515,10 +515,15 @@ def test_ssh_auto_projection_is_not_inferred_from_alias(managed_link):
         assert view["ssh_alias"] == "box"
 
 
-def test_place_list_shares_one_places_and_switch_projection_read(managed_link, monkeypatch):
+@pytest.mark.parametrize("enabled", [False, True])
+def test_place_list_shares_one_places_and_switch_projection_read(managed_link, monkeypatch, enabled):
     from ouroboros import presence_admission
+    from supervisor import panic_choice
 
     root = managed_link.root
+    init_control_state(root, enabled=enabled)
+    monkeypatch.delenv("OUROBOROS_IN_WORKER", raising=False)
+    monkeypatch.setattr(panic_choice, "bound_clock", lambda: None)  # before supervisor ready
     for i in range(3):
         _link(root, f"paused-link-{i}", state="paused")
     reads, strict = [], []
@@ -530,8 +535,9 @@ def test_place_list_shares_one_places_and_switch_projection_read(managed_link, m
         return original(*args, **kwargs)
 
     def switch_causes(path, *, include_channel=False):
-        strict.append(include_channel)
-        return switch(path, include_channel=include_channel)
+        result = switch(path, include_channel=include_channel)
+        strict.append((include_channel, result))
+        return result
 
     monkeypatch.setattr(places, "place_records", place_records)
     monkeypatch.setattr(place_projection, "place_records", place_records)
@@ -539,7 +545,9 @@ def test_place_list_shares_one_places_and_switch_projection_read(managed_link, m
     projection = place_projection.places_view(root, owner_reading=True)
     paused = [p for p in projection["places"] if p["state"] == "paused"]
     assert len(paused) == 3 and all(p["link"]["channel"]["reason"] == "not_started" for p in paused)
-    assert reads == [{"persist_import": False}] and strict == [True], (reads, strict)
+    assert reads == [{"persist_import": False}]
+    # Saved On is sufficient for the boot-time holder, not a live On for Places.
+    assert strict == [(True, ("unknown", "on") if enabled else ("off", "off"))]
     assert peer_ssh_manager.get_manager(root, create=False) is None, "GET must not create a manager"
 
 

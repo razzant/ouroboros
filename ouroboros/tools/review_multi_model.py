@@ -174,32 +174,22 @@ def _handle_multi_model_review(ctx: ToolContext, content: str = "",
                                 usage_attribution: dict = None,
                                 retry_key: str = "", task_evidence: dict = None,
                                 layer: str = "body", checking_source: dict = None,
-                                preflight_execution: dict = None) -> str:
+                                preflight_execution: dict = None, authored_frames: dict = None) -> str:
     if models is None:
         models = []
     try:
-        try:
-            asyncio.get_running_loop()
-            import concurrent.futures
-            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-                # copy_context (the plan_review precedent): the caller's usage
-                # scope — the fence the wave was admitted with — rides into
-                # the loop thread instead of a bare pool thread's empty context.
-                result = pool.submit(
-                    contextvars.copy_context().run,
-                    asyncio.run,
-                    _multi_model_review_async(content, prompt, models, ctx, stable_prefix_len,
-                                              routes, session_task, session_root, row_plan,
-                                              surface, session_policy, usage_attribution,
-                                              retry_key, task_evidence, layer=layer, checking_source=checking_source,
-                                              preflight_execution=preflight_execution),
-                ).result()
-        except RuntimeError:
-            result = asyncio.run(_multi_model_review_async(content, prompt, models, ctx, stable_prefix_len,
-                                                           routes, session_task, session_root, row_plan,
-                                                           surface, session_policy, usage_attribution,
-                                                           retry_key, task_evidence, layer=layer, checking_source=checking_source,
-                                                           preflight_execution=preflight_execution))
+        from ouroboros.review_wave import ReviewCallView, detach_review_call, run_review_coroutine
+
+        # The loop runs in its own thread under a copy of the caller's context (its usage scope:
+        # the fence the wave was admitted with); an interrupted caller never joins the wave and
+        # leaves the started run its own call, apart from the next call on this ctx.
+        call = ReviewCallView(ctx) if ctx is not None else None
+        result = run_review_coroutine(_multi_model_review_async(
+            content, prompt, models, call, stable_prefix_len, routes, session_task, session_root, row_plan,
+            surface, session_policy, usage_attribution, retry_key, task_evidence, layer=layer,
+            checking_source=checking_source, preflight_execution=preflight_execution, authored_frames=authored_frames),
+            leave=None if call is None else (
+                lambda run: detach_review_call(call, review_request_task_id(ctx), str(session_root or ""), run)))
         text = json.dumps(result, ensure_ascii=False)
         if "error" in result:
             from ouroboros.tools.tool_result import ToolResult, _publish_tool_result
@@ -230,7 +220,7 @@ async def _query_model(
     native_retrieval: bool = False, resolved_wave_id: str = "",
     session_access: str = "", checking_source: dict = None, preflight_execution: dict = None,
     processing_preference: str | None = None, parts: Any = None,
-    additional: bool = False, severity_policy: dict = None, engine: str = "",
+    additional: bool = False, severity_policy: dict = None, engine: str = "", authored_frames: dict = None,
 ):
     slot = None
     try:
@@ -258,6 +248,12 @@ async def _query_model(
             session_task += "\n\n" + commit_review_evidence_section(evidence, delivery="session" if delegated else "native")
             if not delegated:
                 policy["native_data_root"] = evidence["data_root"]
+        from ouroboros.review_frames import FRAMES_KEY, frames_section
+        frames = authored_frames or {}
+        if retrieves and frames:  # the author's frames: a tool-round seat opens the stored files, a session its copies
+            session_task += "\n\n" + frames_section(frames, delivery="session" if delegated else "native")
+            if not delegated and any(frame.get("status") == "frozen" for frame in frames.get("frames") or ()):
+                policy.setdefault("native_data_root", frames["data_root"])  # a stored frame to open; a gap opens nothing
         from ouroboros.reviewer_window import reviewer_window_binding
 
         _out_budget = (_review_output_budget() if delegated else review_output_allowance(
@@ -278,7 +274,8 @@ async def _query_model(
             policy=policy,
             # The wave's frozen exhibits, persisted with the request for an exact rejoin.
             evidence={**({"task_execution": evidence} if evidence else {}),
-                      **({"preflight_execution": preflight_execution} if preflight_execution else {})},
+                      **({"preflight_execution": preflight_execution} if preflight_execution else {}),
+                      **({FRAMES_KEY: frames} if frames else {})},
             evidence_refs=commit_review_evidence_refs(evidence),
             usage_attribution=usage_attribution or {},
             resolved_wave_id=resolved_wave_id,
@@ -357,7 +354,7 @@ async def _multi_model_review_async(content: str, prompt: str,
                                      usage_attribution: dict = None,
                                      retry_key: str = "", task_evidence: dict = None,
                                      layer: str = "body", checking_source: dict = None,
-                                     preflight_execution: dict = None):
+                                     preflight_execution: dict = None, authored_frames: dict = None):
     from ouroboros.review_execution import ReviewRouteKind
     from ouroboros.reviewer_slot_config import row_plan_retrieves
 
@@ -448,7 +445,7 @@ async def _multi_model_review_async(content: str, prompt: str,
                      additional=_row_vector("additional", lambda idx: False)[idx],
                      severity_policy=(row_plan or {}).get("severity_policy"),
                      retry_key=retry_key, subagent_id=row_actors[idx], use_local=row_local[idx], task_evidence=task_evidence,
-                     preflight_execution=preflight_execution,
+                     preflight_execution=preflight_execution, authored_frames=authored_frames,
                      resolved_wave_id=fan_out_wave, session_access=row_access[idx], checking_source=checking_source,
                      engine=row_engines[idx],
                      native_retrieval=row_retrieves[idx] and row_routes[idx] is ReviewRouteKind.API_CHAT)

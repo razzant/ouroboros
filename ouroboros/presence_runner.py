@@ -872,8 +872,12 @@ def _log_dialogue(
     client_message_id: str = "",
     ts: str = "",
     historical_import: Mapping[str, Any] | None = None,
+    delivery: Mapping[str, Any] | None = None,
+    version_of: Mapping[str, Any] | None = None,
 ) -> Any:
-    """Write one room row; an inbound one returns its store receipt. ``ts``/``historical_import``:
+    """Write one room row; an inbound one returns its store receipt. ``delivery``: an outgoing row's own receipt
+    when it has one (a call's playback), else ``authored``; ``version_of``: the row it is a later version of (a call's
+    corrected or proven words, ``presence_call.record_call_utterance``). ``ts``/``historical_import``:
     an imported earlier message keeps its provider send time and immutable marker (``presence_history``).
     Every new arrival, live or imported, keeps its provider send time and order (``source_order``)."""
     from ouroboros import chat_chain
@@ -910,7 +914,7 @@ def _log_dialogue(
             "actor": dict(speaker or event.actor),
             "conversation": dict(event.conversation),
             "message": dict(event.message),
-            **({"delivery": {"state": "authored"}} if direction == "out" else {}),
+            **({"delivery": dict(delivery or {"state": "authored"})} if direction == "out" else {}),
         },
         "presence_provenance": presence_provenance_from_task(task),
         "task_id": task_id,
@@ -919,6 +923,7 @@ def _log_dialogue(
         **{key: task[key] for key in ("attachment_manifest", "attachment_manifest_ref") if key in task},
         **({"historical_import": dict(historical_import)} if historical_import is not None else {}),
         **({"source_order": block} if block is not None else {}),
+        **({"version_of": dict(version_of)} if version_of else {}),
     }
     if direction == "in" and (identity := getattr(event, "identity", None)) is not None:
         row["transport"]["identity"] = identity
@@ -1326,14 +1331,22 @@ def run_presence_turn(
                 and not any(row.get("direction") == "in" for row in prior_rows)):
             log_dialogue(direction="in", user_id=actor_id, text=event.text or task["text"])
         if admission.place is not None:
-            from ouroboros.place_intake import WAKE_IMPORT_PENDING, decide_attention, settle_heard
-            # A call keeps the door's bot opt-in on this read; ordinary text wakes on a bot as on a person.
-            decision, allowance = decide_attention(Path(drive_root), admission, event, call=live_turn is not None)
+            from ouroboros.place_intake import (
+                COST_ACCOUNTING_UNAVAILABLE, WAKE_IMPORT_PENDING, decide_attention, settle_heard,
+            )
+            # A call keeps the door's bot opt-in on this read; ordinary text wakes on a bot as on a person. A call's
+            # money is its realtime route's own check; every other focus asks the total budget for its route here.
+            decision, allowance = decide_attention(Path(drive_root), admission, event,
+                                                   task=None if live_turn is not None else task,
+                                                   call=live_turn is not None)
             if decision == "silent":
                 return settle_heard(Path(drive_root), task, event, allowance["reason"],
                                     captured_task_id=_task_id(admission, event))
             if decision == "retry":
-                error = (PresenceTurnError(WAKE_IMPORT_PENDING, "place") if allowance.get("reason") == WAKE_IMPORT_PENDING
+                reason = allowance.get("reason")
+                error = (PresenceTurnError(WAKE_IMPORT_PENDING, "place") if reason == WAKE_IMPORT_PENDING
+                         else PresenceTurnError(COST_ACCOUNTING_UNAVAILABLE, "budget")
+                         if reason == COST_ACCOUNTING_UNAVAILABLE
                          else PresenceTurnError("consciousness_allowance_exhausted", "allowance"))
                 error.disposition, error.retry_after = "retry", allowance["retry_after"]
                 raise error

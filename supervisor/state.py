@@ -16,6 +16,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from ouroboros.config import DATA_DIR
 from ouroboros.contracts.schema_versions import SCHEMA_VERSION_KEY
+from ouroboros.installation_stop import confirm_absent, unconfirmed_controls
 from ouroboros.platform_layer import acquire_exclusive_file_lock, release_exclusive_file_lock
 from ouroboros.utils import append_jsonl, assert_test_data_path, utc_now_iso, write_bytes_atomic  # noqa: F401 -- assert_test_data_path re-exported: the guard moved to the utils leaf so append_jsonl shares it; state.assert_test_data_path callers keep working
 
@@ -41,15 +42,15 @@ STATE_LOCK_PATH: pathlib.Path = DRIVE_ROOT / "locks" / "state.lock"
 ISOLATED_BENCHMARK_SENTINEL = ".ouroboros_isolated_benchmark"
 
 
-def init(drive_root: pathlib.Path, total_budget_limit: float = 0.0, *,
-         stop_requested: Optional[Callable[[], bool]] = None) -> None:
+def init(drive_root: pathlib.Path, *, stop_requested: Optional[Callable[[], bool]] = None) -> None:
+    """Bind this process's state root. No money limit is held here: every reader asks
+    ``settings_setup_contract.resolve_total_budget_usd()``, the one holder in every process."""
     global DRIVE_ROOT, STATE_PATH, STATE_LAST_GOOD_PATH, STATE_LOCK_PATH, _OPENROUTER_DIAGNOSTIC
     _OPENROUTER_DIAGNOSTIC = _OpenRouterDiagnostic(stop_requested)
     DRIVE_ROOT = drive_root
     STATE_PATH = drive_root / "state" / "state.json"
     STATE_LAST_GOOD_PATH = drive_root / "state" / "state.last_good.json"
     STATE_LOCK_PATH = drive_root / "locks" / "state.lock"
-    set_budget_limit(total_budget_limit)
 
 
 def atomic_write_text(path: pathlib.Path, content: str) -> None:
@@ -82,8 +83,6 @@ def _read_json_file(path: pathlib.Path) -> Tuple[str, Optional[Dict[str, Any]], 
     ENOTDIR — a file where ``state/`` belongs is not absence, on Windows too),
     ``invalid`` for bytes that are not a non-empty JSON object. No ``exists()``
     pre-check: it can fail the same way."""
-    from ouroboros.installation_stop import confirm_absent
-
     try:
         try:
             raw = pathlib.Path(path).read_bytes()
@@ -230,8 +229,7 @@ def control_value(st: Dict[str, Any], key: str) -> Tuple[bool, Any]:
     if isinstance(meta, dict) and (meta.get("quality") not in CURRENT_QUALITIES | {"recovered_transient"}
                                    or key in (meta.get("unconfirmed") or ())):
         return False, None
-    recovery = st.get(RECOVERY_KEY) if isinstance(st, dict) else None
-    if isinstance(recovery, dict) and key in (recovery.get("unconfirmed") or ()):
+    if isinstance(st, dict) and key in _recovery_unconfirmed(st):
         return False, None
     return (True, st.get(key)) if isinstance(st, dict) and (key in st or key in OPTIONAL_CONTROL_KEYS) else (False, None)
 
@@ -250,9 +248,9 @@ def control_in_copy(path: pathlib.Path, key: str) -> Tuple[bool, Any]:
 def mark_unconfirmed(live: Dict[str, Any], key: str) -> None:
     """Inside an ``update_state`` mutator: restore a control to unknown (a failed
     decision puts back what it could not prove)."""
-    recovery = live.setdefault(RECOVERY_KEY, {"source": "restored_unknown"})
-    if key not in (recovery.setdefault("unconfirmed", [])):
-        recovery["unconfirmed"].append(key)
+    names, recovery = _recovery_unconfirmed(live), live.get(RECOVERY_KEY)
+    live[RECOVERY_KEY] = {**(recovery if isinstance(recovery, dict) else {"source": "restored_unknown"}),
+                          "unconfirmed": [*names, *(() if key in names else (key,))]}
 
 
 def control_is(st: Dict[str, Any], key: str, expected: Any) -> bool:
@@ -278,8 +276,10 @@ def _backup_unconfirmed(backup: Dict[str, Any], drive_root=None) -> Tuple[str, .
 
 
 def _recovery_unconfirmed(st: Dict[str, Any]) -> Tuple[str, ...]:
-    recovery = st.get(RECOVERY_KEY)
-    return tuple(recovery.get("unconfirmed") or ()) if isinstance(recovery, dict) else ()
+    """The controls a recovery mark leaves unknown: every one for a mark that proves nothing (``unconfirmed_controls``),
+    so no writer that carries the mark on makes a control known out of it (#5015)."""
+    names = unconfirmed_controls(st)
+    return CONTROL_KEYS if names is None else names
 
 
 def _state_paths(drive_root: Optional[pathlib.Path] = None) -> Tuple[pathlib.Path, pathlib.Path, pathlib.Path, pathlib.Path]:
@@ -457,7 +457,7 @@ def save_state(st: Dict[str, Any], *, drive_root: Optional[pathlib.Path] = None)
         if p_status == "ok":
             for key in (set(CONTROL_KEYS) - primary.keys() - OPTIONAL_CONTROL_KEYS) | (set(CONTROL_KEYS) - st.keys() - OPTIONAL_CONTROL_KEYS):
                 mark_unconfirmed(primary, key)
-            if isinstance(primary.get(RECOVERY_KEY), dict):
+            if RECOVERY_KEY in primary:
                 st[RECOVERY_KEY] = primary[RECOVERY_KEY]
             try:
                 st["initialization_id"] = witness.prepare_adoption(root, primary)
@@ -531,9 +531,10 @@ def _recover_stopped_controls(st: Dict[str, Any]) -> None:
     facts = {"evolution_mode_enabled": False, "evolution_owner_stopped": True,
              "evolution_stop_source": None, "post_task_autostop": False}
     st.update(facts)
-    recovery = st.get(RECOVERY_KEY)
-    if isinstance(recovery, dict):
-        recovery["unconfirmed"] = [key for key in recovery.get("unconfirmed", []) if key not in facts]
+    if RECOVERY_KEY in st:
+        recovery, unconfirmed = st[RECOVERY_KEY], _recovery_unconfirmed(st)
+        st[RECOVERY_KEY] = {**(recovery if isinstance(recovery, dict) else {}),
+                            "unconfirmed": [key for key in unconfirmed if key not in facts]}
 
 
 def init_state(*, origin: str = "first_boot") -> StateRead:
@@ -606,25 +607,6 @@ def init_state(*, origin: str = "first_boot") -> StateRead:
     return read_state()
 
 
-TOTAL_BUDGET_LIMIT: float = 0.0
-
-
-def set_budget_limit(limit: float) -> None:
-    """Set the total budget limit the budget readers use."""
-    global TOTAL_BUDGET_LIMIT
-    TOTAL_BUDGET_LIMIT = limit
-
-
-def refresh_budget_from_settings(settings: Dict[str, Any]) -> None:
-    """Hot-reload TOTAL_BUDGET; bad/missing values mean no limit."""
-    try:
-        raw = settings.get("TOTAL_BUDGET")
-        value = float(raw) if raw is not None else 0.0
-        set_budget_limit(value)
-    except (TypeError, ValueError):
-        pass
-
-
 def budget_remaining(
     st: Dict[str, Any],
     *,
@@ -632,6 +614,7 @@ def budget_remaining(
     projection: Optional[Dict[str, Any]] = None,
     allow_stale: bool = False,
     refuse_below: float = 0.0,
+    drive_root: Optional[pathlib.Path] = None,
 ) -> float:
     """Return ledger-derived remaining budget in USD.
 
@@ -639,20 +622,30 @@ def budget_remaining(
     unavailable monetary ledger fails closed while a configured limit is in
     force, so the supervisor cannot dispatch against stale counters.
 
+    The limit is ``resolve_total_budget_usd()``, read once per call in whatever process
+    calls: ``None`` (the owner set no limit) is unbounded, and every number -- ``0.0``
+    included, an unreadable isolated-review run cap, which is a ZERO allowance and never
+    "no limit" -- is decided on the ledger of ``drive_root`` (default: this module's
+    ``DRIVE_ROOT``).
+
     ``projection`` is an optional pre-computed global usage projection (same limit and drive
     root) so a caller that already replayed the ledger — e.g. ``/api/state`` — does not replay
-    it again. It is accepted only when its ``limit_usd`` equals the limit this function reads
-    itself (what ``usage_projection`` stamps); a mismatch falls through to the read below.
+    it again. It is accepted only when its ``limit_usd`` is exactly the unrounded ``max(0.0, limit)``
+    ``usage_projection`` stamps for the limit this call resolved; any other value, however close,
+    falls through to the read below.
 
     ``allow_stale`` is for a loop-thread pre-check that must not wait on money: it rides the
     last validated snapshot against the LIVE limit. A snapshot may only ADMIT (every paid
     attempt still passes ``reserve_attempt``): an answer at or below ``refuse_below`` and a cold
     memo are decided on the exact locked read; a passed ``projection`` is display, never re-read.
     """
-    total = float(TOTAL_BUDGET_LIMIT or 0.0)
-    if total <= 0:
+    from ouroboros.settings_setup_contract import resolve_total_budget_usd
+
+    total = resolve_total_budget_usd()
+    if total is None:
         return float('inf')
-    if projection is not None and projection.get("limit_usd") != round(max(0.0, total), 6):
+    root = DRIVE_ROOT if drive_root is None else drive_root
+    if projection is not None and projection.get("limit_usd") != max(0.0, total):
         projection = None
     try:
         if projection is None:
@@ -660,10 +653,10 @@ def budget_remaining(
             from ouroboros.usage_ledger import UsageLockUnavailable
 
             with contextlib.suppress(*((UsageLockUnavailable,) if allow_stale else ())):
-                projection = usage_projection(DRIVE_ROOT, global_limit_usd=total, allow_stale=allow_stale)
+                projection = usage_projection(root, global_limit_usd=total, allow_stale=allow_stale)
             if projection is None or (
                     allow_stale and float(projection.get("remaining_known_usd") or 0.0) <= refuse_below):
-                projection = usage_projection(DRIVE_ROOT, global_limit_usd=total)
+                projection = usage_projection(root, global_limit_usd=total)
         return float(projection.get("remaining_known_usd") or 0.0)
     except Exception:
         log.exception("Budget ledger unavailable; refusing new model dispatch")
@@ -1035,6 +1028,7 @@ def update_budget_from_usage(usage: Dict[str, Any]) -> bool:
             return None
         return int(epoch), int(seq)
 
+    from ouroboros.settings_setup_contract import resolve_total_budget_usd
     from ouroboros.usage_accounting import (
         UsageLedgerCorrupt,
         UsageLockUnavailable,
@@ -1050,15 +1044,15 @@ def update_budget_from_usage(usage: Dict[str, Any]) -> bool:
     # with a budget mark): a lagging snapshot carries its own lower marker, so it never regresses money.
     try:
         breakdown = usage_writer_snapshot(DRIVE_ROOT, allow_stale=True)
-        total_limit = float(TOTAL_BUDGET_LIMIT or 0.0)
+        total_limit = resolve_total_budget_usd()  # None: no limit; 0.0 (an unreadable run cap) is a zero allowance
         projection_snapshot = breakdown.pop("_usage_projection", None)
-        if total_limit > 0 and isinstance(projection_snapshot, dict):
+        if total_limit is not None and isinstance(projection_snapshot, dict):
             from ouroboros._usage_rows import _with_limit
             projection = _with_limit(projection_snapshot, total_limit)
         else:
             projection = (
                 usage_projection(DRIVE_ROOT, global_limit_usd=total_limit, include_roots=False, allow_stale=True)
-                if total_limit > 0
+                if total_limit is not None
                 else {key: breakdown.get(key) for key in (
                 "settled_usd", "confirmed_usd", "estimated_usd", "reserved_usd",
                 "unresolved_upper_bound_usd", "accounted_usd", "unknown_unmetered",
@@ -1343,25 +1337,28 @@ def status_text(workers_dict: Dict[int, Any], pending_list: list,
             lines.extend([f"  - {d}" for d in details])
     if running_dict and busy_count == 0:
         lines.append("queue_warning: running>0 while busy=0")
+    from ouroboros.settings_setup_contract import resolve_total_budget_usd
+
+    limit = resolve_total_budget_usd()  # one read for every line below; None: the owner set no limit
     accounting_available = True
     try:
         from ouroboros.usage_accounting import usage_breakdown, usage_projection
 
         ledger_breakdown = usage_breakdown(DRIVE_ROOT, allow_stale=True)  # /status renders on the loop
         ledger_projection = (
-            usage_projection(DRIVE_ROOT, global_limit_usd=TOTAL_BUDGET_LIMIT, allow_stale=True)
-            if TOTAL_BUDGET_LIMIT > 0
+            usage_projection(DRIVE_ROOT, global_limit_usd=limit, allow_stale=True)
+            if limit is not None
             else ledger_breakdown
         )
         spent = float(ledger_projection.get("settled_usd") or 0.0)  # known: what the limit decides on
         from ouroboros.cost_projection import uncounted_money_text
 
         open_holds = uncounted_money_text(ledger_projection)  # each uncounted part by its ledger name (P8)
-        pct = (spent / TOTAL_BUDGET_LIMIT * 100.0) if TOTAL_BUDGET_LIMIT > 0 else 0.0
-        budget_remaining_usd = (
-            float(ledger_projection.get("remaining_known_usd") or 0.0)
-            if TOTAL_BUDGET_LIMIT > 0
-            else float("inf")
+        pct = (spent / limit * 100.0) if limit is not None and limit > 0 else 0.0  # a share needs a positive limit
+        remaining_text = (  # no limit is named as such, never "$inf"
+            f"${float(ledger_projection.get('remaining_known_usd') or 0.0):.0f}"
+            if limit is not None
+            else "no limit"
         )
         spent_calls = int(ledger_breakdown.get("physical_calls") or 0)
         prompt_tokens, completion_tokens, cached_tokens = (
@@ -1369,9 +1366,9 @@ def status_text(workers_dict: Dict[int, Any], pending_list: list,
     except Exception:
         log.exception("Budget ledger unavailable while building status")
         accounting_available = False
-        spent = pct = budget_remaining_usd = open_holds = None
+        spent = pct = remaining_text = open_holds = None
         spent_calls = prompt_tokens = completion_tokens = cached_tokens = None
-    lines.append(f"budget_total: ${TOTAL_BUDGET_LIMIT:.0f}")
+    lines.append("budget_total: no limit" if limit is None else f"budget_total: ${limit:.0f}")
     if not accounting_available:
         lines.append("accounting: unavailable (physical-attempt ledger read failed; dispatch is fail-closed)")
         lines.append("budget_remaining: unavailable")
@@ -1381,7 +1378,7 @@ def status_text(workers_dict: Dict[int, Any], pending_list: list,
     else:
         if ledger_projection.get("integrity_degraded"):
             lines.append("accounting_integrity: DEGRADED (quarantined ledger tail; cost is not final)")
-        lines.append(f"budget_remaining: ${budget_remaining_usd:.0f}")
+        lines.append(f"budget_remaining: {remaining_text}")
         if pct > 0:
             lines.append(f"spent_usd: ${spent:.2f} ({pct:.1f}% of budget)")
         else:

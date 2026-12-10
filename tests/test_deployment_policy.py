@@ -443,18 +443,58 @@ def test_choices_the_policy_allows_still_save(install, monkeypatch):
 
 
 def test_a_wizard_form_with_blank_managed_fields_completes_a_fresh_install(install, monkeypatch):
-    """The setup form writes every model slot it shows; a blank Safety field over no saved value authors nothing."""
+    """The setup form writes every model slot it shows; a blank Safety field over no saved value authors nothing.
+    Under a ``full`` floor the write that creates the file saves no ``light``: own life ``full`` alone."""
     from ouroboros import config
     from ouroboros.gateway.owner_settings import _owner_write_settings
 
     manage(install, monkeypatch)
     form = {**config.load_settings(), "OUROBOROS_MODEL_SAFETY": "", "OUROBOROS_MODEL": "openai@mine::main"}
-    _owner_write_settings(form, authored_keys=("OUROBOROS_SAFETY_MODE", "OUROBOROS_CONSCIOUSNESS_SAFETY_MODE"),
-                          allow_safety_lowering=True)
+    _owner_write_settings(form, allow_safety_lowering=True)  # the setup's own write authors no coverage
     saved = stored(install)
     assert saved["OUROBOROS_MODEL"] == "openai@mine::main"
     assert "OUROBOROS_MODEL_SAFETY" not in saved and "OUROBOROS_SAFETY_MODE" not in saved, "no effective value authored"
+    assert saved["OUROBOROS_CONSCIOUSNESS_SAFETY_MODE"] == "full"
     assert config.load_settings()["OUROBOROS_MODEL_SAFETY"] == CHECKER
+    assert config.get_safety_mode() == "full"
+
+
+@pytest.mark.parametrize("floor", ["full", "light"])
+@pytest.mark.parametrize("writer", ["owner_field", "save_settings", "own_life_choice", "own_work_choice"])
+def test_a_coverage_floor_decides_a_new_install_and_its_first_save(install, monkeypatch, floor, writer):
+    """A ``full`` floor reads ``full`` on a new install, on its Settings page and in its tasks, and the write that
+    creates the file saves no ``light``. A ``light`` floor leaves the new install its ``light``, which that write
+    saves, so no first save moves it to an existing file's ``full`` (a partial owner save included). Own life stays
+    ``full`` through the next locked read, also where that write is the owner's own "+ Commands" for it. The owner's
+    "+ Commands" for their work, which a ``light`` floor takes back as the level shown, leaves the key out: ``full``."""
+    from ouroboros import config
+    from ouroboros.gateway.owner_settings import _owner_update_settings, fields_on_saved_document
+    from ouroboros.safety_config import supervisor_levels
+    from ouroboros.settings_integrity import task_settings_scope
+    from ouroboros.subagent_runtime import apply_task_start_settings
+
+    manage(install, monkeypatch, {"version": 1, "safety": {"min_coverage": floor}})
+    levels = (floor, "full")
+    assert (config.get_safety_mode(), config.get_safety_mode("consciousness")) == levels
+    assert supervisor_levels(None, environ={})["OUROBOROS_SAFETY_MODE"] == {
+        "source": "deployment_policy" if floor == "full" else "default", "next_task": floor}
+    if writer == "owner_field":
+        _owner_update_settings(fields_on_saved_document({"TOTAL_BUDGET": 25.0}))
+    elif writer == "own_life_choice":  # the owner's own "+ Commands" for own life (/api/owner/safety-mode)
+        _owner_update_settings(lambda current: {**current, "OUROBOROS_CONSCIOUSNESS_SAFETY_MODE": "full"},
+                               authored_keys=("OUROBOROS_CONSCIOUSNESS_SAFETY_MODE",), allow_safety_lowering=True)
+    elif writer == "own_work_choice":  # the owner's own "+ Commands" for the work they give it
+        _owner_update_settings(lambda current: {**current, "OUROBOROS_SAFETY_MODE": "full"},
+                               authored_keys=("OUROBOROS_SAFETY_MODE",), allow_safety_lowering=True)
+        levels = ("full", "full")
+    else:
+        config.save_settings({**config.load_settings(), "TOTAL_BUDGET": 25.0})
+    saved = stored(install)
+    assert (saved.get("OUROBOROS_SAFETY_MODE"), saved["OUROBOROS_CONSCIOUSNESS_SAFETY_MODE"]) == (
+        "light" if levels[0] == "light" else None, "full")
+    assert (config.get_safety_mode(), config.get_safety_mode("consciousness")) == levels
+    with task_settings_scope(apply_task_start_settings()):  # a task's admission: the next locked read
+        assert (config.get_safety_mode(), config.get_safety_mode("consciousness")) == levels
 
 
 @pytest.mark.parametrize("managed", [True, False])
@@ -678,11 +718,12 @@ def test_settings_fix_exactly_the_fields_a_built_in_checker_reads(install, monke
     write_document(install, document)
     if managed:
         manage(install, monkeypatch, {"version": 1, "safety": {"checker": {"model": COMPATIBLE}}})
-    consent = ("OPENAI_COMPATIBLE_CONTINUE_UNCONFIRMED", "https://organization.invalid/v1")  # the connection's own field
+    own = [("OPENAI_COMPATIBLE_CONTINUE_UNCONFIRMED", "https://organization.invalid/v1"),  # the connection's own fields
+           ("OPENAI_COMPATIBLE_OLLAMA_KEEP_ALIVE", "30m")]
     bound = {"legacy": [("OPENAI_API_KEY", "fixture-other-key"), ("OPENAI_BASE_URL", "https://employee.invalid/v1"),
-                        ("OPENAI_COMPATIBLE_BASE_URL", "https://employee.invalid/v1"), consent],
+                        ("OPENAI_COMPATIBLE_BASE_URL", "https://employee.invalid/v1"), *own],
              "dedicated": [("OPENAI_COMPATIBLE_API_KEY", "fixture-other-key"), ("OPENAI_COMPATIBLE_BASE_URL", ""),
-                           ("OPENAI_COMPATIBLE_BASE_URL", "https://employee.invalid/v1"), consent]}[pair]
+                           ("OPENAI_COMPATIBLE_BASE_URL", "https://employee.invalid/v1"), *own]}[pair]
     free = {"legacy": {}, "dedicated": {"OPENAI_API_KEY": "fixture-new-employee-key",
                                          "OPENAI_BASE_URL": "https://employee.invalid/v1"}}[pair]
     with TestClient(_settings_app(install, monkeypatch)) as client:
@@ -703,7 +744,7 @@ def test_settings_fix_exactly_the_fields_a_built_in_checker_reads(install, monke
     assert deployment["checker"]["connections"] == ["openai-compatible"], "the OpenAI row is not the checker's"
     assert deployment["checker"]["fields"] == [
         *(["OPENAI_API_KEY", "OPENAI_BASE_URL"] if pair == "legacy" else ["OPENAI_COMPATIBLE_API_KEY"]),
-        "OPENAI_COMPATIBLE_BASE_URL", consent[0]]
+        "OPENAI_COMPATIBLE_BASE_URL", *(key for key, _value in own)]
     assert {key: answer.status_code for key, answer in refused.items()} == dict.fromkeys(refused, 403), {
         key: answer.text for key, answer in refused.items()}
     kept = stored(install)

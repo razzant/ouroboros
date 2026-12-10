@@ -1,7 +1,7 @@
 ---
 name: telegram
 description: Owner-only Telegram text bridge and Mini App gateway for the existing Ouroboros interface.
-version: 1.6.3
+version: 1.6.7
 type: extension
 entry: plugin.py
 plugin_api: "2.4"
@@ -48,7 +48,9 @@ companion_processes:
 One owner-only Telegram integration provides both the established bot bridge
 and the optional Mini App. Its card in the setup wizard shows a QR of a one-time link to the bot: while that link
 waits, only its own Start binds the owner chat and the bot answers Connected; where no link was shown, the first
-positive private Telegram chat binds as the sole owner. /panic from that chat stops Ouroboros in every command
+positive private Telegram chat binds as the sole owner. While the setup's record of that link exists but cannot be
+read, nobody binds, not even with a posted code: the bot answers that it waits, a chat already bound stays, and the
+owner chat can still be saved in the skill's settings. /panic from that chat stops Ouroboros in every command
 mode from its first message. Text, photos and files (documents, video, audio and voice notes) can be sent
 to Ouroboros, with or without a caption. The bridge checks the complete download against any size Telegram announced.
 A file over this integration's 10 MiB cap or one that failed to download still delivers its caption and why it is missing, as one
@@ -80,6 +82,16 @@ their previous outcome is unknown. This assumes aligned clocks: a host ahead rej
 until Telegram reaches that second; a host behind can accept retained commands. Dates in the
 boundary second are accepted. Other slash commands keep their command-mode rules even in replies; quote a literal command
 as code or include it inside an explanation to send it as a quiz answer.
+
+The native Consciousness panel opens on published Dashboard status and reads the switch
+preview at the press. Its UI words, fixed state lines and ordinary preview sentences use the
+install language; older previews and composed state details relay as written. Long place names may
+show an ellipsis. The consequences and controls fit together in one text message; if the full
+consequences still do not fit, the bot points to Dashboard › Consciousness without offering confirmation.
+If you tap before Telegram confirms which message holds the buttons, the bot asks you to tap again;
+that early tap makes no change. Read a slow preview in Dashboard › Consciousness. A fresh state read
+confirms the position or leaves it unconfirmed.
+A plain Start from Telegram does not hand over Panic-stopped tasks.
 
 A Project's mirrored messages lead with its name in italics; named work of its own
 in Main leads with that work's name. Direct replies in Main, completion and refusal notices
@@ -325,9 +337,12 @@ The Mini App exposes the Ouroboros SPA through the owner-authenticated sidecar
 and a pinned Cloudflare Quick Tunnel. The sidecar relays WebSocket failure codes
 without private exception text, within its 8 MiB message limit. Every answer is
 `no-store` except a builtin `/static` file fetched by GET in the owner's session, which
-keeps the core's `private, no-cache` revalidation (ETag, 304), so reopening the
-app downloads only what changed; bodies, gzip included, pass raw. Requests wait
-for an upstream socket with no pool timeout (32 connections, 8 kept alive). An
+keeps the core's own value exactly: `private, no-cache` revalidation (ETag, 304), or
+`private, max-age=31536000, immutable` at the address the index names by the file's
+content version, reused without asking. Every request says the sidecar keeps both
+(`X-Ouroboros-Telegram-Static-Versions`), and the core versions the Mini App's index
+only then, so reopening the app downloads only what changed; bodies, gzip included,
+pass raw. Requests wait for an upstream socket with no pool timeout (32 connections, 8 kept alive). An
 upstream response closes however delivery ends; a stream stops
 once its phone leaves, which uvicorn tells only `receive()`. A request whose phone
 left while waiting still reaches the core when a socket frees, and reading its body ends

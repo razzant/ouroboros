@@ -976,7 +976,7 @@ def _code_search(ctx: ToolContext, query: str, path: str = ".",
     try:
         binding = _direct_resource_binding(
             ctx, _resolved_binding, root=normalized, operation="search", path=path,
-            bucket=bucket, skill_name=skill_name,
+            bucket=bucket, skill_name=skill_name, allow_virtual=True,
         )
     except UserFilesPathBlockedError as exc:
         return f"⚠️ USER_FILES_PATH_BLOCKED: {exc}"
@@ -1009,15 +1009,15 @@ def _code_search(ctx: ToolContext, query: str, path: str = ".",
     # An admitted, absent path is an ordinary discovery miss: a typed warning
     # (parity with list_files/read_file), never a denial or an invalid query.
     from ouroboros import work_domain
-    from ouroboros.evidence_packs import materialize_tree
+    from ouroboros.task_source_views import append_fallback_virtual_matches, has_virtual_source, logical_virtual_path, merge_virtual_search
 
     # A work root is searched by held descriptors only (``work_domain``): no service process opens its paths, so the
     # ripgrep path is the service's own roots' and a link is named, never followed.
     work = work_domain.is_work(search_root)
     search_kind = work_domain.kind(search_root) if work else ""
-    if not work:
-        materialize_tree(search_root, path_allowed=lambda target: not runtime_check(target))
-    if not (search_kind not in ("", "missing") if work else search_root.exists()):
+    vroot = search_root if work else logical_virtual_path(ctx, binding, search_root)  # where saved sources are looked up
+    virtual = (not work) and has_virtual_source(vroot)
+    if not (search_kind not in ("", "missing") if work else (search_root.exists() or virtual)):
         return f"⚠️ SEARCH_NOT_FOUND: path not found: {display_search_path}"
     protected_root_read_block = block_reason_for_path(
         ctx, search_root, "read_bytes", binding
@@ -1035,7 +1035,7 @@ def _code_search(ctx: ToolContext, query: str, path: str = ".",
         search_drops[reason] = search_drops.get(reason, 0) + 1
         return False
 
-    def _path_allowed_for_rg(fp: pathlib.Path) -> bool:
+    def _path_allowed_for_rg(fp: pathlib.Path, *, virtual: bool = False, size: int | None = None) -> bool:
         # Resolve, then CONFINE to the resource root: a path whose resolved target
         # escapes it (e.g. an in-root symlink to outside) is rejected — no leak.
         try:
@@ -1052,7 +1052,7 @@ def _code_search(ctx: ToolContext, query: str, path: str = ".",
             return _drop("runtime_data_policy")
         if block_reason_for_path(ctx, fp, "read_bytes", binding):
             return _drop("protected_artifact")
-        skip = _search_skip_reason(fp)
+        skip = _search_skip_reason(fp, virtual=virtual, size=size)
         if skip:
             return _drop(skip)
         return True
@@ -1061,29 +1061,24 @@ def _code_search(ctx: ToolContext, query: str, path: str = ".",
     _search_t0 = _time.monotonic()  # start the wall-clock budget BEFORE rg, so a
     # subsequent fallback degradation shares ONE budget (not a fresh 2nd one).
     try:
-        from ouroboros.code_search_rg import format_search_result, search_with_rg
+        from ouroboros.code_search_rg import RgSearchResult, format_search_result, search_with_rg
 
-        if not work and search_root.is_dir():
-            rg_result = search_with_rg(
-                search_root, query, regex=bool(regex), include=include,
-                max_results=max_results, path_allowed=_path_allowed_for_rg,
-            )
-            return format_search_result(
-                display_path=display_search_path, root_name=normalized,
-                root_path=root_path, query=query, regex=bool(regex),
-                max_results=max_results, result=rg_result, dropped=search_drops,
-            )
+        if not work and (search_root.is_dir() or (virtual and not search_root.is_file())):
+            rg_res = (search_with_rg(search_root, query, regex=bool(regex), include=include, max_results=max_results, path_allowed=_path_allowed_for_rg)
+                      if search_root.is_dir() else RgSearchResult([], False, False, False, 0))
+            rg_res = merge_virtual_search(rg_res, search_root, query, regex=bool(regex), include=include, max_results=max_results,
+                                          path_allowed=_path_allowed_for_rg, deadline=_search_t0 + _search_wall_clock_sec(), dropped=search_drops,
+                                          logical_root=vroot)
+            return format_search_result(display_path=display_search_path, root_name=normalized, root_path=root_path,
+                                        query=query, regex=bool(regex), max_results=max_results, result=rg_res, dropped=search_drops)
     except (FileNotFoundError, RuntimeError, subprocess.SubprocessError, OSError) as e:
-        # Degrade to the policy-aware Python scanner for rg absent/failed/timeout
-        # AND OSError (wrong-arch/non-executable bundled rg -> 'Exec format
-        # error'). MemoryError etc. still propagate rather than silently degrade.
         logging.getLogger(__name__).debug("search_code: ripgrep unavailable, using fallback: %s", e)
 
     try:
-        if regex:
-            pattern = re.compile(query)
-        else:
-            pattern = re.compile(re.escape(query))
+        # Degrade to the policy-aware Python scanner for rg absent/failed/timeout
+        # AND OSError (wrong-arch/non-executable bundled rg -> 'Exec format
+        # error'). MemoryError etc. still propagate rather than silently degrade.
+        pattern = re.compile(query if regex else re.escape(query))
     except re.error as e:
         return f"⚠️ SEARCH_ERROR: invalid regex: {e}"
 
@@ -1186,6 +1181,13 @@ def _code_search(ctx: ToolContext, query: str, path: str = ".",
                 break
         if truncated or files_capped or deadline_hit:
             break
+    if not work and not truncated and not files_capped and not deadline_hit:  # so the saved sources' three facts are the answer's
+        vf, truncated, files_capped, deadline_hit = append_fallback_virtual_matches(
+            matches, search_root, root_path, lambda r: _root_display_path(normalized, r), query,
+            regex=bool(regex), include=include, max_results=max_results,
+            path_allowed=_path_allowed_for_rg, deadline=_search_deadline, dropped=search_drops, logical_root=vroot,
+        )
+        files_searched += vf
 
     # A deadline cutoff means even a "no matches" may be INCOMPLETE (parity with the rg
     # path's deadline signal) — never let a timed-out fallback read as authoritative empty.
@@ -1229,7 +1231,7 @@ def _forward_to_worker(
     Descendants receive ancestor/relayed context; contributions inside one tree
     (parent, sibling, any task sharing the root) retain their relation. Listed
     roots and inline Presence receive independent task context. Receipts prove
-    persistence, not a read, in the recipient's drive."""
+    persistence, not a read, in the recipient's drive, and say when its own sleep will not wake on it (``letter_waits``)."""
     from ouroboros.owner_mailbox import (
         PEER_RELATION_LABELS, PROVENANCE_INDEPENDENT_TASK, PROVENANCE_PEER_TASK, TASK_MESSAGE_MAX_CHARS,
         write_task_message,
@@ -1355,6 +1357,8 @@ def _forward_to_worker(
     except Exception:
         drain_ended = False
     receipt = mail_write_receipt(status, drain_ended=drain_ended)["receipt"]
+    from ouroboros.model_sleep import letter_waits  # the recipient record this call read: no further read
+    waits = "" if receipt == MAIL_RETAINED_UNREAD else letter_waits(data, current_task_id)
     if receipt == MAIL_RETAINED_UNREAD:
         return (f"Message forwarded to task {tid}: written to its mailbox ({MAIL_RETAINED_UNREAD}); task {tid}'s "
                 "own drain has already ended, so no checkpoint will read it: its result keeps it as unread mail. "
@@ -1377,29 +1381,30 @@ def _forward_to_worker(
                    if listed_root is not None else "")
         return (f"Message forwarded to task {tid}: written to its mailbox{as_from} ({MAIL_QUEUED}). "
                 "Read status is unconfirmed. If the task ends before reading the message, its result keeps it "
-                f"as unread mail.{observed} Files cannot be attached to messages between tasks.")
+                f"as unread mail.{observed}{waits} Files cannot be attached to messages between tasks.")
     if provenance == PROVENANCE_PEER_TASK:
         # A Presence turn may already be over: persistence is proven, a read is not.
         read_note = ("This proves persistence, not that its model read it; if the turn continues, "
                      "its checkpoint can read it." if observed else "it reads it at its next checkpoint.")
         return (f"Message forwarded to task {tid}: written to its mailbox as a message from a peer task "
                 f"({as_peer}; never owner text or an ancestor's steering){'.' if observed else ';'} "
-                f"{read_note}{observed} Files cannot be attached to messages between tasks.")
+                f"{read_note}{observed}{waits} Files cannot be attached to messages between tasks.")
     if listed_root is not None:
         return (f"Message forwarded to task {tid}: written to its mailbox as a message from this task "
-                "(never owner text); it reads it at its next checkpoint. Files cannot be attached to messages between tasks.")
-    return f"Message forwarded to task {tid}"
+                f"(never owner text); it reads it at its next checkpoint.{waits} Files cannot be attached to messages between tasks.")
+    return f"Message forwarded to task {tid}" + (f".{waits}" if waits else "")
 
 
 def get_tools() -> List[ToolEntry]:
-    from ouroboros.tools.edit_ops import _EDIT_BATCH_ITEM_PROPERTIES, _EDIT_BATCH_ITEM_REQUIRED, _FILE_ROOT_DESCRIPTION
+    from ouroboros.tools.edit_ops import (
+        _EDIT_BATCH_ITEM_PROPERTIES, _EDIT_BATCH_ITEM_REQUIRED,
+        _FILE_ROOT_DESCRIPTION, _FILE_ROOT_REF,
+    )
     return [
         ToolEntry("read_file", {
             "name": "read_file",
             "description": (
-                "Read a UTF-8 text file from a declared resource root. "
-                "With root omitted, relative paths use active_workspace; absolute paths select their permitted physical root, including user_files for home paths. "
-                "Use max_lines (default 2000) and start_line (default 1) to read large files in chunks. "
+                "Read a UTF-8 text file from a declared resource root (use max_lines/start_line for large files). "
                 "The result header shows root:path and 'lines X\u2013Y of Z'; each displayed source line has a cat -n style number and tab. "
                 "Line numbers are display guides, not file content: exclude them when copying edit context. "
                 "Prefer this over cat/head/sed-as-reader in run_command; to locate code first use query_code "
@@ -1432,7 +1437,7 @@ def get_tools() -> List[ToolEntry]:
                            "Generated subtrees are skipped only in code roots; symlink directories are not followed.",
             "parameters": {"type": "object", "properties": {
                 "path": {"type": "string", "default": "."},
-                "root": {"type": "string", "enum": ["active_workspace", "system_repo", "runtime_data", "task_drive", "skill_payload", "artifact_store", "user_files", "subagent_projects", "deliverables"], "description": _FILE_ROOT_DESCRIPTION},
+                "root": {"type": "string", "enum": ["active_workspace", "system_repo", "runtime_data", "task_drive", "skill_payload", "artifact_store", "user_files", "subagent_projects", "deliverables"], "description": _FILE_ROOT_REF},
                 "max_entries": {"type": "integer", "default": 500},
                 "depth": {"type": "integer", "minimum": 1, "maximum": 20, "default": 1, "description": "Tree levels; depth=1 with no include preserves the ordinary one-directory listing."},
                 "include": {"type": "string", "description": "Optional basename glob, including braces such as *.{py,js}; directories are traversed but not returned as matches."},
@@ -1444,13 +1449,10 @@ def get_tools() -> List[ToolEntry]:
         ToolEntry("write_file", {
             "name": "write_file",
             "description": (
-                (
-                'Create, overwrite or append UTF-8 files using path+content or files=[...]. Canonical output uses '
-                'root=artifact_store, created lazily. Omitted root selects active_workspace for relative paths and the '
-                'permitted physical root for absolute paths. Repo overwrites return a diff; check it. Invalid '
-                "Python/JSON is blocked unless force=true. Use mode='append' for chunks. bucket/skill_name apply only "
-                'to skill_payload.'
-            )
+                "Create, overwrite or append UTF-8 files using path+content or files=[...]. "
+                "Canonical output uses root=artifact_store, created lazily. "
+                "Repo overwrites return a diff; check it. Invalid Python/JSON is blocked unless force=true. "
+                "Use mode='append' for chunks."
             ),
             "parameters": {"type": "object", "properties": {
                 "path": {"type": "string"},
@@ -1458,7 +1460,7 @@ def get_tools() -> List[ToolEntry]:
                 "files": {"type": "array", "items": {"type": "object",
                     "properties": {k: dict(v) for k, v in _WRITE_FILE_ITEM_PROPERTIES.items()},
                     "required": list(_WRITE_FILE_ITEM_KEYS)}},
-                "root": {"type": "string", "enum": ["active_workspace", "system_repo", "runtime_data", "task_drive", "skill_payload", "artifact_store", "user_files"], "description": _FILE_ROOT_DESCRIPTION},
+                "root": {"type": "string", "enum": ["active_workspace", "system_repo", "runtime_data", "task_drive", "skill_payload", "artifact_store", "user_files"], "description": _FILE_ROOT_REF},
                 "mode": {"type": "string", "enum": ["overwrite", "append"], "default": "overwrite"},
                 "force": {"type": "boolean", "default": False, "description": "Bypass the shrink guard for an intentional full rewrite on any root where it applies (active_workspace via the repo guard; runtime_data/task_drive/skill_payload/artifact_store/user_files via the data-plane guard)."},
                 "bucket": {
@@ -1477,9 +1479,8 @@ def get_tools() -> List[ToolEntry]:
                 "Replace exactly one occurrence of old_str with new_str in a file, "
                 "or pass edits=[{old_str,new_str,count?}, ...] for ordered atomic "
                 "replacements in that SAME file. Do not mix the forms. "
-                "With root omitted, relative paths use active_workspace; absolute paths select their permitted physical root, including user_files for home paths. Result messages show root:path. "
-                "For several files use edit_batch or apply_patch; editor calls run one after another in call order. "
-                "Set bucket/skill_name ONLY for root=skill_payload (skill authoring); leave empty for normal edits."
+                "Result messages show root:path. "
+                "For several files use edit_batch or apply_patch; editor calls run one after another in call order."
             ),
             "parameters": {"type": "object", "properties": {
                 "path": {"type": "string"},
@@ -1488,7 +1489,7 @@ def get_tools() -> List[ToolEntry]:
                 "edits": {"type": "array", "minItems": 1, "items": {"type": "object",
                           "properties": {k: dict(v) for k, v in _EDIT_BATCH_ITEM_PROPERTIES.items() if k != "path"},
                           "required": [k for k in _EDIT_BATCH_ITEM_REQUIRED if k != "path"]}},
-                "root": {"type": "string", "enum": ["active_workspace", "system_repo", "runtime_data", "task_drive", "skill_payload", "artifact_store", "user_files"], "description": _FILE_ROOT_DESCRIPTION},
+                "root": {"type": "string", "enum": ["active_workspace", "system_repo", "runtime_data", "task_drive", "skill_payload", "artifact_store", "user_files"], "description": _FILE_ROOT_REF},
                 "bucket": {"type": "string", "description": "Skill payload bucket — set ONLY when root=skill_payload; leave empty otherwise."},
                 "skill_name": {"type": "string", "description": "Skill slug — set ONLY when root=skill_payload; leave empty otherwise."},
                 "force": {"type": "boolean", "default": False, "description": "Confirm an intentional shrink (>30% smaller)."},
@@ -1559,7 +1560,7 @@ def get_tools() -> List[ToolEntry]:
             "parameters": {"type": "object", "properties": {
                 "query": {"type": "string", "description": "Search pattern (literal or regex)"},
                 "path": {"type": "string", "default": ".", "description": "Subdirectory to search, relative to the selected root"},
-                "root": {"type": "string", "enum": ["active_workspace", "system_repo", "runtime_data", "task_drive", "skill_payload", "artifact_store", "user_files", "subagent_projects", "deliverables"], "description": _FILE_ROOT_DESCRIPTION},
+                "root": {"type": "string", "enum": ["active_workspace", "system_repo", "runtime_data", "task_drive", "skill_payload", "artifact_store", "user_files", "subagent_projects", "deliverables"], "description": _FILE_ROOT_REF},
                 "bucket": {"type": "string", "description": "Required only for root=skill_payload."},
                 "skill_name": {"type": "string", "description": "Required only for root=skill_payload."},
                 "regex": {"type": "boolean", "default": False, "description": "Treat query as a regular expression"},

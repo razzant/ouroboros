@@ -73,7 +73,9 @@ def init(repo_dir: pathlib.Path, drive_root: pathlib.Path,
     BRANCH_DEV = branch_dev
     BRANCH_STABLE = branch_stable
 
+    from ouroboros.project_lease import note_serving_body
     from supervisor import queue
+    note_serving_body(repo_dir)  # once, outside Q: whether body work edits this checkout in place (its folder lane)
     queue.init(drive_root)
     queue.init_queue_refs(PENDING, RUNNING, QUEUE_SEQ_COUNTER_REF)
 
@@ -105,6 +107,9 @@ class Worker:
     # ``inline_call``) register a thread-backed pseudo-slot so the worker protocol (owner waits,
     # task_done release) reaches them; such a slot has no pid, is never respawned or ledgered.
     executor: str = EXECUTOR_WORKER
+    # #2988: the clean base an assisted update's own start told this child (``spawn_workers``); a replacement
+    # inherits it only while no child of the slot has reported ready (``worker_pool_lifecycle._spawn_worker_slot``).
+    preload_base: str = ""
 
 
 _EVENT_Q = None
@@ -306,8 +311,9 @@ def worker_pool_admission_state(ctx: Any = None) -> Dict[str, Any]:
     }
 
 
-def ensure_worker_pool_started(n: int = 0, *, allow_disabled_restart: bool = False) -> bool:
-    """Start an absent pool; only explicit internal recovery may clear disablement."""
+def ensure_worker_pool_started(n: int = 0, *, allow_disabled_restart: bool = False, preload_base: str = "") -> bool:
+    """Start an absent pool; only explicit internal recovery may clear disablement.
+    ``preload_base``: the clean base an assisted update's own start expects (``spawn_workers``)."""
     with _queue_lock:
         # Update admission can be closed while the one authorized assisted
         # resolver is already running. That does not make an existing healthy
@@ -319,7 +325,10 @@ def ensure_worker_pool_started(n: int = 0, *, allow_disabled_restart: bool = Fal
         return True
     if state["disabled_reason"] not in {"", "no_workers"} and not allow_disabled_restart:
         return False
-    spawn_workers(n)
+    if preload_base:  # the apply flow's own start; every other caller keeps the plain call
+        spawn_workers(n, preload_base=preload_base)
+    else:
+        spawn_workers(n)
     return True
 
 
@@ -1126,8 +1135,9 @@ def _settle_terminalization_task(
         _audit_delegate_terminal_custody(
             task_id, trigger, enabled=reconcile_delegate_custody,
         )
-        persisted = _write_failure_result(  # the call shape without a stop door is unchanged
+        persisted = _write_failure_result(  # the call shape without a stop door or a direct turn is unchanged
             task_id, reason=reason, status=requested_status, **({"stop_source": stop_source} if stop_source else {}),
+            **({"task": task} if task.get("_is_direct_chat") is True else {}),  # its opening ref, if never placed
         )
     except Exception:
         log.warning(
@@ -1147,13 +1157,12 @@ def _settle_terminalization_task(
     if event_already_published:
         return True
     try:
-        if not _emit_task_done_terminal(task, task_id, str(persisted).strip()):
-            log.warning("Failed to emit terminal task_done for %s", task_id)
-            return False
+        if _emit_task_done_terminal(task, task_id, str(persisted).strip()):
+            return True
+        log.warning("Failed to emit terminal task_done for %s", task_id)
     except Exception:
         log.warning("Failed to emit terminal task_done for %s", task_id, exc_info=True)
-        return False
-    return True
+    return False
 
 
 def _settle_terminalization_retry_task(
@@ -1273,7 +1282,7 @@ from supervisor.worker_pool_lifecycle import _serialized_worker_lifecycle, provi
 
 
 @_serialized_worker_lifecycle
-def spawn_workers(n: int = 0) -> None:
+def spawn_workers(n: int = 0, *, preload_base: str = "") -> None:
     global _CTX, _WORKER_POOL_DISABLED_REASON
     global _LAST_SPAWN_TIME
     with _queue_lock:
@@ -1289,7 +1298,15 @@ def spawn_workers(n: int = 0) -> None:
     event_q = get_event_q()
     events_cursor, spawned_at = events_log_cursor(), time.time()
     from supervisor.update_merge import RESOLVER_POOL, resolver_slot_owed  # a boot's start owes a resolver its slot
-    count = n or (RESOLVER_POOL if resolver_slot_owed() else 1)
+    owed = not n and resolver_slot_owed()
+    count = n or (RESOLVER_POOL if owed else 1)
+    # #2988: the start an assisted update owns tells both children the clean base it expects (the apply flow's
+    # ``preload_base``; at a boot, its valid assisted transaction's): each checks it in Git, then warms its code.
+    if owed and not preload_base:
+        from supervisor.update_candidate import resolver_start_base
+
+        preload_base = resolver_start_base()
+    told = {"preload_base": preload_base} if preload_base else {}
     append_jsonl(
         DRIVE_ROOT / "logs" / "supervisor.jsonl",
         {
@@ -1299,6 +1316,7 @@ def spawn_workers(n: int = 0) -> None:
             "count": count,
             "event_queue_generation": event_queue_generation(),
             "event_queue_transport": "manager",
+            **told,  # the request; each child's worker_ready says whether it warmed (``preload``) or why not
         },
     )
     from supervisor.worker_process import close_worker_stop_channel, spawn_worker_process
@@ -1307,14 +1325,14 @@ def spawn_workers(n: int = 0) -> None:
     try:
         for i in range(count):
             in_q = _CTX.Queue()
-            proc = spawn_worker_process(_CTX, i, in_q, event_q, REPO_DIR, DRIVE_ROOT)
+            proc = spawn_worker_process(_CTX, i, in_q, event_q, REPO_DIR, DRIVE_ROOT, **told)
             # Slot 0 is the conversation lane's reserved spare (owner decision 4A), the one worker a boot starts
             # (beside an in-flight assisted update's resolver slot, ``update_merge.RESOLVER_POOL``); project
             # workers grow on demand (``reconcile_worker_capacity``), an explicit count starts the rest now.
             lane = LANE_CONVERSATION if i == 0 else LANE_PROJECT
             # Unassignable until the readiness seam observes this child's worker_ready row.
             new_workers[i] = Worker(wid=i, proc=proc, in_q=in_q, busy_task_id=None, reaping=True, booting=True,
-                                    lane=lane)
+                                    lane=lane, **told)
     except Exception as exc:
         for worker in new_workers.values():
             try:
@@ -2071,6 +2089,7 @@ def _drop_cancelled_pending() -> bool:
         )
         from supervisor.ended_work_helpers import closes_only_parked_row
         from supervisor.restart_retention import conserve_unreadable_pending
+        from supervisor.task_admission import ADMISSION_RECEIPT_HOLD
     except Exception:
         log.error(
             "Pending task-result authority imports are unavailable; assignment is blocked",
@@ -2145,9 +2164,10 @@ def _drop_cancelled_pending() -> bool:
                 )
                 survivors.extend(pending_rows[index:])
                 break
-            if marker is not None or not tid or conserve_unreadable_pending(t):
+            if marker is not None or not tid or t.get(ADMISSION_RECEIPT_HOLD) or conserve_unreadable_pending(t):
                 # Saved pauses and accepted Project work keep their same row;
-                # each continuation's existing hold remains its authority.
+                # each continuation's existing hold remains its authority. An
+                # admission held for its receipt stays unknown, never failed here.
                 survivors.append(t)
             else:
                 survivors.append(_make_terminalization_retry_task(

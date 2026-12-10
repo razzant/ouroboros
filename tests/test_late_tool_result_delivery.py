@@ -25,7 +25,7 @@ import pytest
 
 import ouroboros.loop_tool_execution as lte
 from ouroboros import loop
-from ouroboros.late_tool_results import late_hint
+from ouroboros.late_tool_results import late_hint, record_call_id
 from ouroboros.observability import call_manifest_path
 from ouroboros.task_results import load_task_result, write_task_result
 from ouroboros.tool_call_log import worker_phrase
@@ -439,7 +439,7 @@ def test_an_unreadable_record_keeps_its_watch_and_the_round_goes_on(tmp_path, mo
         assert trace["tool_calls"][-1]["late_watch"]["invocation_id"] in gaps[0]
     finally:
         folder.chmod(0o700)
-    wait_end = folder / ("tool_timeout_slow_probe_" + ref["call_id"].rsplit("_", 1)[1] + ".json")
+    wait_end = folder / f"{record_call_id('tool_timeout', trace['tool_calls'][-1]['late_watch']['invocation_id'])}.json"
     wait_end.chmod(0)
     try:  # the reader too names the failure: neither an access block nor a refused identity
         assert _read(registry._ctx, TASK, ref) == "Retained call source is unreadable or failed verification."
@@ -469,7 +469,9 @@ def test_a_handlers_own_timely_timeout_is_never_watched(tmp_path, monkeypatch):
         assert "late_watch" not in timely and waited["late_watch"]["invocation_id"], "only an ended outer wait"
         monkeypatch.setattr(late_tool_results, "_manifest_at", probe)
         assert [_round(registry, trace, logs) for _ in range(3)] == [[], [], []]
-        assert len(probes) == 3 and not [call_id for call_id in probes if "timely_probe" in call_id], probes
+        # Each round checks the waited call's own result addresses (now, then as written before #4930), nothing else.
+        invocation = waited["late_watch"]["invocation_id"]
+        assert probes == [record_call_id("tool_call", invocation), f"tool_slow_probe_{invocation}"] * 3, probes
     finally:
         slow.release.set()
     _settled(logs)
@@ -697,3 +699,285 @@ def test_forced_warm_resume_refreshes_and_reprices_the_late_result(tmp_path, mon
         if fits:
             assert sent[1] == priced[0]
     assert len(_locators(ctx.messages)) == 1 and slow.calls == 1
+
+
+def _slow_registry(tmp_path, monkeypatch, name, slow):
+    registry = _loop_registry(tmp_path, monkeypatch, slow=slow)
+    if name != "slow_probe":
+        registry.register(_entry(name, slow))
+    return registry
+
+
+@pytest.mark.parametrize("name", ["slow_probe", "slow_probe_" + "x" * 220], ids=["short", "past-a-file-name"])
+def test_both_records_of_a_timed_out_call_are_addressed_by_its_invocation_alone(tmp_path, monkeypatch, name):
+    """#4930: the wait end and the result are ``tool_timeout_<id>`` and ``tool_call_<id>``, so a name too long
+    for a file name loses neither; the name stays inside both records, and the watch, the next round's locator,
+    ``get_task_result`` and a Continue's scan all reach the pair."""
+    from ouroboros.late_tool_results import _own_timeouts
+
+    slow = Slow()
+    registry, logs = _slow_registry(tmp_path, monkeypatch, name, slow), tmp_path / "logs"
+    trace = _handled(registry, logs, (name, "call-late"))
+    slow.release.set()
+    settled = _settled(logs, tool=name)
+    invocation, ref, [entry] = settled["invocation_id"], settled["result_ref"], trace["tool_calls"]
+    wait_end = entry["trace_ref"]["manifest_ref"]
+    assert entry["late_watch"]["invocation_id"] == invocation
+    assert [wait_end["call_id"], ref["call_id"]] == [record_call_id(kind, invocation) for kind in ("tool_timeout", "tool_call")]
+    assert [json.loads(call_manifest_path(tmp_path, TASK, record["call_id"]).read_text(encoding="utf-8"))["tool"]
+            for record in (wait_end, ref)] == [name, name]
+    (note,) = _round(registry, trace, logs)
+    assert f"call_id={ref['call_id']!r}" in note and _late_text(registry._ctx, TASK, ref) == BODY
+    [own] = _own_timeouts([tmp_path], TASK)
+    assert own["tool"] == name and own["timeout_ref"]["call_id"] == wait_end["call_id"] and slow.calls == 1
+
+
+def test_a_timed_out_mcp_shaped_name_past_the_bare_token_bound_is_named_by_its_length_but_recorded_exactly(
+        tmp_path, monkeypatch):
+    """A model pasted values into an MCP-shaped name past the bare-token bound, and its catalog lookup waited behind
+    the manager's lock past the call's wait: the wait end and the next round's note name the call by its length and
+    repeat nothing from it, while both manifests and the delivered bookkeeping keep the exact request, and
+    ``get_task_result`` reads the worker's own later answer."""
+    from ouroboros import config, mcp_client
+    from ouroboros.late_tool_results import DELIVERED_KEY
+    from ouroboros.loop_tool_execution import StatefulToolExecutor, handle_tool_calls
+
+    canary = "CANARY_7f3a9e"
+    name = "mcp_fixture__" + (canary + "_") * 10  # MCP wire-name shape, 153 characters
+    label = f"<a {len(name)}-character name, not one bare token; not repeated>"
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(config, "SETTINGS_PATH", tmp_path / "settings.json")
+    config.SETTINGS_PATH.write_text(json.dumps({"MCP_ENABLED": True, "MCP_SERVERS": []}), encoding="utf-8")
+    mcp_client.reset_manager_for_tests()
+    try:
+        registry, logs = _loop_registry(tmp_path, monkeypatch), tmp_path / "logs"
+        monkeypatch.setattr(lte, "_get_tool_timeout", lambda *_a, **_k: 0.2)
+        message = _call(name)
+        messages, trace = [{"role": "user", "content": "go"}, message], {"tool_calls": []}
+        with mcp_client.get_manager()._lock:  # the worker's lookup waits here; this thread's own reads re-enter
+            handle_tool_calls(message["tool_calls"], registry, logs, TASK, StatefulToolExecutor(), messages, trace,
+                              lambda *_a, **_k: None)
+        settled = _settled(logs, tool=name)
+        invocation, ref, [entry] = settled["invocation_id"], settled["result_ref"], trace["tool_calls"]
+        [waited] = [row["content"] for row in messages if row.get("role") == "tool"]
+        assert entry["tool_result_code"] == "TOOL_TIMEOUT" and entry["late_watch"]["invocation_id"] == invocation
+        assert f"⚠️ TOOL_TIMEOUT ({label}): no answer within 0.2s" in waited and canary not in waited
+        (note,) = _round(registry, trace, logs)
+        assert f"\n- {label} (provider call call-late, " in note and f"call_id={ref['call_id']!r}" in note
+        assert canary not in note
+        wait_end = entry["trace_ref"]["manifest_ref"]
+        assert [json.loads(call_manifest_path(tmp_path, TASK, record["call_id"]).read_text(encoding="utf-8"))["tool"]
+                for record in (wait_end, ref)] == [name, name]
+        assert [row["tool"] for row in trace[DELIVERED_KEY]] == [name]
+        assert _late_text(registry._ctx, TASK, ref).startswith(f"⚠️ MCP_TOOL_NOT_FOUND: {label} is not in ")
+    finally:
+        mcp_client.reset_manager_for_tests()
+
+
+@pytest.mark.parametrize("name", ["slow_probe", "slow_probe_" + "x" * 80], ids=["short", "84-plus"])
+def test_a_saved_watch_of_a_pair_written_under_the_tool_named_addresses_still_reaches_the_next_turn(
+        tmp_path, monkeypatch, name):
+    """A trace saved while addresses still named the tool (``tool_timeout_<tool>_<id>`` / ``tool_<tool>_<id>``)
+    keeps the watch it was given then: the next round announces that pair, ``get_task_result`` reads it whole and a
+    Continue's scan finds its wait end. The current body watches only the record it has just written."""
+    from ouroboros.late_tool_results import _own_timeouts
+    from ouroboros.observability import new_call_id
+
+    def earlier(kind, invocation_id):  # the writer before #4930
+        return new_call_id(f"tool_{name}" if kind == "tool_call" else f"tool_timeout_{name}", invocation_id)
+
+    slow = Slow()
+    registry, logs = _slow_registry(tmp_path, monkeypatch, name, slow), tmp_path / "logs"
+    monkeypatch.setattr(lte, "record_call_id", earlier)
+    trace = _handled(registry, logs, (name, "call-late"))
+    [entry], [waited] = trace["tool_calls"], [row for row in _rows(logs) if row["type"] == "tool_call_timeout"]
+    invocation = waited["invocation_id"]
+    assert entry["trace_ref"]["manifest_ref"]["call_id"] == earlier("tool_timeout", invocation)
+    assert "late_watch" not in entry
+    entry["late_watch"] = {"task_id": TASK, "invocation_id": invocation, "task_attempt": 1}  # as that body saved it
+    saved = json.loads(json.dumps(trace))
+    slow.release.set()
+    ref = _settled(logs, tool=name)["result_ref"]
+    assert ref["call_id"] == earlier("tool_call", invocation)
+    (note,) = _round(registry, saved, logs)
+    assert f"call_id={ref['call_id']!r}" in note and f"manifest_sha256={ref['sha256']!r}" in note
+    assert _late_text(registry._ctx, TASK, ref) == BODY
+    [own] = _own_timeouts([tmp_path], TASK)
+    assert own["timeout_ref"]["call_id"] == earlier("tool_timeout", invocation) and slow.calls == 1
+
+
+def test_an_earlier_pair_of_a_timed_out_name_that_is_no_bare_token_is_announced_and_read_by_its_invocation(
+        tmp_path, monkeypatch):
+    """A model pasted values into an MCP-shaped name past the bare-token bound while addresses still named the tool,
+    so its earlier pair's addresses spell those values: the next round's note names the call by its length and gives
+    the invocation's own result address, repeating nothing from the name, and ``get_task_result`` reads the worker's
+    own answer by that address and by the earlier literal one alike."""
+    from ouroboros import config, mcp_client
+    from ouroboros.late_tool_results import DELIVERED_KEY
+    from ouroboros.loop_tool_execution import StatefulToolExecutor, handle_tool_calls
+    from ouroboros.observability import new_call_id
+
+    name = "mcp_fixture__" + "CANARY_7f3a9e_" * 10  # MCP wire-name shape, 153 characters
+    label = f"<a {len(name)}-character name, not one bare token; not repeated>"
+
+    def earlier(kind, invocation_id):  # the writer before #4930
+        return new_call_id(f"tool_{name}" if kind == "tool_call" else f"tool_timeout_{name}", invocation_id)
+
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(config, "SETTINGS_PATH", tmp_path / "settings.json")
+    config.SETTINGS_PATH.write_text(json.dumps({"MCP_ENABLED": True, "MCP_SERVERS": []}), encoding="utf-8")
+    mcp_client.reset_manager_for_tests()
+    try:
+        registry, logs = _loop_registry(tmp_path, monkeypatch), tmp_path / "logs"
+        monkeypatch.setattr(lte, "_get_tool_timeout", lambda *_a, **_k: 0.2)
+        monkeypatch.setattr(lte, "record_call_id", earlier)
+        message = _call(name)
+        messages, trace = [{"role": "user", "content": "go"}, message], {"tool_calls": []}
+        with mcp_client.get_manager()._lock:  # the worker's lookup waits here; this thread's own reads re-enter
+            handle_tool_calls(message["tool_calls"], registry, logs, TASK, StatefulToolExecutor(), messages, trace,
+                              lambda *_a, **_k: None)
+        [entry] = trace["tool_calls"]
+        settled = _settled(logs, tool=name)
+        invocation, ref = settled["invocation_id"], settled["result_ref"]
+        assert ref["call_id"] == earlier("tool_call", invocation) and "canary" in ref["call_id"]
+        entry["late_watch"] = {"task_id": TASK, "invocation_id": invocation, "task_attempt": 1}  # as that body saved it
+        opaque, saved = record_call_id("tool_call", invocation), json.loads(json.dumps(trace))
+        (note,) = _round(registry, saved, logs)
+        assert f"\n- {label} (provider call call-late, " in note and f"call_id={opaque!r}" in note
+        assert f"manifest_sha256={ref['sha256']!r}" in note and "canary" not in note.lower()
+        assert [row["call_id"] for row in saved[DELIVERED_KEY]] == [ref["call_id"]]  # the bookkeeping keeps it exactly
+        for address in ({"call_id": opaque, "sha256": ref["sha256"]}, ref):
+            assert _late_text(registry._ctx, TASK, address).startswith(f"⚠️ MCP_TOOL_NOT_FOUND: {label} is not in ")
+            assert json.loads(_read(registry._ctx, TASK, address))["call_source"]["call_id"] == address["call_id"]
+    finally:
+        mcp_client.reset_manager_for_tests()
+
+
+def test_an_invocation_address_reaches_only_its_own_exact_earlier_pair(tmp_path):
+    """The invocation's own result address reaches an earlier pair read-only, and only that pair at that digest: a
+    wrong digest, a result whose wait end is missing, or another invocation's address is refused; the earlier literal
+    address still reads as before."""
+    from ouroboros.late_tool_results import _note, _record_pairs, late_call_ref, late_settlement
+
+    invocation, tool = "0123456789abcdef0123456789abcdef", 'read_file{"path": "CANARY-7f3a9e"}'
+    root, opaque = tmp_path / "drive", record_call_id("tool_call", invocation)
+    result_id, timeout_id = _record_pairs(tool, invocation)[1]
+    assert "canary" in result_id and "canary" in timeout_id  # what the earlier writer spelled into both addresses
+    ref = _record(root, result_id, "tool_call", tool, invocation)
+    _record(root, timeout_id, "tool_timeout", tool, invocation)
+    row = late_settlement([root], TASK, tool, invocation)
+    assert row["call_id"] == result_id
+    note = _note([row])
+    assert f"call_id={opaque!r}" in note and "canary" not in note.lower()
+    assert late_call_ref(root, TASK, opaque, ref["sha256"]) == ref == late_call_ref(root, TASK, result_id, ref["sha256"])
+    for call_id, digest in ((opaque, "0" * 64), (record_call_id("tool_call", "f" * 32), ref["sha256"])):
+        with pytest.raises(PermissionError):
+            late_call_ref(root, TASK, call_id, digest)
+    call_manifest_path(root, TASK, timeout_id).unlink()
+    for call_id in (opaque, result_id):
+        with pytest.raises(PermissionError):
+            late_call_ref(root, TASK, call_id, ref["sha256"])
+
+
+def test_an_earlier_pair_is_found_past_an_unlistable_place_and_never_replaces_an_unreadable_record(
+        tmp_path, monkeypatch):
+    """A call folder that cannot be listed now (any file system error, its refusal too: a listing is not admitted) is
+    unknown, never absent: a healthy earlier pair in the task's retained placement still reads by the invocation's
+    own address, and without one the answer is ``OSError``, not a refusal. ``admit``'s own refusal still ends the
+    read at once, and a record that cannot be read at the address asked for is never replaced by an earlier pair."""
+    import errno
+
+    from ouroboros import observability
+    from ouroboros.late_tool_results import _record_pairs, late_call_ref
+
+    invocation, tool = "0123456789abcdef0123456789abcdef", 'read_file{"path": "CANARY-7f3a9e"}'
+    opaque, (result_id, timeout_id) = record_call_id("tool_call", invocation), _record_pairs(tool, invocation)[1]
+    unlistable, scandir = [], os.scandir
+
+    def listing(path="."):
+        if unlistable and path == unlistable[0][0]:
+            raise type(unlistable[0][1])(*unlistable[0][1].args)
+        return scandir(path)
+
+    monkeypatch.setattr(os, "scandir", listing)
+    for failure in (OSError(errno.EIO, "Input/output error"), PermissionError(errno.EACCES, "Permission denied")):
+        root = tmp_path / type(failure).__name__ / "drive"
+        placement, folder = root / "task_drives" / TASK, call_manifest_path(root, TASK, opaque).parent
+        folder.mkdir(parents=True)
+        ref = _record(placement, result_id, "tool_call", tool, invocation)
+        wait_end = _record(placement, timeout_id, "tool_timeout", tool, invocation)["path"]
+        unlistable[:] = [(folder, failure)]  # the first root's call folder; the healthy pair is in the placement
+        assert late_call_ref(root, TASK, opaque, ref["sha256"]) == ref
+
+        def admit(path, wait_end=wait_end):
+            if str(path) == wait_end:
+                raise PermissionError("not admitted")
+
+        with pytest.raises(PermissionError, match="not admitted"):
+            late_call_ref(root, TASK, opaque, ref["sha256"], admit=admit)
+        os.remove(ref["path"])  # no healthy copy left
+        with pytest.raises(OSError, match="unreadable now") as unknown:
+            late_call_ref(root, TASK, opaque, ref["sha256"])
+        assert not isinstance(unknown.value, PermissionError)
+        unlistable.clear()  # the same folder listed: the missing result is refused
+        with pytest.raises(PermissionError, match="neither published"):
+            late_call_ref(root, TASK, opaque, ref["sha256"])
+    root = tmp_path / "unreadable" / "drive"
+    ref = _record(root, result_id, "tool_call", tool, invocation)
+    _record(root, timeout_id, "tool_timeout", tool, invocation)
+    reader = observability.read_call_manifest_ref
+
+    def failing(drive_root, address, **kwargs):  # the record at the address asked for cannot be read now
+        if address["call_id"] == opaque:
+            raise OSError(errno.EIO, "Input/output error")
+        return reader(drive_root, address, **kwargs)
+
+    monkeypatch.setattr(observability, "read_call_manifest_ref", failing)
+    with pytest.raises(OSError, match="unreadable now") as unknown:
+        late_call_ref(root, TASK, opaque, ref["sha256"])
+    assert not isinstance(unknown.value, PermissionError)
+    monkeypatch.setattr(observability, "read_call_manifest_ref", reader)
+    assert late_call_ref(root, TASK, opaque, ref["sha256"]) == ref
+
+
+def _record(root, call_id, call_type, tool, invocation):
+    """A manifest as a loop writer leaves it, written in place: its ref."""
+    path = call_manifest_path(root, TASK, call_id)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    raw = json.dumps({"schema_version": 1, "task_id": TASK, "call_id": call_id, "call_type": call_type, "tool": tool,
+                      "invocation_id": invocation, "tool_call_id": "call-late", "task_attempt": 1}).encode("utf-8")
+    path.write_bytes(raw)
+    return {"path": str(path), "call_id": call_id, "sha256": hashlib.sha256(raw).hexdigest()}
+
+
+def test_an_earlier_pair_is_read_where_it_could_have_been_written(tmp_path):
+    """The earlier pair is the earlier writer's exact ids, read after the current one: ``call`` shares the current
+    result id and is tried with both wait ends; ``dispatch`` had a random result id and has none; a wait end past
+    one 255-byte file name could never be written and is never probed, so a 600-character name's unsettled call is
+    simply unsettled, never an unreadable record."""
+    from ouroboros.late_tool_results import _own_timeouts, _record_pairs, late_call_ref, late_settlement
+
+    invocation = "0123456789abcdef0123456789abcdef"
+    current = (record_call_id("tool_call", invocation), record_call_id("tool_timeout", invocation))
+    assert current == (f"tool_call_{invocation}", f"tool_timeout_{invocation}")
+    with pytest.raises(ValueError):
+        record_call_id("tool_read_file", invocation)
+    assert _record_pairs("Search-Arxiv", invocation) == [
+        current, (f"tool_search_arxiv_{invocation}", f"tool_timeout_search_arxiv_{invocation}")]
+    assert _record_pairs("dispatch", invocation) == [current]
+    edge = "s" * (255 - len(f"tool_timeout__{invocation}.json"))
+    assert len(f"{_record_pairs(edge, invocation)[1][1]}.json") == 255 and _record_pairs(edge + "s", invocation) == [current]
+    for tool in ("call", edge):
+        root = tmp_path / tool[:8]
+        result_id, timeout_id = _record_pairs(tool, invocation)[1]
+        ref = _record(root, result_id, "tool_call", tool, invocation)
+        _record(root, timeout_id, "tool_timeout", tool, invocation)
+        assert late_settlement([root], TASK, tool, invocation)["call_id"] == result_id
+        assert late_call_ref(root, TASK, result_id, ref["sha256"])["call_id"] == result_id
+        assert [own["timeout_ref"]["call_id"] for own in _own_timeouts([root], TASK)] == [timeout_id]
+    long, root = "g" * 600, tmp_path / "long"
+    _record(root, current[1], "tool_timeout", long, invocation)
+    assert _record_pairs(long, invocation) == [current] and late_settlement([root], TASK, long, invocation) is None
+    ref = _record(root, current[0], "tool_call", long, invocation)
+    assert late_settlement([root], TASK, long, invocation)["call_id"] == current[0]
+    assert late_call_ref(root, TASK, current[0], ref["sha256"])["call_id"] == current[0]

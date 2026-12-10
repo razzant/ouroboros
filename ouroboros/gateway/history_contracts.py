@@ -133,8 +133,33 @@ class PlaceHistoryFacts(TypedDict, total=False):
     non_text: List[Dict[str, str]]  # the connector's {kind, description} beside the words (kind state_change: a change), never speech
 
 
+class WorkTitleField(TypedDict, total=False):
+    """A work's authored name where one titled it: its record's ``title`` (an admission's, or a Continue's adoption),
+    never a stand-in for its closing sentence, whatever its words (``task_episodes.js``)."""
+
+    title: str
+
+
+class ActivityRunTitle(TypedDict):
+    text: str
+    task_attempt: int  # the outward census/queue attempt, not an inferred result attempt
+    own_time_title: NotRequired[Literal[True]]  # only this exact text is the host title
+
+
+class CompletionLineFields(TypedDict, total=False):
+    """A finished work's closing sentence, live, in history and frozen (``completion_gist``): ``wake_summary`` is its
+    first sentence, the words a name is compared with (a Project root's, for its Main portal too); ``wake_line``,
+    only where longer, the line shown for it."""
+
+    wake_summary: str
+    wake_line: str
+    # Whether the name beside it stands in for that sentence (``project_naming.summary_stands_as_name``): on the work's
+    # own carriers, read from its whole record; on a Main mirror, frozen at publication for its task_name, true or absent.
+    named_by_summary: bool
+
+
 # `ts` is the publication time.
-class HistoricalTerminal(TypedDict, total=False):
+class HistoricalTerminal(CompletionLineFields, WorkTitleField, total=False):
     """Facts frozen on one published ending. Its publication time and observed end time are separate."""
 
     status: Required[str]
@@ -145,13 +170,17 @@ class HistoricalTerminal(TypedDict, total=False):
     task_attempt: int
     terminal_time: Dict[str, Any]
     terminal_delivery: Dict[str, Any]
-    wake_summary: str
     suggested_name: str
+    own_time_title: bool
     schedule_name: str
+    initiator: str
+    continue_requester: str
     place_origin: Dict[str, Any]
     wake_silent: bool
     quiet_effective: bool
     schedule_report_only: bool
+    convertible_to_project: bool
+    main_message_sent: bool
 
 
 class DeclaredAuthor(TypedDict, total=False):
@@ -218,7 +247,7 @@ class PeerLetterCardFact(TypedDict, total=False):
     answer_chars: int
 
 
-class ChatHistoryMessage(HostNoticeField, AgentNoteFields, total=False):
+class ChatHistoryMessage(HostNoticeField, AgentNoteFields, CompletionLineFields, total=False):
     """One ``GET /api/chat/history`` row. Every row has the six required keys; a stored row also
     has ``history_id`` and ``history_position``. Live frames call ``text`` ``content``.
 
@@ -265,6 +294,7 @@ class ChatHistoryMessage(HostNoticeField, AgentNoteFields, total=False):
     chat_annotation: Dict[str, Any]  # the routing outcome shown on an owner message
     origin_id: str
     source_row_address: str  # the physical original of a retained copy, even outside this store
+    project_row_address: str  # a Main completion copy's answer row in its Project, as live (an older copy's, derived on read)
     origin_projected: bool  # a Project's start message rebuilt from its binding's own copy
     # retained card input, not bubble text.
     opening_input_kind: Literal["owner_press", "owner_card_input", "owner_quiz_answer", "owner_mailbox"]
@@ -277,7 +307,7 @@ class ChatHistoryMessage(HostNoticeField, AgentNoteFields, total=False):
     caption: str
     size_bytes: int
     actions: List[Dict[str, str]]  # LinkAction rows: {label, url} or {label, place}
-    title: str
+    title: str  # a links row's heading; on a task's row, its work's authored name (WorkTitleField)
     quiz: ChatHistoryQuiz
     card: ChatHistoryCard
     summary_kind: str
@@ -297,12 +327,18 @@ class ChatHistoryMessage(HostNoticeField, AgentNoteFields, total=False):
     delegated_runs_unreconciled: List[str]
     peer_letter_card: PeerLetterCardFact  # a letter's card, a progress row of its own (never the task's carrier)
     review_projection: Dict[str, Any]
-    wake_summary: str
+    review_overrides: Dict[str, Any]
+    completion_notice: Dict[str, Any]
     suggested_name: str
+    own_time_title: bool
     schedule_name: str
+    initiator: str
+    continue_requester: str
     place_origin: Dict[str, Any]
     wake_silent: bool
     quiet_effective: bool
+    convertible_to_project: bool
+    main_message_sent: bool
     model_waits: Dict[str, Any]  # system_type task_model_wait: wait_id -> the wait's latest revision
     lifecycle_virtual: bool  # the running skill operation, rebuilt on every read, never stored
     review_group: Dict[str, Any]  # folded skill review attempts of one task-bound group

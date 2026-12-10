@@ -50,7 +50,7 @@ def _crashed_turn(drive, *, owner=None, answer="none", task_id=TID):
     write_task_result(drive, task_id, STATUS_RUNNING, chat_id=1, task_attempt=0, ts=OLD_TS, started_at=OLD_TS,
                       execution_owner=stamp, _is_direct_chat=True)
     if answer != "none":
-        _register(drive, task_id, answer)
+        _register(drive, task_id, answer, attempt=0)
         registry = drive / "state" / "terminal_deliveries.json"
         if answer == "owed":  # registered before the machine died, not a moment before this boot
             document = json.loads(registry.read_text(encoding="utf-8"))
@@ -188,6 +188,7 @@ def test_a_registered_answer_survives_the_crash_without_a_contradicting_notice(q
     assert seen.effective["status"] == STATUS_FAILED and seen.public["status"] == STATUS_FAILED
     assert seen.effective["reason_code"] == REASON_FINALIZATION_INCOMPLETE
     assert seen.effective["result"] == ANSWER, "the answer the host holds stays the result"
+    assert seen.effective["finalization_recovery"]["attempt"] == 0
     assert "the application stopped" in seen.effective["terminal_host_notice"]
     assert "cancel_origin" not in seen.effective
     progress = seen.history[0]

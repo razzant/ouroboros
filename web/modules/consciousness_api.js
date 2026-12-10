@@ -21,6 +21,7 @@ const text = (value) => (value === null || value === undefined ? '' : String(val
 const MODEL_LAYERS = ['place', 'circle', 'consciousness'];
 const list = (value) => (Array.isArray(value) ? value : []);
 const object = (value) => (value && typeof value === 'object' && !Array.isArray(value) ? value : null);
+const phraseNotice = (value) => typeof value?.template === 'string' && value.template && object(value.values) ? value : null;
 const count = (value) => (Number.isInteger(Number(value)) && value !== null && value !== '' ? Number(value) : null);
 const amount = (value) => {
     if (value === null || value === undefined || value === '') return null;
@@ -225,27 +226,34 @@ export function normalizeWake(raw) {
 }
 
 /**
- * The consciousness snapshot: `/api/state`'s `bg_consciousness_state` (plus the separate `enabled` it
- * carries), or `GET /api/consciousness`, which carries `places_brief` (id, label, state, open turns; full Places come from `/api/places`) and `recent_wakes`. Missing facts stay null.
+ * The effective snapshot from `/api/state` or `GET /api/consciousness` (also places and recent wakes).
+ * An older state answer may only have the separate bit. A clock's explicit unknown outranks that bit.
  */
 export function normalizeConsciousness(raw, { enabled } = {}) {
     const top = object(raw) || {};
     const nested = object(top.bg_consciousness_state);
     const bg = nested ? { ...nested, ...top } : top;
-    const known = typeof enabled === 'boolean' ? enabled : typeof bg.enabled === 'boolean' ? bg.enabled : null;
+    const position = Object.hasOwn(bg, 'enabled') ? bg.enabled : enabled;
+    const legacySavedOn = position === true && ['starting', 'stopped'].includes(bg.status);
+    const savedOn = position !== false && (bg.saved_enabled === true || legacySavedOn);
+    const known = savedOn ? null : typeof position === 'boolean' ? position : null;
+    const savedPosition = savedOn ? 'Saved switch: On' : '';
     return {
         enabled: known,
+        savedOn,
         panicChoiceAvailable: known === true && bg.panic_choice_available === true,
         status: text(bg.status),
         detail: text(bg.detail),
+        detailNotice: phraseNotice(bg.detail_notice),
         // The switch's position by meaning and its gloss, in the host's words (consciousness_view.position_words).
-        position: text(bg.position),
+        position: legacySavedOn ? savedPosition : text(bg.position) || savedPosition,
         // The same position in a one-line row's words (a linked Ouroboros makes the whole longer); absent: the whole.
-        positionShort: text(bg.position_short),
+        positionShort: legacySavedOn ? savedPosition : text(bg.position_short) || (savedOn ? text(bg.position) || savedPosition : ''),
         gloss: text(bg.gloss),
         // What follows from that state, said beneath it (a held wake's allowance: what Resume does, what ends it).
         detailNote: text(bg.detail_note),
         coverage: bg.recent_wakes === undefined ? '' : text(bg.recent_wakes_coverage),
+        coverageNotice: bg.recent_wakes === undefined ? null : phraseNotice(bg.recent_wakes_coverage_notice),
         level: text(bg.level),
         nextWakeAt: text(bg.next_wake_at),
         appointmentAt: text(bg.appointment_at),
@@ -341,6 +349,18 @@ export async function readConsciousnessFromState(init = {}) {
         throw new Error('Consciousness state unavailable');
     }
     return normalizeConsciousness(data?.bg_consciousness_state || {}, { enabled: data?.bg_consciousness_enabled });
+}
+
+/** Only the clock view confirms a turn. An older core's top-level bit could just be the saved choice. */
+export function waitForConsciousnessPosition(enabled, { signal } = {}) {
+    return withinRequestLifetime(async (transport) => {
+        while (!transport.aborted) {
+            const state = await readStateJson({ signal: transport });
+            if (normalizeConsciousness(state?.bg_consciousness_state).enabled === enabled) return state;
+            await new Promise((resolve) => setTimeout(resolve, 250));
+        }
+        throw transport.reason;
+    }, { signal, lifetimeMs: 5_000 });
 }
 
 export async function readPlaces(init = {}) {

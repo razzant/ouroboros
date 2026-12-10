@@ -2,6 +2,18 @@
   "purpose": "One status-word family across the browser and the host. Every case is a terminal-or-not task record read by log_events.js (taskDoneIsTerminal + taskTerminalPhase + taskPresentation) and by ouroboros.project_dialogue (outcome_phase + OUTCOME_PHASE_HEADLINE + _completion_verdict). Every typed cause with an owner sentence carries a case here, so the two TASK_CAUSE_PHRASES twins cannot drift apart unnoticed. A new axis, reason or acceptance status is added to both sides in the same commit, with a row here.",
   "cases": [
     {
+      "name": "a typed terminal quota refusal names the quota, not a Continue offer",
+      "record": {"status": "failed", "reason_code": "resource_refusal_no_resend", "model_execution": {"resource_refusal": {"transport_reason": "quota"}}},
+      "phase": "error", "headline": "Failed",
+      "acceptance_clause": "Model subscription quota ran out before the task could finish.", "exact_clause": true
+    },
+    {
+      "name": "a historical resource refusal has a reason without guessing it was quota",
+      "record": {"status": "failed", "reason_code": "resource_refusal_no_resend"},
+      "phase": "error", "headline": "Failed",
+      "acceptance_clause": "Model access did not become available, so the task could not finish.", "exact_clause": true
+    },
+    {
       "name": "saved candidate remainder keeps Done and a terminated cause",
       "record": {"status": "completed", "reason_code": "final_message", "outcome_axes": {"execution": {"status": "ok", "mutation_attribution": {"uncommitted_remainder": {"state": "known", "count": 2, "paths_omitted": 2}}}}},
       "phase": "done", "headline": "Done",
@@ -309,7 +321,7 @@
       "record": {"status": "completed", "outcome_axes": {"execution": {"status": "ok"}, "review": {"status": "degraded", "acceptance_decision": {"status": "finalized_unaccepted", "reason": "author_finish"}}}},
       "phase": "warn",
       "headline": "Done with warnings",
-      "acceptance_clause": "Ouroboros delivered this answer without the reviewers' sign-off."
+      "acceptance_clause": "Ouroboros chose to finish with this answer without the reviewers' sign-off."
     },
     {
       "name": "acceptance reason review_degraded says its own sentence",
@@ -547,7 +559,7 @@
       "record": {"status": "completed", "reason_code": "final_message", "outcome_axes": {"execution": {"status": "ok"}, "objective": {"status": "pass", "source": "author_acceptance", "reason": "author_finish"}, "review": {"status": "awaiting", "eligibility": "review_in_flight", "acceptance_decision": {"status": "finalized_unaccepted", "reason": "author_finish", "enforcement": "advisory", "author_action": "finish", "author_disposition": {"disposition": "accepted", "rationale": "Main submitted this complete response for delivery.", "subject_hash": "s1", "reviewer_signal": "", "enforcement": "advisory", "recorded_at": "2026-09-20T00:00:00+00:00", "source": "author_final_response"}}}}},
       "phase": "warn",
       "headline": "Done with warnings",
-      "acceptance_clause": "Ouroboros delivered this answer without the reviewers' sign-off · Main submitted this complete response for delivery."
+      "acceptance_clause": "Ouroboros chose to finish with this answer without the reviewers' sign-off · Main submitted this complete response for delivery."
     },
     {
       "name": "an awaited acceptance panel with no author decision is still not a warning",
@@ -627,7 +639,7 @@
       },
       "phase": "warn",
       "headline": "Done with warnings",
-      "acceptance_clause": "Ouroboros delivered this answer without the reviewers' sign-off · Corrected and verified the current answer."
+      "acceptance_clause": "Ouroboros chose to finish with this answer without the reviewers' sign-off · Corrected and verified the current answer."
     },
     {
       "name": "current informed Advisory author finish over a degraded critic is Done with warnings with its reason",
@@ -663,7 +675,7 @@
       },
       "phase": "warn",
       "headline": "Done with warnings",
-      "acceptance_clause": "Ouroboros delivered this answer without the reviewers' sign-off · Corrected and verified the current answer."
+      "acceptance_clause": "Ouroboros chose to finish with this answer without the reviewers' sign-off · Corrected and verified the current answer."
     },
     {
       "name": "Blocking saved plan cap remains unfinished through host normalization, and the card says why it was held (a held task never reads as work that went on)",
@@ -865,7 +877,7 @@
       "record": {"status": "completed", "outcome_axes": {"execution": {"status": "ok"}, "review": {"status": "degraded", "acceptance_decision": {"status": "finalized_unaccepted", "reason": "author_finish", "acceptance_incident": {"incident_id": "acceptance-preparation:1f2e3d4c", "status": "resolved", "stage": "preparation", "attempts": 1}}}}},
       "phase": "warn",
       "headline": "Done with warnings",
-      "acceptance_clause": "Ouroboros delivered this answer without the reviewers' sign-off."
+      "acceptance_clause": "Ouroboros chose to finish with this answer without the reviewers' sign-off."
     },
     {
       "name": "the round-limit rail says its own sentence on a best-effort finish",
@@ -1469,7 +1481,7 @@
       },
       "phase": "warn",
       "headline": "Done with warnings",
-      "acceptance_clause": "Ouroboros delivered this answer before the reviewers answered; their verdict is kept when it arrives · The owner asked for the corrected answer before the evening call, the fix is verified by the focused tests and by reading the produced file back, and the reviewers' verdict will be read when it arrives."
+      "acceptance_clause": "Ouroboros chose to finish before the reviewers' verdict; it is kept when it arrives · The owner asked for the corrected answer before the evening call, the fix is verified by the focused tests and by reading the produced file back, and the reviewers' verdict will be read when it arrives."
     },
     {"name": "the current outcome a late PASS of exactly the delivered answer announces (late_review_marks.current_outcome) reads Done", "record": {"task_id": "task-1", "status": "completed", "reason_code": "final_message", "_result_text_present": false, "quiet_effective": false, "outcome_axes": {"execution": {"status": "ok", "reason_code": "final_message"}, "review": {"status": "pass", "source": "result_review", "aggregate_signals": ["PASS"]}, "objective": {"status": "pass", "source": "result_review", "review_status": "pass"}}, "outcome_phase": "done"}, "phase": "done", "headline": "Done", "acceptance_clause": "", "exact_clause": true},
     {"name": "the same late PASS keeps an independent receipt_absent as a detail: Done and its own sentence", "record": {"task_id": "task-1", "status": "completed", "reason_code": "final_message", "_result_text_present": false, "quiet_effective": false, "outcome_axes": {"execution": {"status": "ok", "reason_code": "final_message"}, "review": {"status": "pass", "source": "result_review", "aggregate_signals": ["PASS"]}, "objective": {"warnings": ["receipt_absent"], "warning": "receipt_absent", "status": "pass", "source": "result_review", "review_status": "pass"}}, "outcome_phase": "done"}, "phase": "done", "headline": "Done", "acceptance_clause": "No recorded check or result review examined this result after its last change; this does not establish whether other checks ran.", "exact_clause": true},
@@ -1534,11 +1546,33 @@
       "exact_clause": true
     },
     {
+      "name": "late delivery of the adopted final changes the ending but leaves the original owed snapshot",
+      "record": {"status": "failed", "reason_code": "finalization_incomplete", "terminal_origin": "model_final", "finalization_recovery": {"cause": "app_stop", "answer": "owed", "delivery_bound": true, "delivery_id": "final:t:abc", "attempt": 1}, "outcome_axes": {"lifecycle": {"status": "failed"}, "execution": {"status": "infra_failed", "reason_code": "finalization_incomplete"}, "artifacts": {"status": "not_applicable"}, "objective": {"status": "not_evaluated", "source": "none"}, "review": {"status": "skipped", "trigger": "supervisor_terminal"}}},
+      "phase": "done",
+      "headline": "Done",
+      "acceptance_clause": "The answer was delivered. The task stopped before its review evidence, artifacts and cost accounting were stored.",
+      "exact_clause": true
+    },
+    {
+      "name": "fresh delivered registry observation without subject binding is not confirmation of this final",
+      "record": {"status": "failed", "reason_code": "finalization_incomplete", "terminal_origin": "model_final", "finalization_recovery": {"cause": "app_stop", "answer": "delivered", "delivery_bound": false, "delivery_id": "final:t:abc", "attempt": 2}, "outcome_axes": {"lifecycle": {"status": "failed"}, "execution": {"status": "infra_failed", "reason_code": "finalization_incomplete"}, "artifacts": {"status": "not_applicable"}, "objective": {"status": "not_evaluated", "source": "none"}, "review": {"status": "skipped", "trigger": "supervisor_terminal"}}},
+      "phase": "error",
+      "headline": "Failed",
+      "acceptance_clause": "The answer was authored, but the task's finalization did not complete, so its review evidence, artifacts and cost accounting are incomplete.",
+      "exact_clause": true
+    },
+    {
       "name": "the delivery facts beside another failure's reason leave that failure as it is",
       "record": {"status": "failed", "reason_code": "worker_crash_signal", "terminal_origin": "model_final", "finalization_recovery": {"cause": "app_stop", "answer": "delivered", "delivery_id": "final:t:abc", "attempt": 1}, "outcome_axes": {"lifecycle": {"status": "failed"}, "execution": {"status": "infra_failed", "reason_code": "worker_crash_signal"}, "artifacts": {"status": "not_applicable"}, "objective": {"status": "not_evaluated", "source": "none"}, "review": {"status": "skipped", "trigger": "supervisor_terminal"}}},
       "phase": "error",
       "headline": "Failed",
       "acceptance_clause": "The worker process running the task crashed."
-    }
+    },
+    {"name": "an author's finish over a received FAIL of this answer says that decision, then the receipt of that exact answer in its room, then its reason", "record": {"status": "completed", "reason_code": "final_message", "outcome_axes": {"execution": {"status": "ok"}, "objective": {"status": "pass", "source": "author_acceptance", "review_status": "fail", "reason": "author_finish", "warnings": ["answer_sent"], "warning": "answer_sent"}, "review": {"status": "fail", "source": "result_review", "author_finish": "author_finish", "author_finish_over": {"kind": "same_answer", "verdict": "FAIL"}, "acceptance_decision": {"status": "finalized_unaccepted", "source": "result_review", "reason": "author_finish", "enforcement": "advisory", "author_disposition": {"action": "finish", "rationale": "The owner asked for this exact report before the call; the finding is about wording the report already explains."}}}}}, "phase": "warn", "headline": "Done with warnings", "acceptance_clause": "Ouroboros received the reviewers' FAIL of this answer and chose to finish with it unchanged · Ouroboros sent this exact answer to the task's room · The owner asked for this exact report before the call; the finding is about wording the report already explains.", "exact_clause": true},
+    {"name": "an author's finish with a revised answer names the earlier version's verdict apart and leaves its sending unconfirmed", "record": {"status": "completed", "reason_code": "final_message", "outcome_axes": {"execution": {"status": "ok"}, "objective": {"status": "pass", "source": "author_acceptance", "review_status": "fail", "reason": "author_finish", "warnings": ["answer_delivery_unconfirmed"], "warning": "answer_delivery_unconfirmed"}, "review": {"status": "fail", "source": "result_review", "author_finish": "author_finish", "author_finish_over": {"kind": "earlier_version", "verdict": "FAIL"}, "acceptance_decision": {"status": "finalized_unaccepted", "source": "result_review", "reason": "author_finish", "enforcement": "advisory", "author_disposition": {"action": "finish", "rationale": "The owner asked for this exact report before the call; the finding is about wording the report already explains."}}}}}, "phase": "warn", "headline": "Done with warnings", "acceptance_clause": "The reviewers judged an earlier version of this answer; Ouroboros chose to finish with a revised one they did not review · Sending this exact answer to the task's room is not confirmed · The owner asked for this exact report before the call; the finding is about wording the report already explains.", "exact_clause": true},
+    {"name": "the same finish with a revised answer says that its own sending was confirmed, apart from that verdict", "record": {"status": "completed", "reason_code": "final_message", "outcome_axes": {"execution": {"status": "ok"}, "objective": {"status": "pass", "source": "author_acceptance", "review_status": "fail", "reason": "author_finish", "warnings": ["answer_sent"], "warning": "answer_sent"}, "review": {"status": "fail", "source": "result_review", "author_finish": "author_finish", "author_finish_over": {"kind": "earlier_version", "verdict": "FAIL"}, "acceptance_decision": {"status": "finalized_unaccepted", "source": "result_review", "reason": "author_finish", "enforcement": "advisory", "author_disposition": {"action": "finish", "rationale": "The owner asked for this exact report before the call; the finding is about wording the report already explains."}}}}}, "phase": "warn", "headline": "Done with warnings", "acceptance_clause": "The reviewers judged an earlier version of this answer; Ouroboros chose to finish with a revised one they did not review · Ouroboros sent this exact answer to the task's room · The owner asked for this exact report before the call; the finding is about wording the report already explains.", "exact_clause": true},
+    {"name": "an earlier version whose review formed no verdict is never said to have been judged", "record": {"status": "completed", "reason_code": "final_message", "outcome_axes": {"execution": {"status": "ok"}, "objective": {"status": "pass", "source": "author_acceptance", "review_status": "degraded", "reason": "author_finish", "warnings": ["answer_delivery_unconfirmed"], "warning": "answer_delivery_unconfirmed"}, "review": {"status": "degraded", "source": "result_review", "author_finish": "author_finish", "author_finish_over": {"kind": "earlier_version", "verdict": ""}, "acceptance_decision": {"status": "finalized_unaccepted", "source": "result_review", "reason": "author_finish", "enforcement": "advisory", "author_disposition": {"action": "finish", "rationale": "The owner asked for this exact report before the call."}}}}}, "phase": "warn", "headline": "Done with warnings", "acceptance_clause": "No verdict formed on the review of an earlier version of this answer; Ouroboros chose to finish with a revised one nobody reviewed · Sending this exact answer to the task's room is not confirmed · The owner asked for this exact report before the call.", "exact_clause": true},
+    {"name": "an earlier version whose review was never sent is said unsent, never judged or verdictless", "record": {"status": "completed", "reason_code": "final_message", "outcome_axes": {"execution": {"status": "ok"}, "objective": {"status": "pass", "source": "author_acceptance", "review_status": "degraded", "reason": "author_finish", "warnings": ["answer_delivery_unconfirmed"], "warning": "answer_delivery_unconfirmed"}, "review": {"status": "degraded", "source": "result_review", "author_finish": "author_finish", "author_finish_over": {"kind": "earlier_version", "verdict": "NOT_DISPATCHED", "unsent": true}, "acceptance_decision": {"status": "finalized_unaccepted", "source": "result_review", "reason": "author_finish", "enforcement": "advisory", "author_disposition": {"action": "finish", "rationale": "The owner asked for this exact report before the call."}}}}}, "phase": "warn", "headline": "Done with warnings", "acceptance_clause": "The review of an earlier version of this answer was never sent; Ouroboros chose to finish with a revised one nobody reviewed · Sending this exact answer to the task's room is not confirmed · The owner asked for this exact report before the call.", "exact_clause": true},
+    {"name": "an earlier version whose wave may have reached a reviewer formed no verdict and is never said unsent", "record": {"status": "completed", "reason_code": "final_message", "outcome_axes": {"execution": {"status": "ok"}, "objective": {"status": "pass", "source": "author_acceptance", "review_status": "degraded", "reason": "author_finish", "warnings": ["answer_delivery_unconfirmed"], "warning": "answer_delivery_unconfirmed"}, "review": {"status": "degraded", "source": "result_review", "author_finish": "author_finish", "author_finish_over": {"kind": "earlier_version", "verdict": "NOT_DISPATCHED"}, "acceptance_decision": {"status": "finalized_unaccepted", "source": "result_review", "reason": "author_finish", "enforcement": "advisory", "author_disposition": {"action": "finish", "rationale": "The owner asked for this exact report before the call."}}}}}, "phase": "warn", "headline": "Done with warnings", "acceptance_clause": "No verdict formed on the review of an earlier version of this answer; Ouroboros chose to finish with a revised one nobody reviewed · Sending this exact answer to the task's room is not confirmed · The owner asked for this exact report before the call.", "exact_clause": true}
   ]
 }

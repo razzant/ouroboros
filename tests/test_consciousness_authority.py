@@ -255,7 +255,7 @@ def test_a_repo_path_reached_through_user_files_is_still_light_blocked(tmp_path,
     assert expected in result, (level, result[:300])
     assert not target.exists()
     if level == "act":
-        # The same root still writes a genuine user file outside the repo.
+        # The same root still writes a genuine user file outside the repo (an ordinary user_files write skips the check).
         assert "OK: wrote" in reg.execute(
             "write_file", {"root": "user_files", "path": "notes.txt", "content": "kept\n"})
 
@@ -658,7 +658,7 @@ def test_deep_review_request_carries_the_origin_to_the_one_door(tmp_path, monkey
     pending: list = []
     queue.init_queue_refs(pending, {}, {"value": 0})
     state.update_state(lambda live: live.update(owner_chat_id=1))
-    monkeypatch.setattr(state, "TOTAL_BUDGET_LIMIT", 0.0)
+    monkeypatch.setenv("TOTAL_BUDGET", "0")  # no global limit
     monkeypatch.setattr(queue, "send_with_budget", lambda *a, **k: None)
     monkeypatch.setattr(queue, "persist_queue_snapshot", lambda reason="": None)
     monkeypatch.setattr("supervisor.workers._worker_pool_execution_state",
@@ -690,7 +690,7 @@ def test_the_allowance_is_read_before_the_queue_lock(tmp_path, monkeypatch):
     queue.init(tmp_path)
     pending: list = []
     queue.init_queue_refs(pending, {}, {"value": 0})
-    monkeypatch.setattr(state, "TOTAL_BUDGET_LIMIT", 0.0)
+    monkeypatch.setenv("TOTAL_BUDGET", "0")  # no global limit
     monkeypatch.setattr(queue, "persist_queue_snapshot", lambda reason="": None)
     seen: list = []
 
@@ -727,7 +727,7 @@ def test_campaign_keeps_the_origin_and_its_cycle_tasks_inherit_it(tmp_path, monk
     queue.init(tmp_path)
     pending: list = []
     queue.init_queue_refs(pending, {}, {"value": 0})
-    monkeypatch.setattr(state, "TOTAL_BUDGET_LIMIT", 0.0)
+    monkeypatch.setenv("TOTAL_BUDGET", "0")  # no global limit
     origin = {"initiator": "consciousness", "usage_category": "consciousness_task", "consciousness_autonomy": "full"}
     campaign = evolution_lifecycle.start_evolution_campaign("Improve", source="agent_tool", origin=origin)
     assert campaign["initiator"] == "consciousness" and campaign["consciousness_autonomy"] == "full"
@@ -779,7 +779,7 @@ def test_a_transient_refusal_never_pauses_the_campaign(tmp_path, monkeypatch):
     queue.init(tmp_path)
     pending: list = []
     queue.init_queue_refs(pending, {}, {"value": 0})
-    monkeypatch.setattr(state, "TOTAL_BUDGET_LIMIT", 0.0)
+    monkeypatch.setenv("TOTAL_BUDGET", "0")  # no global limit
     evolution_lifecycle.start_evolution_campaign("Improve", source="owner_chat")
     state.update_state(lambda live: live.update(owner_chat_id=1, evolution_mode_enabled=True,
                                                 evolution_owner_stopped=False))

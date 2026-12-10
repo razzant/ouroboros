@@ -3,7 +3,10 @@
 A writable reviewer uses its own folder. Git/skill subjects freeze once per wave before
 dispatch; ordinary folders stay live (owner decision 2026-10-17, 1A). Git ``index`` freezes
 the real staged index; ``worktree`` freezes tracked/untracked files through a private index
-over HEAD. Ignored ``.review-drive`` evidence gets a retained view at the same moment.
+over HEAD. A plan reading copies the real index instead (``snapshot_commit(plan_reading=True)``):
+registered gitlinks keep their recorded reference, unregistered nested repositories stay out and are
+named, and its Git runs bounded (``_bounded_git``). Ignored ``.review-drive`` evidence gets a retained
+view at the same moment.
 
 ``prepare_seat_area`` keys copies by physical operation: a linked worktree of the subject's
 repository (refs, stash, config, hooks and objects are its author's; HEAD and index its own) at
@@ -90,8 +93,7 @@ def _worktree(common: Optional[pathlib.Path], *args: str) -> bool:
 
 
 def _remove_checking_area(path: pathlib.Path, git: Optional[Mapping[str, Any]] = None) -> None:
-    """Reuse read-only-file recovery, but require proof of deletion before reuse. A linked
-    worktree's registration then goes through ``git worktree remove`` of its now missing path."""
+    """Reuse read-only-file recovery, requiring deletion proof before git worktree deregistration."""
     from ouroboros.subagent_worktrees import _force_rmtree
 
     common = _common_dir(path, git)  # read before the files, and a copy's own pointer, go
@@ -99,6 +101,26 @@ def _remove_checking_area(path: pathlib.Path, git: Optional[Mapping[str, Any]] =
     if _checking_area_present(path):  # dangling links and unreadable paths are not absence
         raise CheckingAreaUnavailable(f"checking cleanup unverified or residual at {path}")
     _worktree(common, "remove", "--force", "--force", str(path))
+
+
+def _persist_kept_summary(data_root: Any, summary: Dict[str, Any], area: pathlib.Path, reason: str) -> Dict[str, Any]:
+    held = {**summary, "area": str(area), "kept_reason": reason}
+    if ev := summary.get("evidence_dir"):
+        ev_path = pathlib.Path(ev)
+        if ev_path.is_dir() and ev_path.resolve(strict=False).is_relative_to(pathlib.Path(data_root).resolve(strict=False)):
+            atomic_write_json(ev_path / "summary.json", held)
+    return held
+
+
+def _clear_kept_summary(data_root: Any, summary: Dict[str, Any]) -> Dict[str, Any]:
+    if "kept_reason" not in summary and "cleanup_error" not in summary:
+        return summary
+    cleaned = {k: v for k, v in summary.items() if k not in ("kept_reason", "area", "cleanup_error")}
+    if ev := summary.get("evidence_dir"):
+        ev_path = pathlib.Path(ev)
+        if ev_path.is_dir() and ev_path.resolve(strict=False).is_relative_to(pathlib.Path(data_root).resolve(strict=False)):
+            atomic_write_json(ev_path / "summary.json", cleaned)
+    return cleaned
 
 
 def _release_unless_kept(data_root: Any, task_id: str, area: pathlib.Path, summary: Dict[str, Any],
@@ -111,6 +133,7 @@ def _release_unless_kept(data_root: Any, task_id: str, area: pathlib.Path, summa
     with gate(data_root, task_id, timeout_sec=0) as why:
         released = summary if why else _release_area(area, summary, git)
         if not (why or "cleanup_error" in released):
+            released = _clear_kept_summary(data_root, released)
             release_seat_scratch(data_root, task_id, area.parent)
         return released
 
@@ -203,15 +226,66 @@ def _stat_digest(root: pathlib.Path) -> str:
     return digest.hexdigest()[:24]
 
 
-def freeze_checking_source(root: Any, *, data_root: Any, subject: str = SUBJECT_WORKTREE) -> Dict[str, Any]:
+_FREEZE_GIT_SEC = 300.0  # the bound the worktree freeze's Git keeps (``update_candidate._git_run``)
+
+
+def _bounded_git(cmd: Any, *, cwd: Any, env: Any = None, input: Any = None, text: bool = False,
+                 **rest: Any) -> subprocess.CompletedProcess:
+    """``work_domain.run``'s call shape for a plan freeze's Git: ``git_ops`` ends the whole process tree at the bound
+    (a stalled clean filter too), as the worktree freeze's runner does; a work folder keeps its own runner."""
+    from ouroboros import work_domain
+    from supervisor.git_ops import _run_git_process_bounded
+
+    if work_domain.is_work(cwd):
+        return work_domain.run(cmd, cwd=cwd, env=env, input=input, text=text, timeout=_FREEZE_GIT_SEC, **rest)
+    code, out, err = _run_git_process_bounded(list(cmd), timeout=_FREEZE_GIT_SEC, cwd=cwd, env=env, text=text,
+                                              input_data=input)
+    return subprocess.CompletedProcess(list(cmd), code, out, err)
+
+
+def _unregistered_files(root: pathlib.Path) -> tuple:
+    """A plan reading's ``keep_out`` and the roots it names: Git lists an unregistered repository's untracked files
+    one by one when outer-tracked files share its folder, so an untracked file whose folder below ``root`` holds its
+    own ``.git`` stays out (outer-tracked files there stay in). Each folder is checked once, each root named once."""
+    holds: Dict[str, bool] = {}
+    roots: List[str] = []
+
+    def keep_out(rel: str) -> bool:
+        parts = rel.split("/")[:-1]
+        for folder in ("/".join(parts[:depth]) for depth in range(1, len(parts) + 1)):
+            if folder not in holds:
+                holds[folder] = os.path.lexists(root / folder / ".git")
+            if holds[folder]:
+                if folder not in roots:
+                    roots.append(folder)
+                return True
+        return False
+    return keep_out, roots
+
+
+def freeze_checking_source(root: Any, *, data_root: Any, subject: str = SUBJECT_WORKTREE,
+                           plan_reading: bool = False) -> Dict[str, Any]:
     """Freeze what a writable seat checks, once for the whole wave."""
     root_path = pathlib.Path(str(root or "")).resolve(strict=False)
     if not root_path.is_dir():
         raise CheckingAreaUnavailable(f"review root {root_path} is not a readable folder")
     if (root_path / ".git").exists():
-        head = _out(_git(root_path, "rev-parse", "--verify", "-q", "HEAD^{commit}", check=False))
+        head = "" if plan_reading else _out(_git(root_path, "rev-parse", "--verify", "-q", "HEAD^{commit}", check=False))
+        excluded = []
         if subject == SUBJECT_INDEX:
             tree = _out(_git(root_path, "write-tree"))
+        elif plan_reading:
+            from ouroboros.subagent_worktrees import snapshot_commit
+
+            keep_out, foreign = _unregistered_files(root_path)
+            _, tree, head, excluded = snapshot_commit(root_path, message="ouroboros: plan checking tree",
+                                                       plan_reading=True, keep_out=keep_out, run=_bounded_git)
+            excluded = sorted([*excluded, *({"path": folder, "reason": "nested_repository"} for folder in foreign)],
+                              key=lambda item: item["path"])
+            for item in excluded:
+                if item["reason"] == "nested_repository":
+                    item["head"] = _out(_git(root_path / item["path"], "rev-parse", "--verify", "-q",
+                                             "HEAD^{commit}", check=False)) or None
         else:
             from supervisor.update_candidate import worktree_snapshot_tree
 
@@ -219,6 +293,7 @@ def freeze_checking_source(root: Any, *, data_root: Any, subject: str = SUBJECT_
             if not tree:
                 raise CheckingAreaUnavailable(f"the live tree could not be frozen: {error}")
         return {"kind": "git_tree", "root": str(root_path), "parent": head, "tree": tree,
+                **({"plan_excluded": excluded} if plan_reading else {}),
                 "evidence_views": {name: str(_retained_view(root_path / name, data_root))
                                    for name in _IGNORED_EVIDENCE_DIRS if (root_path / name).is_dir()}}
     return {"kind": "workspace", "root": str(root_path)}  # read in place: nothing is copied
@@ -346,6 +421,17 @@ def _prepare_locked(data_root: Any, task_id: str, operation_id: str, source: Map
             atomic_write_json(marker, recorded)
         return str(area)
     if area.exists():  # an interrupted materialization, or a copy its receipt already stands for
+        from ouroboros.owner_keep import is_kept
+
+        if not recorded.get("materializing") and is_kept(data_root, task_id):  # the owner's Keep holds it as left
+            if recorded and area.is_dir():
+                made_by = recorded.pop("allocated_by", None)
+                if receipt:
+                    recorded.update(capture_id=uuid.uuid4().hex, created_at=utc_now_iso())
+                if receipt or made_by:
+                    atomic_write_json(marker, recorded)
+                return str(area)
+            raise CheckingAreaUnavailable("owner keep blocks removal of checking area; copy retained")
         _remove_checking_area(area, recorded.get("git"))
     # The new copy's own generation is durable before the copy exists.
     capture_id = uuid.uuid4().hex if receipt else str(recorded.get("capture_id") or "")
@@ -391,14 +477,16 @@ def _materialize_git(area: pathlib.Path, source: Mapping[str, Any]) -> Dict[str,
         env={**_SNAPSHOT_IDENTITY, "GIT_AUTHOR_DATE": "@0 +0000", "GIT_COMMITTER_DATE": "@0 +0000"}))
     _git(repo, "worktree", "add", "--force", "--detach", "--no-checkout", str(area), base)
     common = (area / _out(_git(area, "rev-parse", "--git-common-dir"))).resolve()
-    _git(area, "read-tree", "--reset", "-u", "--no-sparse-checkout", str(source["tree"]))
+    git_dir = (area / _out(_git(area, "rev-parse", "--git-dir"))).resolve()
+    _git(area, "read-tree", "--reset", "-u", "--no-sparse-checkout",
+         *(["--no-recurse-submodules"] if "plan_excluded" in source else []), str(source["tree"]))
     applied = _out(_git(area, "write-tree"))
     if applied != source["tree"]:
         raise CheckingAreaUnavailable(
             f"checking copy tree {applied[:12]} is not the frozen tree {str(source['tree'])[:12]}")
     for name, view in evidence_views:
         _copy_folder(view, area / name, dirs_exist_ok=True)
-    return {"common_dir": str(common), "objects": str(common / "objects")}
+    return {"common_dir": str(common), "git_dir": str(git_dir), "objects": str(common / "objects")}
 
 
 def _frozen_evidence_views(source: Mapping[str, Any]) -> List[tuple]:
@@ -474,6 +562,14 @@ def checking_instructions(area: str, source: Mapping[str, Any], root: str = "", 
                     f"the original folder is {source.get('root')}.")
     if root and source.get("kind") != "git_tree" and str(root) != str(source.get("root")):
         pristine += f" Your session's reference repository stays {root}; read it by absolute path."
+    if "plan_excluded" in source:
+        pristine += " Attached exhibits are separate snapshots; project paths in the copy and live files are not substitutes."
+        if excluded := source["plan_excluded"]:
+            pristine += (" Not copied as on disk (project-relative): " + json.dumps(excluded, ensure_ascii=True)
+                         + ". A nested_repository is an unregistered repository left out of the copy (head null: no "
+                         "commit observed; live reads there need your existing access); an unmerged_gitlink uses its "
+                         "stage-2 (our) row if present and is omitted otherwise. All its index rows are listed; "
+                         "the author's conflict stays theirs.")
     place, kept = (("folder", f"only {EVIDENCE_DIRNAME}/") if source.get("kind") == "workspace"
                    else ("copy", "your copy's changes and that folder"))
     return (
@@ -523,14 +619,26 @@ def _git_delta(area: pathlib.Path, source: Mapping[str, Any], evidence: pathlib.
         # inventory fails capture while unrelated warnings, such as a symlinked ignore file, do not.
         if any(line.startswith("warning: could not open directory ") for line in listing_warning.splitlines()):
             raise CheckingAreaUnavailable(f"the checking copy could not be fully listed: {listing_warning}")
-        paths, kept_gitlinks = set(), []
+
+        def is_link(path: pathlib.Path) -> bool:  # its own lstat, so a junction too; a vanished entry is none
+            try:
+                return delegate_named_evidence._linked_stat(os.lstat(path))
+            except (FileNotFoundError, NotADirectoryError):
+                return False
+
+        paths, kept_gitlinks, junctions = set(), [], set()
         for raw in sorted(set(inventory.stdout.split(b"\0")) - {b""}):
             relative = os.fsdecode(raw)
             rel = pathlib.PurePosixPath(relative)
             if rel.parts[0] in excluded:
                 continue
-            # A tracked directory replaced with a link contributes the link, never its external target.
-            if any((area / parent).is_symlink() for parent in rel.parents if str(parent) != "."):
+            # A tracked directory replaced with a link contributes the link, never its external target. Git keeps
+            # no junction: one here or above (looked for from the top, never through it) is a named gap.
+            link = next((p for p in (*reversed(rel.parents), rel) if str(p) != "." and is_link(area / p)), None)
+            if link is not None and not os.path.islink(area / link):
+                junctions.add(link.as_posix())
+                continue
+            if link not in (None, rel):
                 continue
             path = area / relative
             if path.is_symlink() or path.is_file():
@@ -545,6 +653,7 @@ def _git_delta(area: pathlib.Path, source: Mapping[str, Any], evidence: pathlib.
                 raise CheckingAreaUnavailable(f"cannot retain new nested Git checking output {relative}")
             elif path.exists() and not path.is_dir():
                 raise CheckingAreaUnavailable(f"cannot retain non-file checking output {relative}")
+        gaps.extend({"path": name, "reason": "unsupported_entry_type"} for name in sorted(junctions))
         # A fresh index also records removals and ignores reviewer index flags
         # such as assume-unchanged/skip-worktree and index-only forged content.
         _git(area, "read-tree", "--empty", env=env)
@@ -606,8 +715,10 @@ def _directory_delta(area: pathlib.Path, source: Mapping[str, Any], evidence: pa
                 path = pathlib.Path(current) / name
                 info = path.lstat()
                 entry: Dict[str, Any] = {"mode": stat.S_IMODE(info.st_mode)}
-                if stat.S_ISLNK(info.st_mode):
+                if delegate_named_evidence._linked_stat(info):  # a junction too, which os.walk lists as a folder
                     entry.update(kind="symlink", target=os.readlink(path))
+                    if name in dirs:
+                        dirs.remove(name)  # never entered
                     if os.utime in os.supports_follow_symlinks:
                         entry["mtime_ns"] = info.st_mtime_ns
                 elif stat.S_ISDIR(info.st_mode):
@@ -672,7 +783,7 @@ def capture_seat_evidence(data_root: Any, task_id: str, operation_id: str, *, ho
 
 
 def _capture_locked(data_root: Any, task_id: str, operation_id: str, *, hold: bool = False,
-                    unsent: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
+                    unsent: Optional[Mapping[str, Any]] = None, release: bool = True) -> Dict[str, Any]:
     """``capture_seat_evidence`` for a caller that already holds the seat lock."""
     home = seat_dir(data_root, task_id, operation_id)
     area, evidence = unindexed(home, "area"), home / "evidence"
@@ -709,8 +820,8 @@ def _capture_locked(data_root: Any, task_id: str, operation_id: str, *, hold: bo
             "status": "capture_failed", "area": str(area), "error": "the checking copy no longer belongs to this operation"}
     keep = thread_copy or hold or bool(physical.get("held_for_continuation"))
     if prior.get("status") in _RECEIPTED:
-        return prior if keep else _release_unless_kept(data_root, task_id, area, prior, marker.get("git"))
-    if area.is_symlink():
+        return prior if keep or not release else _release_unless_kept(data_root, task_id, area, prior, marker.get("git"))
+    if os.path.lexists(area) and delegate_named_evidence._linked_stat(os.lstat(area)):  # a junction too
         return {"status": "capture_failed", "area": str(area),
                 "error": "checking area was replaced by a symlink; target was not read"}
     if not area.is_dir():  # already captured and released: the retained summary answers
@@ -771,7 +882,7 @@ def _capture_locked(data_root: Any, task_id: str, operation_id: str, *, hold: bo
 
             _force_rmtree(evidence)  # copies keep read-only modes, which Windows refuses to unlink
         return {"status": "capture_failed", "area": str(area), "error": f"{type(exc).__name__}: {exc}"}
-    return summary if keep or errors else _release_unless_kept(data_root, task_id, area, summary, marker.get("git"))
+    return summary if keep or errors or not release else _release_unless_kept(data_root, task_id, area, summary, marker.get("git"))
 
 
 def _receipt(data_root: Any, task_id: str, operation_id: str) -> Dict[str, Any]:
@@ -830,6 +941,8 @@ def thread_seat_area(data_root: Any, task_id: str, seat: str, source: Mapping[st
 
 def _retire_previous_turn(data_root: Any, task_id: str, previous: Mapping[str, Any], area: pathlib.Path) -> None:
     """Capture the turn that last used a thread copy, before the copy is replaced."""
+    from ouroboros.owner_keep import gate
+
     operation = str(previous.get("operation_id") or "")
     if not operation:
         raise CheckingAreaUnavailable("the thread copy names no operation to capture; copy retained")
@@ -841,8 +954,15 @@ def _retire_previous_turn(data_root: Any, task_id: str, previous: Mapping[str, A
     receipt = _receipt(data_root, task_id, operation)
     if not receipt:
         raise CheckingAreaUnavailable("the previous thread turn could not be captured; copy retained")
-    if receipt.get("status") == "capture_failed":  # its bytes stay with that turn, never block this one
-        _move_area(area, unindexed(home, "area"), previous.get("git"))
+    if receipt.get("status") != "capture_failed" and not receipt.get("kept_reason"):
+        with gate(data_root, task_id, timeout_sec=0) as why:
+            if why:
+                receipt = _persist_kept_summary(data_root, receipt, area, str(why))
+    if receipt.get("status") == "capture_failed" or receipt.get("kept_reason"):  # its bytes stay with that turn, never block this one
+        target = unindexed(home, "area")
+        _move_area(area, target, previous.get("git"))
+        if receipt.get("kept_reason"):
+            _persist_kept_summary(data_root, receipt, target, str(receipt["kept_reason"]))
 
 
 def _thread_locked(data_root: Any, task_id: str, seat: str, source: Mapping[str, Any], operation_id: str) -> str:
@@ -868,7 +988,19 @@ def _thread_locked(data_root: Any, task_id: str, seat: str, source: Mapping[str,
     staging = home.parent / f".next-{home.name}.{uuid.uuid4().hex}"
     try:
         facts = _materialize(staging, source)
-        if area.exists():
+        if area.exists() and previous:
+            from ouroboros.owner_keep import gate
+
+            with gate(data_root, task_id, timeout_sec=0) as why:
+                if why:
+                    op_id = str(previous.get("operation_id") or "")
+                    target = unindexed(seat_dir(data_root, task_id, op_id), "area")
+                    _move_area(area, target, previous.get("git"))
+                    if prev_receipt := _receipt(data_root, task_id, op_id):
+                        _persist_kept_summary(data_root, prev_receipt, target, str(why))
+                else:
+                    _remove_checking_area(area, previous.get("git"))
+        elif area.exists():
             _remove_checking_area(area, previous.get("git"))
         _move_area(staging, area, facts)
     finally:
@@ -911,7 +1043,8 @@ def bind_checking_thread(data_root: Any, task_id: str, seat: str, thread_id: str
 
 def session_checking(gateway: Any, *, custody_drive: Any, task_id: str, operation_id: str, root: str,
                      source: Optional[Mapping[str, Any]], shape: Any, thread_seat: str = "",
-                     thread_id: str = "", route_id: str = "", facts: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+                     thread_id: str = "", route_id: str = "", facts: Optional[Dict[str, Any]] = None,
+                     delivery_facts: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """Execution binding, instructions and custody facts of ONE writable reviewer seat.
 
     Typed refusals happen before any paid stamp or POST: no frozen source, an
@@ -972,10 +1105,17 @@ def session_checking(gateway: Any, *, custody_drive: Any, task_id: str, operatio
     execution = {"isolation": "live", "delegated": True, "workspaceRoot": area,
                  **({"workspaceKind": "directory"} if source.get("kind") != "git_tree" else {}),
                  **({"auxiliaryWritableRoots": list(service.roots)} if service.roots else {})}
-    return {**facts, **thread_binding, "execution": execution,
-            "instructions": (CHECKING_REVIEWER_INSTRUCTIONS + checking_instructions(area, source, str(root), service.scratch,
-                                                                                    remote=remote)
-                             + seat_environment_facts(area, source, custody_drive, service)),
+    instructions = (CHECKING_REVIEWER_INSTRUCTIONS + checking_instructions(area, source, str(root), service.scratch,
+                                                                        remote=remote)
+                    + seat_environment_facts(area, source, custody_drive, service))
+    if sources := source.get("plan_attachment_sources"):
+        from ouroboros.tools.plan_evidence import checking_attachment_delivery
+
+        appendix, delivered = checking_attachment_delivery(area, task_id, sources)
+        instructions += appendix
+        if delivery_facts is not None:
+            delivery_facts["plan_attachments"] = delivered
+    return {**facts, **thread_binding, "execution": execution, "instructions": instructions,
             "custody": {"authority_source": INVESTIGATION_AUTHORITY, "execution_root": area,
                         "target_root": str(root)}}
 
@@ -988,7 +1128,7 @@ def writable_seat(slot: Any) -> bool:
 
 
 def wave_checking_source(session_root: Any, slots: Any, *, data_root: Any,
-                         subject: str = SUBJECT_WORKTREE) -> Dict[str, Any]:
+                         subject: str = SUBJECT_WORKTREE, plan_reading: bool = False) -> Dict[str, Any]:
     """Freeze a wave's checking source ONCE, before any writable seat starts.
 
     ``{}`` when no seat of the wave can write. A surface that knows its subject
@@ -1000,8 +1140,8 @@ def wave_checking_source(session_root: Any, slots: Any, *, data_root: Any,
     if not str(session_root or "").strip() or not any(writable_seat(slot) for slot in slots or ()):
         return {}
     try:
-        return freeze_checking_source(session_root, data_root=data_root, subject=subject)
-    except (CheckingAreaUnavailable, OSError, subprocess.SubprocessError) as exc:
+        return freeze_checking_source(session_root, data_root=data_root, subject=subject, plan_reading=plan_reading)
+    except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
         return {"unavailable": f"{type(exc).__name__}: {exc}"}
 
 

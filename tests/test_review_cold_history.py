@@ -135,10 +135,10 @@ def test_three_versions_recover_sources_and_author_facts_in_every_delivery(stage
         assert review_ledger.read_source(drive, TASK, alias["source"]) == review_ledger.read_source(drive, TASK, alias["same_content_as"])
     assert "request_messages" not in json.dumps(history)
     assert REASON in [r["reason"] for r in history["decision_rows"] if r["remark"] == "Explicit author decision"]
-    from ouroboros.artifacts import task_artifact_dir_path
+    from tests._source_store_helpers import delete_retained_source
 
     source = original_sources[0]["source"]
-    (task_artifact_dir_path(drive, source["task_id"], create=False) / source["ref"]["path"]).unlink()
+    delete_retained_source(drive, source["task_id"], source["ref"])
     missing = review_dispute_history(drive_root=drive, attempts_root=own, repo_root=root, task_id=TASK)
     assert missing["status"] == "source_unavailable" and missing["gaps"]
     assert len(missing["rounds"]) == 3

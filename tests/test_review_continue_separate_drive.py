@@ -299,26 +299,32 @@ def test_a_successor_start_is_sent_once_under_its_own_token(stopped_wave, monkey
     assert list(a.engine.keys).count(token) == 1 and len(a.engine.keys) == 2  # one run per token, no new generation
 
 
+def _critical_finding(a, monkeypatch):
+    a.engine.fates["run-1"] = "answer"  # Both counted seats answer; the critical finding then has a verdict.
+    chat = a.reviewer.chat
+
+    def finding(*args, **kwargs):
+        message, usage = chat(*args, **kwargs)
+        answer = json.loads(message["content"])
+        answer.update(change=[{"item": "code_quality", "verdict": "FAIL", "severity": "critical",
+                               "reason": "The reviewed fixture value is wrong."}], change_clean=False)
+        return {**message, "content": json.dumps(answer)}, usage
+    monkeypatch.setattr(a.reviewer, "chat", finding)
+
+
 @pytest.mark.parametrize("same_bytes", [True, False])
 @pytest.mark.parametrize("separate", [True, False])
 def test_author_decides_on_current_bytes(stopped_wave, monkeypatch, same_bytes, separate):  # noqa: F811
     a = stopped_wave
     if not same_bytes:
-        a.engine.fates["run-1"] = "answer"  # Both counted seats answer; the critical finding then has a verdict.
-        chat = a.reviewer.chat
-        def finding(*args, **kwargs):
-            message, usage = chat(*args, **kwargs)
-            answer = json.loads(message["content"])
-            answer.update(change=[{"item": "code_quality", "verdict": "FAIL", "severity": "critical",
-                                   "reason": "The reviewed fixture value is wrong."}], change_clean=False)
-            return {**message, "content": json.dumps(answer)}, usage
-        monkeypatch.setattr(a.reviewer, "chat", finding)
+        _critical_finding(a, monkeypatch)
     canonical, predecessor, root, first = _start(a, "child" if separate else "pooled")
     ref = first["review_reference"]
     before = load_record(canonical, ref["review_record_id"])["verdict"]
     successor_root = _successor(a, canonical, predecessor, root, separate=separate)
     if not same_bytes:
         (a.repo / "change.py").write_text("value = 3\n", encoding="utf-8")
+        _git(a.repo, "add", "change.py")  # #4987: the hand stages the bytes it decides on; the tool keeps them
     landed = _commit_call(a, review_reference=ref, author_disposition={
         "disposition": "accepted", "rationale": "I read the feedback and checked the current bytes."})
     assert _git(a.repo, "show", "HEAD:change.py") == f"value = {2 if same_bytes else 3}", landed
@@ -332,6 +338,30 @@ def test_author_decides_on_current_bytes(stopped_wave, monkeypatch, same_bytes, 
         assert before["aggregate"] == "FAIL" and record["verdict"]["critical_findings"]
     [own] = [row for row in load_state(successor_root).attempts if row.task_id == SUCCESSOR and row.status == "succeeded"]
     assert own.author_disposition["review_reference"]["task_id"] == predecessor
+    assert len(a.engine.posts) == 1
+
+
+@pytest.mark.parametrize("separate", [True, False])
+def test_a_decision_with_the_reviewed_bytes_still_staged_lands_them_not_the_later_disk_edit(
+        stopped_wave, monkeypatch, separate):  # noqa: F811
+    """#4987: the reviewed bytes the hand staged stay staged through the handback; a later unstaged edit on disk is
+    not the decision's subject. The decision lands exactly the reviewed tree, keeps the verdict, sends nothing."""
+    a = stopped_wave
+    _critical_finding(a, monkeypatch)
+    canonical, predecessor, root, first = _start(a, "child" if separate else "pooled")
+    ref = first["review_reference"]
+    before = load_record(canonical, ref["review_record_id"])["verdict"]
+    _successor(a, canonical, predecessor, root, separate=separate)
+    assert _git(a.repo, "show", ":change.py") == "value = 2", "the handback kept the hand-staged reviewed bytes"
+    (a.repo / "change.py").write_text("value = 3\n", encoding="utf-8")
+    landed = _commit_call(a, review_reference=ref, author_disposition={
+        "disposition": "accepted", "rationale": "I read the feedback and checked the current bytes."})
+    assert _git(a.repo, "show", "HEAD:change.py") == "value = 2", landed
+    assert (a.repo / "change.py").read_text(encoding="utf-8") == "value = 3\n", "the unstaged edit stays the hand's"
+    record = load_record(canonical, ref["review_record_id"])
+    delta = record["author_decision"]["subject_delta"]
+    assert delta["reviewed_tree"] == delta["staged_tree"] == record["subject"]["tree_sha"]
+    assert record["verdict"] == before and before["aggregate"] == "FAIL" and record["verdict"]["critical_findings"]
     assert len(a.engine.posts) == 1
 
 
@@ -1154,7 +1184,8 @@ def test_a_selection_lends_its_source_drive_until_its_duty_is_discharged(stopped
     assert calls == [False, False, True] and kept_b["reason"] == "review_custody_active" and root.is_dir()
 
     # S ended and a live S2 (no selection of its own) lands the settled review: S's owed duty still holds the drive.
-    write_task_result(canonical, SUCCESSOR, "failed", chat_id=7)
+    # S's room is proven (Main), so its mark is placed and its duty discharged; an unproven room keeps it owed.
+    write_task_result(canonical, SUCCESSOR, "failed", chat_id=1)
     s2 = "synthetic-successor-2"
     s2_root = _successor(a, canonical, SUCCESSOR, successor_root, successor=s2)
     config.reset_runtime_mode_baseline_for_tests()
@@ -1424,3 +1455,34 @@ def test_receptive_wait_and_ack_across_verified_chain_without_preseeded_waiting(
     if initial_wait == "absent":
         # S reading/acking outcomes does NOT mark P as having received an unwaited wave while running.
         assert not received_whole(after, after, task_id=predecessor)
+
+
+def test_a_loan_holds_its_drive_only_while_its_duty_still_collects_from_it(tmp_path, monkeypatch):
+    """A lent source drive is held by an owed duty that still collects from it (a ``left_review`` row). Once that
+    duty's publication is frozen as its owed record (its room not proven), it reads nothing from the drive: the loan
+    holds nothing, and the mark is still placed from that frozen record once its room is proven."""
+    from ouroboros import late_review_marks as late
+    from ouroboros import store
+    from ouroboros.review_state_custody import _loan_owed
+    from tests import _memory_inventory_shared as shared
+    from tests._store_shared import seed_result
+    from tests.test_late_review_marks import _late_marks, _record
+
+    shared.world(tmp_path)
+    seed_result(tmp_path, "lender", {"status": "completed", "chat_id": 7})
+    record = _record(tmp_path, "lender", 7, "FROZEN-ON-ITS-LOAN")
+    mark_id = late.late_review_mark_id(record["surface"], "lender", record["publication_id"])
+    assert late.owe_after_end(tmp_path, mark_id, {"left_review": {"task_id": "lender", "surface": "change"}})
+
+    def holds():
+        with store.open_store(tmp_path, write=False) as txn:
+            return _loan_owed(txn, {"duties": [mark_id]})
+    assert holds(), "a duty that still collects keeps its lent drive"
+    monkeypatch.setattr(late, "owning_room", lambda *_a, **_k: None)
+    assert late.publish_late_review(tmp_path, record).status == "not_activated"
+    with store.open_store(tmp_path, write=False) as txn:
+        assert txn.get_row(late.OWED_SET, mark_id)["status"] == "not_activated"
+    assert not holds(), "a frozen publication reads nothing from the drive"
+    monkeypatch.setattr(late, "owning_room", lambda *_a, **_k: "1")  # its room proven later
+    assert late.replay_owed_late_reviews(tmp_path)["settled"] == 1
+    assert [mark["id"] for mark in _late_marks(tmp_path)] == [mark_id] and not holds()

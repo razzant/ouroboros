@@ -25,7 +25,7 @@ from ouroboros import remote_recipients as recipients
 from ouroboros.gateways.claudexor import ClaudexorUnavailable
 from ouroboros.remote_engines import DEFAULT_ENGINE_HOME
 from ouroboros.route_choice import following_route
-from tests._bindings import break_bindings, heal_bindings, save_bindings
+from tests._bindings import break_bindings, heal_bindings
 from tests._safety_fixtures import supervisor as supervisor_fixture
 from tests._task_settings_helpers import isolated_runtime, save_owner  # noqa: F401 -- the shared isolated root
 
@@ -302,6 +302,13 @@ def _room(root, pid: str) -> dict:
     return next(row for row in data["projects"] if row["id"] == pid)
 
 
+def _bind(root, works: dict) -> None:
+    """Bind each work to its room as the host does (``projects_registry.bind_task_to_project``): the row names the
+    room's address, which the room rule's strict reader requires (a held row without one is unavailable, no room)."""
+    for task_id, pid in works.items():
+        projects.bind_task_to_project(root, task_id, pid, origin={"absent": "system"})
+
+
 def _main(client, model=THERE, answer=None):
     # Main the role has moved out of the composer. Its owner writer in Settings still owns the checker decision.
     body = {"settings": {"OUROBOROS_MODEL": model, "USE_LOCAL_MAIN": False}}
@@ -478,6 +485,8 @@ def test_main_moves_only_with_the_answer_to_that_exact_preview_and_keeping_the_c
     _root, client = composer
     if configured:
         _write({**_disk(), "OUROBOROS_SAFETY_MODE": "full", "OUROBOROS_CONSCIOUSNESS_SAFETY_MODE": "full"})
+    else:  # a document from before the levels were saved: the fixture's creating write saved both, so drop them
+        _write({key: value for key, value in _disk().items() if key not in safety_config.SUPERVISOR_AXES})
     before = _disk()
     assert ("OUROBOROS_CONSCIOUSNESS_SAFETY_MODE" in before) == configured
     before_bytes = config.SETTINGS_PATH.read_bytes()
@@ -835,8 +844,7 @@ def test_one_rooms_server_model_moves_no_checker_and_lends_neither_its_checks_no
     assert saved.status_code == 200, saved.text
     assert _disk() == before and following_route("safety", read=_disk().get) == (HERE, False)
     assert recipients.ROOM_KEY not in _room(root, "atlas") and _room(root, "atlas")["model_choice"] == FIRST
-    save_bindings(root, {"bindings": {"in-garden": {"project_id": "garden"},
-                                      "in-atlas": {"project_id": "atlas"}}})
+    _bind(root, {"in-garden": "garden", "in-atlas": "atlas"})
 
     def admitted(task_id, **kwargs):
         with usage_scope(UsageScope(drive_root=root, task_id=task_id, root_task_id=task_id, category="task")):
@@ -901,16 +909,18 @@ def test_a_room_made_while_main_runs_on_a_server_starts_there_unconsented_and_it
     from ouroboros.tools.registry import ToolRegistry
     from tests._native_model_testing import Gateway, result
 
-    def engine(model, **identity):
-        """One engine as this Mac reaches it: it answers on ``model`` and records every upload."""
+    def engine(model, answers=1, **identity):
+        """One engine as this Mac reaches it: it answers on ``model`` ``answers`` times and records every upload."""
         route = {"source": "nimbus", "credentialProfileId": "", "accountFingerprint": "", "model": model}
         answer = {**result(route=route), "message": {"role": "assistant", "content": f"from {model}"}}
-        gateway = Gateway(results=[answer])
+        gateway = Gateway(results=[answer] * answers)
         for name, value in identity.items():
             setattr(gateway, name, value)
         return gateway
 
-    there, here = engine("nimbus-large", **vars(_Receiver())), engine("nimbus-small")
+    # The local route answers twice: a second send that wrongly falls back to it fails its assertion below at once
+    # instead of entering the transport wait on an exhausted script.
+    there, here = engine("nimbus-large", **vars(_Receiver())), engine("nimbus-small", answers=2)
     monkeypatch.setattr(llm_claudexor, "metadata_gateway", lambda name, timeout_sec=None: there)
     monkeypatch.setattr(llm_claudexor, "ensure_owned_gateway", lambda **_kw: here)
     monkeypatch.setattr(loop_mod, "_rebind_context_fit_plan", lambda plan, *_a, **_kw: (plan, "max"))
@@ -930,7 +940,7 @@ def test_a_room_made_while_main_runs_on_a_server_starts_there_unconsented_and_it
     assert task["metadata"]["lead"] == {"source": "room", "model": THERE, "use_local": False, "copied": True}
     assert recipients.STARTED_KEY not in task["metadata"], "nobody confirmed this room: no start confirmation is stamped"
     write_task_result(isolated_runtime, "in-garden", "running", project_id="garden", metadata=task["metadata"])
-    save_bindings(isolated_runtime, {"bindings": {"in-garden": {"project_id": "garden"}}})
+    _bind(isolated_runtime, {"in-garden": "garden"})
 
     facts = queue.Queue()
 
@@ -1130,8 +1140,7 @@ def test_a_works_own_model_is_its_rooms_consent_or_with_no_room_mains(isolated_r
     _update_room(isolated_runtime, "garden", lambda project: project.update(  # its own model, confirmed there
         {"model_choice": {"kind": "model", "model": THERE, "use_local": False}, recipients.ROOM_KEY: [_who()]}))
     from ouroboros.task_results import write_task_result
-    save_bindings(isolated_runtime, {"bindings": {"in-garden": {"project_id": "garden"},
-                                                  "in-atlas": {"project_id": "atlas"}}})
+    _bind(isolated_runtime, {"in-garden": "garden", "in-atlas": "atlas"})
     write_task_result(isolated_runtime, "in-main", "running", metadata={"lead": {"source": "main"}})
     write_task_result(isolated_runtime, "presence-turn", "running", metadata={"work_kind": "consciousness"})
 

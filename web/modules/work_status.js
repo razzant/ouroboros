@@ -62,7 +62,7 @@ const QUESTIONS = new Set(['question', 'open_question']);
 /** The state one chat instance shows before its first body: an idle room and no works. */
 export function emptyWorkState() {
     return { room: IDLE_ROOM, works: [], episodes: new Map(), members: new Set(), attempts: new Map(), complete: false,
-        memberStates: null, main: null, tiers: null, leads: new Map(), processings: new Map(), questions: new Map() };
+        memberStates: null, main: null, tiers: null, leads: new Map(), processings: new Map(), questions: new Map(), runTitles: new Map() };
 }
 
 // One question's key across the turn, the census rows and the work list: its task and its quiz.
@@ -91,12 +91,15 @@ export function reconcileWorkState(prior, data, chatId, connected = true, reques
     const before = prior || emptyWorkState();
     const current = connected && data?.supervisor_ready !== false;
     const rows = list(data?.active_chat_activities).filter((row) => row?.activity_id);
-    const attempts = new Map();
+    const attempts = new Map(), runTitles = new Map();
     if (current) for (const row of rows) {
-        if (Number.isInteger(row.task_attempt)) attempts.set(String(row.activity_id), row.task_attempt);
+        const id = String(row.activity_id);
+        if (Number.isInteger(row.task_attempt)) attempts.set(id, row.task_attempt);
+        if (row.run_title) runTitles.set(id, row);
     }
     if (!Array.isArray(data?.works)) {
-        const seen = attempts.size || before.attempts.size ? { ...before, attempts } : before;
+        // No work in this read owns a title from it.
+        const seen = attempts.size || before.attempts.size || before.runTitles?.size ? { ...before, attempts, runTitles: new Map() } : before;
         return before.memberStates ? { ...seen, memberStates: new Map(), memberReadAt: requestedAt, memberReadFailed: true } : seen;
     }
     const complete = Boolean(connected) && data.works_complete === true && data.supervisor_ready === true;
@@ -141,7 +144,7 @@ export function reconcileWorkState(prior, data, chatId, connected = true, reques
         if (said) questions.set(questionKey(item), said);
     }
     return { room, works: [...listed, ...kept], episodes, members, memberStates, memberReadAt: requestedAt,
-        memberReadFailed: false, attempts, complete, main, tiers, leads, processings, questions };
+        memberReadFailed: false, attempts, complete, main, tiers, leads, processings, questions, runTitles };
 }
 
 /** Whether the server says a parked state's hard deadline has passed: its own boolean or reason, never a clock here.
@@ -239,16 +242,25 @@ const COUNTED_REASONS = {
         : fmt('{count} subagents it waits for are paused', { count: n, n })),
 };
 
+// Closed hold labels (gateway/work_status.py _SHARED_CODE_TEXTS); first asks by code. Keep the literal JSON for parity.
+const SHARED_HOLD_LABELS = {
+    "project_admission": ["Waiting for Project verification", "Waiting for task scope verification",
+        "Waiting: previous run unconfirmed", "Held: original Project not recorded", "Ending: its outcome is being recorded"],
+    "peer_answer": ["Waiting for the linked Ouroboros's answer"]
+};
+
 // A work's name inside a sentence: quoted, and set apart in its own direction (U+2068 first-strong isolate … U+2069),
 // so a title in another script or direction never breaks the sentence around it (gateway/work_status.py isolated).
 const isolated = (name) => `\u2068${name}\u2069`;
 
-// What a sleep waits for, one clause per kind the server named (gateway/work_status.py SLEEP_CLAUSES; the web fixture
+// What a sleep waits for, one clause per kind the server named (ouroboros/model_sleep.py SLEEP_CLAUSES; the web fixture
 // pins both), joined by "or" in its order, its time last: a name stays as written inside its quotes, a count stays a
-// parameter and a chosen time reads in the viewer's clock.
+// parameter and a chosen time reads in the viewer's clock. A sleep's named task writes or finishes; a task wait's finishes.
 const SLEEP_CLAUSES = {
+    task_or_writes: ({ name }) => fmt('“{name}” writes or finishes', { name: isolated(name) }),
+    tasks_or_writes: ({ count: n }) => (n === 1 ? tr('work.sleep.tasks_or_writes', 'the task it chose writes or finishes')
+        : fmt('one of {count} tasks writes or finishes', { count: n, n })),
     task: ({ name }) => fmt('“{name}” finishes', { name: isolated(name) }),
-    task_or_writes: ({ name }) => fmt('“{name}” finishes or writes', { name: isolated(name) }),
     tasks: ({ count: n }) => (n === 1 ? tr('work.sleep.task', 'the task it chose finishes')
         : fmt('one of {count} tasks finishes', { count: n, n })),
     all_tasks: ({ count: n }) => fmt('all {count} tasks it chose finish', { count: n, n }),
@@ -256,7 +268,6 @@ const SLEEP_CLAUSES = {
         : fmt('one of {count} external runs finishes', { count: n, n })),
     service: () => tr('work.sleep.service', 'a service it started stops'),
     reviewer: () => tr('work.sleep.reviewer', 'a reviewer answers'),
-    sender: ({ name }) => fmt('“{name}” writes', { name: isolated(name) }),
     mail: () => tr('work.sleep.mail', 'a message arrives'),
     time: ({ at }) => clock(at),
 };
@@ -299,19 +310,22 @@ export function reasonText(reason) {
     if (code === 'sleeping' && Array.isArray(reason.wake)) return sleepText(reason.wake) || text;
     // The work a queued one stands behind, by its census name (gateway/work_status.py QUEUED_BEHIND; fixture pins both).
     if (code === 'queued' && reason.behind?.name) return fmt('behind “{name}”', { name: isolated(String(reason.behind.name)) });
+    if (Object.hasOwn(SHARED_HOLD_LABELS, code)) {
+        const labels = SHARED_HOLD_LABELS[code];
+        if (labels[0] === text) return tr(`work.because.${code}`, text);
+        return labels.includes(text) ? tx(text, `work.because.${code}`) : text;
+    }
     // A silence dated by the host reads with its time: the date is the fact (owner 09.11).
     if (code === 'no_progress' && clock(reason.since)) return fmt('No recorded progress since {time}', { time: clock(reason.since) });
     return tr(`work.because.${code}`, text);
 }
 
-/** For a queued work's details: the id of the work it stands behind and the lane the scheduler recorded, its Project
- *  or a folder by its path; '' for any other work or one without a recorded holder. */
+/** For a queued work's details: the id of the work it stands behind and the folder the scheduler recorded, by its
+ *  path (#4538: a lane is a shared folder); '' for any other work or one without a recorded holder. */
 export function behindWords(work = {}) {
     const behind = work?.activity === 'queued' ? list(work.because)[0]?.behind : null;
-    if (!behind?.task_id) return '';
-    const lane = behind.lane === 'folder' && behind.folder ? fmt('the folder {path}', { path: String(behind.folder) })
-        : tr('work.behind.project', 'its Project');
-    return fmt('{id} keeps {lane}', { id: String(behind.task_id), lane });
+    if (!behind?.task_id || !behind.folder) return '';
+    return fmt('{id} keeps {lane}', { id: String(behind.task_id), lane: fmt('the folder {path}', { path: String(behind.folder) }) });
 }
 
 /** A moment in the viewer's clock (epoch seconds or an ISO instant): its time today, its date as well on another day,
@@ -352,9 +366,15 @@ export function resumeAttemptWords(attempt) {
 const PAUSE_ATTRIBUTION = new Set(['paused_by_owner', 'paused_by_mind', 'paused_unattributed', 'saved_on_stop',
     'after_restart', 'after_panic', 'spending_limit', 'technical_pause']);
 
+/** The one reason a work's line says (`workLine`), else undefined: its first, or past its deadline its first that
+ *  attributes the Pause. A caller asking whether the line already says a reason asks this, never the whole list. */
+export function lineReason(work = {}) {
+    const reasons = list(work?.because).filter((reason) => reason?.code !== 'deadline_expired');
+    return deadlineExpiredState(work) ? reasons.find((reason) => PAUSE_ATTRIBUTION.has(reason?.code)) : reasons[0];
+}
+
 export function workLine(work = {}, word = activityWord(work)) {
-    const reasons = list(work.because).filter((reason) => reason?.code !== 'deadline_expired');
-    const first = deadlineExpiredState(work) ? reasons.find((reason) => PAUSE_ATTRIBUTION.has(reason?.code)) : reasons[0];
+    const first = lineReason(work);
     const said = first?.code === 'owner_answer' && word === chipWord('ownerWait') ? '' : reasonText(first);
     const sentence = said === word ? '' : said;
     const pressed = sentence && first.code === 'paused_by_owner' ? clock(first.since) : '';
@@ -565,14 +585,15 @@ export function applyCardWorkViews(records, state) {
         const silent = state?.memberStates && !state.memberReadFailed && !state.memberStates.has(id);
         if (child && (record.finished || (silent && record.livePhaseAt >= state.memberReadAt))) continue;
         const work = child ? null : state?.episodes?.get(id);
-        const lead = child ? null : work?.lead || state?.leads?.get(id) || null;
+        const lead = child || record.finished ? null : work?.lead || state?.leads?.get(id) || null;
         // An unconfirmed work offers nothing (cardControls): its fact stays, as plain text. So does the fact of a work
-        // an incomplete body did not list again: only a complete body proves it gone.
+        // an incomplete body did not list again: only a complete body proves it gone; a finished root withdraws it.
         if (lead) {
-            paintCardModel(record, { lead, target: work && work.confirmed !== false ? workControls(work).model : '',
+            const model = work && work.confirmed !== false ? workModelControl(work) : { target: '', canWait: true };
+            paintCardModel(record, { lead, target: model.target, canWait: model.canWait,
                 main: state.main, queued: work?.activity === 'queued', since: clock(lead.since),
                 processing: work?.processing || state?.processings?.get(id) || null, tiers: state.tiers || null });
-        } else if (record.cardModel && !state?.complete) paintCardModel(record, { ...record.cardModel.view, target: '' });
+        } else if (record.cardModel && !state?.complete && !record.finished) paintCardModel(record, { ...record.cardModel.view, target: '' });
         else if (!child) paintCardModel(record, null);
         let subject = work?.episode?.live ? work : null;
         if (child && state?.memberStates) {
@@ -602,6 +623,17 @@ export function promoteChildCard(record, state) {
     record.workView = record.workLook = null;
     if (record.livePhaseAt && !(record.livePhaseAt < state?.memberReadAt)) observeChildPhase(record, 'working');
     return applyCardWorkViews([record], state);
+}
+
+/** The offered `model` control's target and wait capability (`can_wait !== false`). */
+export function workModelControl(work) {
+    for (const control of list(work?.controls)) {
+        const target = String(control?.target || '').trim();
+        if (control?.action === 'model' && target && !REUSABLE_TASK_IDS.has(target)) {
+            return { target, canWait: control.can_wait !== false };
+        }
+    }
+    return { target: '', canWait: true };
 }
 
 /**

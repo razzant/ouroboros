@@ -1086,6 +1086,42 @@ def test_external_workspace_rejects_stale_base_sha(tmp_path, monkeypatch):
     assert "base_sha is stale" in detail
 
 
+def test_a_folder_inside_a_repository_is_refused_with_the_workspace_code_naming_its_root(tmp_path, monkeypatch):
+    """A writing child's folder inside a Git repository, not its root, is refused by the folder validator on both
+    surfaces that read it, before any copy: the sentence names the root and carries ``subagent_workspace_unprepared``,
+    the word a delegated child's unprepared folder carries. The root itself is admitted; a refusal that is not about
+    the folder (a stale base, a disabled surface) carries no code."""
+    from supervisor.events import _resolve_subagent_constraint
+    monkeypatch.setenv("OUROBOROS_ALLOW_MUTATIVE_SUBAGENTS", "true")
+    monkeypatch.setattr(sw, "provision_worktree", lambda **_: pytest.fail("a refused source was copied"))
+    repo = tmp_path / "repo"
+    _init_repo(repo, {"a.txt": "hi\n"})
+    proj = tmp_path / "gitproj"
+    _init_repo(proj, {"sub/x.txt": "y\n"})
+    (tmp_path / "data").mkdir()
+    ctx = SimpleNamespace(REPO_DIR=repo, DRIVE_ROOT=tmp_path / "data")
+
+    def admit(surface, folder, base_sha=""):
+        return _resolve_subagent_constraint(
+            ctx, tid=f"c-{surface}", workspace_mode="", base_sha="", parent_task_id="p",
+            requested_constraint={"mode": "acting_subagent", "surface": surface, "base_sha": base_sha,
+                                  "write_root": str(folder) if surface == "external_workspace" else ""},
+            workspace_root=str(folder) if surface == "self_worktree" else "")
+
+    for surface in ("external_workspace", "self_worktree"):
+        constraint, _root, _mode, detail = admit(surface, proj / "sub")
+        assert constraint["mode"] == "local_readonly_subagent"
+        assert detail == ("Subagent rejected: invalid external workspace: "
+                          f"workspace_root must be the git worktree root: {proj.resolve()}")
+        assert detail.reason_code == "subagent_workspace_unprepared"
+    assert admit("external_workspace", proj)[3] == ""
+    stale = admit("external_workspace", proj, base_sha="0" * 40)[3]
+    assert "base_sha is stale" in stale and getattr(stale, "reason_code", None) is None
+    monkeypatch.setenv("OUROBOROS_ALLOW_MUTATIVE_SUBAGENTS", "false")
+    disabled = admit("external_workspace", proj)[3]
+    assert "are disabled here" in disabled and getattr(disabled, "reason_code", None) is None
+
+
 def test_external_workspace_moved_head_does_not_fail_artifact(tmp_path, monkeypatch):
     """Q11: shared-workspace HEAD movement must preserve capture against base_sha.
     Integrity belongs to reverse-patch verification in tools/subagent_integration."""
@@ -1225,7 +1261,9 @@ def test_acting_schema_narrows_write_root_and_browser(tmp_path):
 def test_acting_browser_evaluate_runs_and_keeps_resource_targets(tmp_path, monkeypatch):
     """Page code is not a request; actual target admission remains separate."""
     from ouroboros.tools import browser as browser_mod
+    from tests._safety_fixtures import disable_safety
 
+    disable_safety(monkeypatch)
     repo = tmp_path / "repo"; repo.mkdir()
     drive = tmp_path / "data"; drive.mkdir()
     worktree = tmp_path / "wt"; worktree.mkdir()

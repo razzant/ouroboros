@@ -43,7 +43,10 @@ def primary_basis(ctx: Any) -> str:
     if source == "switch_model":
         return "mind"
     if source == "presence":
-        return "place"
+        # Non-Place Light Presence turns capture Light's model at start without live-following Light:
+        # keep a distinct non-follower basis so project_lead never synthesizes a pending Light switch
+        # and processing_fields stays aligned with the turn's actual model binding.
+        return "presence"
     return str((getattr(ctx, "primary_route", None) or {}).get("role") or "main")
 
 
@@ -281,6 +284,27 @@ def processing_fact(metadata: Any, last: Any = None, route: Any = None) -> dict:
 RECEIPT_FIELDS = ("requested", "submitted", "submittedNative", "observed", "observedNative", "reason")
 
 
+def _lead_primary_role(lead: Mapping | None, task: Mapping | None = None) -> str:
+    """The primary route's binding role read from a published lead fact, or '' when absent.
+
+    Avoids resolving a sparse conversation-lane seed (which omits ``model_role`` and ``lead``
+    for Place focus wakes) to Main when the worker already published its real basis.
+    """
+    if not isinstance(lead, Mapping):
+        return ""
+    primary = lead.get("primary") if isinstance(lead.get("primary"), Mapping) else lead
+    basis = str(primary.get("basis") or "").strip().lower()
+    if basis in MODEL_ROLE_SETTINGS and basis != "fallback":
+        return basis
+    if basis in route_choice.LEAD_SOURCES and basis != "mind":
+        # A wait-card Switch to the same route emits basis="owner" without an explicit work-owned lead;
+        # keep the task's actual binding role unless an explicit non-Main lead carrier exists.
+        if basis == "owner" and isinstance(task, Mapping) and not route_choice.task_lead(task.get("metadata")):
+            return ""
+        return route_choice.LEAD_ROLE
+    return ""
+
+
 def processing_fields(task: Mapping | None, lead: Mapping | None = None) -> dict:
     """The card's tier fact of a root (``/api/state`` only: the model's routing context does not carry it)."""
     task = task if isinstance(task, Mapping) else {}
@@ -289,17 +313,26 @@ def processing_fields(task: Mapping | None, lead: Mapping | None = None) -> dict
     task = dict(task)
     lead = lead or task.get("lead") or {}
     control = task.get("owner_model") or {}
-    changing = control.get("request_id") and control["request_id"] != task.get("_lead_request_id")
-    role = str(lead.get("role") or "") if lead.get("basis") == "fallback" and not changing else ""
+    changing = bool(control.get("request_id") and control["request_id"] != task.get("_lead_request_id"))
+    if changing and isinstance(lead, Mapping) and lead.get("model") and not isinstance(lead.get("pending"), Mapping):
+        lead = project_lead(dict(lead), task) or lead
     # The destination these calls are bound to, as their sends bind it: the acting route, or the primary an accepted
     # act hands over to at the next step. Read only for a tier confirmed for one destination.
     shown = lead.get("pending") if changing and isinstance(lead.get("pending"), Mapping) else lead
+    primary_role = _lead_primary_role(shown, task) if changing else _lead_primary_role(lead, task)
+    if changing and not primary_role:
+        # Return/Wait omit pending.basis; keep the known primary's role (or admitted metadata on early POST).
+        primary_role = _lead_primary_role(lead, task)
+    if lead.get("basis") == "fallback" and not changing:
+        role = str(lead.get("role") or "")
+    else:
+        role = primary_role
 
     def acting():
         return route_binding(str(shown.get("model") or ""), bool(shown.get("use_local")), role or task_model_binding(task)[0])
 
     fact = processing_fact(task.get("metadata"), task.get("processing_last"), acting)
-    fact["resolved"] = task_processing_preference(task, model_role=role, route=acting)
+    fact["resolved"] = task_processing_preference(task, model_role=role, route=acting, primary_role=primary_role)
     return {"processing": fact}
 
 
@@ -322,9 +355,18 @@ def chooser_words(basis: str, carrier: Any = None) -> str:
 
 
 def model_fact_words(ctx: Any, model: str) -> str:
+    from ouroboros.provider_models import parse_model_route
+    from ouroboros.route_health import connection_display_for_route
+
+    local = bool(getattr(ctx, "active_use_local", False)) if ctx is not None else False
+    conn_suffix = ""
+    if not local and parse_model_route(str(model or ""), use_local=False).connection:
+        conn_disp = connection_display_for_route(str(model or ""), use_local=False)
+        if conn_disp:
+            conn_suffix = f" ({conn_disp})"
     if ctx is None or not is_integrating_focus(ctx):
-        return f"model {model}"
+        return f"model {model}{conn_suffix}"
     source = (getattr(ctx, "route_choice", None) or {}).get("source")
     basis = {"switch_model": "mind", "fallback": "fallback"}.get(source, primary_basis(ctx))
     words = chooser_words(basis, (getattr(ctx, "task_metadata", None) or {}).get("lead"))
-    return f"model {model}" + (f" — {words}" if words else "")
+    return f"model {model}{conn_suffix}" + (f" — {words}" if words else "")

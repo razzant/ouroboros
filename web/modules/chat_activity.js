@@ -408,10 +408,6 @@ export function documentMessageKey(msg) {
     ].join('|');
 }
 
-export function isFileDrag(event) {
-    return Array.from(event.dataTransfer?.types || []).includes('Files');
-}
-
 export function isNonTerminalMediaHistoryRow(msg) {
     return msg.system_type === 'photo' || msg.system_type === 'video';
 }
@@ -594,13 +590,17 @@ export function bindLiveCardTimeline(el, onActivate) {
     };
 }
 
-/** Twins share a displayed role; their model is a separately labelled fact. */
+/** Twins share the role's English projection, independent of the dictionary. */
 export function subagentIdentityKey({ parentId = '', role = '' } = {}) {
-    return `${parentId}\u0000${subagentIdentityTitle({ role })}`;
+    return `${parentId}\u0000${subagentRole({ role }) || 'Subagent'}`;
 }
 
-export function subagentIdentityTitle({ role = '' } = {}) {
-    return String(role || '').trim() || 'Subagent';
+export function subagentRole({ role = '' } = {}) {
+    return String(role || '').trim();
+}
+
+export function subagentIdentityTitle(identity) {
+    return subagentRole(identity) || tr('task.title.subagent', 'Subagent');
 }
 
 export function subagentTwin(children, childId) {
@@ -1236,12 +1236,12 @@ export function refitCollapsedActivity(record) {
     return true;
 }
 
-export function renderCollapsedActivity(record, text) {
+export function renderCollapsedActivity(record, text, activityLead = record?.collapsedActivityLead) {
     if (!record?.activityEl) return false;
     const el = record.activityEl;
     // A child's report names its reader before its words: the label is drawn by CSS from
     // `data-lead`, so the fit below counts its room and a copy of the line keeps only the words.
-    const lead = text ? String(record.collapsedActivityLead || '') : '';
+    const lead = text ? String(activityLead || '') : '';
     const leadChanged = (el.dataset?.lead || '') !== lead;
     if (leadChanged && el.dataset) {
         if (lead) el.dataset.lead = lead;
@@ -1343,6 +1343,7 @@ const CARD_META_KEYS = [
     'coordinator_route', 'coordinator_billing', 'coordinator_provenance', 'use_local_model',
     'executor_observation', 'model_execution', 'tool_calls', 'model', 'ts', 'task_attempt', 'initiator', 'continue_requester', 'cancel_origin',
     'delegated_activity', 'outcome_axes', 'delegated_runs_unreconciled', 'task_completion', 'effort_level', 'effort_requested', 'effort_source', 'reasoning', 'place_origin', 'notice',
+    'convertible_to_project', 'main_message_sent', 'schedule_report_only', 'schedule_name',
 ];
 export function cardMetaKeys(src) {
     return Object.fromEntries(CARD_META_KEYS.map((key) => [key, src?.[key]]));
@@ -1391,13 +1392,17 @@ function metaLineHtml(parts) {
         ? withTrailingSeparator(part) : part}</span>`).join('');
 }
 
+/** The author's closing sentence as the card says it, on its line and in Details: the longer shown line where it has one. */
+export const closingWords = ({ wakeSummary, wakeLine }) => (wakeSummary && wakeLine?.startsWith(wakeSummary) ? wakeLine : wakeSummary);
+
 // The card's facts beyond its compact line: labelled rows of its own details block (a nested child
 // carries its own), opened by the card's one disclosure. A row exists only for a known fact; the
 // markup equals its serialization, so an unchanged list is never rebuilt under a reader's selection.
 function paintLiveFacts(record, rows) {
     const el = ownLiveDetail(record, 'liveFacts');
     if (!el) return false;
-    if (record.wakeSummary && (record.initiator === 'consciousness' || record.scheduleName || record.causeHeld) && !record.episodeHeadingWords?.includes(record.wakeSummary)) rows.unshift([tr('task.fact.wake_summary', 'In its words'), `<span data-i18n-authored>${escapeHtml(record.wakeSummary)}</span>`]);
+    const words = closingWords(record);
+    if (words && (record.initiator === 'consciousness' || record.scheduleName || record.causeHeld) && !record.episodeHeadingWords?.includes(words)) rows.unshift([tr('task.fact.wake_summary', 'In its words'), `<span data-i18n-authored>${escapeHtml(words)}</span>`]);
     const html = rows.filter(([, value]) => value).map(([label, value, translated]) =>
         `<div class="chat-live-fact"${translated ? ' data-i18n-fmt=""' : ''}><dt>${escapeHtml(label)}</dt><dd>${value}</dd></div>`).join('');
     if (el.innerHTML === html && el.hidden === !html) return false;
@@ -1458,26 +1463,33 @@ export function renderLiveCardMeta(record, { agentModel = record?.agentModel || 
         chip ? executorIdentityMarkup(chip, { model: fact }) : (lineModel.model && !record.lead ? text(key ? `${modelWords(lineModel)} · ${key}` : modelWords(lineModel)) : ''),
         effortChipMarkup(record.effort),
         ...[
-            record.historicalUnavailable ? 'Outcome unavailable' : (record.historicalUnconfirmed ? 'Activity unconfirmed' : ''),
-            !record.finished && record.projectHoldDetail || '',
-            record.historyRetentionProblem || '',
-            record.reviewGateLine || '',
+            ...[
+                record.historicalUnavailable ? 'Outcome unavailable' : (record.historicalUnconfirmed ? 'Activity unconfirmed' : ''),
+                !record.finished && record.projectHoldDetail || '',
+                record.historyRetentionProblem || '',
+                record.reviewGateLine || '',
+            ].filter(Boolean).map(text),
             // Under a Done chip the block's own rows name the errors; this line does not repeat them (DESIGN principle 7).
             toolErrors > 0 && !(record.finished && record.phaseEl?.dataset?.phase === 'done')
-                ? `${toolErrors} error${toolErrors === 1 ? '' : 's'}` : '',
-            Number.isFinite(record.durationSec) ? formatLogDuration(record.durationSec) : '',
-            !supervision && count > 0 ? toolCalls : '',
-            ...(Array.isArray(record._lastFrameMeta) ? record._lastFrameMeta : []),
-            ...cost,
-            headClock ? '' : clock,
-        ].filter(Boolean).map(text),
+                ? `<span class="chat-live-meta-text chat-live-meta-error">${escapeHtml(`${toolErrors} error${toolErrors === 1 ? '' : 's'}`)}</span>` : '',
+            ...[
+                Number.isFinite(record.durationSec) ? formatLogDuration(record.durationSec) : '',
+                !supervision && count > 0 ? toolCalls : '',
+                ...(Array.isArray(record._lastFrameMeta) ? record._lastFrameMeta : []),
+                ...cost,
+                headClock ? '' : clock,
+            ].filter(Boolean).map(text),
+        ].filter(Boolean),
     ]);
     const clockChanged = paintHeadClock(record, headClock ? clock : '');
     const factsChanged = paintLiveFacts(record, portal ? [] : [
         ['Executor', escapeHtml(executorTitle(chip))],
         // Provenance and billing are recorded facts (chosen_by / coordinator_provenance / coordinator_billing), never
-        // inferred here; a session child's coordinator is named here only.
-        [session ? 'Coordinator' : 'Agent model', escapeHtml(coordinatorLine(cardCoordinator(record, chip, session, coordinator)))],
+        // inferred here; a session child's coordinator is named here only. A live root's full acting route
+        // (source, connection, model, computer) enriches this row without adding a duplicate Model row.
+        [session ? 'Coordinator' : 'Agent model', !session && record.leadModelDetail
+            ? `<span data-i18n-skip>${escapeHtml(record.leadModelDetail)}</span>`
+            : escapeHtml(coordinatorLine(cardCoordinator(record, chip, session, coordinator)))],
         [tr('task.fact.requested', 'Requested'), escapeHtml(requestedFact(record.requestedExecutor, chip, model, record.modelExecution))],
         // A session child's solve response belongs to its coordinator; never label it as the delegated result's model.
         [session ? (execution?.observed ? tr('task.fact.coordinator_solve', 'Last coordinator solve response') : tr('task.fact.coordinator_execution',

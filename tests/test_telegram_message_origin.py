@@ -267,13 +267,13 @@ def admitted(wired, monkeypatch):
     from tests._budget_pause_exact_helpers import _install_queue
     from tests.test_root_effort_ingress import _pool_ready
 
-    prior = state.DRIVE_ROOT, queue.DRIVE_ROOT, state.TOTAL_BUDGET_LIMIT
+    prior = state.DRIVE_ROOT, queue.DRIVE_ROOT
     _queue, _state, workers = _install_queue(wired.data, monkeypatch)
     monkeypatch.setattr(state, "check_openrouter_ground_truth", lambda *_a, **_k: None)
     assert state.init_state().quality == "current"
     _pool_ready(monkeypatch, workers)
     yield SimpleNamespace(**vars(wired), state=state, queue=queue, workers=workers)
-    state.init(prior[0], prior[2])
+    state.init(prior[0])
     queue.init(prior[1])
 
 

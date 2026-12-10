@@ -109,7 +109,7 @@ def signatures(root: Any, task_ids: Iterable[str]) -> Dict[str, Tuple[int, Any]]
 
 def terminal_writes_since(root: Any, counter: int) -> List[str]:
     """The task ids whose rows were written terminal after the terminal-write counter stood at COUNTER
-    (``obligations.task_written`` stamps each such row with the counter's new value, ``terminal_seq``),
+    (``obligations.terminal_written`` stamps each such row with the counter's new value, ``terminal_seq``),
     in that order, through the ``tasks_terminal_seq`` index: what a pass keyed on the counter looks at
     again, never the rows it did not move."""
     with open_store(root, write=False) as txn:
@@ -117,6 +117,16 @@ def terminal_writes_since(root: Any, counter: int) -> List[str]:
                            "WHERE terminal_seq>?", (int(counter),), ("task_id", "terminal_seq"))
     ordered = captured.rows(key=lambda record: (record["terminal_seq"], record["task_id"]))
     return [record["task_id"] for record in ordered]
+
+
+def terminal_write_page(root: Any, since: int, through: int, limit: int) -> List[Tuple[str, int]]:
+    """Newest terminal row writes in ``(since, through]``; bound the index before capturing anything.
+    The writer gives each terminal write a unique counter, so the last row's predecessor is the next upper bound."""
+    with open_store(root, write=False) as txn:
+        page = capture(txn.conn, "SELECT task_id, terminal_seq FROM tasks INDEXED BY tasks_terminal_seq "
+                       "WHERE terminal_seq>? AND terminal_seq<=? ORDER BY terminal_seq DESC LIMIT ?",
+                       (since, through, limit), ("task_id", "terminal_seq"))
+    return sorted(page.tuples(), key=lambda row: row[1], reverse=True)
 
 
 def delete_document(root: Any, task_id: str) -> bool:
@@ -254,6 +264,12 @@ def patch_handoff(root: Any, task_id: str, kind: str, op_id: str,
             txn.put_handoff(task_id, kind, op_id, updated)
         txn.touch(task_id)
         return None if updated is DELETE_ROW else updated
+
+
+def handoff_row(root: Any, task_id: str, op_id: str) -> Optional[Any]:
+    """One operation row as recorded (``patch_handoff``), None when absent; a read transaction, no body decoded."""
+    with open_store(root, write=False) as txn:
+        return txn.handoff(str(task_id), str(op_id))
 
 
 def put_handoffs(root: Any, task_id: str, kind: str, rows: Dict[str, Any], *, only_absent: bool = False) -> None:
@@ -552,7 +568,7 @@ DISPLAY_DROPPED: Tuple[str, ...] = (
     "verification_ledger", "plan_review_state", "acceptance_debt", "mutation_evidence", "context",
     "continuation_narrative", "origin_message_text", "owner_mailbox", "subagent_availability", "plan_record",
     "review_status", "schedule_admission", "task_acceptance_review_accounting", "review_thread_releases",
-    "delegated_result_taken", "payload_release", "read_spans",
+    "delegated_result_taken", "payload_release", "read_spans", "admitted_opening_ref",  # the wake reads it whole
     *(f"metadata.{key}" for key in (
         "task_contract", "main_routing_manifest", "governing_owner_words", "work_order_room_words", "routing_contract",
         "project_routing_manifest", "subagent_envelope", "owner_corpus", "origin_message_text", "wake_observation",
@@ -1040,8 +1056,11 @@ def _collection_candidates(root: Any, column: str, predicate: Callable[[dict], b
 def reclassify_review_collection(root: Any, task_id: str) -> bool:
     """Write back a ``review_collection_pending`` 1 the current predicate no longer selects (a row an older
     body flagged for its acceptance collection, which nothing rewrites now). Changes no body or write_seq;
-    a racing body writer wins. True when the column was cleared."""
-    from ouroboros.obligations import review_collection_pending
+    a racing body writer wins. A closed row's clear is its terminal write (``obligations.terminal_written``),
+    in the same transaction: the row became packable, and a census that already passed it (a recorded
+    position, a whole census's saved place) looks again only at the rows written since. True when the
+    column was cleared."""
+    from ouroboros.obligations import review_collection_pending, terminal_written
 
     with open_store(root, write=False) as txn:
         stamp = txn.row(str(task_id), "write_seq", "review_collection_pending")
@@ -1049,8 +1068,11 @@ def reclassify_review_collection(root: Any, task_id: str) -> bool:
     if body is None or review_collection_pending(json.loads(body)):
         return False
     with open_store(root, write=True) as txn:
-        return txn.conn.execute("UPDATE tasks SET review_collection_pending=0 WHERE task_id=? AND write_seq=? "
-                                "AND review_collection_pending=1", (str(task_id), stamp[0])).rowcount == 1
+        if txn.conn.execute("UPDATE tasks SET review_collection_pending=0 WHERE task_id=? AND write_seq=? "
+                            "AND review_collection_pending=1", (str(task_id), stamp[0])).rowcount != 1:
+            return False
+        terminal_written(txn, str(task_id), txn.row(str(task_id), "status"))
+        return True
 
 
 def review_collection_candidates(root: Any, *, stop: Optional[Callable[[], bool]] = None) -> Iterable[str]:

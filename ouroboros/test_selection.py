@@ -49,7 +49,7 @@ _APPARATUS = frozenset({
     "web/package.json", "web/package-lock.json", "site/pnpm-lock.yaml",
     "ouroboros/preflight_runner.py", "ouroboros/preflight_probe.py", "ouroboros/preflight_node.py",
     "ouroboros/preflight_case_facts.py", "ouroboros/preflight_diagnosis.py", "ouroboros/preflight_reading.py",
-    "ouroboros/test_bytecode.py",
+    "ouroboros/test_bytecode.py", "ouroboros/preflight_packages.py",
     "ouroboros/preflight_receipts.py", "ouroboros/commit_admission.py",
     "ouroboros/test_selection.py", "ouroboros/preflight_inventory.py",
     "ouroboros/preflight_qualification.py", "scripts/run_tests.py", "scripts/safe_test.py",
@@ -384,7 +384,7 @@ def widening_properties() -> dict:
         "full_tests": {"type": "boolean", "default": False,
                        "description": "Request the full battery for broad or unresolved impact; explain in test_reason. Managed updates and adoption/evolution publication require full; local adoption may use an exact whole-delta selection. See DEVELOPMENT: The tiered commit and CI gates for publication limits."},
         "test_reason": {"type": "string", "default": "",
-                        "description": "Why extra_tests or full_tests widens verification; retained with the commit's test evidence."},
+                        "description": "Why extra_tests or full_tests widens verification, or why skip_tests is enough; retained with the commit's test evidence and shown to reviewers."},
     }
 
 
@@ -392,13 +392,15 @@ def bind_commit_test_request(ctx, kwargs) -> str:
     ctx._commit_call_notes = []  # a commit call's notes start here (``review_collection.note_commit_call``)
     request = {key: kwargs.pop(key, default) for key, default in
                (("extra_tests", []), ("full_tests", False), ("test_reason", ""))}
-    skipped: list = []
+    supplied, skipped = dict(request), []
     try:
         request["extra_tests"] = validate_widening(Path(ctx.repo_dir), **{
             "extra_tests": request["extra_tests"], "full_tests": request["full_tests"], "reason": request["test_reason"]},
             skipped=skipped)
     except ValueError as exc:
         return f"⚠️ TOOL_ARG_ERROR: {exc}. Nothing was staged or reviewed."
+    # The words as supplied, in their order, once their shape is valid: reviewers read them.
+    ctx._commit_test_words = {**supplied, "extra_tests": list(supplied["extra_tests"])}
     if skipped:  # what the tests preflight cannot run is disclosed, never a refusal of the commit (06.11)
         ctx._commit_call_notes.append("extra_tests skipped (only Python test modules tests/test_*.py of this "
                                       f"repository run in the tests preflight): {', '.join(skipped)}.")

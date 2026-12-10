@@ -48,11 +48,11 @@ def test_reclaim_low_water_divisor_is_one_constant_read_at_call_time(monkeypatch
 
     assert "RECLAIM_LOW_WATER_DIVISOR" in inspect.getsource(context_fit.reclaim_low_water_margin)
     assert "/ 8" not in inspect.getsource(context_fit.measure_main_fit)
-    assert [field.name for field in dataclasses.fields(context_fit.MainFitMeasurement)][-18:] == [
+    assert [field.name for field in dataclasses.fields(context_fit.MainFitMeasurement)][-19:] == [
         "low_water_margin_tokens", "raw_input_tokens", "reply_allowance_tokens", "anchor_input_tokens",
         "anchor_round", "anchor_rewritten", "accepted_input_tokens", "window_reading_tokens", "view_kind", "window_witness_bound",
         "window_observation_fp", "window", "required_book_tokens", "preferred_mode", "mode_cause", "no_memory_tokens",
-        "window_boundary_tokens", "requested_load_window"]
+        "window_boundary_tokens", "requested_load_window", "target_input_tokens"]
     assert context_fit.reclaim_low_water_margin(250_000, 500_000) == 31_250  # target binds
     assert context_fit.reclaim_low_water_margin(None, 70_000) == 8_750  # capacity alone
     assert context_fit.reclaim_low_water_margin(None, None) == 0  # nothing known
@@ -70,7 +70,7 @@ def test_reclaim_request_and_receipt_are_exact_frozen_records():
         "reclaim_goal_tokens",
         "allow_partial_shrink",
         "working_note", "expected_view_revision", "keep_unit_ids", "restore_unit_refs", "schema_names",
-        "replace_note_ids",
+        "replace_note_ids", "required_exposed_unit_ids",
     ]
     assert [field.name for field in dataclasses.fields(cb.ContextReclaimReceipt)] == [
         "status",
@@ -83,9 +83,10 @@ def test_reclaim_request_and_receipt_are_exact_frozen_records():
         "checkpoint_ref",
         "capsule_refs",
         "observed_view_revision", "view_revision", "retained_unit_ids", "restored_unit_refs",
-        "source_refs", "schema_names", "fit", "replaced_notes",
+        "source_refs", "schema_names", "fit", "replaced_notes", "replay_fields",
     ]
     request = cb.ContextReclaimRequest("route", "round", "a" * 64, "cold_estimate", 1.0, 1)
+    assert request.required_exposed_unit_ids == ()
     with pytest.raises(dataclasses.FrozenInstanceError):
         request.reclaim_goal_tokens = 2
 

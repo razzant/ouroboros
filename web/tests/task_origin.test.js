@@ -8,6 +8,7 @@ import test from 'node:test';
 import { createChatInstance } from '../modules/chat.js';
 import { applyPayload, createTranslator, setMissTransport } from '../modules/i18n.js';
 import { summarizeChatLiveEvent } from '../modules/log_events.js';
+import { syncReviewGateItem } from '../modules/review_gate_card.js';
 import { noteOrigin, paintOrigin, placeOriginParts } from '../modules/task_origin.js';
 import { ElementStub, installDom, PREVIEW_SCOPE, restoreDom, walkCard } from './chat_dom_fixture.js';
 import { installCardDom } from './helpers/card_dom.js';
@@ -465,4 +466,204 @@ test('a nested child\'s origin is its parent\'s: it shows no line and no rows of
         assert.equal(f.lineNodes().length, 1, 'the root keeps its own, and the child adds none inside it');
         assert.equal(f.line(), [PLACE, 'in its thread', 'tern-walker'].join(SEP));
     } finally { f.close(); }
+});
+
+
+test('isCardConvertible fails closed and syncBackgroundFoldable folds clean background runs (incl. detail-only warnings and Main-speaking bg runs) while guarding convertible/material-caveat cards', async () => {
+    const { isCardConvertible, noteOrigin, syncBackgroundFoldable } = await import('../modules/task_origin.js');
+    const { syncReviewGateItem } = await import('../modules/review_gate_card.js');
+    const { syncHistoryRetentionItem } = await import('../modules/history_retention.js');
+    const { cardMetaKeys, syncCandidateRemainderItem } = await import('../modules/chat_activity.js');
+    const { historicalTerminalFacts, selectCardAttempt } = await import('../modules/settled_card.js');
+    const { summarizeChatLiveEvent, taskTerminalSummary } = await import('../modules/log_events.js');
+
+    const makeRec = (overrides = {}) => {
+        const phase = { classes: new Set(['chat-live-phase', 'done']), contains(c) { return this.classes.has(c); } };
+        return {
+            groupId: 'task-bg-1',
+            isSubagent: false,
+            finished: true,
+            items: [],
+            phaseEl: { classList: phase },
+            root: { dataset: { finished: '1' }, querySelector: () => null },
+            ...overrides,
+        };
+    };
+
+    // Pure fail-closed predicate: no mutation inside isCardConvertible, false until server explicitly confirms boolean.
+    const coinedCard = makeRec({ convertibleToProject: false });
+    assert.equal(isCardConvertible(coinedCard, { convertible_to_project: true }), true);
+    assert.equal(coinedCard.convertibleToProject, false, 'isCardConvertible is a pure predicate');
+    noteOrigin(coinedCard, { convertible_to_project: true });
+    assert.equal(coinedCard.convertibleToProject, true);
+    assert.equal(isCardConvertible(coinedCard, null), true);
+    // A non-terminal progress frame carrying stale false must NOT clobber promoted true.
+    const realProgress = summarizeChatLiveEvent({
+        type: 'send_message', is_progress: true, task_id: 'task-bg-1',
+        content: '💬 working', convertible_to_project: false,
+    });
+    assert.equal(realProgress.phase, 'working');
+    assert.equal(realProgress.terminal, false);
+    noteOrigin(coinedCard, realProgress);
+    assert.equal(coinedCard.convertibleToProject, true);
+    // Authoritative terminal false clears promoted true (e.g. after conversion).
+    noteOrigin(coinedCard, { convertible_to_project: false, outcome_final: true });
+    assert.equal(coinedCard.convertibleToProject, false);
+    // Server boolean wins when no work snapshot overrides it.
+    assert.equal(isCardConvertible(makeRec({ convertibleToProject: true, placeOrigin: { placeId: 'p' } })), true);
+    assert.equal(isCardConvertible(makeRec({ convertibleToProject: false })), false);
+    // Pre-census fallback: ordinary live Main owner cards offer conversion from frame 1, while live
+    // Presence/consciousness/schedule frames (carrying origin via _emit_live_log) and legacy quiet cards stay false.
+    assert.equal(isCardConvertible(makeRec()), true);
+    assert.equal(isCardConvertible(makeRec({ placeOrigin: { placeId: 'p' } })), false);
+    assert.equal(isCardConvertible(makeRec({ initiator: 'consciousness' })), false);
+    assert.equal(isCardConvertible(makeRec({ scheduleName: 'Daily' })), false);
+    assert.equal(isCardConvertible(makeRec({ historicalTerminal: { quiet_effective: true } })), false);
+    // Live tool_call_started frame carrying place_origin / initiator / schedule_name populates record immediately.
+    const livePresenceTool = summarizeChatLiveEvent({
+        type: 'tool_call_started', task_id: 'presence-1', tool: 'read_file',
+        place_origin: { place_id: 'tg:grp', place_label: 'Group', provider: 'Telegram', wakes: ['reply'], actor: { label: 'Alice' } },
+    });
+    const { prior: domPrior } = installDom();
+    try {
+        const livePresenceRec = makeRec({ finished: false });
+        noteOrigin(livePresenceRec, livePresenceTool, livePresenceTool.placeOrigin);
+        assert.equal(isCardConvertible(livePresenceRec), false);
+    } finally { restoreDom(domPrior); }
+
+    // Wire preservation in CARD_META_KEYS and ENDING_WORDS (including initiator).
+    const meta = cardMetaKeys({ convertible_to_project: false, main_message_sent: true, schedule_report_only: true, schedule_name: 'Nightly' });
+    assert.equal(meta.convertible_to_project, false);
+    assert.equal(meta.main_message_sent, true);
+    assert.equal(meta.schedule_report_only, true);
+    assert.equal(meta.schedule_name, 'Nightly');
+    const histFacts = historicalTerminalFacts({
+        task_attempt: 1,
+        initiator: 'consciousness',
+        convertible_to_project: false,
+        main_message_sent: true,
+        schedule_report_only: true,
+        historical_terminal: { task_attempt: 1, phase: 'done', quiet_effective: true },
+    });
+    assert.equal(histFacts.initiator, 'consciousness');
+    assert.equal(histFacts.convertible_to_project, false);
+    assert.equal(histFacts.main_message_sent, true);
+    assert.equal(histFacts.schedule_report_only, true);
+
+    // Clean completed background classes fold in Main — including speaking Presence/consciousness/schedule runs (owner 2A)
+    // and historical quiet runs whose initiator was absent on disk:
+    for (const clean of [
+        makeRec({ placeOrigin: { placeId: 'tg:1' } }),
+        makeRec({ placeOrigin: { placeId: 'tg:1' }, mainMessageSent: true }),
+        makeRec({ initiator: 'consciousness', quietEffective: true }),
+        makeRec({ initiator: 'consciousness', quietEffective: false, mainMessageSent: true }),
+        makeRec({ scheduleName: 'Morning check', quietEffective: true }),
+        makeRec({ scheduleName: 'Morning check', quietEffective: false, mainMessageSent: true }),
+        makeRec({ historicalTerminal: { quiet_effective: true } }),
+        makeRec({ scheduleReportOnly: true }),
+    ]) {
+        syncBackgroundFoldable(clean, true);
+        assert.equal(clean.root.dataset.bgFoldable, '1');
+    }
+
+    // Bug #1: DETAIL_ONLY_WARNINGS (receipt_absent, verification_red_unreconciled, children_undecided) and
+    // previous_revision_accepted keep activityPreview for ordinary cards (DESIGN.md:2746) yet set materialCause=false
+    // so clean green Done background cards still fold!
+    for (const warning of ['receipt_absent', 'verification_red_unreconciled', 'children_undecided']) {
+        const sum = taskTerminalSummary({
+            task_id: 'presence-detail', status: 'completed', outcome_phase: 'done', outcome_final: true,
+            outcome_axes: { lifecycle: { status: 'completed' }, execution: { status: 'ok' }, objective: { status: 'solved', warnings: [warning] } },
+        });
+        assert.ok(sum.activityPreview, `ordinary collapsed cause preserved for ${warning}`);
+        assert.equal(sum.materialCause, false, `detail-only ${warning} must not hold background folding`);
+        const bg = makeRec({ placeOrigin: { placeId: 'tg:1' }, causeHeld: true });
+        noteOrigin(bg, sum);
+        syncBackgroundFoldable(bg, true);
+        assert.equal(bg.root.dataset.bgFoldable, '1', `${warning} on green Done Presence folds`);
+    }
+    const prevRevSum = taskTerminalSummary({
+        task_id: 'presence-prev-rev', status: 'completed', outcome_phase: 'done', outcome_final: true,
+        outcome_axes: {
+            lifecycle: { status: 'completed' }, execution: { status: 'ok' }, objective: { status: 'solved' },
+            review: { acceptance_decision: { status: 'accepted', reason: 'previous_revision_accepted' } },
+        },
+    });
+    assert.equal(prevRevSum.materialCause, false);
+
+    // Real material caveats (open_obligations, artifacts_unavailable, partial_result, plan_review_awaiting) MUST hold!
+    for (const evt of [
+        { outcome_axes: { lifecycle: { status: 'completed' }, execution: { status: 'ok' }, objective: { status: 'solved' }, review: { acceptance_decision: { status: 'accepted', open_obligations: ['fix test'] } } } },
+        { outcome_axes: { lifecycle: { status: 'completed' }, execution: { status: 'ok' }, objective: { status: 'solved' }, artifacts: { status: 'missing' } } },
+        { outcome_axes: { lifecycle: { status: 'completed' }, execution: { status: 'ok' }, objective: { status: 'best_effort' } } },
+        { outcome_axes: { lifecycle: { status: 'completed' }, execution: { status: 'ok', plan_review: 'awaiting' }, objective: { status: 'solved' } } },
+    ]) {
+        const sum = taskTerminalSummary({ task_id: 'presence-mat', status: 'completed', outcome_phase: 'done', outcome_final: true, ...evt });
+        assert.equal(sum.materialCause, true);
+        const held = makeRec({ placeOrigin: { placeId: 'tg:1' }, causeHeld: true });
+        noteOrigin(held, sum);
+        syncBackgroundFoldable(held, true);
+        assert.equal(held.root.dataset.bgFoldable, undefined);
+    }
+
+    // Attempt reset clears mainMessageSent & materialCauseHeld; explicit quietEffective=false overrides stale historicalTerminal.
+    const retried = makeRec({ cardAttempt: 0, mainMessageSent: true, materialCauseHeld: true, historicalTerminal: { quiet_effective: true } });
+    selectCardAttempt(retried, 1);
+    assert.equal(retried.mainMessageSent, false);
+    assert.equal(retried.materialCauseHeld, undefined);
+    assert.equal(retried.quietEffective, false);
+    syncBackgroundFoldable(retried, true);
+    assert.equal(retried.root.dataset.bgFoldable, undefined, 'explicit quietEffective=false beats stale historical quiet_effective');
+
+    // Real warning writers prevent folding:
+    const reviewWarn = makeRec({ placeOrigin: { placeId: 'tg:1' } });
+    assert.equal(syncReviewGateItem(reviewWarn, {
+        review_overrides: { count: 1, latest: { at: '2026-12-06T10:00:00Z', reason: 'fail', text: 'Missing test' } },
+    }), true);
+    syncBackgroundFoldable(reviewWarn, true);
+    assert.equal(reviewWarn.root.dataset.bgFoldable, undefined);
+
+    const storageWarn = makeRec({ placeOrigin: { placeId: 'tg:1' } });
+    assert.equal(syncHistoryRetentionItem(storageWarn, {
+        history_retention: { status: 'problem', problem_reasons: [{ reason: 'disk full', count: 1 }] },
+    }), true);
+    syncBackgroundFoldable(storageWarn, true);
+    assert.equal(storageWarn.root.dataset.bgFoldable, undefined);
+
+    const remainderWarn = makeRec({ placeOrigin: { placeId: 'tg:1' } });
+    assert.equal(syncCandidateRemainderItem(remainderWarn, {
+        outcome_axes: { execution: { mutation_attribution: { uncommitted_remainder: { state: 'known', count: 2, paths: ['a.py', 'b.py'] } } } },
+    }), true);
+    syncBackgroundFoldable(remainderWarn, true);
+    assert.equal(remainderWarn.root.dataset.bgFoldable, undefined);
+
+    const runningChild = makeRec({
+        placeOrigin: { placeId: 'tg:1' },
+        root: { dataset: { finished: '1' }, querySelector: (sel) => (sel.includes('subagent[data-finished="0"]') ? {} : null) },
+    });
+    syncBackgroundFoldable(runningChild, true);
+    assert.equal(runningChild.root.dataset.bgFoldable, undefined);
+
+    const unconfirmed = makeRec({ placeOrigin: { placeId: 'tg:1' }, historicalUnconfirmed: true });
+    syncBackgroundFoldable(unconfirmed, true);
+    assert.equal(unconfirmed.root.dataset.bgFoldable, undefined);
+
+    const nonMain = makeRec({ placeOrigin: { placeId: 'tg:1' } });
+    syncBackgroundFoldable(nonMain, false);
+    assert.equal(nonMain.root.dataset.bgFoldable, undefined);
+
+    // Convertible cards (owner tasks AND external program notes with quietEffective=true) NEVER fold!
+    const ownerTask = makeRec({ convertibleToProject: true });
+    syncBackgroundFoldable(ownerTask, true);
+    assert.equal(ownerTask.root.dataset.bgFoldable, undefined);
+
+    const convertibleQuiet = makeRec({ convertibleToProject: true, quietEffective: true });
+    syncBackgroundFoldable(convertibleQuiet, true);
+    assert.equal(convertibleQuiet.root.dataset.bgFoldable, undefined);
+
+    // R2-03: legacy sparse replay with only completion_notice.review_gate (no structured review_overrides) stays unstacked!
+    const legacyOverride = makeRec({ initiator: 'consciousness', quietEffective: true });
+    assert.equal(syncReviewGateItem(legacyOverride, { completion_notice: { review_gate: 'Review: FAIL or no verdict 1× (latest: critical findings)' } }), true);
+    assert.equal(legacyOverride.reviewGateLine, 'Review: FAIL or no verdict 1× (latest: critical findings)');
+    syncBackgroundFoldable(legacyOverride, true);
+    assert.equal(legacyOverride.root.dataset.bgFoldable, undefined);
 });

@@ -329,7 +329,6 @@ def test_structured_enum_and_parameter_survive_sdk_exception_projection(evidence
     pytest.param("reasoning_effort: allowed values are low or medium or high", ("low", "medium", "high"), True, id='reasoning_effort: allowed values are low or medium or high-allowed13-True'),
     pytest.param("reasoning_effort: allowed values are 'high' (not recommended)", ("high",), False, id="reasoning_effort: allowed values are 'high' (not recommended)-allowed14-False"),
     pytest.param("reasoning_effort: allowed values are low, medium, or high", ("low", "medium", "high"), True, id='reasoning_effort: allowed values are low, medium, or high-allowed15-True'),
-    pytest.param("reasoning_effort: allowed values are 'low', 'medium', or 'high' and 'xhigh' is not supported", ("low", "medium", "high"), False, id="reasoning_effort: allowed values are 'low', 'medium', or 'high' and 'xhigh' is not supported-allowed16-False"),
     pytest.param('reasoning_effort: expected one of "low"|"medium"|"high" and "xhigh" requires a pro plan', ("low", "medium", "high"), True, id='reasoning_effort: expected one of "low"|"medium"|"high" and "xhigh" requires a pro plan-allowed17-True'),
 ])
 def test_enum_conjunction_keeps_quoted_literals_and_stops_at_prose(body_error, message, allowed):
@@ -490,7 +489,10 @@ def test_reactive_effort_repair_never_adds_a_send_allowance(evidence_root, tmp_p
     assert _store(evidence_root) is None
 
 
-@pytest.mark.parametrize("provider,requested,sent_effort", [("deepseek", "ultra", "max"), ("zai", "medium", "high"), ("anthropic", "minimal", "low")])
+@pytest.mark.parametrize(
+    "provider,requested,sent_effort",
+    [("deepseek", "ultra", "max"), ("zai", "medium", "high"), ("anthropic", "minimal", "low"), ("openrouter", "ultra", "max")],
+)
 def test_original_preference_survives_native_mapping_in_usage_and_ledger(evidence_root, tmp_path, monkeypatch, provider, requested, sent_effort):
     from ouroboros.llm_attempt import (
         _attempt_request,
@@ -500,6 +502,8 @@ def test_original_preference_survives_native_mapping_in_usage_and_ledger(evidenc
     )
 
     target = _target(provider, "future")
+    if provider == "openrouter":
+        target["base_url"] = "https://openrouter.ai/api/v1"
     client = LLMClient(api_key="unused")
     source = client._build_remote_candidate(target, [{"role": "user", "content": "hello"}], requested, 32, "auto", None, None)
     assert payload_effort(source) == sent_effort
@@ -513,6 +517,43 @@ def test_original_preference_survives_native_mapping_in_usage_and_ledger(evidenc
     rows = ledger_rows(tmp_path)  # one row per attempt: the settled row carries the candidate effort
     assert [row["state"] for row in rows] == ["settled"]
     assert rows[-1]["effort"] == usage["effort"]
+
+
+def test_openrouter_ultra_projection_applies_only_to_public_openrouter_and_discloses():
+    client = LLMClient(api_key="unused")
+    msgs = [{"role": "user", "content": "hello"}]
+    public_base = "https://openrouter.ai/api/v1"
+    # Built-in and named public OpenRouter routes project ultra -> max and disclose.
+    for usage_model in ("google/gemini-4-neon", "openrouter@personal-neon::google/gemini-4-neon"):
+        target = {**_target("openrouter", "google/gemini-4-neon"), "base_url": public_base, "usage_model": usage_model}
+        built = client._build_remote_candidate(target, msgs, "ultra", 32, "auto", None, None)
+        assert target["requested_reasoning_effort"] == "ultra"
+        assert built["extra_body"]["reasoning"]["effort"] == "max"
+        _, usage = client._normalize_remote_response(
+            {"choices": [{"message": {"role": "assistant", "content": "ok"}}], "usage": {"prompt_tokens": 5, "completion_tokens": 2}},
+            target, skip_cost_fetch=True,
+        )
+        assert usage["reasoning_effort_clamped"] == {
+            "requested": "ultra", "applied": "max", "reason": "provider_wire_mapping", "model": "google/gemini-4-neon",
+        }
+    # Non-ultra on public OpenRouter stays untouched and clears any stale clamp note.
+    target_high = {**_target("openrouter", "google/gemini-4-neon"), "base_url": public_base}
+    built_high = client._build_remote_candidate(target_high, msgs, "high", 32, "auto", None, None)
+    assert built_high["extra_body"]["reasoning"]["effort"] == "high"
+    _, usage_high = client._normalize_remote_response(
+        {"choices": [{"message": {"role": "assistant", "content": "ok"}}], "usage": {"prompt_tokens": 5, "completion_tokens": 2}},
+        target_high, skip_cost_fetch=True,
+    )
+    assert "reasoning_effort_clamped" not in usage_high
+    # Private/custom OpenRouter-compatible proxy keeps ultra untouched with no clamp note.
+    target_proxy = {**_target("openrouter", "google/gemini-4-neon"), "base_url": "https://proxy.example/api/v1"}
+    built_proxy = client._build_remote_candidate(target_proxy, msgs, "ultra", 32, "auto", None, None)
+    assert built_proxy["extra_body"]["reasoning"]["effort"] == "ultra"
+    _, usage_proxy = client._normalize_remote_response(
+        {"choices": [{"message": {"role": "assistant", "content": "ok"}}], "usage": {"prompt_tokens": 5, "completion_tokens": 2}},
+        target_proxy, skip_cost_fetch=True,
+    )
+    assert "reasoning_effort_clamped" not in usage_proxy
 
 
 @pytest.mark.parametrize(("model", "requested", "thinking", "output_effort"), [

@@ -4,7 +4,6 @@ from __future__ import annotations
 import json
 import logging
 from dataclasses import dataclass, field
-from pathlib import Path
 
 from ouroboros.room_reader import dispatch_held, drains_mail, owner_visible_reader
 from ouroboros.store import StoreError
@@ -62,6 +61,36 @@ def _admissible(ctx, room):
     from ouroboros.project_admission import reserved_project_for_chat
 
     return room == 1 or bool(room and reserved_project_for_chat(ctx.DRIVE_ROOT, room).get("lifecycle") == "active")
+
+
+def recorded_reply_place(binding: dict) -> list | None:
+    """Normalize a door's already recorded recipient, without resolving a current room."""
+    room = str(binding.get("chat_id") or "")
+    project = binding.get("project_id") or ""
+    if room == "1" and not project:
+        return [room, ""]
+    if room.isascii() and room.isdecimal() and int(room) > 1 and isinstance(project, str) and project:
+        return [room, project]
+    return None
+
+
+def received_place(root, task_id) -> list | None:
+    """The active Project's ``[room, project]`` or Main's ``["1", ""]`` at Reply intake; ``None`` if unproved."""
+    from ouroboros.project_admission import reserved_project_for_chat
+    from ouroboros.projects_registry import RoomResolver
+
+    try:
+        resolver = RoomResolver(root, strict=True)
+        room = resolver(task_id)
+        if room == 0:  # no resolved Project does not make this work Main
+            return ["1", ""] if resolver.lineage(task_id).get("chat_id") == 1 else None
+        project = reserved_project_for_chat(root, room)
+    except Exception:  # an unread binding proves no place; it never fails the caller
+        log.debug("Room of %s unreadable for a Reply's place", task_id, exc_info=True)
+        return None
+    pid = project.get("id")
+    active = project.get("lifecycle") == "active" and project.get("chat_id") == room
+    return [str(room), pid] if active and isinstance(pid, str) and pid else None
 
 
 _ANCESTOR_HOPS = 64  # integrity bound: a corrupted parent chain never makes one Reply read without limit
@@ -405,27 +434,6 @@ def carry_reply_context(ctx, roots, source_room, delivery, *, exclude=()):
                         admit=lambda tid=tid: bool(_reads_in(ctx, RoomResolver(ctx.DRIVE_ROOT, strict=True), tid, rooms)))
         except (OSError, StoreError, ValueError):
             log.warning("Could not carry addressed Reply context to %s", tid, exc_info=True)
-
-
-def carry_reply_to_members(drive_root, delivery):
-    """Timely passive copies of a delivered Reply to the addressed work's own live tree at receipt
-    (``owner_relay.carry_at_receipt``), the catch-up of the recipient's drain (``owner_relay.carry_to_members``): each
-    running helper under the LOGICAL root gets the row under the recipient's ``work_reply`` fact
-    (``owner_mailbox.member_carriage``: ``context_only``, gone to the recipient), so it wakes no one, owes no answer
-    and takes no session frame. The census is the logical root's (a physical retry's helpers live there,
-    ``root_task_id``), the physical recipient excluded so the answering work gets no copy of its own Reply; the
-    teller is the logical root and the quote is built from the same held owner row the recipient retains, so the
-    drain's catch-up writes identical bytes and nothing repeats. A write that fails for one helper stops no other;
-    the next drain writes what is missing."""
-    from ouroboros.owner_mailbox import member_carriage
-    from ouroboros.owner_relay import carry_at_receipt, owner_quote
-
-    if not (delivery.quote and delivery.logical and delivery.target):
-        return
-    held = {**delivery.quote["owner_row"], "_owner_source_root": str(Path(drive_root).resolve(strict=False))}
-    quote = owner_quote(drive_root, held, address=str(delivery.quote["source"]["address"]))
-    went_to, passive = member_carriage({"work_reply": True}, delivery.target)
-    carry_at_receipt(drive_root, delivery.target, [quote], went_to=went_to, tree=delivery.logical, passive=passive)
 
 
 def verified_relay_rows(root, entry: dict, accounts_by_root: dict | None = None):

@@ -141,6 +141,32 @@ def test_reused_call_id_and_identical_text_keep_both_visible_outcomes(tmp_path):
     _assert_exact_restore(tmp_path, messages, request, receipt)
 
 
+@pytest.mark.parametrize("sent", ["sidecar_omitted", "result_shortened"])
+def test_the_bodies_rung_reads_a_shown_unit_by_its_source_never_its_sidecar(tmp_path, sent):
+    """A recorded synthetic result whose turn carried a flat reasoning field (synthetic label M): a send without the
+    field still shows the unit to the bodies rung, which may fold it; a send with a shortened body never does."""
+    from ouroboros.context_source_view import _exposed_units
+    from ouroboros.model_send_seal import replay_field_exposure
+
+    pair = _tool(invocation="recorded-occurrence", facts={"status": "ok", "is_error": False, "exit_code": 0})
+    pair[0]["reasoning_content"] = "Synthetic label M."
+    messages = [*_prefix(), *pair]
+    wire = [{key: value for key, value in row.items() if key not in ("reasoning_content", TOOL_RESULT_RECORD_KEY)}
+            for row in messages]
+    if sent == "result_shortened":
+        wire[-1]["content"] = wire[-1]["content"][:-len("CONSEQUENTIAL-TAIL\r\n")]
+    refs = list(replay_field_exposure(messages, cc._source_atoms(wire)))
+    [unit] = cc.context_units(messages, scope="dialogue")
+    shown = sent == "sidecar_omitted"
+    assert refs == ([{"unit_id": unit.unit_id, "raw_sha256": unit.raw_sha256, "replay_field": "omitted"}] if shown else [])
+    observation = {"messages": deepcopy(messages), "exposed_units": refs}
+    assert _exposed_units(messages, [unit], observation) == ({unit.unit_id} if shown else set())
+    rebuilt, receipt = emergency_address_view(messages, _request(messages, 100_000), rung="bodies",
+                                              observation=observation, drive_root=tmp_path, task_id="source-view")
+    assert receipt.status == ("applied" if shown else "no_eligible")
+    assert any(row.get("role") == "tool" for row in rebuilt) is not shown
+
+
 @pytest.mark.parametrize("change,reason", [("legacy", "record_missing"), ("content", "content_mismatch"),
                                           ("call", "tool_result_mismatch")])
 def test_unbound_outcome_does_not_borrow_a_global_call_id_trace(tmp_path, change, reason):
@@ -331,8 +357,9 @@ def test_repeated_host_copies_keep_legacy_and_new_sources_through_an_authored_fo
     malformed = deepcopy(old_card)
     malformed["content"][0]["text"] += "altered text"
     shown = [*_prefix(), old_card, kept, current, malformed]
-    handles = tmp_path / "task_results" / "artifacts" / task / "source_handles" / "context_checkpoints"
-    existing_handles = set(handles.glob("*.json"))
+    from tests._source_store_helpers import list_retained_sources
+
+    existing_handles = set(list_retained_sources(tmp_path, task))
     passes, registered = [], []
     real_persist = observability.persist_call
 
@@ -375,7 +402,7 @@ def test_repeated_host_copies_keep_legacy_and_new_sources_through_an_authored_fo
             assert (address["read"]["arguments"]["root"], address["read"]["arguments"]["path"]) == (
                 address["root"], address["path"])
             passes.append((receipt.checkpoint_ref, payload))
-    assert len(set(handles.glob("*.json")) - existing_handles) == 2
+    assert len(set(list_retained_sources(tmp_path, task)) - existing_handles) == 2
     assert json.loads(read_actor_source_bytes(tmp_path, task, legacy))["messages"] == legacy_view
 
     # The ordinary fold owns the new note. Its checkpoint keeps the whole exact source chain: the latest card names
@@ -615,6 +642,122 @@ def test_a_facts_row_every_candidate_carries_is_paid_once_by_adjacent_bodies_tog
         observation=_observation(messages), measure_candidate=final_measure, drive_root=tmp_path, task_id="source-view")
     assert receipt.status == status and len(receipt.selected_unit_ids) == units  # none named when nothing applied
     assert receipt.reclaimed_tokens == reclaimed == final_measure(messages) - final_measure(rebuilt)
+
+
+def test_adjacent_small_units_share_real_capsule_overhead_even_when_singletons_lose(tmp_path):
+    """Four adjacent 500-char tool outputs each lose individually to the real capsule envelope,
+    but sharing one merged capsule recovers net positive tokens for a small physical goal."""
+    messages = _prefix()
+    for n in range(4):
+        messages += _tool(f"call-{n}", invocation=f"occurrence-{n}", text="x" * 500, facts={"status": "ok"})
+    rebuilt, receipt = emergency_address_view(
+        messages, _request(messages, 32), rung="bodies",
+        observation=_observation(messages), drive_root=tmp_path, task_id="source-view",
+    )
+    assert receipt.status == "applied" and receipt.goal_reached and receipt.reclaimed_tokens >= 32
+    assert len(receipt.selected_unit_ids) == 4
+    _assert_exact_restore(tmp_path, messages, _request(messages, 32), receipt)
+
+
+def test_short_unprofitable_tool_prefix_never_hides_following_profitable_group(tmp_path):
+    """Five short 120-char tool outputs whose per-member capsule address exceeds their body must not
+    poison four following 500-char tool outputs that together cover a 32-token physical shortfall."""
+    messages = _prefix()
+    for n in range(5):
+        messages += _tool(f"short-{n}", invocation=f"short-occ-{n}", text="s" * 120, facts={"status": "ok"})
+    for n in range(4):
+        messages += _tool(f"body-{n}", invocation=f"body-occ-{n}", text="x" * 500, facts={"status": "ok"})
+    rebuilt, receipt = emergency_address_view(
+        messages, _request(messages, 32), rung="bodies",
+        observation=_observation(messages), drive_root=tmp_path, task_id="source-view",
+    )
+    assert receipt.status == "applied" and receipt.goal_reached and receipt.reclaimed_tokens >= 32
+    assert len(receipt.selected_unit_ids) == 4
+    _assert_exact_restore(tmp_path, messages, _request(messages, 32), receipt)
+
+
+def test_separated_profitable_tool_turns_batch_without_quadratic_remeasurement(tmp_path):
+    """24 profitable tool turns separated by ordinary user rows must share a single measurement batch
+    instead of triggering one whole-transcript measurement per turn."""
+    messages = _prefix()
+    for n in range(24):
+        messages += _tool(f"sep-{n}", invocation=f"sep-occ-{n}", text="b" * 2400, facts={"status": "ok"})
+        messages.append({"role": "user", "content": f"step {n}"})
+    calls = 0
+
+    def counting_measure(rows):
+        nonlocal calls
+        calls += 1
+        return cc._context_tokens_for_messages(rows, 1.0)
+
+    rebuilt, receipt = emergency_address_view(
+        messages, _request(messages, 100_000), rung="bodies",
+        observation=_observation(messages), measure_candidate=counting_measure,
+        drive_root=tmp_path, task_id="source-view",
+    )
+    assert receipt.status == "applied" and len(receipt.selected_unit_ids) == 24 and receipt.reclaimed_tokens > 5_000
+    assert calls <= 4, f"expected O(1) batched measurements across 24 separated runs, got {calls}"
+
+
+def test_exact_capsule_dp_bridges_short_interior_unit_and_rejects_losing_separated_runs(tmp_path):
+    """Exact compact-JSON capsule pricing must:
+    (a) bridge a short 120-char interior result inside [500, 500, 120, 500, 500] into one profitable capsule,
+    (b) drop borderline losing prefixes (20x168 chars) before profitable tails (4x420 chars),
+    (c) exclude separated losing turns (500 or 375 chars) so they never poison a later large turn, and
+    (d) skip 24 separated 500-char turns in <= 2 measurements without quadratic re-probing."""
+    # (a) Short interior bridge: [500, 500, 120, 500, 500] saves > 32 tokens as one merged capsule.
+    m_bridge = _prefix()
+    for i, size in enumerate((500, 500, 120, 500, 500)):
+        m_bridge += _tool(f"br-{i}", invocation=f"br-occ-{i}", text="x" * size, facts={"status": "ok"})
+    _, r_bridge = emergency_address_view(
+        m_bridge, _request(m_bridge, 32), rung="bodies",
+        observation=_observation(m_bridge), drive_root=tmp_path, task_id="source-view",
+    )
+    assert r_bridge.status == "applied" and r_bridge.goal_reached and len(r_bridge.selected_unit_ids) == 5
+    _assert_exact_restore(tmp_path, m_bridge, _request(m_bridge, 32), r_bridge)
+
+    # (b) Borderline 168-char prefix (20 units) never poisons 4x500-char tail.
+    m_border = _prefix()
+    for i in range(20):
+        m_border += _tool(f"bshort-{i}", invocation=f"bshort-occ-{i}", text="s" * 168, facts={"status": "ok"})
+    for i in range(4):
+        m_border += _tool(f"btail-{i}", invocation=f"btail-occ-{i}", text="x" * 500, facts={"status": "ok"})
+    _, r_border = emergency_address_view(
+        m_border, _request(m_border, 32), rung="bodies",
+        observation=_observation(m_border), drive_root=tmp_path, task_id="source-view",
+    )
+    assert r_border.status == "applied" and r_border.goal_reached and len(r_border.selected_unit_ids) == 4
+
+    # (c) Separated losing 375-char / 500-char turns never piggyback on large turns.
+    m_sep = [*_prefix(), *_tool("big-a", invocation="occ-a", text="a" * 12_000, facts={"status": "ok"}),
+             {"role": "user", "content": "next"},
+             *_tool("small-b", invocation="occ-b", text="b" * 375, facts={"status": "ok"}),
+             {"role": "user", "content": "next2"},
+             *_tool("big-c", invocation="occ-c", text="c" * 12_000, facts={"status": "ok"})]
+    rebuilt_sep, r_sep = emergency_address_view(
+        m_sep, _request(m_sep, 5_400), rung="bodies",
+        observation=_observation(m_sep), drive_root=tmp_path, task_id="source-view",
+    )
+    assert r_sep.status == "applied" and r_sep.goal_reached and len(r_sep.selected_unit_ids) == 2
+    assert any(row.get("tool_call_id") == "small-b" for row in rebuilt_sep)
+
+    # (d) 24 separated 500-char turns are filtered before measure() (no quadratic re-probing).
+    m_lose = _prefix()
+    for i in range(24):
+        m_lose += _tool(f"l-{i}", invocation=f"l-occ-{i}", text="m" * 500, facts={"status": "ok"})
+        m_lose.append({"role": "user", "content": f"u-{i}"})
+    lose_calls = 0
+
+    def count_lose(rows):
+        nonlocal lose_calls
+        lose_calls += 1
+        return cc._context_tokens_for_messages(rows, 1.0)
+
+    _, r_lose = emergency_address_view(
+        m_lose, _request(m_lose, 100_000), rung="bodies",
+        observation=_observation(m_lose), measure_candidate=count_lose, drive_root=tmp_path, task_id="source-view",
+    )
+    assert r_lose.status == "no_measurable_shrink" and lose_calls <= 2
 
 
 def test_failed_checkpoint_does_not_publish_any_emergency_view(tmp_path, monkeypatch):

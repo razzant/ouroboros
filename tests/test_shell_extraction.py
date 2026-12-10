@@ -30,7 +30,6 @@ _LEAVES = (shell_process, shell_outputs, shell_effects)
 _MOVED_OWNERS = {
     "_RUN_SHELL_DEFAULT_TIMEOUT_SEC": shell_process,
     "_active_subprocesses": shell_process,
-    "_describe_returncode": shell_process,
     "_executor_can_run_cwd": shell_process,
     "_format_process_output": shell_process,
     "_kill_process_group": shell_process,
@@ -50,7 +49,6 @@ _MOVED_OWNERS = {
     "_sensitive_output_component_reason": shell_outputs,
     "_snapshot_declared_outputs": shell_outputs,
     "_get_changed_files": shell_effects,
-    "_get_diff_stat": shell_effects,
     "_record_scratch_fingerprints": shell_effects,
     "_resolve_git_root": shell_effects,
     "_resolve_scratch_abs": shell_effects,
@@ -134,19 +132,25 @@ def test_shell_catalog_schema_bytes_and_handler_owners_are_stable():
     # Pro a system_repo file is eligible only while it has uncommitted changes. Audit 08.11 item12 names what
     # stop-by-pid/name reaches; cmd already describes argv. Result review adds capture after failure only for
     # outputs the command created or changed. Service-teardown=keep adds the clause that background children of
-    # completed service_teardown=keep tasks also outlive the task. This pin covers both contributions' composed descriptions.
-    # Rolled for #4798: run_script gains the Node-only module_format choice ('esm' -> .mjs, 'commonjs' -> .cjs) and
-    # three description sentences; removing exactly those restores 316712582f….
+    # completed service_teardown=keep tasks also outlive the task. Safety hardening adds additive
+    # `secret_files_from_settings` alongside `env_from_settings`: private 0600 files for a local macOS/Linux
+    # foreground command. The full pin includes run_script's Node module format and the compact Settings help.
+    # Rolled for #5201 (static-prefix prose trim across shell schemas; 643cacce... / 5a787f4e... before).
+    # Rolled for repeat-only deduplication on run_script (points shared outputs/scratch/timeout_sec/env_from_settings/
+    # bucket/skill_name to co-resident run_command and removes top-level module_format repeat while preserving the
+    # override trigger) and RESULT_VIEW_PARAMS tightening (0 structure drift; 72b81900... before).
     assert hashlib.sha256(schema_bytes).hexdigest() == (
-        "469aa0b1541fcb57bfb90dad302d61b3cdb5b63eede5f83cfc7fc37b2201fce1"
+        "b8004568bd66be107a96b872a242c2f7896b93b35ae69baa10cb33ebc2216c32"
     )
     original = json.loads(schema_bytes)
     for schema in original:
         schema["parameters"]["properties"].pop("env_from_settings")
+        schema["parameters"]["properties"].pop("secret_files_from_settings")
         schema["parameters"]["properties"]["outputs"]["description"] = (
             "Generated file paths to copy/register into the task artifact store after success."
         )
-    original[1]["parameters"]["properties"].pop("module_format")  # #4798's addition, like env_from_settings
+    # That optional Node selector did not exist in the reference schema reconstructed here.
+    del original[1]["parameters"]["properties"]["module_format"]
     original[1]["description"] = (
         "Run a short task-scoped temporary script with a declared interpreter. "
         "Use for multi-line diagnostics or harness helpers; generated script files live under the task drive. "
@@ -157,7 +161,7 @@ def test_shell_catalog_schema_bytes_and_handler_owners_are_stable():
     # derived digest rolled with the one above.
     assert hashlib.sha256(json.dumps(original, sort_keys=True, ensure_ascii=False,
                                     separators=(",", ":")).encode()).hexdigest() == (
-        "5a787f4e06fc55a5d659e2fd924b796e498fa28785536e5a252d49b36aaa8598"
+        "f861e920f8e8c7e0a9ba1c565c1d56b6a0052f087ad3979db4ff0a3eac9d48f7"
     )
     assert {
         entry.name: (entry.handler.__module__, entry.handler.__name__)

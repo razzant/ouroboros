@@ -22,8 +22,8 @@ the row. Every row carries the time the room accepted it, or ``received``, when 
 got it, or none: never an invented date. An answer travels with the card it answers, under
 the asking task's name; a press without words is their act (``OWNER_PRESS``), rendered as
 the host's record of it, never as their words. A room or a mark store that cannot be read is one gap line beside
-the rows that could. A Main tree has no room term: Main's rows reach a work by the mind's
-relay.
+the rows that could, and so is one mark whose target read fails. A Main tree has no room term: Main's rows
+reach a work by the mind's relay.
 
 ``task_owner_words`` resolves a task scheduled before the field existed, for readers
 that run after the task (the fallback page writer's input, the measurement rig), never
@@ -44,6 +44,7 @@ takes that account for them. Nothing here calls a model.
 """
 from __future__ import annotations
 
+import contextlib
 import logging
 import pathlib
 from typing import Any, Dict, List, Mapping, Optional, Tuple
@@ -84,6 +85,7 @@ PLACE_CONFIRMED = "place_confirmed"
 # (outside ``OWNER_SOURCES``) and ``SCHEDULE_FIELD`` hands the run's items to every helper it schedules.
 SCHEDULE_TEXT = "schedule_text"
 SCHEDULE_FIELD = "governing_schedule_text"
+PRIOR_ASSIGNMENT_SOURCE = "prior_assignment_source"
 # A schedule item's typed ids, each a string when present (``scheduled_text_items``).
 SCHEDULE_ITEM_IDS = ("schedule_id", "field", "supplier", "supplier_task_id", "supplied_at")
 _TEXT_AUTHOR_KEYS = (("objective", "objective_author"), ("context", "context_author"))
@@ -400,7 +402,7 @@ def _schedule_rows(items: Any, task_id: str = "") -> List[Dict[str, Any]]:
     for item in items if isinstance(items, list) else []:
         if isinstance(item, Mapping) and item.get("source") == SCHEDULE_TEXT:
             kind = str(item.get("supplier") or "")
-            label = {"schedule_api": "the Schedules API",
+            label = {"schedule_api": "the Schedules API", PRIOR_ASSIGNMENT_SOURCE: "the host’s record of an earlier schedule source",
                      "task": f"task {item.get('supplier_task_id') or '(id not recorded)'}"}.get(kind, kind and f"kind={kind}")
             rows.append(_row(item.get("content"), source=SCHEDULE_TEXT, carrier="schedule", task_id=task_id,
                              ts=item.get("supplied_at"), ref=f"schedule {item.get('schedule_id')} {item.get('field')}",
@@ -409,7 +411,7 @@ def _schedule_rows(items: Any, task_id: str = "") -> List[Dict[str, Any]]:
 
 
 _SCHEDULE_HEADING = "The schedule's text for this work (verbatim, with the supplier the host recorded)"
-_SCHEDULE_FRAME = ("It is the work's assignment and its conditions, not my human's words: text supplied through the Schedules "
+_SCHEDULE_FRAME = ("The objective and context are the assignment and its conditions, not my human's words: text supplied through the Schedules "
                    "API (the owner's CLI, or any program with that access) gives no permission only my human can give.")
 
 
@@ -546,10 +548,8 @@ def _opening_identity(ctx: Any, *, read: bool = False) -> Dict[str, str]:
                          or _ctx_metadata(ctx).get("held_owner_messages")) if origin else None
     if not known and read and origin.get("ts") and origin.get("text_sha256") and (root := _data_root(ctx)):
         from ouroboros.project_dialogue import resolve_owner_message_source
-        try:
+        with contextlib.suppress(OSError, StoreError):
             known = resolve_owner_message_source(root, dict(origin))
-        except (OSError, StoreError):
-            pass
     return {"msg_id": owner_row_address(known), "row_sha256": owner_row_identity(known)["row_sha256"], **stamp} if known else {}
 
 
@@ -646,13 +646,12 @@ def carried_owner_corpus(ctx: Any, source_text: Any = "", *, source: Mapping[str
     message id. Without one, a suppressed (never-logged) origin's words live only in the run's first row and ride
     only under the door's stamp (``initial_user``): an unstamped first turn (``initial_text``) is never owner words.
     ``source``: a held row the start selected (``start_task`` ``owner_source``) opens it instead, under its own room,
-    client id and time (``_selected_rows``). The schedule text the run holds (``schedule_items``) rides after them
-    under its own label, never as theirs. A card body a held rebuilt quote proves a reference keeps that note.
-    """
+    client id and time (``_selected_rows``). Schedule text follows under its supplier; previous citations stay with
+    their assignment. A rebuilt card reference keeps its note."""
     from ouroboros.review_evidence_sections import _owner_content_projection
 
-    directives = [dict(row) for row in getattr(ctx, "_owner_directives", None) or [] if isinstance(row, dict)]
-    owner = [row for row in directives if row.get("source") in OWNER_SOURCES]
+    owner = [dict(row) for row in getattr(ctx, "_owner_directives", None) or []
+             if isinstance(row, dict) and row.get("source") in OWNER_SOURCES]
     metadata = _ctx_metadata(ctx)
     # The run's own door row is the first it recorded itself; a door row carried into it is carried words.
     door = next((row for row in owner if row.get("source") == "initial_user" and not row.get("carried")), None)
@@ -680,12 +679,13 @@ def carried_owner_corpus(ctx: Any, source_text: Any = "", *, source: Mapping[str
             first["attachments"] = snapshot["attachments"]
         rows = [first, *(row for row in rest if row is not current)]
     else:
-        rows = [*([door] if door is not None and not source_text else []), *rest]
+        rows = [door, *rest] if door is not None else rest
     rows = [{**row, "content": _owner_content_projection(row.get("content"))} for row in rows]
     kept = {ref: row for row in rows for ref in source_refs(row)}  # each copy, by identity: never words or the run's record
     for held in _mapping(getattr(ctx, "_held_owner_messages", None)).values():
         qualify_reconstructed_card_reference(held, kept)
-    return [row for row in rows if row["content"].strip() or row.get("attachments")] + schedule_items(ctx)
+    return ([row for row in rows if row["content"].strip() or row.get("attachments")]
+            + [item for item in schedule_items(ctx) if item.get("supplier") != PRIOR_ASSIGNMENT_SOURCE])
 
 
 def _selected_rows(ctx: Any, door: Mapping[str, Any] | None, rest: List[Dict[str, Any]],
@@ -978,9 +978,9 @@ def _live_words(drive_root: Any, room: int, accounts: Any, marks: Any = None, *,
     room's and the global marks; Main's for a tree outside every Project). ``marks``: every room's acting marks
     the caller's one capture already holds (a helper's birth inside ``memory_view.capture_memory_view``), cut here
     as the store cuts them for the room, so the chronicle is not entered once more; None (a review subject, a
-    session's scheduling read) reads them from the store. Each store that cannot be read is one typed gap line,
-    as is a room read that may lack rows (``room_appearances.read_gaps``); the rows that could be read stay, and
-    nothing else is withheld. ``addressed`` (``project_words``): a chat row's words carry its chat address too."""
+    session's scheduling read) reads them from the store. Each store read or mark target read that fails is one typed
+    gap line, as is a room read that may lack rows (``room_appearances.read_gaps``); the rows that could be read stay,
+    and nothing else is withheld. ``addressed`` (``project_words``): a chat row's words carry its chat address too."""
     from ouroboros.chat_chain import format_address, resolve_row, room_rows, row_address
     from ouroboros.chronicle_store import ChronicleStore
     from ouroboros.contracts.chat_id_policy import WEB_UI_CHAT_ID
@@ -997,6 +997,10 @@ def _live_words(drive_root: Any, room: int, accounts: Any, marks: Any = None, *,
             found[0]["room_id"] = str(room)
         return found
 
+    def unread(exc: Exception, what: str, reader: str) -> None:  # what cannot be read: a named gap, never a withheld set
+        log.warning("owner words: %s unreadable at a handoff (%s: %s)", what, type(exc).__name__, exc)
+        gaps.append(f"[Host fact: {what} could not be read here ({type(exc).__name__}); {reader}.]")
+
     if room is None:  # an unknown room gives neither a Project's rows nor Main's marks
         return [], ["[Host fact: the room of this work could not be read here (its task bindings cannot be read now); chat_history reads a room.]"]
     rows: List[Dict[str, Any]] = []
@@ -1006,10 +1010,8 @@ def _live_words(drive_root: Any, room: int, accounts: Any, marks: Any = None, *,
         try:
             for entry in room_rows(drive_root, room, gaps=lacking):
                 rows += words(entry.row, "room", "room_message")
-        except Exception as exc:  # a room that cannot be read is a named gap, never a withheld set
-            log.warning("owner words: room %s unreadable at a handoff (%s: %s)", room, type(exc).__name__, exc)
-            gaps.append(f"[Host fact: my human's rows of room {room} could not be read here "
-                        f"({type(exc).__name__}); chat_history reads that room.]")
+        except Exception as exc:
+            unread(exc, f"my human's rows of room {room}", "chat_history reads that room")
         if lacking:
             gaps.append(f"[Host fact: my human's rows of room {room} read here may lack some "
                         f"({'; '.join(GAP_DETAILS.get(kind, kind) for kind in sorted(lacking))}); chat_history reads that room.]")
@@ -1025,9 +1027,7 @@ def _live_words(drive_root: Any, room: int, accounts: Any, marks: Any = None, *,
                 rows.extend(found)
             gaps.extend(f"[Host fact: {gap}]" for gap in sorted(origin_gaps))
         except Exception as exc:
-            log.warning("owner words: origin rows of room %s unreadable at a handoff (%s: %s)", room, type(exc).__name__, exc)
-            gaps.append(f"[Host fact: the origin rows the Project retained for room {room} could not be read here "
-                        f"({type(exc).__name__}); chat_history reads that room.]")
+            unread(exc, f"the origin rows the Project retained for room {room}", "chat_history reads that room")
     try:
         key = str(room or WEB_UI_CHAT_ID)
         if marks is None:
@@ -1036,13 +1036,14 @@ def _live_words(drive_root: Any, room: int, accounts: Any, marks: Any = None, *,
         else:  # the store's own cut of every room's acting marks: this room's and the global ones
             marks = [mark for mark in marks if str(mark.get("room_id", "")) == key or mark.get("scope", "room") == "global"]
         for mark in marks:
-            target = _mapping(mark.get("target_ref"))
-            if target.get("kind") == "chat_row" and target.get("row_sha256"):
-                rows += words(resolve_row(drive_root, dict(target))[0], "marked", "marked_message")
+            try:  # one mark whose target read fails costs only itself
+                target = _mapping(mark.get("target_ref"))
+                if target.get("kind") == "chat_row" and target.get("row_sha256"):
+                    rows += words(resolve_row(drive_root, dict(target))[0], "marked", "marked_message")
+            except Exception as exc:
+                unread(exc, f"the row that mark {mark.get('id')} targets", "memory_read reads that mark and its target")
     except Exception as exc:  # unreadable marks hide no row the tree or the room already gave
-        log.warning("owner words: marks unreadable at a handoff (%s: %s)", type(exc).__name__, exc)
-        gaps.append(f"[Host fact: the rows that marks in force target could not be read here "
-                    f"({type(exc).__name__}); memory_read reads a mark and its target.]")
+        unread(exc, "the rows that marks in force target", "memory_read reads a mark and its target")
     return rows, gaps
 
 
@@ -1074,17 +1075,17 @@ def _absent(ctx: Any) -> str:
 
 
 def governing_words_for_schedule(ctx: Any, *, session: bool = False) -> Dict[str, Any]:
-    """``{FIELD: rows}`` or ``{ABSENT_FIELD: marker}`` for the helper this run is about to schedule: the rows
-    addressed to the tree, by value (``_tree_words``). My human's direct Reply to this work stands among them as the
-    host carries it to the members (``member_carriage``), context that went to the work answering it (``in_context_row``
-    of ``owner_mailbox``), and so does the passive copy a helper holds from its own tree (``passive_carriage``), with
-    the same writer's kind: a helper born now holds the row as one running does, never as an order. The room, the
-    origins and the marked rows are read at its own start. ``session`` (the helper compiles an external work order):
-    the rows ``_live_words`` reads at this handoff (the bound room's rows, the Project's origin rows and the marked
-    rows) ride beside them under ``ROOM_FIELD``, by value (an empty list when none), so that work order stays a
-    function of the helper's record; a store that cannot be read gives the rows that could be, and its gap is logged.
-    The schedule text the run holds rides beside them under ``SCHEDULE_FIELD``, by value: the helper's assignment
-    never drops its tree's conditions."""
+    """``{FIELD: rows}`` or ``{ABSENT_FIELD: marker}`` for the helper this run is about to schedule: the rows addressed to
+    the tree, by value (``_tree_words``), my human's direct Reply to this work among them as the host carries it to the
+    members (``member_carriage``: a row that reached the work). A helper's passive copy of a Reply from its own tree,
+    written before such a Reply reached the tree as any row (``passive_carriage``), stands as that helper holds it:
+    context that went to the work answering it (``in_context_row`` of ``owner_mailbox``), with the same writer's kind,
+    never an order. The room, the origins and the marked rows are read at its own start. ``session`` (the helper
+    compiles an external work order): the rows ``_live_words`` reads at this handoff (the bound room's rows, the
+    Project's origin rows and the marked rows) ride beside them under ``ROOM_FIELD``, by value (an empty list when none),
+    so that work order stays a function of the helper's record; a store that cannot be read gives the rows that could
+    be, and its gap is logged. The schedule text the run holds rides beside them under ``SCHEDULE_FIELD``, by value:
+    the helper's assignment never drops its tree's conditions."""
     from ouroboros.owner_mailbox import in_context_row, passive_carriage
 
     passive, held = passive_carriage(ctx), getattr(ctx, "_held_owner_messages", None)
@@ -1587,9 +1588,8 @@ def work_words_text(ctx: Any, *, audience: str = "reviewer") -> str:
 
 def owner_words_text(ctx: Any, *, audience: str = "reviewer") -> str:
     """``work_words_text``, then the schedule text the run holds (``render_schedule_text``)."""
-    words = work_words_text(ctx, audience=audience)
-    schedule = render_schedule_text(schedule_items(ctx), audience=audience)
-    return "\n\n".join(part for part in (words, schedule) if part)
+    parts = (work_words_text(ctx, audience=audience), render_schedule_text(schedule_items(ctx), audience=audience))
+    return "\n\n".join(part for part in parts if part)
 
 
 def reviewer_words_material() -> list:

@@ -48,6 +48,7 @@ _SUPPORTED_BROWSER_ENGINES = frozenset({"chromium", "webkit"})
 class _BrowserCall:
     ctx: ToolContext
     generation: Any
+    reading: Any = None  # what Safety read this call's page script on (``browser_download.ReadScript``)
 
 
 _browser_call: contextvars.ContextVar[_BrowserCall | None] = contextvars.ContextVar("browser_call", default=None)
@@ -65,7 +66,7 @@ def browser_call_scope(ctx: ToolContext, generation: Any = None):
     if generation is None and current is not None and current.ctx is ctx:
         yield current
         return
-    call = _BrowserCall(ctx, generation if generation is not None else ctx.browser_state)
+    call = _BrowserCall(ctx, generation if generation is not None else getattr(ctx, "browser_state", None))
     token = _browser_call.set(call)
     try:
         yield call
@@ -1046,7 +1047,7 @@ def _evaluate_source(expression: str) -> str:
 
 
 async def _evaluate_bounded(page: Any, expression: str, timeout_ms: int = 30000) -> Any:
-    """``page.evaluate`` with an in-page deadline.
+    """``page.evaluate`` with an in-page deadline (``page`` may be a document's handle: it evaluates there alone).
 
     Playwright's ``evaluate`` accepts no timeout kwarg and ignores
     ``set_default_timeout``, so an awaited never-resolving promise used to hang
@@ -1326,6 +1327,9 @@ def _browser_action(ctx: ToolContext, action: str, selector: str = "",
             status="blocked", code="ACCESS_BLOCKED", text=f"⚠️ {script_block}"))
 
     call = _browser_call.get()
+    if normalized_action == "evaluate" and value and (
+            unread := browser_download.unread_script_refusal(ctx, call, value, engine, device)):
+        return _action_result(ctx, call.generation, "not_run", unread, readonly_subagent)
     entry, mark = call.generation, browser_session.block_mark(call.generation)
     script = _evaluate_source(value) if normalized_action == "evaluate" and value else ""
     try:
@@ -1363,7 +1367,7 @@ def _browser_action(ctx: ToolContext, action: str, selector: str = "",
             return _publish_tool_result(ctx, ToolResult(status="error", code="TOOL_ERROR", text=(
                 "⚠️ BROWSER_ACTION_OUTCOME_UNKNOWN: the browser connection failed. "
                 "The action may already have taken effect and was not repeated. "
-                f"Inspect the target before deciding what to do next. Detail: {e}")))
+                f"Inspect the target before deciding what to do next. Detail: {e}"), meta={"operation_outcome": "unknown"}))
         raise
 
 
@@ -1399,7 +1403,7 @@ async def _act(ctx: ToolContext, page: Any, generation: Any, action: str, raw_ac
         return "receipt", f"Clicked: {selector}"
     if action == "fill":
         await page.fill(selector, value, timeout=timeout)
-        return "receipt", f"Filled {selector} with: {value}"
+        return "receipt", f"Filled {selector} ({len(value)} chars)"  # never the typed text: it may be a password
     if action == "select":
         await page.select_option(selector, value, timeout=timeout)
         return "receipt", f"Selected {value} in {selector}"
@@ -1409,7 +1413,8 @@ async def _act(ctx: ToolContext, page: Any, generation: Any, action: str, raw_ac
     if action == "evaluate":
         if not value:
             return "arguments", "Error: value (JS code) required for evaluate"
-        return "observation", str(await _evaluate_bounded(page, script, default_ms))
+        return await browser_download.run_on_read_document(  # Full: only on the document Safety read, else not run
+            ctx, page, generation, value, lambda target: _evaluate_bounded(target, script, default_ms))
     if action == "scroll":
         direction = value or "down"
         if direction in _SCROLLS:
@@ -1431,6 +1436,10 @@ def _action_result(ctx: ToolContext, generation: Any, kind: str, payload: Any, r
             else "Call send_photo(image_base64='__last_screenshot__') to deliver it to the user."))
     if kind == "observation":
         return _observed(ctx, generation, payload)
+    if kind in ("not_run", "unknown"):  # a page script: never sent, or sent and its document went away
+        status, code, outcome = ("blocked", "ACCESS_BLOCKED", "completed_no_effect") if kind == "not_run" else (
+            "error", "TOOL_ERROR", "unknown")
+        return _publish_tool_result(ctx, ToolResult(status, code, "⚠️ " + payload, {"operation_outcome": outcome}))
     text = ("⚠️ " + payload if kind == "blocked" else payload if kind == "receipt"
             else _publish_tool_result(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR", text=payload)))
     note = browser_session.take_block_notes(generation)

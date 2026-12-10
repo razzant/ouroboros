@@ -180,6 +180,22 @@ def server_root(base_url: str) -> str:
     return root[:-3] if root.endswith("/v1") else root
 
 
+def one_loopback_name(endpoint: str) -> str:
+    """One spelling for a server's loopback names (``localhost``, ``127.0.0.1``, ``::1``; scheme, port and path kept),
+    where calls are compared by the server they reach (``project_naming``, ``model_concurrency``): request-wire
+    evidence keeps each exact address."""
+    from urllib.parse import urlsplit, urlunsplit
+
+    try:
+        parts = urlsplit(endpoint)
+        host, port = (parts.hostname or "").lower(), parts.port
+    except ValueError:
+        return endpoint
+    if host != "localhost" and str(host_address(host) or "") not in ("127.0.0.1", "::1"):
+        return endpoint
+    return urlunsplit((parts.scheme, f"127.0.0.1:{port}" if port else "127.0.0.1", parts.path, parts.query, ""))
+
+
 #: Names no public DNS serves (RFC 6762, RFC 8375, ICANN .internal) and the usual router/compose suffixes.
 PRIVATE_SUFFIXES = (".local", ".localhost", ".lan", ".internal", ".home.arpa", ".localdomain")
 
@@ -226,10 +242,9 @@ def read_root_window(base_url: str, model: str, headers: Optional[Dict[str, str]
     import httpx
 
     if get is None:
-        from ouroboros.net_transport import verify_kwargs
+        from ouroboros.net_transport import model_read_get
 
-        def get(url, **kwargs):
-            return httpx.get(url, **kwargs, **verify_kwargs())
+        get = model_read_get
 
     root, wanted = server_root(base_url), wanted_ids(model)
     if not root:
@@ -276,16 +291,14 @@ def read_metadata_window(model: str, base_url: str, api_key: str, *, provider: s
     The caller supplies the route key and evidence root; this reader never resolves another connection.
     """
     try:
-        import httpx
-
         headers = dict(headers or {})
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
-        from ouroboros.net_transport import verify_kwargs
+        from ouroboros.net_transport import model_read_get
         from ouroboros.opencode_go import compatible_models_url, go_client_headers, go_model_limits, is_go_chat_route
 
         headers.update(go_client_headers(provider, base_url))
-        resp = httpx.get(compatible_models_url(provider, base_url), headers=headers, timeout=5.0, **verify_kwargs())
+        resp = model_read_get(compatible_models_url(provider, base_url), headers=headers, timeout=5.0)
         resp.raise_for_status()
         payload = resp.json()
         items = payload.get("data") if isinstance(payload, dict) else payload

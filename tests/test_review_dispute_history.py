@@ -1277,8 +1277,9 @@ def test_a_rejoin_names_only_what_its_dispatched_seats_were_given_and_keeps_its_
     mixed = wave("mixed", [_raw("ran", "m")], rows=[_plan("ran", "m"), _plan("never-sent", "n", parts=("change", "coupling"))])
     paid = rejoin("mixed", mixed)
     assert [b["seat_id"] for b in paid["paid_briefs"]] == ["ran"] and paid["status"] == "complete"
+    from ouroboros import task_source_store as tss
     prompt = next(s for s in ledger.load_record(tmp_path, mixed)["rows"][0]["source_refs"] if s["role"] == "prompt")
-    (tmp_path / "task_results" / "artifacts" / "mixed" / prompt["ref"]["path"]).unlink()
+    tss.delete_source(tmp_path, "mixed", prompt["ref"]["path"])
     gone = rejoin("mixed", mixed)
     assert gone["status"] == "source_unavailable" and not gone.get("paid_briefs")
     assert any(g["source"].get("seat_id") == "ran" for g in gone["gaps"])
@@ -1302,8 +1303,8 @@ def test_a_rejoin_counts_the_ledgers_dispatch_fact_and_the_whole_brief_a_paged_l
     "complete" on the landing's digest alone. Either transport's landing resolves to the same stored brief."""
     from types import SimpleNamespace
 
-    from ouroboros import review_ledger as ledger
-    from ouroboros.artifacts import store_actor_source_bytes, task_artifact_dir_path
+    from ouroboros import review_ledger as ledger, task_source_store as tss
+    from ouroboros.artifacts import store_actor_source_bytes
     from ouroboros.review_history import prepare_history
     from ouroboros.tools.review_brief_coupling import COMPLETE_BRIEF_SOURCE, paged_review_text
     from tests.test_review_ledger import _facts, _plan, _raw
@@ -1340,13 +1341,14 @@ def test_a_rejoin_counts_the_ledgers_dispatch_fact_and_the_whole_brief_a_paged_l
     assert brief["complete_brief"]["sha256"] == page["sha256"] != hashlib.sha256(landing.encode("utf-8")).hexdigest()
     assert brief["complete_brief"]["path"] == page["path"] and brief["complete_brief"]["size"] == len(whole.encode())
     retained = tmp_path / "state" / "headless_tasks" / "paged" / "data"  # the task's own drive keeps the page
-    kept = task_artifact_dir_path(retained, "paged", create=True) / page["path"]
-    kept.parent.mkdir(parents=True, exist_ok=True)
-    (task_artifact_dir_path(tmp_path, "paged") / page["path"]).replace(kept)
+    raw_page = tss.get_source_bytes(tmp_path, "paged", page["path"])
+    assert isinstance(raw_page, bytes)
+    tss.put_source(retained, "paged", page["path"], raw_page, category="context_checkpoints", source_id=COMPLETE_BRIEF_SOURCE)
+    tss.delete_source(tmp_path, "paged", page["path"])
     moved = rejoin()
     assert moved["paid_briefs"][0]["complete_brief"]["sha256"] == page["sha256"]
     assert [g["source"].get("seat_id") for g in moved["gaps"]] == ["older"]
-    kept.unlink()  # gone everywhere now; the landing stays byte-exact
+    tss.delete_source(retained, "paged", page["path"])  # gone everywhere now; the landing stays byte-exact
     gone = rejoin()
     assert gone["status"] == "source_unavailable" and [b["seat_id"] for b in gone.get("paid_briefs") or []] == ["running"]
     assert sorted(g["source"].get("seat_id") for g in gone["gaps"] if g["source"].get("seat_id")) == ["older", "ran"]
@@ -1666,8 +1668,9 @@ def test_a_seat_reads_other_checkouts_rounds_whole_when_its_own_window_holds_the
                                  review_history=[])
     text, manifest = brief["system"], brief.get("manifest") or {}
     if manifest.get("brief_delivery") == "paged":  # the complete brief as the seat reads it (stored under drive_root)
-        text = (drive / "task_results" / "artifacts" / "public-task" / manifest["brief_source"]["path"]).read_text(
-            encoding="utf-8")
+        from ouroboros.artifacts import read_actor_source_bytes
+
+        text = read_actor_source_bytes(drive, "public-task", manifest["brief_source"]).decode("utf-8")
     assert "THERE FINDING" in text, len(text)  # the decision, verbatim in the index, in every reading
     if route == "agent_session":  # the diff paged only where the history this seat receives takes it past the ceiling
         assert manifest["diff_delivery"] == ("paged" if window in ("fits", "sizing") else "inline"), window
@@ -1928,9 +1931,10 @@ def test_every_letter_a_brief_names_has_a_reader_its_seat_can_call(staged_body, 
     else:
         assert brief["manifest"]["native_data_root"] == str(drive)
         blocks = [json.loads(block.split("\n```", 1)[0]) for block in rounds.split("```json\n")[1:]]
-        [read] = [letter["read"] for block in blocks for letter in block.get("letters") or []]
-        assert read["tool"] == "read_file" and (drive / "task_results" / "artifacts" / "public-task" / read[
-            "arguments"]["path"]).read_text(encoding="utf-8") == "THE OTHER CHECKOUT'S LETTER"
+        from ouroboros import task_source_store as tss
+        [letter] = [lt for block in blocks for lt in block.get("letters") or []]
+        read = letter["read"]
+        assert read["tool"] == "read_file" and (tss.get_source_bytes(drive, "public-task", read["arguments"]["path"]) or b"").decode("utf-8") == "THE OTHER CHECKOUT'S LETTER"
 
 
 def test_every_shown_source_shape_gets_the_seats_reader_and_equal_bytes_read_by_the_address_that_opens(tmp_path):
@@ -2088,3 +2092,208 @@ def test_the_packet_ladder_shortens_other_checkouts_first_and_sizes_for_its_smal
     assert len(prompt) == 4 * final
     notes = " ".join(ctx._review_degraded_reasons)
     assert [f"s{i}" for i in range(len(windows)) if f"s{i} (" in notes] == exceeded, notes
+
+
+@pytest.mark.parametrize("whole,named", [(570_000, ["count", "shorten", "reset", "count"]),
+                                         (566_000, ["shorten", "reset"])], ids=["over by the runs", "fits whole"])
+def test_the_ladder_counts_the_recorded_runs_again_after_it_undoes_a_history_cut(monkeypatch, whole, named):
+    """The history step's undo returns to the whole reading, the tests exhibit whole with it (opus c7 H1, carbon c7
+    H1), both directions: where that reading is over the quorum's limit (566,341) by less than counting the runs
+    saves, the ladder takes its first step again and cuts no optional evidence; where it fits whole, nothing is
+    counted. The small voter is held by neither reading, so the history cut serves nobody and is undone."""
+    from types import SimpleNamespace
+
+    from ouroboros.review_records import ReviewSlot
+    from ouroboros.tools import review as review_tool
+    from ouroboros.tools.review_admission import fit_triad_prompt
+
+    windows = (ROOMY, ROOMY, SMALL)
+    models = [f"fake/m{i}" for i in range(len(windows))]
+    monkeypatch.setattr(review_tool, "reviewer_context_window", lambda model, **_k: windows[models.index(model)])
+    calls, state = [], {"history": "whole", "counted": False, "compact": False}
+
+    def assemble(files, diff):
+        size = (whole if state["history"] == "whole" else 100_000) - 10_000 * (state["counted"] + state["compact"])
+        return ("x" * (4 * size), 0)
+
+    def count():
+        calls.append("count")
+        state["counted"] = True
+
+    def shorten(_reason):
+        calls.append("shorten")
+        state["history"], assemble.shorten_history = "short", None
+
+    def compact():
+        calls.append("compact")
+        state["compact"] = True
+
+    def reset():
+        calls.append("reset")
+        state.update(history="whole", counted=False, compact=False)
+        assemble.shorten_history = shorten
+    assemble.compact_tests_exhibit, assemble.shorten_history = count, shorten
+    assemble.compact_optional_evidence, assemble.reset = compact, reset
+    slots = [ReviewSlot(slot_id=f"s{i}", model=m) for i, m in enumerate(models)]
+    prompt, _stable, error = fit_triad_prompt(models, assemble, "files", "diff", "changed", ".",
+                                              ctx=SimpleNamespace(_review_degraded_reasons=[]), slots=slots,
+                                              compact_diff=lambda: "")
+    assert calls == named and not error
+    assert len(prompt) == 4 * (whole - 10_000 * ("count" in named))
+
+
+def _change_records(tmp_path, task):
+    """Real ledger records of one work (``record``), merged receipts on its task (``merged``) and the author's own
+    word on a record (``word``), as the producer reads them."""
+    from ouroboros import merge_receipts
+    from ouroboros import review_ledger as ledger
+    from tests.test_review_ledger import BOTH, _facts, _raw
+
+    def record(root, previous=(), **fields):
+        rid = ledger.write_record(tmp_path, ledger.build_commit_gate_record(
+            _facts([_raw("s1", "m1", parts=BOTH, raw_text="Answer")], task_id=task), drive_root=tmp_path))["record_id"]
+        ledger.revise_record(tmp_path, rid, lambda r: {**r, "surface": "change", "state": "settled",
+            "subject": {**r["subject"], "root": str(root)}, **fields,
+            "brief": {**r["brief"], "dispute_input": {"previous_records": list(previous), "gaps": []}}})
+        return rid
+
+    def merged(rid, number, status="merged", at="2026-11-25T17:29:28Z"):
+        merge_receipts.write_receipt(tmp_path, task, {
+            "schema": 1, "receipt_id": f"receipt-{number}", "state": "settled", "number": number,
+            "repo": {"url": f"https://github.com/o/r/pull/{number}"}, "observed_before": {}, "coverage": {},
+            "requested": {"method": "merge", "expected_head_sha": "a" * 40}, "review": {"record": {"record_id": rid}},
+            "outcome": {"status": status, "merge_sha": "d" * 40, "merged_at": at}})
+
+    def word(rid, state, at):
+        ledger.revise_record(tmp_path, rid, lambda r: {**r, "author_conclusions": [*(r.get("author_conclusions") or []), {
+            "state": state, "rationale": f"{state}: the simpler variant won", "recorded_at": at}]})
+    return record, merged, word
+
+
+def test_a_change_ends_only_by_a_record_in_the_data_and_its_earlier_rounds_inherit_it(tmp_path):
+    """Owner 1A (28.11), both directions, on real ledger records and receipts. The work's resident reading names a code
+    record concluded by a merged receipt naming it (that record alone: never the other half of a joint change), by a
+    commit landed under it, or by its author's own word; an earlier round of the same checkout inherits it from a
+    concluded head. A round superseded on a checkout whose head did not end, a receipt that is not merged, a pending
+    record and one whose author deferred its findings stay in work. The author's word is no decision on the findings:
+    the record's verdict and decision rows are as they were. A brief's reading (a checkout's series) and a rejoin's
+    pinned reading carry no conclusion."""
+    from ouroboros import review_ledger as ledger
+    from ouroboros.review_history import review_dispute_history
+    from ouroboros.review_records import build_author_disposition
+    from ouroboros.task_results import write_task_result
+
+    task, here = "task-1", tmp_path / "here"
+    record, merged, word = _change_records(tmp_path, task)
+    first = record(here)
+    second = record(here, [first])
+    head = record(here, [second])  # one checkout's series, its head merged
+    joint = record(tmp_path / "hub")  # the joint change's other half, which the receipt does not name
+    old = record(tmp_path / "other")
+    newer = record(tmp_path / "other", [old])  # superseded, but its head did not end
+    landed, dropped = record(tmp_path / "landed"), record(tmp_path / "dropped")
+    pending, deferred = record(tmp_path / "pending", state="pending"), record(tmp_path / "deferred")
+    write_task_result(tmp_path, task, "running")
+    for number, rid in enumerate((head, pending, deferred), 7):
+        merged(rid, number)
+    merged(newer, 99, status="queued")
+    assert ledger.note_commit_landing(tmp_path, landed, None, {"commit_sha": "a" * 40, "tree_sha": "b" * 40,
+                                                                "parent_sha": "c" * 40, "author_subject": ""})
+    assert ledger.note_author_decision(tmp_path, deferred, build_author_disposition(
+        disposition="deferred", rationale="deferred: later", subject_hash="s" * 64, enforcement="advisory"))
+    before = review_dispute_history(drive_root=tmp_path, repo_root=None, task_id=task, discover=True)
+    verdict = ledger.load_record(tmp_path, dropped)["verdict"]
+    word(dropped, "abandoned", "2026-11-26T09:00:00Z")
+    history = review_dispute_history(drive_root=tmp_path, repo_root=None, task_id=task, discover=True)
+    concluded = history["concluded"]
+    assert concluded[head] == {"by": "merge_receipt", "pr": 7, "receipt_id": "receipt-7",
+                               "merged_at": "2026-11-25T17:29:28Z"}
+    assert concluded[second] == concluded[first] == {"by": "earlier_round_of", "record_id": head}
+    assert concluded[landed]["by"] == "commit_landing" and concluded[landed]["commit_sha"] == "a" * 40
+    assert concluded[dropped]["by"] == "author" and concluded[dropped]["state"] == "abandoned"
+    assert set(concluded) == {first, second, head, landed, dropped}
+    assert not {joint, old, newer, pending, deferred} & set(concluded)  # the other half, superseded, queued: in work
+    assert set(before["concluded"]) == set(concluded) - {dropped}
+    shown = lambda h: [{k: v for k, v in row.items() if k != "revision"} for row in h["decision_rows"]  # noqa: E731
+                       if row.get("review_record_id") == dropped]
+    assert shown(history) == shown(before) and ledger.load_record(tmp_path, dropped)["verdict"] == verdict
+    for reading in (dict(repo_root=None, discover=True, series_root=here), dict(repo_root=here),
+                    dict(repo_root=None, previous_records=[head])):
+        assert "concluded" not in review_dispute_history(drive_root=tmp_path, task_id=task, **reading)
+
+
+def test_only_the_work_that_ended_concludes_and_a_word_of_work_withdraws_it_with_its_inherited_rounds(tmp_path):
+    """1A RQ1, both directions. Inheritance starts at an ended series head and reaches an earlier round only while no
+    head still in work cites it (Astra F13): a middle round the author gave up concludes alone, and a round two heads
+    share stays whole while one is in work. The author's ``in_work`` word withdraws the head's conclusion and every
+    round it gave (Astra F2, Carbon F2) until a fact shown to be later: a merge another task recorded on the record
+    (``merged_under``, Astra F10, Fable F1) concludes it again for its own work. A landing on a private body candidate
+    concludes nothing until an adoption on the work took that commit (Astra F9)."""
+    from ouroboros import review_ledger as ledger
+    from ouroboros.review_doctrine import MERGED_UNDER_KEY
+    from ouroboros.review_history import review_dispute_history
+    from ouroboros.task_results import write_task_result
+
+    task = "task-1"
+    record, merged, word = _change_records(tmp_path, task)
+    early = record(tmp_path / "a")
+    middle = record(tmp_path / "a", [early])
+    active = record(tmp_path / "a", [middle])  # the head still pursues the change
+    shared = record(tmp_path / "b")
+    done, going = record(tmp_path / "b", [shared]), record(tmp_path / "b", [shared])  # two heads on one earlier round
+    round_c = record(tmp_path / "c")
+    head_c = record(tmp_path / "c", [round_c])  # a merged head with an earlier round
+    private = record(tmp_path / "d")
+    write_task_result(tmp_path, task, "running")
+    word(middle, "abandoned", "2026-11-26T09:00:00Z")
+    merged(done, 5)
+    concluded = lambda: review_dispute_history(drive_root=tmp_path, repo_root=None, task_id=task,  # noqa: E731
+                                               discover=True).get("concluded", {})
+    now = concluded()
+    assert now[middle]["state"] == "abandoned" and now[done]["by"] == "merge_receipt"
+    assert not {early, active, shared, going} & set(now)
+    merged(going, 6)
+    assert concluded()[shared] in ({"by": "earlier_round_of", "record_id": done},
+                                   {"by": "earlier_round_of", "record_id": going})
+    merged(head_c, 8, at="2026-11-25T10:00:00Z")
+    assert concluded()[round_c] == {"by": "earlier_round_of", "record_id": head_c}
+    word(head_c, "in_work", "2026-11-26T10:00:00Z")
+    assert not {head_c, round_c} & set(concluded())  # the head's word of work withdraws what it gave
+    ledger.revise_record(tmp_path, head_c, lambda r: {**r, MERGED_UNDER_KEY: [{
+        "task_id": "task-parent", "receipt_id": "receipt-parent", "pr": 9, "merged_at": "2026-11-26T09:59:59Z"}]})
+    assert head_c not in concluded()  # not shown to be later than the word
+    ledger.revise_record(tmp_path, head_c, lambda r: {**r, MERGED_UNDER_KEY: [*r[MERGED_UNDER_KEY], {
+        "task_id": "task-parent", "receipt_id": "receipt-later", "pr": 10, "merged_at": "2026-11-27T08:00:00Z"}]})
+    now = concluded()
+    assert now[head_c] == {"by": "merge_receipt", "task_id": "task-parent", "receipt_id": "receipt-later", "pr": 10,
+                          "merged_at": "2026-11-27T08:00:00Z"} and now[round_c]["record_id"] == head_c
+    assert ledger.note_commit_landing(tmp_path, private, None, {"commit_sha": "e" * 40, "tree_sha": "b" * 40,
+        "parent_sha": "c" * 40, "author_subject": "", "candidate_branch": "candidate/task-1"})
+    assert private not in concluded()  # a private candidate's commit, not adopted
+    write_task_result(tmp_path, task, "running", body_adoptions=[{
+        "adoption_id": "adopt-1", "outcome": "adopted", "commit_sha": "f" * 40, "commits": ["e" * 40]}])
+    assert concluded()[private]["by"] == "commit_landing"
+
+
+def test_an_earlier_rounds_own_word_of_work_outranks_an_inherited_conclusion(tmp_path):
+    """RQ1D (Fable N1, Astra D4), both directions: the head of a checkout's series merged and its earlier round
+    inherited that; the author's ``in_work`` said on the earlier round after the merge keeps that round in work (the
+    head stays concluded), while a word of work said before the head ended does not hold it back."""
+    from ouroboros.review_history import review_dispute_history
+    from ouroboros.task_results import write_task_result
+
+    task = "task-1"
+    record, merged, word = _change_records(tmp_path, task)
+    early, later = record(tmp_path / "a"), record(tmp_path / "b")
+    head, head_b = record(tmp_path / "a", [early]), record(tmp_path / "b", [later])
+    write_task_result(tmp_path, task, "running")
+    merged(head, 3, at="2026-11-26T10:00:00Z")
+    merged(head_b, 4, at="2026-11-26T10:00:00Z")
+    concluded = lambda: review_dispute_history(drive_root=tmp_path, repo_root=None, task_id=task,  # noqa: E731
+                                               discover=True).get("concluded", {})
+    assert concluded()[early] == {"by": "earlier_round_of", "record_id": head}
+    word(early, "in_work", "2026-11-26T11:00:00Z")  # after the head's merge: this variant is picked up again
+    word(later, "in_work", "2026-11-26T09:00:00Z")  # before its head ended: the head's merge ends it too
+    now = concluded()
+    assert early not in now and now[head]["by"] == "merge_receipt"
+    assert now[later] == {"by": "earlier_round_of", "record_id": head_b}

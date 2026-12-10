@@ -25,7 +25,7 @@ from ouroboros.finalization_timing import (  # noqa: F401 — compatibility expo
     emit_finalization_timing, mark_last_answer, stamp_finalization_enqueue,
     task_timing, task_timing_scope, timed_phase, without_finalization_timing,
 )
-from ouroboros.redaction import RedactionResult, redact_projection
+from ouroboros.redaction import RedactionResult, redact_call_record, redact_projection
 from ouroboros.utils import (
     atomic_write_json,
     extract_trailing_json_object,
@@ -216,6 +216,8 @@ def write_shared_blob(drive_root: pathlib.Path, payload: Any, parts: Dict[str, D
 #: by every call of the task. Their elements are stored once (``write_shared_blob``); every other
 #: record (tool calls, responses, reviews) is written whole.
 SHARED_ELEMENT_CALL_TYPES = frozenset({"llm_request", "physical_llm_candidate", "llm_claudexor_request"})
+#: One tool call's own records, whose arguments are masked as a call (``redaction.redact_call_record``).
+TOOL_CALL_TYPES = frozenset({"tool_dispatch", "tool_call", "tool_timeout"})
 #: (drive root, task) -> (the parts a manifest of this process listed, their redaction facts: ``redaction.part_fact``)
 _TASK_PARTS: Dict[Tuple[str, str], Tuple[set, dict]] = {}
 _TASK_PARTS_TASKS = 16  # tasks this process remembers; forgetting one costs a fuller manifest and its parts' scans again
@@ -330,7 +332,9 @@ def read_call_manifest_ref(
     Source-facing readers can additionally bound every physical read, apply
     their own resource admission before a loose file or pack is opened, and
     constrain the decoded call family.  An admission refusal propagates and is
-    never reinterpreted as a missing placement. Retention can also take the exact
+    never reinterpreted as a missing placement; only ``admit``'s own refusal leaves
+    as ``PermissionError``, while the file system's (EACCES) is a read that failed
+    now, a plain ``OSError`` naming no path. Retention can also take the exact
     verified bytes with the decoded value, without a second read or reserialization.
     """
     call_id = str(ref.get("call_id") or "")
@@ -344,14 +348,20 @@ def read_call_manifest_ref(
     if not expected_sha:
         raise ValueError("observability call manifest ref has no sha256")
     admission_refused = False
+
+    def admitted(target: pathlib.Path) -> None:  # marks admit's own refusal, here and in the version fallback
+        nonlocal admission_refused
+        try:
+            admit(target)
+        except PermissionError:
+            admission_refused = True
+            raise
+
+    checked = None if admit is None else admitted
     try:
         path = _ref_path(drive_root, ref, pathlib.Path("calls") / safe_task / f"{call_id}.json")
-        if admit is not None:
-            try:
-                admit(path)
-            except PermissionError:
-                admission_refused = True
-                raise
+        if checked is not None:
+            checked(path)
         if max_bytes is None:
             raw = path.read_bytes()
         else:
@@ -370,11 +380,16 @@ def read_call_manifest_ref(
         try:
             raw = blob_bytes(
                 pathlib.Path(drive_root), manifest_version_ref(pathlib.Path(drive_root), expected_sha),
-                expected_kind="txt", max_bytes=max_bytes, admit=admit, task_id=str(task_id),
+                expected_kind="txt", max_bytes=max_bytes, admit=checked, task_id=str(task_id),
             )
-        except PermissionError:
-            raise
+        except PermissionError as exc:
+            if admission_refused:
+                raise
+            # One message argument: OSError(errno.EACCES, ...) would construct a PermissionError again.
+            raise OSError("observability call manifest is unreadable now: PermissionError") from exc
         except FileNotFoundError:
+            if isinstance(original_error, PermissionError):
+                raise OSError("observability call manifest is unreadable now: PermissionError") from original_error
             raise original_error
     manifest = json.loads(raw.decode("utf-8"))
     if not isinstance(manifest, dict) or str(manifest.get("task_id") or "") != str(task_id) or str(manifest.get("call_id") or "") != call_id:
@@ -773,11 +788,15 @@ def promote_child_task_refs(
             from ouroboros.headless import _copy_child_artifacts_to_parent
             from ouroboros.outcomes import artifact_bundle_from_result
 
-            pending = {str(row.get("path") or "") for row in
+            def source(path: Any) -> str:  # a row's file as its copy-back names it pending: resolved in the child
+                path = pathlib.Path(str(path))  # (a configured data root's spelling may differ from the resolved one)
+                return str((path if path.is_absolute() else child_root / path).resolve(strict=False))
+
+            pending = {source(row["path"]) for row in
                        (child_result.get("child_ref_promotion") or {}).get("pending_refs", [])
-                       if isinstance(row, dict) and row.get("kind") == "task_artifact"}
-            selected = [row for row in artifacts if isinstance(row, dict)
-                        and (not retry_only or initially_deferred or str(row.get("path") or "") in pending)]
+                       if isinstance(row, dict) and row.get("kind") == "task_artifact" and row.get("path")}
+            selected = [row for row in artifacts if isinstance(row, dict) and (
+                not retry_only or initially_deferred or bool(row.get("path")) and source(row["path"]) in pending)]
             if selected:
                 copied = _copy_child_artifacts_to_parent(parent_root, task_id, child_root, selected, promotion=state)
                 iterator = iter(copied)
@@ -848,13 +867,30 @@ def _retry_pending_child_ref_promotion(parent: pathlib.Path, child: pathlib.Path
     return settled
 
 
-def retry_pending_child_ref_promotions(parent_drive_root: pathlib.Path, *, stop: Any = None) -> Dict[str, Any]:
+def _rotate_promotion_ids(task_ids: List[str], cursor: str) -> List[str]:
+    ordered = sorted(task_ids)
+    if not cursor:
+        return ordered
+    tail = [tid for tid in ordered if tid > cursor]
+    head = [tid for tid in ordered if tid <= cursor]
+    return tail + head
+
+
+def retry_pending_child_ref_promotions(
+    parent_drive_root: pathlib.Path, *, stop: Any = None, max_seconds: Optional[float] = None,
+) -> Dict[str, Any]:
     """Retry only newly ledgered pending refs, never the stale child result. A member whose
     deterministic refusal was observed with unchanged inputs is left without reading its result
     (``source_retention.RetentionMemo``, durable in the ``child_ref_promotion`` job row: a
     restart neither forgets nor rewalks it). ``stop()`` closes the run, asked before every item
-    and again at each publication's commit: a closed run leaves the rest ``deferred``."""
+    and again at each publication's commit: a closed run leaves the rest ``deferred``.
 
+    One run spends at most ``max_seconds`` (default ``OUROBOROS_CHILD_REF_PROMOTION_SLICE_SEC``, 120 s;
+    0 or less is unbounded) and always attempts its first member. Members are taken in task-id order
+    after the cursor in ``state/child_ref_promotion_cursor.json`` (wrapping): a run cut by its slice
+    defers the rest and records the last member it attempted, so the next run starts after it; a run
+    that reached every member removes the cursor."""
+    import time as _time
     from ouroboros.obligations import members
     from ouroboros.task_custody import own_child_drives
     from ouroboros.task_status import SETTLED_STATUSES
@@ -863,12 +899,33 @@ def retry_pending_child_ref_promotions(parent_drive_root: pathlib.Path, *, stop:
         forget_retention_retry, log_retention_change, remember_unavailable_retry, retention_logged,
         retention_memo, unchanged_unavailable_retry,
     )
+    from ouroboros.utils import atomic_write_json, read_json_dict
 
     parent = pathlib.Path(parent_drive_root)
+    if max_seconds is not None:
+        budget = float(max_seconds)
+    else:
+        try:
+            budget = float(os.environ.get("OUROBOROS_CHILD_REF_PROMOTION_SLICE_SEC") or 120.0)
+        except (TypeError, ValueError):
+            budget = 120.0
+    started = _time.monotonic()
+    cursor_path = parent / "state" / "child_ref_promotion_cursor.json"
+    saved_cursor = str((read_json_dict(cursor_path) or {}).get("cursor") or "") if cursor_path.is_file() else ""
     report: Dict[str, Any] = {"scanned": 0, "retried": [], "completed": [], "pending": [], "errors": [], "deferred": [], "unchanged": []}
     candidates = members(parent, "promotions")
     memo = retention_memo(parent, candidates)
-    for task_id, facts in candidates.items():
+    ordered_ids = _rotate_promotion_ids(list(candidates.keys()), saved_cursor)
+    sliced = False
+    for idx, task_id in enumerate(ordered_ids):
+        if budget > 0 and idx > 0 and (_time.monotonic() - started) >= budget:
+            report["deferred"].extend(ordered_ids[idx:])
+            report["budget_sliced"] = True
+            cursor_path.parent.mkdir(parents=True, exist_ok=True)
+            atomic_write_json(cursor_path, {"cursor": ordered_ids[idx - 1]})
+            sliced = True
+            break
+        facts = candidates[task_id]
         child_root = next((pathlib.Path(facts[key]) for key in ("headless_child_drive_root", "child_drive_root")
                            if facts.get(key)), None)
         if child_root is None:
@@ -881,6 +938,7 @@ def retry_pending_child_ref_promotions(parent_drive_root: pathlib.Path, *, stop:
             validate_task_id(task_id)
             if stop is not None and stop():
                 report["deferred"].append(task_id)
+                sliced = True
                 continue
             if unchanged_unavailable_retry(memo, child_root, task_id):
                 report["unchanged"].append(task_id)
@@ -915,11 +973,14 @@ def retry_pending_child_ref_promotions(parent_drive_root: pathlib.Path, *, stop:
 
             if isinstance(exc, PublicationClosed):
                 report["deferred"].append(task_id)
+                sliced = True
                 break
             report["errors"].append({
                 "task_id": task_id,
                 "error": f"{type(exc).__name__}: {exc}",
             })
+    if not sliced and cursor_path.exists():
+        cursor_path.unlink(missing_ok=True)
     return report
 
 
@@ -1045,8 +1106,9 @@ def persist_call(
 
     shared = call_type in SHARED_ELEMENT_CALL_TYPES
     listed, facts = task_parts(drive_root, task_id)
-    redacted = timed(f"{call_type}.redact", lambda: redact_projection(observability_custody_projection(payload),
-                                                                      facts=facts if shared else None))
+    public = observability_custody_projection(payload)
+    redacted = timed(f"{call_type}.redact", lambda: redact_call_record(public) if call_type in TOOL_CALL_TYPES
+                     else redact_projection(public, facts=facts if shared else None))
     effective_keep_raw = keep_raw
     if effective_keep_raw is None:
         effective_keep_raw = (

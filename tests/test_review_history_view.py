@@ -337,3 +337,42 @@ def test_no_review_updates_or_sources_do_not_require_review_state(tmp_path, monk
     meta = account["content"][0]["_context_capsule"]
     meta["unit_id"] = "view:ordinary"
     assert view.prepare_review_view(empty, [account], {"selection_fingerprint": "ordinary"}, ()) == (None, account, [], None)
+
+
+def test_a_note_is_a_review_account_in_either_role_and_a_fresh_view_takes_it_as_input(tmp_path):
+    """One structural reader of an actor note row (``_note_meta``): the host's input row of today and an ``assistant``
+    row a work saved before notes returned as host rows both pass ``_actor_capsule``, ``prepare_review_view`` and
+    ``retain_transfer_only_checkpoint``, bound to the receipt's exact ``view:`` id; a memory floor's account of owner
+    commitments (``unit:``) and a person's row with the same words never become a review account. A fresh view
+    built from a selection saved with the old role takes that account as input; the selection's bytes stay as saved."""
+    from types import SimpleNamespace
+    from ouroboros import review_history_view as view
+    from ouroboros.artifacts import read_actor_source_bytes
+
+    legacy = capsule([])
+    current = {**copy.deepcopy(legacy), "role": "user"}
+    floor = copy.deepcopy(current)
+    floor["content"][0]["_context_capsule"]["unit_id"] = "unit:0:1:" + "a" * 16
+    floor["content"][0]["_context_capsule"]["source_refs"] = [b["binding"] for b in split_review_history(fixture())["bodies"]]
+    person = {"role": "user", "content": [{"type": "text", "text": current["content"][0]["text"]}]}
+    ctx, receipt = SimpleNamespace(task_id="task-review", drive_root=tmp_path), {"selection_fingerprint": "synthetic"}
+    for account in (legacy, current):
+        assert view._actor_capsule(account)["unit_id"] == "view:synthetic"
+        # the floor's bound sources would open review state (no drive root here) were it a review account
+        assert view.prepare_review_view(SimpleNamespace(), [floor, account], dict(receipt), ()) == (None, account, [], None)
+        assert view.retain_transfer_only_checkpoint(ctx, [person, floor, account], dict(receipt))["status"] == "applied"
+    for impostor in (floor, person):
+        assert view.prepare_review_view(SimpleNamespace(), [impostor], dict(receipt), ()) == (None, None, [], None)
+        with pytest.raises(ValueError):
+            view.retain_transfer_only_checkpoint(ctx, [impostor], dict(receipt))
+    with pytest.raises(ValueError):
+        view._actor_capsule(person)
+
+    history = fixture()
+    bound = [body["binding"] for body in split_review_history(history)["bodies"]]
+    saved = view.publish_review_history_view(ctx, capsule(bound), {"status": "applied"}, expected_selection=None)
+    _, tail = view.capture_review_history_messages({"plan_review_authority": {"dispute_history": history}},
+                                                   task_id=ctx.task_id, drive_root=tmp_path)
+    stored = load_review_history_view(saved, lambda ref: read_actor_source_bytes(tmp_path, ctx.task_id, ref))["capsule"]
+    assert stored["role"] == "assistant" and [row for row in tail if "_context_capsule" in str(row)] == [
+        {**stored, "role": "user"}]

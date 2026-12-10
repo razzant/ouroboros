@@ -69,6 +69,14 @@ test('equal timestamps preserve arrival order', () => {
     assert.deepEqual(ids(timeline), ['first', 'second', 'typing']);
 });
 
+test('an ordinary timestamp tie takes the ordinary order without copying the feed', () => {
+    const typing = makeNode('typing');
+    const timeline = makeTimeline([makeNode('existing', 1), typing]);
+    timeline.children[Symbol.iterator] = () => assert.fail('a feed-wide copy was attempted');
+    insertTimelineNode(timeline, makeNode('message', 1), typing);
+    assert.deepEqual(ids(timeline), ['existing', 'message', 'typing']);
+});
+
 test('moving a mounted card to an earlier anchor keeps its open Record facts scroll', () => {
     const typing = makeNode('typing');
     const t2 = makeNode('t2', 2);
@@ -173,11 +181,20 @@ test('a card\'s time and position are one row\'s; a later row\'s position only n
 });
 
 test('log timestamps include the date outside today', () => {
-    const now = new Date('2026-07-18T12:00:00Z');
-    const today = normalizeLogTs('2026-07-18T12:00:00Z', now);
-    const older = normalizeLogTs('2025-07-18T10:00:00Z', now);
-    assert.doesNotMatch(today, /2026/);
-    assert.match(older, /2025/);
+    // Local clocks, worded as the device's locale words them (`12:00:00`; `Jul 18, 2025, 10:00:00` in English).
+    const now = new Date(2026, 6, 18, 12, 0);
+    const clock = (hours, minutes = 0) => new Date(Date.UTC(2026, 6, 18, hours, minutes)).toLocaleTimeString([], { hour12: false, timeZone: 'UTC' });
+    const dayOf = (year, date) => new Date(Date.UTC(year, 6, date)).toLocaleDateString([], { year: 'numeric', month: 'short', day: 'numeric', timeZone: 'UTC' });
+    const day = dayOf(2025, 18);
+    assert.equal(normalizeLogTs(now.toISOString(), now), clock(12));
+    for (const hours of [0, 10, 23]) {  // the first and last hours are another day in UTC, east or west of it
+        assert.equal(normalizeLogTs(new Date(2025, 6, 18, hours).toISOString(), now), `${day}, ${clock(hours)}`);
+    }
+    // Neighbours across local midnight: 23:30 seen at 00:30 is yesterday here, though both share one UTC date anywhere
+    // but near UTC itself; 00:30 seen at 23:30 is today here, though their UTC dates differ east and west of it.
+    const justAfter = new Date(2026, 6, 18, 0, 30);
+    assert.equal(normalizeLogTs(new Date(2026, 6, 17, 23, 30).toISOString(), justAfter), `${dayOf(2026, 17)}, ${clock(23, 30)}`);
+    assert.equal(normalizeLogTs(justAfter.toISOString(), new Date(2026, 6, 18, 23, 30)), clock(0, 30));
 });
 
 test('durable chat media accepts only the closed task-artifact URL shape', () => {
@@ -301,4 +318,40 @@ test('restamping a mounted node already before its target does not read the sele
     timeline.ownerDocument = { getSelection() { assert.fail('no move, no selection read'); } };
     assert.equal(insertTimelineNode(timeline, mounted).before, target);
     assert.deepEqual(ids(timeline), ['unchanged', 'target']);
+});
+
+// #5096 third review (1): a card drawn before it had any time stood last; its first time is a move, or a late first
+// summary leaves it below what was said after it. A card not drawn yet has nothing to move.
+test('a drawn card stamped with its first time reports the move that places it', () => {
+    const typing = makeNode('typing');
+    const card = makeNode('card');
+    const timeline = makeTimeline([makeNode('later', 5), card, typing]);
+    card.isConnected = true;
+    assert.equal(anchorCard({ root: card }, 2, false), true, 'its first time moves it');
+    insertTimelineNode(timeline, card, typing);
+    assert.deepEqual(ids(timeline), ['card', 'later', 'typing']);
+    assert.equal(anchorCard({ root: makeNode('loose') }, 2, false), false, 'an undrawn card only takes the time');
+});
+
+// #5096 third review (6): placing a mounted node again (a replay of an earlier episode shows its work's card) never
+// swaps it with an exact tie: ties keep arrival order. A node that sorts earlier than a row above it still moves.
+test('placing a mounted node again keeps its slot among exact ties', () => {
+    const typing = makeNode('typing');
+    const timeline = makeTimeline([typing]);
+    const card = makeNode('card', 1), message = makeNode('message', 1);
+    insertTimelineNode(timeline, card, typing);
+    insertTimelineNode(timeline, message, typing);
+    insertTimelineNode(timeline, card, typing);
+    assert.deepEqual(ids(timeline), ['card', 'message', 'typing'], 'a replay does not flip it below the tie');
+    insertTimelineNode(timeline, message, typing);
+    assert.deepEqual(ids(timeline), ['card', 'message', 'typing'], 'nor the tie above it');
+    insertTimelineNode(timeline, makeNode('first', 0), typing);
+    insertTimelineNode(timeline, makeNode('last', 9), typing);
+    message.dataset.ts = '3';
+    card.dataset.ts = '2';
+    insertTimelineNode(timeline, card, typing);
+    assert.deepEqual(ids(timeline), ['first', 'card', 'message', 'last', 'typing'], 'a new time still in order stays');
+    card.dataset.ts = '4';
+    insertTimelineNode(timeline, card, typing);
+    assert.deepEqual(ids(timeline), ['first', 'message', 'card', 'last', 'typing'], 'a row below now sorting above it moves it');
 });

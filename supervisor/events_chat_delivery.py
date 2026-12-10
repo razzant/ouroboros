@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import contextlib
 import functools
+import hashlib
 import logging
 import pathlib
 import threading
@@ -136,6 +137,10 @@ def _handle_typing_start(evt: Dict[str, Any], ctx: Any) -> None:
 
 
 _DELIVERED_MESSAGE_IDS: deque = deque(maxlen=256)  # (id/token, actual destination facts); text stays in the outbox
+# What an emitted answer's record keeps for its recovery (``terminal_outbox.registered_answer``): a Presence root's own
+# delivery and its attempt's decided end (``task_finalization.ended_by_event``). This cache keeps the end alone, so a
+# remembered duplicate attests its first send's end or none, never its own frame's.
+_RECOVERY_FACTS = ("presence_delivery", "ended_by")
 _DELIVERY_LOCK = threading.Lock()
 _ACTIVE_DELIVERIES: set = set()  # physical handler ownership, released only after send/receipt returns
 _DEFERRED_DELIVERIES: set = set()  # wake hints only; payload authority remains terminal_deliveries.json
@@ -421,7 +426,17 @@ def _send_message(evt: Dict[str, Any], ctx: Any) -> Any:
             # This copy is suppressed because the FIRST one was sent, so record
             # that durably: it also clears any pending-outbox row, which would
             # otherwise be replayed (and suppressed again) until it gave up.
-            emitted = {**evt, **remembered}
+            emitted = {**{key: value for key, value in evt.items() if key != "ended_by"}, **remembered,
+                       "resolved_chat_id": remembered.get("resolved_chat_id")}
+            sent_hash = emitted.pop("text_sha256", None)
+            if sent_hash is None:
+                emitted.pop("task_attempt", None)  # a cache entry without byte evidence proves no attempt
+            elif hashlib.sha256(str(emitted.get("text") or "").encode("utf-8")).hexdigest() != sent_hash:
+                original = pending.get("text")
+                if not isinstance(original, str) or hashlib.sha256(original.encode("utf-8")).hexdigest() != sent_hash:
+                    _defer_delivery(ctx, evt)  # do not resend or attest different bytes
+                    return False
+                emitted["text"] = original
             if not _register_delivered(ctx, delivery_id, emitted=emitted, task_id=str(evt.get('task_id') or '')):
                 _defer_delivery(ctx, {**evt, "emitted": emitted})
                 return False
@@ -538,6 +553,14 @@ def _send_message(evt: Dict[str, Any], ctx: Any) -> Any:
                     log.debug("legacy completion metadata unavailable for %s; keeping retained text", task_id, exc_info=True)
                     result = {}
             progress_meta = completion_event_view(ctx.DRIVE_ROOT, {**evt, "progress_meta": progress_meta or {}}, result).get("progress_meta")
+        if evt.get("system_type") == "project_completion_summary" and progress_meta and not progress_meta.get("project_row_address"):
+            # A copy that did not name its answer's row (queued before, or unknown when published) names it as a history
+            # read does (``copied_answer_row``), so its door opens that answer at once; the event's own bytes stay.
+            from ouroboros.project_completion_facts import copied_answer_row
+
+            if named := copied_answer_row(ctx.DRIVE_ROOT, {**progress_meta, "system_type": "project_completion_summary", "task_id": task_id}):
+                progress_meta = dict(progress_meta)
+                progress_meta["project_row_address"] = named["project_row_address"]
         if progress_meta and "executor_observation" in progress_meta:
             progress_meta = dict(progress_meta)
             observation = executor_observation_meta(
@@ -595,7 +618,10 @@ def _send_message(evt: Dict[str, Any], ctx: Any) -> Any:
             # The send seam owns the final room lookup. Retain its selection,
             # never a new binding read after transport (placement can race both).
             # Legacy send-only adapters return None and keep the passed address.
+            resolved_chat = None
             if isinstance(send_facts, dict):
+                if type(send_facts.get("chat_id")) is int:
+                    resolved_chat = send_facts.get("resolved_chat_id")
                 chat_id = int(send_facts["chat_id"])
             emitted = {
                 "text": str(evt.get("text") or ""), "chat_id": chat_id, "task_id": task_id, "format": fmt,
@@ -603,15 +629,18 @@ def _send_message(evt: Dict[str, Any], ctx: Any) -> Any:
                 "sent_at": utc_now_iso(),
                 "role": str(evt.get("role") or ""), "system_type": system_type,
                 "terminal_origin": str(evt.get("terminal_origin") or ""),
+                "task_attempt": evt.get("task_attempt"),  # from the producing frame, not a current RUNNING row
+                "resolved_chat_id": resolved_chat,
                 "terminal_projection_token": publication_token,
                 "routing": {"basis": "terminal_sender_bound_project", "intended_chat_id": int(evt["chat_id"]),
                             "routed_chat_id": chat_id} if bound_chat == chat_id or chat_id != int(evt["chat_id"]) else None}
-            if isinstance(evt.get("presence_delivery"), dict):  # its conversation's own delivery, for the receipt
-                emitted["presence_delivery"] = evt["presence_delivery"]
+            emitted.update({key: evt[key] for key in _RECOVERY_FACTS if isinstance(evt.get(key), dict)})
             if isinstance(evt.get("terminal_record"), str):  # a host notice's record: what recovery keeps as the result
                 emitted["terminal_record"] = evt["terminal_record"]
-            _DELIVERED_MESSAGE_IDS.append((memory_id, {k: v for k, v in emitted.items()
-                                                       if k not in ("text", "presence_delivery", "terminal_record")}))
+            cached = {k: v for k, v in emitted.items() if k not in ("text", "terminal_record", "presence_delivery")}
+            if emitted["terminal_origin"] == "model_final" or "ended_by" in emitted:  # bytes its replay must repeat
+                cached["text_sha256"] = hashlib.sha256(emitted["text"].encode("utf-8")).hexdigest()
+            _DELIVERED_MESSAGE_IDS.append((memory_id, cached))
             # Retain the physical-send fact before slower capture/ack. A failed registry
             # write is covered by the existing bounded in-process dedupe until replay.
             _defer_delivery(ctx, {**evt, "emitted": emitted, "transport_failed": False})

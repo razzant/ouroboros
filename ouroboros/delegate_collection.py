@@ -764,13 +764,14 @@ def capture_projection(root, entry, *, reader_task_id="") -> dict | None:
 
 def capture_readers(block, entry, task_id):
     """Another admitted reader (retry successor, orphan) gets the starter's exact capture files by absolute
-    artifact path, even before publication: the patch, the manifest, the named-evidence summary and the run's kept
-    ignored outputs (``returned_outputs``). Only a
+    artifact path, even before publication: the patch, the manifest, a folder copy's publication receipt, the
+    named-evidence summary and the run's kept ignored outputs (``returned_outputs``). Only a
     summary the starter's own capture folder holds is addressed; the reader still validates every path."""
     if not block or not task_id or task_id == entry.task_id:
         return block
     shown = {**block, **{f"{kind}_read": {"root": "artifact_store", "path": block[f"{kind}_artifact"]}
-                         for kind in ("patch", "manifest") if block.get(f"{kind}_read") and block.get(f"{kind}_artifact")}}
+                         for kind in ("patch", "manifest", "published")
+                         if block.get(f"{kind}_read") and block.get(f"{kind}_artifact")}}
     named, home = block.get("named_evidence"), pathlib.Path(str(block.get("manifest_artifact") or "")).parent
     relative = pathlib.PurePosixPath(str(((named or {}).get("summary_read") or {}).get("path") or ""))
     if (isinstance(named, dict) and block.get("manifest_artifact") and len(relative.parts) == 4
@@ -1098,6 +1099,15 @@ class BodyRuntime:
             targets = [(entry.run_id, self.seen.get(entry.run_id)) for entry in entries]
         try:
             supported = observation.wait_many_supported(gateway, timeout_sec=SHORT_POLL_TIMEOUT_SEC)
+        except ClaudexorUnavailable as exc:
+            # Only the catalog read escapes the question (its probe keeps its own outcomes): it says nothing about
+            # the wait route. A hole leaves the runs unanswered as below; any other failed read (an unread catalog
+            # among them) is "not supported this beat", as ``_observe`` reads it: nothing remembered, asked again.
+            if observation.is_observation_hole(exc):
+                self._unanswered(entries, exc, gateway)
+                return
+            supported = False
+        try:
             wake = observation.wait_attention(gateway, targets, wait_sec=_TICK_SEC if hold else 0.0,
                                               timeout_sec=SHORT_POLL_TIMEOUT_SEC) if supported else None
         except ClaudexorUnavailable as exc:

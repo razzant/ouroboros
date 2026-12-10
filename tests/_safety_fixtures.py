@@ -1,15 +1,20 @@
 """Hermetic Supervisor harness: real check path, fake physical model and place seams."""
 import json
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
 
 def reset_safety_stores():
-    """Forget every work's returned, held and judged calls and its pending readings, in place."""
+    """Forget every work's returned, held and judged calls, in place."""
     from ouroboros import safety_records
     with safety_records._PRIOR_LOCK:
-        for store in (safety_records._PRIOR_VERDICTS, safety_records._RETURNED, safety_records._JUDGED):
+        for store in (
+            safety_records._PRIOR_VERDICTS,
+            safety_records._RETURNED,
+            safety_records._JUDGED,
+        ):
             store.clear()
 
 
@@ -54,6 +59,24 @@ def supervisor(monkeypatch, tmp_path):
     yield SimpleNamespace(module=safety, ctx=ctx, calls=calls, events=events, replies=replies, values=values, modes=modes,
                           later=later)
     reset_safety_stores()
+
+
+@pytest.fixture(name="safety_model_reply")
+def offline_safety_model_reply(monkeypatch):
+    """Exercise Full coverage for skill writes with an offline model transport."""
+    from ouroboros import safety
+
+    monkeypatch.setenv("OUROBOROS_CONSCIOUSNESS_SAFETY_MODE", "full")
+    # Present a synthetic route even when the test installation has no model key.
+    monkeypatch.setattr(safety, "safety_route", lambda: ("fixture/checker", False))
+    monkeypatch.setattr(safety, "_resolve_safety_routing", lambda _selection=None: (False, False, None))
+    send = Mock(return_value=({"content": json.dumps({"status": "SAFE", "reason": "fixture verdict"})}, {}))
+    monkeypatch.setattr(safety, "_safety_model_call", send)
+    reset_safety_stores()
+    try:
+        yield send
+    finally:
+        reset_safety_stores()
 
 
 def disable_safety(monkeypatch):

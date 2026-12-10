@@ -206,6 +206,26 @@ def test_wait_dates_stale_worker_observation_without_changing_terminal_result(tm
     assert result["queue_snapshot_observation"]["age_sec"] == 60
 
 
+@pytest.mark.parametrize(("lane", "live"), [("running", "running"), ("held", "held"), ("released", "scheduled")])
+def test_wait_says_a_project_hold_only_where_the_queue_snapshot_it_dates_still_holds_it(tmp_path, monkeypatch,
+                                                                                        lane, live):
+    """The full result was read while a Project hold kept the child; the queue snapshot read after it can already
+    show the hold released or the child dispatched. The live status and its date say that one snapshot: its own
+    pending row alone decides whether a Project hold still keeps it."""
+    from ouroboros.project_admission import ASSIGNMENT_UNPROVEN, project_hold_fact
+
+    saved = {"_project_admission_restore_hold": {"reason": ASSIGNMENT_UNPROVEN, "detail": "saved"}}
+    snapshot = _snapshot()
+    if lane != "running":
+        snapshot["running"], snapshot["pending"] = [], [{"id": "child", "task": saved if lane == "held" else {}}]
+    _write(tmp_path, snapshot)
+    monkeypatch.setattr(task_status, "load_effective_task_result", lambda *a, **kw: {
+        "task_id": "child", "status": "scheduled", "project_admission_hold": project_hold_fact(saved)})
+    result = task_status.wait_for_effective_tasks(tmp_path, ["child"], timeout_sec=0)
+    assert result["live_child_status"]["child"] == live
+    assert result["queue_snapshot_observation"]["age_sec"] == 0
+
+
 @pytest.mark.parametrize("status, phase", [("awaiting", "requested"), ("accepted", "requested"), ("ready", "draining"),
                                            ("refused", None), (None, None)])
 def test_a_pending_restart_is_a_dated_fact_only_while_it_is_pending(tmp_path, status, phase):

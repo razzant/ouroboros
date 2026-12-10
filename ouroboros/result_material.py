@@ -15,7 +15,6 @@ symbolic link is listed as itself, by its exact link text, never as what it poin
 
 from __future__ import annotations
 
-import codecs
 import contextlib
 import hashlib
 import json
@@ -27,10 +26,10 @@ import tempfile
 from typing import Any, Dict, List, Optional, Tuple
 
 from ouroboros import work_domain
+from ouroboros.result_excerpts import classify_copies, contents_section, no_excerpt
 from ouroboros.utils import json_dumps_utf8, path_for_prose
 
 RESULT_WORDS_SOURCE = "the produced files named above by path and content hash"
-_EXCERPT_FLOOR, _EXCERPT_TOTAL = 1200, 16_000
 _WRITE_ROOTS, _CAPTURED_ROOTS = ("active_workspace", "system_repo"), ("user_files", "deliverables")
 _HEX64 = re.compile(r"^[0-9a-f]{64}$")
 _DIRECTORY_OUTPUT_KINDS = frozenset({"process_output_directory", "process_output_directory_manifest"})
@@ -572,41 +571,41 @@ def _written_paths(ctx: Any, root: Any, task_id: str, effect: Dict[str, Any],
     return [], f"{tool} wrote {named_text} under {where}{tail}"
 
 
-def _load_artifact_rows(root: Any, store: Optional[pathlib.Path], shelf: Optional[pathlib.Path],
-                        issues: List[str]) -> List[Tuple[Dict[str, Any], str, Dict[str, Any]]]:
-    """Read non-``delete_recovery`` registrations once from the confined ``.artifact_manifest.json``."""
-    rows: List[Tuple[Dict[str, Any], str, Dict[str, Any]]] = []
-    if store is None or shelf is None:
-        return rows
+def _load_artifact_rows(root: Any, task_id: str, issues: List[str], only: str = "") -> Tuple[
+        Optional[pathlib.Path], List[Tuple[Dict[str, Any], str, Dict[str, Any]]]]:
+    """The task's shelf on ``root`` and its registrations, read once from the confined ``.artifact_manifest.json``: all
+    but ``delete_recovery``, or ``only`` those of one kind, from a shelf not the run's own, named by full address."""
+    shelf, rows = None, []
     try:
+        from ouroboros.artifacts import task_artifact_dir_path
         from ouroboros.confined_files import lexical_relative, native_name, read_confined_json, root_spellings
 
-        anchor = pathlib.Path(root).absolute()
+        anchor, store = pathlib.Path(root).absolute(), task_artifact_dir_path(root, task_id, create=False)
+        shelf = store.resolve(strict=False)
         doc = read_confined_json(anchor, (*store.absolute().relative_to(anchor).parts, ".artifact_manifest.json"), strict=True)
         raw = doc.get("artifacts") if doc is not None else None
-        if raw is None:
-            return rows
-        if not isinstance(raw, dict):
+        if not isinstance(raw, (dict, type(None))):
             raise ValueError("artifact manifest 'artifacts' is not an object")
         spellings = root_spellings(store)
-        for mk, mreg in sorted(raw.items(), key=lambda kv: str(kv[0])):
-            name = str(mk)
-            if not isinstance(mreg, dict):
-                issues.append(f"artifact_store:{path_for_prose(name)}: registration entry is malformed; not read")
-            elif mreg.get("kind") == "delete_recovery":
+        for mk, mreg in sorted((raw or {}).items(), key=lambda kv: str(kv[0])):
+            name, kind = str(mk), mreg.get("kind") if isinstance(mreg, dict) else None
+            label = "artifact_store:" + path_for_prose(str(shelf / name) if only else name)
+            if kind == "delete_recovery" or only and kind != only:
                 continue
+            elif not isinstance(mreg, dict):
+                issues.append(f"{label}: registration entry is malformed; not read")
             elif not native_name(name) or (mreg.get("name") not in (None, "") and str(mreg["name"]) != name):
-                issues.append(f"artifact_store:{path_for_prose(name)}: registration names an invalid shelf entry; not read")
+                issues.append(f"{label}: registration names an invalid shelf entry; not read")
             elif mreg.get("path") not in (None, "") and not (
                     (rel_p := lexical_relative(spellings[0], mreg["path"], spellings)
                      or _rel_within(pathlib.Path(str(mreg["path"])), shelf) or "")
                     and (rel_p == name or _same_shelf_entry(shelf, rel_p, name))):
-                issues.append(f"artifact_store:{path_for_prose(name)}: registration path lies outside its shelf entry; not read")
+                issues.append(f"{label}: registration path lies outside its shelf entry; not read")
             else:
-                rows.append(({"name": name, "path": str(shelf / name)}, name, dict(mreg)))
+                rows.append(({"name": name, "path": str(shelf / name), "label": label}, name, dict(mreg)))
     except Exception as exc:
         issues.append(f"task artifacts could not be listed ({type(exc).__name__}: {exc})")
-    return rows
+    return shelf, rows
 
 
 def _evaluate_artifact_row(row: Dict[str, Any], name: str, registration: Dict[str, Any], st: Dict[str, Any]) -> None:
@@ -614,7 +613,7 @@ def _evaluate_artifact_row(row: Dict[str, Any], name: str, registration: Dict[st
     copy is skipped unread, one that only may be private is a named gap; the version a native write left is listed, else
     the registration's own verified name, kind, size and sha256 stand for what the shelf holds, beside a named gap for a
     write no receipt orders against it (#4314). A capture covers its original only while the original holds its bytes."""
-    shelf, scratch, unsettled = st["shelf"], st["scratch"], st["unsettled"]
+    scratch, unsettled = st["scratch"], st["unsettled"]
     kind = str(registration.get("kind") or "")
     source = _output_path(str(registration["source_path"])) if registration.get("source_path") else ""
     mutable_user = kind == "user_file" and not registration.get("immutable")
@@ -625,14 +624,15 @@ def _evaluate_artifact_row(row: Dict[str, Any], name: str, registration: Dict[st
     if whose == "private":
         return
     artifact_path = pathlib.Path(str(row["path"]))
-    artifact_key, label = _output_path(artifact_path), "artifact_store:" + path_for_prose(name)
+    artifact_key, label, shelf = _output_path(artifact_path), row["label"], artifact_path.parent
     if whose:
         st["issues"].append(f"{label}: an automatic copy whose origin is not established ({whose}); "
                             "the copy and any original of it are not read")
         if source and source != artifact_key:
             st["captured"][source], st["stale"][source] = True, (name, False)
         return
-    expected, shelf_key = _registration_identity(registration), st["latest"].resolve(name)
+    expected = _registration_identity(registration)
+    shelf_key = st["latest"].resolve(name) if shelf == st["shelf"] else None  # the run's writes are its own shelf's
     in_latest = shelf_key is not None
     item, listed_as_shelf = None, False
     if not in_latest and expected is None:
@@ -689,7 +689,8 @@ def _evaluate_artifact_row(row: Dict[str, Any], name: str, registration: Dict[st
 
 
 def produced_material(ctx: Any) -> Dict[str, Any]:
-    """What this task produced: its registered artifacts, its changes in the admitted folder against that
+    """What this task produced: its registered artifacts, with the files its helpers returned (a forked run's are its
+    task's canonical ones, each at its address there), its changes in the admitted folder against that
     folder's own baseline and its own attributed commits, the native writes the trace observed, and the
     effects an extension tool declared. ``observed`` lists every host-observed production (the Required floor
     reads it even when material capture failed). A capture that fails is named as a gap, never filled in."""
@@ -734,18 +735,17 @@ def produced_material(ctx: Any) -> Dict[str, Any]:
         out["files"].append(item)
         return item
 
-    store = shelf = None
-    with contextlib.suppress(ValueError):
-        from ouroboros.artifacts import task_artifact_dir_path
+    results_root = getattr(ctx, "budget_drive_root", None) or root
+    shelf, rows = _load_artifact_rows(root, task_id, out["issues"])
+    if pathlib.Path(results_root).resolve(strict=False) != pathlib.Path(root).resolve(strict=False):
+        from ouroboros.delegate_folder_results import RESULT_KIND
 
-        store = task_artifact_dir_path(root, task_id, create=False)
-        shelf = store.resolve(strict=False)
+        rows[:0] = _load_artifact_rows(results_root, task_id, out["issues"], only=RESULT_KIND)[1]
     same_shelf = (lambda a, b: _same_shelf_entry(shelf, a, b)) if shelf is not None else (lambda a, b: a == b)  # noqa: E731
     write_captures = _collect_trace_evidence(ctx, shelf, scratch)
     ws_sources = _CaseMap(same_path, ((k, v) for k, (v, _p, w) in write_captures.items() if folderless and v is not None
                                       and w == "active_workspace" and _rel_within(pathlib.Path(k), scratch) is not None))
     origin = {"shelf": shelf, "scratch": scratch, "allowed_sources": ws_sources, "unsettled": unsettled}
-    rows = _load_artifact_rows(root, store, shelf, out["issues"])
     latest, latest_idx = _CaseMap(same_shelf), {}  # per shelf file: its latest native write's version and position
     if shelf is not None:
         latest, gaps = _shelf_versions(ctx, effects, shelf, {
@@ -755,11 +755,11 @@ def produced_material(ctx: Any) -> Dict[str, Any]:
     st = {"shelf": shelf, "scratch": scratch, "unsettled": unsettled, "origin": origin, "latest": latest,
           "latest_idx": latest_idx, "writes": write_captures, "ws_sources": ws_sources, "issues": out["issues"],
           "add": add, "covered": covered, "captured": captured, "stale": stale}
-    try:
-        for row, name, reg in rows:
+    for row, name, reg in rows:
+        try:
             _evaluate_artifact_row(row, name, reg, st)
-    except Exception as exc:
-        out["issues"].append(f"task artifacts could not be listed ({type(exc).__name__}: {exc})")
+        except Exception as exc:
+            out["issues"].append(f"{row['label']}: could not be read ({type(exc).__name__}: {exc})")
     if shelf is not None and latest:
         try:
             out["issues"].extend(_list_shelf(shelf, latest, covered, add))
@@ -770,7 +770,7 @@ def produced_material(ctx: Any) -> Dict[str, Any]:
         from ouroboros.task_store import read_document
 
         out["issues"].extend(f"released by the owner in Storage at {r.get('at')}: {rel} ({r.get('loss') or 'loss not said'})"
-                             for rel, r in sorted(released_files(read_document(root, task_id)).items()))
+                             for rel, r in sorted(released_files(read_document(results_root, task_id)).items()))
     except Exception as exc:
         out["issues"].append(f"released files could not be read ({type(exc).__name__}: {exc})")
     try:
@@ -778,7 +778,6 @@ def produced_material(ctx: Any) -> Dict[str, Any]:
 
         repo = (getter() if callable(getter := getattr(ctx, "active_repo_dir", None)) else getattr(ctx, "repo_dir", None))
         if repo:
-            results_root = getattr(ctx, "budget_drive_root", None) or root
             snapshot = attributed_git_candidates(results_root, task_id, repo)
             candidates = [str(c.get("path") if isinstance(c, dict) else c) for c in snapshot.get("candidates") or []]
             for relative in candidates:
@@ -846,17 +845,18 @@ def produced_material(ctx: Any) -> Dict[str, Any]:
     out["effects"] = _declared_effects(ctx, root, task_id, out["issues"])
     for item in out["files"]:  # a link's whole content is its link text, named in its line
         item.update({} if {"link", "retained", "retained_gap"} & set(item) else _retained_copy(root, task_id, item))
-    if any(item.get("retained") for item in out["files"]) and (contents := _contents_section(
-            out["files"], min(_EXCERPT_TOTAL, _result_words_budget() - len(out.get("words_section") or "")))):
+    if (texts := classify_copies(out["files"])) and (contents := contents_section(
+            texts, _result_words_budget() - len(out.get("words_section") or ""))):
         out["contents_section"] = contents
     return out
 
 
 def answer_text(*, reply: str, produced: Dict[str, Any], verification: str) -> str:
-    """The answer half of a result subject (reply, production, verification); its digest is the subject's ``tree_sha``."""
+    """The answer half of a result subject (reply, production, verification); its digest is the subject's ``tree_sha``.
+    A retained copy that is not text, or could not be read, says so on its own line (``result_excerpts``)."""
     files = [f"- {path_for_prose(item['path'])} ({item['kind']}; sha256 {item['sha256']}; {item['size']} bytes; "
              + (f"symbolic link, its exact link text {item['link']})" if "link" in item else
-                f"exact copy: {path_for_prose(item['retained'])})" if item.get("retained") else
+                f"{no_excerpt(item)}exact copy: {path_for_prose(item['retained'])})" if item.get("retained") else
                 f"no exact copy: {path_for_prose(str(item.get('retained_gap') or 'not retained'))})")
              for item in produced.get("files") or []]
     effects = [f"- effect declared by {item['tool']}: {item['receipt']}"
@@ -873,52 +873,6 @@ def answer_text(*, reply: str, produced: Dict[str, Any], verification: str) -> s
         *([produced["contents_section"], ""] if produced.get("contents_section") else []),
         "## Host-attested verification", "", verification, "",
     ])
-
-
-def _contents_section(files: List[Dict[str, Any]], budget: int) -> str:
-    """Bounded exact excerpts of retained text copies for a packet seat (whole lines, else whole characters); cuts named."""
-    candidates = [item for item in files if item.get("retained")]
-    blocks, unread = ["## Excerpts of the produced files", "",
-                      "Exact bytes from each file's retained copy, its first lines within this packet's budget."], []
-    remaining = max(0, int(budget))
-    for position, item in enumerate(candidates):
-        label = path_for_prose(item["path"])
-        share = min(remaining, max(_EXCERPT_FLOOR, remaining // (len(candidates) - position)))
-        if share <= 0:
-            unread.append(label)
-            continue
-        head = b"\0"
-        with contextlib.suppress(OSError):
-            with open(item["retained"], "rb") as handle:
-                head = handle.read(share * 4 + 4)
-        if b"\0" in head:
-            continue
-        whole = len(head) >= int(item.get("size") or 0)
-        try:
-            text = codecs.getincrementaldecoder("utf-8")().decode(head, final=whole)
-        except UnicodeDecodeError:
-            blocks += ["", f"### {label} (not shown: not UTF-8 text; it is in its retained copy)"]
-            continue
-        lines = text.splitlines(keepends=True)
-        if not whole and lines and lines[-1].splitlines()[0] == lines[-1]:
-            lines.pop()
-        shown, used = [], 0
-        for line in lines:
-            if used + len(line) > share:
-                break
-            shown.append(line)
-            used += len(line)
-        excerpt = "".join(shown) or text[:share]
-        remaining -= len(excerpt)
-        fence = "`" * max(3, 1 + max((len(run) for run in re.findall(r"`+", excerpt)), default=0))
-        omitted = ("the whole file shown" if whole and excerpt == text else
-                   f"its first {len(shown)} lines shown; the rest is in its retained copy" if shown else
-                   f"its first {len(excerpt)} characters shown; the rest is in its retained copy")
-        blocks += ["", f"### {label} ({omitted})"] + ([fence, excerpt.rstrip("\n"), fence] if excerpt else [])
-    if unread:
-        blocks += ["", "Not shown: this packet's excerpt budget is spent; each is in its retained copy above: "
-                   + ", ".join(unread)]
-    return "\n".join(blocks) if len(blocks) > 3 else ""
 
 
 def _result_words_budget() -> int:

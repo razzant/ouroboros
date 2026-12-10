@@ -271,7 +271,7 @@ def _presser(plugin, monkeypatch, api, state):
         update = {"callback_query": {"id": "cb", "data": data, "from": {"id": 4242},
                                      "message": {"message_id": 7, "chat": {"id": 4242}}}}
         assert asyncio.run(plugin._handle_poll_callback(api, Telegram(), update, "4242", plugin._COMMAND_MODE_FULL,
-                                                        "ru", lambda: None)) == "ru"
+                                                        "ru", lambda: None, panels=plugin.telegram_mind.PanelSession())) == "ru"
         return sent
     return press
 
@@ -295,7 +295,8 @@ def _reasons():
             {"_project_admission_restore_hold": {"reason": reason}, **task}))
 
     return [
-        ws.sleep_reason({"tasks": ["t1"], "any_mail": True}, names), ws.sleep_reason({"tasks": ["t2"], "any_mail": True}, names),
+        # A task wait on one named child (its terminal, or any message): a sleep's own named task would also write.
+        *(ws.sleep_reason({"tasks": [tid], "any_mail": True, "task_wait": {"mode": "any_terminal"}}, names) for tid in ("t1", "t2")),
         ws.sleep_reason({"wake_at": _AT}, {}), ws.queued_reason({"task_id": "t1", "lane": "project"}, names),
         ws.queued_reason({"task_id": "t2", "lane": "project"}, names), ws.reason("helpers_running", count=21),
         {**ws.reason("paused_by_owner"), "by": {"actor": "owner", "text": _PRIVATE[0]}},

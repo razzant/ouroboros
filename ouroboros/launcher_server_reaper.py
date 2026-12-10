@@ -1,7 +1,10 @@
 """Launcher process cleanup: startup stray discovery and final recorded-owner teardown.
 
 ``kill_runtime_orphans`` is the close/Panic finalizer for recorded server and
-companions; ``QuitEngineStop`` then ends the owned engine on an explicit Quit only.
+companions; ``QuitEngineStop`` then ends the owned engine on an explicit Quit only;
+``PanicExit`` names the one thread that runs a Panic exit; ``yield_to_panic_exit`` keeps every other end of the
+launcher from running beside it;
+``end_process`` is the terminal exit, decided with the launcher's own Panic acceptance.
 The discovery sweep described below runs only at startup.
 
 A launcher that holds the single-instance pid lock is, by that lock, the only actor entitled to run
@@ -18,11 +21,11 @@ not and is spared with a warning. An environment that cannot be READ is never a 
 
 Server selection deliberately does not require custody: missing server entries are the defect this
 sweep repairs. The caller supplies shared-daemon roots only to spare their descendant branches.
-Enforcement requires a
-byte-exact environment source, so kills happen only on /proc hosts (the field-incident platform);
-elsewhere the sweep says so and does nothing — Windows orphans already die with the launcher's
-kill-on-close Job Object, and the ps -E fallback mixes argv into the environment column, which
-must never authorize a kill.
+Enforcement requires a byte-exact environment source, so kills happen only on /proc hosts (the
+field-incident platform). Elsewhere (macOS, a /proc-less POSIX host) the sweep still lists this user's
+processes once and names every same-install candidate as spared, since the ps -E fallback mixes argv
+into the environment column, which must never authorize a kill; it says nothing when there is none.
+Windows does not sweep: its orphans already die with the launcher's kill-on-close Job Object.
 
 CONTRACT (disclosed residual): the lock-implies-orphan inference assumes PID_FILE and DATA_DIR
 derive from one APP_ROOT, which every packaged install satisfies. An owner who deliberately
@@ -63,20 +66,99 @@ REAP_PASSES = 3
 _SETTLE_SEC = 0.05
 # How long a signalled pid gets to actually die before it is counted a survivor.
 _CONFIRM_DEADLINE_SEC = 1.0
+PANIC_EXIT_WAIT_SEC = 30.0  # another exit's longest wait for the Panic exit that owns the process
 
 
-def kill_runtime_orphans(data_dir, cleanup_recorded_server, *, reason: str, log) -> None:
+def end_process(code: int, local=None) -> None:
+    """The launcher's terminal exit, one decision with its own Panic's acceptance (``local``: the desktop
+    ``Background``, whose ``request_panic`` accepts under ``_terminal``; None headless, where nothing accepts one).
+    A press accepted before it owns the exit: its coordinator requests its stops, then ends the process within its own
+    bounds (``execute_panic_stop``), so this thread waits for that exit and never cuts it. A press after it waits on
+    the lock until the exit: never accepted. The lock is held for that look and the exit only (#5015)."""
+    if local is not None:
+        with local._terminal:
+            if not local.panic.is_set():
+                os._exit(code)
+        while True:
+            time.sleep(PANIC_EXIT_WAIT_SEC)
+    os._exit(code)
+
+
+def yield_to_panic_exit(exiting: threading.Event, local=None) -> None:
+    """What every other end of the launcher asks before its teardown, and again after a stop that waited: once the
+    lifecycle's Panic exit owns the process (``launcher._panic_exit``), this thread only waits for its exit.
+    No cleanup runs beside it, and no return ends its daemon thread early. An exit that never gets there (a disk that
+    hangs) is ended here after ``PANIC_EXIT_WAIT_SEC``, by the same decision (``end_process``, ``local`` as there): a
+    Panic this launcher accepted meanwhile is never cut before its own exit (#5015)."""
+    if exiting.is_set():
+        time.sleep(PANIC_EXIT_WAIT_SEC)
+        end_process(0, local)
+
+
+class PanicExit(threading.Event):
+    """Which one thread runs the launcher's Panic exit (``launcher._panic_exit``); set, every other end yields to it
+    (``yield_to_panic_exit``). ``claim`` is the only way in: the first caller owns it, any other waits for its exit.
+    A stop that reaps an exit 99 leaves that exit to the lifecycle thread, which may still be alive and already out of
+    its loop. So the stop (``owe``) and that thread's last step (``around``) both decide under this one lock, and
+    whichever comes second takes the exit: never both, never neither. Of two stops with that thread gone, ``claim``
+    picks one (#5015)."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._turn = threading.Lock()
+        self._owner: Optional[int] = None
+        self._owed = self._left = False
+
+    def claim(self) -> bool:
+        self.set()
+        with self._turn:
+            self._owner = self._owner or threading.get_ident()
+            return self._owner == threading.get_ident()
+
+    def owe(self) -> bool:
+        """A stop reaped an exit 99: True once the lifecycle thread has left, so the stop's caller takes the exit."""
+        with self._turn:
+            self._owed = True
+            return self._left
+
+    def around(self, loop, take):
+        """The lifecycle thread's target: ``loop``, then its last step, ``take(True)`` for an exit a stop left it."""
+        def run(*args) -> None:
+            try:
+                loop(*args)
+            finally:
+                with self._turn:
+                    self._left, owed = True, self._owed and self._owner is None
+                if owed:
+                    take(True)
+        return run
+
+
+def kill_runtime_orphans(data_dir, cleanup_recorded_server, *, reason: str, log, ports: bool = True,
+                         proven=None) -> None:
     """Final cleanup shared by close/Panic, separate from the startup stray sweep.
 
     Journal the trigger here: stop_agent usually consumed the server row already.
     Main/Host Service listeners die with their server; companion PIDs/ports remain
     the disclosed legacy exception. Boot-time Quit never calls this cleanup.
+    ``ports=False`` (the launcher's close over a Panic input or receipt it cannot read, no
+    evidence of a Panic): the limited close. It stops only what is proven this
+    installation's own: the companions ``proven`` stops (the launcher passes
+    ``stop_proven_companions``: pinned between two proofs by measured identity, never a PID;
+    none without it), and no listener on a recorded port (#5015).
     """
     log.info("Tearing down runtime orphans (%s)", reason)
-    cleanup_recorded_server(reason)
+    try:  # an unreadable record raises exactly when reads under state/ fail: the rest of the cleanup still runs (#5015)
+        cleanup_recorded_server(reason)
+    except Exception:
+        log.error("Recorded server cleanup failed (%s); companions and children are still stopped", reason,
+                  exc_info=True)
     try:
         companions = json.loads((data_dir / "state" / "extension_companions.json").read_text(encoding="utf-8"))
-        if isinstance(companions, dict):
+        if isinstance(companions, dict) and not ports:
+            if proven is not None:
+                proven(data_dir, companions, log)
+        elif isinstance(companions, dict):
             for item in companions.values():
                 if not isinstance(item, dict):
                     continue
@@ -89,8 +171,11 @@ def kill_runtime_orphans(data_dir, cleanup_recorded_server, *, reason: str, log)
                         _pl.kill_process_on_port(int(companion_port))
                     except (TypeError, ValueError, OSError):
                         pass
-    except Exception:
+    except FileNotFoundError:
         pass
+    except Exception:
+        if not ports:
+            log.warning("Recorded companions cannot be read (%s): unconfirmed, none is stopped", reason, exc_info=True)
     for child in __import__("multiprocessing").active_children():
         try:
             _pl.force_kill_pid(child.pid)
@@ -304,10 +389,13 @@ def _runs_our_server(pid: int, server_paths: Set[str]) -> bool:
 
 
 def _is_launcher_managed(pid: int, data_dir_values: Set[str]) -> bool:
-    """Whether ``pid``'s live environment carries BOTH launcher assignments.
+    """Whether ``pid``'s live environment carries BOTH launcher assignments, read byte-exactly.
 
     ABSENT and UNREADABLE are equally not-a-proof: a direct run of this checkout lacks the marker,
-    and an environment that could not be read has answered nothing."""
+    and an environment that could not be read has answered nothing. A host without a byte-exact
+    source proves nothing and reads nothing: whatever its ps fallback answered, it is no proof."""
+    if not _env_proof_available():
+        return False
     if (pid_environment_assignment_state(pid, MANAGED_MARKER_ENV, MANAGED_MARKER_VALUE)
             != ENV_ASSIGNMENT_PRESENT):
         return False
@@ -318,12 +406,13 @@ def _is_launcher_managed(pid: int, data_dir_values: Set[str]) -> bool:
 
 
 def find_same_install_server_pids(
-    repo_dir, data_dir, exclude_pids: "Optional[Iterable[int]]" = None
+    repo_dir, data_dir, exclude_pids: "Optional[Iterable[int]]" = None, candidates: "Optional[dict]" = None,
 ) -> "Tuple[List[int], List[int]]":
     """``(proven, unproven)`` pids running this install's ``server.py``, from live kernel state.
 
     ``proven`` carries all three facts and may be killed; ``unproven`` matches the path only and is
-    reported so a spared process is never invisible."""
+    reported so a spared process is never invisible (on a host without /proc, every match).
+    ``candidates``: this user's processes as a listing the caller has just read, else read here."""
     if _pl.IS_WINDOWS:
         return [], []
     server_paths = _path_forms(repo_dir, "server.py")
@@ -332,7 +421,8 @@ def find_same_install_server_pids(
         # The exact-token proof cannot represent a whitespace path, so nothing
         # could ever be proven; the caller (reap) names this once per sweep.
         return [], []
-    candidates = _candidate_commands()
+    if candidates is None:
+        candidates = _candidate_commands()
     if candidates is None:
         # Enumeration itself failed: nothing was CHECKED, which is different from
         # nothing found. Raising (instead of returning empty) routes a MID-sweep
@@ -426,19 +516,9 @@ def reap_same_install_strays(
 ) -> List[int]:
     """Kill proven same-install strays; return the proven pids still alive after the last pass.
 
-    A non-empty return is the caller's signal that starting another generation would collide."""
+    A non-empty return is the caller's signal that starting another generation would collide. Without
+    /proc nothing is proven (``_is_launcher_managed``): one listing, its candidates named, no signal."""
     if _pl.IS_WINDOWS:
-        return []
-    if not _env_proof_available():
-        # ps -E mixes argv and environment into one column, so a KEY=value argv
-        # token reads as an assignment — argv must never authorize a kill. The
-        # field incident is a /proc platform; elsewhere the sweep is honest
-        # about doing nothing rather than killing on a spoofable proof.
-        log.warning(
-            "Same-install stray sweep is report-only on this host (%s): no byte-exact "
-            "environment source (/proc), and the ps fallback cannot distinguish an argv "
-            "token from a real assignment — no process was killed.", reason,
-        )
         return []
     server_paths = _path_forms(repo_dir, "server.py")
     data_dir_values = _path_forms(data_dir)
@@ -448,7 +528,8 @@ def reap_same_install_strays(
             "exact-token identity proof cannot represent — no process was checked.", reason,
         )
         return []
-    if _candidate_commands() is None:
+    listing = _candidate_commands()  # the first pass's own: each later pass reads again (a fork between passes)
+    if listing is None:
         log.warning(
             "Same-install stray sweep could not enumerate processes (%s) — nothing was checked, "
             "which is not a clean sweep.", reason,
@@ -460,7 +541,8 @@ def reap_same_install_strays(
     survivors: List[int] = []
     try:
         for attempt in range(REAP_PASSES):
-            proven, unproven = find_same_install_server_pids(repo_dir, data_dir, exclude_pids)
+            proven, unproven = find_same_install_server_pids(repo_dir, data_dir, exclude_pids, listing)
+            listing = None
             proven_seen.update(proven)
             # Accumulated across passes: a spared process that first appears on
             # pass 2 or 3 (a fork of an unproven direct run mid-sweep) must be
@@ -483,11 +565,11 @@ def reap_same_install_strays(
         log.warning("Same-install stray sweep aborted mid-work (%s)", reason, exc_info=True)
         survivors = sorted(proven_seen - killed)
     if unproven_seen:
-        log.warning(
-            "Sparing same-install server process(es) with no launcher proof (%s): %s — a "
-            "direct run of this checkout, or an environment that could not be read.",
-            reason, sorted(unproven_seen),
-        )
+        why = ("a direct run of this checkout, or an environment that could not be read" if _env_proof_available()
+               else "this host has no byte-exact environment source (/proc), and its ps fallback cannot tell an "
+               "argv token from a real assignment, so no process is killed here")
+        log.warning("Sparing same-install server process(es) with no launcher proof (%s): %s — %s.", reason,
+                    sorted(unproven_seen), why)
     if killed:
         log.info("Reaped same-install stray server process(es) (%s): %s", reason, sorted(killed))
     return sorted(survivors)

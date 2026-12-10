@@ -14,6 +14,7 @@ import hashlib
 import json
 import logging
 import pathlib
+from types import SimpleNamespace
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from ouroboros.contracts.task_contract import normalize_bool
@@ -153,6 +154,8 @@ def helper_owner_rows_in_system(ctx, messages, system=None, notice=None, parts=N
         task's own words or alone as the fact says. Without the fact, ordinary delivery stays."""
         from ouroboros.llm_messages import local_notice_body, project_local_system_prefix
 
+        if "pieces" in (notice or {}):
+            return paged_matches(composed, rows)
         if (notice or {}).get("message") != 1 or len(rows) < 2 or not all(isinstance(row, dict) for row in rows[:2]):
             return False
         system, opened = rows[:2]
@@ -166,6 +169,27 @@ def helper_owner_rows_in_system(ctx, messages, system=None, notice=None, parts=N
         return (same and system.get("role") == "system" and opened.get("role") == "user"
                 and texts[0].find("\n" + notice["end"], bounds[0] - 1) == bounds[1]  # a reader's end is the host's
                 and (after == "" if notice.get("part") == "alone" else after.startswith("\n\n")))
+
+    def paged_matches(composed, rows):
+        """Whether the sealed rows open with the paged projection of the composed message (``local_request_pages``)
+        its insertion fact ``notice`` names: the same system row, each page's message as the fact places it, and the
+        turn's message opening with the same notice under the same end line before the person's words."""
+        from ouroboros.llm_messages import project_local_system_prefix
+
+        last = notice.get("message")
+        if type(last) is not int or len(rows) <= last or not all(isinstance(row, dict) for row in rows[:last + 1]):
+            return False
+        sent, moved, placed = project_local_system_prefix([composed, {"role": "user", "content": ""}],
+                                                          end=notice["end"], layered=True)
+        if not moved or not placed or placed.get("pieces") != notice["pieces"] or len(sent) != last + 1:
+            return False
+        content, kept = rows[0].get("content"), sent[0]["content"]
+        same = folded_matches(content, kept) if isinstance(content, str) else block_texts(content) == block_texts(kept)
+        texts = [block_texts(row.get("content"))[:1] for row in rows[1:last + 1]]
+        return (same and rows[0].get("role") == "system" and all(len(text) == 1 for text in texts)
+                and all(row.get("role") == "user" for row in rows[1:last + 1])
+                and [text[0] for text in texts[:-1]] == [row["content"] for row in sent[1:last]]
+                and texts[-1][0].startswith(sent[last]["content"]))
 
     plan = getattr(ctx, "context_fit_plan", None)
     core = getattr(plan, "core", None)
@@ -438,11 +462,158 @@ def task_input_pointer(env: Any, task: Dict[str, Any], user_content_json: str) -
                       + json.dumps(source, ensure_ascii=False, sort_keys=True), ensure_ascii=False)
 
 
+# A start view's receipt fact (``rescued_start``): the serving instance's exact count that admitted it whole.
+EXACT_VIEW_KEY = "exact_view_tokens"
+# The fact of a view a refused send walked for its exact input pointer (``exact_input_delivery``): the pointer is the
+# send's, never a rescue its start chose (Astra r13).
+SENT_POINTER_KEY = "input_pointer_at_send"
+
+
+def _send_pointer_start(plan: Any, facts: Any, last: bool) -> bool:
+    """Whether a size-refused send may move this start's unread input behind its exact pointer: its view holds the
+    exact receipt (``EXACT_VIEW_KEY``), before the memory passes; or, ``last`` and after them, it is an ordinary local
+    owner-Nano start (never an own wake's, nor one whose task directly requires the handbook: ``rescued_start``),
+    with no receipt (Astra r35) and with or without a count of its own (pr1q-r2); a pass may still fit it whole (r36a)."""
+    return isinstance(facts, dict) and bool(facts.get(EXACT_VIEW_KEY) if not last else getattr(plan, "provider", "") == "local"
+        and plan.preferred_mode == "nano" and plan.view_kind != "own_wake" and not plan.core.required_book_tokens())
+
+
+def exact_input_delivery(drive_root: Any, task_id: str, plan: Any, mode: str, message: Dict[str, Any], last: bool) -> Any:
+    """Owner-Nano's exact input pointer for a send its size refused (``project_start_input``), while
+    ``message`` still carries the whole input of a start ``_send_pointer_start`` names. A receipt's count admitted the
+    minimum view (``EXACT_VIEW_KEY``) and left out the round's own lines, so no view of the known window holds
+    the whole input beside them (#1527). ``(the pointer as the first user content, the plan whose view the start walks
+    for that pointer)``: the view the start-time rescue sends (``rescued_start``), the room the work leaves going back
+    to memory (BIBLE P1: an outline only where the window needs the room), marked ``SENT_POINTER_KEY``; the plan as it
+    is (the view its count admitted, r12) when even that walk is refused, or fails. ``None`` otherwise, or when the
+    source cannot be retained (``task_input_pointer``)."""
+    from dataclasses import replace
+
+    from ouroboros.context_fit import MinimumViewUnfit, _request_tokens
+    from ouroboros.section_floor import projection_fields
+
+    projection = plan.projection(mode) if drive_root and hasattr(plan, "projection") else None
+    facts = getattr(projection, "memory_facts", None)
+    if (not _send_pointer_start(plan, facts, last) or projection.user_content_json is not None
+            or message.get("content") != json.loads(plan.user_content_json)):
+        return None
+    pointer = task_input_pointer(SimpleNamespace(drive_root=drive_root), {"id": task_id}, plan.user_content_json)
+    if pointer is None:
+        return None
+    try:
+        contents, walked = start_view(plan, pointer)
+    except Exception as error:  # a walk that failed ends no round (Opus r13, N1): the pointer goes out all the same
+        if not isinstance(error, MinimumViewUnfit):
+            log.warning("The send-time pointer's walk failed; the view its count admitted stays", exc_info=True)
+        return json.loads(pointer), plan
+    if walked != mode:
+        return json.loads(pointer), plan
+    system, facts, data = contents[walked]
+    estimated = _request_tokens(system, pointer, supplementary_messages_json=plan.core.supplementary_messages_json,
+                                room_data=data, provider=plan.provider, base_url=plan.route_base_url,
+                                api_surface=getattr(plan, "route_api_surface", ""))
+    view = replace(projection, system_content_json=json.dumps(system, ensure_ascii=False, sort_keys=True),
+                   estimated_tokens=estimated, calibrated_tokens=int(estimated * projection.calibration_ratio),
+                   user_content_json=pointer, room_data=data, **projection_fields(system, {**facts, SENT_POINTER_KEY: True}))
+    return json.loads(pointer), replace(plan, **{f"{mode}_projection": view})
+
+
+def start_view(plan: Any, user_content_json: str) -> Tuple[Any, str]:
+    """``user_content_json`` walked as a fresh start of this plan's one captured frame by the start's own fitter
+    (``context_fit._view_projections``): its core and books, the tool schemas in the shape the start priced (its
+    density, tools and their observed price, ``context_measurement.counterfactual_start_shape``), window record, reply
+    and working reserves, density and owner mode."""
+    from ouroboros import context_fit as cf
+
+    core, record = plan.core, plan.window_record
+    return cf._view_projections(
+        core, {form: cf._governance_blocks(None, core, mode=form) for form in ("max", "low")}, user_content_json,
+        preferred=plan.preferred_mode, window_tokens=record.total_equivalent, known_window=record.usable is not None,
+        output_reserve=plan.output_reserve_tokens, window_record=record, **cf.counterfactual_start_shape(plan),
+        working_reserve_tokens=plan.working_reserve_tokens, provider=plan.provider,
+        nano_base=getattr(plan, "start_nano_base", None), reasoning_effort=getattr(plan, "start_reasoning_effort", ""),
+        base_url=getattr(plan, "route_base_url", ""))
+
+
+def unconsumed_input(messages: List[Dict[str, Any]], plan: Any, usage: Any, slot: Any) -> Optional[int]:
+    """The first user input's index while no response consumed it, else ``None``: only then may the round boundary
+    deliver it by a source (``loop_model_call._project_wake_input``, ``project_start_input``). A response consumed
+    it when a reply read it (``transcript_prefix.note_prefix_answer``, an empty or output-limited one included), the
+    work came back cold (``slot``), or an assistant row follows it beyond the start's own rows
+    (``plan.core.supplementary_messages_json``, never a reply; a review history's applied capsules are host rows)."""
+    from ouroboros.loop_round_limits import COLD_RETURN_ATTR
+    from ouroboros.transcript_prefix import _answer
+
+    index = next((i for i, message in enumerate(messages) if message.get("role") == "user"), None)
+    if index is None:
+        return None
+    core = getattr(plan, "core", None)
+    own = sum(row.get("role") == "assistant" for row in json.loads(getattr(core, "supplementary_messages_json", "[]")))
+    replies = sum(isinstance(row, dict) and row.get("role") == "assistant" for row in messages[index + 1:])
+    return None if _answer(usage)[0] or getattr(slot, COLD_RETURN_ATTR, False) or replies > own else index
+
+
+def exact_start_unread(ctx: Any) -> bool:
+    """Whether ``project_start_input`` may move this round's input: unread, whole, beside a view its start's local
+    exact count admitted (its receipt, ``_send_pointer_start``). The caller refreshes the Runtime section first (r26)."""
+    plan = ctx.context_fit_plan
+    projection = plan.projection(ctx.active_context_mode) if hasattr(plan, "projection") else None
+    if not _send_pointer_start(plan, getattr(projection, "memory_facts", None), last=False):
+        return False  # no receipt (an own wake's start; an ordinary one moves its input last, if at all): no history walk
+    index = unconsumed_input(ctx.messages, plan, ctx.accumulated_usage, ctx.tools._ctx)
+    return (index is not None and projection.user_content_json is None
+            and ctx.messages[index].get("content") == json.loads(plan.user_content_json))
+
+
+def project_start_input(ctx: Any, last: bool = False) -> bool:
+    """Owner-Nano's exact input pointer in place of the whole input a size refusal met, before a response consumed it,
+    beside a view its start admitted or planned without the round's own lines (``_send_pointer_start``), with the view the
+    start walks for that pointer (``exact_input_delivery``, #1527): delivered like a wake's source
+    (``loop_model_call._project_wake_input``), then the passes, its reply following that view
+    (``loop_model_call._recover_context_overflow``); or, ``last``, where this round's own size refusal would end it
+    with nothing sent, for the loop's redial of the same round, its passes open again (``loop.run_llm_loop``). The
+    round's call context ``ctx`` is changed in place."""
+    from ouroboros import loop
+    from ouroboros.loop_model_call import CONTEXT_REFUSAL_ROUND_KEY, _adopt_view_facts, _context_fit_round_id
+    from ouroboros.transcript_prefix import rewrite_view
+    from ouroboros.usage_accounting import invalidate_task_cache_splits
+
+    if last and (ctx.accumulated_usage.get(CONTEXT_REFUSAL_ROUND_KEY) != ctx.round_idx  # as ``renew_after_refusal`` reads it
+                 or ctx.accumulated_usage.get("_pending_transport_outcome")  # no new generation over an unknown outcome
+                 or ctx.context_fit_plan is not ctx.tools._ctx.context_fit_plan):  # the round's own view still acts
+        return False  # the last rescue serves only a round its own size refusal would end with nothing sent
+    if (index := unconsumed_input(ctx.messages, ctx.context_fit_plan, ctx.accumulated_usage, ctx.tools._ctx)) is None:
+        return False  # consumed history, never rewritten
+    root = getattr(ctx, "drive_root", None) or getattr(ctx.tools._ctx, "drive_root", None)
+    delivered = exact_input_delivery(root, getattr(ctx, "task_id", ""), getattr(ctx, "context_fit_plan", None),
+                                     ctx.active_context_mode, ctx.messages[index], last)
+    if delivered is None:
+        return False
+    content, plan = delivered
+    ctx.messages[index] = {"role": "user", "content": content}
+    if plan is not ctx.context_fit_plan:  # the view the start walks for the pointer: its system rows and room data
+        ctx.messages[:] = plan.reproject_transcript(ctx.messages, ctx.active_context_mode)
+        ctx.context_fit_plan = ctx.tools._ctx.context_fit_plan = plan
+        _adopt_view_facts(ctx.tools._ctx, plan, ctx.active_context_mode)
+        rewrite_view(ctx.tools._ctx, ctx.task_id, "input_pointer")  # its cached splits go with the old view
+    else:
+        invalidate_task_cache_splits(ctx.task_id)
+    loop.seal_task_transcript(ctx.messages)
+    ctx.tools._ctx.messages = ctx.messages
+    loop._emit_checkpoint_event(ctx.event_queue, ctx.task_id, ctx.drive_logs, {
+        "checkpoint_kind": "task_input_by_source", "round": ctx.round_idx, "after_overflow": True})
+    if last:  # the same round is dialled again (r38): each of its passes may run once more, on this new view
+        done = loop._context_overflow_retries(ctx.tools._ctx)
+        done.difference_update({key for key in done if key[0] == _context_fit_round_id(ctx)})
+    return True
+
+
 def _wake_forms(wake: Dict[str, Any], *, exact_start: Optional[str] = None) -> List[str]:
     """A wake's bound deliveries in rescue order (``consciousness_wake.bind_wake_observation``): the projection (my
-    human's card answers, any interrupted project work lines and the standing sections whole beside the exact
-    pointer), an older wake's middle step when it bound one, then the bare pointer when bound apart (those lines kept,
-    the sections counted). The choice among them is only ever their actual fit."""
+    human's card answers, every interruption line (``consciousness_observation_views.INTERRUPTION_KINDS``: moved
+    Project work and my human's Main turns) and the standing sections whole beside the exact pointer), an older wake's
+    middle step when it bound one, then the bare pointer when bound apart (those lines kept, the sections counted).
+    The choice among them is only ever their actual fit."""
     keys = ("projection_text", "owner_projection_text", "pointer_text")
     return [text for text in dict.fromkeys([*(wake.get(key) for key in keys), exact_start]) if text]
 
@@ -459,7 +630,7 @@ def wake_deliveries(wake: Dict[str, Any], full: Dict[str, Any], *, exact_start: 
 def wake_input_checkpoint(wake: Dict[str, Any], content: Any, *, round_idx: int, after_overflow: bool) -> Dict[str, Any]:
     """The record of the wake delivery a request carried (``content``; ``None``: the whole observation): its
     ``form`` is ``whole``, ``projection`` (my human's card answers or the standing sections inline) or ``pointer``
-    (the bare pointer: no card answer or standing row inline, only any interrupted project work lines)."""
+    (the bare pointer: no card answer or standing row inline, only any interruption lines)."""
     forms = _wake_forms(wake)
     if content is None:
         form = "whole"
@@ -500,32 +671,36 @@ def wake_projection_inputs(task: Dict[str, Any]) -> List[str]:
 
 
 def wake_interruption_notes(task: Dict[str, Any]) -> List[str]:
-    """What owner-Nano's exact input pointer adds for an own-clock wake whose observation names project work from
-    conversations that ended technically (its composition's count), larger first: those lines from the verified source,
-    then their count, read in the exact input that pointer names. ``[]`` for any other task."""
+    """What owner-Nano's exact input pointer adds for an own-clock wake whose observation names turns that ended
+    technically (``INTERRUPTION_KINDS``, its composition's counts), larger first: those lines from the verified source,
+    each kind under its heading, then their counts, read in the exact input that pointer names. ``[]`` for any other
+    task."""
     from ouroboros.artifacts import read_actor_source_bytes
     from ouroboros.consciousness_authority import is_own_clock_wake
-    from ouroboros.consciousness_observation_views import INTERRUPTED_PROJECT_TURN
+    from ouroboros.consciousness_observation_views import INTERRUPTION_KINDS
     from ouroboros.consciousness_wake import WAKE_OBSERVATION_KEY
 
     metadata = task.get("metadata") if isinstance(task.get("metadata"), dict) else {}
     wake = metadata.get(WAKE_OBSERVATION_KEY)
-    count = (wake.get("composition") or {}).get(INTERRUPTED_PROJECT_TURN) if isinstance(wake, dict) else None
-    if not is_own_clock_wake(metadata) or type(count) is not int or count <= 0:
+    composition = wake.get("composition") if isinstance(wake, dict) else None
+    named = [(kind, f"{heading}, named by this wake's observation", start, count)
+             for kind, heading, start in INTERRUPTION_KINDS
+             if isinstance(composition, dict) and type(count := composition.get(kind)) is int and count > 0]
+    if not is_own_clock_wake(metadata) or not named:
         return []
-    head = "Project work from conversations that ended technically, named by this wake's observation"
     notes = []
     try:
         source = wake["source"]
         data = read_actor_source_bytes(source["canonical_root"], str(source["task_id"]), source)
         # JSON lines: one record per LF (a value may hold any other line separator, e.g. U+2028).
         rows = [json.loads(line.decode("utf-8")) for line in data.split(b"\n") if line]
-        lines = [row["line"] for row in rows if row.get("kind") == INTERRUPTED_PROJECT_TURN]
-        if len(lines) == count:
-            notes.append(f"{head}:\n" + "\n".join(lines))
+        found = [(head, [row["line"] for row in rows if row.get("kind") == kind], count) for kind, head, _, count in named]
+        if all(len(lines) == count for _head, lines, count in found):
+            notes.append("\n\n".join(f"{head}:\n" + "\n".join(lines) for head, lines, _count in found))
     except (KeyError, TypeError, AttributeError, OSError, ValueError):
         pass
-    return [*notes, f"{head}: {count}, each a line starting \"- Interrupted project work \" in the exact input above."]
+    return [*notes, "\n".join(f"{head}: {count}, each a line starting \"{start}\" in the exact input above."
+                              for _kind, head, start, count in named)]
 
 
 def opening_owner_turn(env: Any, core: Any, task: Dict[str, Any]) -> bool:
@@ -556,24 +731,56 @@ def opening_owner_turn(env: Any, core: Any, task: Dict[str, Any]) -> bool:
 
 
 def rescued_start(env: Any, task: Dict[str, Any], user_content_json: str, unfit: Any, preferred: str,
-                  fit: Callable[[str], Tuple[Any, str]]) -> Tuple[Any, str, Dict[str, str]]:
+                  fit: Callable[..., Tuple[Any, str]], local: Any = None) -> Tuple[Any, str, Dict[str, str]]:
     """The start a physical refusal of the whole input leaves: ``(contents, mode, {mode: delivered input JSON})``.
 
     Physical rescue only (owner 2026-10-13, #1527): an exact source replaces the whole input only when no view of the
     known window holds it; a room-only shortfall, the directly required handbook, an unusable source or an unfit
-    rescue names the start (7A). An own-clock wake's bound deliveries come first, in every mode: its projection, then,
-    after that too proves physically unfit, its bare pointer (``wake_projection_inputs``); owner-Nano's exact input
-    pointer stays the last rescue (``task_input_pointer``), with a wake's interruption lines, else their count
-    (``wake_interruption_notes``), where the window holds them, alone where it holds nothing more.
+    rescue names the start (7A). On a local route (``local``: the start's request forms and usable input) the owner-Nano
+    minimum view the estimate refused is first counted once by the serving instance, drawn with its memory even where
+    the estimate found the frame alone over the window (identity or the knowledge index dense beside a cold witness),
+    and, when that exact count fits, sent with the whole input (owner 15.11, 28.11: the minimum Nano view is priced by
+    an exact count on this computer); its receipt keeps the count (``EXACT_VIEW_KEY``), and a send its size then
+    refuses delivers the exact input pointer before the passes (``exact_input_delivery``). An own-clock wake's start is
+    never counted (owner 02.12: a wake keeps #4662's own deliveries): its bound deliveries come first, in every mode:
+    its projection, then, after that too proves physically unfit, its bare pointer (``wake_projection_inputs``);
+    owner-Nano's exact input pointer stays the last rescue (``task_input_pointer``), with a wake's interruption lines,
+    else their count (``wake_interruption_notes``), where the window holds them, alone where it holds nothing more.
+    Each rescue walks the start again by design, a pass of its own (``context_timing.another_pass``).
     """
+    from ouroboros.consciousness_authority import is_own_clock_wake
     from ouroboros.context_fit import MinimumViewUnfit
+    from ouroboros.context_timing import another_pass
+
+    def again(text: str, **options: Any) -> Tuple[Any, str]:
+        with another_pass():  # a repeat by design, not work done again (``context_health`` names only the latter)
+            return fit(text, **options)
 
     if not unfit.physical or unfit.required_book_tokens:
         raise unfit
+    if local and preferred == "nano" and not is_own_clock_wake(task.get("metadata")):
+        from ouroboros.context_fit import _request_rows
+        from ouroboros.context_measurement import exact_view_fits, messages_carry_native_images
+
+        (forms, usable), walked = local, []
+        supplementary = forms.core.supplementary_messages_json
+
+        def view():  # the minimum view the estimate refused, as its send carries it: walked once a count can open
+            contents, mode = again(user_content_json, refuse_by_estimate=False)
+            walked.append((contents, mode))
+            system, _facts, data = contents[mode]
+            return _request_rows(system, user_content_json, supplementary, room_data=data)
+
+        # Its images ride the input (a server counts their placeholders): such a view is never walked to be counted.
+        if (not messages_carry_native_images(_request_rows([], user_content_json, supplementary))
+                and exact_view_fits(view, forms.schemas("nano"), usable, forms)):
+            (contents, mode), counted = walked[-1], forms.exact_view[1]
+            system, facts, data = contents[mode]
+            return {**contents, mode: (system, {**facts, EXACT_VIEW_KEY: counted}, data)}, mode, {}
     refused = None
     for wake in wake_projection_inputs(task):
         try:
-            contents, mode = fit(wake)
+            contents, mode = again(wake)
         except MinimumViewUnfit as exc:
             refused = exc
             continue
@@ -589,11 +796,11 @@ def rescued_start(env: Any, task: Dict[str, Any], user_content_json: str, unfit:
     for note in wake_interruption_notes(task):
         noted = json.dumps(json.loads(pointer) + "\n\n" + note, ensure_ascii=False)
         try:
-            contents, mode = fit(noted)
+            contents, mode = again(noted)
         except MinimumViewUnfit:
             continue
         return contents, mode, {"nano": noted}
-    contents, mode = fit(pointer)
+    contents, mode = again(pointer)
     return contents, mode, {"nano": pointer}
 
 

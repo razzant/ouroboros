@@ -42,7 +42,7 @@ test('the owner names stand with their notes; stored values never change', () =>
     // The Safety scale is named by what is read before it runs (owner, 11 Nov 2026); stored off / light / full.
     assert.deepEqual(SAFETY_LEVELS.map((level) => [level.value, level.label]), [['off', 'Off'], ['light', 'Outgoing'], ['full', '+ Commands']]);
     assert.equal(SAFETY_LEVELS[1].note, 'Messages, posts, skills, connectors and starting work are read first.');
-    assert.equal(SAFETY_LEVELS[2].note, 'Also checks selected commands and inline scripts. It does not open the files they run (including tests) or check ordinary file edits.');
+    assert.equal(SAFETY_LEVELS[2].note, 'Also checks selected commands and edits, including some hooks, skill files and agent instructions. Routine reads, test runs and ordinary edits in your workspace or home usually need no model check. It does not inspect files a command loads or restrict program access.');
 });
 
 test('absent money is the dash; a known zero and a known amount are said; durations need both ends', () => {

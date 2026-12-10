@@ -50,6 +50,10 @@ ZAI_DEFAULT_PLAN = "payg"
 # An OpenAI connection's API (``api_surface``): its wire profile name per choice. A never-chosen one is
 # Chat Completions, the API every saved and environment-only connection ran (``openai_api_surface``).
 OPENAI_API_SURFACES: dict[str, str] = {"chat_completions": "chat.completions", "responses": "responses"}
+# How long a connection may ask Ollama to keep its model loaded after a reply (``ollama_keep_alive``), as the native
+# chat's ``keep_alive`` takes a duration: docs-only (``KeepAlive`` in Ollama's api/types.go, v0.40.19, read
+# 2026-12-07). A longer time holds the model's memory, so it is the owner's choice and nothing is sent without one.
+OLLAMA_KEEP_ALIVE: tuple[str, ...] = ("15m", "30m")
 
 
 def resolve_zai_base_url(plan: str = "") -> str:
@@ -119,6 +123,24 @@ def normalize_minimax_reasoning_effort(model: str, value: str) -> str:
     return MINIMAX_FLASH_EFFORT_ALIASES.get(value, value) if model == MINIMAX_FLASH_MODEL else value
 
 
+# OpenRouter's public gateway validates ``reasoning.effort`` against a fixed enum
+# (none | minimal | low | medium | high | xhigh | max — read 2026-12-08 at
+# https://openrouter.ai/docs/guides/best-practices/reasoning-tokens; live HTTP 400
+# ``Invalid input: expected "xhigh" | "high" | "medium" | "low" | "minimal" | "none" | "max"``
+# observed on public openrouter.ai, including named public keys). Scoped strictly to the
+# public OpenRouter API (``is_public_openrouter_api(base_url)``), never custom/private
+# proxies. Recheck if OpenRouter adds ``ultra`` to its gateway enum: without this map
+# every first send with ``ultra`` fails with HTTP 400 per wire shape; a stale map rewrites
+# ``ultra`` to ``max`` after the gateway starts accepting ``ultra``.
+OPENROUTER_REASONING_EFFORT_ALIASES = {"ultra": "max"}
+
+
+def normalize_openrouter_reasoning_effort(value: str) -> str:
+    """Project one canonical effort tier onto public OpenRouter's gateway wire enum."""
+    normalized = str(value or "").strip().lower()
+    return OPENROUTER_REASONING_EFFORT_ALIASES.get(normalized, normalized)
+
+
 # Direct Anthropic models whose Messages API refuses thinking={"type": "disabled"} and names another off
 # state. Sonnet 5.5 400s on "disabled"; "between_tools" turns off up-front thinking, and its progress notes
 # between tool calls return as signed thinking blocks (read 2026-11-16 at
@@ -170,7 +192,8 @@ PROVIDER_KINDS: dict[str, KindSpec] = {
     # An empty key is a keyless endpoint; the endpoint itself is what configures it.
     "openai-compatible": KindSpec("OpenAI-compatible endpoint", (
         ("api_key", "OPENAI_COMPATIBLE_API_KEY", True), ("base_url", "OPENAI_COMPATIBLE_BASE_URL", False),
-        ("continue_unconfirmed", "OPENAI_COMPATIBLE_CONTINUE_UNCONFIRMED", False)), ready=(("base_url",),)),
+        ("continue_unconfirmed", "OPENAI_COMPATIBLE_CONTINUE_UNCONFIRMED", False),
+        ("ollama_keep_alive", "OPENAI_COMPATIBLE_OLLAMA_KEEP_ALIVE", False)), ready=(("base_url",),)),
 }
 # The extra connections, one JSON list (secrets masked by row identity, never exported to env).
 CONNECTIONS_KEY = "OUROBOROS_CONNECTIONS"
@@ -810,8 +833,20 @@ def direct_only_kinds(settings: Mapping[str, Any] | None = None, *, kinds: set[s
 
 
 def exclusive_direct_kind(settings: Mapping[str, Any] | None = None) -> str:
-    """The one direct-only kind, else ''; any legacy base URL keeps the router-style defaults it always kept."""
-    direct = () if legacy_openai_base(settings) else direct_only_kinds(settings)
+    """The one direct-only kind, else ''; any legacy base URL keeps the router-style defaults it always kept.
+
+    A QwenCloud key (a named compatible row with ``profile: qwencloud``, ``ouroboros.qwencloud``) never counts here:
+    adding one beside a direct provider, and choosing it for a role, leaves that provider's proposals for the other
+    roles as they were. Every other compatible key counts as it always did."""
+    if legacy_openai_base(settings):
+        return ""
+    from ouroboros.provider_connections import configured_connections, find_row, settings_view
+    from ouroboros.qwencloud import is_qwencloud_row
+
+    _read, rows = settings_view(settings)
+    kinds = {kind for kind, name in configured_connections(settings)
+             if not (name and is_qwencloud_row(find_row(rows, kind, name)))}
+    direct = direct_only_kinds(settings, kinds=kinds)
     return direct[0] if len(direct) == 1 else ""
 
 
@@ -894,7 +929,8 @@ def capability_base_url(model: str, settings: Mapping[str, Any] | None = None, *
 
 _KIND_CHOICES = {("minimax", "region"): (MINIMAX_REGION_ENDPOINTS, "global_en or cn_zh"),
                  ("zai", "plan"): (ZAI_PLAN_ENDPOINTS, "payg or coding"),
-                 ("openai", "api_surface"): (OPENAI_API_SURFACES, "chat_completions or responses")}
+                 ("openai", "api_surface"): (OPENAI_API_SURFACES, "chat_completions or responses"),
+                 ("openai-compatible", "ollama_keep_alive"): (OLLAMA_KEEP_ALIVE, "15m or 30m")}
 
 
 def openai_api_surface(value: Any) -> str:
@@ -906,8 +942,15 @@ def openai_api_surface(value: Any) -> str:
     return text
 
 
+def ollama_keep_alive(value: Any) -> str:
+    """A connection's stored choice as the ``keep_alive`` its native Ollama chats carry; '' for none and for a word that
+    is no choice: nothing is sent, and the server's own setting decides."""
+    text = str(value or "").strip().lower()
+    return text if text in OLLAMA_KEEP_ALIVE else ""
+
+
 def choice_error(kind: str, field: str, value: Any) -> str:
-    """Why ``value`` is not one of a kind field's closed choices (MiniMax region, Z.ai plan, OpenAI API), or ''."""
+    """Why ``value`` is not one of a kind field's closed choices (``_KIND_CHOICES``), or ''."""
     choices = _KIND_CHOICES.get((kind, field))
     text = str(value or "").strip().lower()
     return f"must be {choices[1]}" if choices and text and text not in choices[0] else ""

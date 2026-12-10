@@ -190,6 +190,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/installation_stop.py" = "D08"
 "ouroboros/external_runs.py" = "D01"
 "ouroboros/working_checkpoint.py" = "D01"
+"ouroboros/working_checkpoint_encoding.py" = "D01"
 "ouroboros/owner_pause.py" = "D01"
 "ouroboros/plan_intention_ledger.py" = "D06"
 "ouroboros/plan_record.py" = "D06"
@@ -253,12 +254,15 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/remote_fact_mirror.py" = "D07"  # a remote run's fact files: one return allowance per read, snapshots the run readers open
 "ouroboros/remote_stops.py" = "D07"  # Emergency Stop's owed remote stops, unknown starts and the re-adoption gate
 "ouroboros/remote_workspace.py" = "D07"  # what crosses to a remote engine's host for one run, and what comes back
+"ouroboros/remote_directory.py" = "D07"  # an evidence-only folder copy staged on a remote host as plain files
+"ouroboros/remote_retirement.py" = "D07"  # a remote run's host folders: held while owed, retired once disposed
 "ouroboros/remote_returns.py" = "D07"  # ignored outputs and large evidence coming home before a host copy may go
 "ouroboros/remote_collector.py" = "D07"  # the host-side plan for listing and collecting a staged copy
 "ouroboros/remote_deadline.py" = "D07"  # a remote session's engine-held deadline (run-deadline/1) and its renewal
 "ouroboros/remote_identity.py" = "D07"  # which installation started remote work
 "ouroboros/remote_ssh.py" = "D07"  # the one OpenSSH session a remote tunnel holds and the principal it proves
 "ouroboros/claudexor_exit_facts.py" = "D07"
+"ouroboros/claudexor_served_runtime.py" = "D07"  # the release that served this engine data; the cold start it selects
 "ouroboros/claudexor_runtime.py" = "D07"
 "ouroboros/claudexor_runtime_retention.py" = "D07"
 "ouroboros/claudexor_node_seed.py" = "D07"  # the daemon's kept copy of the bundled Node
@@ -318,6 +322,8 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/knowledge_versions.py" = "D15"  # one note's history read from its shelf journal: versions, outline, listing, changes since
 "ouroboros/return_facts.py" = "D15"  # facts at my human's word: what happened since that focus last heard my human
 "ouroboros/held_notes.py" = "D15"  # captured global note heads selected by exact, recorded claims
+"ouroboros/held_note_relay.py" = "D15"  # a running work hears its held heads' changes and its linked sources' new rows
+"ouroboros/held_note_sources.py" = "D15"  # which linked conversation a work hears, the rows it owes, how they print
 "ouroboros/knowledge_rows.py" = "D15"  # how a history row stores a version's text (by change against a hash-named base, or whole) and its one verified reader
 "ouroboros/text_change.py" = "D15"  # the exact two-way change between two note versions (pure)
 "ouroboros/memory_publication.py" = "D15"
@@ -331,6 +337,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/context_budget.py" = "D03"
 "ouroboros/context_compaction.py" = "D03"
 "ouroboros/arrival_notes.py" = "D03"  # the working-view notes in view, named when the owner's words or press arrive
+"ouroboros/context_review_menu.py" = "D03"
 "ouroboros/context_source_view.py" = "D03"
 "ouroboros/context_fit.py" = "D03"
 "ouroboros/context_start_bound.py" = "D03"  # the lower bound of a start, refused before the memory capture
@@ -463,6 +470,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/gateway/agent_note.py" = "D11"  # the command door's agent-note variant: a program's words, never the owner's
 "ouroboros/gateway/update_progress.py" = "D11"
 "ouroboros/gateway/cost_breakdown.py" = "D11"
+"ouroboros/gateway/route_preferences_api.py" = "D11"
 "ouroboros/gateway/cost_period.py" = "D11"
 "ouroboros/gateway/extensions.py" = "D11"
 "ouroboros/gateway/widgets.py" = "D11"
@@ -573,6 +581,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/launcher_bootstrap.py" = "D18"
 "ouroboros/launcher_onboarding.py" = "D12"
 "ouroboros/launcher_server_reaper.py" = "D18"
+"ouroboros/launcher_startup_failure.py" = "D18"
 "ouroboros/runtime_venv.py" = "D18"
 "ouroboros/llm.py" = "D02"
 "ouroboros/llm_anthropic.py" = "D02"
@@ -591,23 +600,31 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/llm_pricing.py" = "D02"
 "ouroboros/llm_substitution.py" = "D02"
 "ouroboros/llm_routing.py" = "D02"
+"ouroboros/openrouter_routing.py" = "D02"
+"ouroboros/openrouter_serving_fit.py" = "D02"
+"ouroboros/serving_preferences.py" = "D02"
 "ouroboros/llm_observability.py" = "D02"
 "ouroboros/llm_probe.py" = "D02"
 "ouroboros/llm_stream.py" = "D02"
 "ouroboros/local_model.py" = "D02"
+"ouroboros/local_model_checkpoints.py" = "D02"
 "ouroboros/local_model_launch.py" = "D02"
 "ouroboros/local_model_probe.py" = "D02"
 "ouroboros/local_model_server.py" = "D02"
 "ouroboros/local_reply_grammar.py" = "D02"
 "ouroboros/local_model_autostart.py" = "D02"
+"ouroboros/local_request_pages.py" = "D02"
 "ouroboros/local_role_order.py" = "D02"
 "ouroboros/loop.py" = "D01"
 "ouroboros/loop_budget.py" = "D01"
 "ouroboros/loop_delivery.py" = "D01"
 "ouroboros/delivery_seal.py" = "D01"
 "ouroboros/delivery_facts.py" = "D01"
+"ouroboros/mermaid_repair.py" = "D01"  # one model repair of a rejected diagram before an answer is first shown
+"ouroboros/mermaid_check.py" = "D01"  # the chat's own Mermaid parser run on the server (mermaid_env/)
 "ouroboros/loop_forced_finalization.py" = "D01"
 "ouroboros/loop_messages.py" = "D01"
+"ouroboros/main_room_state.py" = "D01"  # live Main-room state facts for non-owner-Main roots in round facts
 "ouroboros/loop_model_call.py" = "D01"
 "ouroboros/loop_routes.py" = "D01"
 "ouroboros/loop_output_exhaustion.py" = "D01"
@@ -663,7 +680,13 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/finalization_timing.py" = "D16"
 "ouroboros/process_logging.py" = "D16"
 "ouroboros/source_retention.py" = "D16"
+"ouroboros/evidence_index_retry.py" = "D16"
+"ouroboros/evidence_pack_publication.py" = "D16"
 "ouroboros/evidence_packs.py" = "D16"
+"ouroboros/task_source_store.py" = "D16"
+"ouroboros/task_source_views.py" = "D16"
+"ouroboros/task_source_export.py" = "D16"
+"ouroboros/evidence_part_cache.py" = "D16"
 "ouroboros/evidence_xz.py" = "D16"
 "ouroboros/evidence_packer.py" = "D16"
 "ouroboros/unpack_evidence.py" = "D16"  # the standalone restore script written beside the packs
@@ -672,6 +695,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/openai_chat_dispatch.py" = "D02"
 "ouroboros/openai_responses.py" = "D02"
 "ouroboros/opencode_go.py" = "D02"
+"ouroboros/qwencloud.py" = "D02"  # QwenCloud pay-as-you-go profile of a named compatible key (#5018)
 "ouroboros/openai_responses_custody.py" = "D02"
 "ouroboros/openrouter_attribution.py" = "D02"
 "ouroboros/outcome_receipt_store.py" = "D01"
@@ -704,6 +728,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/post_task_synthesis.py" = "D01"
 "ouroboros/post_task_evolution.py" = "D15"
 "ouroboros/preflight_node.py" = "D06"
+"ouroboros/preflight_packages.py" = "D06"  # the gate's data-only copy of a packaged interpreter's managed packages
 "ouroboros/preflight_probe.py" = "D06"  # the gate's plugin in the candidate run and the admission beside it
 "ouroboros/preflight_inventory.py" = "D06"  # a gate run's expected/executed test ids; compact durable records
 "ouroboros/preflight_case_facts.py" = "D06"  # side-effect-free facts about a pytest case, shared with CI
@@ -769,6 +794,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/promotion_source.py" = "D08"
 "ouroboros/protected_artifacts.py" = "D04"
 "ouroboros/provider_connections.py" = "D02"
+"ouroboros/route_health.py" = "D02"
 "ouroboros/provider_models.py" = "D02"
 "ouroboros/process_interpreters.py" = "D05"  # F6 sync: upstream retired python_interpreter.py into this two-family (python/node) resolver
 "ouroboros/repo_remotes.py" = "D10"
@@ -804,6 +830,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/review_ledger.py" = "D06"
 "ouroboros/review_native_episode.py" = "D06"
 "ouroboros/review_native_images.py" = "D06"
+"ouroboros/review_frames.py" = "D06"
 "ouroboros/review_owner_custody.py" = "D06"
 "ouroboros/review_pool_migration.py" = "D06"
 "ouroboros/review_pool_receipts.py" = "D06"
@@ -820,6 +847,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/review_state.py" = "D06"
 "ouroboros/review_words.py" = "D06"
 "ouroboros/result_material.py" = "D06"  # what a task produced for its result review, with exact retained copies
+"ouroboros/result_excerpts.py" = "D06"  # a packet seat's excerpts of those copies; a non-text or unread copy's own line
 "ouroboros/review_history.py" = "D06"
 "ouroboros/review_history_brief.py" = "D06"  # the prior-rounds section every review brief carries
 "ouroboros/review_history_view.py" = "D03"
@@ -838,11 +866,11 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/safety.py" = "D13"
 "ouroboros/safety_config.py" = "D12"
 "ouroboros/safety_evidence.py" = "D13"
+"ouroboros/safety_gates.py" = "D13"
 "ouroboros/safety_records.py" = "D13"
 "ouroboros/schedule_contract.py" = "D08"
 "ouroboros/secret_masking.py" = "D12"
 "ouroboros/credential_shapes.py" = "D13"
-"ouroboros/semantic_dedup.py" = "D15"
 "ouroboros/server_auth.py" = "D11"
 "ouroboros/browser_boundary.py" = "D11"
 "ouroboros/server_control.py" = "D09"
@@ -890,6 +918,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/skill_source_catalog.py" = "D14"
 "ouroboros/skill_source_git.py" = "D14"
 "ouroboros/skill_source_install.py" = "D14"
+"ouroboros/skill_source_search.py" = "D14"
 "ouroboros/skill_sources.py" = "D14"
 "ouroboros/skill_starter.py" = "D14"
 "ouroboros/onboarding_connections.py" = "D14"  # a built-in skill's setup card: its check, its keys at Finish, its one post
@@ -914,14 +943,18 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/review_thread_retention.py" = "D07"  # a finished reviewer thread: export kept here, then engine retirement
 "ouroboros/delegate_result_taken.py" = "D07"  # a held delegated Git result: the engine told `taken` once its tree ends
 "ouroboros/historical_retirement.py" = "D07"  # one walk: old reviewer threads archived/released, minted registrations retired
-"ouroboros/copy_capture_proof.py" = "D07"  # may a finished plain copy go: unique work proven in its saved patch
+"ouroboros/workspace_residual.py" = "D07"  # finished copy/seat auto-capture into sources.sqlite, then release with its Git-ignored content
+"ouroboros/workspace_residual_git.py" = "D07"  # host-isolated residual/seat Git inspection, patch verification, bundle capture
+"ouroboros/workspace_residual_seat.py" = "D07"  # review-seat release verification, remote/ordinary checks, and auto-capture
 "ouroboros/workspace_copies.py" = "D07"
 "ouroboros/body_candidate.py" = "D07"  # own-body authoring candidate: one more kind of task-owned isolated copy
 "ouroboros/body_adoption.py" = "D10"  # restart-bound adoption of one exact candidate commit (authorize/arm/finalize)
 "ouroboros/body_switch.py" = "D10"  # the captured stdlib helper that moves an armed adoption into the checkout
 "ouroboros/delegate_directory.py" = "D07"
+"ouroboros/delegate_folder_results.py" = "D07"  # an investigation's folder results: gaps, debts, task files
 "ouroboros/subagents.py" = "D07"
 "ouroboros/subagent_route_health.py" = "D07"
+"ouroboros/route_inspection.py" = "D07"
 "ouroboros/subagent_inspection.py" = "D07"
 "ouroboros/claudexor_observations.py" = "D07"
 "ouroboros/engine_facts.py" = "D07"
@@ -985,6 +1018,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/tools/compact_context.py" = "D03"
 "ouroboros/tools/control.py" = "D08"
 "ouroboros/tools/control_maintenance.py" = "D08"
+"ouroboros/tools/control_route_options.py" = "D07"
 "ouroboros/tools/control_scheduling.py" = "D07"
 "ouroboros/tools/control_subagent_spec.py" = "D07"
 "ouroboros/tools/control_task_results.py" = "D07"
@@ -1098,6 +1132,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/tools/shell_outputs.py" = "D05"
 "ouroboros/tools/shell_process.py" = "D05"
 "ouroboros/tools/skill_exec.py" = "D14"
+"ouroboros/tools/skill_owner_actions.py" = "D14"
 "ouroboros/tools/skill_preflight.py" = "D14"
 "ouroboros/tools/skill_publish.py" = "D14"
 "ouroboros/tools/skill_source_tools.py" = "D14"
@@ -1294,7 +1329,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/routing_wait.py" = "D17"
 "ouroboros/tools/owner_delivery.py" = "D05"
 "ouroboros/tools/patch_verdict.py" = "D07"
-"ouroboros/tools/patch_staging.py" = "D07"
+"ouroboros/tools/patch_staging.py" = "D17"  # a work target's Git index read, staged and restored for patch integration (D07) and commit staging (D10)
 "ouroboros/tools/process_facts.py" = "D04"
 "supervisor/telemetry_events.py" = "D08"
 
@@ -1530,8 +1565,12 @@ lazy_only = [
   "D01->D08",
   "D01->D10",
   "D01->D11",
+  "D02->D04",
   "D02->D05",
+  "D02->D08",
   "D02->D11",
+  "D02->D13",
+  "D02->D14",
   "D02->D17",
   "D03->D05",
   "D03->D06",
@@ -1590,6 +1629,7 @@ lazy_only = [
   "D09->D15",
   "D09->D20",
   "D10->D01",
+  "D10->D03",
   "D10->D07",
   "D10->D09",
   "D10->D11",
@@ -1610,8 +1650,10 @@ lazy_only = [
   "D13->D07",
   "D13->D08",
   "D13->D09",
+  "D13->D11",
   "D13->D14",
   "D13->D16",
+  "D13->D19",
   "D14->D01",
   "D14->D07",
   "D14->D08",
@@ -1634,6 +1676,7 @@ lazy_only = [
   "D16->D08",
   "D16->D09",
   "D16->D11",
+  "D16->D14",
   "D16->D15",
   "D17->D02",
   "D17->D03",

@@ -180,7 +180,7 @@ def test_real_http_packed_source_preserves_placement_index_authority(tmp_path):
     data = tmp_path / "data"
     raw = b'{"complete":"packed checkpoint"}'
     ref = artifacts.store_actor_source_bytes(data, TASK, category="context_checkpoints", source_id="checkpoint",
-                                             data=raw, extension="json")
+                                             data=raw, extension="json", loose=True)
     write_task_result(data, TASK, "completed", completion_observations={"source_ref": ref})
     loose = artifacts.task_artifact_dir_path(data, TASK) / ref["path"]
     pack, sidecar = evidence_packs.write_pack(data, TASK, 1, [{"sha256": ref["sha256"], "size": len(raw),
@@ -191,6 +191,7 @@ def test_real_http_packed_source_preserves_placement_index_authority(tmp_path):
         response = client.get(_url(Path(ref["path"]).name), params={"source": ref["path"]})
         assert (response.status_code, response.content) == (200, raw)
         assert not index.exists()  # the task's own sidecar answered; the shared index is the packer's to build
+        evidence_packs.ensure_index(data)  # the pass's one rebuild, before its writer (``index_upsert``)
         evidence_packs.index_upsert(data, pack, sidecar)  # as the packer does before it unlinks a loose handle
         # A warm placement remains usable if its sidecar is damaged.
         (index.parent / evidence_packs.sidecar_name(TASK, 1)).write_text("{")

@@ -10,19 +10,23 @@ a text call when the whole interval from the row's dispatch to this settlement (
 taken after the answer arrived, so never shorter than the call) lies in the entry's
 published off-peak windows; a search answered HTTP 200 with results, one request.
 Anything else, including incomplete usage, stays unknown; provider cash wins.
+
+It also names the failures that settle with no usage: the exact free OpenRouter rejections, and a send the
+host cut to give a local engine to a turn the owner awaits (``yielded_settlement``).
 """
 
 from __future__ import annotations
 
 import copy
 import json
+import pathlib
 from collections.abc import Mapping
 from datetime import datetime, timezone
 from typing import Any, Dict, Optional, Tuple
 
 from ouroboros._usage_response import (
     _reported_token_count, cache_write_split, cache_write_total, chat_usage_receipt, nontext_counts, observed_processing_mode,
-    processing_receipt, provider_cost_value, provider_token_counts, text_token_counts,
+    physical_timing_fields, processing_receipt, provider_cost_value, provider_failure_payload, provider_token_counts, text_token_counts,
 )
 
 
@@ -188,6 +192,78 @@ def attempt_money_fact(drive_root: Any, attempt_id: Any) -> Dict[str, Any]:
             **{key: row.get(key) for key in counts}}
 
 
+def _provider_rejection(exc: BaseException, phrase: str, code: int) -> bool:
+    """Match one existing OpenRouter rejection signature."""
+    text = str(exc or "").lower()
+    if phrase not in text:
+        return False
+    status = getattr(exc, "status_code", None)
+    try:
+        status = int(status) if status is not None else None
+    except (TypeError, ValueError):
+        status = None
+    return status == code or f"error code: {code}" in text or f'"code": {code}' in text or f"'code': {code}" in text
+
+
+def _is_pre_routing_rejection(exc: BaseException, *, payload: Any = None) -> bool:
+    """True for free OpenRouter router-side 404 rejections (zero upstream attempts)."""
+    status = getattr(exc, "status_code", None) or getattr(getattr(exc, "response", None), "status_code", None)
+    try:
+        status = int(status) if status is not None else None
+    except (TypeError, ValueError):
+        status = None
+    body = payload if isinstance(payload, Mapping) else provider_failure_payload(exc)
+    if status is None and isinstance(body, Mapping) and isinstance(body.get("error"), Mapping):
+        raw_code = body["error"].get("code")
+        status = raw_code if isinstance(raw_code, int) else None
+    if status != 404 and not _provider_rejection(exc, "no endpoints found", 404):
+        return False
+    err_meta = (body.get("error") or {}).get("metadata") if isinstance(body, Mapping) and isinstance(body.get("error"), Mapping) else None
+    if isinstance(err_meta, Mapping) and err_meta.get("provider_name"):
+        return False  # upstream provider answered 404, not OpenRouter's router
+    or_meta = body.get("openrouter_metadata") if isinstance(body, Mapping) else None
+    if isinstance(or_meta, Mapping):
+        attempts = or_meta.get("attempts")
+        if (isinstance(attempts, list) and len(attempts) > 0) or or_meta.get("attempt"):
+            return False
+        if attempts == [] or "ineligibility_reasons" in or_meta:
+            return True
+    return _provider_rejection(exc, "no endpoints found", 404) or _provider_rejection(exc, "no endpoints available", 404)
+
+
+def _is_tos_rejection(exc: BaseException) -> bool:
+    """True for the exact free OpenRouter ToS-policy 403 signature."""
+    return _provider_rejection(exc, "prohibited due to a violation of provider terms of service", 403)
+
+
+def yielded_settlement(reservation, exc) -> Dict[str, Any]:
+    """The settled fields of an attempt whose send the host cut to give a local engine to a turn the owner awaits
+    (``transport_custody.YieldedToOwnerTurn``): a known end with no answer and no usage, its request sent again. The
+    built-in model costs nothing; another server's price stays unknown (it may meter what it computed)."""
+    from ouroboros.transport_custody import YieldedToOwnerTurn
+
+    local = str(reservation.provider or "").strip().lower() == "local"
+    return dict(cost_usd=0.0 if local else None, cost_final=local, settle_reason=YieldedToOwnerTurn.code,
+                **physical_timing_fields(exc, reservation.attempt_id))
+
+
+def log_yielded(reservation, exc, request=None) -> None:
+    """The ``llm_call_yielded`` row of ``logs/events.jsonl`` for such an attempt, after its settlement; best effort:
+    the ledger row is the record. ``cut_error``: the type of the error the cut connection raised."""
+    from ouroboros.transport_custody import YieldedToOwnerTurn
+    from ouroboros.utils import append_jsonl, utc_now_iso
+
+    try:
+        append_jsonl(pathlib.Path(reservation.drive_root) / "logs" / "events.jsonl", {
+            "ts": utc_now_iso(), "type": "llm_call_yielded", "task_id": getattr(reservation.scope, "task_id", "") or "",
+            "round_id": getattr(getattr(request, "physical_context", None), "round_id", "") or "",
+            "physical_attempt_id": reservation.attempt_id, "model": reservation.model, "provider": reservation.provider,
+            "reason": YieldedToOwnerTurn.code, "cut_error": getattr(exc, "cut_error", ""),
+            **physical_timing_fields(exc, reservation.attempt_id)})
+    except Exception:
+        pass
+
+
 def frame_estimate_ttl(reservation, request, exc) -> Optional[str]:
     """An OpenRouter failure frame may use its own measured send's tier for an estimate. Empty means unbound."""
     if reservation.provider != "openrouter":
@@ -213,6 +289,12 @@ def settlement_fields(reservation, usage, cost_usd, cost_final, *, estimate_cost
                       estimate_cache_ttl: Optional[str] = None, token_source: Any = None) -> Dict[str, Any]:
     """Normalize reported usage before the monetary transaction; no live pricing I/O."""
     normalized = dict(usage or {})
+    # Only this attempt's own host measurement (its reply or raised send) is timing; a usage dict's is no evidence.
+    # Without a carrier there is nothing to bind, so the reservation's id is never read (as for a token witness).
+    normalized.pop("duration_ms", None)
+    normalized.pop("ttft_ms", None)
+    if token_source is not None:
+        normalized.update(physical_timing_fields(token_source, reservation.attempt_id))
     evidence = copy.deepcopy(normalized.get("cost_evidence") or {})
     if not isinstance(evidence, dict):
         evidence = {"provider_evidence": evidence}
@@ -275,6 +357,7 @@ def settlement_fields(reservation, usage, cost_usd, cost_final, *, estimate_cost
                          "cache_write_tokens_by_ttl": split, "prompt_cache_ttl": pricing_ttl},
             allow_live_fetch=False,
             provider=reservation.provider,
+            has_nontext_input=bool(getattr(reservation, "has_nontext_input", False)),
             **({"processing_mode": pricing_mode} if pricing_mode else {}),
         )
         cost_final = False
@@ -305,6 +388,7 @@ def settlement_fields(reservation, usage, cost_usd, cost_final, *, estimate_cost
         # upstream's); ``cache_write_tokens_by_ttl``: the provider's own split of the writes by lifetime.
         **{key: copy.deepcopy(normalized[key]) for key in (
             "effort", "effort_resolution", "processing", "speed", "service_tier", "cost_basis", "cost_coverage",
-            "price_source", "cost_invalid", "response_provider", "cache_write_tokens_by_ttl", "cache_write_tokens_invalid")
+            "price_source", "cost_invalid", "response_provider", "duration_ms", "ttft_ms",
+            "cache_write_tokens_by_ttl", "cache_write_tokens_invalid")
            if key in normalized},
     )

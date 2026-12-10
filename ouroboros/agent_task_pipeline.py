@@ -31,6 +31,7 @@ from ouroboros.observability import timed_phase
 from ouroboros.context_timing import timed_section
 from ouroboros.settings_integrity import copy_task_settings_context
 from ouroboros.cost_projection import cost_projection, resolve_cost_pair
+from ouroboros.task_carrier import admitted_opening
 from ouroboros.task_results import (
     STATUS_CANCELLED,
     STATUS_COMPLETED,
@@ -82,7 +83,7 @@ from ouroboros.task_finalization import (
     model_execution_projection,
     build_swarm_efficiency as _build_swarm_efficiency,  # moved (module ceiling); tests import it here
     deliver_final_message_live, prepare_terminal_send_event, register_final_answer_owed,
-    stamp_root_final_phase, schedule_report_run,
+    stamp_root_final_phase, schedule_report_run, ended_by_event,
     sealed_final_prompt_section, terminal_result_fields, terminal_notice_text,  # noqa: F401 -- the pipeline module keeps its historical import surface for the synthesis leaf
 )
 from ouroboros.dialogue_provenance import is_presence_task, presence_provenance_fields  # noqa: F401 -- the pipeline module keeps its historical import surface for the synthesis leaf
@@ -616,8 +617,13 @@ def _stamp_presence_terminal_facts(
 
     metadata = task.get("metadata") if isinstance(task.get("metadata"), dict) else {}
     if reason_code == "resource_refusal_no_resend":
-        proof = presence_retry_proof(task, usage, llm_trace, ctx)
-        if proof:
+        from ouroboros.task_finalization import saved_presence_quota_project
+
+        refusal = usage.get("resource_refusal")
+        quota = isinstance(refusal, dict) and refusal.get("transport_reason") == "quota"
+        if project := (saved_presence_quota_project(task, ctx) if quota else {}):
+            usage["_quota_moved_presence_project"] = project  # terminal projection still requires round proof
+        elif project is not None and (proof := presence_retry_proof(task, usage, llm_trace, ctx)):
             task["metadata"] = metadata = {**metadata, "presence_retry_proof": proof}
     # The loop's own no-resend predicate, stamped where the Host guard reads the row back: a
     # dispatched attempt left unresolved is not answered by the rail's text or a salvaged draft.
@@ -964,11 +970,15 @@ def emit_task_results(
     # origin label (a wake-up's "consciousness"), so the chat row keeps both.
     _message_meta = {**subagent_message_meta(task, task_id=str(task.get("id") or "")), **initiator_meta(task)}
     from ouroboros.post_task_synthesis import task_tool_metrics
+    from ouroboros.terminal_time import source_task_attempt
     tool_metrics = task_tool_metrics(llm_trace)
+    attempt = source_task_attempt(task)
+    attempt_field = {"task_attempt": attempt} if attempt is not None else {}
     send_event = {
         "type": "send_message", "chat_id": _local_room or task["chat_id"],
         "text": published or "\u200b", "log_text": published or "",
         "format": "markdown", "task_id": task.get("id"), "ts": utc_now_iso(),
+        **attempt_field,  # the producing attempt travels with the owed answer, never inferred at send
         **({"address": LOCAL_FINAL_ADDRESS} if _local_return else {}),
     }
     if _message_meta:
@@ -1019,6 +1029,7 @@ def emit_task_results(
             outcome_axes=outcome_axes, reason_code=reason_code,
             **({"delegated_runs_unreconciled": debt} if debt else {}),
             **({"cancel_origin": usage["cancel_origin"]} if usage.get("cancel_origin") else {}))
+        send_event.update(ended_by_event(send_event, reason_code, usage, loop_outcome.get("trace_refs")))  # adoption's
         stamp_root_final_phase(  # shares the pre-store observation, not a later racing write
             send_event, task, terminal_status=terminal_status,
             post_task_open=not task.get("_skip_post_task_synthesis") and not _root_post_task_already_completed(env, task),
@@ -1028,11 +1039,7 @@ def emit_task_results(
             if publication:  # an already owed or delivered answer needs no new rename
                 ctx._selected_answer_context = None
                 publication = None
-    from ouroboros.terminal_time import source_task_attempt
-
     duration_sec = round(time.time() - start_time, 3)
-    attempt = source_task_attempt(task)
-    attempt_field = {"task_attempt": attempt} if attempt is not None else {}
     _live_delivered = False
 
     def complete_publication() -> None:
@@ -1299,13 +1306,13 @@ def _store_task_result(env: Any, task: Dict[str, Any], text: str,
         artifact_record = verification_refs.get("artifact")
         if artifact_record and artifact_record not in artifacts:
             artifacts.append(artifact_record)
-        collected_artifacts = collect_task_artifact_records(env.drive_root, str(task.get("id") or ""))
-        artifacts = merge_artifact_records(artifacts, collected_artifacts)
-        provisional = {
-            **existing,
-            "artifacts": artifacts,
-        }
-        artifact_bundle = artifact_bundle_from_result(provisional)
+        from ouroboros.delegate_folder_results import returned_files
+
+        artifacts = merge_artifact_records(
+            artifacts,
+            returned_files(task.get("budget_drive_root") or env.drive_root, str(task.get("id") or ""), env.drive_root),
+            collect_task_artifact_records(env.drive_root, str(task.get("id") or "")))
+        artifact_bundle = artifact_bundle_from_result({**existing, "artifacts": artifacts})
         outcome_axes = dict(outcome_axes)
         existing_artifact_axis = (
             (existing.get("outcome_axes") or {}).get("artifacts")
@@ -1336,9 +1343,7 @@ def _store_task_result(env: Any, task: Dict[str, Any], text: str,
         # monetary authority; the supervisor replaces the root projection with the
         # exact subtree total at terminal handling. Do not independently walk task
         # results here: that was a second accounting engine and could double-count.
-        _own_cost = cost_fields.get("accounted_upper_bound_usd")
-        _cost_with_children = _own_cost
-        _cost_partial = True
+        _cost_with_children = cost_fields.get("accounted_upper_bound_usd")
         root_phase_checkpoint: Dict[str, Any] = {}
         if _is_root_post_task(task):
             incoming_checkpoint = llm_trace.get("root_phase_checkpoint")
@@ -1357,12 +1362,13 @@ def _store_task_result(env: Any, task: Dict[str, Any], text: str,
             # ``status``, ``pass_index``); nothing reads them and new rows carry none.
             root_phase_checkpoint.setdefault("post_task_synthesis", "pending_once")
         review_projection = _compact_review_projection(llm_trace, task, env.drive_root)
-        model_execution = model_execution_projection(usage)
+        model_execution = model_execution_projection(usage, reason_code=reason_code, trace=llm_trace, attempt=task.get("_attempt", 0),
+                                                     plan_record_at=(task.get("budget_drive_root") or env.drive_root, task.get("id")))
         write_task_result(
             env.drive_root,
             str(task.get("id") or ""),
             status,
-            _terminal_observed=True,
+            _terminal_observed=True, _field_projector=functools.partial(admitted_opening, task),
             **({"_publication": publication} if publication else {}),
             reason_code=reason_code,
             outcome_axes=outcome_axes,
@@ -1421,7 +1427,7 @@ def _store_task_result(env: Any, task: Dict[str, Any], text: str,
             trace_refs=loop_outcome.get("trace_refs") or {},
             **({"model_execution": model_execution} if model_execution is not None else {}),
             **{**cost_fields, "accounted_upper_bound_usd_with_children": _cost_with_children,
-               "cost_with_children_partial": _cost_partial},
+               "cost_with_children_partial": True},
             review_evidence=review_evidence or {},
             completion_observations=observations,
             **({"review_projection": review_projection} if review_projection.get("panels") or review_projection.get("gaps") or review_projection.get("review_records_omitted") else {}),

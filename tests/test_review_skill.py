@@ -44,6 +44,11 @@ def harness(tmp_path, monkeypatch):
     monkeypatch.setenv("OUROBOROS_USER_FILES_ROOT", str(tmp_path))
     monkeypatch.setenv("OUROBOROS_SKILLS_REPO_PATH", "")
     monkeypatch.delenv("OUROBOROS_REVIEW_MAX_CYCLES", raising=False)
+    monkeypatch.setenv("OPENROUTER_API_KEY", "fixture-review-key")
+    # That review key also makes the Safety Supervisor's model reachable, so a registry edit would send its reading to
+    # the provider. These tests stay offline: the check lets their edits through, as other keyed edit tests stub it.
+    from ouroboros import safety
+    monkeypatch.setattr(safety, "check_safety", lambda *a, **k: (True, ""))
     set_review_pool(monkeypatch, shared.golden_pool())
     system = Path(shared.init_installed_body(tmp_path / "ouroboros")["repo"])
     drive = tmp_path / "ouroboros" / "data"
@@ -65,6 +70,184 @@ def _review(harness, **kwargs):
 
 def _state(harness):
     return load_review_state(harness.drive, "weather", skill_type="script", skill_dir=harness.skill_dir)
+
+
+def test_skill_review_tool_returns_a_typed_missing_key(harness):
+    from ouroboros.tools import skill_exec
+    from tests.test_skill_review_runner import _reset_queue
+
+    h = harness
+    h.monkeypatch.delenv("OPENROUTER_API_KEY")
+    h.monkeypatch.setattr(skill_exec, "_skill_tool_preflight", lambda *args: "")
+    h.ctx._active_builtin_tool_result = None
+    _reset_queue()
+    try:
+        text = skill_exec._handle_review_skill(h.ctx, skill="weather", reviewers=["t1"], reason="fixture")
+    finally:
+        _reset_queue()
+    assert h.ctx._active_builtin_tool_result.code == "SKILL_REVIEW_AUTH_REQUIRED"
+    assert "Add an API key or sign in" in text and h.sends == []
+
+
+@pytest.mark.parametrize("marked,healthy,expected", [
+    (False, 2, "PASS"), (True, 2, "PASS"), (True, 1, "NOT_DISPATCHED"),
+])
+def test_unavailable_skill_seat_keeps_the_original_quorum(harness, marked, healthy, expected):
+    from ouroboros.review_state import load_state
+    from tests.review_pool_rosters import pool_roster, pool_seat
+
+    h = harness
+    voters = ["t1", "s1"][:healthy]
+    roster = pool_roster(pool_seat("unavailable", "openai::gpt-5", marked=marked),
+                         *(pool_seat(seat, "openai/gpt-5") for seat in voters))
+    set_review_pool(h.monkeypatch, roster)
+    h.monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    physical_send = substrate.ReviewCoordinator._run_slot
+    reservations = {}
+
+    def send(self, request, slot, **kwargs):
+        attempt = load_state(h.drive).attempts[-1]
+        reservations[slot.slot_id] = {row["slot_id"]: row["operation_state"] for row in attempt.triad_raw_results}
+        return physical_send(self, request, slot, **kwargs)
+
+    h.monkeypatch.setattr(substrate.ReviewCoordinator, "_run_slot", send)
+    outcome = _review(h, reviewers=["unavailable", *voters], reason="exercise selected panel")
+    record = review_ledger.load_record(h.drive, outcome.record_id)
+    assert record["verdict"]["aggregate"] == expected, outcome.error
+    sent = sorted(s["slot_id"] for s in h.sends)
+    assert sent == (sorted(voters) if expected == "PASS" else [])
+    assert set(reservations) == set(sent)
+    for roster_at_send in reservations.values():
+        assert roster_at_send["unavailable"] == "not_dispatched"
+    quorum = record["verdict"]["quorum"]
+    assert (quorum["assigned"], quorum["required"], quorum["responded"]) == (healthy + int(marked), 2, len(sent))
+    rows = {row["seat_id"]: row for row in record["rows"]}
+    withheld = rows["unavailable"]
+    assert (withheld["operation_state"], withheld["failure_code"], withheld["usd"]) == (
+        "not_dispatched", "missing_credential", 0)
+    assert withheld["additional"] == (not marked) and "Settings" in withheld["reported_cause"]
+    assert all(rows[seat]["operation_state"] == "not_dispatched" for seat in set(voters) - set(sent))
+
+
+@pytest.mark.parametrize("remote_count", [1, 2])
+def test_disabled_session_engines_keep_the_paid_panel_quorum(harness, remote_count):
+    from ouroboros import remote_engines
+    from tests.review_pool_rosters import pool_roster, pool_seat
+
+    h = harness
+    h.monkeypatch.setattr(remote_engines, "engine_connection_rows", lambda settings=None: [
+        {"name": "offline", "ssh_host": "example.invalid", "enabled": False},
+    ])
+    roster = []
+    for i in range(remote_count):
+        row = pool_seat(f"session{i}", "codex=gpt-6", kind="agent_session")
+        row["route"]["engine"] = "offline"
+        roster.append(row)
+    api = ["s1", "t1"][:3 - remote_count]
+    roster.extend(pool_seat(seat, "openai/gpt-5") for seat in api)
+    set_review_pool(h.monkeypatch, pool_roster(*roster))
+    result = _review(h, reviewers=[row["subagent_id"] for row in roster], reason="check configured seats")
+    record = review_ledger.load_record(h.drive, result.record_id)
+    assert sorted(send["slot_id"] for send in h.sends) == (api if remote_count == 1 else [])
+    assert record["verdict"]["aggregate"] == ("PASS" if remote_count == 1 else "NOT_DISPATCHED")
+    assert record["verdict"]["quorum"]["assigned"] == 3
+    assert [row["failure_code"] for row in record["rows"] if row["seat_id"].startswith("session")] == [
+        "remote_engine_disabled"] * remote_count
+
+
+def test_disabled_skill_reviewer_connection_returns_typed_unavailability(harness):
+    from ouroboros import config
+    from ouroboros.provider_models import CONNECTIONS_KEY
+    from ouroboros.tools import skill_exec
+    from tests.review_pool_rosters import pool_roster, pool_seat
+    from tests.test_skill_review_runner import _reset_queue
+
+    h = harness
+    settings = h.drive / "settings.json"
+    h.monkeypatch.setattr(config, "SETTINGS_PATH", settings)
+    settings.write_text(json.dumps({CONNECTIONS_KEY: [{"kind": "openrouter", "name": "spare", "enabled": False}]}))
+    set_review_pool(h.monkeypatch, pool_roster(pool_seat("reviewer", "openrouter@spare::openai/gpt-5")))
+    h.monkeypatch.setattr(skill_exec, "_skill_tool_preflight", lambda *args: "")
+    h.ctx._active_builtin_tool_result = None
+    _reset_queue()
+    try:
+        text = skill_exec._handle_review_skill(h.ctx, skill="weather")
+    finally:
+        _reset_queue()
+    assert h.sends == []
+    result = h.ctx._active_builtin_tool_result
+    assert result is not None and (result.status, result.code) == ("unavailable", "SKILL_REVIEW_CONNECTION_UNAVAILABLE"), text
+    assert "spare" in text and "disabled" in text and "Settings" in text
+    from ouroboros.skill_review_history import review_history_detail
+    reference = json.loads(text.rsplit("Review reference: ", 1)[1])
+    detail = review_history_detail(h.drive, "weather", reference["record_id"])
+    assert "no panel was dispatched" in detail["markdown"]
+    assert "counts toward Max Review Cycles" not in detail["markdown"]
+
+
+@pytest.mark.parametrize("route", ["agent_session", "api"])
+def test_remote_engine_refusal_reaches_tool_and_card(harness, route):
+    from ouroboros import remote_engines
+    from ouroboros.skill_review_runner import skill_review_ui_projection
+    from ouroboros.tools import skill_exec
+    from tests.review_pool_rosters import pool_roster, pool_seat
+    from tests.test_skill_review_runner import _reset_queue
+
+    h = harness
+    h.monkeypatch.setattr(remote_engines, "engine_connection_rows", lambda settings=None: [
+        {"name": "offline", "ssh_host": "example.invalid", "enabled": False}])
+    if route == "agent_session":
+        seat = pool_seat("reviewer", "codex=gpt-6", kind="agent_session")
+        seat["route"]["engine"] = "offline"
+    else:
+        seat = pool_seat("reviewer", "claudexor@offline::codex=gpt-6")
+    set_review_pool(h.monkeypatch, pool_roster(seat))
+    h.monkeypatch.setattr(skill_exec, "_skill_tool_preflight", lambda *args: "")
+    h.ctx._active_builtin_tool_result = None
+    _reset_queue()
+    try:
+        text = skill_exec._handle_review_skill(h.ctx, skill="weather")
+    finally:
+        _reset_queue()
+    outcome = h.ctx._active_builtin_tool_result
+    assert outcome and (outcome.status, outcome.code) == ("unavailable", "SKILL_REVIEW_CONNECTION_UNAVAILABLE"), text
+    assert not h.sends and "offline" in text and "Claudexor engines" in text
+    job = skill_review_ui_projection(h.drive, "weather")["current"]
+    assert (job["dispatch_refusal_code"], job["dispatch_refusal_settings"]) == ("connection_unavailable", "engines")
+
+
+@pytest.mark.parametrize("code", ["remote_engine_disabled", "remote_engine_unconfigured", "remote_engine_untrusted",
+                                  "remote_engine_identity_changed", "remote_ssh_missing"])
+def test_remote_engine_seat_refusal_without_top_level_kind(code):
+    from ouroboros.tools.review_skill import reviewer_access_refusal
+
+    row = {"failure_code": code, "reported_cause": "Engine office is unavailable."}
+    kind, explanation, page = reviewer_access_refusal({"rows": [row]})
+    assert (kind, page) == ("connection_unavailable", "engines")
+    assert "office" in explanation and "Claudexor engines" in explanation
+    assert not reviewer_access_refusal({"rows": [{**row, "additional": True}]})[0]
+
+
+@pytest.mark.parametrize("model,settings,reason", [
+    ("claudexor::codex=gpt", {}, ""),
+    ("gigachat::GigaChat", {"GIGACHAT_USER": "fixture", "GIGACHAT_PASSWORD": "fixture"}, ""),
+    ("gigachat::GigaChat", {"GIGACHAT_USER": "fixture"}, "missing_credential"),
+    ("openai-compatible::model", {"OPENAI_COMPATIBLE_BASE_URL": "http://localhost/v1"}, ""),
+    ("openai-compatible::model", {"OPENAI_API_KEY": "fixture"}, "connection_unavailable"),
+])
+def test_skill_credential_admission_uses_connection_readiness(monkeypatch, model, settings, reason):
+    from ouroboros.review_execution import ReviewRouteKind
+    from ouroboros.tools.review_admission import skill_credential_admission
+
+    for key in ("GIGACHAT_CREDENTIALS", "GIGACHAT_USER", "GIGACHAT_PASSWORD", "OPENAI_API_KEY",
+                "OPENAI_BASE_URL", "OPENAI_COMPATIBLE_API_KEY", "OPENAI_COMPATIBLE_BASE_URL"):
+        monkeypatch.setenv(key, settings.get(key, ""))
+    plan = {"models": [model], "slot_ids": ["one"], "use_local": [False], "routes": [ReviewRouteKind.API_CHAT],
+            "additional": [False], "parts": [("skill",)], "retrieves": [False]}
+    admitted, withheld, refusal = skill_credential_admission(plan)
+    assert (refusal or {}).get("kind", "") == reason
+    assert admitted["models"] == ([] if reason else [model])
+    assert [row["failure_code"] for row in withheld] == ([reason] if reason else [])
 
 
 def test_one_reviewer_with_a_reason_reviews_the_skill_and_the_same_bytes_reuse_the_record(harness):
@@ -460,6 +643,133 @@ def test_a_deterministic_preflight_failure_stays_pending_and_dispatches_no_seat(
     assert state.gate_for(outcome.content_hash)["executable_review"] is False
 
 
+def test_job_reference_reads_the_failed_preflight_before_and_after_checkpoint_replacement(harness):
+    from ouroboros.marketplace.install import restore_lifecycle_state
+    from ouroboros.tools.skill_exec import _handle_review_skill
+
+    h = harness
+    manifest = h.skill_dir / "SKILL.md"
+    original = manifest.read_text(encoding="utf-8")
+    manifest.write_text(original.replace("  - name: hello.py\n",
+                                         "  - name: hello.py\n  - name: absent.py\n    description: Missing.\n"))
+    text = _handle_review_skill(h.ctx, skill="weather", reviewers=["t1"], reason="fixture")
+    ref = json.loads(text.rsplit("Review reference: ", 1)[1])
+    assert set(ref) == {"job_id", "content_hash"} and h.sends == []
+    resumed = ToolContext(repo_dir=h.system, system_repo_dir=h.system, drive_root=h.drive, task_id=h.ctx.task_id)
+    for phase in ("finished", "rolled_back", "revised"):
+        if phase == "rolled_back":
+            assert restore_lifecycle_state(h.drive, "weather", {"review_job.json": None}) == []
+        if phase == "revised":
+            manifest.write_text(original, encoding="utf-8")
+            _handle_review_skill(resumed, skill="weather", reviewers=["t1"], reason="fixture")
+        read = _handle_review_skill(resumed, skill="weather", review_reference=ref)
+        assert all(word in read for word in (ref["job_id"], "skill_preflight failed", "absent.py", "$0")), read
+        assert len(h.sends) == int(phase == "revised")
+    h.ctx.task_id = "elsewhere"
+    assert "does not identify" in _handle_review_skill(h.ctx, skill="weather", review_reference=ref)
+
+
+def test_a_reusing_task_can_read_its_own_receipt_after_another_job(harness):
+    from ouroboros.marketplace.install import restore_lifecycle_state
+    from ouroboros.skill_review_runner import read_review_job
+    from ouroboros.tools.skill_exec import _handle_review_skill
+
+    h = harness
+    ask = {"skill": "weather", "reviewers": ["t1"], "reason": "fixture"}
+    first = json.loads(_handle_review_skill(h.ctx, **ask).rsplit("Review reference: ", 1)[1])
+    original = review_ledger.load_record(h.drive, first["record_id"])
+    h.ctx.task_id = "recipient"
+    second = json.loads(_handle_review_skill(h.ctx, **ask).rsplit("Review reference: ", 1)[1])
+    assert first["record_id"] == second["record_id"] and first["job_id"] != second["job_id"]
+    h.ctx.task_id = "next"
+    # Restored per-skill state can have older or conflicting ownership. Only an issued receipt grants reuse.
+    snapshot = dict(read_review_job(h.drive, "weather"), task_id=h.ctx.task_id)
+    def restore(job):
+        assert restore_lifecycle_state(h.drive, "weather", {"review_job.json": json.dumps(job).encode()}) == []
+
+    restore(snapshot)
+    assert "does not identify" in _handle_review_skill(h.ctx, skill="weather", review_reference=second)
+    legacy_ref = {**second, "job_id": "prior-checkpoint"}
+    restore({**snapshot, **legacy_ref})
+    assert "does not identify" in _handle_review_skill(h.ctx, skill="weather", review_reference=legacy_ref)
+    _handle_review_skill(h.ctx, **ask)
+    assert "does not identify" in _handle_review_skill(h.ctx, skill="weather", review_reference=legacy_ref)
+    assert "does not identify" in _handle_review_skill(h.ctx, skill="weather", review_reference=second)
+    h.ctx.task_id = "recipient"
+    assert "does not identify" in _handle_review_skill(h.ctx, skill="weather", review_reference=first)
+    for mismatch in ({"record_id": "unrelated"}, {"content_hash": "unreviewed bytes"}):
+        assert "does not identify" in _handle_review_skill(h.ctx, skill="weather", review_reference={**second, **mismatch})
+    read = _handle_review_skill(h.ctx, skill="weather", review_reference=second)
+    assert read.startswith("Recorded skill review read at $0"), read
+    again = json.loads(read.split("\n", 1)[1])["skill_review_reference"]
+    assert again == second and len(h.sends) == 1
+    assert review_ledger.load_record(h.drive, first["record_id"]) == original
+
+
+def test_an_issued_reuse_stays_readable_after_another_process_replaces_the_job_before_it_finishes(harness):
+    """B reuses A. While B ran, its task's duplicate call got a job-only reference. After B's lane is released, but
+    before B's on_finished runs, another process's owner job C replaces the skill's checkpoint. Both references B's
+    task received still read exactly A's record at $0, for that task only, with no send and no lifecycle step."""
+    import threading
+
+    from ouroboros import skill_review_runner as runner
+    from ouroboros.skill_lifecycle_queue import LifecycleJob
+    from ouroboros.tools.skill_exec import _handle_review_skill
+
+    h = harness
+    ask = {"skill": "weather", "reviewers": ["t1"], "reason": "fixture"}
+    first = json.loads(_handle_review_skill(h.ctx, **ask).rsplit("Review reference: ", 1)[1])
+    original = review_ledger.load_record(h.drive, first["record_id"])
+    real_review, real_finish = runner._call_review_with_lifecycle_guard, runner._on_finished
+    entered, release, replaced, result = threading.Event(), threading.Event(), [], {}
+
+    def held_review(*args, **kwargs):
+        entered.set()
+        assert release.wait(30)
+        return real_review(*args, **kwargs)
+
+    def finish_after_replacement(drive_root, skill_name, *args, **kwargs):
+        finish = real_finish(drive_root, skill_name, *args, **kwargs)
+
+        def replace_then_finish(job, result, exc):
+            other = LifecycleJob(id="job-c", kind="review", target=skill_name)
+            other.status = "running"
+            runner._on_started(drive_root, skill_name, first["content_hash"], {},
+                               {"source": "skills", "task_id": "", "group_id": f"manual:{skill_name}"},
+                               owner_attestation=True)(other)
+            replaced.append(job.id)
+            finish(job, result, exc)
+        return replace_then_finish
+
+    h.monkeypatch.setattr(runner, "_call_review_with_lifecycle_guard", held_review)
+    h.monkeypatch.setattr(runner, "_on_finished", finish_after_replacement)
+    h.ctx.task_id = "recipient"
+    worker = threading.Thread(target=lambda: result.update(text=_handle_review_skill(h.ctx, **ask)))
+    worker.start()
+    try:
+        assert entered.wait(30)
+        waiting = _handle_review_skill(h.ctx, **ask)  # the same task asks again before B has any record
+    finally:
+        release.set()
+        worker.join(60)
+    early = json.loads(waiting.rsplit("Review reference: ", 1)[1])
+    second = json.loads(result["text"].rsplit("Review reference: ", 1)[1])
+    assert set(early) == {"job_id", "content_hash"} and early == {key: second[key] for key in early}
+    assert replaced == [second["job_id"]] and runner.read_review_job(h.drive, "weather")["job_id"] == "job-c"
+    assert second == {**first, "job_id": second["job_id"]} and second["job_id"] != first["job_id"]
+    h.monkeypatch.setattr(runner, "run_skill_review_lifecycle_blocking",
+                          lambda *a, **k: pytest.fail("a reference read entered the lifecycle"))
+    for reference in (early, second):
+        read = _handle_review_skill(h.ctx, skill="weather", review_reference=reference)
+        assert read.startswith("Recorded skill review read at $0"), read
+        assert json.loads(read.split("\n", 1)[1])["skill_review_reference"] == second
+    assert len(h.sends) == 1
+    h.ctx.task_id = "elsewhere"
+    for reference in (early, second):
+        assert "does not identify" in _handle_review_skill(h.ctx, skill="weather", review_reference=reference)
+    assert review_ledger.load_record(h.drive, first["record_id"]) == original
+
+
 # --- the paid ceiling: the manual lane per content version, the tool lane per root task (owner Q23) ---------
 
 
@@ -518,6 +828,7 @@ def test_a_narrowed_panel_without_a_reason_is_refused_outside_cyber_pro(harness,
             assert _state(harness).gate_for(outcome.content_hash)["executable_review"] is True
         else:
             assert outcome.dispatch_refusal_code == "TOOL_ARG_ERROR" and harness.sends == [] and outcome.status == "pending"
+            assert (outcome.total_tokens, outcome.total_usd) == (0, 0.0)
     finally:
         config.reset_runtime_mode_baseline_for_tests()
 
@@ -572,8 +883,55 @@ def test_a_reused_lifecycle_review_names_its_record_in_the_chat_row_and_the_card
         (first["job_id"], first["record_id"]), (second["job_id"], first["record_id"])]
     detail = _skill_review_history_detail_sync(h.drive, "weather", reviews[1]["record_id"])
     assert detail.get("status") == "clean" and detail["job_status"] == "completed" and detail["markdown"], detail
+    assert "paid panel dispatch (counts toward Max Review Cycles)" in detail["markdown"]
     assert _skill_review_history_detail_sync(h.drive, "weather", second["job_id"]) == {
         "error": "no review history for skill", "status_code": 404}
+
+
+@pytest.mark.parametrize("row, state, dispatch", [
+    ({"status": "pending", "operation_state": "pending_dispatch"}, review_ledger.STATE_PENDING, None),
+    ({"status": "not_dispatched", "operation_state": "not_dispatched", "usd": 0.0}, review_ledger.STATE_SETTLED, False),
+    ({"status": "parse_failure", "operation_state": "completed"}, review_ledger.STATE_SETTLED, True),
+    ({"status": "not_dispatched", "operation_state": "not_dispatched",
+      "prior_operations": [{"status": "failed", "physical_dispatch_observed": True}]}, review_ledger.STATE_SETTLED, True),
+], ids=["reservation", "proven-unsent", "malformed-reply", "superseded-send"])
+def test_the_skill_card_calls_only_a_proven_send_paid_and_keeps_an_unpriced_cost_unknown(tmp_path, row, state, dispatch):
+    from ouroboros.gateway.extensions import _skill_review_history_detail_sync
+
+    rows = [{"seat_id": "t1", "parts": [review_ledger.PART_SKILL], "usd": None, **row}]
+    record = review_ledger.write_record(tmp_path, review_ledger.ReviewLedgerRecord(
+        record_id="skill-wave", surface="skill", state=state, subject={"skill": "weather", "tree_sha": "a" * 64},
+        rows=rows, verdict=review_ledger.reduce_verdict(rows, pending=state == review_ledger.STATE_PENDING),
+        cost=review_ledger.record_cost(rows)))
+    markdown = _skill_review_history_detail_sync(tmp_path, "weather", record["record_id"])["markdown"]
+    assert ("paid panel dispatch" in markdown) is bool(dispatch), markdown
+    assert ("no panel was dispatched" in markdown) is (dispatch is False), markdown
+    if dispatch is not False:  # an unpriced reply or a reservation leaves the total unknown, never a priced zero
+        assert "Review usage: token count unknown, cost unknown" in markdown, markdown
+
+
+@pytest.mark.parametrize("row, state, dispatch_words", [
+    ({"status": "pending", "operation_state": "pending_dispatch"}, review_ledger.STATE_PENDING, "panel dispatch not confirmed"),
+    ({"status": "not_dispatched", "operation_state": "not_dispatched", "usd": 0.0}, review_ledger.STATE_SETTLED,
+     "no panel was dispatched"),
+], ids=["start-unresolved", "proven-unsent"])
+def test_the_skill_cards_paid_stamp_is_a_cycle_debit_never_a_confirmed_send(tmp_path, row, state, dispatch_words):
+    """The write-ahead paid stamp can land for an unresolved start request before any POST: the card keeps the Max
+    Review Cycles debit it proves and reads the panel's dispatch from the wave's participation alone."""
+    from ouroboros.gateway.extensions import _skill_review_history_detail_sync
+    from ouroboros.review_state import CommitAttemptRecord, update_state
+
+    rows = [{"seat_id": "t1", "parts": [review_ledger.PART_SKILL], "usd": None, **row}]
+    record = review_ledger.write_record(tmp_path, review_ledger.ReviewLedgerRecord(
+        record_id="skill-wave", surface="skill", state=state, task_id="task-skill",
+        subject={"skill": "weather", "tree_sha": "a" * 64}, rows=rows, cost=review_ledger.record_cost(rows),
+        verdict=review_ledger.reduce_verdict(rows, pending=state == review_ledger.STATE_PENDING)))
+    update_state(tmp_path, lambda review: review.record_attempt(CommitAttemptRecord(
+        ts="2026-12-06T10:00:00+00:00", commit_message="", status="failed", tool_name="review_skill",
+        task_id="task-skill", attempt=1, paid=True, review_record_id=record["record_id"])))
+    markdown = _skill_review_history_detail_sync(tmp_path, "weather", record["record_id"])["markdown"]
+    assert dispatch_words in markdown and "counts toward Max Review Cycles" in markdown, markdown
+    assert "paid panel dispatch" not in markdown, markdown
 
 
 def test_a_hub_install_reviews_in_the_background_and_settles_the_kept_update_after_the_wave(harness):
@@ -584,8 +942,20 @@ def test_a_hub_install_reviews_in_the_background_and_settles_the_kept_update_aft
 
     from ouroboros import skill_source_install as install
 
+    from ouroboros.skill_review_runner import read_review_job
+
+    checkpoints = []
+    original = substrate.ReviewCoordinator._run_slot
+
+    def capture(self, *args, **kwargs):
+        checkpoints.append(read_review_job(harness.drive, "weather"))
+        return original(self, *args, **kwargs)
+
+    harness.monkeypatch.setattr(substrate.ReviewCoordinator, "_run_slot", capture)
     settled = []
-    harness.monkeypatch.setattr(install, "read_install_record", lambda drive, name: {"release": {"digest": "sha256:feed"}})
+    from ouroboros.skill_loader import find_skill
+    digest = find_skill(harness.drive, "weather", repo_path="").content_hash
+    harness.monkeypatch.setattr(install, "read_install_record", lambda drive, name: {"release": {"digest": digest}})
     harness.monkeypatch.setattr(install, "settle_pending_update",
                                 lambda drive, name, **kw: settled.append((name, kw, _state(harness).status)) or {"status": "settled"})
     backup = install.update_backup_path(harness.drive, "weather")
@@ -604,12 +974,52 @@ def test_a_hub_install_reviews_in_the_background_and_settles_the_kept_update_aft
     state = _state(harness)
     assert state.status == "clean" and state.record_id and state.panel["chosen_by"] == "owner"
     assert [send["slot_id"] for send in harness.sends] == ["t1"]
-    # The lifecycle settles the kept update once the verdict is in (the job's own digest), and the install's
-    # finally-clause settles again with the record's digest while the snapshot is still kept: both after the verdict.
-    assert settled and all(status == "clean" for _name, _kw, status in settled)
-    assert settled[-1] == ("weather", {"expected_digest": "sha256:feed"}, "clean")
     record = review_ledger.load_record(harness.drive, state.record_id)
     assert record["brief"]["skill"]["source"] == "skills" and record["task_id"] == "marketplace_install"
+    assert checkpoints[0]["record_id"] == state.record_id and checkpoints[0]["wave_id"] == record["review_wave_id"]
+    assert settled == [("weather", {"expected_digest": digest, "landing_failed": False, "expected_update": {}}, "clean")]
+
+
+def test_install_from_hub_links_automatic_review_before_the_first_send(harness, tmp_path):
+    import threading
+    from ouroboros import skill_source_install as install
+    from ouroboros.skill_loader import load_enabled
+    from ouroboros.skill_review_runner import read_review_job
+    from tests.test_skill_source_tools import _typed_call
+
+    h = harness
+    package = _build_skill(tmp_path / "source", "greeter")
+    source = {"id": "team", "name": "Team", "kind": "hub", "url": "https://example.invalid/team",
+              "trust": "review", "confirmed": True}
+    release = {"id": "team/greeter", "name": "greeter", "version": "1.0", "digest": install.tree_release_digest(package)}
+    h.monkeypatch.setenv("OUROBOROS_SKILL_SOURCES", json.dumps([source]))
+    h.monkeypatch.setattr(install, "find_item", lambda *a, **kw: (source, release, {}))
+    h.monkeypatch.setattr(install, "entry_payload_dir", lambda *a, **kw: package)
+    sent, resume, snapshots = threading.Event(), threading.Event(), []
+    physical = substrate.ReviewCoordinator._run_slot
+
+    def capture(self, *args, **kwargs):
+        snapshots.append(read_review_job(h.drive, "greeter"))
+        sent.set()
+        assert resume.wait(15)
+        return physical(self, *args, **kwargs)
+
+    h.monkeypatch.setattr(substrate.ReviewCoordinator, "_run_slot", capture)
+    try:
+        result = _typed_call("skill_install", h.ctx, id=release["id"], reason="Test the greeting",
+                             reviewers=["t1"], review_reason="One small script")
+        assert json.loads(result.text)["needs_review"]
+        assert sent.wait(15), result.text
+        [worker] = [t for t in threading.enumerate() if t.name == "skill-install-review-greeter"]
+    finally:
+        resume.set()
+    worker.join(30)
+    assert not worker.is_alive()
+    job = read_review_job(h.drive, "greeter")
+    record = review_ledger.load_record(h.drive, job["record_id"])
+    assert snapshots[0]["job_id"] == job["job_id"]
+    assert snapshots[0]["wave_id"] == record["review_wave_id"] and snapshots[0]["record_id"] == record["record_id"]
+    assert len(h.sends) == 1 and load_enabled(h.drive, "greeter")
 
 
 def test_the_owner_skip_attests_the_bytes_without_a_wave_and_publication_still_wants_the_full_review(harness):
@@ -620,6 +1030,8 @@ def test_the_owner_skip_attests_the_bytes_without_a_wave_and_publication_still_w
     assert (payload["status"], payload["review_profile"]) == ("clean", "owner_attested"), payload["error"]
     assert harness.sends == [] and review_ledger.recent_records(harness.drive, "", surface="skill") == []
     state = _state(harness)
+    assert (payload["total_usd"], payload["total_tokens"]) == (0.0, 0)
+    assert (state.cost_usd, state.total_tokens) == (0.0, 0)
     assert state.review_profile == "owner_attested" and state.record_id == ""
     assert (harness.drive / "state" / "skills" / "weather" / "owner_attestation.json").is_file()
     assert state.gate_for(state.content_hash)["executable_review"] is True
@@ -783,6 +1195,26 @@ def _until(predicate, timeout=90.0):
         time.sleep(0.05)
 
 
+def _at_once(call, timeout=30.0):
+    """``call`` on its own thread: an answer that waits for a held seat fails here, never at the whole test's timeout."""
+    import threading
+
+    box = {}
+
+    def run():
+        try:
+            box["value"] = call()
+        except BaseException as exc:  # surfaced below, never lost in the thread
+            box["error"] = exc
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    thread.join(timeout)
+    assert box, "the call waits for the running reviewer"
+    assert "error" not in box, box["error"]
+    return box["value"]
+
+
 @pytest.fixture
 def leaving(harness):
     """The ``skill_review`` tool's author under a real model-wait scope with a real owner mailbox; seat t1
@@ -817,8 +1249,9 @@ def leaving(harness):
     tail = {"deps": [], "turn_on": [], "reload": [], "settle": []}
     h.monkeypatch.setattr("ouroboros.skill_dependencies.ensure_skill_dependencies",
                           lambda *a, **k: tail["deps"].append(a[1].name) or ("not_required", ""))
+    from ouroboros.skill_lifecycle_actions import reconcile_turn_on_when_ready
     h.monkeypatch.setattr("ouroboros.skill_lifecycle_actions.reconcile_turn_on_when_ready",
-                          lambda *a, **k: tail["turn_on"].append(a[1]) or {"action": "no_change"})
+                          lambda *a, **k: tail["turn_on"].append(a[1]) or reconcile_turn_on_when_ready(*a, **k))
     h.monkeypatch.setattr(runner, "_reconcile_extension_payload", lambda *a, **k: tail["reload"].append(a[1]) or {})
     h.monkeypatch.setattr(install, "settle_pending_update",
                           lambda drive, name, **kw: tail["settle"].append((name, kw)) or {"status": "accepted"})
@@ -829,13 +1262,15 @@ def leaving(harness):
 
     def call(**kwargs):
         box = {}
+        if not any(key in kwargs for key in ("review_reference", "continue_seats", "author_disposition", "author_rationale")):
+            kwargs.setdefault("reviewers", ["t1"])
+            kwargs.setdefault("reason", "small payload")
 
         def run():
             with model_wait.task_model_wait_scope(task={"id": "task-skill", "chat_id": 7, "_attempt": 1},
                                                   drive_root=h.drive, event_queue=queue.Queue(), worker_slot_held=False):
                 try:
-                    box["text"] = skill_exec._handle_review_skill(h.ctx, skill="weather", reviewers=["t1"],
-                                                                  reason="small payload", **kwargs)
+                    box["text"] = skill_exec._handle_review_skill(h.ctx, skill="weather", **kwargs)
                 except BaseException as exc:  # surfaced by the test, never lost in the thread
                     box["error"] = exc
 
@@ -857,6 +1292,8 @@ def leaving(harness):
         gate.set()
         for thread in threads:
             thread.join(120)
+        from ouroboros.skill_lifecycle_queue import local_skill_reviews_settled
+        _until(local_skill_reviews_settled)
         _reset_queue()
 
 
@@ -879,7 +1316,7 @@ def _leave(L):
     write_owner_message(L.h.drive, "How is the review going?", "task-skill")
     text = L.join(thread, box, timeout=60)
     assert "The review is still running" in text and len(_physical_sends(L.h)) == 1, text
-    for fact in ("if a message left it", "while this task runs", "stays in its record", "this task's alone"):
+    for fact in ("as review_reference", "while this task runs", "stays in its record"):
         assert fact in text, (fact, text)
     return json.loads(text.rsplit("Review reference: ", 1)[1])
 
@@ -890,11 +1327,122 @@ def _read_mail(L):
     drain_owner_entries(L.h.drive, "task-skill", L.h.ctx._loop_mailbox_seen_ids, 1)
 
 
+def test_live_job_reference_survives_install_rollback_and_worker_restart(leaving):
+    from ouroboros.marketplace.install import restore_lifecycle_state
+    from ouroboros.skill_review_runner import read_review_job
+    from ouroboros.tools.skill_exec import _handle_review_skill
+    from ouroboros.utils import iter_jsonl_objects
+
+    h = leaving.h
+    linked = _leave(leaving)
+    job_ref = {key: linked[key] for key in ("job_id", "content_hash")}
+    assert restore_lifecycle_state(h.drive, "weather", {"review_job.json": None}) == []
+    archived = read_review_job(h.drive, "weather", job_id=job_ref["job_id"])
+    assert (archived.get("task_id"), archived.get("record_id"), archived.get("content_hash")) == (
+        h.ctx.task_id, linked["record_id"], job_ref["content_hash"]), archived
+    resumed = ToolContext(repo_dir=h.system, system_repo_dir=h.system, drive_root=h.drive, task_id=h.ctx.task_id)
+    for settled in (False, True):
+        if settled:
+            leaving.gate.set()
+            _until(lambda: _settled_record(h, linked["record_id"]))
+            events = h.drive / "logs" / "events.jsonl"
+            _until(lambda: any(row.get("job_id") == linked["job_id"]
+                               and row.get("type") in {"skill_review_failed", "skill_review_finish_skipped"}
+                               for row in iter_jsonl_objects(events)))
+            assert not read_review_job(h.drive, "weather"), "a detached worker recreated the rolled-back checkpoint"
+        read = _at_once(lambda: _handle_review_skill(resumed, skill="weather", review_reference=job_ref))
+        assert read.startswith("Recorded skill review read at $0"), read
+        record = json.loads(read.split("\n", 1)[1])
+        assert record["skill_review_reference"] == linked
+        assert record["state"] == ("settled" if settled else "pending")
+    assert len(_physical_sends(h)) == 1
+
+
+def test_a_bare_read_never_joins_a_seat_its_liveness_probe_missed(leaving):
+    """#5020: a seat may register in this process after any liveness probe. The author's bare reference still
+    returns at once, sends nothing and leaves the seat open; only ``rejoin`` waits, and the job still finishes it."""
+    from ouroboros import review_state_custody
+    from ouroboros.tools.skill_exec import _handle_review_skill
+
+    h = leaving.h
+    linked = _leave(leaving)
+    h.monkeypatch.setattr(review_state_custody, "wave_has_live_review_operation", lambda *_a, **_k: False)
+    resumed = ToolContext(repo_dir=h.system, system_repo_dir=h.system, drive_root=h.drive, task_id=h.ctx.task_id)
+    read = _at_once(lambda: _handle_review_skill(resumed, skill="weather", review_reference=linked))
+    assert read.startswith("Recorded skill review read at $0"), read
+    payload, _ = json.JSONDecoder().raw_decode(read.split("\n", 1)[1])
+    assert payload["state"] == "pending" and all(map(review_ledger.seat_open, payload["rows"]))
+    assert len(_physical_sends(h)) == 1
+    leaving.gate.set()
+    assert _until(lambda: _settled_record(h, linked["record_id"])) and len(_physical_sends(h)) == 1
+
+
 def _settled_notices(L):
     from ouroboros.owner_mailbox import drain_owner_entries
 
     return [entry for entry in drain_owner_entries(L.h.drive, "task-skill", set(), 1, include_acknowledged=True)
             if str(entry.get("msg_id") or "").startswith("skill-review-settled:")]
+
+
+def test_the_authors_read_takes_a_neighbours_saved_answer_while_another_seat_still_answers(leaving):
+    """The author left a wave of two seats. While t1 still answers in this process, s1's producer has saved its answer
+    and the ledger, written when the last seat ends, does not hold it yet. The author's bare reference returns at once
+    with s1's words under its original operation and t1 open; it offers what the author can continue and sends nothing.
+    The originating job still finishes the wave and its setup once t1 answers."""
+    import threading
+
+    from ouroboros.delegate_custody import custody_root
+    from ouroboros.observability import call_manifest_path
+    from ouroboros.tools import review_change, review_collection
+
+    L, h, neighbour = leaving, leaving.h, threading.Event()
+
+    def answer(request, slot, actor, *, retry_state, pending_invocation_checkpoint):
+        assert (neighbour if slot.slot_id == "s1" else L.gate).wait(120), "the seat was never released"
+        actor.raw_text = HARD if slot.slot_id == "s1" else CLEAN
+        return actor
+
+    h.monkeypatch.setattr(substrate.ReviewCoordinator, "_run_slot", shared.golden_physical_seam(h.sends, answer=answer))
+
+    def rows(record):
+        return {row["seat_id"]: row for row in record["rows"]}
+
+    def read():
+        text = L.join(*L.call(review_reference=reference), timeout=30)  # t1 is held: a read that joins it fails here
+        assert text.startswith("Recorded skill review read at $0"), text
+        assert len(_physical_sends(h)) == 2, "no second send"
+        payload, _ = json.JSONDecoder().raw_decode(text.split("\n", 1)[1])  # a ready-outcome notice may follow it
+        return payload, review_ledger.load_record(h.drive, reference["record_id"])
+
+    try:
+        text = L.join(*L.call(reviewers=["t1", "s1"], reason="two readers"))
+        reference = json.loads(text.rsplit("Review reference: ", 1)[1])
+        _until(lambda: len(_physical_sends(h)) == 2)
+        _, unanswered = read()
+        assert all(map(review_ledger.seat_open, unanswered["rows"])), "nothing saved: both seats stay unknown"
+        operation = rows(unanswered)["s1"]["operation_id"]
+        neighbour.set()
+        _until(call_manifest_path(custody_root(h.ctx), h.ctx.task_id, f"{operation}_response").exists)
+        assert review_ledger.seat_open(rows(review_ledger.load_record(h.drive, reference["record_id"]))["s1"])
+        stop, real = {"seat_id": "s1", "operation_id": operation, "run_id": "run-stopped"}, review_change.review_result
+        with h.monkeypatch.context() as offered:  # an offer of this record, as the author's own roster check returns it
+            offered.setattr(review_change, "review_result",
+                            lambda record, *, reused: {**real(record, reused=reused), "continuable_seats": [dict(stop)]})
+            offered.setattr(review_collection, "offered_now", lambda *_a: {"continuable_seats": [dict(stop)]})
+            payload, record = read()
+        assert payload["state"] == record["state"] == "pending" and payload["continuable_seats"] == [stop]
+        known = rows(record)
+        assert review_ledger.seat_open(known["t1"]) and rows(payload)["t1"]["status"] != "responded"
+        assert rows(payload)["s1"]["status"] == "responded" and known["s1"]["operation_id"] == operation
+        [source] = [ref for ref in known["s1"]["source_refs"] if ref["role"] == "response"]
+        assert review_ledger.read_source(h.drive, h.ctx.task_id, source) == HARD.encode("utf-8")
+        L.gate.set()
+        settled = _until(lambda: _settled_record(h, reference["record_id"]))
+        assert settled["verdict"]["aggregate"] == "FAIL" and not any(map(review_ledger.seat_open, settled["rows"]))
+        _until(lambda: _state(h).record_id == reference["record_id"] and L.tail["settle"])
+        assert _state(h).status == "blockers" and len(_physical_sends(h)) == 2
+    finally:
+        neighbour.set()
 
 
 def _finish_binding(h):
@@ -905,22 +1453,31 @@ def _finish_binding(h):
                                    skill_name="weather", state_drive_root=h.drive)
 
 
+def _assert_settled_read(text, reference, verdict):
+    assert text.startswith("Recorded skill review read at $0"), text
+    _, payload = text.split("\n", 1)
+    result = json.loads(payload)
+    assert (result["record_id"], result["state"], result["aggregate"]) == (reference["record_id"], "settled", verdict)
+    assert result["reused"] and result["cost"] == {"usd": 0, "unknown": False}
+
+
 @pytest.mark.parametrize("answer, status", [(CLEAN, "clean"), (HARD, "blockers")])
-def test_a_left_wave_finalizes_nothing_and_the_reissue_collects_it_at_zero(leaving, answer, status):
-    """The author leaves on an addressed message while the seat runs: the call returns pending with one send,
-    the lifecycle job ends as a non-failure and ran no tail (no dependencies, turn-on, reload or update
-    settlement; the kept update stays pending), review.json is untouched, and the author finish with that
-    reference is refused while the record is open. Released, the wave settles on its own (the record keeps
-    the frozen severity policy: a hard item called advisory still blocks) and the notice names the re-issue;
-    the re-issued call collects at $0, projects the record, runs the tail once and settles the update."""
+def test_left_wave_sends_one_completion_and_runs_setup_once(leaving, answer, status):
+    """One originating job runs setup once after the reviewers finish; its free reference only reads."""
     from ouroboros.skill_review_runner import _read_review_job, review_job_state_path
     from ouroboros.tools import skill_exec
 
     L, h = leaving, leaving.h
     h.answers["t1"] = answer
+    phases = []
+    def track(job, phase):
+        if job.kind == "review":
+            phases.append((job.id, phase))
+    h.monkeypatch.setattr("ouroboros.skill_lifecycle_queue._notify_chat_progress", track)
     reference = _leave(L)
+    assert all(phase in {"queued", "running"} for _, phase in phases), phases
     job = _read_review_job(review_job_state_path(h.drive, "weather"))
-    assert (job["status"], job["lifecycle_status"], job["review_status"]) == ("completed", "succeeded", "pending"), job
+    assert (job["status"], job["lifecycle_status"], job["review_status"]) == ("running", "running", "pending"), job
     assert job["record_id"] == reference["record_id"] and "still running" in job["error"]
     assert review_ledger.load_record(h.drive, reference["record_id"])["state"] == "pending"
     assert _state(h).status == "pending" and _state(h).record_id == "", "nothing projected for a left wave"
@@ -934,18 +1491,107 @@ def test_a_left_wave_finalizes_nothing_and_the_reissue_collects_it_at_zero(leavi
     record = _until(lambda: _settled_record(h, reference["record_id"]))
     assert record["verdict"]["aggregate"] == {"clean": "PASS", "blockers": "FAIL"}[status]
     [notice] = _until(lambda: _settled_notices(L))
-    assert "[Review settled]" in notice["text"] and "review_change(review_reference=the original reference)" in notice["text"]
-    assert _state(h).status == "pending", "the settled record reaches review.json on the next call (D6)"
+    assert "[Review settled]" in notice["text"] and "skill_review(skill=" in notice["text"]
+    for fact in ("weather", reference["content_hash"], reference["record_id"], "setup automatically"):
+        assert fact in notice["text"]
+    assert "committed or applied nothing" not in notice["text"]
+    _until(lambda: _state(h).record_id == reference["record_id"] and L.tail["settle"])
     _read_mail(L)
-    thread, box = L.call()
+    thread, box = L.call(review_reference=reference)
     text = L.join(thread, box)
-    assert "The review is still running" not in text and len(_physical_sends(h)) == 1, text
+    _assert_settled_read(text, reference, record["verdict"]["aggregate"])
+    assert len(_physical_sends(h)) == 1
     state = _state(h)
     assert (state.status, state.record_id) == (status, reference["record_id"])
     assert [len(calls) for calls in L.tail.values()] == [1, 1, 1, 1], L.tail
-    assert L.tail["settle"] == [("weather", {"expected_digest": reference["content_hash"], "landing_failed": False})]
-    collected = json.loads(text.rsplit("Review reference: ", 1)[1])
-    assert collected["record_id"] == reference["record_id"] and collected["job_id"] != reference["job_id"]
+    assert L.tail["settle"] == [("weather", {"expected_digest": reference["content_hash"], "landing_failed": False, "expected_update": {}})]
+    assert _read_review_job(review_job_state_path(h.drive, "weather"))["job_id"] == reference["job_id"]
+    assert [entry for entry in phases if entry[1] in {"completed", "failed", "cancelled"}] == [
+        (reference["job_id"], "completed")]
+
+
+
+def test_initial_progress_and_reference_survive_replacement_without_mail(leaving, monkeypatch):
+    from ouroboros import skill_review_runner as runner
+
+    monkeypatch.setattr(runner, "_HEARTBEAT_INTERVAL_SEC", 0.1)
+    from ouroboros.tools import skill_exec
+
+    L, h = leaving, leaving.h
+    text = L.join(*L.call())
+    assert "as review_reference" in text and "Setup resumes automatically" in text and "a new review if the files changed" in text
+    reference = json.loads(text.rsplit("Review reference: ", 1)[1])
+    assert L.sent.wait(5)
+    def current_card():
+        return runner.skill_review_ui_projection(h.drive, "weather")["current"]
+
+    first = current_card()
+    assert first["lifecycle_status"] == "running"
+    _until(lambda: current_card()["last_heartbeat_at"] > first["last_heartbeat_at"])
+    L.gate.set()
+    _until(lambda: _settled_record(h, reference["record_id"]))
+    _until(lambda: current_card()["lifecycle_status"] == "succeeded" and L.tail["settle"])
+    (h.skill_dir / "scripts" / "hello.py").write_text("print('version C')\n", encoding="utf-8")
+    read = skill_exec._handle_review_skill(h.ctx, skill="weather", review_reference=reference)
+    assert read.startswith("Recorded skill review read at $0") and "installed files differ" in read
+    assert json.loads(read.split("\n", 1)[1])["skill_review_reference"]["record_id"] == reference["record_id"]
+    assert len(_physical_sends(h)) == 1 and all(len(calls) == 1 for calls in L.tail.values())
+    [notice] = _until(lambda: _settled_notices(L))
+    assert reference["record_id"] in notice["text"] and "skill_review(skill=" in notice["text"]
+    assert reference["content_hash"] in notice["text"]
+
+
+def test_detached_tool_writes_one_verdict_before_its_reference_is_read(leaving, monkeypatch):
+    from ouroboros import skill_review
+
+    L, h = leaving, leaving.h
+    writes = []
+    persist = skill_review._persist_projection
+
+    def capture(ctx, skill, drive, outcome):
+        persist(ctx, skill, drive, outcome)
+        writes.append((outcome.content_hash, outcome.record_id))
+
+    monkeypatch.setattr(skill_review, "_persist_projection", capture)
+    text = L.join(*L.call())
+    reference = json.loads(text.rsplit("Review reference: ", 1)[1])
+    assert not writes and _state(h).status == "pending"
+    L.gate.set()
+    _until(lambda: _settled_record(h, reference["record_id"]))
+    _until(lambda: _state(h).record_id == reference["record_id"], timeout=10)
+    assert _state(h).status == "clean"
+    _assert_settled_read(L.join(*L.call(review_reference=reference)), reference, "PASS")
+    assert writes == [(reference["content_hash"], reference["record_id"])]
+
+
+def test_settlement_turns_on_the_requested_install_without_a_second_tool_call(leaving):
+    from ouroboros.skill_install_record import write_install_record
+    from ouroboros.skill_loader import load_enabled
+
+    L, h = leaving, leaving.h
+    write_install_record(h.drive, "weather", {"basis": "review", "release": {"digest": "sha256:test"},
+                         "source": {"id": "test-source"}, "turn_on_when_ready": True})
+    reference = _leave(L)
+    assert not load_enabled(h.drive, "weather")
+    L.gate.set()
+    _until(lambda: _settled_record(h, reference["record_id"]))
+    _until(lambda: load_enabled(h.drive, "weather") and L.tail["settle"], timeout=10)
+    assert _state(h).record_id == reference["record_id"] and L.tail["turn_on"] == ["weather"]
+
+
+def test_replacing_files_while_a_wave_runs_keeps_its_verdict_historical(leaving):
+    from ouroboros.skill_review_runner import read_review_job
+    from ouroboros.tools import skill_exec
+
+    L, h = leaving, leaving.h
+    reference = _leave(L)
+    (h.skill_dir / "scripts" / "hello.py").write_text("print('replacement')\n", encoding="utf-8")
+    L.gate.set()
+    _until(lambda: _settled_record(h, reference["record_id"]))
+    _until(lambda: read_review_job(h.drive, "weather").get("status") == "failed")
+    read = skill_exec._handle_review_skill(h.ctx, skill="weather", review_reference=reference)
+    assert "installed files differ" in read and _state(h).status == "pending"
+    assert not any(L.tail.values()) and len(_physical_sends(h)) == 1
 
 
 def test_a_reissue_while_the_left_wave_runs_rejoins_it_and_reads_the_frozen_severity_policy(leaving):
@@ -957,17 +1603,53 @@ def test_a_reissue_while_the_left_wave_runs_rejoins_it_and_reads_the_frozen_seve
     reference = _leave(L)
     _read_mail(L)
     thread, box = L.call()
-    thread.join(1.0)
-    assert thread.is_alive(), "the rejoin waits for the running wave instead of returning at once"
+    thread.join(0.2)
+    assert thread.is_alive()
     L.gate.set()
     text = L.join(thread, box)
-    assert len(_physical_sends(h)) == 1 and "The review is still running" not in text, text
+    assert "no_repo_mutation" in text and "The review is still running" not in text
+    _until(lambda: _settled_record(h, reference["record_id"]))
+    _until(lambda: _state(h).record_id == reference["record_id"] and L.tail["settle"])
+    text = L.join(*L.call(review_reference=reference))
+    _assert_settled_read(text, reference, "FAIL")
+    assert len(_physical_sends(h)) == 1
     state = _state(h)
     assert (state.status, state.record_id) == ("blockers", reference["record_id"])
     [finding] = [f for f in state.findings if not f.get("additional")]
     assert (finding["item"], finding["severity"]) == ("no_repo_mutation", "critical")
     record = review_ledger.load_record(h.drive, reference["record_id"])
     assert record["verdict"]["aggregate"] == "FAIL" and record["rows"][0]["answers"]["skill"]["critical"] == 1
+
+
+def test_a_reissue_reads_the_pending_skill_wave_without_its_attempt(leaving):
+    from ouroboros.review_state import load_state, update_state
+
+    L, h = leaving, leaving.h
+    reference = _leave(L)
+    _read_mail(L)
+    record_id = reference["record_id"]
+    pending = review_ledger.load_record(h.drive, record_id)
+    assert pending["state"] == "pending"
+
+    def evict(state):
+        [row] = [row for row in state.attempts if row.review_record_id == record_id]
+        state.attempts.remove(row)
+        return row
+
+    attempt = update_state(h.drive, evict)
+    try:
+        counts = len(_physical_sends(h)), len(load_state(h.drive).attempts)
+        text = L.join(*L.call(), timeout=10)  # same call without a reference, original seat still gated
+        assert text.startswith("Recorded skill review read at $0"), text
+        payload = json.loads(text.split("\n", 1)[1])
+        assert payload["skill_review_reference"] == reference
+        assert payload["state"] == "pending" and payload["aggregate"] == pending["verdict"]["aggregate"]
+        assert "this read sent nothing" in payload["collection_gap"]
+        assert payload["continuable_seats"] == [] and payload["dispatch_refusal"] is None
+        assert payload["cost"] == {"usd": 0.0, "unknown": False} and payload["wave_cost"]["unknown"] is True
+        assert (len(_physical_sends(h)), len(load_state(h.drive).attempts)) == counts
+    finally:
+        update_state(h.drive, lambda state: state.record_attempt(attempt))  # let the original fixture settle
 
 
 def test_a_left_wave_that_settles_without_a_verdict_admits_the_author_finish_only_after_it_settled(leaving):
@@ -985,6 +1667,7 @@ def test_a_left_wave_that_settles_without_a_verdict_admits_the_author_finish_onl
     L.gate.set()
     record = _until(lambda: _settled_record(h, reference["record_id"]))
     assert record["verdict"]["aggregate"] == "QUORUM_FAILED"
+    _until(lambda: L.tail["settle"])
     finished = skill_exec._author_finish_existing_skill_review(
         h.ctx, _finish_binding(h), "weather", disposition="accepted", rationale="No reviewer answered; I checked the script myself.",
         review_reference=reference)
@@ -1179,8 +1862,8 @@ def test_the_tool_author_hears_mail_while_the_wave_runs_and_a_left_wave_is_reiss
     assert binding and binding["task_id"] == "task-skill" and binding["drive_root"] == h.drive
     [kwargs] = watched
     assert kwargs["surface"] == "skill" and kwargs["record_id"] == reference["record_id"]
-    assert kwargs["reissue"] == "review_change(review_reference=the original reference)"
-    assert review_pause._LEFT_TOOLS["skill"] == "review_skill" and review_pause._LEFT_SURFACES["skill"] == "skill"
+    assert kwargs["reissue"] == "skill_review"
+    assert "review_skill" in review_pause._LEFT_TOOLS["skill"] and review_pause._LEFT_SURFACES["skill"] == "skill"
     assert review_pause.receptive_binding(SimpleNamespace(drive_root=h.drive, task_id="task-skill")) is None
 
 
@@ -1239,3 +1922,115 @@ def test_a_skill_record_creates_no_repo_review_debt_and_a_repo_record_no_skill_v
     assert [row["record_id"] for row in skill_record_rows(h.drive, "weather")] == [outcome.record_id]
     assert earlier_verdict(h.drive, find_skill(h.drive, "weather", repo_path=""))["record_id"] == outcome.record_id
     assert _skill_names_from_review_history(h.drive, "task-skill")["names"] == ["weather"]
+
+
+def test_install_starts_its_requested_panel_after_detached_earlier_wave(leaving, monkeypatch):
+    import threading
+
+    from ouroboros import skill_review_runner as runner, skill_source_install as install
+    from ouroboros.skill_loader import find_skill
+
+    h = leaving.h
+    a = _leave(leaving)
+    (h.skill_dir / "scripts" / "hello.py").write_text("print('revision B')\n", encoding="utf-8")
+    digest = find_skill(h.drive, "weather", repo_path="").content_hash
+    monkeypatch.setattr(install, "read_install_record", lambda *_: {"release": {"digest": digest}})
+    waiting, resume = threading.Event(), threading.Event()
+    run = runner.run_skill_review_lifecycle_blocking
+
+    def observe(*args, **kwargs):
+        result = run(*args, **kwargs)
+        if result.get("busy_content_hash") == a["content_hash"]:
+            waiting.set()
+            assert resume.wait(10)
+        return result
+
+    monkeypatch.setattr(runner, "run_skill_review_lifecycle_blocking", observe)
+    try:
+        install.start_review(h.drive, "weather", ctx=h.ctx, reviewers=["t1"], reason="Review replacement")
+        assert waiting.wait(10)
+        starter = next(t for t in threading.enumerate() if t.name == "skill-install-review-weather")
+        assert len(_physical_sends(h)) == 1
+    finally:
+        leaving.gate.set()
+        resume.set()
+    starter.join(30)
+    assert not starter.is_alive()
+    current = runner.read_review_job(h.drive, "weather")
+    assert current["job_id"] != a["job_id"] and current["content_hash"] == digest
+    assert _state(h).content_hash == digest and len(_physical_sends(h)) == 2
+
+
+@pytest.mark.parametrize("failure,page,code", [
+    ("auth_required", "Accounts and keys", "SKILL_REVIEW_AUTH_REQUIRED"),
+    ("connection_unavailable", "Accounts and keys", "SKILL_REVIEW_CONNECTION_UNAVAILABLE"),
+    ("remote_engine_disabled", "Claudexor engines", "SKILL_REVIEW_CONNECTION_UNAVAILABLE"),
+])
+def test_free_read_of_access_failure_names_recovery(harness, failure, page, code):
+    from ouroboros.tools.skill_exec import _handle_review_skill
+
+    h = harness
+    record = review_ledger.write_record(h.drive, {"record_id": "failed-access", "review_wave_id": "failed-access",
+        "state": "settled", "surface": "skill", "task_id": h.ctx.task_id, "verdict": {"aggregate": "QUORUM_FAILED"},
+        "subject": {"skill": "weather", "tree_sha": "digest"}, "rows": [
+            {"seat_id": "t1", "failure_code": failure, "reported_cause": "401" if failure == "auth_required" else "offline"}]})
+    h.ctx._active_builtin_tool_result = None
+    read = _handle_review_skill(h.ctx, skill="weather", review_reference={"record_id": record["record_id"], "content_hash": "digest"})
+    assert "Recorded skill review read at $0" in read and f"Settings › {page}" in read
+    assert h.ctx._active_builtin_tool_result.code == code
+    assert not h.sends and review_ledger.load_record(h.drive, record["record_id"]) == record
+
+
+@pytest.mark.parametrize("opened", [True, False], ids=["reservation", "before-reservations"])
+@pytest.mark.parametrize("retained", [True, False], ids=["request-kept", "request-gone"])
+def test_skill_rejoin_before_settlement_uses_original_billing_wave(harness, opened, retained):
+    """A crash between the send and the settlement. The record opened at the reservation is no verdict and names the
+    original purchase by itself; a wave sent before records opened there has only its retained request to name it."""
+    from dataclasses import replace
+    from ouroboros.review_state import load_state
+    from ouroboros.review_waiting import _recorded_wait_wave
+    from ouroboros.tools import review_change
+
+    h = harness
+    legacy_wave = "review:legacy-purchase:skill"
+    captured = {}
+    prepare = review_change._prepare_wave
+
+    def before_upgrade(*args, **kwargs):
+        return replace(prepare(*args, **kwargs), usage_wave_id=legacy_wave)
+
+    def crash(ctx, wave, facts, outcome, *args, **kwargs):
+        captured["wave"] = wave
+        raise SystemExit("before settlement")
+
+    with h.monkeypatch.context() as fault:
+        fault.setattr(review_change, "_prepare_wave", before_upgrade)
+        fault.setattr(review_change, "_settle", crash)
+        with pytest.raises(SystemExit, match="before settlement"):
+            _review(h, reviewers=["t1"], reason="fixture")
+    [attempt] = load_state(h.drive).filter_attempts(tool_name="review_skill")
+    wave = captured["wave"]
+    [row] = attempt.triad_raw_results
+    record = review_ledger.load_record(h.drive, wave.record_id)
+    assert (record["revision"], record["state"], record["review_wave_id"], record["task_id"]) == (
+        0, "pending", legacy_wave, h.ctx.task_id)
+    assert record["verdict"]["aggregate"] == "NOT_PERFORMED" and record["cost"]["unknown"] is True
+    assert [(seat["seat_id"], seat["operation_id"], seat["operation_state"]) for seat in record["rows"]] == [
+        ("t1", row["operation_id"], "pending_dispatch")]
+    if not opened:
+        review_ledger.record_path(h.drive, wave.record_id).unlink()
+    if not retained:
+        def missing(*args, **kwargs):
+            raise FileNotFoundError("retained request unavailable")
+        h.monkeypatch.setattr("ouroboros.tools.review_change_custody.recorded_commit_assignment", missing)
+    recovered = review_change._rejoin_wave(h.ctx, wave, attempt)
+    facts = review_change.wave_facts(h.ctx, recovered, outcome={}, forensic={})
+    known = opened or retained
+    assert facts["review_wave_id"] == (legacy_wave if known else "") and recovered.record_id == wave.record_id
+    if not opened:
+        record = review_ledger.write_record(h.drive, {"record_id": wave.record_id, "review_wave_id": facts["review_wave_id"],
+            "surface": "skill", "state": "pending", "subject": {"skill": "weather"}, "task_id": h.ctx.task_id,
+            "verdict": {"aggregate": "NOT_PERFORMED"}, "rows": [{"seat_id": "t1", "operation_id": row["operation_id"]}]})
+    entry = SimpleNamespace(task_id=h.ctx.task_id, review_wave_id=legacy_wave, review_slot_id="t1")
+    assert _recorded_wait_wave(h.ctx, h.drive, entry, row["operation_id"]) == (record if known else None)
+    assert len(h.sends) == 1

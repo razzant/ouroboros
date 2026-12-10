@@ -62,6 +62,7 @@ def test_cold_launcher_panic_stops_task_bound_skill_with_slow_census(tmp_path):
     from ouroboros.process_census import is_scope_name
     from ouroboros.process_containment import ProcessContainer
     from ouroboros.test_environment import isolated_environment, retain_tree
+    from tests._shared import suite_python
 
     repo = Path(__file__).resolve().parents[1]
     # A fresh source prevents live scope markers, engine homes or credentials
@@ -72,7 +73,7 @@ def test_cold_launcher_panic_stops_task_bound_skill_with_slow_census(tmp_path):
     container, launcher = ProcessContainer(), None
     try:
         with (root / "launcher.log").open("w") as output:
-            launcher = container.spawn([sys.executable, "-m", MODULE, "launcher"],
+            launcher = container.spawn([suite_python(), "-m", MODULE, "launcher"],
                                        cwd=repo, env=env, stdout=output, stderr=output)
             code = launcher.wait(timeout=60)
         logs = "\n".join(path.read_text(errors="replace") for path in root.glob("*.log"))

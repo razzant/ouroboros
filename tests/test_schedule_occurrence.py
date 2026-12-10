@@ -11,7 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from ouroboros.task_results import load_task_result, write_task_result
+from ouroboros.task_results import list_task_results, load_task_result, write_task_result
 from tests._store_shared import delete_result, unreadable_result
 
 
@@ -60,6 +60,49 @@ def _project(q, pid="proj", folder=None):
     from ouroboros.projects_registry import create_project
 
     return create_project(q.root, pid, name="Room", working_dir=str(folder or ""))
+
+
+_PUBLISHED_AT = "2026-08-01T06:00:00+00:00"
+
+
+def _store_rows(q, *rows):
+    """Put rows on the table exactly as an older release left them, beside the rows already there."""
+    from supervisor import queue_schedules
+
+    store = q.queue.load_schedule_store(q.root)
+    queue_schedules._write_scheduled_tasks({**store, "tasks": [*(store.get("tasks") or []), *rows]}, q.root)
+
+
+def _published_owner(q, schedule_id="a1b2c3d4", *, once=False, marks=None, **template):
+    """A row in the form the owner's Schedules door stored through v7.5.1 (its CLI ``schedule add`` body plus
+    the upsert's clocks): no source, relationship, origin or resource intent. ``template`` adds what that door
+    accepted in the task, ``marks`` what a later writer set on the row; a cron row keeps the run history that
+    release's scheduler wrote on it."""
+    text = "Summarize the morning notes"
+    row = {"id": schedule_id, "name": "Morning digest", "description": text, "enabled": True, "timezone": "",
+           "trigger": ({"type": "once", "run_at": "2000-01-01T00:00:00+00:00"} if once
+                       else {"type": "cron", "expr": "0 9 * * *"}),
+           "task": {"type": "task", "text": text, "description": text, **template},
+           "created_at": _PUBLISHED_AT, "updated_at": _PUBLISHED_AT, "next_run_at": "2000-01-01T00:00:00+00:00",
+           **(marks or {})}
+    if not once:
+        write_task_result(q.root, "earlier-run", "completed", chat_id=template.get("chat_id", 1))
+        row.update(last_run_at="2026-08-02T09:00:00+00:00", last_task_id="earlier-run")
+    _store_rows(q, row)
+    return row
+
+
+def _followup_v744(q, *, origin="origin1"):
+    """A follow-up in the form the task tool stored through v7.4.4, as that release's Activity toggle wrote it
+    back: its top-level ``source`` lost, its template's own source and origin kept."""
+    text = "Check the ledger again"
+    row = {"id": f"followup-{origin}-0a1b2c", "name": f"Follow-up of task {origin}", "description": text,
+           "enabled": True, "timezone": "", "trigger": {"type": "once", "run_at": "2000-01-01T00:00:00+00:00"},
+           "task": {"type": "task", "text": text, "description": text, "chat_id": 1, "metadata": {
+               "source": "task_followup", "origin_task_id": origin, "origin_root_task_id": origin}},
+           "created_at": _PUBLISHED_AT, "updated_at": _PUBLISHED_AT, "next_run_at": "2000-01-01T00:00:00+00:00"}
+    _store_rows(q, row)
+    return row
 
 
 def test_one_occurrence_one_receipt_with_the_room_address(q, monkeypatch):
@@ -142,6 +185,10 @@ def test_final_schedule_snapshot_has_its_own_q_phase(q, monkeypatch, write_snaps
 
 def test_capacity_waits_on_the_row_without_phantom_roots(q, monkeypatch):
     from ouroboros import consciousness_allowance
+    from supervisor import state
+
+    # The wake row is the mind's own work: confirm the switch On, so the cap (not own time) holds it.
+    state.update_state(lambda st: st.update(bg_consciousness_enabled=True), confirm=("bg_consciousness_enabled",))
     monkeypatch.setenv("OUROBOROS_CONSCIOUSNESS_MAX_TASKS", "1")
     monkeypatch.setattr(consciousness_allowance, "allowance_window", lambda _root: {
         "status": "available", "limit_usd": 10.0, "settled_usd": 0.0, "accounted_usd": 0.0, "unknown_unmetered": 0, "resets_at": ""})
@@ -169,7 +216,10 @@ def test_capacity_waits_on_the_row_without_phantom_roots(q, monkeypatch):
 
 def test_a_named_continuation_is_outside_the_cap_but_not_outside_money(q, monkeypatch):
     from ouroboros import consciousness_allowance
+    from supervisor import state
 
+    # The wake rows are the mind's own work: confirm the switch On, so the cap and the money window decide.
+    state.update_state(lambda st: st.update(bg_consciousness_enabled=True), confirm=("bg_consciousness_enabled",))
     monkeypatch.setenv("OUROBOROS_CONSCIOUSNESS_MAX_TASKS", "1")
     window = {"status": "available", "limit_usd": 10.0, "settled_usd": 0.0, "accounted_usd": 0.0, "unknown_unmetered": 0, "resets_at": ""}
     monkeypatch.setattr(consciousness_allowance, "allowance_window", lambda _root: dict(window))
@@ -320,6 +370,122 @@ def test_a_legacy_followup_recovers_only_from_its_origin_record(q, tmp_path, ori
         assert task["metadata"]["resource_intent"]["recovered_from"] == "origin1"
     else:
         assert not task.get("workspace_root") and task["metadata"]["resource_intent"]["kind"] == "system_repo"
+
+
+@pytest.mark.parametrize("form,shape", [
+    *((form, "published") for form in ("main_cron", "main_once", "room_named", "room_folderless", "room_chat_only")),
+    *((form, shape) for shape in ("chosen_id", "empty_task_id", "owner_metadata", "owner_source") for form in ("main_cron", "room_named")),
+])
+def test_a_published_owner_door_row_runs_in_place_under_that_doors_rule(q, tmp_path, form, shape):
+    """Before v7.6.0 the owner's door stamped no resource intent. Such a row fires again under its own id,
+    history and result room, with that door's resource: Main's system repo, or the room its task names.
+    That door kept the id and template metadata it was sent; its ``source=owner`` and relationship stamp
+    reached development builds days before its intent stamp."""
+    folder = tmp_path / "room-folder"
+    folder.mkdir()
+    room = _project(q, folder=None if form == "room_folderless" else folder)
+    template = {"room_named": {"project_id": "proj"}, "room_folderless": {"project_id": "proj"},
+                "room_chat_only": {"chat_id": room["chat_id"]}}.get(form, {})
+    if shape == "owner_metadata":
+        template["metadata"] = {"source": "owner"}
+    marks = ({"source": "owner", "followup_relation": {"kind": "independent", "revision": "r1"}}
+             if shape == "owner_source" else None)
+    owner_id = {"chosen_id": "followup-invoices", "empty_task_id": "followup--0a1b2c"}.get(shape, "a1b2c3d4")
+    published = _published_owner(q, owner_id,
+                                 once=form == "main_once", marks=marks, **template)
+    q.queue.check_scheduled_tasks()
+    q.queue.check_scheduled_tasks()  # a repeat pass adds nothing
+    [task] = q.pending
+    row = _rows(q)[published["id"]]
+    assert not row.get("hold") and row["occurrence"]["task_id"] == task["id"]
+    assert task["metadata"]["schedule_id"] == published["id"]
+    assert load_task_result(q.root, task["id"])["schedule_admission"]["token"] == row["occurrence"]["token"]
+    # The definition stays what that door wrote: the recovered intent rides the occurrence's task alone.
+    stored = ("task", "created_at", "source", "followup_relation")
+    assert {key: row.get(key) for key in stored} == {key: published.get(key) for key in stored}
+    in_room = form in {"room_named", "room_folderless"}
+    assert task["metadata"]["resource_intent"] == {**({"kind": "room_default", "project_id": "proj"} if in_room
+                                                       else {"kind": "system_repo"}), "recovered_from": "owner_door"}
+    assert task["chat_id"] == (room["chat_id"] if form == "room_chat_only" else 1)  # its room, else the owner's
+    # A room's chat address alone never selects that room or its folder.
+    assert str(task.get("project_id") or "") == ("proj" if in_room else "")
+    assert task.get("workspace_root", "") == (str(folder.resolve()) if form == "room_named" else "")
+    if form != "main_once":
+        assert task["metadata"]["schedule_occurrence"]["previous_task_id"] == "earlier-run"
+
+
+@pytest.mark.parametrize("case", ["explicit_none", "explicit_resource", "lost_source", "lost_source_origin_proves",
+                                  "lost_source_edited", "lost_source_replaced", "skill_id", "foreign_source",
+                                  "template_source", "relation_only", "no_template"])
+def test_only_an_owner_door_row_takes_that_doors_rule(q, tmp_path, case):
+    """A recorded intent outranks that rule, and no other writer's row, with or without its marks, gets it."""
+    folder, other = tmp_path / "room-folder", tmp_path / "other-folder"
+    folder.mkdir()
+    other.mkdir()
+    _project(q, folder=folder)
+    if case.startswith("explicit"):
+        intent = ({"kind": "explicit_none", "project_id": "proj"} if case == "explicit_none"
+                  else {"kind": "explicit_resource", "root": str(other)})
+        _published_owner(q, once=True, project_id="proj", metadata={"resource_intent": intent})
+        q.queue.check_scheduled_tasks()
+        [task] = q.pending
+        assert task["metadata"]["resource_intent"] == intent  # as recorded: nothing recovered
+        assert task.get("workspace_root", "") == ("" if case == "explicit_none" else str(other.resolve()))
+        return
+    if case.startswith("lost_source"):
+        sid = _followup_v744(q)["id"]
+        if case == "lost_source_origin_proves":
+            write_task_result(q.root, "origin1", "completed", workspace_root=str(other), workspace_mode="external")
+        elif case == "lost_source_edited":
+            # A later agent edit normalizes the template (its origin ids go, its own source stays); the owner then
+            # turns it off and on again: neither writer is the door that made it.
+            assert q.queue.patch_scheduled_task(sid, {"objective": "Check the ledger once more"}, reason="edit",
+                                                actor="agent:schedule_update")["status"] == "updated"
+            assert _rows(q)[sid]["task"]["metadata"]["source"] == "task_followup"
+            assert "origin_task_id" not in _rows(q)[sid]["task"]["metadata"]
+            for action in ("disable", "restore"):
+                assert q.queue.mutate_scheduled_task(action, sid, reason="owner", actor="owner:gateway",
+                                                     writer_kind="owner")["ok"]
+        elif case == "lost_source_replaced":
+            from tests.test_schedule_transition_repair import _api
+
+            # The owner's door replaces the whole template: only the follow-up's own id still says what it is.
+            _api(q, {"id": sid, "name": "Ledger", "trigger": {"type": "once", "run_at": "2000-01-01T00:00:00Z"},
+                     "task": {"type": "task", "text": "Ledger", "chat_id": 1}})
+            assert "source" not in str(_rows(q)[sid]["task"].get("metadata"))
+    else:
+        sid = "skill-weekly-report" if case == "skill_id" else "a1b2c3d4"
+        marks = {"foreign_source": {"source": "migration_import"},
+                 "relation_only": {"followup_relation": {"kind": "independent"}}}.get(case)
+        template = {"metadata": {"source": "task_followup"}} if case == "template_source" else {}
+        row = _published_owner(q, sid, once=True, marks=marks, **template)
+        if case == "no_template":
+            from supervisor import queue_schedules
+
+            store = q.queue.load_schedule_store(q.root)
+            queue_schedules._write_scheduled_tasks({**store, "tasks": [
+                {key: value for key, value in row.items() if key != "task"}]}, q.root)
+    q.queue.check_scheduled_tasks()
+    if case == "lost_source_origin_proves":  # the origin's own record wins
+        [task] = q.pending
+        assert task["metadata"]["resource_intent"]["recovered_from"] == "origin1"
+        assert task["workspace_root"] == str(other.resolve())
+        return
+    assert q.pending == [] and _rows(q)[sid]["hold"]["reason"] == "resource_intent_unknown"
+    assert "resource_intent" not in str(_rows(q)[sid].get("task"))
+
+
+def test_a_spent_published_one_shot_never_fires_again(q):
+    """That rule changes only what a firing row runs with: v7.5.1's spent one-shot, even after its owner
+    turned it back on, stays history. (Rows that are off or deleted are never claimed at all.)"""
+    write_task_result(q.root, "earlier-run", "completed", chat_id=1)
+    row = _published_owner(q, once=True, marks={"completed_at": "2026-08-02T09:00:00+00:00", "next_run_at": "",
+                                                 "last_run_at": "2026-08-02T09:00:00+00:00",
+                                                 "last_task_id": "earlier-run"})
+    for _ in range(2):
+        q.queue.check_scheduled_tasks()
+    assert q.pending == [] and "occurrence" not in _rows(q)[row["id"]]
+    assert {result["task_id"] for result in list_task_results(q.root)} == {"earlier-run"}
 
 
 @pytest.mark.parametrize("change", ["disable", "rebind", "delete"])
@@ -611,7 +777,10 @@ def test_receipt_and_dispatch_mark_are_monotonic_and_require_committed_identity(
 def test_the_allowance_is_read_just_before_admission_not_during_prepare(q, monkeypatch):
     from ouroboros import consciousness_allowance
     from supervisor import schedule_occurrence as occurrences
+    from supervisor import state
 
+    # The wake row is the mind's own work: confirm the switch On, so admission reads the allowance itself.
+    state.update_state(lambda st: st.update(bg_consciousness_enabled=True), confirm=("bg_consciousness_enabled",))
     window = {"status": "available", "limit_usd": 10.0, "settled_usd": 0.0, "accounted_usd": 0.0, "unknown_unmetered": 0, "resets_at": ""}
     monkeypatch.setattr(consciousness_allowance, "allowance_window", lambda _root: dict(window))
     _row(q, intent={"kind": "system_repo"}, metadata={"initiator": "consciousness"})

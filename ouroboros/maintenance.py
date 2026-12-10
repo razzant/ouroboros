@@ -24,9 +24,9 @@ settlement under the queue lock and the supervisor's liveness probe) stays in th
 fresh child owns no queue. After an ordinary child run not ended by Stop or Panic the server tells the owner
 once what each one-time walk did, when it is over (``delegate_result_taken``/``historical_retirement.deliver_receipt``).
 
-Lanes: ``custody_trash`` and ``wal_checkpoint`` each run in a child of their own (``--lane trash``, ``--lane
-checkpoint``: ``OWN_LANES``), every other job in the ordinary one, so neither a moved drive's deletion nor the
-WAL checkpoint waits behind packing or an import; a child started without ``--lane`` runs every job.
+Lanes: trash, WAL checkpoint and evidence packing each have one child of their own (``OWN_LANES``);
+ordinary jobs cannot starve a census, and a slow census cannot hold them. Only manual runs without a lane
+use the whole catalog. The packing lane reads its own revision, not the promotion inventory.
 
 Child half: ``main`` (``python -m ouroboros.maintenance [--lane LANE]``) lowers its priority and runs its lane's ``JOBS``
 in order, each asking its own facts again, and prints one bounded JSON report.
@@ -35,11 +35,13 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import contextvars
 import importlib
 import json
 import logging
 import os
 import pathlib
+import sqlite3
 import sys
 import threading
 import time
@@ -301,69 +303,206 @@ def _analyze_run(root: pathlib.Path, should_stop: Callable[[], bool]) -> Dict[st
 def _packing_inputs(root: pathlib.Path) -> Dict[str, Any]:
     """The facts the packing rule reads, cheaply: the store's terminal-write counter (a task closing
     or a closed task written again moves it; a live task's writes do not; one meta row, never a read
-    over the rows), whether archived usage segments wait, whether the evidence index awaits its rebuild
+    over the rows), whether archived usage segments wait (``None``: unknown), whether the evidence index awaits its rebuild
     (``evidence_packs.index_owed``: stats, nothing of the packs opened) and whether any loose evidence exists."""
     from ouroboros import evidence_packer, evidence_packs
 
     return {"terminal": _plain(evidence_packer.terminal_revision(root)),
             "archive_pending": evidence_packer.archive_pending(root), "index_owed": evidence_packs.index_owed(root),
+            "publication_pending": evidence_packer.publication_pending(root),
             "loose": any(_any_entry(root / rel) for rel in ("observability/calls", "task_results/artifacts"))}
 
 
 def _packing_due(root: pathlib.Path, row: Dict[str, Any], facts: Dict[str, Any], child: bool) -> bool:
-    """Evidence may wait when archived usage segments wait or the evidence index awaits its rebuild
-    (only the pass rebuilds it, so even a quiet install is due once its file is gone or a reader marked
-    it unusable), or when loose evidence exists and the
-    terminal rows moved since the last pass, or the last pass unlinked (one more look is owed: it
-    records the moved directories' stamps), or it left candidates unfinished (``pending``: deferred
-    by a held custody lock, busy files, faults, a manifest a candidate wrote after the census) and the
-    store has been written since that pass began
-    (the contender that held the lock or the file writes its receipt, during the pass or after it;
-    nothing but a write re-arms it, so a persistent fault costs one pass per store change, never a
-    tight loop); in the child the unfinished work runs whenever the child runs for another reason."""
-    inputs = _packing_inputs(root)
+    """A blocked index does not hold independent work. Ended runners, changed witnesses, addressed
+    reader outcomes and completed legacy backfill can wake a pass; unchanged faults use the retry look."""
+    from ouroboros import evidence_index_retry as index_retry, evidence_pack_publication as publication
+    from ouroboros import evidence_packer, evidence_packs
+
+    alive = maintenance_jobs.runner_alive(row) if row.get("state") == "running" else None
+    if alive is True and (root / "state" / "packs_sweep.lock").exists():
+        return False  # this owner has the pass, even if more evidence is already loose
+    ended = row.get("state") == "running" and alive is False
+    inputs, look = _packing_inputs(root), child or facts.get("retry_child_fault", False)
+    archive = inputs["archive_pending"]  # None: its listing refused, a fault the retry look asks again, never each look
+    if archive or archive is None and look or evidence_packer.child_index_due(root, retry_fault=look):
+        return True
+    if evidence_packs.index_retry_blocked(root, row.get("publication_retry")):
+        return ended
+    retry, directory = bool(facts.get("retry_child_fault")), evidence_packs.packs_dir(root)
+    receipts = inputs["publication_pending"] and (retry or row.get("publication_faults") != publication.snapshot(directory))
+    if evidence_packs.index_retry_blocked(root, row.get("index_retry")):
+        return ended or (receipts and row["index_retry"]["kind"] == "space")
+    if ended or inputs["index_owed"] or index_retry.sidecars_changed(directory, row.get("sidecar_retry")):
+        return True
+    if receipts or retry and index_retry.sidecars_read(directory, row.get("sidecar_retry"), evidence_packs.read_sidecar):
+        return True  # what a finished pass left as it was waits for the retry look: receipts, a sidecar that reads now
+    if inputs["loose"] and (after := evidence_packer.backfill_position(row)) is not None:
+        with store.open_store(root, write=False) as txn:
+            if evidence_packer.pending_plan_backfill(txn, check=True, after=after):
+                return True
     unfinished = bool(row.get("pending")) and (child or facts["revision"] != row.get("revision"))
-    return inputs["archive_pending"] or inputs["index_owed"] or (inputs["loose"] and (
-        row.get("terminal") != inputs["terminal"] or not row.get("quiet") or unfinished))
+    if unfinished and row.get("legacy_backfill"):
+        from ouroboros.store_hot_facts import legacy_plan_reader_backfill
+
+        with store.open_store(root, write=False) as txn:
+            unfinished = not legacy_plan_reader_backfill(txn)[0]
+    return inputs["loose"] and bool(
+        row.get("state") == "running" or row.get("cursor") or row.get("terminal") != inputs["terminal"]
+        or not row.get("quiet") or unfinished or not evidence_packer.census_body_matches(
+            row.get("body"), evidence_packer.store_body(root)) or evidence_packer.moved_holds(root, row.get("held"), retry=retry))
 
 
 def _packing_run(root: pathlib.Path, should_stop: Callable[[], bool]) -> Dict[str, Any]:
-    """Discovery (archives and an owed index rebuild first, then the first changed task stamp) and, when
-    it finds work, one packing pass, both over the census the job row addresses: the rows written terminal since the
-    position the last pass recorded (``census``, the counter it read before its pass, under the store's
-    body fact ``body``) and the candidates it left (``pending``); every loose folder only without a
-    readable position (``evidence_packer.census_since``: the first run, an older body's pass, another
-    HEAD booted on the store since, a counter that went back). The inputs are read before the pass and
-    recorded after it, so a task closing during the
-    pass makes the next look differ. A pass that unlinked records ``quiet: False``; one that left
-    candidates deferred, busy, faulted or written a manifest after the census records their ids as
-    ``pending`` with the store revision
-    it has seen: the one its own record leaves when nothing else wrote during the pass, else the
-    one the pass began at, since a write during the pass (the contender's receipt, committed after
-    the deferral and before this record) is one the pass has not seen, and recording the later
-    revision would swallow it (``_packing_due`` re-arms on the next write; a quiet install then
-    retries once and rests until the store moves again). A raised discovery or pass records
-    nothing: the job stays due for the next look."""
-    from ouroboros import evidence_packer, evidence_packs as packs
+    """Publish the parent archive, then repair retained drives outside its claim, even after failure (never nested
+    sweep locks). Record the parent's error under its claim. Storage stays running until this runner finishes."""
+    from ouroboros import evidence_packer
+    from ouroboros.process_identity import process_kernel_birth
 
-    row = maintenance_jobs.job(root, "evidence_packing") or {}
-    inputs = _packing_inputs(root)
-    began = _revision(root)  # the census reads the store after this point
-    body = evidence_packer.store_body(root)
-    since, owed = evidence_packer.census_since(row, inputs["terminal"], body), evidence_packer.owed_ids(row)
-    report: Dict[str, Any] = {"status": "completed", **dict.fromkeys(evidence_packer.COUNTERS, 0), "unfinished": []}
-    if evidence_packer.packing_pending(root, should_stop, since=since, owed=owed):
-        report = evidence_packer.run_pass(root, since=since, owed=owed)
-        packs.record_storage_pack(root, phase=report["status"], **{key: report[key] for key in evidence_packer.COUNTERS})
     if should_stop():
-        return {"state": "pending", "items": report["examined"]}
-    with store.open_store(root, write=True) as txn:  # one write: the row and the revision it has seen
-        seen = txn.revision() + 1 if txn.revision() == began else began
-        maintenance_jobs.record_in(txn, "evidence_packing", state="done", terminal=inputs["terminal"],
-                                   census=inputs["terminal"], body=body, quiet=not report["unlinked"],
-                                   pending=list(report["unfinished"]), revision=seen,
-                                   packed=report["packed"], examined=report["examined"])
-    return {"state": "done", "items": report["examined"]}
+        return {"state": "pending", "items": 0}
+    runner, claimed, failure = {"pid": os.getpid(), "birth": process_kernel_birth(os.getpid())}, False, None
+    result: Dict[str, Any] = {"state": "pending", "items": 0}
+    try:
+        with evidence_packer.claim_sweep(root) as sweep:
+            claimed = True
+            try:
+                result = _packing_pass(root, should_stop, sweep, runner)
+            except Exception as exc:  # its error, written while the claim keeps any later runner from the row
+                failure = exc
+                if not _contention(exc):
+                    _last_error(root, "evidence_packing", exc)
+    except Exception as exc:  # the claim's own acquisition or release
+        failure = failure or exc
+    if claimed:  # a contender's claim is its own run's, with its own repairs
+        try:
+            if not should_stop():
+                evidence_packer.repair_children(root, should_stop)
+        except Exception as exc:
+            failure = failure or exc
+        try:
+            if failure or (result["state"] == "done" and evidence_packer.child_index_pending(root)):
+                result["state"] = "pending"
+            maintenance_jobs.finish_runner(root, "evidence_packing", runner, result["state"])
+        except (store.StoreError, sqlite3.Error):  # its ended runner is due again
+            log.warning("The packing run's end was not recorded", exc_info=True)
+    if failure is not None:
+        raise failure
+    return result
+
+
+def _serve_blocked_index(root: pathlib.Path, row: dict, sweep, held: Optional[dict], should_stop) -> Optional[int]:
+    """Under a rebuild hold, work independent of that rebuild can still finish. The receipt may in turn wait for an
+    index lock: releasing it makes the *receipt* due even if the disk is still too full for a rebuild, so only receipts
+    left by their own faults are recorded as they are (``publication_faults``) for the retry look. A usage segment the
+    full disk refuses stays, its fault row written last: neither holds back a sealed pair or the row's witness."""
+    from ouroboros import evidence_pack_publication as publication, evidence_packer, evidence_packs as packs
+
+    retry, receipt = row.get("index_retry"), row.get("publication_retry")
+    locked = packs.index_retry_blocked(root, receipt)
+    blocked = packs.index_retry_blocked(root, retry)
+    if not locked and not blocked:
+        return None
+    archived, fault = evidence_packer.try_usage_archive(root, should_stop)
+    left = None
+    if not locked and not should_stop():
+        receipt = None
+        if retry["kind"] == "space" and evidence_packer.publication_pending(root):
+            try:
+                evidence_packer.finish_publication(root, sweep=sweep, held=held)
+            except packs.IndexRebuildBlocked as exc:
+                receipt = exc.retry
+            left = None if receipt else publication.snapshot(packs.packs_dir(root)) or None
+    maintenance_jobs.record(root, "evidence_packing", index_retry=retry if blocked else None,
+                            publication_retry=receipt, publication_faults=left)
+    if isinstance(fault, Exception):
+        packs.record_storage_pack(root, phase="fault", task_id="", exception_class=type(fault).__name__)
+    return archived
+
+
+def _packing_pass(root: pathlib.Path, should_stop: Callable[[], bool], sweep, runner: Dict[str, Any]) -> Dict[str, Any]:
+    """Under the runner's claim, prepare once and run one census. The index witness blocks only dependent work.
+    Save each page of a whole census (cursor, done and addressed reader holds); an interrupted search cannot
+    advance the finished frontier. The usage archive gets one turn even when index preparation fails."""
+    from ouroboros import evidence_pack_publication as publication, evidence_packer, evidence_packs as packs
+
+    name = "evidence_packing"
+    row = maintenance_jobs.job(root, name) or {}  # under the claim: the row a finished owner left, read fresh
+    waits = row.get("held") if isinstance(row.get("held"), dict) else {}
+    moved = evidence_packer.moved_holds(root, waits, retry=_RETRY_LOOK.get())  # before the store's write
+    waits = {task: folders for task, folders in waits.items() if task not in moved}
+    with store.open_store(root, write=True) as txn:
+        owed, after = (*evidence_packer.owed_ids(row), *moved), evidence_packer.backfill_position(row)
+        if after is not None:  # one page per pass, its place saved with it: the pass's pending carries the page
+            page = evidence_packer.pending_plan_backfill(txn, after=after)
+            owed = (*owed, *page)
+            after = page[-1] if len(page) == evidence_packer.CENSUS_PAGE else True
+        owed = tuple(dict.fromkeys(owed))
+        if "last_error" in row:
+            maintenance_jobs.forget_in(txn, name, "last_error")
+        maintenance_jobs.record_in(txn, name, state="running", pending=list(owed), runner=runner,
+                                   sidecar_retry=evidence_packer.UNSETTLED, **({} if after is None else {"packet_reader_backfill": after}))
+    try:
+        held = None if _RETRY_LOOK.get() else row.get("publication_faults")  # unchanged receipts: the retry look's
+        blocked_items = _serve_blocked_index(root, row, sweep, held, should_stop)
+        if blocked_items is not None:
+            return {"state": "pending", "items": blocked_items}
+        try:
+            evidence_packer.prepare_sweep(root, sweep, held=held)
+        except Exception:
+            archived, fault = evidence_packer.try_usage_archive(root, should_stop)
+            if archived or isinstance(fault, Exception):
+                with contextlib.suppress(Exception):  # a diagnostic failure must not replace the index failure
+                    packs.record_storage_pack(root, phase="usage_archive", archived=archived,
+                                              exception_class=type(fault).__name__ if fault else None)
+            raise
+        if row.get("index_retry") is not None or row.get("publication_retry") is not None:
+            maintenance_jobs.record(root, name, index_retry=None, publication_retry=None)
+        seen = _revision(root)  # after our own receipts, before the census: then only our own writes move it
+        inputs = _packing_inputs(root)
+        body = evidence_packer.store_body(root)
+        walk = evidence_packer.saved_walk(row, inputs["terminal"], body)
+        since = None if walk else evidence_packer.census_since(row, inputs["terminal"], body)
+        done = int(row.get("done") or 0) if walk else 0
+
+        def own(txn: store.Txn) -> int:
+            return txn.revision() + 1 if txn.revision() == seen else seen
+
+        def saved(place: int, report: Dict[str, Any]) -> None:
+            nonlocal done, seen
+            done += evidence_packer.CENSUS_PAGE
+            packs.record_storage_pack(root, phase="portion", done=done,
+                                      **{key: report[key] for key in evidence_packer.COUNTERS if report[key]})
+            with contextlib.suppress(store.StoreBusy):  # the next place covers this one's
+                with store.open_store(root, write=True) as txn:
+                    ours = own(txn)
+                    maintenance_jobs.record_in(  # every owed name came before any page: it is in ``unfinished`` or done
+                        txn, name, done=done, pending=sorted(report["unfinished"]), held=report["held"] or None,
+                        cursor={"terminal": inputs["terminal"], "body": body, "before": place})
+                seen = ours
+
+        report = evidence_packer.run_pass(root, sweep=sweep, since=since, owed=owed, stop=should_stop, walk=walk,
+                                          saved=saved, through=inputs["terminal"], held=waits)
+        packs.record_storage_pack(root, phase=report["status"], **{key: report[key] for key in evidence_packer.COUNTERS})
+        missing = evidence_packer.sidecar_retry(root)  # what the next pass waits for, read outside the store's write
+        left = publication.snapshot(packs.packs_dir(root))
+        if report["status"] == "interrupted" or should_stop():
+            # An interrupted pass keeps what it left owed: the next pass is told what to continue
+            # instead of re-deriving it from the whole history.
+            owed_now = sorted(set(owed) | set(report.get("unfinished") or ()))
+            maintenance_jobs.record(root, name, pending=owed_now, held=report["held"] or None)
+            return {"state": "pending", "items": report["examined"]}
+        with store.open_store(root, write=True) as txn:  # the census's facts; its runner's run ends the row
+            maintenance_jobs.record_in(txn, name, terminal=inputs["terminal"], census=inputs["terminal"], body=body,
+                                       quiet=not report["unlinked"], pending=report["unfinished"], revision=own(txn),
+                                       packed=report["packed"], examined=report["examined"], index_retry=None,
+                                       cursor=None, done=None, sidecar_retry=missing, publication_faults=left or None,
+                                       held=report["held"] or None, legacy_backfill=sweep.legacy_backfill)
+        pending = report.get("usage_pending") or (sweep.legacy_backfill and report["unfinished"])
+        return {"state": "pending" if pending else "done", "items": report["examined"]}
+    except packs.IndexRebuildBlocked as exc:
+        maintenance_jobs.record(root, name, index_retry=exc.retry)
+        return {"state": "pending", "items": 0}
 
 
 def _dialogue_due(root: pathlib.Path, row: Dict[str, Any], facts: Dict[str, Any], child: bool) -> bool:
@@ -456,17 +595,18 @@ JOBS: Dict[str, tuple] = {
     "hot_facts": (_hot_facts_due, _hot_facts_run),
     "ended_plan_asks": (plan_collection_job.due, plan_collection_job.run),
     "custody_trash": (_trash_due, _trash_run),  # before retirement: a removed drive's bytecode goes in the same pass
+    "child_ref_promotion": (_promotion_due, _promotion_run),  # promote child refs before retirement checks drives
     "runtime_retirement": (maintenance_retirement.due, maintenance_retirement.run),
-    "child_ref_promotion": (_promotion_due, _promotion_run),
     "temp_sweep": (_temp_due, _temp_run),
     "sqlite_analyze": (_analyze_due, _analyze_run),
     "record_compression": (record_compression.due, record_compression.run),
     "wal_checkpoint": (store_checkpoint.due, store_checkpoint.run),  # the WAL logs' backlog (its own lane)
-    "evidence_packing": (_packing_due, _packing_run),  # last: its quiet fact follows every other write
+    "evidence_packing": (_packing_due, _packing_run),  # last for a manual all-jobs run
 }
 JOB_NAMES = tuple(JOBS)
-# The lanes beside the ordinary one, each with a child of its own; their jobs read no store facts.
-OWN_LANES = {"trash": ("custody_trash",), "checkpoint": (store_checkpoint.NAME,)}
+# The lanes beside the ordinary one, each with a child of its own; none reads the ordinary jobs' store facts (packing
+# reads the store's revision).
+OWN_LANES = {"trash": ("custody_trash",), "checkpoint": (store_checkpoint.NAME,), "packing": ("evidence_packing",)}
 LANES = ("ordinary", *OWN_LANES)
 # A job whose physical fact can show, before its row is read, that it has no work: while that fact says so, the
 # dispatcher's look reads no row for it, so a quiet install, or one whose stores keep no WAL log, opens no store.
@@ -485,15 +625,16 @@ def lane_jobs(lane: Optional[str] = None) -> tuple:
     return tuple(name for name in JOBS if lane in (None, lane_of(name)))
 
 
-def due(root: Any, *, lane: Optional[str] = None, child: bool = False) -> List[str]:
+def due(root: Any, *, lane: Optional[str] = None, child: bool = False, retry_child_fault: bool = False) -> List[str]:
     """Read job facts, replaying owed producer wakes before dispatch; no history walk. LANE limits the look to
     its jobs; CHILD looks as the child does (only the trash lane's cadence retry asks it); a lane of its own reads
-    no store facts, so its look replays no ordinary producer's owed wake. A ``FACT_FIRST`` job is looked at by
-    its physical fact first: its row is read only past it."""
+    none of the ordinary jobs' store facts (packing the revision alone), so its look replays no ordinary producer's
+    owed wake. A ``FACT_FIRST`` job is looked at by its physical fact first: its row is read only past it."""
     root = pathlib.Path(root)
     names = [name for name in lane_jobs(lane) if name not in FACT_FIRST or FACT_FIRST[name](root)]
     rows = maintenance_jobs.jobs(root, names)  # no names: no store opened
-    facts = {} if lane in OWN_LANES else _store_facts(root)
+    facts = {"revision": _revision(root)} if lane == "packing" else {} if lane in OWN_LANES else _store_facts(root)
+    facts["retry_child_fault"] = retry_child_fault
     return [name for name in names if JOBS[name][0](root, rows.get(name) or {}, facts, child)]
 
 
@@ -502,22 +643,33 @@ def _contention(exc: BaseException) -> bool:
     return isinstance(exc, store.StoreBusy) or getattr(exc, "reason", None) == "contention"
 
 
-def run_job(root: Any, name: str, *, should_stop: Optional[Callable[[], bool]] = None) -> Optional[Dict[str, Any]]:
+_RETRY_LOOK = contextvars.ContextVar("maintenance_retry_look", default=False)  # run_job's RETRY, for the job it runs
+
+
+def run_job(root: Any, name: str, *, should_stop: Optional[Callable[[], bool]] = None,
+            retry: bool = False) -> Optional[Dict[str, Any]]:
     """Run one named job in THIS process when its own facts say work may wait (the child's step;
     tests and the cost contract call it); ``None`` when the job is at rest: only its facts were read. A job of a
-    lane of its own reads no store facts, so its child replays no ordinary producer's owed wake."""
+    lane of its own reads those facts alone (packing the revision too), so its child replays no ordinary producer's
+    owed wake. RETRY: the supervisor's look that started this child was the reconcile cadence's retry look
+    (``--retry``), so the job's due rule and its run see what only that look retries."""
     root = pathlib.Path(root)
     is_due, run_one = JOBS[name]
-    facts = {} if lane_of(name) in OWN_LANES else _store_facts(root)
+    lane = lane_of(name)
+    facts = {"revision": _revision(root)} if lane == "packing" else {} if lane in OWN_LANES else _store_facts(root)
+    facts["retry_child_fault"] = retry
     if not is_due(root, maintenance_jobs.job(root, name) or {}, facts, True):
         return None
-    return run_one(root, should_stop or (lambda: False))
+    token = _RETRY_LOOK.set(retry)
+    try:
+        return run_one(root, should_stop or (lambda: False))
+    finally:
+        _RETRY_LOOK.reset(token)
 
 
 def _last_error(root: pathlib.Path, name: str, exc: Optional[BaseException]) -> None:
     """A job that threw keeps its ``state`` (several due rules read it: a transient exception must not
-    park a resumable job) and gains ``last_error`` ``{class, at}``; its next normal return clears it.
-    The facts stay readable beside the place the job serves (``storage_removers``)."""
+    park a resumable job) and gains ``last_error`` ``{class, at}`` until its next normal return."""
     try:
         if exc is not None:
             maintenance_jobs.record(root, name, last_error={"class": type(exc).__name__, "at": _now()})
@@ -529,7 +681,7 @@ def _last_error(root: pathlib.Path, name: str, exc: Optional[BaseException]) -> 
 
 
 def run(root: Any, *, should_stop: Optional[Callable[[], bool]] = None, lane: Optional[str] = None,
-        dialogue_only: bool = False) -> Dict[str, Any]:
+        dialogue_only: bool = False, retry: bool = False) -> Dict[str, Any]:
     """Run due jobs in lane order, or only dialogue import for providerless boot; failures are per job."""
     root, stop = pathlib.Path(root), should_stop or (lambda: False)
     report: Dict[str, Any] = {"status": "completed", "jobs": {}}
@@ -537,15 +689,16 @@ def run(root: Any, *, should_stop: Optional[Callable[[], bool]] = None, lane: Op
         if stop():
             break
         try:
-            outcome = run_job(root, name, should_stop=stop)
+            outcome = run_job(root, name, should_stop=stop, retry=retry)
         except Exception as exc:
             if not _contention(exc):
                 log.warning("Maintenance job %s failed", name, exc_info=True)
                 report["status"] = "failed"
-                _last_error(root, name, exc)
+                if name != "evidence_packing":
+                    _last_error(root, name, exc)
             outcome = {"state": "pending" if _contention(exc) else "failed", "items": 0}
         else:
-            if outcome is not None:
+            if outcome is not None and name != "evidence_packing":
                 _last_error(root, name, None)
         if outcome is not None:
             report["jobs"][name] = {"state": str(outcome.get("state") or "unknown"),
@@ -626,17 +779,17 @@ class MaintenanceChild:
 
     def request(self, *, retry: bool = False, lane: Optional[str] = None) -> None:
         """Ask the next supervisor maintenance tick to look at the job facts (a job was scheduled);
-        RETRY also asks the trash lane to retry its unchanged entries in the same publication. A look
+        RETRY rechecks unchanged trash entries and transient child-index failures. A look
         asked for LANE reaches only that lane's child, or a child that runs every job."""
         if lane is not None and self._lane not in (None, lane):
             return
         with self._lock:  # the same lane lock tick reserves the flags under
-            self._retry = self._retry or (retry and self._lane == "trash")
+            self._retry = self._retry or (retry and self._lane in {"trash", "packing"})
             self._owed = True
 
     def retry_look(self) -> None:
-        """Keep the trash lane's unspent retry window without owing a new look; other lanes ignore it."""
-        if self._lane == "trash":
+        """Keep a cadence lane's unspent retry window without owing a new look; other lanes ignore it."""
+        if self._lane in {"trash", "packing"}:
             with self._lock:
                 self._retry = True
 
@@ -723,6 +876,8 @@ class MaintenanceChild:
         started = time.monotonic()
         lane = self._lane
         select = {} if lane is None else {"lane": lane, "child": retry and lane == "trash"}  # no lane: the whole catalog
+        if retry and lane == "packing":
+            select["retry_child_fault"] = True
         record = _record if lane in (None, "ordinary") else (
             lambda root, phase, **facts: _record(root, phase, lane=lane, **facts))
         if lane == "checkpoint":
@@ -739,7 +894,8 @@ class MaintenanceChild:
                     return
                 if not names or self._stopped.is_set():
                     return
-                args = {} if lane is None else {"args": ("--lane", lane)}
+                retrying = ("--retry",) if select.get("retry_child_fault") else ()  # the job sees this look's retry
+                args = {} if lane is None else {"args": ("--lane", lane, *retrying)}
                 process = spawn_maintenance_job(data_root, repo_dir, PURPOSE, **args)
                 fields = finish_maintenance_job(self, process, data_root, started, _report_fields, record)
                 if self._stopped.is_set():  # nothing more after Stop or Panic
@@ -764,18 +920,19 @@ class MaintenanceChild:
 
 class MaintenanceChildren:
     """The server's one maintenance door over its lanes (module docstring): each call reaches every lane, but a
-    request with no lane only the two that producers schedule jobs for."""
+    request with no lane every lane but the checkpoint's."""
 
     def __init__(self) -> None:
         self.ordinary, self.trash = MaintenanceChild("ordinary"), MaintenanceChild("trash")
         self.checkpoint = MaintenanceChild("checkpoint")
         self.ordinary.sibling, self.trash.sibling = self.trash, self.ordinary
-        self._lanes = (self.ordinary, self.trash, self.checkpoint)
+        self.packing = MaintenanceChild("packing")
+        self._lanes = (self.ordinary, self.trash, self.checkpoint, self.packing)
 
     def request(self, *, retry: bool = False, lane: Optional[str] = None) -> None:
-        """Ask the ordinary and trash lanes to look (RETRY applies to the trash lane only), or LANE's alone: the
-        checkpoint lane looks when the server's 20 s duty names it (``store_checkpoint``)."""
-        for unit in (self._lanes if lane is not None else (self.ordinary, self.trash)):
+        """Ask the ordinary, trash and packing lanes to look (RETRY also rechecks trash and child-index faults), or LANE's alone:
+        the checkpoint lane looks when the server's 20 s duty names it (``store_checkpoint``)."""
+        for unit in (self._lanes if lane is not None else (self.ordinary, self.trash, self.packing)):
             unit.request(retry=retry, lane=lane)
 
     def owed(self) -> bool:
@@ -821,6 +978,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--custody-session", default="")
     parser.add_argument("--lane", choices=LANES, default=None)  # no lane: every job (a manual run)
     parser.add_argument("--dialogue-only", action="store_true")
+    parser.add_argument("--retry", action="store_true")  # the supervisor's retry look started this child
     args = parser.parse_args(argv)
     os.environ["OUROBOROS_DATA_DIR"] = str(pathlib.Path(args.data_root).resolve())
     # Roots are bound before importing readers that capture config globals.
@@ -830,7 +988,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     start_parent_lifeline(label=PURPOSE)
     _lower_priority()
     try:
-        report = run(pathlib.Path(args.data_root), lane=args.lane, dialogue_only=args.dialogue_only)
+        report = run(pathlib.Path(args.data_root), lane=args.lane, dialogue_only=args.dialogue_only, retry=args.retry)
     except Exception as exc:
         report = {"status": "failed", "jobs": {}, "exception_class": type(exc).__name__}
     print(json.dumps({key: report[key] for key in ("status", "jobs")}, separators=(",", ":")), flush=True)

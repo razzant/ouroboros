@@ -129,6 +129,38 @@ def test_a_continued_wave_is_admitted_on_its_payers_own_recorded_cap(data_root, 
         assert admission is None
 
 
+@pytest.mark.parametrize("case", ["total_budget_spent", "payer_cap_reached"])
+def test_a_continued_session_seat_rides_its_subscription_at_a_spent_budget(data_root, monkeypatch, case):  # noqa: F811
+    """#5202: only a session seat continues, and both continuation gates count it as a session seat, as every review
+    wave does, never as an unpriced API model. A spent Total Budget does not refuse it while the payer root has room;
+    the payer's own reached cap still refuses it at the choice and at the send."""
+    from ouroboros.review_execution import ReviewRouteUnavailable
+    from ouroboros.review_session_custody import _continuation_ended
+    from ouroboros.tools import review_helpers
+
+    monkeypatch.setenv("TOTAL_BUDGET", "1")
+    monkeypatch.setattr(review_helpers, "emit_review_event", lambda _ctx, _event: None)
+    _spend(data_root, _root_scope(data_root, "payer", cap=1.0 if case == "payer_cap_reached" else 50.0,
+                                  group_cap=100.0), 1.0)  # $1 known: the $1 Total Budget is reached
+    monkeypatch.setattr(ua, "_reservation_cost", lambda *_a, **_k: pytest.fail("a session seat priced as an API call"))
+    ctx = SimpleNamespace(drive_root=data_root, task_id="successor", task_metadata={"root_task_id": "payer"})
+    starts = [("second", {"surface": "commit_review"}, "codex=gpt-6.2-astra", 65536, 400)]
+    choice = review.admit_continuation_starts(ctx, data_root, task_id="payer", root_task_id="payer", starts=starts)
+    invocation = SimpleNamespace(operation_id=f"{PREFIX}spent", task_id="payer", surface="commit_review",
+                                 slot_id="second", retry_state={})
+    with ua.usage_scope(_root_scope(data_root, "payer")):
+        try:
+            _continuation_ended(invocation, None, {"prompt": "continue"}, "gpt-6.2-astra")
+            send = None
+        except ReviewRouteUnavailable as refused:
+            send = refused.code
+    if case == "payer_cap_reached":
+        assert choice is not None and choice["binding_axes"] == ["root"], choice  # the global axis never binds it
+        assert send == "continuation_budget_insufficient"
+    else:
+        assert choice is None and send is None, (choice, send)
+
+
 def test_a_payer_with_no_recorded_cap_gets_none_invented(data_root, monkeypatch):  # noqa: F811
     """The payer recorded no root cap: the continuation gets none, neither today's default nor another root's, so its
     $1.00 of known spend is no refusal on the root axis."""

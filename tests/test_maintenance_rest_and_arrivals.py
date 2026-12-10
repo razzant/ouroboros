@@ -192,17 +192,21 @@ def _settle_in(env):
     assert _snapshot(env) == unpacked and unpacked["blobs"] == truth
     assert {tid: [obs.read_blob_ref(root, ref) for ref in refs] for tid, refs in env.refs.items()} == {
         tid: [json.loads(raw) for raw in raws] for tid, raws in truth.items()}  # the payload consumer too
+    from ouroboros import task_source_store as tss
     for kid in (*KIDS, "kid-owed", "kid-live", "kid-ended"):
         assert packs.published_generations(root, kid) and not any(path.exists() for path in _loose_paths(env, kid))
+        assert tss.get_source_info(root, kid, env.handles[kid]["path"]) is None
     assert not packs.published_generations(root, "kid-running")
-    assert all(path.exists() for path in _loose_paths(env, "kid-running"))
+    assert all(path.exists() for path in [pathlib.Path(ref["path"]) for ref in env.refs["kid-running"]])
+    assert _handle_path(env.root, "kid-running", env.handles["kid-running"]).exists() or tss.get_source_info(root, "kid-running", env.handles["kid-running"]["path"]) is not None
 
     # Pass 2. The owner is gone: the engine's answer pass 1 retained proves the call ended, offline (no
     # second daemon call). Its price is UNKNOWN: the bound is accounted, never zero, and the row keeps its
     # one late-receipt right. Its evidence was packed in pass 1 (money never held it); the settlement wrote
     # its row, so the packer's census is that one task (the rows written terminal since its position), whose
-    # directories hold the stamp pass 1 recorded after its unlinks: no candidate, no packing pass, no
-    # generation re-read; the packed children, whose directories only their own unlinks moved, are not looked at.
+    # directories hold the stamp pass 1 recorded after its unlinks: the pass's one look at it finds no candidate,
+    # re-reads no generation and writes nothing; the packed children, whose directories only their own unlinks
+    # moved, are not looked at.
     env.live.discard("kid-ended")
     env.gateway.continue_during_probe = False
     second = _pass(env)
@@ -213,7 +217,8 @@ def _settle_in(env):
     projected = load_task_result(root, "kid-ended")
     assert projected["accounted_upper_bound_usd"] == 1.25 and projected["cost_final"] is False
     assert len(packs.published_generations(root, "kid-ended")) == 1
-    assert second is None and "evidence_packing" not in child_process.due(root)
+    assert second["unfinished"] == [] and not any(second[key] for key in packer.COUNTERS), second
+    assert "evidence_packing" not in child_process.due(root)
 
     # Pass 3: the terminal rows did not move and the last pass unlinked nothing: no child at all.
     assert _pass(env) is None

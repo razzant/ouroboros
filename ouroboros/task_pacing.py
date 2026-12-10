@@ -18,7 +18,7 @@ Design contract:
   threshold, text, and time computation lives here.
 - Threshold notices carry ``resource_facts`` (``with_resource_facts``): per-tool
   call/error counts, producer-reported durations, own/tree/delegated ledger buckets and
-  the unreserved global remainder. Counts use the delivered status and known phase for an interrupted voice batch;
+  the unreserved global remainder. Counts use the delivered status and known phase for an interrupted batch;
   no argv, stdout or sleep/poll classification selects behaviour. The every-round
   carrier is the facts line (``loop_messages``), not these notices.
 """
@@ -827,7 +827,7 @@ def prospective_wrapup_attempt_request(
     from ouroboros.loop_llm_call import MAIN_LOOP_MAX_TOKENS
     from ouroboros.request_wire_recovery import request_wire_call_scope
     from ouroboros.provider_models import provider_for_model
-    from ouroboros.send_clock import alternating_layout, stamp_clock_note
+    from ouroboros.send_clock import alternating_layout, joined_tail_layout, stamp_clock_note
     from ouroboros.usage_accounting import AttemptRequest, _merge_scope
     from ouroboros.model_slots import processing_on_target, resolve_processing_preference
     from ouroboros.tools.tool_discovery import schema_reader_for
@@ -836,7 +836,7 @@ def prospective_wrapup_attempt_request(
     if use_local:
         target, candidate = llm._prepared_local_candidate(
             messages, tools, MAIN_LOOP_MAX_TOKENS, "auto", processing_preference, reasoning_effort,
-            model_role=work_role or model_role)
+            model_role=work_role or model_role, paged=True)  # the form its send takes
         return _merge_scope(_attempt_request(target, candidate, source="llm.local"))[0]
 
     resolved = None
@@ -906,7 +906,8 @@ def prospective_wrapup_attempt_request(
         llm._normalize_payload_cache_ttl(target, candidate)
         anthropic = target.get("provider") == "anthropic"
         candidate = _finalized_physical_candidate(
-            target, stamp_clock_note(candidate, blocks=anthropic, alternating=alternating_layout(target)),
+            target, stamp_clock_note(candidate, blocks=anthropic, alternating=alternating_layout(target),
+                                     joined=joined_tail_layout(target)),
             _wire_surface(target),
         )
         llm._pop_thread_disclosure("_cache_breakpoint_tls")
@@ -1419,10 +1420,9 @@ def record_tool_activity(ctx: Any, result: Dict[str, Any]) -> None:
         "reported_duration_ms": None,
     })
     meta = result.get("result_meta") or {}
-    # Only a cut voice batch delivers a synthetic host settlement. Registry answers retain their delivery counts.
+    # A batch cut by a control delivers the host's own settlement; registry answers keep their delivery counts.
     from ouroboros.tool_call_log import HOST_INTERRUPTED, HOST_SETTLED_STATUSES
-    settlement = (getattr(ctx, "_live_tool_step", None) and result.get("tool_result") is None
-                  and meta.get("status") in HOST_SETTLED_STATUSES)
+    settlement = result.get("tool_result") is None and meta.get("status") in HOST_SETTLED_STATUSES
     row["calls"] += int(not (settlement and meta.get("invocation_not_started") is True))
     row["error_calls"] += int(bool(result.get("is_error")) and not (settlement and meta.get("status") == HOST_INTERRUPTED))
     from ouroboros.task_activity_facts import record_tool_count

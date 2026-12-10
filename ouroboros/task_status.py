@@ -54,18 +54,16 @@ from ouroboros.task_results import (
     validate_task_id,
 )
 from ouroboros.queue_observation import QUEUE_ALIVE_FRESH_SEC, load_queue_document, queue_stamp
-from ouroboros.utils import iter_jsonl_objects, path_for_prose
+from ouroboros.utils import iter_jsonl_objects, json_dumps_utf8, path_for_prose
+from ouroboros.work_stop import archive_queue_decision, merge_queue_status
+
+# Compatibility name used by tests and older callers.
+_merge_queue_status = merge_queue_status
 
 log = logging.getLogger(__name__)
 
 
-# Terminal task statuses. Since the cancel redesign (Poltergeist sprint phase A)
-# the ``cancel_requested`` latch is GONE from this set: cancel intent is a
-# durable ``cancel_intents`` projection row, never a status value, so
-# terminality has exactly one definition again. ``FINAL_STATUSES`` and
-# ``SETTLED_STATUSES`` are now the same set; both names stay exported because
-# the split documented two historical semantics ("terminal for handoff" vs
-# "truly settled") and consumers of either must agree from here on.
+# Cancel intent lives in cancel_intents, never a status; both names keep one terminality definition.
 FINAL_STATUSES: frozenset[str] = frozenset({
     STATUS_COMPLETED,
     STATUS_FAILED,
@@ -255,6 +253,14 @@ def _snapshot_is_stale(snapshot: Dict[str, Any]) -> bool:
     return not queue_snapshot_observation(snapshot)["fresh"]
 
 
+def _observed_queue_status(result, queued, task, snapshot, reads=None):
+    """Date an archive locator against the running result; ordinary rows need only their recorded states."""
+    live = getattr(reads, "history_live", None)
+    fresh = not (task.get("_working_recovery") or task.get("_budget_pause")) or queue_snapshot_observation(
+        snapshot, now=None if live is None else live["epoch"])["fresh"]
+    return _merge_queue_status(result.get("status"), queued, task, queue_fresh=fresh, current_task=result)
+
+
 def execution_owner_record(drive_root: Any, task: Dict[str, Any], kind: str) -> Dict[str, Any]:
     """Bind the actual execution class to its existing task-result attempt.
 
@@ -309,8 +315,8 @@ def task_execution_observation(
     Missing inline evidence is unknown, never pooled death. Local observations
     are root-bound. The direct fragment lists addressable turns, not every live
     stack, so absence cannot settle a task. No observation authorizes replay.
-    ``queue_ownership`` is the queue's custody of a row, not admission to run: the
-    effective read adds a PENDING row's ``dispatch`` from its ``current_stop``.
+    Queue custody is not permission to run. Archive rows distinguish waiting for a source
+    from a settled hold; the effective read adds dispatch beneath any stronger current stop.
     """
     root = _resolved_root(str(drive_root))
     tid = str(result.get("task_id") or result.get("id") or "")
@@ -346,12 +352,17 @@ def task_execution_observation(
     queue_seen = queue_snapshot_observation(snapshot, now=None if live is None else live["epoch"])
     queued, _task = (reads.queue_task_status(drive_root, tid) if reads is not None and queue_snapshot is None
                      else _queue_task_status(snapshot, tid))
-    # The queue never owns a Presence turn's carried body: it runs in a conversation-lane carrier (or the
-    # disclosed degraded executor), whose liveness is observed locally (below) or proven by its
-    # controller, never by a snapshot row a dead carrier left published. A pooled or direct row keeps
-    # the queue-ownership reading (restore relies on it to dedup a live direct root's running row), and so
-    # does a moved turn's saved work the queue keeps: parked, or continued on a project slot (#2566).
+    # A Presence carrier's liveness belongs to its lane; the queue owns saved work after park/move.
+    # Restore also uses queue custody to deduplicate a live direct root's running row (#2566).
     carried = queued == STATUS_RUNNING and (_task.get("_execution_owner") or {}).get("lane") == "conversation"
+    if queued == STATUS_SCHEDULED:
+        archive = archive_queue_decision(_task, result, fresh=queue_seen["fresh"],
+                                         current_status=result.get("status"))
+        if archive == "dispatched":
+            return {**observation, "state": "active", "status": STATUS_RUNNING, "reason": "recorded_running_attempt"}
+        if archive in {"waiting", "held"}:
+            return {**observation, **queue_seen, "kind": "pooled", "state": archive, "status": queued,
+                    "reason": "archive_recovery" if archive == "waiting" else "archive_recovery_held"}
     if queue_seen["fresh"] and queued in {STATUS_RUNNING, STATUS_SCHEDULED} and (kind != "presence" or not carried):
         return {**observation, **queue_seen, "kind": "pooled", "state": "active",
                 "reason": "queue_ownership", "status": queued}
@@ -546,7 +557,8 @@ def _still_orphan_at_write(drive_root: pathlib.Path, task_id: str, observed: tup
 
     execution = task_execution_observation(drive_root, existing)
     inferred_orphan = fields.get("reason_code") in {"orphaned_running_after_worker_restart", "interrupted_retry_lost"}
-    if execution["state"] == "active" or (inferred_orphan and execution["kind"] != "pooled"):
+    owned = execution["state"] == "active" or execution.get("status") == STATUS_SCHEDULED
+    if owned or (inferred_orphan and execution["kind"] != "pooled"):
         return None
     if (attempt_basis(existing), existing.get("updated_at")) != observed \
             or str(existing.get("status") or "").lower() not in {STATUS_RUNNING, STATUS_INTERRUPTED}:
@@ -566,7 +578,7 @@ def _is_stale_orphan_running_task(
     observation = task_execution_observation(
         drive_root, {**result, "task_id": task_id}, queue_snapshot=queue_snapshot, reads=reads,
     )
-    if observation["state"] == "active" or observation["kind"] != "pooled":
+    if observation["state"] == "active" or observation.get("status") == STATUS_SCHEDULED or observation["kind"] != "pooled":
         return False
     pause = result.get("budget_pause") if isinstance(result.get("budget_pause"), dict) else {}
     if pause.get("state") in LIVE_PAUSE_STATES:
@@ -726,30 +738,6 @@ _LIVE_PAUSE_CANONICAL_FIELDS = frozenset({
     "status", "reason_code", "resource_limit", "result", "error", "ts", "outcome_axes",
     "budget_pause", *_TERMINAL_ACCOUNTING_SCRUB_FIELDS,
 })
-
-
-def _budget_pause_marker(queue_task: Any) -> bool:
-    """A TYPED budget-pause marker on a PENDING row: exact (``exact_continuation``
-    is a bool, True for an exact mid-run pause, False for a pre-dispatch hold).
-    ``{}`` or a malformed dict is no marker, so it cannot defeat the ordinary
-    requeue race where the running mirror wins."""
-    pause = queue_task.get("_budget_pause") if isinstance(queue_task, dict) else None
-    return isinstance(pause, dict) and isinstance(pause.get("exact_continuation"), bool)
-
-
-def _merge_queue_status(
-    current_status: str, queue_status: str, queue_task: Optional[Dict[str, Any]] = None,
-) -> str:
-    current = str(current_status or "").lower()
-    queued = str(queue_status or "").lower()
-    if not queued or current in FINAL_STATUSES:
-        return current
-    if current == STATUS_RUNNING and queued == STATUS_SCHEDULED and not _budget_pause_marker(queue_task):
-        # A PENDING row parked under a budget-pause marker is not running,
-        # whatever a stale mirror says (#1196); an ordinary PENDING row beside a
-        # ``running`` mirror is the requeue race the running mirror wins.
-        return current
-    return queued
 
 
 def load_effective_task_result(
@@ -1068,7 +1056,7 @@ def effective_task_result(
             child_status not in FINAL_STATUSES
             and parent_status not in {STATUS_REQUESTED, STATUS_SCHEDULED, STATUS_RUNNING}
         )
-        parent_authoritative_fields = set()
+        parent_authoritative_fields = {"admitted_dispatch", "admitted_dispatch_attempt"}  # the admission writer's, never a replica's
         # The shared replica overlay already selects a settled ending. Capture has a separate owner.
         if stale_replica:
             parent_authoritative_fields.update(("status", "result", "_result_text_present", "error", "ts"))
@@ -1096,9 +1084,7 @@ def effective_task_result(
         for key, value in child_overlay.items():
             if key in {"task_id", "parent_task_id", "root_task_id", "session_id", "actor_id", "delegation_role"}:
                 continue  # never from a replica: ``task_store.stated_roots`` relies on the stated root
-            if key in parent_authoritative_fields:
-                continue
-            if key == "artifacts":
+            if key in parent_authoritative_fields or key == "artifacts":
                 continue
             merged[key] = value
         merged.setdefault("child_drive_root", child_text)
@@ -1122,11 +1108,13 @@ def effective_task_result(
         presence_turn = isinstance(_meta.get("presence"), dict) and queue_status == STATUS_RUNNING and (
             queue_task.get("_execution_owner") or {}).get("lane") == "conversation"  # a moved turn's saved row reads the queue
         if queue_status and queue_status != "unknown" and not presence_turn:
-            merged["status"] = _merge_queue_status(parent_status, queue_status, queue_task)
+            merged["status"] = _observed_queue_status(merged, queue_status, queue_task, queue_snapshot, reads)
             from ouroboros.project_admission import project_hold_fact
             from ouroboros.work_stop import task_current_stop
 
-            merged["project_admission_hold"] = project_hold_fact(queue_task)
+            merged["project_admission_hold"] = hold = project_hold_fact(queue_task)
+            if hold and (freshness := queue_snapshot_observation(queue_snapshot)["freshness"]) != "fresh":
+                hold["queue_freshness"] = freshness
             # The census's reading of the same row: a held row stays ``scheduled`` in its queue.
             merged["current_stop"] = task_current_stop(drive_root, queue_snapshot, task_id)
             for key in (
@@ -1185,14 +1173,14 @@ def effective_task_result(
     merged["execution_observation"] = task_execution_observation(
         drive_root, merged, queue_snapshot=None if reads is not None else queue_snapshot, reads=reads)
     observed = merged["execution_observation"]
-    if observed.get("reason") == "queue_ownership" and observed.get("status") == STATUS_SCHEDULED:
-        held = (merged.get("current_stop") or {}).get("state")
-        observed["dispatch"] = "unknown" if held == "unknown" else "held" if held else "queued"
+    if observed.get("status") == STATUS_SCHEDULED:
+        stop, project = (merged.get("current_stop") or {}).get("state"), merged.get("project_admission_hold")
+        dispatch = {"waiting": "waiting", "held": "held"}.get(observed["state"], "queued")
+        observed["dispatch"] = "held" if project or stop and stop != "unknown" else "unknown" if stop else dispatch
     if terminal_projection:
         # This read inferred a terminal; a later persisted terminal is a recorded
         # fact even when its historical status_reconciled_from marker survives.
-        merged["execution_observation"].update(
-            source="effective_task_result", reason="projected_terminal", basis=terminal_projection)
+        observed.update(source="effective_task_result", reason="projected_terminal", basis=terminal_projection)
 
     merged.pop("workspace_capture", None)  # A published capture view belongs to this read.
     if not materialize_artifacts:
@@ -1253,7 +1241,7 @@ def wait_for_effective_tasks(
     intent to a real terminal shortly after. The wait stays bounded by
     ``timeout_sec`` either way, and ``live_child_status`` reports a pending
     cancellation honestly (``cancel_pending``) instead of collapsing it to
-    terminal/unknown, and a row its ``current_stop`` holds as ``held``."""
+    terminal/unknown, and a row its ``current_stop`` or a Project hold holds as ``held``."""
     ids = []
     for item in task_ids:
         try:
@@ -1317,21 +1305,22 @@ def wait_for_effective_tasks(
     # Terminal result and worker ownership can differ during post-task work;
     # a stale snapshot cannot establish what is still running now.
     try:
+        from ouroboros.project_admission import project_hold_fact
+
         _snap = _load_queue_snapshot(pathlib.Path(drive_root))
         out["queue_snapshot_observation"] = queue_snapshot_observation(_snap)
         live: Dict[str, str] = {}
         for tid in ids:
-            _st, _ = _queue_task_status(_snap, tid)
+            _st, queued = _queue_task_status(_snap, tid)
             row = results.get(tid) or {}
             eff_status = str(row.get("status") or "").strip().lower()
             if str(row.get("cancel_state") or "") == "pending" and eff_status not in SETTLED_STATUSES:
-                # A durable cancel intent is a real, known state — report it as a
-                # typed pending cancellation, never as terminal (the settle is
-                # pending) or unknown. Covers the legacy latch too (the effective
-                # read projects it as cancel_state=pending).
+                # A durable cancel intent is a real, known state: a typed pending cancellation, never terminal (the
+                # settle is pending) or unknown. Covers the legacy latch too (projected as cancel_state=pending).
                 _st = "cancel_pending"
-            elif (row.get("current_stop") or {}).get("state") == "held" and eff_status not in SETTLED_STATUSES:
-                _st = "held"  # in the queue, but a current stop keeps it from running
+            elif eff_status not in SETTLED_STATUSES and ((row.get("current_stop") or {}).get("state") == "held"
+                                                         or _st == STATUS_SCHEDULED and project_hold_fact(queued)):
+                _st = "held"  # a current stop, or a Project hold on this snapshot's own pending row, keeps it queued
             live[tid] = _st or ("terminal" if eff_status in SETTLED_STATUSES else "unknown")
         out["live_child_status"] = live
     except Exception:
@@ -1422,7 +1411,7 @@ def find_child_tasks(
         existing = rows.get(tid) or load_effective_task_result(
             drive_root, tid, materialize_artifacts=materialize_artifacts)
         if existing:
-            status = _merge_queue_status(existing.get("status"), status, row)
+            status = _observed_queue_status(existing, status, row, snapshot, placement_reads)
             row = {**existing, **{key: value for key, value in row.items() if value and not existing.get(key)}}
         row["status"] = status
         rows[tid] = row
@@ -1557,20 +1546,20 @@ def format_subagent_absorption_message(
             f"\n[NOTE] {omitted} child result(s) omitted for the context budget — "
             "pull them explicitly with get_task_result if you need them."
         )
-    import json
+    from ouroboros.project_admission import holds_for_reader
 
-    from ouroboros.work_stop import stop_for_reader
-
-    # A queued status is no permission to run: a child its current stop holds is listed apart, beside that stop
-    # as this parent may act on it (``stop_for_reader``: the request door when it is this parent's to ask for).
-    stops = [stop_for_reader(child.get("current_stop") or {}, child, parent) for child in pending]
+    # A queued status is no permission to run: a child a current stop or a Project hold keeps is listed apart, beside
+    # what holds it as this parent may act on it (``holds_for_reader``: a stop's request door when it is this parent's).
+    holds = [holds_for_reader(child, parent) for child in pending]
     for held, header in ((False, "[STILL RUNNING — not yet absorbable]"),
-                         (True, "[HELD BY A CURRENT STOP — not yet absorbable: each reaches no terminal state until "
-                                "its stop is released; a door named here is a request the supervisor still checks]")):
-        group = [(child, stop) for child, stop in zip(pending, stops) if (stop.get("state") == "held") is held]
+                         (True, "[HELD BY A CURRENT STOP OR A PROJECT HOLD — not yet absorbable: each reaches no "
+                                "terminal state until its stop is released or its hold ends; a door named here is a "
+                                "request the supervisor still checks]")):
+        group = [(child, hold) for child, hold in zip(pending, holds)
+                 if ("project_admission_hold" in hold or hold.get("current_stop", {}).get("state") == "held") is held]
         if group:
             lines.append("\n" + header)
-        for child, stop in group:
+        for child, hold in group:
             cancel_note = (
                 " (cancel pending — supervisor teardown in progress)"
                 if str(child.get("cancel_state") or "") == "pending"
@@ -1578,7 +1567,7 @@ def format_subagent_absorption_message(
             )
             lines.append(
                 f"- {child.get('task_id') or child.get('id')}: {child.get('status')}{cancel_note}, "
-                + (f"current_stop={json.dumps(stop, ensure_ascii=False, sort_keys=True)}, " if stop else "")
+                + "".join(f"{k}={json_dumps_utf8(v, ensure_ascii=False, sort_keys=True)}, " for k, v in hold.items())
                 + f"child_result_sha256={_child_result_sha256(child)}"
             )
     if descendants:

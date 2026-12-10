@@ -158,8 +158,8 @@ def model_visible_subagent_catalog(settings: Mapping[str, Any]) -> dict[str, Any
             continue
         session = row.route.is_session
         handle = handles[row.subagent_id]
-        # The row's effort: ``auto`` (primary clamped into room helper bounds), the owner's pin,
-        # or the level its model name carries (``effort_source``).
+        # The row's effort: ``auto`` (the work's level, room primary if unknown, clamped into helper bounds),
+        # the owner's pin, or the level its model name carries (``effort_source``).
         named = model_named_effort(row.route)
         projected: dict[str, Any] = {
             "subagent_id": handle,
@@ -244,11 +244,11 @@ LOCAL_ROUTE_COST_HINT = "no API cost per review"
 
 def _api_review_cost_hint(slot: Any, price_of: Any, category: str = "", unit: str = "review") -> str:
     """A metered seat's measured hint, using the build's reader (one table read per category, including refusals)."""
-    from ouroboros.review_price import REVIEW_USAGE_CATEGORY, review_price_text
+    from ouroboros.review_price import review_row_price_text
 
     model = str(getattr(slot, "model", "") or "")
     row_id = str(getattr(slot, "subagent_id", "") or getattr(slot, "slot_id", "") or "")
-    return review_price_text(price_of(row_id, model, category or REVIEW_USAGE_CATEGORY), unit)
+    return review_row_price_text(price_of, row_id, model, category=category, unit=unit)
 
 
 # The wizard's summary prints the same sentence (``subagents_settings.js`` ``PACKET_ONLY_POOL_WARNING``).
@@ -875,7 +875,7 @@ def validate_subagent_snapshot(raw: Any, *, access: Optional[str] = None) -> dic
 def configured_actor_route(snapshot: Mapping[str, Any], cognitive: Mapping[str, Any]) -> tuple[str, bool]:
     """``(model, use_local)`` of the rounds a frozen row's own actor runs: an API row's target (`` (local)``
     names the local lane), a session row's nanny on the parent's cognitive route. Pure (no credential, engine
-    or settings read), so the queue's money gate reads what dispatch will (``needs_paid_admission``)."""
+    or settings read), so the doors' money question reads what dispatch will (``usage_admission.task_route``)."""
     route = snapshot.get("route") if isinstance(snapshot.get("route"), Mapping) else {}
     target = str(route.get("target_id") or "").strip()
     if str(route.get("kind") or "") == "api_model":
@@ -912,13 +912,14 @@ def resolve_configured_actor_dispatch(
     route_spec = snapshot["route"]
     route_kind = str(route_spec.get("kind") or "")
     route_target = str(route_spec.get("target_id") or "").strip()
-    # THE effort decision for this child, from the row (the owner's pin, a level in the model
-    # name) and the parent's request, inside the range this task started with (``choose_effort``).
+    # THE effort decision for this child, from the row (the owner's pin, a level in the model name) and the parent's
+    # request, inside the range this task started with, else the level its work ran at when it was scheduled
+    # (``work_effort``, captured on the row; a supervisor's own cognition never stands in for it) (``choose_effort``).
     requested_effort = str(task.get("requested_effort") or "")
     derived_effort, effort_source = choose_effort(
         requested_effort, pin=snapshot.get("effort"),
         model_named=model_named_effort(RouteSpec(route_kind, route_target)),
-        binds=effort_range_binds(task.get("metadata")), rng=effort_range())
+        binds=effort_range_binds(task.get("metadata")), rng=effort_range(), primary=snapshot.get("work_effort"))
     fact = effort_fact(requested_effort, derived_effort, effort_source)
     constraint = task.get("task_constraint") if isinstance(task.get("task_constraint"), dict) else {}
     profile = profile_from_task_constraint(constraint)
@@ -1428,9 +1429,10 @@ def _leaf_effort_choice(ctx: Any, snapshot: Any, request: Any, choice: Any, retr
 
     A configured session hands over the fact its dispatch decided; a direct start decides
     now (``choose_effort`` over the row's pin, its model-named level and the request, against
-    the owner's CURRENT range); a retry replays the stored body — ``auto``/omission is fine,
+    the owner's CURRENT range, an absent request starting at the work's own level); a retry replays the stored body — ``auto``/omission is fine,
     another concrete level is a typed conflict. An unknown tier is a typed argument refusal.
     """
+    from ouroboros.supervisor_route import work_effort
     from ouroboros.tools.control_subagent_spec import requested_child_effort
 
     requested, error = requested_child_effort(request, "delegate_start")
@@ -1456,7 +1458,8 @@ def _leaf_effort_choice(ctx: Any, snapshot: Any, request: Any, choice: Any, retr
     level, source = choose_effort(
         requested, pin=snapshot.get("effort"),
         model_named=model_named_effort(RouteSpec(str(route.get("kind") or ""), str(route.get("target_id") or ""))),
-        binds=effort_range_binds(getattr(ctx, "task_metadata", None)), rng=live_effort_range())
+        binds=effort_range_binds(getattr(ctx, "task_metadata", None)), rng=live_effort_range(),
+        primary=work_effort(ctx))  # an Auto helper starts at its work's level, clamped into the bounds (06-1)
     return effort_fact(requested, level, source)
 
 

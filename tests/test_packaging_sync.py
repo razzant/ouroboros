@@ -302,21 +302,52 @@ def test_safety_prompt_protected_path_list_mirrors_runtime_policy():
     LLM supervisor is the only gate for MCP/extension tools, so it needs the
     exact names). It must equal ``PROTECTED_RUNTIME_PATHS`` plus the
     ``ouroboros/contracts/`` prefix — a drifted list silently stops protecting
-    whatever was added to the policy module."""
+    whatever was added to the policy module. The marker is the rule's scope:
+    the names are protected only under the folders the host states as
+    Ouroboros's own repository (``safety_evidence.OWN_REPOSITORY``). Without
+    that scope the Supervisor read a project's ``.github/workflows/ci.yml`` as
+    protected."""
     from ouroboros.runtime_mode_policy import (
         PROTECTED_RUNTIME_PATH_PREFIXES,
         PROTECTED_RUNTIME_PATHS,
     )
+    from ouroboros.safety_evidence import OWN_REPOSITORY
 
     safety_md = (REPO / "prompts" / "SAFETY.md").read_text(encoding="utf-8")
-    marker = ("(exact mirror of `PROTECTED_RUNTIME_PATHS` plus the protected prefix in "
-              "`ouroboros/runtime_mode_policy.py`):")
+    marker = f"modifying a protected path under `work.{OWN_REPOSITORY}`:"
     start = safety_md.find(marker)
     assert start != -1, "SAFETY.md lost its protected-path mirror sentence"
     sentence = safety_md[start + len(marker):].split("\n", 1)[0].split("`. ", 1)[0]  # the list ends its sentence
     listed = set(re.findall(r"`([^`]+)`", sentence + "`"))
     expected = set(PROTECTED_RUNTIME_PATHS) | set(PROTECTED_RUNTIME_PATH_PREFIXES)
     assert listed == expected, listed ^ expected
+
+
+# Siblings of a protected module family that stay editable in Advanced, each with its reason. Every other
+# sibling on disk must be protected: a split of a protected module then records whether its new leaf keeps
+# the label, instead of dropping it from the list unnoticed, as earlier gaps were (the label-parity blocks
+# of runtime_mode_policy.py). A leaf named outside these families is not seen here.
+EDITABLE_FAMILY_SIBLINGS = {
+    "ouroboros/safety_config.py": "never protected: born from the editable ouroboros/config.py, and the callers "
+                                  "of its owner-write check (config.py, gateway/settings.py) stay editable; "
+                                  "the owner kept it editable on 08.12.2026",
+}
+PROTECTED_FAMILY_GLOBS = ("ouroboros/safety*.py", "ouroboros/tools/registry*.py", "supervisor/update_*.py")
+
+
+def test_every_sibling_of_a_protected_family_is_protected_or_named_editable():
+    from ouroboros.runtime_mode_policy import is_protected_runtime_path
+
+    on_disk = {path.relative_to(REPO).as_posix() for pattern in PROTECTED_FAMILY_GLOBS for path in REPO.glob(pattern)}
+    unclassified = sorted(path for path in on_disk
+                          if not is_protected_runtime_path(path) and path not in EDITABLE_FAMILY_SIBLINGS)
+    assert not unclassified, (
+        f"new siblings of a protected family: {unclassified}. Protect each in ouroboros/runtime_mode_policy.py "
+        "(and the prompts that mirror it), or name it here with the reason it stays editable in Advanced")
+    stale = sorted(path for path in EDITABLE_FAMILY_SIBLINGS if path not in on_disk or is_protected_runtime_path(path))
+    assert not stale, f"editable siblings that are gone or now protected: {stale}"
+    unexplained = sorted(path for path, reason in EDITABLE_FAMILY_SIBLINGS.items() if not reason.strip())
+    assert not unexplained, f"editable siblings named without the reason they stay editable: {unexplained}"
 
 
 def test_architecture_doc_does_not_claim_ensure_managed_repo_fetches():

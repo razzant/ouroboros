@@ -196,6 +196,7 @@ def test_a_packed_reviews_receipts_are_read_from_its_own_packs(tmp_path, catalog
                         "prompt_ref": prompt_ref, "response_ref": response_ref})]
     members = evidence_packs.loose_members(tmp_path, "review")
     pack, sidecar = evidence_packs.write_pack(tmp_path, "review", 1, members)
+    evidence_packs.ensure_index(tmp_path)  # the pass's one rebuild, before its writer (``index_upsert``)
     evidence_packs.index_upsert(tmp_path, pack, sidecar)
     for member in members:
         member["source"].unlink()

@@ -1,8 +1,10 @@
-// What a private compatible key says of the server at its address, and when it offers the consent box: one place for
-// both hosts of a key's form (Settings' key page, the first-run wizard's rows). The words are composed from typed facts:
-// the saved ones (`_meta.connections[].unidentified`, ouroboros/llm_ollama_guard.py `connection_facts`) and a Test's
-// own answer (`code`). Nothing here compares versions: the backend says which Ollama is too old (`update_to`).
+// What a private compatible key says of the server at its address, when it offers the consent box and what it asks only
+// of Ollama: one place for both hosts of a key's form (Settings' key page, the first-run wizard's rows). The words are
+// composed from typed facts: the saved ones (`_meta.connections[].unidentified`, ouroboros/llm_ollama_guard.py
+// `connection_facts`) and a Test's own answer (`code`). Nothing here compares versions: the backend says which Ollama is
+// too old (`update_to`).
 // docs/DESIGN.md §7 Accounts; docs/CLIENT_CONTRACT.md §4.
+import { escapeHtmlAttr as escapeHtml } from './utils.js';
 
 const RISK = 'A server that does not show which program it runs may shorten a long conversation without saying so.';
 const HOLD = "Nothing is sent there until this key's server identifies itself: let its metadata be read (GET /api/version) or use another key.";
@@ -66,13 +68,16 @@ export function serverNote(entry, { moved = false } = {}) {
 
 /** Whether a consent can matter to the facts' server: private, naming no program, and no Ollama seen at its address. */
 export const consentMatters = (fact) => Boolean(fact) && !named(fact) && !fact.ollama;
+/** Whether the key is asked what only Ollama hears: its last check found Ollama, or named no program at an address where
+ *  Ollama was seen. A request that does not go to Ollama's own API carries none of it. */
+const onOllama = (fact) => (named(fact) ? fact.checked.type === 'ollama' : Boolean(fact?.ollama));
 
 /**
- * The key's consent box and note, painted from what is known now: `entry` the saved facts of the key, `moved` that the
- * address typed differs from the one they speak of, `outcome` what a Test of this draft was withheld for (`guardCode`;
- * it stays until the address changes). The box is offered by that Test when it asked for the consent, else by the
- * facts, and while it is ticked, to be withdrawn; a Test that found a hold or an old Ollama takes the offer back, since
- * no consent lifts either.
+ * The key's consent box, its note and the field asked only of Ollama, painted from what is known now: `entry` the
+ * saved facts of the key, `moved` that the address typed differs from the one they speak of, `outcome` what a Test of
+ * this draft was withheld for (`guardCode`; it stays until the address changes). The box is offered by that Test when it
+ * asked for the consent, else by the facts, and while it is ticked, to be withdrawn; a Test that found a hold or an old
+ * Ollama takes the offer back, since no consent lifts either.
  */
 export function paintServerCheck(scope, { entry = null, moved = false, outcome = '' } = {}) {
     const label = scope.querySelector('.accounts-key-consent');
@@ -86,6 +91,8 @@ export function paintServerCheck(scope, { entry = null, moved = false, outcome =
         label.hidden = !reason;
         if (reason) label.dataset.consentOffer = reason; else delete label.dataset.consentOffer;
     }
+    const ollama = scope.querySelector('[data-connection-ollama]');
+    if (ollama) ollama.hidden = moved || !onOllama(entry?.unidentified);
     const note = scope.querySelector('[data-connection-unidentified]');
     if (!note) return;
     const { state, text, admission } = serverNote(entry, { moved });
@@ -149,4 +156,41 @@ export const nextOutcome = (answered, before = '') => guardCode(answered) || (an
 export function markTestCode(node, code) {
     if (!node) return;
     if (code) node.dataset.testCode = code; else delete node.dataset.testCode;
+}
+
+/** Head chip for `Settings → Accounts and keys` list rows (whole-row doors; no disclosure inside). */
+export function keyHeadChip({ fixed = false, test = null, configured = false, refused = null } = {}) {
+    if (refused && typeof refused === 'object') {
+        if (fixed) return { text: 'Set by your organization · Refusing', tone: 'warn' };
+        if (test) return { text: test.text, tone: test.tone === 'ok' ? 'ok' : 'warn' };
+        const code = Number.isInteger(refused.status_code) ? ` · HTTP ${refused.status_code}` : '';
+        return { text: `Refusing${code}`, tone: 'warn' };
+    }
+    if (fixed) return { text: 'Set by your organization', tone: 'neutral' };
+    if (test && test.tone !== 'ok') return { text: test.text, tone: 'warn' };
+    if (!configured) return { text: 'No key', tone: 'neutral' };
+    return test ? { text: test.text, tone: 'ok' } : null;
+}
+
+/** Individual key page refusal banner (verbatim provider words untranslated; no edit guidance for fixed org keys). */
+export function keyRefusalBannerHtml(refused, fixed = false) {
+    if (!refused || typeof refused !== 'object') return '';
+    const status = Number.isInteger(refused.status_code) ? ` (HTTP ${refused.status_code})` : '';
+    const words = String(refused.words || '').trim();
+    const wordsSentence = words ? (/[.!?]$/.test(words) ? ` ${words}` : ` ${words}.`) : '';
+    const orgNote = fixed ? ' Managed by your organization — contact your administrator.' : '';
+    const clearNote = fixed
+        ? ' Clears automatically once requests succeed again.'
+        : ' Clears automatically on the next accepted request or key update.';
+    const details = [
+        refused.failing_since ? `Failing since: ${refused.failing_since}` : '',
+        Number.isInteger(refused.count) && refused.count > 0 ? `Refusals in this episode: ${refused.count}` : '',
+        refused.model ? `Route: ${refused.model}` : '',
+        Array.isArray(refused.upstream) && refused.upstream.length
+            ? `Upstream attempts: ${refused.upstream.map((pair) => Array.isArray(pair) ? `${pair[0]} (${pair[1]})` : String(pair)).join(', ')}` : '',
+    ].filter(Boolean);
+    const fold = details.length
+        ? `<details class="ui-disclosure" data-connection-refusal-details><summary>Details</summary><p class="settings-card-note settings-key-refusal">${escapeHtml(details.join(' · '))}</p></details>`
+        : '';
+    return `<div class="settings-card-note" data-connection-refusal><p class="ui-status settings-key-refusal" data-tone="warn">Last requests refused${escapeHtml(status)}.${escapeHtml(wordsSentence)}${escapeHtml(orgNote)}${escapeHtml(clearNote)}</p>${fold}</div>`;
 }

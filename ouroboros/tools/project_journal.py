@@ -921,8 +921,9 @@ def _update_focus(ctx: ToolContext, text: str, source_ref: Any, work_name: Any =
                     "but the live projection notification could not be queued")
         if named:  # the first record's card and this one's, where either is open; a reload reads the records
             for target, shown in ((work_id, named), (task_id, str(stored.get("suggested_name") or ""))):
-                try:
-                    event_queue.put_nowait({"type": "task_named", "task_id": target, "suggested_name": shown})
+                try:  # the work's name is now its authored title, so its card never shows a closing line for it
+                    event_queue.put_nowait({"type": "task_named", "task_id": target, "suggested_name": shown,
+                                            **({"title": named} if target == work_id else {})})
                 except Exception:
                     log.debug("work name event failed for %s", target, exc_info=True)
     receipt = f"OK: focus[{task_id}] updated (authored_at={focus['authored_at']})."

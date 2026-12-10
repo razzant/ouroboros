@@ -39,7 +39,6 @@ log = logging.getLogger(__name__)
 
 # Prompt bounds: the overflow count is disclosed instead of silently dropped.
 _SEALED_MANIFEST_MAX_FILES = 200
-_SEALED_FINAL_TEXT_PROMPT_CHARS = 4000
 _COMPLETION_SKILL_PREVIEW_ROWS = 20
 
 # Closed producer vocabulary. Missing remains a valid legacy state and must
@@ -369,7 +368,7 @@ def prepare_terminal_send_event(
                       delegation_role=task.get("delegation_role", ""),
                       initiator=(task.get("metadata") or {}).get("initiator", ""))
         send_event["_finalization_timing"] = timing
-    if model_execution := model_execution_projection(usage):
+    if model_execution := model_execution_projection(usage, reason_code=str(usage.get("reason_code") or "")):
         send_event.setdefault("progress_meta", {})["model_execution"] = model_execution
     if not presence and task.get("_is_direct_chat") and (task.get("metadata") or {}).get("_host_operation"):
         correlation = host_operation_reply_kwargs(task.get("origin_message_ref"))
@@ -471,6 +470,10 @@ def terminal_result_fields(usage: Dict[str, Any], *, existing: Dict[str, Any] | 
     fields["read_spans"] = finish_stamp(usage)
     if usage.get("owner_message_sent") is True:
         fields["owner_message_sent"] = True
+    if usage.get("main_message_sent") is True:
+        fields["main_message_sent"] = True
+    if usage.get("main_message_sent_latest") is True:
+        fields["main_message_sent_latest"] = True
     if usage.get("terminal_plan_review_open") is True:
         fields["terminal_plan_review_open"] = True
     for key in ("terminal_provider_notice", "terminal_provider_cause", "terminal_host_notice"):
@@ -481,7 +484,70 @@ def terminal_result_fields(usage: Dict[str, Any], *, existing: Dict[str, Any] | 
         fields["authoring_handovers"] = handovers
     if isinstance(usage.get("cancel_origin"), dict) and usage["cancel_origin"]:
         fields["cancel_origin"] = dict(usage["cancel_origin"])  # the owner's typed stop (owner_stop_origin)
+    if isinstance(usage.get("terminal_connection_refusal"), dict) and usage["terminal_connection_refusal"]:
+        fields["terminal_connection_refusal"] = dict(usage["terminal_connection_refusal"])
     return fields
+
+
+def typed_cause(row: Dict[str, Any]) -> str:
+    """A row's recorded cause, or in place of a pre-start control's generic one its typed cause (the host's ceiling or
+    deadline, ``worker_chat_lane.conversation_exception_terminal``), as every reader of that end names it."""
+    from ouroboros.outcomes import recorded_cause
+
+    cause, axes = recorded_cause(row), row.get("outcome_axes") if isinstance(row.get("outcome_axes"), dict) else {}
+    review, execution = (axes.get(key) if isinstance(axes.get(key), dict) else {} for key in ("review", "execution"))
+    if cause in ("cancelled", "finalize_requested") and review.get("trigger") == "before_task_start":
+        return str(execution.get("reason_code") or cause)
+    return cause
+
+
+def ended_by(row: Dict[str, Any]) -> str:
+    """What decided an attempt's end, as its terminal row (or the registration's view of one) records it, ``""`` for a
+    technical or any other end: my human's Wrap up (``owner_requested_finalization``, or a forced rail keeping that
+    control beside a provider's facts, ``loop_round_limits._handle_provider_unavailable``), their Stop or Wrap up
+    before the body (the control as its cause beside that start, ``worker_chat_lane.conversation_exception_terminal``,
+    unless its typed cause is a technical ceiling's; any other ``cancelled`` is a cancel whose cause is its origin), a
+    required extension's hold (``HOLD_REASON``, both writers), their Stop's origin (an immediate Stop's first), or, on an
+    adopted answer, what that answer's registration recorded (``finalization_recovery.ended_by``, ``ended_by_event``)."""
+    from ouroboros.deployment_extensions import HOLD_REASON
+    from ouroboros.outcomes import REASON_OWNER_REQUESTED_FINALIZATION, recorded_cause
+    from ouroboros.owner_continue import OWNER_STOP_SOURCES, TECHNICAL_CANCEL_SOURCES
+
+    def record(value: Any) -> Dict[str, Any]:
+        return value if isinstance(value, dict) else {}
+
+    cause, axes, origin = recorded_cause(row), record(row.get("outcome_axes")), record(row.get("cancel_origin"))
+    if origin.get("source") in TECHNICAL_CANCEL_SOURCES:
+        return ""  # the host's own stop (Restart, shutdown, a restore): an open Stop of my human's keeps its origin
+    # A pre-start control's typed cause: a technical ceiling or deadline the host sent keeps its own (``control_cause``).
+    if cause in ("cancelled", "finalize_requested") and typed_cause(row) == cause and record(
+            axes.get("review")).get("trigger") == "before_task_start":
+        return cause
+    # A forced rail's control is a model wait's own (``_handle_model_wait_control``: none below) or my human's Wrap up.
+    forced = record(record(row.get("trace_refs")).get("forced_finalization")).get("control_reason")
+    # Stop now and Wrap up share one loop reason; an immediate Stop's recorded source names it (``owner_stop_origin``).
+    for found in (origin.get("source") if origin.get("stop_policy") == "immediate" else None, cause, forced,
+                  origin.get("source"), record(row.get("finalization_recovery")).get("ended_by")):
+        if isinstance(found, str) and found in {REASON_OWNER_REQUESTED_FINALIZATION, HOLD_REASON} | OWNER_STOP_SOURCES:
+            return found
+    return ""
+
+
+def owner_ended(row: Dict[str, Any]) -> bool:
+    """My human's Stop or Wrap up ended it (``ended_by``, a hold apart): the one test the wake's interruption lines and
+    its standing list share."""
+    from ouroboros.deployment_extensions import HOLD_REASON
+
+    return ended_by(row) not in ("", HOLD_REASON)
+
+
+def ended_by_event(send_event: Dict[str, Any], reason_code: str, usage: Dict[str, Any], trace_refs: Any) -> dict:
+    """The registered answer's decided end (``ended_by`` over the facts its stored row will carry) with its producing
+    attempt, so adoption keeps it only for that exact attempt (``terminal_outbox.registered_answer``); local custody
+    beside the event, never chat metadata. ``{}`` without such an end or a known attempt."""
+    attempt, origin = send_event.get("task_attempt"), usage.get("cancel_origin")
+    cause = ended_by({"reason_code": reason_code, "cancel_origin": origin, "trace_refs": trace_refs})
+    return {"ended_by": {"cause": cause, "task_attempt": attempt}} if cause and type(attempt) is int else {}
 
 
 def deliver_final_message_live(
@@ -881,18 +947,20 @@ def build_sealed_final_package(result_row: Any, final_text: str) -> Dict[str, An
     """Seal recorded reply preparation and artifact facts, not delivery receipts.
 
     The manifest comes from the DURABLE task result the pipeline just stored
-    (whose ``artifacts`` were merged from ``collect_task_artifact_records``,
-    the one artifact-store authority) via ``artifact_bundle_from_result``,
-    which only re-stats existence on the already-known list — never an
-    independent filesystem walk (no second source of truth).
+    (whose ``artifacts`` merge the run's own store with the files helpers
+    returned to its task, said so on their rows: a run's own file may have
+    one's name) via ``artifact_bundle_from_result``, which only re-stats
+    existence on the already-known list — never an independent filesystem walk.
     """
+    from ouroboros.delegate_folder_results import RESULT_KIND
     from ouroboros.outcomes import artifact_bundle_from_result
     from ouroboros.dialogue_provenance import is_presence_task
 
     row = result_row if isinstance(result_row, dict) else {}
     manifest = [
         {"name": record["name"], "size_bytes": int(record.get("size") or 0),
-         "status": str(record.get("status") or "")}
+         "status": str(record.get("status") or ""),
+         **({"returned_by_helper": True} if record.get("kind") == RESULT_KIND else {})}
         for record in (artifact_bundle_from_result(row).get("artifacts") or [])
         if isinstance(record, dict) and record.get("name")
     ]
@@ -929,15 +997,14 @@ def build_sealed_final_package(result_row: Any, final_text: str) -> Dict[str, An
 
 
 def sealed_final_prompt_section(sealed_final: Dict[str, Any] | None) -> str:
-    """Render the sealed package as mandatory ground truth for synthesis prompts."""
+    """Render the sealed package as mandatory ground truth for synthesis prompts: every recorded
+    text whole; only the artifact manifest is bounded (``_SEALED_MANIFEST_MAX_FILES``, its omitted count named)."""
     if not isinstance(sealed_final, dict) or not sealed_final:
         return ""
-    final_text = truncate_review_artifact(
-        str(sealed_final.get("final_result_text") or ""),
-        limit=_SEALED_FINAL_TEXT_PROMPT_CHARS,
-    ).strip() or "(empty final message)"
+    final_text = str(sealed_final.get("final_result_text") or "").strip() or "(empty final message)"
     rows = [
         f"- {path_for_prose(str(item.get('name')))} ({item.get('size_bytes')} bytes)"
+        + (" [returned by a helper]" if item.get("returned_by_helper") else "")
         + (f" [{item.get('status')}]" if item.get("status") not in ("", "ready", None) else "")
         for item in (sealed_final.get("artifact_manifest") or [])
         if isinstance(item, dict) and item.get("name")
@@ -948,9 +1015,7 @@ def sealed_final_prompt_section(sealed_final: Dict[str, Any] | None) -> str:
     manifest_text = "\n".join(rows) if rows else "(no files in the artifact store)"
     observations = json_dumps_utf8(sealed_final.get("completion_observations") or {"status": "unavailable"},
                                    ensure_ascii=False, default=str)
-    host_notice = truncate_review_artifact(
-        str(sealed_final.get("terminal_host_notice") or ""), limit=_SEALED_FINAL_TEXT_PROMPT_CHARS,
-    )
+    host_notice = str(sealed_final.get("terminal_host_notice") or "")
     introduction = (
         "Below are the final answer submitted for delivery and a host-built\n"
         "manifest of this task's durable artifact store (plain filesystem facts).\n"
@@ -967,12 +1032,11 @@ def sealed_final_prompt_section(sealed_final: Dict[str, Any] | None) -> str:
             if sealed_final.get("owner_message_sent") is True else
             "(none: the run finished silently; no model words were submitted)")
         if raw := str(sealed_final.get("internal_terminal_text") or ""):
-            internal_text = "Internal run result (retained, never sent to the owner):\n" + truncate_review_artifact(
-                raw, limit=_SEALED_FINAL_TEXT_PROMPT_CHARS) + "\n"
+            internal_text = "Internal run result (retained, never sent to the owner):\n" + raw + "\n"
     if partial := sealed_final.get("intermediate_result_text"):
         introduction = "The work stopped before it submitted a final answer. The host retained its intermediate output.\n"
         heading, final_text = "Final result text:\n", "(none submitted)"
-        internal_text = "Retained intermediate output:\n" + truncate_review_artifact(partial, limit=_SEALED_FINAL_TEXT_PROMPT_CHARS) + "\n"
+        internal_text = "Retained intermediate output:\n" + str(partial) + "\n"
     if isinstance(presence, dict):
         introduction = (
             "The recorded automatic-reply body was prepared for the Presence adapter;\n"
@@ -986,9 +1050,7 @@ def sealed_final_prompt_section(sealed_final: Dict[str, Any] | None) -> str:
             final_text = "(automatic reply record unavailable)"
         raw = str(sealed_final.get("internal_terminal_text") or "")
         if raw and raw != str(sealed_final.get("final_result_text") or ""):
-            internal_text = "Internal terminal text (separate from the automatic reply):\n" + truncate_review_artifact(
-                raw, limit=_SEALED_FINAL_TEXT_PROMPT_CHARS,
-            ) + "\n"
+            internal_text = "Internal terminal text (separate from the automatic reply):\n" + raw + "\n"
     return (
         "## Sealed final outcome (host-attested ground truth)\n"
         + introduction +
@@ -1095,15 +1157,144 @@ def rescued_files_sentence(fact: Dict[str, Any]) -> str:
     return f"Files rescued: unknown — a task artifact store could not be listed{seen} (hashes not computed)."
 
 
-def model_execution_projection(usage: Dict[str, Any]) -> Dict[str, Any] | None:
-    """Project the last usable ordinary solve response, not post-task authorship."""
+def _plan_ask_address(meta: Any) -> tuple | None:
+    """The ask a saved plan_task call concerns: its number and its ledger record id, or None when it names no such ask."""
+    ask, record = (meta.get("plan_ask_id"), meta.get("plan_ask_record")) if isinstance(meta, dict) else (None, None)
+    return (ask, record) if isinstance(ask, str) and ask and isinstance(record, str) and record else None
+
+
+def _prior_tool_allows_quota_continue(call: Any, proven: Any = frozenset()) -> bool:
+    """A returned tool can leave its external outcome unconfirmed; ``proven`` names the Plan asks whose every operation
+    the task's plan record proved at the finish (``_prior_tools_allow_quota_continue``), the only proof for a Plan call's."""
+    if not isinstance(call, dict) or not call.get("tool"):
+        return False
+    status = call.get("status")
+    if not status or status in ("unknown", "executor_error"):
+        return False
+    code, result_status = call.get("tool_result_code"), call.get("tool_result_status")
+    if code in ("EXECUTOR_ERROR", "IMAGE_OUTCOME_UNKNOWN"):
+        return False
+    meta = call.get("tool_result_meta", {})
+    if not isinstance(meta, dict) or meta.get("owner_pause_not_started") is False or meta.get("backend_settled") is False:
+        return False
+    # Older Restart receipts already name the lost ACK. Older MCP timeouts did not
+    # distinguish joined cleanup from a closing transport in their no-send bit.
+    if meta.get("restart_status") == "unconfirmed":
+        return False
+    if "timeout" in (status, result_status) or code == "MCP_TIMEOUT":
+        return (status == result_status == "timeout" and code == "MCP_TIMEOUT"
+                and meta.get("mcp_call_not_sent") is True
+                and meta.get("operation_outcome") == "completed_no_effect")
+    if call["tool"] == "finish_task":
+        return meta.get("operation_outcome") == "completed_no_effect"
+    if "operation_outcome" in meta:
+        return meta["operation_outcome"] in ("completed", "completed_no_effect") or (
+            call["tool"] == "plan_task" and meta["operation_outcome"] == "unknown" and _plan_ask_address(meta) in proven)
+    if call["tool"] == "plan_task" and call.get("tool_result_status", status) == "ok":
+        # Only a read or a revision sends nothing: an ask or continuation saved without its stamped outcome proves no dispatch.
+        return meta.get("plan_effect", call.get("plan_effect")) in ("read", "write")
+    # A saved trace can predate the operation_outcome stamp but still carry its producer's facts.
+    if ((meta.get("physical_dispatch") is True and meta.get("refused_step") is True)
+            or (meta.get("target_files_changed") is True and "files_attempted" in meta
+                and "files_changed" in meta and meta["files_changed"] is None)):
+        return False
+    # Generic errors prove no settlement; admission checks live writers separately.
+    return call.get("tool_result_status", status) in ("ok", "blocked", "unavailable")
+
+
+def _recorded_plan_asks(at: Any, asks: set) -> bool:
+    """One read of the task's plan record at the finish (``plan_ask.state_location``); an unreadable one proves nothing.
+    An addressed ask is the one holding that number AND ledger record id: made before the ask was recorded and sent
+    (``plan_ask.dispatch_ask``), the id tells it from a later ask reusing the number after a lost record. Each seat's
+    current operation has a recorded status and is neither lost after the hand-off nor awaiting its receipt (the rule of
+    the stamp, ``plan_review._publish``); each operation a continuation superseded (``reopen_participant``) is settled."""
+    from ouroboros import plan_record
+
+    try:
+        root, task_id = at
+        record = plan_record.load_plan_record(root, str(task_id or ""))
+    except Exception:
+        return False
+    statuses = plan_record.PARTICIPANT_STATUSES
+    by_address = {(ask.get("ask_id"), ask.get("record_id")): ask for ask in record.get("asks") or ()}
+
+    def known(p: Dict[str, Any]) -> bool:
+        return (p.get("status") in statuses and not plan_record.awaits_dispatch(p)
+                and not (p.get("status") == "pending" and p.get("unresolved"))
+                and all(isinstance(o, dict) and o.get("status") in statuses - {"pending"} for o in p.get("prior_operations") or ()))
+
+    return all(bool((by_address.get(address) or {}).get("participants")) and all(map(known, by_address[address]["participants"]))
+               for address in asks)
+
+
+def _prior_tools_allow_quota_continue(calls: List[Any], plan_record_at: Any = None) -> bool:
+    """The whole saved trace. A Plan ask or continuation saved with its dispatch outcome unknown is proven only by the
+    task's plan record (``plan_record_at``), read once and only when nothing else in the trace stands in the way: under
+    the ask's number and ledger record id, every operation of that ask settled or started under its receipt — an answer
+    that arrived with no further call and no new send. A call naming no such ask, or another ask, proves nothing."""
+    asks: set = set()
+    for call in calls:
+        if _prior_tool_allows_quota_continue(call):
+            continue
+        address = _plan_ask_address(call.get("tool_result_meta") if isinstance(call, dict) else None)
+        if address is None or not _prior_tool_allows_quota_continue(call, {address}):
+            return False
+        asks.add(address)
+    return not asks or (plan_record_at is not None and _recorded_plan_asks(plan_record_at, asks))
+
+
+def _terminal_resource_observation(usage: Dict[str, Any], reason_code: str,
+                                   trace: Dict[str, Any] | None, attempt: Any, plan_record_at: Any = None) -> Dict[str, Any]:
+    """Keep terminal wait diagnosis separate from proof of non-dispatch across all attempted routes."""
+    refusal = usage.get("resource_refusal")
+    if reason_code != "resource_refusal_no_resend" or not isinstance(refusal, dict):
+        return {}
+    fields = {"reason": refusal.get("reason"), "transport_reason": refusal.get("transport_reason")}
+    current = usage.get("_quota_round")
+    if not isinstance(current, dict):
+        return fields
+    ids = current.get("attempt_ids")
+    selected = refusal.get("physical_attempt_id")
+    round_idx = refusal.get("round")
+    trace = trace if isinstance(trace, dict) else {}
+    calls, candidate = trace.get("tool_calls"), trace.get("delivery_candidate")
+    forced = trace.get("forced_finalization")
+    # The round was stamped before composing the host notice. Ignore only that exact candidate.
+    host_notice_candidate = (
+        isinstance(candidate, dict) and isinstance(forced, dict)
+        and forced.get("source") == forced.get("reason_code") == reason_code
+        and isinstance(digest := candidate.get("content_sha256"), str) and bool(digest)
+        and forced.get("candidate_sha256") == digest
+        and type(revision := candidate.get("revision")) is int and revision > 0
+        and type(forced.get("candidate_revision")) is int
+        and forced["candidate_revision"] == revision
+    )
+    if (type(attempt) is int and attempt >= 0 and type(current.get("attempt")) is int and current["attempt"] == attempt
+            and type(round_idx) is int and round_idx > 0 and type(current.get("round")) is int and current["round"] == round_idx
+            and isinstance(ids, (list, tuple)) and isinstance(selected, str) and selected and selected in ids
+            and refusal.get("temporary") is True and fields["transport_reason"] == "quota"
+            and usage.get("terminal_origin") == TERMINAL_ORIGIN_HOST_NOTICE and not usage.get("_pending_transport_outcome")
+            and isinstance(calls, list) and (not candidate or host_notice_candidate)
+            and _prior_tools_allow_quota_continue(calls, plan_record_at)):
+        fields["unstarted_request"] = {"attempt": attempt, "round": round_idx}
+        if project := usage.get("_quota_moved_presence_project"):
+            fields["moved_presence_project"] = project
+    return fields
+
+
+def model_execution_projection(usage: Dict[str, Any], *, reason_code: str = "", trace: Dict[str, Any] | None = None,
+                               attempt: Any = None, plan_record_at: Any = None) -> Dict[str, Any] | None:
+    """Project the ordinary solve response or terminal resource observation, not post-task authorship.
+    ``plan_record_at`` is the task's plan record location, ``(root, task_id)``, read only for a quota Continue
+    candidate whose last obstacle is a saved Plan ask's unknown dispatch outcome."""
     initial = usage.get("initial_model_request")
     initial = initial if isinstance(initial, dict) else {}
     calls = usage.get("llm_call_refs")
     call = next((row for row in reversed(calls if isinstance(calls, list) else [])
                  if isinstance(row, dict) and row.get("usable_solve_response") is True
                  and row.get("llm_call_id")), {})
-    if not initial and not call:
+    resource = _terminal_resource_observation(usage, reason_code, trace, attempt, plan_record_at)
+    if not initial and not call and not resource:
         return None
     return {
         "requested_model": initial.get("model"),
@@ -1118,7 +1309,104 @@ def model_execution_projection(usage: Dict[str, Any]) -> Dict[str, Any] | None:
         # role it played, so its death read as the delegated leaf's fault (I9).
         "last_llm_error_kind": usage.get("_last_llm_error_kind") or None,
         "source": "usable_solve_response" if call else "not_observed",
+        **({"resource_refusal": resource} if resource else {}),
     }
+
+
+def saved_presence_quota_project(task: Dict[str, Any], ctx: Any) -> Dict[str, Any] | None:
+    """A verified move in its worker, {} for known unmoved text, None for unreadable or ineligible work."""
+    metadata, task_id = task.get("metadata"), task.get("id")
+    if (ctx is None or task.get("source") != "presence" or not task.get("_presence_turn") or not task_id
+            or not isinstance(metadata, dict) or not isinstance(metadata.get("presence"), dict)
+            or metadata.get("execution_transport") is not None):
+        return None
+    from ouroboros.presence_carrier import moved_text_turn_binding
+    from ouroboros.store import StoreError
+    from ouroboros.task_carrier import execution_owner
+    from ouroboros.tool_access import canonical_data_root
+
+    try:
+        binding = moved_text_turn_binding(canonical_data_root(ctx), task_id, metadata)
+    except (OSError, StoreError, ValueError):
+        return None
+    if binding and execution_owner(task).get("kind") == "pooled" and metadata.get("presence_request_waits") is False:
+        return {"project_id": binding["project_id"], "chat_id": binding["project_chat_id"]}
+    return None if binding else {}
+
+
+def moved_presence_quota_project(record: Dict[str, Any]) -> Dict[str, Any]:
+    """Read the attempt-bound destination; older or claimed Presence event retries never compete."""
+    if record.get("source") != "presence" or record.get("presence_retry_next"):
+        return {}
+    metadata = record.get("metadata")
+    if (not isinstance(metadata, dict) or metadata.get("presence_request_waits") is not False
+            or metadata.get("execution_transport") is not None
+            or metadata.get("presence_retry_proof")):
+        return {}
+    observed = record.get("model_execution")
+    refusal = observed.get("resource_refusal") if isinstance(observed, dict) else None
+    project = refusal.get("moved_presence_project") if isinstance(refusal, dict) else None
+    if not isinstance(project, dict) or not isinstance(project.get("project_id"), str) or not project["project_id"]:
+        return {}
+    chat = project.get("chat_id")
+    return {"project_id": project["project_id"], "chat_id": chat} if type(chat) is int and chat > 0 else {}
+
+
+def promoted_project_work_id(record: Dict[str, Any]) -> str:
+    """An admitted promotion or its origin carried on the verified Continue binding, never a room-name guess."""
+    task_id, project_id = record.get("task_id"), record.get("project_id")
+    if not isinstance(task_id, str) or not task_id:
+        return ""
+    if moved_presence_quota_project(record):
+        return task_id
+    if not isinstance(project_id, str) or not project_id or record.get("_is_direct_chat") is True:
+        return ""
+    if record.get("source") in ("promote_chat_to_task", "presence_promote"):
+        return task_id
+    admission = record.get("continuation_admission")
+    binding = admission.get("binding") if isinstance(admission, dict) else None
+    origin = binding.get("promoted_project_work_id") if isinstance(binding, dict) else None
+    if not isinstance(origin, str) or not origin:
+        return ""
+    from ouroboros.owner_continue import VERB, binding_sha
+
+    return origin if (binding.get("verb") == VERB and binding.get("successor_task_id") == task_id
+                      and binding.get("project_id") == project_id and binding.get("chat_id") == record.get("chat_id")
+                      and admission.get("binding_sha256") == binding_sha(binding)) else ""
+
+
+def quota_continue_cause(result: Dict[str, Any]) -> str:
+    """The observed, recoverable quota case for promoted Project work, never an inline retry policy."""
+    owner = result.get("execution_owner")
+    observation = result.get("model_execution")
+    if not isinstance(owner, dict) or not isinstance(observation, dict):
+        return ""
+    resource = observation.get("resource_refusal")
+    if not isinstance(resource, dict):
+        return ""
+    request = resource.get("unstarted_request")
+    if not isinstance(request, dict):
+        return ""
+    attempt = request.get("attempt")
+    if (owner.get("kind") == "pooled" and owner.get("task_id") == result.get("task_id")
+            and result.get("terminal_origin") == TERMINAL_ORIGIN_HOST_NOTICE
+            and not result.get("finalization_recovery") and not result.get("delegated_runs_unreconciled")
+            and type(request.get("round")) is int and request["round"] > 0
+            and resource_refusal_cause(result, "resource_refusal_no_resend") == "subscription_window_exhausted"
+            and type(result.get("task_attempt")) is int and type(attempt) is int
+            and type(owner.get("task_attempt")) is int and attempt == result["task_attempt"] == owner["task_attempt"]
+            and promoted_project_work_id(result)):
+        return "subscription_window_exhausted"
+    return ""
+
+
+def resource_refusal_cause(record: Dict[str, Any], reason: str) -> str:
+    """Project the typed quota diagnosis without turning it into a Continue decision."""
+    projection = record.get("model_execution")
+    refusal = projection.get("resource_refusal") if isinstance(projection, dict) else None
+    if reason == "resource_refusal_no_resend" and isinstance(refusal, dict) and refusal.get("transport_reason") == "quota":
+        return "subscription_window_exhausted"
+    return reason
 
 
 def build_swarm_efficiency(env: Any, task: Dict[str, Any]) -> Dict[str, Any] | None:

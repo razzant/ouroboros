@@ -1050,9 +1050,8 @@ def test_a_window_lowered_start_keeps_its_cause_beside_an_advisory_memory_fold(s
     with the Body Map at its parts and addresses; the remembered refusal can only choose extra memory folds there.
     Stimulus: a Body Map larger than the window beside its short parts form and a reader for its full text (the
     resident books' successor of "the window takes the whole books")."""
-    from ouroboros import context_fit, context_view_facts as facts, memory_floor
+    from ouroboros import context_view_facts as facts
     from ouroboros.context_measurement import mode_cause
-    from ouroboros.memory_view import snapshot_from_json
 
     seed = _hinted_start(seam, tmp_path, monkeypatch)
     base = seed.ordinary.core
@@ -1069,27 +1068,6 @@ def test_a_window_lowered_start_keeps_its_cause_beside_an_advisory_memory_fold(s
     line = facts.memory_facts(plan, "low")
     assert "Low, temporarily, for the window, cause route" in line and "first send chose a smaller memory view" in line
     assert "folding my memory cannot change that" in facts.low_start_line(plan, "low", seed.task["id"])
-
-    snapshot = snapshot_from_json(core.memory_view_json)
-    arms = {"now": snapshot, "proposed": replace(snapshot, story=snapshot.story[:-1])}
-    ordinary = plan.ordinary_first_contact()
-    before = memory_floor.counterfactual_starts(ordinary, arms)
-    assert before["frame"]["maps"] and all(arm["mode"] == "low" for arm in before["arms"].values())
-
-    # The hint was spent and the current selection moved: neither can stand in for the captured Low start.
-    shown = replace(plan.first_contact_spent(), initial_mode="nano")
-    comparison = memory_floor.counterfactual_starts(shown, arms)
-    assert comparison["frame"]["started"] == "low" and comparison["frame"]["maps"]
-    lines = "\n".join(memory_floor.counterfactual_lines(comparison))
-    assert "This task started in Low, temporarily, for the window" in lines
-    for name in arms:
-        assert f"- {name}: not measured (its start took a first send's preference this fit does not repeat)" in lines
-
-    # A newly captured Low projection cannot describe a lost original start.
-    unknown = memory_floor.counterfactual_starts(context_fit.restored_start(shown, None), arms)
-    assert unknown["frame"]["started"] == "unknown"
-    assert all(arm == {"unmeasured": "the original start did not survive its continuation"}
-               for arm in unknown["arms"].values())
 
 
 def test_only_a_new_rooms_first_owner_turn_uses_the_hint(seam, tmp_path, monkeypatch):
@@ -1248,10 +1226,11 @@ def test_only_this_calls_own_hinted_dispatch_spends_the_ordinary_form(seam, tmp_
         dispatched(capture("dispatched", "hinted"))
         assert ctx.context_fit_plan.first_contact_normal is None
         assert ctx.tools._ctx.context_fit_plan is ctx.context_fit_plan
-        assert hint(lambda _request: True)(moved) is True and not hint.rebound  # shown: it stays
+        assert hint(lambda _request: True)(moved) is True and not hint.refused  # shown: it stays
         dispatched(capture("released", "hinted"))  # that send was proven never to have left
         assert ctx.context_fit_plan.first_contact_normal is start.plan.first_contact_normal
-        assert hint(lambda _request: True)(moved) is False and hint.rebound
+        # The check's verdict; only this call's own refusal reaching the guard names a rebound for its resend.
+        assert hint(lambda _request: True)(moved) is False and hint.refused and not hint.rebound
         sender = contextvars.copy_context()  # a sender thread's context, copied while the call was live
     armed = ctx.context_fit_plan
     sender.run(dispatched, capture("settled", "late"))  # heard after the call returned: no later plan changes
@@ -1322,13 +1301,10 @@ def test_a_wrap_up_before_the_first_hinted_send_prices_and_sends_the_ordinary_vi
 
 
 @pytest.mark.parametrize("maps_rung", [False, True], ids=["folded-memory", "map-parts"])
-def test_a_hinted_start_names_its_own_folds_and_no_comparison_repeats_it(seam, tmp_path, monkeypatch, maps_rung):
-    """Its receipt names the cuts the first send's preference took (never the window), keeps naming them after a
-    selection redraws the view, and the pairwise start fit of the redrawn plan names the start as it was (Max, or the
-    Low with the Body Map at its parts a recorded refusal chose) while leaving each arm unmeasured: the hint's sizes
-    are not this plan's to repeat, and an authored redraw carries the start's own fact, never measuring it again."""
+def test_a_hinted_start_names_its_own_folds_and_a_redraw_keeps_naming_them(seam, tmp_path, monkeypatch, maps_rung):
+    """Its receipt names the cuts the first send's preference took (never the window) and keeps naming them after a
+    selection redraws the view, which carries the start's own preference fact."""
     from ouroboros import memory_floor
-    from ouroboros.memory_view import snapshot_from_json
 
     start = _hinted_start(seam, tmp_path, monkeypatch, maps_rung=maps_rung).plan
     view = start.projection(start.initial_mode)
@@ -1338,26 +1314,18 @@ def test_a_hinted_start_names_its_own_folds_and_no_comparison_repeats_it(seam, t
     redrawn = plan.projection(plan.initial_mode)
     assert "first send's smaller view" in redrawn.system_content_json and "cuts for the window" not in redrawn.system_content_json
     assert redrawn.memory_facts.get("first_contact_preference") == view.memory_facts["first_contact_preference"]
-    fit = memory_floor.counterfactual_starts(plan, {"now": snapshot_from_json(plan.core.memory_view_json)})
-    assert fit["frame"]["maps"] is maps_rung and fit["frame"]["started"] == ("low" if maps_rung else "max")
-    assert "unmeasured" in fit["arms"]["now"]
-    lines = "\n".join(memory_floor.counterfactual_lines(fit))
-    assert "chapter maps" not in lines and "not measured" in lines
-    assert ("This task started in Low, temporarily, for the window" if maps_rung else "This task started in max") in lines
 
 
 @pytest.mark.parametrize("maps_rung", [False, True], ids=["folded-memory", "map-parts"])
 @pytest.mark.parametrize("phase,boundary", [("ready", "resumed"), ("candidate", "candidate")])
 def test_a_cold_restore_reads_only_the_start_the_continuation_actually_carried(
         seam, tmp_path, monkeypatch, maps_rung, phase, boundary):
-    from ouroboros import context_fit, memory_floor, owner_wait, working_checkpoint
+    from ouroboros import context_fit, owner_wait, working_checkpoint
     from ouroboros.context_measurement import mode_cause
-    from ouroboros.memory_view import snapshot_from_json
 
     state = _hinted_start(seam, tmp_path, monkeypatch, maps_rung=maps_rung)
     hinted, ordinary, registry = state.plan, state.ordinary, state.registry
     ctx = registry._ctx
-    snapshot = snapshot_from_json(ordinary.core.memory_view_json)
 
     def save(plan):
         ctx.context_fit_plan = plan
@@ -1365,8 +1333,6 @@ def test_a_cold_restore_reads_only_the_start_the_continuation_actually_carried(
 
     lost = save(hinted)  # no physical dispatch
     assert lost["context_start"] == list(context_fit.UNKNOWN_START)
-    unknown = context_fit.restored_start(ordinary, lost["context_start"])
-    assert "unmeasured" in memory_floor.counterfactual_starts(unknown, {"now": snapshot})["arms"]["now"]
     assert save(hinted.ordinary_first_contact())["context_start"] == list(ordinary.start)
 
     def resume_write(source):
@@ -1387,10 +1353,6 @@ def test_a_cold_restore_reads_only_the_start_the_continuation_actually_carried(
     assert read["context_model_role"] == saved["context_model_role"]
     restored = context_fit.restored_start(ordinary, read["context_start"])
     assert not restored.projection("max").memory_facts.get("first_contact_preference")  # new capture, old start
-    after = memory_floor.counterfactual_starts(restored, {"now": snapshot})
-    assert after["frame"]["maps"] is maps_rung and "first send's preference" in after["arms"]["now"]["unmeasured"]
-    lines = "\n".join(memory_floor.counterfactual_lines(after))
-    assert "chapter maps" not in lines and ("Low, temporarily, for the window" in lines) is maps_rung
     # A start a recorded refusal lowered is Max that did not fit (``window``); a fold alone is no physical cause.
     assert mode_cause(restored, saved["context_start"][0]) == ("window" if maps_rung else "")
     assert saved["context_start"] == save(restored)["context_start"]

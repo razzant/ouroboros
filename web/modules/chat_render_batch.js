@@ -7,7 +7,7 @@ import { appendDelegatedItem, reconcileDelegatedItems } from './delegated_activi
 import { isStoreMigrating } from './api_client.js';
 import { tr, tx } from './i18n.js';
 import { replaceScrollFade, restoreFocusWithoutReveal } from './scroll_fade.js';
-import { compareTimelineOrder } from './chat_timeline_order.js';
+import { timelineSlot } from './chat_timeline_order.js';
 import { insertWithReviewReadingPlace } from './review_dom_patch.js';
 
 // A feed holding only chrome has no conversation: the history control, the typing
@@ -86,9 +86,9 @@ export function createHistoryControls(messagesDiv, {
             const archiveNote = archive?.refusalNote(retry);
             const error = archiveNote ? retry : recent?.error || snapshot.error;
             const migrating = isStoreMigrating(error);
-            const hydrating = Boolean(recent?.loading);
-            const loading = hydrating || Boolean(snapshot.loading);
-            const changedView = error?.body?.reason_code === 'history_view_changed';
+            const hydrating = Boolean(recent?.loading), loading = hydrating || Boolean(snapshot.loading);
+            const reanchors = Boolean(error) && error === snapshot.error && snapshot.reanchors;  // a re-anchoring read's own failure too
+            const changedView = reanchors || error?.body?.reason_code === 'history_view_changed';  // told at its edge alone, beside its Retry
             const incomplete = coverage.gaps === true;
             const emptyLoading = hydrating && feedIsEmpty(messagesDiv);
             const gapText = incomplete ? tr('history.gap', GAP_NOTE) : '';
@@ -97,20 +97,20 @@ export function createHistoryControls(messagesDiv, {
             const edgeState = emptyLoading ? '' : gapText || (!error && !hydrating && coverage.complete ? 'Beginning of saved history' : '');
             const stateText = migrating ? 'Saved history is being upgraded…' : archiveNote || edgeState;
             const failed = Boolean(error) && !migrating && !archiveNote;
-            if (failed || !loading) settle(episodes.failed, failed);  // an upgrade or the archive's refusal ends it too
+            if (failed || !loading) settle(episodes.failed, failed && !changedView);  // an upgrade or the archive's refusal ends it too
             settle(episodes.approximate, Boolean(approximate));
             showNotice();
             // The edge keeps the event's explanation while it is true, beside its Retry.
             const edgeText = (failed ? [tx(FAILED_NOTICE), approximate && tx(APPROXIMATE_NOTICE)]  // translated where made,
                 : [approximate && tx(APPROXIMATE_NOTICE), stateText]).filter(Boolean).join(' ');  // as the notice's words are
-            const separateGap = Boolean(gapText) && !emptyLoading && !edgeText.includes(gapText);
+            const separateGap = Boolean(gapText) && !emptyLoading && !edgeText.includes(gapText) && !(failed && changedView);
             // A grown room's exhausted chain offers the way on (it rebases to the present); a chain a navigation
             // began ends at its older end: ↓ is the way to the present.
             const buttonHidden = migrating || (!retry && !snapshot.canOlder
                 && !(coverage.horizonGap && !snapshot.away) && !hydrating);
             const fields = [
                 [button, { textContent: hydrating ? 'Loading saved history…' : loading ? 'Loading…'
-                    : changedView ? 'Refresh history' : retry ? 'Retry loading messages' : 'Load more history',
+                    : changedView && !reanchors ? 'Refresh history' : retry ? 'Retry loading messages' : 'Load more history',
                     disabled: loading, hidden: buttonHidden }],
                 [note, { textContent: edgeText, hidden: !edgeText }],
                 [gapNote, { textContent: separateGap ? gapText : '', hidden: !separateGap }],
@@ -276,19 +276,9 @@ function restoreSelection(doc, scope, { active, caret, selection, ranges, endpoi
     }
 }
 
-export function insertTimelineNode(messages, node, typing = null, kept = null) {
-    let before = null;
-    if (node?.dataset?.ts) {
-        const children = messages?.children || [];
-        for (let index = 0; index < children.length; index += 1) {
-            const child = children[index];
-            if (child === node || child === typing) continue;
-            if (compareTimelineOrder(child.dataset, node.dataset) > 0) {
-                before = child;
-                break;
-            }
-        }
-    }
+export function insertTimelineNode(messages, node, typing = null, kept = null, predecessor = null) {
+    const before = timelineSlot(messages, node, typing, predecessor);
+    if (before === undefined) return { before: node.nextElementSibling };
     const target = before || (typing?.parentNode === messages ? typing : null);
     if (node.parentNode === messages && node.nextElementSibling === target) return { before };
     const doc = messages.ownerDocument;
@@ -310,7 +300,7 @@ export function captureLiveCardProjection(record) {
         root.parentNode, root.previousElementSibling, root.className,
         root.dataset?.finished, root.dataset?.expanded, root.dataset?.subagentRole,
         record.phaseEl?.hidden, record.phaseEl?.className, record.phaseEl?.textContent,
-        record.titleEl?.textContent, record.activityEl?.textContent,
+        record.titleEl?.textContent, record.activityEl?.textContent, record.modelEl?.hidden, record.modelEl?.innerHTML,
         record.metaEl?.innerHTML, record.countEl?.hidden, record.countEl?.textContent,
         record.summaryButtonEl?.querySelector?.('[data-live-when]')?.textContent,
         record.phaseEl?.dataset?.chipTone, record.toggleEl?.textContent,

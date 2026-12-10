@@ -22,24 +22,33 @@ from ouroboros.llm_attempt import (
     openai_family_route, supports_message_cache_control,
 )
 from ouroboros.llm_messages import (
-    ALTERNATING_TURNS_KEY, BLOCK_ROLE_KEY, STABLE_PREFIX_BLOCKS_KEY, alternating_turns,
+    ALTERNATING_TURNS_KEY, STABLE_PREFIX_BLOCKS_KEY, STRING_ROLE_JOIN, alternating_turns,
     normalize_replayed_tool_call_arguments, project_declared_system_prefix, project_local_system_prefix,
+    strip_empty_sdk_fields, system_spans,
 )
+from ouroboros.local_request_pages import paged_route_system
 from ouroboros.openai_responses import (
     REPLY_FACT_KEYS, attach_reply_facts, completion_view, responses_payload, responses_route,
 )
 from ouroboros.usage_accounting import UsageScope, usage_scope
 from ouroboros.opencode_go import go_chat_headers, is_go_chat_route
+from ouroboros.qwencloud import qwencloud_completion_tokens, qwencloud_effort
 from ouroboros.llm_capability_policy import (
     _EFFORT_CLAMP_CVAR,
     _OPTIONAL_DROPPABLE_PARAMS,
     normalize_reasoning_effort,
 )
 from ouroboros.llm_routing import _resolve_or_provider, openrouter_chat_routing
-from ouroboros.openrouter_attribution import apply_chat_compression_policy, disable_context_compression, is_public_openrouter_api
+from ouroboros.openrouter_attribution import (
+    apply_chat_compression_policy,
+    disable_context_compression,
+    is_public_openrouter_api,
+    seal_openrouter_session_id,
+)
 from ouroboros.provider_models import (
     normalize_deepseek_reasoning_effort,
     normalize_minimax_reasoning_effort,
+    normalize_openrouter_reasoning_effort,
     normalize_zai_reasoning_effort,
 )
 from ouroboros.request_wire_recovery import (
@@ -63,6 +72,10 @@ log = logging.getLogger("ouroboros.llm")
 
 
 _FALSE_LIKE_ENV_VALUES = {"", "0", "false", "no", "off"}
+
+# The Chat body fields OpenRouter's ``require_parameters`` matches by name against an endpoint's
+# ``supported_parameters`` (``extra_body.reasoning`` as ``reasoning``); stream and routing carriers are no parameters.
+_REQUIRE_MATCHED = frozenset({"max_tokens", "temperature", "response_format", "tools", "tool_choice"})
 
 
 def _project_openai_family_system(target: Dict[str, Any], messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -139,7 +152,7 @@ def local_endpoint(model: str, use_local: bool = False) -> str:
 
 
 def service_call_effort(model: str, use_local: bool = False) -> str:
-    """The reasoning a host service call asks (project naming, UI translation, semantic dedup, verdict extraction):
+    """The reasoning a host service call asks (project naming, UI translation, verdict extraction):
     ``none`` on the person's own model (``local_endpoint``), whose reasoning holds the slot their work waits on
     (council 28.11: a local 9B spent a name's whole 256 tokens reasoning and held the slot 6.2 s), ``low`` elsewhere.
     Safety and the memory draft keep ``low`` until their own comparison of verdicts and kept facts."""
@@ -155,7 +168,8 @@ def resolve_service_effort(effort: Any, model: str, use_local: bool) -> Any:
     return service_call_effort(model, use_local) if effort == SERVICE_EFFORT else effort
 
 
-def project_route_system(target: Dict[str, Any], messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+def project_route_system(target: Dict[str, Any], messages: List[Dict[str, Any]], *,
+                         layered: bool = False) -> List[Dict[str, Any]]:
     """This route's send copy of a declared leading system message, for its builder and its fit alike.
 
     A local server (``local_server_route``) gets one system message and the notice before the task
@@ -167,11 +181,12 @@ def project_route_system(target: Dict[str, Any], messages: List[Dict[str, Any]])
     range after them) and the cache marks its blocks carried as ``wire_layout["system_cache_marks"]`` (the first
     that asked for an hour as ``system_cache_first_1h``) for the send-time finalizer; the built-in model's sender
     folds its own copy (``llm_local``). The turn order a strict template accepts is joined later, on the send copy's
-    rows (``_build_remote_kwargs``), where its first repair joins it too (``local_role_order``)."""
+    rows (``_build_remote_kwargs``), where its first repair joins it too (``local_role_order``). ``layered``: the
+    local server's paged form (``local_request_pages.paged_route_system``); every count and fit prices the one notice."""
     target.pop("wire_layout", None)  # a reused target keeps no earlier build's shape, whichever route it now takes
     if not local_server_route(target):
         return _project_openai_family_system(target, messages)
-    projected, moved_blocks, notice = project_local_system_prefix(messages)
+    projected, moved_blocks, notice = project_local_system_prefix(messages, layered=layered)
     layout = {"local_stable_prefix": True, "moved_blocks": moved_blocks, "notice": notice} if moved_blocks else {}
     if str(target.get("provider") or "").strip().lower() != "local":
         projected, spans, marks = _one_system_string(projected)
@@ -203,12 +218,14 @@ def _tool_cache_marks(messages: List[Dict[str, Any]], sent: List[Dict[str, Any]]
             and (logical_tool_result_text(message.get("content")) or "").strip()]
 
 
+_SYSTEM_JOIN = "\n\n"  # the blank line the person's own server's blocks were composed with (``_one_system_string``)
+
+
 def _one_system_string(messages: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], List[list], List[Dict]]:
     """``messages`` with a leading system message of text blocks as one string, each block's ``[start, end]`` in it
-    (then the role its assembler gave the block, ``BLOCK_ROLE_KEY``, where it gave one, so a reader locates a block
-    only in its own role), and the cache marks those blocks carried on non-empty text, in order (the marks the
-    compatible lane's send copy kept, ``_copy_messages_with_cache_policy``); any other shape comes back as it is,
-    with no spans and no marks.
+    and its role (``system_spans``, so a reader locates a block only in its own role), and the cache marks those
+    blocks carried on non-empty text, in order (the marks the compatible lane's send copy kept,
+    ``_copy_messages_with_cache_policy``); any other shape comes back as it is, with no spans and no marks.
 
     llama.cpp hands a list of parts as it is to a template that iterates them, and a template that also takes a
     string may print only the first part (Mistral Small 3.2, Magistral, Devstral, Gemma 3: 18 of 110 templates
@@ -218,19 +235,13 @@ def _one_system_string(messages: List[Dict[str, Any]]) -> Tuple[List[Dict[str, A
     hints go with the list (a local server reads none), but the finalizer still counts them in their slots, with the
     hour one of them asked for (``LLMClient._normalize_payload_cache_ttl``): a server that refuses a schema mark is
     sent none where the blocks left it no room, and the marks that stay keep the hour they had beside the list."""
-    leading = messages[0] if messages and isinstance(messages[0], dict) else {}
-    blocks = leading.get("content")
-    if leading.get("role") != "system" or not isinstance(blocks, list) or not blocks or not all(
-            isinstance(block, dict) and str(block.get("type") or "text") == "text"
-            and isinstance(block.get("text"), str) for block in blocks):
+    leading = messages[0] if messages else None
+    if not (spans := system_spans(leading, _SYSTEM_JOIN)):
         return messages, [], []
-    spans, start = [], 0
-    for block in blocks:
-        spans.append([start, start + len(block["text"]), *([block[BLOCK_ROLE_KEY]] if BLOCK_ROLE_KEY in block else [])])
-        start = spans[-1][1] + 2  # the blank line before the next block
+    blocks = leading["content"]
     marks = [block["cache_control"] for block in blocks
              if isinstance(block.get("cache_control"), dict) and block["text"].strip()]
-    return [{**leading, "content": "\n\n".join(block["text"] for block in blocks)}, *messages[1:]], spans, marks
+    return [{**leading, "content": _SYSTEM_JOIN.join(block["text"] for block in blocks)}, *messages[1:]], spans, marks
 
 
 def _joined_blocks_read_back(target: Dict[str, Any], messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -305,14 +316,16 @@ class _OpenAICompatibleLaneMixin:
         # Image blocks are encoded as received: whether this route gets pixels,
         # a caption or a marker was decided by the send policy (vision_routing),
         # never by this builder from a model name.
-        messages = project_route_system(target, messages)
+        messages = paged_route_system(target, messages, tools, max_tokens)
         if responses_route(target):  # the connection's own API: the same options in a Responses body
             return self._responses_kwargs(target, messages, max_tokens, tool_choice, temperature, tools,
                                           response_format, cache_affinity, stream)
         # Official direct OpenAI Chat uses the current completion-token carrier:
         # provider-wide; model names are not capability authority across routes.
         direct_openai = provider == "openai"
-        token_limit_key = "max_completion_tokens" if direct_openai else "max_tokens"
+        # QwenCloud's thinking models cap the legacy field at 32768 and recommend this one (``ouroboros.qwencloud``).
+        modern = direct_openai or qwencloud_completion_tokens(target, resolved_model)
+        token_limit_key = "max_completion_tokens" if modern else "max_tokens"
         if not target.get("supports_openrouter_extensions"):
             prepared_tools = [
                 {k: v for k, v in tool.items() if k != "cache_control"}
@@ -326,6 +339,8 @@ class _OpenAICompatibleLaneMixin:
             # marks those rows' text carried keep their slots and hours where the send-time
             # finalizer decides a schema's mark, the cap and the hour, as their list form did.
             compatible, local = provider == "openai-compatible", local_server_route(target)
+            if provider == "deepseek" and (spans := system_spans(messages[0] if messages else None, STRING_ROLE_JOIN)):
+                target.setdefault("wire_layout", {})["system_spans"] = spans  # where its fold below puts each block
             clean_messages = self._strip_openrouter_roundtrip_metadata(
                 self._copy_messages_with_cache_policy(
                     messages,
@@ -403,7 +418,9 @@ class _OpenAICompatibleLaneMixin:
                 # field or a value is adapted by request-wire recovery on that
                 # exact route's own rejection, requested and sent kept apart.
                 # DeepSeek, MiniMax and Z.ai keep their sourced projections below.
-                kwargs["reasoning_effort"] = requested_effort
+                kwargs["reasoning_effort"] = qwencloud_effort(target, requested_effort)
+                if kwargs["reasoning_effort"] != requested_effort:  # QwenCloud's top tier, disclosed like DeepSeek's
+                    _stage_effort_clamp_disclosure(requested_effort, kwargs["reasoning_effort"], resolved_model)
                 if local_server_route(target):
                     from ouroboros.llm_local import carry_template_effort
 
@@ -464,21 +481,17 @@ class _OpenAICompatibleLaneMixin:
         # OpenRouter cannot echo direct-provider ``reasoning_content`` (DeepSeek
         # and MiniMax), even when empty: upstreams reject it, and malformed values
         # would also pin same-model failover below. Only change the physical copy.
-        messages = [dict(m) if isinstance(m, dict) else m for m in messages]
-        for message in messages:
-            if not isinstance(message, dict):
-                continue
-            message.pop("reasoning_content", None)
-            flat, details = message.get("reasoning"), message.get("reasoning_details")
-            # Drop only a complete exact text duplicate. All ordered entries must
-            # qualify; signed details and unknown metadata remain byte-identical.
-            if (message.get("role") == "assistant"
-                    and isinstance(flat, str) and flat and isinstance(details, list) and details
-                    and all(isinstance(entry, dict) and entry.get("type") == "reasoning.text"
-                            and isinstance(entry.get("text"), str) for entry in details)
-                    and "".join(entry["text"] for entry in details) == flat):
-                message.pop("reasoning")
+        from ouroboros.reasoning_artifacts import project_wire_reasoning
+
+        messages = [
+            dict(projected) if isinstance(projected := project_wire_reasoning(m, provider="openrouter"), dict)
+            else projected
+            for m in messages
+        ]
         effort = normalize_reasoning_effort(reasoning_effort)
+        public_openrouter = provider == "openrouter" and is_public_openrouter_api(target.get("base_url"))
+        wire_effort = normalize_openrouter_reasoning_effort(effort) if public_openrouter else effort
+        _stage_effort_clamp_disclosure(effort, wire_effort, resolved_model)
         raw_return_reasoning = runtime_setting("OUROBOROS_RETURN_REASONING")
         return_reasoning = (
             True if raw_return_reasoning is None
@@ -487,7 +500,7 @@ class _OpenAICompatibleLaneMixin:
         cache_model = resolved_model.strip().lstrip("~")
         allow_message_cache = supports_message_cache_control(resolved_model)
         extra_body: Dict[str, Any] = {
-            "reasoning": {"effort": effort, "exclude": not return_reasoning},
+            "reasoning": {"effort": wire_effort, "exclude": not return_reasoning},
         }
         cache_identity = self._explicit_cache_affinity_identity(
             str(target.get("usage_model") or resolved_model),
@@ -499,12 +512,12 @@ class _OpenAICompatibleLaneMixin:
         if cache_identity:
             # The OpenAI SDK forwards extra_body members as top-level
             # OpenRouter request fields; session_id provides sticky routing.
+            target["openrouter_session_base"] = cache_identity
             extra_body["session_id"] = cache_identity
+        else:
+            target.pop("openrouter_session_base", None)
 
-        routing = openrouter_chat_routing(target, messages)
-        if routing:
-            extra_body["provider"] = routing
-
+        server_web_tool = self._openrouter_main_web_search_tool() if (tools and allow_server_web_search) else None
         kwargs: Dict[str, Any] = {
             "model": resolved_model,
             "messages": normalize_replayed_tool_call_arguments(
@@ -524,11 +537,6 @@ class _OpenAICompatibleLaneMixin:
             kwargs["temperature"] = temperature
         if response_format:
             kwargs["response_format"] = dict(response_format)
-        server_web_tool = (
-            self._openrouter_main_web_search_tool()
-            if (tools and allow_server_web_search)
-            else None
-        )
         if tools or server_web_tool:
             prepared_tools = [
                 {k: v for k, v in tool.items() if k != "cache_control"}
@@ -550,7 +558,8 @@ class _OpenAICompatibleLaneMixin:
 
         # The public /models catalogue doesn't describe another API namespace,
         # even when both use OpenRouter's dialect and the same model id.
-        if provider == "openrouter" and is_public_openrouter_api(target.get("base_url")):
+        dropped: List[str] = []
+        if public_openrouter:
             # A no-proxy worker uses only its already-warm public cache. The ordinary
             # path may also adopt the recorded public catalogue. Unknown means no stripping.
             supported = None
@@ -559,10 +568,20 @@ class _OpenAICompatibleLaneMixin:
             elif self._SUPPORTED_PARAMS_FETCHED:
                 supported = self._SUPPORTED_PARAMS_CACHE.get(resolved_model)
             if supported is not None:
-                note_provider_metadata_drop_fields([param for param in _OPTIONAL_DROPPABLE_PARAMS
-                                                    if param not in supported and param in kwargs])
+                dropped = [param for param in _OPTIONAL_DROPPABLE_PARAMS if param not in supported and param in kwargs]
+                note_provider_metadata_drop_fields(dropped)
+        # The pool check prices this request as sent: its tool list with the server tool, and the fields a
+        # ``require_parameters`` filter matches against an endpoint's ``supported_parameters``: those this body
+        # carries to the wire (``_REQUIRE_MATCHED``), its reasoning object always, a field dropped just above never.
+        routing = openrouter_chat_routing(
+            target, messages, tools=[*(tools or []), *([server_web_tool] if server_web_tool else [])],
+            reply_tokens=max_tokens, parameters=frozenset({"reasoning", *_REQUIRE_MATCHED.intersection(kwargs)}
+                                                          - set(dropped)))
+        if routing:
+            extra_body["provider"] = routing
         apply_chat_compression_policy(target.get("base_url"), kwargs)
         apply_processing_preference(target, kwargs)
+        seal_openrouter_session_id(target, kwargs)
         if (allow_message_cache and cache_model.startswith("anthropic/")
                 and (layout := self._cache_declared_system_context(messages, kwargs))):
             target["wire_layout"] = layout
@@ -621,6 +640,9 @@ class _OpenAICompatibleLaneMixin:
             usage["service_tier"] = resp_dict["service_tier"]
         attach_processing_receipt(target, usage)
         usage.pop("stream_receipt", None)  # host-owned stream receipt, never a provider usage extension
+        # Physical timings are ledger facts (settlement reads the attempt's own), never returned usage.
+        usage.pop("duration_ms", None)
+        usage.pop("ttft_ms", None)
         if (wire_completion is None or isinstance(wire_completion, AssembledResponse)) and isinstance(
                 resp_dict.get("_stream_receipt"), dict):
             usage["stream_receipt"] = dict(resp_dict["_stream_receipt"])
@@ -689,9 +711,7 @@ class _OpenAICompatibleLaneMixin:
 
         # OpenAI SDK model_dump() adds nullable fields that strict OpenAI-compatible
         # providers reject as extra inputs when the message re-enters conversation history.
-        for _sdk_field in ("refusal", "annotations", "audio", "function_call"):
-            if msg.get(_sdk_field) is None:
-                msg.pop(_sdk_field, None)
+        strip_empty_sdk_fields(msg)
         annotations = msg.get("annotations") if isinstance(msg.get("annotations"), list) else []
         web_sources: List[Dict[str, str]] = []
         for annotation in annotations:
@@ -772,6 +792,9 @@ class _OpenAICompatibleLaneMixin:
             usage["cache_write_tokens"] = written
 
         usage["provider"] = str(target.get("provider") or "openrouter")
+        from ouroboros.provider_connections import PROVIDER_KINDS
+        if target.get("connection") or usage["provider"] in PROVIDER_KINDS:
+            usage["connection"] = str(target.get("connection") or "default")
         usage["resolved_model"] = str(target.get("usage_model") or target.get("resolved_model") or "")
         terminal = current_wire_candidate()  # the TTL the terminal candidate carried, after any hint repair
         prompt_cache_ttl = _applied_payload_cache_ttl(terminal.physical_payload()) if terminal is not None else prompt_cache_ttl
@@ -782,6 +805,7 @@ class _OpenAICompatibleLaneMixin:
 
             usage.update(settled_cost_facts(usage))  # its attempt row's pinned amount, never a fresh price
         counts = text_token_counts(usage)  # the ledger's reading: an unreported count stays None, never 0
+        has_nontext_input = bool(target.get("received_has_nontext_input"))
         if (usage.get("cost") is None and not usage.get("cost_invalid") and not usage.get("provider_reported_cost_only")
                 and any(counts)):
             from ouroboros._usage_settlement import has_nontext_usage
@@ -789,18 +813,24 @@ class _OpenAICompatibleLaneMixin:
 
             # The ledger's rules: reported audio or image usage is never priced as text, and a malformed count is
             # no observed zero. A reported bill stays.
-            estimated_cost = None if has_nontext_usage(usage) or malformed else estimate_cost_optional(
+            nontext_usage = has_nontext_usage(usage)
+            estimated_cost = None if nontext_usage or malformed else estimate_cost_optional(
                 usage["resolved_model"],
                 *counts,
                 cache_usage=cache_pricing_usage(usage, written, write_split),
                 allow_live_fetch=not skip_cost_fetch,
                 provider=usage["provider"],
+                **({"has_nontext_input": True} if has_nontext_input else {}),
                 **({"processing_mode": observed_processing_mode(usage["provider"], usage)}
                    if usage.get("processing") else {}),
             )
             if estimated_cost is not None:
                 usage["cost"] = estimated_cost
                 usage["cost_estimated"] = True
+            elif has_nontext_input and usage["provider"] == "openrouter" and not nontext_usage and not malformed:
+                # Prevent downstream display normalizers (pricing.normalize_usage_cost) from re-estimating
+                # an unverified or media-metered OpenRouter multimodal call from the model-level catalog.
+                usage["provider_reported_cost_only"] = True
         if usage.get("cost") is None:
             usage["cost"] = None
             if malformed:  # settlement's own fact: the loop's estimator stays off the malformed count as well
@@ -808,8 +838,8 @@ class _OpenAICompatibleLaneMixin:
         usage["cost_final"] = bool(
             usage.get("cost") is not None and not usage.get("cost_estimated")
         )
-        # Merge the tier note staged at build (DeepSeek/MiniMax/Z.ai projections); normal
-        # dispatch adaptation is disclosed through usage.request_wire.
+        # Merge the tier note staged at build (DeepSeek/MiniMax/Z.ai/QwenCloud/public-OpenRouter projections);
+        # normal dispatch adaptation is disclosed through usage.request_wire.
         _clamp_note = self._pop_effort_clamp_disclosure()
         if _clamp_note:
             usage["reasoning_effort_clamped"] = _clamp_note

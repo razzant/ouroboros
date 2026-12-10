@@ -123,7 +123,7 @@ def clamp_effort_into(value: str, rng: Mapping[str, str]) -> str:
 def choose_effort(
     requested: Any = "", *, pin: Any = "", model_named: Any = "",
     default_top: bool = False, binds: Optional[bool] = None,
-    rng: Optional[Mapping[str, str]] = None,
+    rng: Optional[Mapping[str, str]] = None, primary: Any = "",
 ) -> tuple[str, str]:
     """THE effort decision for any actor: ``(level, source)``, ``source`` in EFFORT_SOURCES.
 
@@ -131,8 +131,9 @@ def choose_effort(
     an explicit root effort — wins over ``requested`` while the range binds; in Cyber Pro an
     explicit request beats the pin and silence still sits on it. Otherwise the request is
     clamped into the range while it binds (``auto``) and applied as asked in Cyber Pro
-    (``cyber``); with no request the helper starts nearest the primary within its bounds,
-    or at ``max`` for ``default_top`` roles (reviewers, evolution, consciousness). Blank or
+    (``cyber``); with no request the helper starts nearest the primary within its bounds —
+    ``primary``, the level its delegating work runs at, when that is a known tier, else the
+    range's — or at ``max`` for ``default_top`` roles (reviewers, evolution, consciousness). Blank or
     unknown tiers read as absent; callers refuse an unknown request on their own surface.
     ``binds`` defaults to the runtime mode (``runtime_mode_policy.effort_range_binds``);
     ``rng`` to the task's snapshot read.
@@ -150,7 +151,7 @@ def choose_effort(
     rng = dict(rng) if rng is not None else effort_range()
     if requested:
         return (clamp_effort_into(requested, rng), "auto") if binding else (requested, "cyber")
-    return (rng["max"] if default_top else clamp_effort_into(rng["recommended"], rng)), "auto"
+    return (rng["max"] if default_top else clamp_effort_into(_tier(primary) or rng["recommended"], rng)), "auto"
 
 
 def effort_fact(requested: Any, level: str, source: str) -> dict[str, str]:
@@ -236,10 +237,10 @@ VALID_SAFETY_MODES = ("full", "light", "off")
 
 
 def normalize_safety_mode(value: Any) -> str:
-    """Clamp caller-supplied safety mode to the closed enum (full / light / off)."""
-    default_val = str(SETTINGS_DEFAULTS["OUROBOROS_SAFETY_MODE"])
+    """A coverage level as written (full / light / off); any other text, blank included, reads ``full``: a typo
+    never lowers coverage. The value of an ABSENT key is the reader's to supply (``defaults_for_settings_document``)."""
     text = str(value or "").strip().lower()
-    return text if text in VALID_SAFETY_MODES else default_val
+    return text if text in VALID_SAFETY_MODES else "full"
 
 
 _SAFETY_MODE_RANK = {"full": 2, "light": 1, "off": 0}
@@ -392,10 +393,12 @@ def optional_bound_value(key: str, raw: Any) -> Optional[int]:
 
 # Defaults that an existing settings document keeps when it omits the key: optional numeric bounds stay on their
 # finite legacy values, and existing installs without an explicit context-mode choice stay on Max (while brand-new
-# installs without settings.json start on Low, owner 30.11.2026 2B + 1A).
+# installs without settings.json start on Low, owner 30.11.2026 2B + 1A), and without a saved coverage of the
+# owner's work stay on Full (a brand-new install starts on Light, owner 07.12.2026).
 EXISTING_DOCUMENT_DEFAULTS: dict[str, Any] = {
     **OPTIONAL_BOUND_LEGACY,
     "OUROBOROS_CONTEXT_MODE": "max",
+    "OUROBOROS_SAFETY_MODE": "full",
 }
 
 

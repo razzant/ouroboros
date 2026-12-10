@@ -145,12 +145,12 @@ def _money_skip_basis(skip: Any, next_wake_at: float) -> Optional[Tuple[float, f
     return float(next_wake_at), float(limit), skipped.timestamp()
 
 
-def panic_blocks_wake(drive_root: Any) -> bool:
-    """An active Panic latch or unreceived Panic input bars automatic wake grants."""
+def panic_blocks_wake(drive_root: Any, *, strict: bool = False) -> bool:
+    """An active or unreceived Panic bars wakes; strict observers distinguish an unreadable input."""
     from ouroboros.installation_stop import installation_panic
     from ouroboros.server_control import panic_termination_requested
 
-    return panic_termination_requested() or installation_panic(drive_root)
+    return panic_termination_requested() or installation_panic(drive_root, strict_receipt=strict)
 
 
 # Who turned consciousness off, saved in the same state write as ``bg_consciousness_enabled`` (owner 11.11, 5A; the
@@ -173,21 +173,21 @@ def held_stop_text(source: Any) -> str:
             "Only the owner's /bg start (Start in the app or in Telegram) turns it back on.")
 
 
-# The primary copy written, its backup not (``StateUnavailable.primary_written``): the change stands and the next tick
-# reads it, so the reply says it was saved and what it lacks, never that nothing changed.
+# Only the switch decision's primary counts. Recovery can write a primary before its mutator runs.
 _BACKUP_UNSAVED = " Saved, but the state's backup copy was not written ({})."
 
 
-def _persist_start(source: str, shown: Optional[dict] = None, *, stopped_here: bool = False) -> Tuple[str, str]:
-    """Save an enable; the mind's right to it is decided inside the same locked write. The owner's Start turns on
-    from every door, after Panic or an unreadable stop too (the owner 27.11: as in 7.12.1); only their desktop
-    confirmation's ``shown`` (``panic_choice.confirm_start``), still valid here, also records a choice of
-    Panic-stopped work in this run's controller memory (``note_start``). ``(refusal, note)`` says why nothing changed
-    or what lacks."""
+def _persist_start(source: str, shown: Optional[dict] = None, *, stopped_here: bool = False,
+                   already_on: bool = False) -> Tuple[str, str]:
+    """Check authority and save Start in the same lock. Owners can turn the clock on from any door after Panic or an
+    unreadable stop (27.11, as in 7.12.1). Only still-valid desktop ``shown`` proof (``panic_choice.confirm_start``)
+    also records a choice of Panic-stopped work in this process (``note_start``). Return ``(refusal, note)``."""
     from supervisor.panic_choice import NOT_AS_SHOWN, note_start, still_valid_at_write
     from supervisor.state import StateUnavailable, control_value, update_state
 
+    mutated = False
     def enable(live: Dict[str, Any]) -> None:
+        nonlocal mutated
         known, enabled = control_value(live, "bg_consciousness_enabled")
         source_known, stopped_by = control_value(live, STOP_SOURCE_KEY)
         if source != OWNER_STOP and not (known and (enabled is True or (source_known and stopped_by == AGENT_STOP))):
@@ -197,6 +197,7 @@ def _persist_start(source: str, shown: Optional[dict] = None, *, stopped_here: b
         live["bg_consciousness_enabled"] = True
         live.pop(STOP_SOURCE_KEY, None)
         own_time_seed.accept(live)  # a fresh install's first accepted Start owes its seed in this same write
+        mutated = True
 
     try:
         update_state(enable, confirm=("bg_consciousness_enabled", STOP_SOURCE_KEY))
@@ -204,11 +205,13 @@ def _persist_start(source: str, shown: Optional[dict] = None, *, stopped_here: b
     except _StopHolds as held:
         return (NOT_AS_SHOWN if held.args[0] == NOT_AS_SHOWN else held_stop_text(held.args[0])), ""
     except StateUnavailable as exc:
-        if exc.primary_written:
+        if mutated and exc.primary_written:
             note_start(shown)
             return "", _BACKUP_UNSAVED.format(exc.reason)
-        if shown and shown.get("why") == "held":
-            return f"Consciousness is on, but runtime state is unavailable ({exc.reason}); no choice over Panic-stopped tasks was handed over.", ""
+        if already_on or shown:
+            before = "already on" if already_on else "off"
+            choice_note = " No choice over Panic-stopped tasks was handed over." if shown else ""
+            return f"The clock was {before}. This Start was not saved ({exc.reason}); nothing new was started.{choice_note}", ""
         return f"Background consciousness stayed off: runtime state is unavailable ({exc.reason}); nothing was started.", ""
     return "", ""
 
@@ -218,7 +221,9 @@ def _persist_stop(source: str) -> str:
     relabels a standing stop that is not its own (the owner's, Panic's or an unknown one)."""
     from supervisor.state import StateUnavailable, control_value, update_state
 
+    mutated = False
     def disable(live: Dict[str, Any]) -> None:
+        nonlocal mutated
         known, enabled = control_value(live, "bg_consciousness_enabled")
         source_known, stopped_by = control_value(live, STOP_SOURCE_KEY)
         if source == AGENT_STOP and not (known and enabled is True) and not (source_known and stopped_by == AGENT_STOP):
@@ -233,11 +238,12 @@ def _persist_stop(source: str) -> str:
             live[STOP_SOURCE_KEY] = kept
         else:
             live.pop(STOP_SOURCE_KEY, None)
+        mutated = True
 
     try:
         update_state(disable, confirm=("bg_consciousness_enabled", STOP_SOURCE_KEY))
     except StateUnavailable as exc:
-        if exc.primary_written:
+        if mutated and exc.primary_written:
             return _BACKUP_UNSAVED.format(exc.reason)
         return f" Not saved (runtime state unavailable, {exc.reason}): the stop holds in this process only."
     return ""
@@ -336,6 +342,14 @@ class BackgroundConsciousness:
     ceiling = property(lambda self: int(get_bg_wakeup_max_sec()))
     enabled = property(lambda self: self._enabled)
     next_wake_at = property(lambda self: self._next_wake_at)
+
+    def stopped_here(self, drive_root) -> bool:
+        """Veto only for this clock's installation; admission may already hold the queue lock."""
+        return self._stopped and self._drive_root == pathlib.Path(drive_root)
+
+    def running_here(self, drive_root) -> bool:
+        """An enabled clock for this installation; the server binding owns readiness."""
+        return self.enabled and self._drive_root == pathlib.Path(drive_root)
 
     @staticmethod
     def _read_state() -> Dict[str, Any]:
@@ -531,6 +545,7 @@ class BackgroundConsciousness:
         return min(self._next_wake_at, max(basis[2], self._booted_at) + self.floor)
 
     def _launch(self, now: float, chat_id: int, window: Dict[str, Any]) -> str:
+        from ouroboros.usage_admission import TARIFF_READING
         from supervisor import workers
 
         reason = HEARTBEAT  # the schedule is the only cause of a wake
@@ -620,6 +635,8 @@ class BackgroundConsciousness:
                     self._set_state(OWN_WAKE_STATE_KEY, self._own_wake)
         if not receipt.get("admitted"):
             why = str(receipt.get("reason") or "refused")
+            if why == TARIFF_READING:  # its tariff is being read off the loop: due again at the next tick, no back-off
+                return f"rejected:{why}"
             self._last_wake_outcome = f"rejected:{why}"
             # A wake the lane could not admit (its admission raised; the lane logged it) backs off
             # like a failed wake. A closed door is retried quietly — the repo-writer gate at
@@ -746,9 +763,7 @@ class BackgroundConsciousness:
                                    "suggested_name": first_sentence(row["wake_summary"])})
 
     def start(self, source: str = OWNER_STOP, *, basis: str = "", epoch: Optional[int] = None) -> str:
-        """Turn on by ``source``'s right (the owner's doors; ``AGENT_STOP`` for the mind's tool). A stop this process
-        holds and the saved one are both decided, under the clock's lock, before anything turns on. ``basis``: what
-        the desktop shell's native confirmation showed after Panic (``panic_choice.confirm_start``)."""
+        """Start under the clock lock: respect local and saved stops plus the owner's exact native Panic confirmation."""
         with self._lock:
             if panic_blocks_wake(self._drive_root):
                 return "Background consciousness stays disabled while Panic controls await persistence."
@@ -761,7 +776,7 @@ class BackgroundConsciousness:
             if source != OWNER_STOP and self._stopped and self._stop_source != AGENT_STOP:
                 return held_stop_text(self._stop_source)  # held here even when its own write failed
             after_panic = source == OWNER_STOP and self._saved_stop_source() == PANIC_STOP  # my human's own return
-            refusal, note = _persist_start(source, shown, stopped_here=self._stopped)  # a stop taken here, saved or not
+            refusal, note = _persist_start(source, shown, stopped_here=self._stopped, already_on=self._enabled)
             if refusal:
                 return refusal
             from ouroboros.consciousness_view import clock_at, on_sentence, panic_start_sentence
@@ -871,8 +886,8 @@ class BackgroundConsciousness:
             log.debug("consciousness: graceful stop of wake %s failed", task_id, exc_info=True)
 
     def _saved_stop_source(self) -> str:
-        """Who stopped it: the confirmed saved source (a Panic stays named after a restart, and a later stop of an
-        already stopped clock does not rename it), else this process's own stop."""
+        """Read active Panic first, then the confirmed saved source. A saved Panic keeps its name across restart and
+        a later Off of a stopped clock does not rename it. Without a confirmed source use this process's own stop."""
         try:
             if panic_blocks_wake(self._drive_root):  # a Panic waiting to be saved outranks an older saved stop (review r4)
                 return PANIC_STOP
@@ -902,7 +917,7 @@ class BackgroundConsciousness:
         from ouroboros.place_projection import starts_work_here
         from supervisor.panic_choice import handover_available
         return {**dict(zip(SNAPSHOT_KEYS, values)), **context, "appointment_at": _iso(self._appointment_at),
-                "live_wake_held": held,
+                "live_wake_held": held, "stop_held_here": self._stopped,
                 # What holds it, proven from its records; the current window's own verdict stays beside it.
                 "live_wake_hold": held_wake_cause(self._drive_root, wake, window=window if self._enabled else None) if held else None,
                 "allowance_status": str(window.get("status") or ""),
@@ -920,29 +935,9 @@ class BackgroundConsciousness:
 
     def details_snapshot(self, requested_enabled: bool | None) -> Dict[str, Any]:
         """The full read-only panel; the state endpoint keeps its small snapshot."""
-        from ouroboros.consciousness_view import RECENT_WAKE_LIMIT, wake_ids, describe_consciousness_state, recent_wakes
-        from ouroboros.store import StoreBusy
-        from ouroboros.usage_store import UsageLockUnavailable
+        from ouroboros.consciousness_view import detailed_consciousness_state
 
-        snapshot = describe_consciousness_state(self.status_snapshot(), requested_enabled)
-        # The lists' caption, a sentence of its own: what they hold, or how far a full window reaches.
-        coverage = "Wakes that reached a model call in the last 48 h"
-        try:
-            ids = wake_ids(self._drive_root, time.time())
-            wakes = recent_wakes(self._drive_root, snapshot.get("places_brief"),
-                                 live_wake_task_id=snapshot.get("live_wake_task_id", ""), ids=ids)
-            if len(ids) == RECENT_WAKE_LIMIT:
-                places = sum(wake.get("cause") == "focus" for wake in wakes)
-                own = len(wakes) - places
-                coverage = (f"The latest {own} of its own wakes and {places} wakes in places "
-                            "that reached a model call in the last 48 h" if own and places
-                            else f"The latest {RECENT_WAKE_LIMIT} wakes that reached a model call in the last 48 h")
-        except UsageLockUnavailable:
-            wakes, coverage = None, "Recent wakes could not be read: usage ledger busy."
-        except StoreBusy as exc:  # the read that met it names the store (consciousness_view._reading)
-            store = getattr(exc, "store_name", "") or "data"  # unnamed stays unknown, never the task store
-            wakes, coverage = None, f"Recent wakes could not be read: {store} store busy."
-        return {**snapshot, "recent_wakes": wakes, "recent_wakes_coverage": coverage}
+        return detailed_consciousness_state(self._drive_root, self.status_snapshot(), requested_enabled)
 
     def _context_facts(self, window) -> dict:
         from ouroboros.consciousness_view import cause_views, place_views, root_views

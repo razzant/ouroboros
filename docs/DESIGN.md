@@ -52,7 +52,8 @@ gradient behind content or on an object, and no glows, textures, outlines or neu
    reader and file dialogs keep their near-opaque modal sheet over a scrim. The toast, a file's preview, the drop card,
    the restart card, the file dialog, the document reader and the Project panel rest on the one float shadow, and a
    staged file on the rest shadow; the veils behind the setup wizard, a files drop and an open Project soften with one
-   faint filter (`--scrim-filter`), so the room behind them still reads.
+   faint filter (`--scrim-filter`), so the room behind them still reads. During a file drag the window softens around
+   the receiving room's field.
 3. **Colour says who and what.** Each voice colours its own objects: the owner blue,
    Ouroboros rose (its answers, its work cards and its card in the sidebar alike), System amber (gold on dark), a
    Project fuchsia. A role keeps its hue family in both themes and the theme gives it its
@@ -163,8 +164,8 @@ gradient behind content or on an object, and no glows, textures, outlines or neu
   (bubbles, cards, groups, menus, answer cards) · inner `12px` (trays and rows inside an object) ·
   sheet `24px` (the work list, the composer's field).
 - Type: the system face (SF Pro on Apple), 12 / 14 / 16 / 24; weight 400 to read,
-  500 for a status word, a root's title or a setting's name, 600 for labels,
-  controls and a setting's value.
+  500 for a status word, a child/portal title or a setting's name, 600 for a root
+  work card's title, labels, controls and a setting's value.
 - Space: 4 / 8 / 12 / 16 / 24; 14 between messages; 12 x 18 inside a bubble.
 - Motion: 120 ms for colour and shadow (`--motion-tone`); no press motion; the
   three-dot loop only while work runs. A surface that comes, goes or fades rides one
@@ -312,7 +313,10 @@ Four sizes. There is no fifth.
 | `--type-page` | 24px | Page / wizard step title, and display text (a login code) |
 
 Line heights: `--line-meta` (1.35) for short meta lines, `--line-body` (1.5) for
-prose, `--line-title` (1.3) for headings.
+prose, `--line-title` (1.3) for headings. Small text meant for several lines (a caption, a note, help) is never led
+tighter than `--line-meta`: its rule states that leading where it sets the size, or keeps the looser one its context
+gives. A one-line label keeps its control's leading, even when a long name wraps. A rule that sets the small size
+states its leading.
 
 Rules:
 
@@ -467,7 +471,8 @@ to recolour, so an outline outside it would be a second frame.
 Text, number, password, select and multiline fields use the same `.ui-control`
 family; `.ui-switch` acts at once, `.ui-checkbox` on its form's Save. `.ui-field` groups a
 label, control and optional `.ui-field-help`. A placeholder is an example,
-never the field's only name. An empty multiline field shows no sideways scroll bar under its placeholder, at any
+never the field's only name; guidance that needs several lines stays readable in the field's description while the
+person writes. An empty multiline field shows no sideways scroll bar under its placeholder, at any
 Interface size; a field that takes one value per line does not wrap its lines. Help and validation belong to that field without
 changing the alignment of neighboring controls and their actions.
 
@@ -596,8 +601,8 @@ refusal returns plain ones there): the next Send is ordinary.
 **A press opens the Model sheet** (never hover), the one exception to inline capsules: a floating sheet above the row
 (a modal bottom sheet in the stack layout: its scrim's press or Back closes it first) that never moves the composer
 and leaves with its room. From the top: the field (`Model or source`), its help (the editable chooser's sentence: a
-model ID the source supports can be entered), in a room `Main` (`Follows Settings › Models · gpt-6-astra`, Main's
-pinned account after it), one line on a pick's effect (new tasks take it on Auto with its own window, in a room maybe
+model ID the source supports can be entered), `Main` (`Follows Settings › Models · gpt-6-astra`, Main's
+pinned account after it; in both Project rooms and the Main chat so a detached Main chat returns to Main in one tap), one line on a pick's effect (new tasks take it on Auto with its own window, in a room maybe
 smaller than Main's; running keep theirs; the Main chat's, said while it follows Main, first names where that is set
 and pinned), `Pinned`, `Recent` (the room's model now first), then the sources that can lead a work (those Settings
 offers the Main role, never agent sessions; a connected computer's own, `Codex on build-box`, wears the server glyph):
@@ -637,8 +642,8 @@ inheriting work and fallbacks, new helpers, direct Main review and Safety fallin
 choose Standard or Default; a changed route, pin, account or key voids it; Auto follows its pool; confirm in Models or switch the
 waiting task. The Main chat's binds new work at admission, past later chip picks: Auto follows its pool; a named profile follows
 its name, so a later sign-in can pay, said first. A replaced API connection leaves old work at its ordinary tier, even
-if confirmed for new work. No room copies it. A role hides
-redundant Standard-only processing, not a saved override or distinct inherited default. An empty Supervisor names its inherited route, account and tier.
+if confirmed for new work. No room copies Ultrafast (a new room copies Main Chat's visible ordinary tier once — including Main's ordinary tier when Main Chat follows Main — and drops that copied seed on model change or return to Main). A role hides
+redundant Standard-only processing, not a saved override or distinct inherited default. Empty `Consciousness`, `Light` and `Vision` inherit Main's ordinary tier and manual context window on the same lane (shown inline on the role row without hover), keeping Auto accounts; an empty Supervisor inherits along `Safety → Light → Main` (route, account, window and Ultrafast, stopping on an explicit model or local-lane break).
 
 Each is a neutral **capsule** of the pills' height — glyph, name, value: `Main gpt-6-astra`, `Subagents Auto`,
 `Context Max`, `Effort X-High`; the name in secondary ink at 500, the value in meta ink at 600,
@@ -733,8 +738,10 @@ at all (owner 03.11).
 
 **"+" holds the composer's actions.** Where the paperclip stood, "+" (More actions, a
 finger-sized target that keeps the row's height) opens a menu sheet above itself: Attach
-file first, then the sections later controls add, each under its label; drag and paste
-still attach, and a pointer that opens it from the field leaves the focus in the field.
+file first, then the sections later controls add, each under its label, and a pointer
+that opens it from the field leaves the focus in the field. Pasted images and dropped
+files stage in the room. During a file drag only the receiving field lights and names
+its room; a dialog takes no attachment.
 The dictation mic has a slot between the field and Send that takes no room until an
 engine is chosen. Contributed chips have a slot at the end of the capsule row that takes
 only the room the capsules leave (never a second line: the chips that do not fit fold
@@ -852,7 +859,8 @@ state of a place is shown by the place: news (a read failed, a restore landed in
 or row of its own, while a place's state (a gap, an upgrade in progress) stays in that place. A toast announces news
 once: its words are read and selected and ignore presses, its visible keyboard-reachable × only hides it, an action
 (Open, a way back) is its own button under the words, and hover or focus pauses its timer. The page's stack stands at
-the room's top corner, top right in a left-to-right interface; a blocking surface (the document reader, a file dialog,
+the room's top corner, top right in a left-to-right interface, and in a docked room the notice and its scroll column
+clear the sidebar; a blocking surface (the document reader, a file dialog,
 the Model sheet) shows its own notices, and the page's wait behind it, their time held. A toast wears the shared float
 material without a rim; its tone is its words' ink; its × is small and plain, no plate, in its top corner, one line of
 words centred on it, and under a finger the ×'s reach and the action's never meet.
@@ -884,7 +892,10 @@ whole authored sentence or answer's end. A legacy report has no excerpt; the
 door opens that run's card in its actual room, and Details reads the saved
 report on demand without posting it. Only the host's observation says
 `previous run still open`. One-shot history implies no result. The row's name
-heads a readable, touch-expandable instruction; waits explain why inline.
+heads a readable, touch-expandable instruction. A Consciousness wait keeps Disable and explains Off, Panic or
+an unavailable reading inline. Details names the assignment, including unknown, separately from a known wait
+on an older task. Ordinary controls keep the assignment; the separate, confirmed “Make it my assignment”
+changes future runs only.
 Consumed and withdrawn rows remain actionable under Finished and Withdrawn. A withdrawn
 row says who withdrew it, when and why, and keeps Restore through the retention
 window once no hold remains on it; Restore cancels the withdrawal and brings
@@ -1059,7 +1070,7 @@ status sentence's or a composer chip's dot is its tone, §4).
   (`mark`, `ouroboros/gateway/work_status.py` `mark_of`); the client adds only the
   four facts it alone knows (Room work status).
   - *moving* — three 4 px dots 3 px apart in the 1.15 s typing wave (each lifts 4 px and a little larger,
-    150 ms after the one before): work runs;
+    150 ms after the one before, rising and falling continuously without a shared resting beat): work runs;
   - *still* — the same dots at 40 %: queued, or a wait that ends by itself;
   - *pause* — two 2 × 8 px bars at 70 %: paused, by the owner or by Ouroboros, until Resume;
   - *ring* — a faint 7 px ring: not confirmed (an incomplete read, a closed socket), never a guess;
@@ -1213,8 +1224,13 @@ this Project" came to be drawn six ways. The rule is therefore about intents.
   named, one beside a same-named title, and the owner's routed message (whose
   caption names the destination) read `Project`, never an id. It claims no
   activity (the work card's chip does). Its accessible name says in words what
-  the glyph and the arrow say in pixels (`Open project <name>`); nothing depends
-  on hover.
+  the glyph and the arrow say in pixels (`Open project <name>`, or `Open this
+  question|answer|work in <name>` where it lands on one); nothing depends on hover.
+- A **row link** in Ouroboros's Markdown, `[words](row:<chat>@<ts>#<hex>)` with the address
+  `memory_read` prints, refers to that one saved row: in a room's message it is a link (pointer
+  and Enter) whose press is a quote's jump, through the row's own room when it lives elsewhere;
+  anywhere it cannot be followed (Telegram, a document, a shared file, a Place's history) it reads as its words,
+  as does any link whose address a message may not follow.
 - **Two forms, one recipe.** The reference is a capsule: it leads a Project-bound work card's action
   row at that row's 28px height and meta size, and sits everywhere else: under a mirrored answer, a
   Main notice of a Project's work or a System lifecycle row (in the shared `createSystemMessageActions` row, token spacing, wrapping,
@@ -1299,7 +1315,8 @@ signed `Safety Supervisor · not Ouroboros's words` names the call, the flag's r
 quote, the work and the owner's brakes, and claims no delivery. An external program's note
 signs its own name the same way: its row shows the program's literal words under
 `agent "<label>" (declared, not verified)` — an author the host recorded but never verified,
-never the owner's or Ouroboros's name (`agent_note_received`).
+never the owner's or Ouroboros's name (`agent_note_received`). The mind's own window keeps the
+same time axis (ARCHITECTURE §10 invariant 33).
 
 Formatting is asymmetric: assistant text always uses the sanitized chat markdown
 renderer regardless of `markdown`; ordinary System text is escaped unless
@@ -1642,19 +1659,23 @@ newest-arrived message wherever it lies. After a target jump or revisit,
 partial history accessible.
 
 Failed history reads offer Retry at the in-feed edge. Partial pages show gaps;
-Retry never blocks their rows, older history or navigation.
+Retry never blocks their rows, older history or navigation. An older read refused because the room's
+rows changed (`history_view_changed`) starts again in the same gesture around the oldest message shown and
+continues older from there, as a landing does (the walk to an unread arrival reads the present again, which names it anew); it says `Loading…` meanwhile, and if that read fails its edge
+alone tells why, beside a Retry that starts again so. A newer read so refused, or an older one no message shown can
+anchor, offers `Refresh history`.
 After an unconfirmed attempt, ↓ stays visible at the retained end as Retry; a bare
 disconnect is not a failed read. This Retry starts a cancellable return;
 Refresh and other reads' Retry preserve place. New reading gestures,
 even in bounded boxes, or navigation supersede pending ↓ or questions.
 Failed full-output reads keep capped previews; collapse and expand to retry,
 with no Retry control.
-Wheels, swipes and keys scroll bounded boxes until their edge. Scrollbar drags
-follow new replies only on release at the live edge; wheel, swipe or key
-scrolling follows when it ends there. Expansion or full output preserves place;
-only a newer line moves a card timeline to its end. New replies stay below
-without moving the passage. A picture still loading above the passage grows up
-out of view; one the reader is on grows down.
+Wheels, swipes and keys scroll bounded boxes until their edge. Following starts
+when scrolling ends at the live edge (for drags, on release), not when a desktop
+resize clamps the passage. Replies stay below without moving the passage shown at their arrival.
+Returning to the earlier desktop size before a reply, or bringing back the phone keyboard, restores the held place.
+Expansion or full output preserves place; only a newer line moves a card timeline to its end. Pictures grow up above the
+passage or down in it.
 
 Reading far back releases newest pages, bounding retention as replies arrive.
 Disconnected fragments or uncertain coverage show
@@ -1674,7 +1695,7 @@ Reviews in their actual nodes.
 ### Room work status
 
 The room bar follows its title with a word in status ink and the same mark as the sidebar. A preparing turn adds its step (`Preparing · Building context`); `Thinking` requires a sent model call. At rest the control has no frame; hover/open adds a neutral tint, with a caret when it opens (the shell's ⋯ where its bar has folded its own controls into the list, §10). A host-dated silent work leads its quiet line with `No recorded progress since 14:02` (after a recorded Stop), until its own progress. Keep status ink, no amber or new mark.
-A work comprises a request, its Continue episodes and live subagents, delegated runs or post-answer upkeep. Bar, work list, sidebar, cards and tray render the server's state; a nested card shows its own member and external work. Activity uses the chip's queue words and the work's controls, never raw codes. Parked helpers close when an ended root's tree falls quiet; a live member can keep them resumable and amber visible. Without a projected state (e.g. Main's owner-action message or an old card), map the recorded census phase through the table pinned to `mark_of`. Show an owner move only on `can_resume`, `requires_owner_action` or the card's own question. The room says its busiest work:
+A work comprises a request, its Continue episodes and live subagents, delegated runs or post-answer upkeep. Bar, work list, sidebar, cards and tray render the server's state; a nested card shows its own member and external work. Activity uses the chip's queue words and the work's controls, never raw codes. Parked helpers, and helpers asleep with nothing left to wake them, close when an ended root's tree falls quiet; a live member can keep them resumable and amber visible. Without a projected state (e.g. Main's owner-action message or an old card), map the recorded census phase through the table pinned to `mark_of`. Show an owner move only on `can_resume`, `requires_owner_action` or the card's own question. The room says its busiest work:
 working, then queued, waiting, paused, and its mark is the server's status mark
 (Status marks): moving dots while anything in it runs (a paused work's finishing review too), still dots while it queues or waits on
 something that ends by itself, two bars while paused, a faint ring when
@@ -1725,14 +1746,14 @@ read `Working`, with their count; `Queued` names a listed work holding
 its lane (`behind “…”`), never a free worker; an
 access wait is not an answer wait, and unknown stays unknown. Under the state a
 live work shows its authored focus (`update_focus`: stage · done · left), led by its time,
-quiet, at most two lines. A finished row shows the author’s closing sentence,
-unless already the title; a held cause wins, else nothing, never old focus.
-The name opens the work's message, even when finished: its loaded card or
-owner message, else the room reads history around the work's first message and
-lands there with the list open. Until then a row claims nothing
-about where its message is; when the room's history holds none (`No message yet.`,
-or `No message saved in this chat.` once ended), belongs to another room, or cannot
-be checked, its details say so. `View question`,
+quiet, at most two lines. A finished row shows the author’s closing sentence (past its abbreviations, never
+into the next paragraph), once: an unauthored name that is its first sentence shows it in its place; a held cause wins, else
+nothing, never old focus.
+The name opens the work's message, even when finished. The visible card or owner
+message needs no read. Otherwise a Project looks up its current episode, then the
+original work only if no message is saved for that episode. Main looks up the original
+work. A landing closes the list; it stays open during the lookup and describes any
+absence, move to another room or failed read in Details. `View question`,
 at its row's end or under its words in a narrow list, goes to the exact question and answers nothing; every question of the room's turn is reachable: a confirmed work's
 row links one, and each further one, one whose work is unconfirmed, or one no listed work holds, has its own row,
 named by the question's first words (`Question` when its row carries none, as Main's own does) under its card's status word; that row's name goes to the question too. A row offers exactly the
@@ -2059,7 +2080,7 @@ A chat transport shows such a request as the host's note on where to enter it, w
 
 A task that cannot continue without the owner is one System message in the feed, stamped when first seen: the task, one sentence (none where its own control already says it: a plain resume pause beside Resume), its own controls (revision-bound model access, Resume/Stop, children's included; activity counts each work once, its subagents within it). Sign-in, unobservable automatic access, disabled automatic continuation, budget pauses and Resume-only holds qualify; viable automatic account/quota recovery, queues, self-waking sleep, background scope verification and own Pause stay quiet. Deduplicate the same quiz/wait identity, not all waits on a task; once a complete census drops the row, its controls go inert and it leaves unseen at rest. Missing action evidence stays unavailable (a row no census names now keeps its message, its controls and Project reference withdrawn); visibility never authorizes login, budget changes or automatic Resume.
 
-Work a Panic stopped comes back only by choice: one System message, `Stopped by Panic`, names every room's such work from the host's census of saved work, each with a check box, none chosen, and the `Stop…` its card had. `Choose all N` counts the rows a read offers now; it and `nothing waits` stand only on today's census saying its list is whole. The host's own word that it is not stands until a read says it is, after the last answer and through a missing read; with no row read Main holds no message: a host still starting is said by its bar's `Starting…`, and a ready host's word is one toast per episode, claiming no Panic, stop or work, its Retry a read that says so again when the list still is not whole. It stands until a whole read ends the episode; one the person closed stays closed for that run of the host, and Main left and returned to, or the tab reloaded, shows it again only on a ready host's fresh word. A host silent on it is taken as neither. `Resume N selected` sends each chosen work's own Resume once, in census order, with the stop it was chosen under; each row says that stop's answer (accepted in its door's words, which is not running; refused in the host's; changed since chosen; no answer, never retried), an answer about a stop since changed reads as the earlier one's, and what was not chosen stays stopped. A work's Stop stands while its card grants it, whatever its Resume answered, and waits only for its own answer. Opening, reconnecting and repainting send nothing; the pill counts the message as one action and lands on its first box. It replaces only an owner-action card offering just that Resume; a card for anything else (a spending limit, a restart, model access) and a work the list cannot name keep their own.
+Work a Panic stopped comes back only by choice: one System message, `Stopped by Panic`, names every room's such work from the host's census of saved work, each with a check box, none chosen, and the `Stop…` its card had. `Choose all N` counts the rows a read offers now; it and `nothing waits` stand only on today's census saying its list is whole. The host's own word that it is not stands until a read says it is, after the last answer and through a missing read; with no row read Main holds no message: a host still starting is said by its bar's `Starting…`, a saved queue not in the host's custody is quiet (and withdraws a toast standing), and a ready host's failed census read is one toast per episode, claiming no Panic, stop or work, its Retry a read that says so again when the list still is not whole; a host that gives no reason, or one the page does not know, is judged by its word alone. It stands until a whole read or a quiet reason withdraws it, and Main left and returned to, or the tab reloaded, shows it again only on a ready host's fresh word. One the person closed stays closed for that run of the host, whole reads and quiet reasons included; the host's next run tells it again. A host silent on it is taken as neither. `Resume N selected` sends each chosen work's own Resume once, in census order, with the stop it was chosen under; each row says that stop's answer (accepted in its door's words, which is not running; refused in the host's; changed since chosen; no answer, never retried), an answer about a stop since changed reads as the earlier one's, and what was not chosen stays stopped. A work's Stop stands while its card grants it, whatever its Resume answered, and waits only for its own answer. Opening, reconnecting and repainting send nothing; the pill counts the message as one action and lands on its first box. It replaces only an owner-action card offering just that Resume; a card for anything else (a spending limit, a restart, model access) and a work the list cannot name keep their own.
 
 One amber pill among the composer's pills (their row, height and type, at its end; `--status-warn-*`) counts the unanswered questions and owner actions — `1 question`, `3 questions`, `1 action`, `4 waiting` — and shows only while one of them is off screen; a narrow row keeps the glyph and number. A room's mark and Ouroboros's picture (on his card, for a Project's) turn amber for the same questions; the sidebar feed holds the row of a listed Project whose room is the owner's turn for as long as Main's pill keeps its question (the same reads keep and drop both). Each press shows the next, oldest first, cycling: the card head lands under the chat header and the question text takes focus, never the answer field, so no touch keyboard opens; an action's landing focuses its explicit Resume while a press of it would act — the pill leads to the door, it never sends it. A question outside the loaded history mounts at its own date under the existing history note; there is no history seek.
 
@@ -2080,13 +2101,16 @@ At the end, show the closing sentence unless it repeats the title; a held cause
 wins, else nothing. The chip reads typed final outcome
 or durable detail. An undurable Main receipt keeps
 a dashed border and plain warning; its binding holds. The owner's routing line under his message hides while its portal is in the
-feed; later words passed to the work keep theirs. A Continue is the same card: the
-admitted successor takes the work's place and first name (its subject, if unnamed).
+feed; later words passed to the work keep theirs. After Continue, one card keeps the work's first name
+(its subject, if unnamed). In the Project the card stands at the current attempt's known start without moving other messages,
+and its episode line shows that start even before it speaks. If only a retry's ending is known, older rows cannot move
+its card back or turn that ending into a start.
+In Main it stays at its original place by the request.
 Each episode keeps its name, time, outcome and sentence; only the current one owns chip and controls.
 Expanded ordinary cards disclose earlier Files, timeline, Reviews, children
 in collapsible original-content sections, never duplicate cards.
 
-**Project completion mirror.** Eligible managed/transferred model-authored finals reach Main as host-stamped Markdown in Ouroboros's voice; ordinary Project-native replies stay local. Long answers keep a seven-line footprint whose last two lines fade on the shared edge (a clipped fold), the same in every state (folded, while the width moves, with a limitation under it), so no line is cut through its letters; Project, time and actions stay put. Short answers have no fade. Complete text stays selectable; folded text has no keyboard stops. Project opens the complete answer and delivered documents; Main has no expansion or Files inventory. A nonclean final has one compact, wrapping limitation from the recorded outcome/review; a clean final has no status caption. Copy and Reply quote the answer alone. Ordinary document readers, quiz materials and task-card Files stay on their existing surfaces; retained availability is not delivery or owner receipt. Full reviews, logs and progress stay in their sources. Durable rows/wire frames keep System metadata and text; Reply uses the persisted visible answer without changing its address. Telegram status replies reference the work instead. Endings without an authored answer keep System voice: Main shows the work's name and true outcome, its cause, accessible recorded details and any labelled preserved output. The Project is named once by its reference; Copy, canonical history and Telegram retain full context. Older rows without these typed facts keep their stored text. A quiet scheduled run (it finished without a message) keeps its internal result and its ordinary `Done · no message` card in its own room, titled by its schedule's name with the run's own sentence as the line under it; it creates no Main completion summary and sends no finish notification, while a host notice it carries stays visible. One logical identity joins retries/history and keeps one-ending-one-notification; external transport stays at-least-once.
+**Project completion mirror.** Eligible managed/transferred model-authored finals reach Main as host-stamped Markdown in Ouroboros's voice; ordinary Project-native replies stay local. Long answers keep a seven-line footprint whose last two lines fade on the shared edge (a clipped fold), the same in every state (folded, while the width moves, with a limitation under it), so no line is cut through its letters; Project, time and actions stay put. Short answers have no fade. Complete text stays selectable; folded text has no keyboard stops. Its Project reference lands on that answer's own row there, found by its delivery identity (`project_row_address`; an older copy, by the whole answer it kept), never by nearness or words; unknown, it lands on the work the answer ended and says so once, above that room's composer. An ending without an authored answer lands on its work, or says there once that the work could not be shown. The Project holds the complete answer and delivered documents; Main has no expansion or Files inventory. A nonclean final has one compact, wrapping limitation from the recorded outcome/review; a clean final has no status caption. Copy and Reply quote the answer alone. Ordinary document readers, quiz materials and task-card Files stay on their existing surfaces; retained availability is not delivery or owner receipt. Full reviews, logs and progress stay in their sources. Durable rows/wire frames keep System metadata and text; Reply uses the persisted visible answer without changing its address. Telegram status replies reference the work instead. Endings without an authored answer keep System voice: Main shows the work's name and true outcome, its cause, accessible recorded details and any labelled preserved output. The Project is named once by its reference; Copy, canonical history and Telegram retain full context. Older rows without these typed facts keep their stored text. A quiet scheduled run (it finished without a message) keeps its internal result and its ordinary card in its own room (`Done · no message` after a clean outcome, its own outcome word otherwise), titled by its schedule's name with its cause, else the run's own sentence, as the line under it; it creates no Main completion summary and sends no finish notification, while a host notice it carries stays visible. One logical identity joins retries/history and keeps one-ending-one-notification; external transport stays at-least-once.
 
 History with no current execution or known outcome keeps its expandable content under `Outcome unavailable`, without a task chip, typing or Stop. Before complete live-source reconciliation, it is `Activity unconfirmed`. Positive current activity restores only its proven controls. A delivery warning may coexist with a preserved result-review PASS. Root and API-child Details label an observed solve `Last solve response`, naming `initial request` only when that call's route changed; a session child attributes solve metadata to its coordinator (`Coordinator`, `Last coordinator solve response`, or `Coordinator model execution` when unobserved), never the delegated run. `Model handover` shows which routes were involved, whether a successor reply was recorded, and what the successor did: an accepted answer choice or a successful tool call other than schema discovery. An incomplete handover establishes no act. After one reminder, the successor can explicitly select the complete answer or its offered hash. An accepted choice clears the handover warning alone; other failures stay visible. Restoring the same task ID can recover a proved choice; a new task ID must select for itself. Files, Continue and `Model handover` follow one settled stored detail: the census read serves the card, a reveal joins it, an incomplete read is topped up once, and a failed review read keeps its ordinary Retry. An exact row jump opens what it lands in; folded children stay unread, retranslation is local.
 
@@ -2222,15 +2246,22 @@ addressee is answered by its source room. The quote stays the exact row he press
 a card has its own Reply, and Resume, Pause and Stop… stay the card’s own.
 The host hands his words over at once, with no separate Main turn. A reading work takes them at its next step, a
 long step delays the answer; a queued work at its first drain; a sleeping work wakes unless a hold keeps it asleep.
-Other work reading now in the source or the work’s room hears them as context only: no second answer, no wake. A work
-not reading now (last drain closed, result settled, or a Stop, Pause, money pause or other hold keeps it) or unable
-to answer keeps that state, the room answers from what the work saved, and a Reply lifts none of them; a paused work
-finds the words as context later. If a write began but its outcome is not confirmed, his message says it may not have
-arrived, no other turn answers in its place, and the work may still read and answer. A late quiz answer is not such
-a Reply. Answers stay in the room where he wrote, one row under his words, which also show in the work’s room.
-Neither is a copy, and neither folds away.
+The work’s own helpers and open sessions hear them at once as any message to that work: a sleeping helper wakes, a
+session takes them live where its engine allows, else with its next continuation; only the work answers.
+Other work reading now in the source or the work’s room hears them as context only: no second answer, no wake, and
+nothing of them is carried to that work’s running helpers or sessions. A work not reading now (last drain closed, result settled,
+or a Stop, Pause, money pause or other hold keeps it) or unable to answer keeps that state, the room answers from
+what the work saved, and a Reply lifts none of them; a paused work finds the words as context later; a work that
+reads but cannot answer keeps them as a quiet context copy: its helpers hear them as context, its sessions get no
+frame. If a write began but its outcome is not confirmed, his message says it may not have arrived, no other turn
+answers in its place, and the work may still read and answer. A late quiz answer is not such a Reply. Answers stay
+in the room where he wrote, one row under his words, which also show in the work’s room. Neither is a copy, and
+neither folds away.
 Saved bubbles offer Reply beside Copy and in the row menu; work cards and the rows inside them use the
-menu, questions their own field. Select words in one message for **Reply to quote** beside them or
+menu. Reply on a question card quotes the question in the composer. Only the card's own field and buttons submit a decision.
+On an older card the menu opens at once; it gains the saved question's Reply and message actions when its address (and any missing question text) arrives, without moving focus from another command.
+The quote and message actions read the question alone.
+Select words in one message for **Reply to quote** beside them or
 in the native Mac menu alongside Copy and Look Up. On touch, **Select text** opens native handles.
 Selection alone leaves the draft intact. Reply stages a row or passage in the composer; × or Esc cancels and keeps typed words. Send fixes
 the words, reply and files before waiting. A send refused before the socket or its queue took it keeps the draft; once taken, it frees the
@@ -2243,7 +2274,8 @@ author ink. Whole-row replies show the host preview. Passages label the sender�
 the source author, including for screen readers. Show all expands the text. Photos lead with a thumbnail. Pressing a quote loads the exact row’s
 bounded page here if present, otherwise in its home. Timelines open and scroll to the focused row
 below the header. A passage also highlights its saved range; if it changed, a notice explains why
-only the row is marked. Cards, portals and retained copies cannot substitute. A failed jump keeps
+only the row is marked. Cards, portals and retained copies cannot substitute for a row. A work-card quote
+lands on that work’s shown card in this room, including its portal in Main. A failed jump keeps
 the view and newest-following intent; its toast offers Try again only for retryable failures.
 New gestures or navigation cancel the read. Only the quoted stream loads: its sibling stays
 unloaded down that chain until `Scroll to latest message`. Reading an old source reads no newer
@@ -2295,7 +2327,17 @@ from below its place) while the older cards emerge from the stack's place, all o
 `--ease-sheet` and nothing overshooting (owner, 25 Oct); folding moves no card, only the
 ledges settle under the front card; a new note slides 24 px in from the side its room
 lies on (Main from the left, a Project arriving in Main from the right); reduced motion
-fades and lets nothing travel. The capsules are real buttons with the touch hit area, the
+fades and lets nothing travel. In Main, clean completed background work cards (external
+place turns, own-clock wake-ups, and scheduled runs with no material warnings or
+review flags — even when that run posted its own unstacked message bubble to Main;
+detail-only `Details` warnings stay in the card without holding folding, and
+convertible Main root cards never fold) join the same chronological stack beside relay
+notes (`chat_relay_deck.js`): a stack with background cards reads `N updates` (or `N+ updates`
+when the topmost stack touches the loaded history edge; relay-only stacks stay `N notes`),
+keeps the blue `Your words in N earlier notes` mark on the closed front card whenever a
+tucked note holds owner words, preserves open Details/Reviews/focus without auto-tucking,
+and keeps open cards as containers whose own controls act (`Details`, `Reviews N`, row menu).
+The capsules are real buttons with the touch hit area, the
 face is not a second tab stop, focus follows the stack's one control only when it had it,
 the ledges are hidden from assistive technology, and a column fanned at the bottom of a
 room that does not fit scrolls its first card under the header, folding returning to the
@@ -2304,7 +2346,8 @@ Telegram receives only a relay that passes his words, as plain text. Main keeps
 its one receipt line. A letter to the owner's other Ouroboros stays in its work's room: one state line, unstacked notes
 for its question, the answer and only a reply addressed to it. The row menu (right-click, Shift+F10, ContextMenu on the focused
 row, long press on touch) offers Reply, Copy, Open project and a work card's
-Resume, Pause and Stop… exactly when the card does. Esc/outside press closes it
+Turn into project, Resume, Pause and Stop… exactly when the card does (Turn into project
+is gated by the server's `convertible_to_project` rule on unbound convertible Main roots). Esc/outside press closes it
 and returns focus. Links, selected words and fields keep their native content menu;
 the desktop shell removes only commands that cannot work there (navigation away, stalls or no-ops).
 On touch the row sinks a little while held and lifts over the dimmed feed while its
@@ -2371,7 +2414,10 @@ capsule, lists what folds; with no room even for it (a phone's row, which Ourobo
 leads), each chip is listed in "+" under its skill's name. A skill's trusted page module works
 only through its small context (its provider, a notice, words into the draft)
 and never draws into the composer or the feed. A module that fails is off for
-this page with one notice naming it; the rest of the page keeps working.
+this page and the rest of the page keeps working. One ordinary notice names it
+once and leaves by itself; the module stands as a case: a row on the card that
+starts Extensions › Skills and an entry on Ouroboros's card in Settings, each
+with Open to its skill, counted on Settings' Extensions row (`1 needs you`).
 The owner hides or shows each placed control (chip, "+" item, reply action) in the skill's Details or its card's ⋯ menu, one saved choice for all windows; skill and card stay, and Stop / Start is separate.
 
 **A start the page did not outlive is not repeated by itself.** A page
@@ -2383,8 +2429,9 @@ pressed. The host writes each start to a ledger on this device before the code
 runs and clears it once the page outlived the start; whatever the next open finds
 there is not started by itself. A held card rests as its words with Open, a held
 widget as its facade with Start, both with the one line `Held back: the page
-stopped while this was starting last time.`; held page modules are named in one
-notice with Start it. The owner's press starts it (an app without the state it
+stopped while this was starting last time.`; held page modules are named once in
+one ordinary notice with Start it, and each stands as a case in the same places,
+with Start it while the page runs and Open after its Panic. The owner's press starts it (an app without the state it
 saved, which may be the cause), and a new revision of the code starts as usual.
 Code that stops the page later than a second after its start is not held; Close,
 Stop or the skill's switch stops it. The way out of a page that froze is the
@@ -2453,8 +2500,9 @@ stored words are never clipped, repaired or replaced with a preview.
 Notes wrap on phones; wide Markdown owns its scroller.
 
 Working, Waiting, Queued, Paused and State unknown stay distinct. “Done · no message”
-requires silent finish, no accepted owner message or host notice. Holds are not
-chosen silence; release is not delivery. Checks name subjects; only warned/held/
+requires silent finish, no accepted owner message or host notice, and a clean outcome;
+a quiet run that ended with warnings, failed or was stopped keeps its own outcome word
+here and its cause on its card. Holds are not chosen silence; release is not delivery. Checks name subjects; only warned/held/
 sent-despite facts get amber chips. “not checked” proves no exemption or Supervisor
 state; never claim every call was checked.
 
@@ -2465,7 +2513,7 @@ unavailable amount is “spend unknown”; known parts retain “Tracked:” and
 Open accounting keeps “so far”; it is no final total.
 The allowance's “Some calls have no price” and “next check at” promise no admission.
 Visible and accessible words agree. Edit the allowance only in Costs › Budget; its row opens that page.
-The Safety row opens Permissions and checks; at + Commands its caption distinguishes checking commands from reading files or restricting access.
+The Safety row opens Permissions and checks. The + Commands caption names selected commands and edits; it does not promise inspection of files a command loads or limits on program access.
 
 A held own wake is its own block, apart from the switch: a tray directly under the headline card's head, which keeps
 the position, money and Turn off and leaves the held wake's state to the block (`consciousness_held_wake.js`; the chip's
@@ -2582,7 +2630,7 @@ where it was confirmed.
 Empty notes ask: “Who am I here? What may I do? What calls me at once? What matters
 here? What must I never do? What do you want to see afterwards?” Hints are never saved.
 Below notes, say Ouroboros reads the words every time. The Supervisor reads them during outgoing checks (Outgoing)
-or outgoing and selected command checks (+ Commands); Off says it is off. All add “Silent and Paused are locks;
+or outgoing and selected command and edit checks (+ Commands); Off says it is off. All add “Silent and Paused are locks;
 words are not.” With no known level, explain what Ouroboros reads without naming a Supervisor state. Notes retain authorship.
 
 “What calls it here” lists supported kinds, connector suggestions at Connect and each saved kind with its author:
@@ -2771,7 +2819,7 @@ attention or a bare outcome (owner 16.09: real work is a card, a greeting is
 nothing). Reviews, children, evidence, narration or tool errors give managed
 roots and direct turns the same card: a coined name or narration headline
 (`Task activity` when finished without either; untitled while Working), status,
-host-attested Stop, and `Turn into project` in Main unless bound. A naming refusal
+host-attested Stop, and server-gated `Turn into project` (`convertible_to_project`) on unbound convertible Main roots. A naming refusal
 explains why and leaves the card and button for explicit retry. Bound turns route
 later rows like `move_to_project`. The foot
 holds metadata and one action row: Turn into project, Resume, Stop…, one
@@ -2781,50 +2829,64 @@ no root control, and convert with it. Attention-only blocks and workless non-Don
 status and wait controls but no title or conversion until the first work row
 adds one.
 
-**A work's model on its card.** A root card's meta line begins with the model the work runs on, said from the
-server's published fact (`works[].lead`; a direct turn's from its activity row). It is the mark of its source and `Source · model`
-in a node of its own before the rest of the line, so a repaint of the line never re-creates it. Beside it, words
-say why the work is on that model unless it just follows Main: `this room's model`, `this room's initial model`, `you chose it`,
-`you asked for it`, `you pressed this option`, `Ouroboros switched to it`, or the role it follows (`follows Light`).
-A follower says nothing more there; its popover's first line says `follows Main`. The popover quotes the
-published citation after its reason, `you asked for it` for the owner's words and `you pressed this option` for
-the label they pressed. This includes the primary's citation while the work runs elsewhere. The pending arrow
-identifies a primary awaiting application. Authored text keeps its exact case and whitespace and is never translated.
-CSS alone clips a long quotation, the shared `Show all` / `Show less` control exposes the complete published span
-by press or tap, and an excerpt marked by the server is labelled as an excerpt. When the next step will run on another route the
-fact shows both, `gpt-6-astra → glm-5.3 at the next step` (`when it starts` for a queued work). Where offered,
-the model capsule opens the anchored sheet without moving the transcript: acting model first, then the field,
-list and tier for the next route and its account, if known. Only the Main row follows Main (`this work will follow Main`;
-`this work follows Main` on a follower). The route it is on is no move, but a server engine's is sent again: it asks
-for a confirmation this work lacks there (§7) and, like any pick, becomes its own choice. A pick or a tier is one act,
-and its answer says when it applies:
-`Switches at the next step; the running call finishes.` or, for a queued work, `Applies when it starts.`; a tier
-act moves nothing else (its fallback, wait, account and window stay); new subagents without a tier of their own take
-the tier the work runs on, Main's included, started ones keep theirs.
-After the model the line names a tier other than Standard and what its newest call came to when that differs:
-`Ultrafast asked · served Fast` (the provider's word), `Fast asked · sent as Standard` (a native setting or the host's
-continuation), `· sent with no tier`, `· served mixed tiers`, `· provider said auto` (no tier's word), `· not
-confirmed` (no field). A refused act is said in the popover by the server's reason; when only its delivery failed,
-`Retry` sends the same request. Without the offered control the fact is plain text: a control is the
-server's decision and is never guessed. A card whose work publishes no such fact (an older record, a child, a
-portal) keeps the line below. On a narrow card the source gives way before the model's name.
-An owner move on a wait card uses ordinary ink, names the unchanged primary it left, and offers the ordinary model
-list; a pending line appears only when the published fact carries one.
+**A work's model on its card.** A live root card's foot gives the model its own full-width row (`data-live-model`)
+above the telemetry and actions band (`[Model & basis]` over `[Telemetry | Actions]`; hidden when no live `lead` is
+published so finished history cards stay one compact line), said from the server's published fact (`works[].lead`; a
+direct turn's from its activity row). Because the model row is separate from `data-live-meta`, repaints of the
+telemetry line never touch it and an open popover keeps its anchor. The fact shows the source's brand mark and the
+short model name; it adds source words on the collapsed card face only when the mark alone cannot uniquely identify
+the provider and access lane (Local, `openai-compatible` gateways, icon-less providers, unknown harnesses, cross-lane
+mark collisions such as OpenAI API beside Codex subscription, connections that cannot send, or two routes on the same
+line sharing one short model name). Full `Provider · connection · model [· on Computer] · basis` always stands in the
+Model sheet, the card's existing `Agent model` row in Details, and the button's `aria-label` (starting with the
+visible pill words in order for Label in Name). When the route runs on a remote server engine, its server mark and
+name stand inside the fact beside the model; when the work's tier is not Standard on a non-fallback card, that single
+tier word (`· Flex`, `· Fast`, `· Ultrafast`) sits inside the fact as well, while multi-word served-receipt notices
+(`Ultrafast asked · served Fast`, `Fast asked · sent as Standard`, `· sent with no tier`, `· served mixed tiers`,
+`· provider said auto`, `· not confirmed`) stay outside beside the basis so the 28 px capsule never clips. Beside the
+fact, quiet secondary words say why the work is on that model unless it just follows Main: `this room's model`,
+`this room's initial model`, `you chose it`, `you asked for it`, `you pressed this option`, `Ouroboros switched to
+it`, `its place's model`, `its circle's model`, `started on Light`, or the role it follows (`follows Light`, `follows Consciousness`). A
+follower says nothing more there; its popover's first line says `follows Main`. The popover quotes the published
+citation after its reason, `you asked for it` for the owner's words and `you pressed this option` for the label they
+pressed. This includes the primary's citation while the work runs elsewhere. The pending arrow identifies a primary
+awaiting application. Authored text keeps its exact case and whitespace and is never translated. CSS alone clips a
+long quotation, the shared `Show all` / `Show less` control exposes the complete published span by press or tap, and
+an excerpt marked by the server is labelled as an excerpt. When the next step will run on another route the fact shows
+both, `→ glm-5.3 at the next step` (`when it starts` for a queued work), qualifying both sides with short source names
+when they share one short model name. Where the server offers the `model` control, the fact is the shared
+`.btn.btn-sm.btn-default` capsule (`.btn-warn` on fallback, 28 px parity with `Stop…`, 16 px coarse-pointer row gap
+and 8 px top clearance so 44 px touch targets never overlap) opening the anchored Model sheet without moving the
+transcript: acting model first, then the field, list and tier for the next route and its account, if known. Only the
+Main row follows Main (`this work will follow Main`; `this work follows Main` on a follower). The route it is on is no
+move, but a server engine's is sent again: it asks for a confirmation this work lacks there (§7) and, like any pick,
+becomes its own choice; `Keep` on a remote fallback route uses the same confirmation dialog (`Confirm and keep`). A
+pick or a tier is one act, and its answer says when it applies: `Switches at the next step; the running call
+finishes.` or, for a queued work, `Applies when it starts.`; a tier act moves nothing else (its fallback, wait,
+account and window stay); new subagents without a tier of their own take the tier the work runs on, Main's included,
+started ones keep theirs. A refused act is said in the popover by the server's reason; when only its delivery failed,
+`Retry` sends the same request. Without the offered control the fact is plain text: a control is the server's decision
+and is never guessed. A card whose work publishes no such fact (a finished record, a child, a portal) keeps the
+compact line below. On a narrow card any shown source prefix gives way before the model's name. An owner move on a
+wait card uses ordinary ink, names the unchanged primary it left, and offers the ordinary model list; a pending line
+appears only when the published fact carries one.
 
-**A work on a fallback is amber until that is resolved**: its fact reads
-`fallback from Settings · claude-opus-5.5 · since 02:14`, then what it left (`left gpt-6-astra`), wrapping rather
-than cut, and its popover says when it left and why — in the wait card's own words where it has them for that
-condition (`Sign-in required`, `Waiting for quota`, `Key unavailable`), where this computer refused to send
-`Sending to the server engine is not confirmed here`, else the server's code — and offers the three exits: **Return** (back to the model it
-left, at the next step), **Wait** (wait for that model, no paid calls until it answers) and **Keep** (the
-fallback becomes the work's own choice). Amber ends when the server's fact says so, never on a timer here;
-nothing about it is written to the Main chat; the amber line carries no money figure (one money line per card;
-per-route spend is in Details).
+**A work on a fallback is amber until that is resolved**: its pressable capsule uses `.btn-warn` (`--tone-amber`,
+`--status-warn-fg`, `--elev-rest`, wrapping as a rounded inner rectangle rather than clipping; plain amber text when
+uncontrolled) and reads `fallback from Settings · claude-opus-5.5 · since 02:14`, then what it left (`left
+gpt-6-astra`) and any non-Standard tier outside the capsule, wrapping rather than cut. Its popover says when it left
+and why — in the wait card's own words where it has them for that condition (`Sign-in required`, `Waiting for quota`,
+`Key unavailable`), where this computer refused to send `Sending to the server engine is not confirmed here`, else the
+server's code — and offers **Return** (back to the model it left, at the next step), **Wait** (wait for that model, no
+paid calls until it answers — omitted when the control sets `can_wait: false`, e.g. Presence turns that cannot park on
+a wait card) and **Keep** (the fallback becomes the work's own choice). Amber ends when the server's fact says so,
+never on a timer here; nothing about it is written to the Main chat; the amber line carries no money figure (one money
+line per card; per-route spend is in Details).
 
-The compact meta line names executor/model (roots: observed solve model, else
-agent model; a Claudexor route by its model; the model is the fact above when the work publishes one), duration, cost, exceptions (tool
-errors only under a chip that warns or fails; under Done the block's own rows
-name them) and running narration's `updated` (in a root's head).
+The compact meta line (`--text-secondary`, `tabular-nums`, with tool errors in `--status-error-fg`) names
+executor/model (roots: observed solve model, else agent model; a Claudexor route by its model; omitted on live roots
+while the model row above names it), duration, cost, exceptions (tool errors only under a chip that warns or fails;
+under Done the block's own rows name them) and running narration's `updated` (in a root's head).
 One positive task-local tool-call count joins that line and remains after Done
 (owner 22.10, A). Subagents are not aggregated. Rounds (usable solve responses)
 and known zero calls stay in Details, making no work or footer row; missing
@@ -3076,8 +3138,12 @@ role and loss, and what stays. **Kept** names concrete causes, each item accessi
 An unanswered Remove/Free holds its flow; a lost POST never replays. A refused
 plan offers Check again. Results put problems first and keep every item reachable.
 **Folders** lists every measured place in two columns (one on phones), each opening
-to its reason, removers and parts. Free disk space is secondary, with its own
-reading date: counted size never promises free space. An environment goes whole.
+to its reason, removers and parts. Evidence packing says running only of a process
+seen alive, with when it was seen; while it says so the open page reads again without
+measuring. Not learned is said as such, never as done; unfinished work says how much is
+left and whether it still waits for disk space or the archive index. Free disk space is
+secondary, with its own reading date: counted size never promises free space. An
+environment goes whole.
 `Folders of deleted projects` is one read-only fold under the groups: no key, share, headline or action. A folder lists
 under the place already holding its bytes, or as outside the total; a shared one
 is one row, a nested one part of its parent. Not counted yet, not measured yet,
@@ -3157,7 +3223,7 @@ instead, and let the status text carry the claim.
 
 ## 7. Onboarding density
 
-Accounts is the common connection surface for subscriptions and API keys. An API key is a §6 row of its provider (the built-in Default, then keys added with Add key): name and status, a meta line naming its roles, Test, its on/off and Remove (on Default it clears the key); an OpenAI key's API strip (Chat Completions · Responses; new keys start on Responses) is what Test uses. A compatible key's consent is one `.ui-checkbox`, “Continue via the compatible API without confirmation that history is preserved”, on its page and in setup's rows alike, unticked until given (the unidentified-gateway fork the owner delegated to a multi-model council consensus, 18–19.11.2026). It is offered by the key's saved facts (a private server that named no program), by a Test refused for want of it, and while one stands — a withdrawal pending Save stays visible and reversible — to be withdrawn, with a note of what was read at its address and at the key's last check, then the risk and the admission in effect. An identified server keeps the note of its program and shows no box, a public address shows neither, and where Ollama was seen, or its version is too old, the note says so (with the version to update to) and that nothing is sent until the key's own server identifies itself: no consent is asked there. Box and note speak for the address shown: another typed clears the box and labels the note as not about it. Test checks the draft as shown, saves none of it and says in the server's words what it was refused for (a warning, as for a pass on a server that named no program). A consent the launch environment holds shows as given and withdraws from here. In setup, Back keeps the box as last shown and Start saves exactly that choice (untouched, what is stored), changing no other setting. A role names its key; keys never rotate. Open sign-in link hands off to the current desktop, browser or Telegram host, keeping the wizard; Copy is separate. An unavailable host opener reports a retryable failure; a copy fallback says it copied, never an open.
+Accounts is the common connection surface for subscriptions and API keys. An API key is a §6 row of its provider (the built-in Default, then keys added with Add key): name and status, a meta line naming its roles, Test, its on/off and Remove (on Default it clears the key); an OpenAI key's API strip (Chat Completions · Responses; new keys start on Responses) is what Test uses. A compatible key's consent is one `.ui-checkbox`, “Continue via the compatible API without confirmation that history is preserved”, on its page and in setup's rows alike, unticked until given (the unidentified-gateway fork the owner delegated to a multi-model council consensus, 18–19.11.2026). It is offered by the key's saved facts (a private server that named no program), by a Test refused for want of it, and while one stands — a withdrawal pending Save stays visible and reversible — to be withdrawn, with a note of what was read at its address and at the key's last check, then the risk and the admission in effect. An identified server keeps the note of its program and shows no box, a public address shows neither, and where Ollama was seen, or its version is too old, the note says so (with the version to update to) and that nothing is sent until the key's own server identifies itself: no consent is asked there. Box and note speak for the address shown: another typed clears the box and labels the note as not about it. Test checks the draft as shown, saves none of it and says in the server's words what it was refused for (a warning, as for a pass on a server that named no program). A consent the launch environment holds shows as given and withdraws from here. In setup, Back keeps the box as last shown and Start saves exactly that choice (untouched, what is stored), changing no other setting. A key whose last check found Ollama, or named no program at an address where Ollama was seen, asks on its page how long the model stays loaded after a reply: a select that starts at the server's own setting, its line saying what Ollama does by default and that a longer time keeps the model's memory in use. A role names its key; keys never rotate. Open sign-in link hands off to the current desktop, browser or Telegram host, keeping the wizard; Copy is separate. An unavailable host opener reports a retryable failure; a copy fallback says it copied, never an open.
 Models and Agents edit assignments; connections widen choices. Wizard proposals replace only untouched roles in place; edits keep their input, focus and selection. Apply confirms Max output tokens for the displayed route. A route change keeps typed values for their original route until edited again. For an unconfirmed source, setup disables the maximum and Apply and points to Settings › Models after Start. Context window stays editable. Each role shows its choice and opens a compact Source / Model / Account row (§7 "Settings"). Setup names the role's job below it (contract note, Fallback order), never on hover. Only Settings shows `model_roles.MAIN_FOLLOW_NOTE` under Main before Save. A model suggestion and the line under a role show the catalog's
 published price per 1M tokens where it states a whole one the role pays (not on Fast or Flex), never sorting or
 filtering the list; an entry priced only for text off-peak says `Estimated for text, off-peak · USD only`, no
@@ -3359,7 +3425,9 @@ after start» (his 4A of 2026-11-21), from the sources already read; while none 
 hub's skills come from and how they install is one small sentence under the list (Official
 skills from the hub without a review, the community's reviewed first), its two choices per source behind it in
 Settings' words. What is still being read stands under the list too, where the hub's skills join it, so their arrival
-moves no row; a refresh keeps the ticks, focus and the row being read. Entering the step, the rows arrive once in a
+moves no row; a refresh keeps the ticks, focus and the row being read. A tick stays bound to the source its row
+showed. If a refresh or Start finds a different source, clear just that tick. Explain on its row in the warning's ink:
+«The source for this skill changed. Tick it again to install it.» All other choices stay. Entering the step, the rows arrive once in a
 short sequence, the owner's «анимированный список»: each comes on `--motion-open` by position and opacity, a 30 ms beat
 after the one above it in its own column, so both columns start at once and build at one pace, 700 ms in all; the
 boxes answer from the first frame, a repaint or the hub's late list never plays it again, and reduced motion shows the
@@ -3417,8 +3485,9 @@ means and what a change did, and a paragraph waits behind `More`; before its val
 Reading… (Could not be read after a failed read) and the control waits. Settings is a section with pages (§10): its
 list is search, Ouroboros's card and groups of navigation rows (§10), each a page's name over its current answer;
 the list and an open page stand together, and a page is always open, Models the first time and later the last
-one. A row opens its page or is a door: what lives elsewhere (a Dashboard page beside its live state, Main's
-composer) shows its value here and leads there with ↗; its accessible name names the destination. A list of entries (agents, MCP servers, keys, fallbacks)
+one. A row opens its page or is a door: what lives elsewhere (Main's composer) shows its value here and leads there
+with ↗; its accessible name names the destination. Costs, Consciousness, Evolution, Updates and Storage open under the
+list that chose them: their fields and live state are one page in both places. A list of entries (agents, MCP servers, keys, fallbacks)
 is heads: a press opens the entry's page, Add an unsaved one. The card speaks in Ouroboros's voice: what it has
 read that waits for the owner here, each with its one action; a fact it has not read is said by the row it concerns,
 never on the card.
@@ -3434,7 +3503,8 @@ value is written when its field is left, and its line says `Saved`, the value it
 secret: `Saved` alone). A change that waits says when in that line, as the server answers: from the next model
 call or wake, to new tasks, after restart, on the local model's restart; while a restart waits the row shows both
 values. A refusal keeps the typed text and says why. Raising Access, lowering a Safety level, opening to the
-network, turning automatic grants on and a removal ask first. An editor of several fields and the owner's rules
+network, turning automatic grants on, updating the local runtime past the version Ouroboros is verified with and a
+removal ask first. An editor of several fields and the owner's rules
 keep their own Save.
 
 **Claudexor engines** (a Settings page beside Accounts and keys): an engine runs Claude Code, Codex,
@@ -3578,9 +3648,10 @@ task never notifies the owner: it escalates to its parent, and only the parent's
 own message or the root's terminal can ring, and a run that finished quietly
 (`quiet_effective`) does not, unless it publishes a host notice. Machine partitions — the hidden
 chat and agent-to-agent traffic — never reach a banner. A Project's room
-notifies once this client knows it; any other ordinary conversation, including
-one arriving over an external transport, is treated as the owner's exactly as
-the Main thread itself treats it.
+notifies once this client knows it: a frame from a room it has not learned yet
+has the page read its state once and is then tried again. Any other ordinary
+conversation, including one arriving over an external transport, is treated as
+the owner's exactly as the Main thread itself treats it.
 
 **A terminal is not always an ending.** An update or restart teardown reports a
 task as interrupted and then requeues it: no finished task, no notification, so
@@ -3744,7 +3815,7 @@ query; the shell reads it through the same door. It never moves the columns; it
 decides how a room over Main sits. Where the primary input is a finger (a tablet,
 a phone held sideways, a Mini App on a tablet) a docked Project takes the whole
 content column in Main's place, dressed as the phone's room: no scrim to tap by
-mistake, no shadow or edge over the sidebar, which stays beside it and live, no
+mistake (while it leaves, a clear one holds the column), no shadow or edge over the sidebar, which stays beside it and live, no
 width handle of its own (it fills the column), and the same bar with its ×. A
 desk with a mouse or a trackpad keeps the panel beside Main.
 
@@ -3904,7 +3975,9 @@ nothing of it shows: beside a docked Project it stays live; covered by a Project
 phone's card, a finger's docked column), behind another page or in a hidden window it is away. Docked,
 moving between destinations stays instant, and a section's page arrives beside its list on `--motion-fade`; the Project panel comes in from the window's right edge
 once its room or its saved text (History edges) has painted (or after a read's 300 ms bound, with its loading row)
-and goes back there whole, only its scrim fading (owner 20.10, Q2 A). A dismissed
+and goes back there whole, only its scrim fading (owner 20.10, Q2 A). A leaving Project keeps its place until it has
+gone: the place takes no press (in the Mac window not as its title bar either), the Project takes no dropped file, and
+a room it covered (a phone's card, a finger's column) waits for the exit to end; a press after the exit meets what is then there, in a narrow bar Main's Panic, which sends at once. A dismissed
 toast fades where it stood while the ones that stay glide into its place. Moving
 status marks share one document phase while keeping their three-dot delay
 (`web/modules/status_mark.js`); repainting an unchanged mark does not restart it,
@@ -3915,10 +3988,10 @@ while it reconnects: the room's bar says Reconnecting….
 ### A repaint keeps the reading place
 
 A page that draws again what it shows (a poll, a reconnect, a saved row)
-leaves every box where the owner scrolled it: only the owner, or the page on purpose, moves it, and a page that shows
-something else in the same box (another folder) sends it to its top itself. A page draws in one step, since a box
-emptied now and filled later has lost its place. Putting back a box that an engine drops as it is drawn again is one
-module's work, not each page's (`web/modules/page_places.js`); a room's feed and the Logs list keep their own reading
+leaves every box where the owner scrolled it: only the owner, or the page on purpose, moves it, and a page showing
+something else there (another folder) sends it to its top itself. It draws in one step: a box emptied now and filled
+later loses its place. A row saying the same keeps its nodes, and rows move around a selected one (`kept_rows.js`).
+Putting back a box an engine drops is one module's work (`page_places.js`); a room's feed and Logs keep their own
 place. In Accounts, More stays put through release, updates and close, even at the list's end.
 
 ### Haptics
@@ -4024,7 +4097,7 @@ edge. Blur and darkening each follow the shared edge curve to clear, the deep bl
 soft into sharp text, so the blurred zone ends with no line. It is full from the
 window's top, behind the phone clock and the window's lights, down to the capsules, and clears through their band,
 ending at their lower side on every layout: nothing of it shows below the capsules. The composer's edge mirrors it from
-the capsule row's upper side, whatever the composer holds above that row (a staged attachment or reply). It hides what scrolls behind the bar above the capsules; inside their band the feed comes clear toward their lower side. The first row and every landing clear the bar; a row under it is not
+the capsule row's upper side, whatever the composer holds above that row (a staged attachment or reply). It hides what scrolls behind the bar above the capsules; inside their band the feed comes clear toward their lower side. The capsule row takes presses across its width, so nothing of the feed acts from behind the bar. The first row and every landing clear the bar; a row under it is not
 read yet. The top edge is separate from the desktop
 title-band strip. A note or the search sheet floats above it as the capsules do (a Project's status note, in its flow,
 stands below it). The blur belongs to the edge, not to a chip, so it applies in both themes; without backdrop blur,

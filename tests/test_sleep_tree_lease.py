@@ -3,9 +3,9 @@
 Driven through the real consumers: the sleep's arming and both of its censuses (``model_sleep``),
 the exact park (``budget_pause``) and the supervisor's install, the launch gate every member's
 tool, model and run start passes (``owner_pause.launch_admission``), the assignment chooser with
-its tree-scoped project lane (``project_lease.lane_holders``), the sleep-wake pass and its grant,
+its tree-scoped folder lane (``project_lease.lane_holders``), the sleep-wake pass and its grant,
 and the queue snapshot's restore. A cold root's children start and run; its tree keeps the lane
-while they live and a foreign root of that project waits; the owner's Pause still holds them.
+while they live and a foreign root working in that folder waits; the owner's Pause still holds them.
 Each guard is shown firing beside the case it lets through.
 """
 
@@ -40,14 +40,26 @@ def cold_park(root, monkeypatch, workers, queue, task_id, *, tree="", **selected
     return raised.value.pause
 
 
+def _folder(root) -> str:
+    """The room's folder every work here writes in: the lane a sleeping tree keeps (``project_lease``)."""
+    folder = root / "room-folder"
+    folder.mkdir(exist_ok=True)
+    return str(folder)
+
+
 def _task(root, task_id, *, tree="", status="running", project="room", **stored):
-    """A root (no ``tree``) or ``tree``'s subagent: its stored result and the task its queue row carries."""
+    """A root (no ``tree``) or ``tree``'s subagent working in the room's folder: its stored result and the task
+    its queue row carries. A subagent here writes that folder in place, as its admitted constraint says (a
+    read-only one keeps its tree no lane, ``project_lease._reads_only``)."""
     from ouroboros.task_results import write_task_result
 
     lineage = ({"root_task_id": tree, "parent_task_id": tree, "delegation_role": "subagent"} if tree
                else {"root_task_id": task_id})
     write_task_result(root, task_id, status, chat_id=0, project_id=project, **lineage, **stored)
+    writes = {"task_constraint": {"mode": "acting_subagent", "surface": "external_workspace",
+                                  "write_root": _folder(root)}} if tree else {}
     return {"id": task_id, "type": "task", "chat_id": 0, "_attempt": 1, "project_id": project,
+            "workspace_root": _folder(root), "workspace_mode": "external", **writes,
             "budget_drive_root": str(root), **lineage, **({} if status == "running" else {"admitted_dispatch": "none"})}
 
 
@@ -75,7 +87,13 @@ def _writing(root, workers, task_id, tree):
     return _run(workers, _task(root, task_id, tree=tree, launch_handoffs={"op-1": {"tool": "write_file"}}))
 
 
-def test_a_cold_roots_writing_child_runs_and_a_foreign_root_of_its_project_waits(tmp_path, monkeypatch):
+def _admission(rows):
+    """Each queued row's Project basis and the restore hold over it, if any."""
+    return {task["id"]: (task.get("_project_admission"), task.get("_project_admission_restore_hold"))
+            for task in rows}
+
+
+def test_a_cold_roots_writing_child_runs_and_a_foreign_root_in_its_folder_waits(tmp_path, monkeypatch):
     from ouroboros.owner_pause import OwnerPauseRefused
     from ouroboros.project_lease import lane_holders
 
@@ -88,12 +106,13 @@ def test_a_cold_roots_writing_child_runs_and_a_foreign_root_of_its_project_waits
     workers.PENDING.extend([queued_kid, foreign, foreign_kid])
     cold_park(tmp_path, monkeypatch, workers, queue, "root", tasks=["kid"])
     assert list(workers.RUNNING) == ["kid"] and workers.PENDING[-1]["_budget_pause"]["reason"] == "sleep"
-    assert lane_holders(workers.RUNNING.values(), workers.PENDING) == {"room": {"root"}}, "the tree keeps its lane"
+    lane = ("folder", _folder(tmp_path))
+    assert lane_holders(workers.RUNNING.values(), workers.PENDING) == {lane: {"root"}}, "the tree keeps its lane"
     assert _launch(tmp_path, "kid", "root"), "the sleeping root fences no launch of its child"
     with pytest.raises(OwnerPauseRefused, match="model_sleep"):
         _launch(tmp_path, "root", "root")  # its own sleep still fences the sleeper's own late launch
     assert _eligible(queue, workers, queued_kid), "a child of the sleeping tree starts under its lane"
-    assert not _eligible(queue, workers, foreign), "a foreign root of the project waits for that lane"
+    assert not _eligible(queue, workers, foreign), "a foreign root in the folder waits for that lane"
     assert not _eligible(queue, workers, foreign_kid), "so does a child of another tree"
     workers.RUNNING.pop("kid")
     workers.PENDING.remove(queued_kid)  # the tree's members ended: a sleep alone keeps no lane
@@ -119,21 +138,22 @@ def test_a_parent_sleeps_cold_beside_running_and_queued_children_and_they_start(
     assert [task["id"] for task in sent] == ["kid-queued"], "the queued child starts while its parent sleeps"
     assert {"kid-queued", "kid-run"} <= set(workers.RUNNING)
     # Only what no live row of the tree carries still holds a cold sleep, and only the sleep that releases the
-    # tree's project lane: a top-level project sleeper's, held by an ENDED child's open handoff.
+    # tree's folder lane: a root's that holds one, held by an ENDED child's open handoff.
     _task(tmp_path, "other", project="other-room")
     _task(tmp_path, "other-kid", tree="other", status="failed", project="other-room",
           launch_handoffs={"op-1": {"tool": "x"}})
     other, _limit = _loop_ctx(tmp_path, "other")
     other.task_metadata = {"root_task_id": "other", "project_id": "other-room"}
+    other.workspace_root, other.workspace_mode = _folder(tmp_path), "external"  # the lane its cold sleep releases
     with pytest.raises(model_sleep.ColdSleepBlocked, match="member_custody other-kid"):
         model_sleep.request_sleep(other, model_sleep.selectors(other, wake_after_sec=60), model_sleep.MODE_COLD)
-    # A helper of that tree, or a root with no project, releases no lane: the sibling's leftover is the sibling's.
+    # A helper of that tree, or a root with no folder, releases no lane: the sibling's leftover is the sibling's.
     _task(tmp_path, "other-helper", tree="other", project="other-room")
     helper, _limit = _loop_ctx(tmp_path, "other-helper")
     helper.task_metadata = {"root_task_id": "other", "parent_task_id": "other", "project_id": "other-room"}
     assert model_sleep.request_sleep(helper, model_sleep.selectors(helper, wake_after_sec=60),
                                      model_sleep.MODE_COLD)["reason"] == "sleep_armed"
-    other.task_metadata = {"root_task_id": "other"}
+    other.workspace_root, other.workspace_mode = None, ""
     assert model_sleep.request_sleep(other, model_sleep.selectors(other, wake_after_sec=60),
                                      model_sleep.MODE_COLD)["reason"] == "sleep_armed"
 
@@ -208,27 +228,39 @@ def test_the_owners_pause_of_the_tree_still_holds_a_sleeping_roots_members(tmp_p
 
 def test_a_restart_keeps_a_cold_roots_lane_and_its_live_children(tmp_path, monkeypatch):
     from ouroboros.project_lease import lane_holders
-    from ouroboros.projects_registry import create_project
+    from ouroboros.projects_registry import create_project, project_admission_view
     from supervisor.events_budget import budget_hold_fact
+    from tests.worker_pool_support import affirm_ready
 
     queue, state, workers = _install_queue(tmp_path, monkeypatch)
     monkeypatch.setattr(state, "budget_remaining", lambda *_a, **_k: 5.0)
-    create_project(tmp_path, "room", name="Room")  # restore readmits each queued row to its registered room
-    _run(workers, _task(tmp_path, "root"))
-    queued_kid = _task(tmp_path, "kid", tree="root", status="scheduled")
-    workers.PENDING.extend([queued_kid, _task(tmp_path, "foreign", status="scheduled")])
+    create_project(tmp_path, "room", name="Room")
+    # Each row is admitted to its registered room, and restore keeps that basis. A saved row without one waits
+    # held, never starting (``test_project_assignment_layer``).
+    basis = project_admission_view(tmp_path, "room", frozen=True)
+    for task in (_task(tmp_path, "root"), _task(tmp_path, "kid", tree="root", status="scheduled"),
+                 _task(tmp_path, "foreign", status="scheduled")):
+        assert not queue.enqueue_task(task, project_admission=basis).get("_admission_blocked"), task["id"]
+    sent = []  # the root is first in the queue: the one worker launches it, marking its dispatch; the rest wait
+    workers.WORKERS[0] = affirm_ready(SimpleNamespace(wid=0, busy_task_id=None, reaping=False,
+                                                      in_q=SimpleNamespace(put=lambda task: sent.append(dict(task)))))
+    workers.assign_tasks()
+    assert [task["id"] for task in sent] == ["root"] and list(workers.RUNNING) == ["root"]
     cold_park(tmp_path, monkeypatch, workers, queue, "root", tasks=["kid"])
+    admitted = {task_id: (basis, None) for task_id in ("root", "kid", "foreign")}
+    assert _admission(workers.PENDING) == admitted
     assert queue.persist_queue_snapshot(reason="before_update")  # an update or crash: no owner Restart or Panic
     workers.PENDING[:] = []
     assert queue.restore_pending_from_snapshot() == 3
     rows = {task["id"]: task for task in workers.PENDING}
+    assert _admission(workers.PENDING) == admitted, "restore keeps each basis: no legacy stamp, no Project hold"
     assert rows["root"]["_budget_pause"]["reason"] == "sleep" and budget_hold_fact(rows["root"]) is None
     # Unacknowledged queued work waits for an explicit Resume (the restart's own rule, untouched here);
     # the sleeping root's tree keeps its lane across the restart all the same.
-    assert lane_holders(workers.RUNNING.values(), workers.PENDING) == {"room": {"root"}}
+    assert lane_holders(workers.RUNNING.values(), workers.PENDING) == {("folder", _folder(tmp_path)): {"root"}}
     for task_id in ("kid", "foreign"):
         assert queue.resume_budget_paused_task(task_id)["ok"], task_id
     assert _eligible(queue, workers, rows["kid"]) and _launch(tmp_path, "kid", "root")
-    assert not _eligible(queue, workers, rows["foreign"]), "a foreign root of the project still waits"
+    assert not _eligible(queue, workers, rows["foreign"]), "a foreign root in the folder still waits"
     workers.PENDING.remove(rows["kid"])
     assert _eligible(queue, workers, rows["foreign"]), "once the tree has no live member the lane is free"

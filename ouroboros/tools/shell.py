@@ -55,11 +55,11 @@ from ouroboros.tools.shell_audit import (
     _allowed_output_roots,  # noqa: F401
 )
 from ouroboros.tools.shell_audit import REGISTER_OUTPUT_ADVICE, undeclared_outputs_meta, undeclared_outputs_note  # used here, not re-exported
+from ouroboros.tools.process_facts import describe_returncode as _describe_returncode
 from ouroboros.tools.shell_process import (  # noqa: F401
     _RUN_SHELL_DEFAULT_TIMEOUT_SEC,
     CommandStopped,
     _active_subprocesses,
-    _describe_returncode,
     _executor_can_run_cwd,
     _format_process_output,
     _kill_process_group,
@@ -74,7 +74,6 @@ from ouroboros.tools.shell_process import (  # noqa: F401
 )
 from ouroboros.tools.shell_effects import (  # noqa: F401
     _get_changed_files,
-    _get_diff_stat,
     _record_scratch_fingerprints,
     _resolve_git_root,
     _resolve_scratch_abs,
@@ -134,7 +133,8 @@ _CONTROL_DIR_BACKUP_MAX_BYTES = 5 * 1024 * 1024
 # Historical private spellings stay as aliases for call sites and tests.
 from ouroboros.tools.process_facts import (  # noqa: E402
     active_resolved_runtime as _active_resolved_runtime,
-    process_environment_tool, record_runtime_selection, selected_process_environment, wrap_script_result, script_refusal_with_source,
+    SETTINGS_FILE_FIELD, SETTINGS_FILE_TOOL_SCHEMA, process_environment_tool, record_runtime_selection,
+    selected_process_environment, wrap_script_result, script_refusal_with_source,
     publish_process_facts as _publish_process_facts,  # noqa: F401 — historical private spelling for call sites and tests
 )
 from ouroboros.tools.shell_process import (  # noqa: E402
@@ -271,8 +271,7 @@ def _literal_argv_notes(cmd: List[str]) -> str:
 from ouroboros.tools.shell_effects import _pre_spawn_refusal  # the leaf owns it; the process leaf refuses through it too
 
 
-@process_environment_tool
-def _run_shell(
+def _run_shell_impl(
     ctx: ToolContext,
     cmd,
     cwd: str = "",
@@ -398,8 +397,9 @@ def _run_shell(
     run_env = apply_env_path_prepend(overlay_env(_shell_env_for_cwd(ctx, pathlib.Path(work_dir)), selected_env), node_resolution)
     record_runtime_selection(ctx, cmd, work_dir, run_env)
     timeout_sec = _resolve_effective_timeout(_RUN_SHELL_DEFAULT_TIMEOUT_SEC, ctx, override_sec=_timeout_override)
-    if refusal := command_start_refusal(ctx, "run_command", _timeout_override):  # last, beside the dispatch
-        return _pre_spawn_refusal(ctx, refusal)
+    tool = kwargs.get("_tool") or "run_command"  # run_script reaches this check through its own command
+    if refusal := command_start_refusal(ctx, tool, _timeout_override):  # last, beside the dispatch
+        return _pre_spawn_refusal(ctx, refusal, tool=tool)
     # Two clocks (D2-1): EPOCH feeds the st_mtime audit; MONOTONIC feeds durations.
     _command_start_epoch = time.time()
     _command_start_ts = time.monotonic()
@@ -548,6 +548,24 @@ def _run_shell(
 
 
 @process_environment_tool
+def _run_shell(
+    ctx: ToolContext,
+    cmd,
+    cwd: str = "",
+    outputs: List[str] | None = None,
+    scratch: List[str] | None = None,
+    _resolved_binding: ResolvedResourceBinding | None = None,
+    **kwargs,
+) -> str:
+    return _run_shell_impl(
+        ctx, cmd, cwd=cwd, outputs=outputs, scratch=scratch, _resolved_binding=_resolved_binding, **kwargs,
+    )
+
+
+_RUN_SHELL_WRAPPED = _run_shell
+
+
+@process_environment_tool
 def _run_script(
     ctx: ToolContext,
     script: str,
@@ -662,7 +680,8 @@ def _run_script(
                     return script_refusal_with_source(ctx, _pre_spawn_refusal(ctx, f"⚠️ RUN_SCRIPT_BLOCKED: executor-backed run_script could not map temp script path: {type(exc).__name__}: {exc}", tool="run_script"))
         argv = [interp, script_arg, *[str(item) for item in (args or [])]]
         shell_entered = True
-        result = _run_shell(
+        runner = _run_shell_impl if _run_shell is _RUN_SHELL_WRAPPED else _run_shell
+        result = runner(
             ctx, argv, cwd=cwd, outputs=outputs, scratch=scratch,
             _resolved_binding=binding, timeout_sec=timeout_sec, timeout=timeout,
             env_from_settings=kwargs.get("env_from_settings"), _tool="run_script",
@@ -733,27 +752,27 @@ def get_tools() -> List[ToolEntry]:
                     ),
                 },
 	                "cwd": {"type": "string", "default": "", "description": "Omit for active_workspace; use system_repo[/subdir] for Ouroboros or skill_payload[/subdir] with bucket+skill_name for a skill. task_drive, artifact_store, user_files and authorized absolute cwd forms are accepted, including Docker backend aliases inside active_workspace."},
-	                "env_from_settings": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Explicit environment variable → saved setting key mapping. Uses existing Settings-selection authority; secret values are masked in diagnostics."},
+	                "env_from_settings": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Requires Settings access. Env var → key; diagnostics mask secrets."},
+	                SETTINGS_FILE_FIELD: SETTINGS_FILE_TOOL_SCHEMA,
 	                "bucket": {"type": "string", "enum": ["external", "clawhub", "ouroboroshub", "user_repo"], "description": "Physical skill location for cwd=skill_payload[/subdir]."},
 	                "skill_name": {"type": "string", "description": "Exact skill identity for cwd=skill_payload[/subdir]."},
 	                "outputs": {
 	                    "type": "array",
 	                    "items": {"type": "string"},
 	                    "default": [],
-	                    "description": "Paths captured into the task artifact store, e.g. outputs=['report.txt']: after success an eligible path even if this run left it unchanged, after a failure only one it created or changed; outside Cyber Pro a system_repo file is eligible only while it has uncommitted changes. The managed artifact directory is created lazily; do not move files into an assumed physical store. A declaration whose location is refused stops the call before it starts. Only outputs accept a relative '../' spelling, judged by its resolved location like an absolute one; cwd and file-tool path rules are unchanged.",
+	                    "description": "Capture outputs=['report.txt'] in the task artifact_store. Success captures eligible paths even unchanged. Failure captures only files the run created or changed. Outside Cyber Pro system_repo files require uncommitted changes. The store is created lazily. Do not move files to an assumed store path. A refused location prevents launch. Only outputs accept relative '../', resolved like absolute paths. cwd and file-tool rules still apply.",
 	                },
 	                "scratch": {
 	                    "type": "array",
 	                    "items": {"type": "string"},
 	                    "default": [],
 	                    "description": (
-	                        "Transient in-repo verification files (e.g. a throwaway test you write, run, and "
-	                        "delete to check your own work) — throwaway verification ONLY, never part of the "
-	                        "solution. Each must be untracked and confined to the cwd: a NEW file, or an existing "
-	                        "untracked file created earlier in THIS task (adopted by sha, so re-declaring is "
-	                        "idempotent); tracked files and directories stay blocked. They are exempt "
-	                        "from the deliverable-output guard, never registered as artifacts, and EXCLUDED "
-	                        "from the workspace patch. Use outputs=[...] for real deliverables."
+	                        (
+    'Throwaway verification files only, confined to cwd: new untracked files or untracked files this '
+    'task created earlier (adopted by sha, safe to redeclare). Tracked files and directories refuse. '
+    'Exempt from deliverable-output guards, never artifacts, excluded from the workspace patch. Use '
+    'outputs for deliverables.'
+)
 	                    ),
 	                },
 	                "timeout_sec": {
@@ -769,11 +788,10 @@ def get_tools() -> List[ToolEntry]:
         ToolEntry("run_script", {
             "name": "run_script",
             "description": (
-                "Run an inline script with a declared interpreter from a temporary script file in a private run directory inside the mapped workspace or the task drive. "
-                "For Python, this tool does not add the selected cwd to the import path. "
-                "Node stages .js: module format and imports follow the staging file's package, not cwd outside the workspace. "
-                "Pass module_format to force that one call's Node module format — 'esm' stages an ES module (.mjs), 'commonjs' stages CommonJS (.cjs) — when the project's own rules would reject the script. "
-                "Omit it and the project's rules apply; the package scope and its '#imports' stay the same either way. "
+                "Run a declared interpreter on a temporary inline script in a private directory of the mapped "
+                "workspace or task drive. Python does not add cwd to imports. Node's staged .js follows its package "
+                "for format/imports, regardless of an outside cwd (use module_format to override format when the "
+                "project's own rules would reject the script). "
                 "Keep reusable scripts in a skill payload and invoke those files with run_command. "
                 "The underlying command result echoes the resolved cwd."
             ),
@@ -783,35 +801,25 @@ def get_tools() -> List[ToolEntry]:
 	                "args": {"type": "array", "items": {"type": "string"}, "default": []},
                 "module_format": {"type": "string", "enum": ["esm", "commonjs"], "description": "Node only: 'esm' stages the script as an ES module (.mjs), 'commonjs' as CommonJS (.cjs). Omit to keep the project's own rules — a staged .js follows the nearest package.json, and the package scope with its '#imports' is unchanged either way."},
 	                "cwd": {"type": "string", "default": "", "description": "Omit for active_workspace; use system_repo[/subdir] for Ouroboros or skill_payload[/subdir] with bucket+skill_name for a skill. Docker backend aliases inside active_workspace are accepted."},
-	                "env_from_settings": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Explicit environment variable → saved setting key mapping. Uses existing Settings-selection authority; secret values are masked in diagnostics."},
-	                "bucket": {"type": "string", "enum": ["external", "clawhub", "ouroboroshub", "user_repo"], "description": "Physical skill location for cwd=skill_payload[/subdir]."},
-	                "skill_name": {"type": "string", "description": "Exact skill identity for cwd=skill_payload[/subdir]."},
+	                "env_from_settings": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Same semantics as run_command.env_from_settings."},
+	                SETTINGS_FILE_FIELD: SETTINGS_FILE_TOOL_SCHEMA,
+	                "bucket": {"type": "string", "enum": ["external", "clawhub", "ouroboroshub", "user_repo"], "description": "Same as run_command.bucket."},
+	                "skill_name": {"type": "string", "description": "Same as run_command.skill_name."},
 	                "outputs": {
 	                    "type": "array",
 	                    "items": {"type": "string"},
 	                    "default": [],
-	                    "description": "Paths captured into the task artifact store, e.g. outputs=['report.txt']: after success an eligible path even if this run left it unchanged, after a failure only one it created or changed; outside Cyber Pro a system_repo file is eligible only while it has uncommitted changes. The managed artifact directory is created lazily; do not move files into an assumed physical store. A declaration whose location is refused stops the call before it starts. Only outputs accept a relative '../' spelling, judged by its resolved location like an absolute one; cwd and file-tool path rules are unchanged.",
+	                    "description": "Same semantics as run_command.outputs.",
 	                },
 	                "scratch": {
 	                    "type": "array",
 	                    "items": {"type": "string"},
 	                    "default": [],
-	                    "description": (
-	                        "Transient in-repo verification files (e.g. a throwaway test you write, run, and "
-	                        "delete to check your own work) — throwaway verification ONLY, never part of the "
-	                        "solution. Each must be untracked and confined to the cwd: a NEW file, or an existing "
-	                        "untracked file created earlier in THIS task (adopted by sha, so re-declaring is "
-	                        "idempotent); tracked files and directories stay blocked. They are exempt "
-	                        "from the deliverable-output guard, never registered as artifacts, and EXCLUDED "
-	                        "from the workspace patch. Use outputs=[...] for real deliverables."
-	                    ),
+	                    "description": "Same semantics as run_command.scratch.",
 	                },
 	                "timeout_sec": {
 	                    "type": "integer",
-	                    "description": (
-	                        "Optional per-call timeout in seconds for long scripts (alias: timeout). Narrowed only by "
-	                        "the task's deadline or budget; one this platform cannot wait on is refused. Omit for the default."
-	                    ),
+	                    "description": "Same semantics as run_command.timeout_sec.",
 	                },
 	                **RESULT_VIEW_PARAMS,
 	            }, "required": ["script"]},

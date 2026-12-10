@@ -189,7 +189,7 @@ def test_owner_skip_during_review_keeps_new_bytes(release, edited):  # noqa: F81
     from ouroboros.skill_review import _persist_projection
 
     drive, _folder, _row, item = release
-    _pending(release)
+    previous, _ = _pending(release)
     waiting, finish = threading.Event(), threading.Event()
     errors, outcomes = [], []
     def slow_review(ctx, name):
@@ -210,6 +210,15 @@ def test_owner_skip_during_review_keeps_new_bytes(release, edited):  # noqa: F81
     thread.start()
     try:
         assert waiting.wait(60)
+        from ouroboros.skill_review_runner import read_review_job
+
+        live = read_review_job(drive, "demo")
+        refused = run_skill_action(ctx, "demo", "attest", expected_content_hash=previous,
+                                   _owner_actor="owner_ui", repo_path="")
+        assert refused["status_code"] == 409
+        assert read_review_job(drive, "demo")["job_id"] == live["job_id"]
+        assert find_skill(drive, "demo").content_hash == item["digest"]
+        assert read_install_record(drive, "demo")["pending_update"]["digest"] == item["digest"]
         if edited:
             (find_skill(drive, "demo").skill_dir / "owner.txt").write_text("owner edit", encoding="utf-8")
         accepted = find_skill(drive, "demo").content_hash
@@ -751,3 +760,519 @@ def test_an_accepted_update_reloads_an_extension_the_owner_turned_on(request, tm
     assert extension_tool_answer(drive, "demo") == "2.0.0", acceptance
     assert acceptance["turn_on"] == "not_requested" and acceptance["extension_action"] == "extension_loaded"
     assert load_enabled(drive, "demo") and read_install_record(drive, "demo")["turn_on_when_ready"] is False
+
+
+@pytest.mark.parametrize("replaced_again", [False, True])
+def test_install_review_waits_for_previous_revision(release, monkeypatch, replaced_again):  # noqa: F811
+    from ouroboros import skill_review_runner as runner
+    from ouroboros.utils import utc_now_iso
+
+    drive, _, _, item = release
+    old_digest, _ = _pending(release)
+    digest = item["digest"]
+    path = runner.review_job_state_path(drive, "demo")
+    first = {"job_id": "review-A", "pid": os.getppid(), "status": "running",
+             "content_hash": old_digest, "last_heartbeat_at": utc_now_iso()}
+    runner._write_review_job(path, first)
+    waiting, release_reply = threading.Event(), threading.Event()
+    reviewed = []
+
+    def panel(ctx, name):
+        skill = find_skill(drive, name)
+        reviewed.append(skill.content_hash)
+        save_review_state(drive, name, SkillReviewState(status="clean", content_hash=skill.content_hash))
+        return SkillReviewOutcome(skill_name=name, status="clean", content_hash=skill.content_hash)
+
+    def observe(*args, **kwargs):
+        result = run_skill_review_lifecycle_blocking(*args, review_impl=panel, **kwargs)
+        if result.get("busy_content_hash"):
+            waiting.set()
+            assert release_reply.wait(10)
+        return result
+
+    monkeypatch.setattr(runner, "run_skill_review_lifecycle_blocking", observe)
+    installer.start_review(drive, "demo", ctx=SimpleNamespace(drive_root=drive, repo_dir=drive.parent, task_id="B"))
+    try:
+        assert waiting.wait(10)
+        starter = next(t for t in threading.enumerate() if t.name == "skill-install-review-demo")
+        if replaced_again:
+            (find_skill(drive, "demo").skill_dir / "edit.txt").write_text("C", encoding="utf-8")
+        runner._write_review_job(path, {**first, "status": "completed"})
+    finally:
+        release_reply.set()
+    starter.join(10)
+    assert not starter.is_alive()
+    assert reviewed == ([] if replaced_again else [digest])
+    if replaced_again:  # nothing admitted the edit: the previous release runs again and the edit is kept aside
+        record = read_install_record(drive, "demo")
+        assert not (skill_state_dir(drive, "demo") / "update_backup.json").exists() and "pending_update" not in record
+        assert find_skill(drive, "demo").content_hash == old_digest
+        assert (drive / record["update_rejected"]["changed_files"] / "edit.txt").read_text() == "C"
+    else:
+        assert "pending_update" not in read_install_record(drive, "demo")
+
+
+@pytest.mark.parametrize("verdict", ["clean", "blockers"])
+def test_a_continuation_of_the_previous_revision_leaves_the_update_to_its_own_review(release, monkeypatch,  # noqa: F811
+                                                                                    verdict):
+    """A's record finishes while B is installed and B's own review waits for the lane: B, its pending update
+    and the rollback backup stay until B's review decides."""
+    from ouroboros import skill_review_runner as runner
+
+    drive, _, _, item = release
+    old_digest, _ = _pending(release)
+    digest, backup = item["digest"], skill_state_dir(drive, "demo") / "update_backup.json"
+    continuing, finish_continuation, waiting = threading.Event(), threading.Event(), threading.Event()
+    seen_by_own_review, finished = [], {}
+
+    def continuation(ctx, name):  # the stopped seat of A's record answers; no reviewer is dispatched here
+        continuing.set()
+        assert finish_continuation.wait(10)
+        return SkillReviewOutcome(skill_name=name, status="clean", content_hash=old_digest, record_id="record-A")
+
+    def own_review(ctx, name):
+        skill = find_skill(drive, name)
+        seen_by_own_review.append((skill.content_hash, read_install_record(drive, name)["pending_update"]["digest"],
+                                   backup.is_file()))
+        save_review_state(drive, name, SkillReviewState(status=verdict, content_hash=skill.content_hash))
+        return SkillReviewOutcome(skill_name=name, status=verdict, content_hash=skill.content_hash)
+
+    def observe(*args, **kwargs):  # B's install-triggered review, started by the real starter
+        result = run_skill_review_lifecycle_blocking(*args, review_impl=own_review, **kwargs)
+        if result.get("busy_content_hash"):
+            waiting.set()
+        return result
+
+    def continue_record_a():
+        finished["result"] = run_skill_review_lifecycle_blocking(
+            SimpleNamespace(drive_root=drive, repo_dir=drive.parent, messages=[]), "demo", review_impl=continuation,
+            repo_path="", requested_reference={"content_hash": old_digest, "record_id": "record-A"})
+
+    worker = threading.Thread(target=continue_record_a, name="continue-record-a")
+    worker.start()
+    starter = None
+    try:
+        assert continuing.wait(10)
+        monkeypatch.setattr(runner, "run_skill_review_lifecycle_blocking", observe)
+        installer.start_review(drive, "demo", ctx=SimpleNamespace(drive_root=drive, repo_dir=drive.parent, task_id="B"))
+        assert waiting.wait(10)  # B's review waits for the lane the continuation holds
+        starter = next(t for t in threading.enumerate() if t.name == "skill-install-review-demo")
+    finally:
+        finish_continuation.set()
+    worker.join(10)
+    starter.join(15)
+    assert not worker.is_alive() and not starter.is_alive()
+    assert finished["result"]["content_hash"] == old_digest
+    assert seen_by_own_review == [(digest, digest, True)], read_install_record(drive, "demo").get("update_rejected")
+    record = read_install_record(drive, "demo")
+    assert "pending_update" not in record and not backup.exists()
+    if verdict == "clean":
+        assert find_skill(drive, "demo").content_hash == digest and not record.get("update_rejected")
+    else:
+        assert find_skill(drive, "demo").content_hash == old_digest
+        assert record["update_rejected"]["reason"] == "review_blockers" and record["update_rejected"]["digest"] == digest
+
+
+def _edit(skill_dir, change="edited"):
+    """Change a landed update's files: a nested binary file, an executable one and, by ``change``, its manifest."""
+    (skill_dir / "notes").mkdir()
+    (skill_dir / "notes" / "blob.bin").write_bytes(bytes(range(256)))
+    (skill_dir / "tool.sh").write_text("#!/bin/sh\n", encoding="utf-8")
+    (skill_dir / "tool.sh").chmod(0o750)
+    if change == "unparsable-manifest":
+        (skill_dir / "SKILL.md").write_bytes(b"---\nname: [unclosed\n\xff\xfe\n")
+    elif change == "absent-manifest":
+        (skill_dir / "SKILL.md").unlink()
+    return _tree(skill_dir)
+
+
+def _assert_previous_runs_and_edit_is_kept(drive, previous, saved, edited):
+    record, skill = read_install_record(drive, "demo"), find_skill(drive, "demo")
+    assert skill.content_hash == previous and skill.review.gate_for(previous)["executable_review"]
+    for filename in ("review.json", "grants.json"):
+        assert (skill_state_dir(drive, "demo") / filename).read_bytes() == saved[filename]
+    assert record["release"] == json.loads(saved["install.json"])["release"] and "pending_update" not in record
+    assert not (skill_state_dir(drive, "demo") / "update_backup.json").exists()
+    kept = list(skill.skill_dir.parent.glob(".rollback/demo.changed-*"))
+    assert kept == [drive / record["update_rejected"]["changed_files"]] and _tree(kept[0]) == edited
+    assert os.name == "nt" or stat.S_IMODE((kept[0] / "tool.sh").stat().st_mode) == 0o750
+
+
+@pytest.mark.parametrize("end", ["clean", "blockers", "error"])
+@pytest.mark.parametrize("change", ["edited", "unparsable-manifest"])
+def test_review_end_returns_the_previous_release_and_keeps_files_changed_during_it(release, change, end):  # noqa: F811
+    drive, _, _, item = release
+    previous, saved = _pending(release)
+    edited = {}
+
+    def panel(ctx, name):
+        skill = find_skill(drive, name)
+        save_review_state(drive, name, SkillReviewState(status=end if end != "error" else "pending",
+                                                        content_hash=skill.content_hash))
+        edited.update(_edit(skill.skill_dir, change))
+        if end == "error":
+            raise RuntimeError("reviewer unavailable")
+        return SkillReviewOutcome(skill_name=name, status=end, content_hash=item["digest"])
+
+    try:
+        run_skill_review_lifecycle_blocking(SimpleNamespace(drive_root=drive, repo_dir=drive.parent, messages=[]),
+                                            "demo", review_impl=panel, repo_path="")
+    except RuntimeError:
+        assert end == "error"
+    _assert_previous_runs_and_edit_is_kept(drive, previous, saved, edited)
+    assert load_enabled(drive, "demo")
+
+
+@pytest.mark.parametrize("settlement", ["startup", "replacement"])
+@pytest.mark.parametrize("change", ["edited", "unparsable-manifest", "absent-manifest", "admitted-repair"])
+def test_startup_and_replacement_keep_only_an_admitted_repair_installed(release, change, settlement):  # noqa: F811
+    """The review never ended. A change admitted on its own (here the owner-edit record of those exact bytes) stays
+    installed; any other is kept aside whole and the previous release returns. The owner's Off stays either way."""
+    from ouroboros.skill_acceptance import record_owner_edit
+
+    drive, _, _, _ = release
+    previous, saved = _pending(release)
+    save_enabled(drive, "demo", False, actor="owner_ui")
+    skill_dir = find_skill(drive, "demo").skill_dir
+    edited = _edit(skill_dir, change)
+    if change == "admitted-repair":
+        assert record_owner_edit(drive, skill_dir, expected_digest=find_skill(drive, "demo").content_hash)
+    if settlement == "startup":
+        installer.settle_pending_updates_at_startup(drive)
+    else:
+        installer.settle_before_replacement(drive, "demo")
+    assert load_enabled(drive, "demo") is False
+    if change == "admitted-repair":
+        record = read_install_record(drive, "demo")
+        assert _tree(skill_dir) == edited and "pending_update" not in record and "update_rejected" not in record
+        assert not list(skill_dir.parent.glob(".rollback/demo.changed-*"))
+        assert not (skill_state_dir(drive, "demo") / "update_backup.json").exists()
+    else:
+        _assert_previous_runs_and_edit_is_kept(drive, previous, saved, edited)
+
+
+@pytest.mark.parametrize("stop", ["move-refused", "after-the-move", "before-the-return", "occupied-after-stop"])
+def test_an_interrupted_rollback_loses_neither_version_and_finishes_later(release, monkeypatch, stop):  # noqa: F811
+    """A stop after the changed files moved aside and the restore marker was written, before the previous release moved
+    back, leaves both copies and an empty live folder: startup finishes that one rename. If the live folder is no longer
+    empty, nothing is replaced and the evidence stays."""
+    drive, _, _, _ = release
+    previous, saved = _pending(release)
+    skill_dir = find_skill(drive, "demo").skill_dir
+    edited = _edit(skill_dir)
+    backup = json.loads((skill_state_dir(drive, "demo") / "update_backup.json").read_text(encoding="utf-8"))
+    original = _tree(pathlib.Path(backup["backup_dir"]))
+    real = pathlib.Path.rename
+
+    def rename(self, target):
+        if stop in {"before-the-return", "occupied-after-stop"} and pathlib.Path(target).resolve() == skill_dir.resolve():
+            raise KeyboardInterrupt  # the process ends before the previous release moves back
+        if ".changed-" not in pathlib.Path(target).name:
+            return real(self, target)
+        if stop == "move-refused":
+            raise PermissionError("the rollback folder refuses the move")
+        real(self, target)
+        if stop == "after-the-move":
+            raise KeyboardInterrupt  # the process ends right after the move
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(pathlib.Path, "rename", rename)
+        if stop == "move-refused":
+            assert installer.settle_pending_update(drive, "demo")["status"] == "restore_failed"
+            assert _tree(skill_dir) == edited
+        else:
+            with pytest.raises(KeyboardInterrupt):
+                installer.settle_pending_update(drive, "demo")
+            assert not skill_dir.exists()
+    assert _tree(pathlib.Path(backup["backup_dir"])) == original
+    marker = json.loads((skill_state_dir(drive, "demo") / "update_backup.json").read_text(encoding="utf-8"))
+    assert bool(marker.get("restore_started")) is (stop in {"before-the-return", "occupied-after-stop"})
+    if stop == "occupied-after-stop":
+        skill_dir.mkdir()  # something else now holds the live path: the rename is no longer all that is left
+        installer.settle_pending_updates_at_startup(drive)
+        assert not any(skill_dir.iterdir()) and _tree(pathlib.Path(backup["backup_dir"])) == original
+        assert (skill_state_dir(drive, "demo") / "update_backup.json").exists()
+        assert _tree(drive / marker["changed_files"]) == edited
+        return
+    installer.settle_pending_updates_at_startup(drive)
+    _assert_previous_runs_and_edit_is_kept(drive, previous, saved, edited)
+
+
+@pytest.mark.parametrize("end", ["refusal", "error"])
+def test_a_late_end_of_one_update_does_not_undo_the_next(release, monkeypatch, end):  # noqa: F811
+    """While A's review lends the lane, the same release lands again as B. A's refusal, or its starter's fallback after
+    an error, leaves B's files, record and snapshot; B's own review then settles B."""
+    from ouroboros import skill_review_runner as runner
+
+    drive, _, row, item = release
+    _pending(release)
+    state, later = skill_state_dir(drive, "demo"), {}
+
+    def owned():
+        return _tree(find_skill(drive, "demo").skill_dir), [(state / name).read_bytes()
+                                                            for name in ("install.json", "update_backup.json")]
+
+    def review_a(*args, **kwargs):
+        def panel(ctx, name):
+            assert installer.update_installed(drive, "demo", mode="replace", rows=[row])["needs_review"]
+            later.update(update=read_install_record(drive, "demo")["pending_update"], owned=owned())
+            save_review_state(drive, name, SkillReviewState(status="blockers", content_hash=item["digest"]))
+            return SkillReviewOutcome(skill_name=name, status="blockers", content_hash=item["digest"])
+
+        result = real(*args, review_impl=panel, **kwargs)
+        if end == "error":
+            raise RuntimeError("the review's answer was lost")
+        return result
+
+    first, real = read_install_record(drive, "demo")["pending_update"], runner.run_skill_review_lifecycle_blocking
+    monkeypatch.setattr(runner, "run_skill_review_lifecycle_blocking", review_a)
+    installer.start_review(drive, "demo").join(30)
+    assert later["update"]["digest"] == first["digest"] and later["update"] != first
+    assert owned() == later["owned"]
+    # The refusal of these very bytes is on record; only the identity of the update keeps A from rolling B back.
+    assert installer.settle_pending_update(drive, "demo", expected_update=first) == {"status": "superseded"}
+    assert owned() == later["owned"]
+    monkeypatch.setattr(runner, "run_skill_review_lifecycle_blocking", real)
+    _review(drive, "clean")
+    record = read_install_record(drive, "demo")
+    assert find_skill(drive, "demo").content_hash == item["digest"]
+    assert "pending_update" not in record and not record.get("update_rejected")
+
+
+@pytest.mark.parametrize("first", ["update", "install"])
+def test_a_handler_that_runs_after_the_next_landing_does_not_settle_it(release, monkeypatch, first):  # noqa: F811
+    """A leaves the lane and the same release lands as B before A's handler runs; then A's review fails. A's handler
+    carries A's own update, or none for a first install, so it neither reviews B's landing nor rolls it back."""
+    from ouroboros import skill_review_runner as runner
+    from ouroboros.gateway.skill_sources import _after_install
+
+    drive, _, row, item = release
+    state, reviewed, refused = skill_state_dir(drive, "demo"), [], []
+
+    def land():
+        return installer.run_in_lane(drive, "update", "demo", lambda: installer.update_installed(
+            drive, "demo", mode="replace", rows=[row]))
+
+    def review(*args, **kwargs):
+        refused.append(real(*args, review_impl=lambda ctx, name: reviewed.append(name), **kwargs).get("superseded"))
+        raise RuntimeError("reviewer unavailable")
+
+    def installed():
+        return _tree(find_skill(drive, "demo").skill_dir), [(state / name).read_bytes()
+                                                            for name in ("install.json", "update_backup.json")]
+
+    if first == "update":
+        _pending(release)
+        a = land()
+    else:
+        row["trust"] = "review"
+        a = installer.run_in_lane(drive, "install", item["id"], lambda: installer.install_item(drive, item["id"]))
+    b = land()
+    assert a["needs_review"] and a["digest"] == b["digest"] and bool(a["pending_update"]) == (first == "update")
+    assert b["pending_update"] == read_install_record(drive, "demo")["pending_update"] != a["pending_update"]
+    before, threads = installed(), set(threading.enumerate())
+    real = runner.run_skill_review_lifecycle_blocking
+    monkeypatch.setattr(runner, "run_skill_review_lifecycle_blocking", review)
+    _after_install(drive, drive.parent)(a)
+    for thread in set(threading.enumerate()) - threads:
+        thread.join(30)
+    assert installed() == before and reviewed == [] and refused == [True]
+
+
+def test_superseded_review_only_discards_its_own_replaced_files(release):  # noqa: F811
+    drive, _, _, _ = release
+    _pending(release)
+    pending = read_install_record(drive, "demo")["pending_update"]
+    backup = skill_state_dir(drive, "demo") / "update_backup.json"
+    original = backup.read_bytes()
+    installer.settle_pending_update(drive, "demo", expected_digest=pending["digest"], replaced_update=pending)
+    assert backup.read_bytes() == original and read_install_record(drive, "demo")["pending_update"] == pending
+    (find_skill(drive, "demo").skill_dir / "edit.txt").write_text("local repair", encoding="utf-8")
+    installer.settle_pending_update(drive, "demo", expected_digest=pending["digest"],
+                                    replaced_update={**pending, "requested_at": "another request"})
+    assert backup.read_bytes() == original and read_install_record(drive, "demo")["pending_update"] == pending
+
+
+def test_install_starter_holds_worker_through_fallback_settlement(release, monkeypatch):  # noqa: F811
+    from ouroboros import skill_review_runner as runner
+    from supervisor.worker_process import local_work_settled
+
+    drive, _, _, _ = release
+    _pending(release)
+    reviewing, finish_review = threading.Event(), threading.Event()
+    settling, finish_settling = threading.Event(), threading.Event()
+
+    def refused(*args, **kwargs):
+        reviewing.set()
+        assert finish_review.wait(10)
+        return {}
+
+    def fallback(*args, **kwargs):
+        settling.set()
+        assert finish_settling.wait(10)
+
+    monkeypatch.setattr(runner, "run_skill_review_lifecycle_blocking", refused)
+    monkeypatch.setattr(installer, "settle_pending_update", fallback)
+    installer.start_review(drive, "demo")
+    try:
+        assert reviewing.wait(10)
+        starter = next(t for t in threading.enumerate() if t.name == "skill-install-review-demo")
+        during_review = local_work_settled()
+        finish_review.set()
+        assert settling.wait(10)
+        during_settlement = local_work_settled()
+    finally:
+        finish_review.set()
+        finish_settling.set()
+    starter.join(10)
+    assert not during_review and not during_settlement
+    assert not starter.is_alive() and local_work_settled()
+
+
+@pytest.mark.parametrize("extra,kept", [(".vscode/settings.json", True), (".git/HEAD", True),
+                                        ("__pycache__/tool.cpython.pyc", False)])
+def test_a_rollback_keeps_an_edit_the_release_digest_leaves_out(release, extra, kept):  # noqa: F811
+    """An edit the release digest cannot see (an editor or VCS folder) still keeps the folder aside on rollback; only
+    the host's caches are not compared."""
+    drive, _, _, _ = release
+    _pending(release)
+    skill = find_skill(drive, "demo")
+    (skill.skill_dir / extra).parent.mkdir(parents=True, exist_ok=True)
+    (skill.skill_dir / extra).write_text("owner", encoding="utf-8")
+    assert tree_release_digest(skill.skill_dir) == skill.content_hash == read_install_record(drive, "demo")["release"]["digest"]
+    save_review_state(drive, "demo", SkillReviewState(status="blockers", content_hash=skill.content_hash))
+    assert installer.settle_pending_update(drive, "demo")["status"] == "restored"
+    aside = list(skill.skill_dir.parent.glob(".rollback/demo.changed-*"))
+    assert bool(aside) is kept and (not kept or (aside[0] / extra).read_text(encoding="utf-8") == "owner")
+
+
+def test_a_catalog_install_over_an_update_folder_without_manifest_ends_the_update_first(release):  # noqa: F811
+    """Discovery no longer sees the pending update's folder (its manifest is gone). An explicit install of the name
+    first returns the previous release and keeps the edited folder aside, then replaces the previous release."""
+    drive, _, row, item = release
+    _pending(release)
+    skill_dir = find_skill(drive, "demo").skill_dir
+    edited = _edit(skill_dir, "absent-manifest")
+    backup = json.loads((skill_state_dir(drive, "demo") / "update_backup.json").read_text(encoding="utf-8"))
+    original = _tree(pathlib.Path(backup["backup_dir"]))
+    result = installer.run_in_lane(drive, "install", item["id"], lambda: installer.install_item(
+        drive, item["id"], replace=True, rows=[row]))
+    assert result["digest"] == item["digest"] == find_skill(drive, "demo").content_hash
+    aside = list(skill_dir.parent.glob(".rollback/demo.changed-*"))
+    assert len(aside) == 1 and _tree(aside[0]) == edited
+    assert _tree(skill_dir.parent / ".rollback" / "demo.previous") == original
+    assert not (skill_state_dir(drive, "demo") / "update_backup.json").exists()
+
+
+def test_an_explicit_clawhub_overwrite_first_ends_an_edited_pending_update(registry_release):  # noqa: F811
+    drive, storage, registry = registry_release
+    registry["latest"] = "2.0.0"
+    assert installer.update_installed(drive, "demo", mode="replace")["needs_review"]
+    skill_dir = find_skill(drive, "demo").skill_dir
+    edited = _edit(skill_dir)
+    result = installer.run_in_lane(drive, "install", "demo", lambda: storage.install_skill(
+        drive, drive.parent, slug="demo", overwrite=True, auto_review=False))
+    assert result.ok and find_skill(drive, "demo").manifest.version == "2.0.0"
+    aside = list(skill_dir.parent.glob(".rollback/demo.changed-*"))
+    assert len(aside) == 1 and _tree(aside[0]) == edited
+    assert not (skill_state_dir(drive, "demo") / "update_backup.json").exists()
+
+
+@pytest.mark.parametrize("end", ["clean", "blockers", "absent-manifest"])
+def test_an_ordinary_review_of_edited_update_files_settles_the_update(release, end):  # noqa: F811
+    """The update's files changed before an ordinary review (no update named by its caller). Its end settles the update
+    under the landed release: admitted edits stay as a repair, refused or unreadable ones are kept aside."""
+    drive, _, _, _ = release
+    previous, saved = _pending(release)
+    edited = _edit(find_skill(drive, "demo").skill_dir)
+
+    def panel(ctx, name):
+        skill = find_skill(drive, name)
+        status = "clean" if end == "clean" else "blockers"
+        save_review_state(drive, name, SkillReviewState(status=status, content_hash=skill.content_hash))
+        if end == "absent-manifest":
+            (skill.skill_dir / "SKILL.md").unlink()
+            edited.clear()
+            edited.update(_tree(skill.skill_dir))
+        return SkillReviewOutcome(skill_name=name, status=status, content_hash=skill.content_hash)
+
+    run_skill_review_lifecycle_blocking(SimpleNamespace(drive_root=drive, repo_dir=drive.parent, messages=[]),
+                                        "demo", review_impl=panel, repo_path="")
+    if end != "clean":
+        _assert_previous_runs_and_edit_is_kept(drive, previous, saved, edited)
+        return
+    skill, record = find_skill(drive, "demo"), read_install_record(drive, "demo")
+    assert _tree(skill.skill_dir) == edited and "pending_update" not in record and not record.get("update_rejected")
+    assert not (skill_state_dir(drive, "demo") / "update_backup.json").exists()
+    assert not list(skill.skill_dir.parent.glob(".rollback/demo.changed-*"))
+
+
+def test_cyber_review_sets_up_nothing_for_files_its_update_sets_aside(release, monkeypatch):  # noqa: F811
+    """Cyber authority runs unreviewed files, but it is no evidence about files changed after an update landed: the
+    review's end installs no packages, turns nothing on and loads no extension for them before they move aside."""
+    from ouroboros import skill_review_runner as runner
+
+    drive, _, _, item = release
+    previous, saved = _pending(release)
+    save_enabled(drive, "demo", False, actor="owner_ui")
+    monkeypatch.setenv("OUROBOROS_RUNTIME_MODE", "cyber_pro")
+    setup, edited = [], {}
+    monkeypatch.setattr("ouroboros.skill_dependencies.ensure_skill_dependencies",
+                        lambda *a, **k: setup.append("packages") or ("installed", ""))
+    monkeypatch.setattr("ouroboros.skill_lifecycle_actions.reconcile_turn_on_when_ready",
+                        lambda *a, **k: setup.append("turn_on") or {"action": "none"})
+    monkeypatch.setattr("ouroboros.skill_lifecycle_actions.grant_consent_on_admission",
+                        lambda *a, **k: setup.append("consent"))
+    monkeypatch.setattr(runner, "_reconcile_extension_payload", lambda *a, **k: setup.append("extension") or {})
+
+    def panel(ctx, name):
+        skill = find_skill(drive, name)
+        save_review_state(drive, name, SkillReviewState(status="clean", content_hash=skill.content_hash))
+        edited.update(_edit(skill.skill_dir))
+        changed = find_skill(drive, name)
+        assert changed.review.gate_for(changed.content_hash)["executable_review"]  # the hazard is real here
+        return SkillReviewOutcome(skill_name=name, status="clean", content_hash=item["digest"])
+
+    run_skill_review_lifecycle_blocking(SimpleNamespace(drive_root=drive, repo_dir=drive.parent, messages=[]),
+                                        "demo", review_impl=panel, repo_path="")
+    assert setup == [] and load_enabled(drive, "demo") is False
+    _assert_previous_runs_and_edit_is_kept(drive, previous, saved, edited)
+
+
+def test_a_landing_review_waits_out_a_job_that_settles_another_update(release, monkeypatch):  # noqa: F811
+    """A first install's review A runs when the same release lands again as update B. B's own review does not join A
+    (A settles no update); it waits for A to end, reviews B and settles B itself."""
+    from ouroboros import skill_review_runner as runner
+
+    drive, _, row, item = release
+    row["trust"] = "review"
+    a = installer.run_in_lane(drive, "install", item["id"], lambda: installer.install_item(drive, item["id"]))
+    real, real_running, handlers, panels, busy = (runner.run_skill_review_lifecycle_blocking, runner._running_payload,
+                                                  [], [], threading.Event())
+
+    def running_payload(*args, **kwargs):
+        result = real_running(*args, **kwargs)
+        if result.get("busy_content_hash"):
+            busy.set()
+        return result
+
+    def panel(ctx, name):
+        panels.append(name)
+        if len(panels) == 1:
+            b = installer.update_installed(drive, "demo", mode="replace", rows=[row])
+            assert b["pending_update"] and b["digest"] == a["digest"]
+            handlers.append(installer.start_review(drive, "demo", digest=b["digest"],
+                                                   expected_update=b["pending_update"]))
+            assert busy.wait(30), "B's review joined A's job"
+        save_review_state(drive, name, SkillReviewState(status="clean", content_hash=item["digest"]))
+        return SkillReviewOutcome(skill_name=name, status="clean", content_hash=item["digest"])
+
+    monkeypatch.setattr(runner, "_running_payload", running_payload)
+    monkeypatch.setattr(runner, "run_skill_review_lifecycle_blocking",
+                        lambda *args, **kwargs: real(*args, review_impl=panel, **kwargs))
+    installer.start_review(drive, "demo", digest=a["digest"], expected_update=a["pending_update"]).join(60)
+    handlers[0].join(60)
+    record = read_install_record(drive, "demo")
+    assert len(panels) == 2 and not handlers[0].is_alive()
+    assert "pending_update" not in record and not record.get("update_rejected")
+    assert not (skill_state_dir(drive, "demo") / "update_backup.json").exists()

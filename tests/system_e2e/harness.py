@@ -272,6 +272,36 @@ class NoticeFrameError(AssertionError):
     """A user turn opens with the local notice's own header but not with its whole frame: an unexpected wire."""
 
 
+def _opens_paged(text: str) -> str:
+    """The end line a paged local send's first message names (the notice's whole header, and that end line nowhere
+    after it), else ""."""
+    from ouroboros.llm_messages import HOST_CONTEXT_NOTICE_LOCAL, LOCAL_NOTICE_END
+
+    lead, trail = HOST_CONTEXT_NOTICE_LOCAL.split(LOCAL_NOTICE_END)
+    opening = "[SYSTEM NOTICE]\n" + lead
+    named = _NOTICE_END_LINE.match(text, len(opening)) if text.startswith(opening) else None
+    paged = named and text.startswith(trail + "\n\n", named.end()) and text.find("\n" + named.group(0), named.end()) < 0
+    return named.group(0) if paged else ""
+
+
+def _paged_notice(text: str, end: str):
+    """How a user turn of a paged local send (``ouroboros.local_request_pages``) carries the notice: ``"skip"`` for its
+    host text alone (the first message, which opens with the notice's header and holds no end line, or a later page
+    under its continuation header), the person's text after the end line for the turn's message (its continuation
+    header, the rest, the end line ``end`` its first message named, a blank line), None for any other text. The end
+    line is one neither the record nor the person's words hold (``local_notice_end``): its first occurrence ends it."""
+    from ouroboros.local_request_pages import PAGE_HEAD, TURN_HEAD
+
+    if text.startswith(PAGE_HEAD):
+        return "skip"
+    if text.startswith(TURN_HEAD):
+        closing = text.find("\n" + end + "\n\n")
+        if closing < 0:
+            raise NoticeFrameError(f"a turn's message without its end line {end}: {text[:200]!r}")
+        return text[closing + len(end) + 3:]
+    return None
+
+
 def _after_local_notice(text: str):
     """``text`` past the host context notice it opens with, framed exactly as ``ouroboros.llm_messages.local_notice``
     frames it (``[SYSTEM NOTICE]``, ``HOST_CONTEXT_NOTICE_LOCAL`` naming the end line, a blank line, the body, the end
@@ -324,20 +354,32 @@ def turn_texts(body: dict) -> list:
     loopback (local) routes, where the notice is always sent: on a route that sends none, a first message that itself
     begins with a whole quoted notice frame would lose that quote, so a stand on another route must not use this
     reader unchanged. The strict-template
-    copy of #4770 (adjacent user turns joined by ``\\n\\n---\\n\\n``) keeps the notice at the same place."""
-    texts, first = [], True
+    copy of #4770 (adjacent user turns joined by ``\\n\\n---\\n\\n``) keeps the notice at the same place. A paged send
+    (``ouroboros.local_request_pages``) carries the notice over several messages: its pages are skipped, and the turn's
+    own message keeps what follows the end line (the person's words, then the host rows glued after them)."""
+    texts, first, paged = [], True, ""  # paged: the end line of a paged send whose turn's message is still ahead
     for message in body.get("messages") or []:
         if not isinstance(message, dict) or message.get("role") == "system":
             continue
         if first:
             first = False
             if message.get("role") == "user":
+                if paged := _opens_paged(message_text(message)):
+                    continue  # host text alone: the notice goes on in the messages after it
                 message = _without_local_notice(message)
+        elif paged and message.get("role") == "user":
+            cut = _paged_notice(message_text(message), paged)  # a later page, or the turn's message after the end line
+            if cut == "skip":
+                continue
+            if cut is not None:
+                message, paged = {**message, "content": cut}, ""
         if message.get("role") != "user":
             continue
         text = message_text(message)
         if text.strip():
             texts.append(text)
+    if paged:  # a header without its end line and no turn's message after it: a half-framed notice
+        raise NoticeFrameError(f"local notice never reaches its end line {paged}")
     return texts
 
 
@@ -1713,7 +1755,7 @@ def conversation_turn_row(oracle: ArtifactOracle, task_id: str, *, timeout: floa
     Since #2654 an owner turn is not an in-process actor without a queue row: routing
     admits it to a ``WORKERS`` slot with ``lane="conversation"``
     (``supervisor/conversation_lane.py``), publishing its RUNNING row first and never
-    PENDING, outside ``MAX_WORKERS`` and the project leases, with ``_execution_owner``
+    PENDING, outside ``MAX_WORKERS`` and the folder lanes, with ``_execution_owner``
     naming its origin (``direct``) and carrier (``worker``); a ready carrier process
     holds it. Fails by name on a missing row (the retired in-process actor), a PENDING
     row, a project-lane or pooled row, a disclosed inline executor, or a slot no live

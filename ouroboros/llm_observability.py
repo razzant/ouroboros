@@ -13,12 +13,12 @@ import logging
 import queue
 import threading
 import time
-from typing import Any, Dict, Iterator, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, Optional, Tuple
 
 from ouroboros.context_timing import STEPS as _STEPS, carry_spans, host_step, measured_sections, section_spans, timed
 from ouroboros.observability import new_call_id, persist_call
 from ouroboros.anthropic_native_custody import public_custody_projection
-from ouroboros.utils import emit_cognitive_operation_event, sanitize_tool_result_for_log, utc_now_iso
+from ouroboros.utils import append_jsonl, emit_cognitive_operation_event, emit_log_event, sanitize_tool_result_for_log, utc_now_iso
 from ouroboros.physical_attempt_context import attempt_fact
 
 
@@ -44,6 +44,30 @@ def emit_main_call_state(event_queue: Optional[queue.Queue], identity: Tuple[Any
         })
     except Exception:
         logging.getLogger(__name__).debug("Failed to emit main LLM call state event", exc_info=True)
+
+
+def emit_main_live_log(event_queue: Optional[queue.Queue], payload: Dict[str, Any], *, now: Callable[[], str]) -> None:
+    """Send a Main round's live log frame with the caller's observation clock."""
+    timed("event_put", emit_log_event, event_queue, {"ts": now(), **payload}, log_label="LLM live")
+
+
+def emit_main_round_finished(
+    event_queue: Optional[queue.Queue], drive_logs: pathlib.Path, event: Dict[str, Any], live_identity: Dict[str, Any], *,
+    tool_calls: Any, content: Any, rounds: int, now: Callable[[], str],
+) -> None:
+    """Publish the usable round's bounded live frame, then append the durable observation."""
+    emit_main_live_log(event_queue, {
+        "type": "llm_round_finished", **live_identity,
+        **{key: event[key] for key in (
+            "record_contract_version", "reasoning_effort", "cost_usd", "prompt_tokens", "completion_tokens",
+            "cached_tokens", "cache_write_tokens", "prompt_cache_ttl", "effort", "effort_resolution",
+            "request_wire", "claudexor", "duration_ms",
+        ) if key in event},
+        "response_kind": "tool_calls" if tool_calls else "message",
+        "tool_call_count": len(tool_calls) if isinstance(tool_calls, list) else 0, "rounds": rounds,
+        "has_text": bool(content and str(content).strip()),
+    }, now=now)
+    append_jsonl(drive_logs / "events.jsonl", event)
 
 
 _RUSAGE = ("ru_nvcsw", "ru_nivcsw", "ru_majflt", "ru_oublock")
@@ -160,6 +184,15 @@ class SendRefusals:
         except Exception:
             logging.getLogger(__name__).debug("Could not read prepared refused sends", exc_info=True)
 
+    def dispatch_observer(self, identity: Tuple[Any, ...], seen: set):
+        """Capture this send's attempt IDs and publish its dispatch facts in observation order."""
+        def observed(capture):
+            seen.add(capture.attempt_id)
+            emit_main_call_state(self.event_queue, identity, "dispatched", capture=capture)
+            self.dispatched(capture)
+
+        return observed
+
     def dispatched(self, capture: Any) -> None:
         """Called by the physical observer after the ledger's mark, never by the pre-send claim."""
         from ouroboros.context_view_facts import consume_refused_sends
@@ -187,13 +220,16 @@ class SendRefusals:
     def _observe(self, capture: Any, error: Any) -> None:
         from ouroboros.context_view_facts import REFUSED_SENDS_KEY
         from ouroboros.size_refusal import send_counts
+        from ouroboros.transport_custody import YieldedToOwnerTurn
 
         attempt_id = capture.attempt_id
         abandoned = getattr(error, "receiver_abandoned", False)
         with self._lock:
             delivered = self._delivered.pop(attempt_id, None)
-            if delivered and capture.state == "released" and not self._closed and attempt_id not in self._abandoned:
-                self.usage.setdefault(REFUSED_SENDS_KEY, [])[:0] = delivered  # commitment was proven unsent
+            # Proven unsent, or cut for a turn the owner awaits with no answer: the notice goes with the next send.
+            if (delivered and (capture.state == "released" or isinstance(error, YieldedToOwnerTurn))
+                    and not self._closed and attempt_id not in self._abandoned):
+                self.usage.setdefault(REFUSED_SENDS_KEY, [])[:0] = delivered
             if abandoned:
                 self._abandoned.add(attempt_id)
                 late = self._refused.pop(attempt_id, None)
@@ -380,6 +416,17 @@ def _remember_llm_call(
     usage.setdefault("llm_call_refs", []).append(call_meta)
 
 
+def _without_working_fold_holds(messages: Any) -> Any:
+    """Working native protections and source addresses are neither sent content nor exposure witnesses."""
+    from ouroboros.context_budget import NATIVE_TOOL_FOLD_HOLD_KEY, NATIVE_VISIBLE_SOURCE_KEY
+
+    hidden = {NATIVE_TOOL_FOLD_HOLD_KEY, NATIVE_VISIBLE_SOURCE_KEY}
+    if not isinstance(messages, (list, tuple)):
+        return messages
+    return [{key: value for key, value in row.items() if key not in hidden}
+            if isinstance(row, dict) and hidden.intersection(row) else row for row in messages]
+
+
 def record_main_request(
     drive_root: pathlib.Path, *, task_id: str, llm_call_id: str,
     messages: Any, send_messages: Any, tools: Any, model: str, effort: str,
@@ -392,8 +439,8 @@ def record_main_request(
     return persist(
         drive_root, task_id=task_id, call_id=f"{llm_call_id}_request", call_type="llm_request",
         payload={
-            "messages": messages,
-            "send_messages": send_messages,  # shares its equal elements with ``messages`` (stored once)
+            "messages": _without_working_fold_holds(messages),
+            "send_messages": _without_working_fold_holds(send_messages),  # equal elements are stored once
             "tools": tools or [],
             "model": model,
             "reasoning_effort": effort,
@@ -461,6 +508,7 @@ def record_main_response(
         call_ids={
             **call_ids,
             "physical_attempt_id": attempt_id,
+            "ledger_attempt_ids": list(usage.get("ledger_attempt_ids") or ()),  # its measurement reads them here
             **({
                 "physical_model": physical.model,
                 "physical_provider": physical.provider,

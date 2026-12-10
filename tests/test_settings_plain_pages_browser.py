@@ -356,7 +356,7 @@ def test_lowering_a_safety_level_asks_and_raising_does_not(subscription_ui):
     _settled(page, "permissions")
     row = setting_row(page, "OUROBOROS_SAFETY_MODE")
     assert row.locator(".ui-segment").all_inner_texts() == ["Off", "Outgoing", "+ Commands"]
-    assert row.locator("[data-setting-meta]").inner_text() == "Also checks selected commands and inline scripts. It does not open the files they run (including tests) or check ordinary file edits."
+    assert row.locator("[data-setting-meta]").inner_text() == "Also checks selected commands and edits, including some hooks, skill files and agent instructions. Routine reads, test runs and ordinary edits in your workspace or home usually need no model check. It does not inspect files a command loads or restrict program access."
     waiting = []
 
     def hold_safety(route):
@@ -438,6 +438,50 @@ def test_opening_to_the_network_asks_and_carries_the_typed_password(subscription
                            "[data-setting-meta]').textContent === 'Only this computer.'")
     assert server.writes("/api/settings")[-1] == {"OUROBOROS_SERVER_HOST": "127.0.0.1",
                                                   "if_unchanged": {"OUROBOROS_SERVER_HOST": "OUROBOROS_SERVER_HOST#1"}}
+
+
+_AGAIN = "() => window.dispatchEvent(new CustomEvent('ouro:settings-page-shown', { detail: { path: 'computer' } }))"
+_KEPT = "() => [window.__copy.isConnected, document.activeElement === window.__copy]"
+
+
+def test_the_address_keeps_its_focused_copy_link_through_a_reread_that_changes_nothing(subscription_ui):
+    """Host computer reached on the network, keyboard focus on Copy link: the page shown again rereads the settings.
+    A reread that fails, or answers the same address, leaves the button where it is and focused; another address is
+    drawn, and Copy link carries it."""
+    page, server = _page(subscription_ui, 1087, 740)
+    server.running["OUROBOROS_SERVER_HOST"] = "0.0.0.0"
+    server.values["OUROBOROS_SERVER_HOST"] = "0.0.0.0"
+    level = open_settings(page, "computer")
+    _settled(page, "computer")
+    copy = level.locator("[data-copy-lan-url]")
+    copy.wait_for(state="visible")
+    assert copy.get_attribute("data-copy-lan-url") == "http://192.168.1.20:8765"
+    page.evaluate("() => { window.__copy = document.querySelector('#page-settings [data-copy-lan-url]'); window.__copy.focus(); }")
+    assert page.evaluate(_KEPT) == [True, True], "the focus prerequisite"
+
+    def reread(response):
+        return urlparse(response.url).path == "/api/settings" and response.request.method == "GET"
+
+    # (a) The page's reread fails: it keeps the document it shows, and the focused button with it.
+    page.route(lambda url: urlparse(url).path == "/api/settings" and not urlparse(url).query,
+               lambda route: route.fulfill(status=500, content_type="application/json", body='{"error": "offline"}'), times=1)
+    with page.expect_response(lambda response: reread(response) and response.status == 500):
+        page.evaluate(_AGAIN)
+    page.evaluate("() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done)))")
+    assert page.evaluate(_KEPT) == [True, True], "a failed reread keeps the focused Copy link"
+    # (b) The reread answers the same address: nothing it shows changes, so nothing is drawn again.
+    with page.expect_response(lambda response: reread(response) and response.status == 200):
+        page.evaluate(_AGAIN)
+    page.evaluate("() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done)))")
+    assert page.evaluate(_KEPT) == [True, True], "a reread with the same address keeps the focused Copy link"
+    # (c) Another address: the painter still paints, the link and Copy link carry it.
+    document = server.document
+    server.document = lambda: {**document(), "_meta": {**document()["_meta"], "recommended_url": "http://192.168.1.21:8765"}}
+    with page.expect_response(lambda response: reread(response) and response.status == 200):
+        page.evaluate(_AGAIN)
+    page.wait_for_function("() => document.querySelector('#page-settings [data-copy-lan-url]')?.dataset.copyLanUrl === 'http://192.168.1.21:8765'")
+    assert level.locator("[data-lan-address] a").get_attribute("href") == "http://192.168.1.21:8765"
+    page.close()
 
 
 def test_a_stored_network_password_is_shown_replaced_and_removed_like_a_stored_key(subscription_ui):

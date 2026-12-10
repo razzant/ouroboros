@@ -11,7 +11,9 @@ import { forgetProjectPreviews, forgetUnlistedProjectPreviews, previewEntryKey, 
     from '../modules/chat_preview.js';
 import { createStateSnapshotSequencer, heldProjectChatIds } from '../modules/state_snapshots.js';
 import { WS } from '../modules/ws.js';
+import { createChatReplies } from '../modules/chat_reply.js';
 import { memoryStorage, PREVIEW_SCOPE } from './chat_dom_fixture.js';
+import { installDomDouble } from './dom_double.js';
 
 // The span below is delimited by line breaks; normalize CRLF so a Windows
 // checkout (core.autocrlf) reads the same bytes the delimiters expect.
@@ -742,6 +744,32 @@ test('a reference opens what the registry answers for its id, a superseded read 
     assert.equal(h.built.length, 1);
 });
 
+// A reveal's claim and whether a later navigation superseded it, as app.js's two top-level lines stand.
+const claims = source.match(/^revealQuotedSource\.(claim|current) = .*$/gm);
+assert.equal(claims?.length, 2, 'app.js gives a reveal its claim and says whether it is current');
+
+// The last press decides: a link or quote pressed in the room still on screen
+// while a door awaits its room's registry row begins its own navigation at the press (chat_reply.js `jump`, app.js
+// `navigate.claim(true)`), so the door opens nothing and says nothing; a door pressed after a press supersedes it in turn.
+test('a press while a door awaits its room supersedes the door, and a door pressed after a press supersedes the press', async () => {
+    const h = navigationHarness({ pendingWork: false });
+    const held = [], toasts = [];
+    Object.assign(h.context, { apiClient: { projectById: () => new Promise((resolve) => held.push(resolve)) },
+        showToast: (text) => toasts.push(text) });
+    vm.runInContext(`${lift('revealQuotedSource')}${claims.join('\n')}`, h.context);
+    const { claim, current } = h.context.revealQuotedSource;
+    const door = h.api.openAs({ id: 'p1', name: 'P' }, { openOnly: true });
+    const press = claim(true);  // a row link pressed in the room still on screen
+    held.shift()({ projects: [h.project] });
+    assert.equal(await door, undefined);
+    assert.deepEqual([h.built.length, h.context.navState.activeProjectId, toasts, current(press)], [0, null, [], true]);
+    const again = h.api.openAs({ id: 'p1', name: 'P' }, { openOnly: true });
+    assert.equal(current(press), false, 'the link\'s read lands nowhere now (chat_reply.js `reveal`)');
+    held.shift()({ projects: [h.project] });
+    await again;
+    assert.equal(h.built.length, 1, 'the door, now the last press, opens its room');
+});
+
 // Leaving a Project for Main is a return to Main (app.js `enterMain`, chat.js `resume`, which keeps a place left in
 // older history; this Main was left following its newest message). Covered (a phone, a finger's docked column) Main
 // comes back from away; docked beside the room it stayed live. Either way what came meanwhile is offered its read and
@@ -908,3 +936,146 @@ test('the acknowledgement owner refuses a paint from a room that is no longer th
     await h.open();
     assert.deepEqual(h.acked, [], 'a retired room\'s late read never acknowledges its replacement\'s revision');
 });
+
+// A Main completion copy's door (DESIGN "Project completion mirror"): app.js `landOnAnswer` against a stubbed room. The
+// answer's own saved row lands; a row the room cannot show, or a copy that names none, lands on the work it ended and
+// says so once; a later navigation drops the rest, toasts included.
+const ROW = 'row:7@2025-01-02T03:04:05+00:00#0123456789ab';
+const LAUNCH = { id: 'launch', name: 'Launch', chat_id: 7 };
+function doorRoom(answers) {
+    const calls = [], toasts = [], options = [], hosts = [], page = { room: 'launch' };
+    const inst = {
+        page,
+        // `current`: a claim of the caller's inside the room, none here; `how.continues`: the navigation's claim.
+        async revealSource(address, current, prepared, how) {
+            calls.push(['reveal', address]);
+            options.push([current, prepared, how]);
+            const answer = answers[address];
+            return typeof answer === 'function' ? answer(how.continues) : answer;
+        },
+        resume: () => calls.push('resume'),
+    };
+    const context = vm.createContext({
+        projectNavigationGeneration: 1, projectReveals: new Map(),
+        cancelProjectPaint: () => calls.push('cancel paint'),
+        showToast: (text, _tone, how) => { toasts.push(text); hosts.push(how?.host); },
+        fmt: (key, params) => key.replace(/\{(\w+)\}/g, (_all, name) => params[name]),
+        projectUnread: () => 0,
+        acknowledgeProjectAfterPaint: async () => calls.push('ack'),
+    });
+    vm.runInContext(`${lift('landOnAnswer')}\nglobalThis.land = landOnAnswer;`, context);
+    const claim = { navigation: 1, layer: null };  // its door's (app.js openProjectPanel)
+    const land = (answer) => context.land(LAUNCH, inst, answer, 1, claim, {});
+    return { context, calls, toasts, options, hosts, page, land, claim };
+}
+
+test('a reveal that follows a moved row on continues the door\'s jump; what is said stands in that room', async () => {
+    const r = doorRoom({ [ROW]: { state: 'absent' }, 'task:t1': { state: 'found' } });
+    await r.land({ address: ROW, task_id: 't1', shown: true });
+    assert.deepEqual(r.options.map(([current, prepared, how]) => [current, prepared, how?.continues === r.claim]),
+        [[undefined, null, true], [undefined, null, true]], 'the navigation rides its claim alone: one Back returns where it was pressed');
+    assert.deepEqual(r.hosts, [r.page], 'above the room\'s composer, clear of where the landing stands');
+});
+
+test('the answer\'s own row lands like an exact quote, with no read of its work and nothing said', async () => {
+    const { calls, toasts, land } = doorRoom({ [ROW]: { state: 'found' } });
+    assert.deepEqual(await land({ address: ROW, task_id: 't1', shown: true }), { state: 'found' });
+    assert.deepEqual(calls, ['cancel paint', ['reveal', ROW]]);
+    assert.deepEqual(toasts, []);
+});
+
+test('a row the room cannot show, or none named, lands on the work and says which, where the copy shows the answer', async () => {
+    const work = { state: 'found' };
+    let r = doorRoom({ [ROW]: { state: 'absent' }, 'task:t1': work });
+    assert.equal(await r.land({ address: ROW, task_id: 't1', shown: true }), work);
+    assert.deepEqual(r.calls, ['cancel paint', ['reveal', ROW], ['reveal', 'task:t1']]);
+    assert.deepEqual(r.toasts, ['Could not show this answer in “Launch”. Showing its work.']);
+
+    r = doorRoom({ 'task:t1': work });
+    assert.equal(await r.land({ address: '', task_id: 't1', shown: true }), work);
+    assert.deepEqual(r.toasts, ['This answer’s exact place in “Launch” is not known. Showing its work.']);
+
+    // Neither lands: said once, and the room opens as it would.
+    r = doorRoom({ [ROW]: { state: 'unknown' }, 'task:t1': { state: 'absent' } });
+    assert.deepEqual(await r.land({ address: ROW, task_id: 't1', shown: true }), { state: 'absent' });
+    assert.deepEqual(r.calls, ['cancel paint', ['reveal', ROW], ['reveal', 'task:t1'], 'resume', 'ack']);
+    assert.deepEqual(r.toasts, ['Could not show this answer in “Launch”.']);
+});
+
+// A System copy that does not show the answer (an ended work's notice) names only its work. Landed, nothing is said;
+// a work the room cannot show (in a room the host does not name, absent, unread, its page drawn without its card) is
+// said once in that room, which then opens as it would, or stays on the page drawn.
+test('a door that names only its work is quiet when it lands and says once that the work could not be shown', async () => {
+    const work = { state: 'found' };
+    let r = doorRoom({ 'task:t1': work });
+    assert.equal(await r.land({ address: '', task_id: 't1', shown: false }), work);
+    assert.deepEqual([r.calls, r.toasts], [['cancel paint', ['reveal', 'task:t1']], []]);
+    for (const missed of [{ state: 'moved', task_id: 't1' }, { state: 'absent' }, { state: 'unknown' }, { state: 'unavailable', left: true }]) {
+        r = doorRoom({ 'task:t1': missed });
+        assert.equal(await r.land({ address: '', task_id: 't1', shown: false }), missed);
+        assert.deepEqual([r.toasts, r.hosts], [['Could not show this work in “Launch”.'], [r.page]], missed.state);
+        assert.deepEqual(r.calls.slice(2), missed.left ? [] : ['resume', 'ack'], missed.state);
+    }
+});
+
+test('a later navigation drops the rest of the landing: no work read, no toast, no plain landing', async () => {
+    let r;
+    // The room's reveal drops its landing once another navigation superseded the door's claim (chat_reply.js `reveal`
+    // asks app.js `navigate.current`): a press in the sidebar while it reads is one.
+    r = doorRoom({ [ROW]: (claim) => {
+        assert.equal(claim.navigation, r.context.projectNavigationGeneration, 'current while the door\'s navigation is');
+        r.context.projectNavigationGeneration += 1;
+        return null;
+    } });
+    assert.equal(await r.land({ address: ROW, task_id: 't1', shown: true }), null);
+    assert.deepEqual([r.calls, r.toasts], [['cancel paint', ['reveal', ROW]], []]);
+    // A row that moved is followed into its room by a navigation that takes the door's claim over: still its own there.
+    r = doorRoom({ [ROW]: (claim) => {
+        claim.navigation = r.context.projectNavigationGeneration += 1;
+        return { state: 'found' };
+    } });
+    assert.deepEqual(await r.land({ address: ROW, task_id: 't1', shown: true }), { state: 'found' });
+    assert.deepEqual([r.calls, r.toasts], [['cancel paint', ['reveal', ROW]], []]);
+    // Superseded after its answer: the miss is not told and the work is not read.
+    r = doorRoom({ [ROW]: () => { r.context.projectNavigationGeneration += 1; return { state: 'absent' }; } });
+    assert.deepEqual(await r.land({ address: ROW, task_id: 't1', shown: true }), { state: 'absent' });
+    assert.deepEqual([r.calls, r.toasts], [['cancel paint', ['reveal', ROW]], []]);
+    assert.equal(r.context.projectReveals.size, 0, 'its reveal claim is released');
+});
+
+// What app.js hands a room's reveal is its navigation's claim, never a claim on the room's reading (chat_reply.js
+// `reveal`, the real one here over a held read): superseded by a later navigation while the room reads, a landing lands
+// nowhere and says nothing, and a reader who was following the newest message goes on following it.
+for (const [what, begin] of [
+    ['a door', (app, room) => app.landOnAnswer(LAUNCH, room, { address: ROW, task_id: 't1', shown: true }, 1, { navigation: 1, layer: null }, {})],
+    ['a jump landing in its new room', (app, room) => app.landInProject(LAUNCH, room, { sourceReveal: { address: ROW, page: {}, locate: null }, navigation: 1 })],
+    ['a jump landing in Main', (app, room) => {
+        app.mainChat = { drawsSource: () => false, revealSource: room.revealSource };
+        return app.revealQuotedSource(ROW, 1, () => true);
+    }],
+]) {
+    test(`${what} superseded while its room reads leaves a following reader the live edge`, async (t) => {
+        const env = installDomDouble();
+        t.after(() => env.restore());
+        const feed = env.el('div'), input = env.el('textarea'), said = [];
+        env.doc.body.append(feed, input);
+        const app = vm.createContext({ projectNavigationGeneration: 1, projectReveals: new Map(), cancelProjectPaint() {},
+            showToast: (text) => said.push(text), fmt: (key) => key, projectUnread: () => 0, acknowledgeProjectAfterPaint: async () => {},
+            pageNavigation: { capture: () => ({}) }, showPage: async () => true,
+            apiClient: { chatHistory: async () => ({ anchor: { state: 'found', row_address: ROW, chat_id: 1 } }) } });
+        vm.runInContext(`${['landOnAnswer', 'landInProject', 'revealQuotedSource'].map(lift).join('\n')}${claims.join('\n')}
+            Object.assign(globalThis, { landOnAnswer, landInProject, revealQuotedSource });`, app);
+        const position = { cancel() {}, scroll() { this.scrolls += 1; }, remember() {}, stick: true, scrolls: 0 };
+        let release = null;
+        const replies = createChatReplies({ feed, input, reading: () => position, navigate: app.revealQuotedSource,
+            history: () => ({ exact: () => null, reference: () => new Promise((resolve) => { release = resolve; }) }) });
+        t.after(() => replies.destroy());
+        const landing = begin(app, { page: {}, revealSource: replies.reveal });
+        await flush();
+        assert.equal(position.stick, false, 'the landing holds the view while its row is read');
+        app.projectNavigationGeneration += 1;  // another navigation: a quote pressed beside the room, a door that opened nothing
+        release({ state: 'absent' });
+        assert.equal(await landing, null, 'its landing is dropped');
+        assert.deepEqual([position.stick, position.scrolls, said, env.doc.body.querySelectorAll('.toast').length], [true, 0, [], 0]);
+    });
+}

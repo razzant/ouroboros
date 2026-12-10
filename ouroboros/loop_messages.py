@@ -5,7 +5,7 @@ Extracted from loop.py (v7 L-B split); loop.py re-exports every name."""
 
 from __future__ import annotations
 
-from ouroboros.context_budget import HOST_CONTEXT_KIND_KEY, HOST_TEXT_SHA_KEY, bound_host_row
+from ouroboros.context_budget import HOST_CONTEXT_KIND_KEY, HOST_TEXT_SHA_KEY, QUOTE_HANDLES_KIND, bound_host_row
 from ouroboros.context_view_facts import CONTEXT_FACTS_NAME, FRESH_FACTS_KEY, size_refusal
 from ouroboros.config import runtime_setting
 
@@ -23,11 +23,12 @@ from typing import Any, Dict, List, Optional, Tuple
 from ouroboros.llm import LLMClient
 from ouroboros.observability import timed_phase
 from ouroboros.context_timing import timed_section
-from ouroboros.loop_llm_call import _emit_live_log
+from ouroboros.llm_observability import emit_main_live_log
 from ouroboros.utils import sanitize_tool_result_for_log
 
 
 log = logging.getLogger("ouroboros.loop")
+_BINDING = (HOST_CONTEXT_KIND_KEY, HOST_TEXT_SHA_KEY)  # a host row's type and its text's binding
 
 # Closed set of typed source-acknowledgement refusals (never model prose).
 ACK_OWNER_INPUT_UNREAD = "owner_input_unread"
@@ -89,7 +90,7 @@ def _emit_checkpoint_event(
         except Exception:
             log.debug("Checkpoint row of %s not written; the live frame still goes out", task_id, exc_info=True)
     if event_queue is not None:
-        _emit_live_log(event_queue, payload)
+        emit_main_live_log(event_queue, payload, now=utc_now_iso)
 
 
 def _extract_plain_text_from_content(content: Any) -> str:
@@ -100,10 +101,11 @@ def _extract_plain_text_from_content(content: Any) -> str:
 
 
 def _append_or_merge_user_message(
-    messages: List[Dict[str, Any]], text: str, *, slot: Any = None, kind: str = "",
+    messages: List[Dict[str, Any]], text: str, *, slot: Any = None, kind: str = "", bound: str = "",
 ) -> None:
-    """Append a user message, merging only when its tail is known unsent (``kind``: typed, never merged)."""
-    _append_or_merge_user_content(messages, text, slot=slot, kind=kind)
+    """Append a user message, merging only when its tail is known unsent (``kind``: typed, never merged; ``bound``:
+    host state that merges as untyped text does and otherwise stands as its typed row, bound to its text)."""
+    _append_or_merge_user_content(messages, text, slot=slot, kind=kind, bound=bound)
 
 
 def transcript_growth_signature(messages: List[Dict[str, Any]]) -> Tuple[int, int]:
@@ -122,6 +124,7 @@ def _evict_stale_image_blocks(messages, *, incoming=0, owner_mode="max"):
 
 def _append_or_merge_user_content(
     messages: List[Dict[str, Any]], content: Any, *, slot: Any = None, kind: str = "", stamp: Any = None,
+    bound: str = "",
 ) -> None:
     """Append user content without flattening multipart blocks.
 
@@ -130,8 +133,15 @@ def _append_or_merge_user_content(
     proves the tail absent; an unknown or sent tail stays intact. ``kind`` types
     the row at delivery (``context_budget.OWNER_WORDS_KIND``): a typed row is its
     own row, and nothing merges into a typed tail, so provenance never has to be
-    recovered from text. ``stamp`` (else ``slot``) receives the eviction's origin.
+    recovered from text. ``stamp`` (else ``slot``) receives the eviction's origin. ``bound``: a host row whose
+    merge is decided as for untyped content; a row of its own is typed and bound to its text (``bound_host_row``),
+    and later text merges into it as into an untyped tail, which it then is again.
     """
+    from ouroboros.context_compaction import _capsule_metadata
+
+    tail = messages[-1] if messages and not _capsule_metadata(messages[-1])[0] else {}  # a capsule is one block
+    plain = set(tail) <= {"role", "content"} or (  # the one bound kind that merges (``loop_round_limits``)
+        tail.get(HOST_CONTEXT_KIND_KEY) == QUOTE_HANDLES_KIND and set(tail) <= {"role", "content", *_BINDING})
     from ouroboros.transcript_prefix import sanction_rewrite, unsent_in_previous_send
 
     if isinstance(content, list) and any(
@@ -139,11 +149,10 @@ def _append_or_merge_user_content(
         owner_mode = getattr(getattr(stamp or slot, "context_fit_plan", None), "preferred_mode", "max")
         if _evict_stale_image_blocks([*messages, {"content": content}], owner_mode=owner_mode) and (stamp or slot) is not None:
             sanction_rewrite(stamp or slot, "image_eviction")
-    if kind or not (messages and messages[-1].get("role") == "user"
-                    and unsent_in_previous_send(slot, messages[-1])
-                    and set(messages[-1]) <= {"role", "content"}):
-        # Typed words, unknown or sent content and any typed tail stay intact (slot-less producers too).
-        messages.append({"role": "user", **({HOST_CONTEXT_KIND_KEY: kind} if kind else {}), "content": content})
+    if kind or not (messages and tail.get("role") == "user" and unsent_in_previous_send(slot, tail) and plain):
+        # Typed words, unknown or sent content, any typed tail and a capsule stay intact (slot-less producers too).
+        messages.append(bound_host_row(bound, content) if bound and isinstance(content, str) else
+                        {"role": "user", **({HOST_CONTEXT_KIND_KEY: kind} if kind else {}), "content": content})
         return
     prior = messages[-1].get("content")
     if isinstance(prior, list):
@@ -157,7 +166,7 @@ def _append_or_merge_user_content(
     from ouroboros.context_assembly_trace import move_contributions
 
     prior_row = messages[-1]
-    messages[-1] = {**prior_row, "content": merged}
+    messages[-1] = {**{key: value for key, value in prior_row.items() if key not in _BINDING}, "content": merged}
     move_contributions(slot, prior_row, messages[-1])
 
 
@@ -407,9 +416,9 @@ def _initialize_owner_directives(ctx: Any, messages: List[Dict[str, Any]]) -> No
                                       reply_to=answered_card_reply(answered, late["task_id"]), attachments=answered.get("attachments"))
         return
     author = metadata.get("objective_author")
-    # A task-drafted objective, or the host's Continue work order (its facts are
-    # the host's; the owner's exact words ride ``owner_corpus``).
-    if isinstance(author, dict) and author.get("kind") in {"task", "continuation"}:
+    # A task/Continue order or a scheduler's frozen corpus, not the supplier's objective, seeds owner input.
+    if ((isinstance(author, dict) and author.get("kind") in {"task", "continuation"})
+            or (metadata.get("schedule_id") and metadata.get("owner_corpus"))):
         from ouroboros.safety_evidence import trusted_mail_kind
         from ouroboros.delegated_owner_projection import continuation_line, with_cited_events
         records = (metadata.get("budget_drive_root") or getattr(ctx, "budget_drive_root", None)
@@ -435,7 +444,7 @@ def _initialize_owner_directives(ctx: Any, messages: List[Dict[str, Any]]) -> No
                     attachments=row.get("attachments"),
                 )
         schedule_text()
-        return  # The task-drafted objective is never an owner directive.
+        return  # A drafted or scheduled objective is not an owner directive.
     focus, presence = metadata.get("focus") or {}, metadata.get("presence") or {}
     event = presence.get("event") or {}
     from ouroboros.presence_context import focus_owner_now
@@ -502,6 +511,16 @@ def _owner_rows(ctx: Any) -> List[Dict[str, Any]]:
 def owner_input_revision(ctx: Any) -> int:
     """How many of the owner's own rows were delivered to this run (``_owner_rows``)."""
     return len(_owner_rows(ctx))
+
+
+def owner_reply_scope(ctx: Any, *, prefix_size: int | None = None) -> dict | None:
+    """Bind a frozen reply to this exact addressed prefix, not to an ordinal from another run."""
+    rows = _owner_rows(ctx)
+    size = len(rows) if prefix_size is None else prefix_size
+    if type(size) is not int or not 0 <= size <= len(rows):
+        return None
+    body = json.dumps(rows[:size], ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str)
+    return {"size": size, "sha256": hashlib.sha256(body.encode("utf-8")).hexdigest()}
 
 
 OWNER_REPLY_OWED_REFUSAL = "owner_reply_owed: your human wrote after your last live message; answer before finishing silently"
@@ -584,6 +603,7 @@ def _acceptance_observation_state(ctx: Any) -> Dict[str, Any]:
             unknown = queue_inspection_unknown(ctx, exc)
     facts = {
         "owner_source_sha256": owner_source_sha256(ctx),
+        "owner_row_count": len(getattr(ctx, "_owner_directives", None) or ()),  # private: distinguish dialogue from a fence change
         "owner_generation": int(getattr(agent, "_owner_message_generation", 0) or 0) if agent else None,
         "fence_token": token,
         "queue_generation": int(state.get("owner_message_generation") or 0) if isinstance(state, dict) and state else None,
@@ -614,20 +634,43 @@ def owner_authority_kinds(entries: List[Dict[str, Any]]) -> List[str]:
     return kinds
 
 
-def _pending_owner_input_kinds(ctx: Any, *, ids: bool = False) -> List[str]:
-    """Unread owner-authority input a source acknowledgement must not hide (``ids``: the entries' ids instead of their
-    kinds): a peek over a COPY of the seen-set (the round top performs the real drain)."""
+def _pending_owner_input(ctx: Any) -> Tuple[List[str], List[Dict[str, Any]]]:
+    """Unread owner-authority input as ``(direct kinds, entries)``, one peek over a COPY of the seen-set.
+
+    The entries are exactly the ones ``owner_authority_kinds`` counts (the round top performs the real drain),
+    so a caller can ask what they carry without a second read of the mailbox.
+    """
     from ouroboros.owner_mailbox import drain_owner_entries
 
     incoming = getattr(ctx, "_acceptance_observation_incoming", None)
-    kinds = ["direct_incoming"] if incoming is not None and not incoming.empty() else []
+    direct = ["direct_incoming"] if incoming is not None and not incoming.empty() else []
     drive_root, task_id = getattr(ctx, "drive_root", None), str(getattr(ctx, "task_id", "") or "")
     if drive_root is None or not task_id:
-        return kinds
-    entries = drain_owner_entries(pathlib.Path(drive_root), task_id, set(getattr(ctx, "_loop_mailbox_seen_ids", None) or ()),
-                                  getattr(ctx, "task_attempt", None) or 1)
-    return kinds + ([str(entry.get("msg_id") or "") for entry in entries if owner_authority_kinds([entry])] if ids
-                    else owner_authority_kinds(entries))
+        return direct, []
+    entries = [entry for entry in drain_owner_entries(
+        pathlib.Path(drive_root), task_id, set(getattr(ctx, "_loop_mailbox_seen_ids", None) or ()),
+        getattr(ctx, "task_attempt", None) or 1) if owner_authority_kinds([entry])]
+    return direct, entries
+
+
+def _pending_owner_input_kinds(ctx: Any, *, ids: bool = False) -> List[str]:
+    """Unread owner-authority input a source acknowledgement must not hide (``ids``: the entries' ids instead of their
+    kinds): a peek over a COPY of the seen-set (the round top performs the real drain)."""
+    direct, entries = _pending_owner_input(ctx)
+    return direct + ([str(entry.get("msg_id") or "") for entry in entries] if ids
+                     else owner_authority_kinds(entries))
+
+
+def _pending_quiz_comment(entry: Dict[str, Any]) -> bool:
+    """A typed comment in an answered quiz; neither the asking task's label nor a secret-form outcome."""
+    from ouroboros.owner_mailbox import KIND_QUIZ_ANSWER
+    from ouroboros.owner_quiz import secret_outcome_block
+
+    if entry.get("kind") != KIND_QUIZ_ANSWER or secret_outcome_block(entry) is not None:
+        return False
+    delivery = entry.get("quiz_delivery")
+    block = delivery.get("answer_snapshot") if isinstance(delivery, dict) else None
+    return isinstance(block, dict) and isinstance(block.get("comment"), str) and bool(block["comment"].strip())
 
 
 def capture_acceptance_observation(
@@ -697,6 +740,7 @@ def _record_acceptance_source_ack(ctx: Any, ack: AcceptanceAck, *, observed: Any
         "error_type": str(marks[0].get("error_type") or "") if marks else "",
         "observed": _observation_facts(observed), "current": _observation_facts(current),
         "pending_kinds": list(ack.facts.get("pending_kinds") or []),
+        "pending_quiz_comment": bool(ack.facts.get("pending_quiz_comment")),
     }
     try:
         append_jsonl(task_pacing.acceptance_timing_events_path(ctx), row)
@@ -724,10 +768,13 @@ def acknowledge_acceptance_observation(ctx: Any, source_sha256: str) -> Acceptan
     if observed.get("owner_source_sha256") != source_sha256:
         ack = refuse(ACK_SOURCE_NOT_OBSERVED, latest_observed_sha256=str(observed.get("owner_source_sha256") or ""))
         return _record_acceptance_source_ack(ctx, ack, observed=observed, current=None)
-    pending = _pending_owner_input_kinds(ctx)
-    if pending:
+    direct, pending_entries = _pending_owner_input(ctx)
+    if direct or pending_entries:
+        pending = direct + owner_authority_kinds(pending_entries)
         return _record_acceptance_source_ack(
-            ctx, refuse(ACK_OWNER_INPUT_UNREAD, pending_kinds=pending), observed=observed, current=None)
+            ctx, refuse(ACK_OWNER_INPUT_UNREAD, pending_kinds=pending,
+                        pending_quiz_comment=any(map(_pending_quiz_comment, pending_entries))),
+            observed=observed, current=None)
     current = _acceptance_observation_state(ctx)
     facts["current"] = _observation_facts(current)
     unknown = ACK_QUEUE_STATE_UNKNOWN if any(
@@ -764,6 +811,8 @@ def acceptance_observation_prompt(ctx: Any, observation: Dict[str, Any]) -> str:
     # break prompt caches that reuse only a byte-prefix of the previous request
     # (issue #906).
     facts = {key: value for key, value in observation.items() if key in OBSERVATION_FACTS}
+    offer = getattr(ctx, "_completion_offered", None) or {}
+    draft_hash = offer.get("answer_sha256")
     return (
         "[ACCEPTANCE_SUBJECT_OBSERVATION]\n"
         + json.dumps(facts, ensure_ascii=False, sort_keys=True)
@@ -776,6 +825,10 @@ def acceptance_observation_prompt(ctx: Any, observation: Dict[str, Any]) -> str:
         "While a review is running, answer status questions through send_user_message "
         "and keep the retained deliverable; a short progress reply is not its replacement. "
         "This observation supersedes an earlier source selector, not the owner's words."
+        + (f" Read the new input before choosing the unselected draft answer_sha256={draft_hash}. "
+           "To keep it, use that hash and set acceptance_subject.owner_source_sha256 to the owner_source_sha256 "
+           "shown above, even if the same hash is also shown as retained. Or give a complete revised answer."
+           if draft_hash else "")
     )
 
 
@@ -786,7 +839,8 @@ def prepare_acceptance_observation(ctx: Any, trace: dict, incoming: Any, message
     from ouroboros.delivery_facts import noted
 
     observed = capture_acceptance_observation(ctx, trace, incoming)
-    if not getattr(ctx, "_delivery_control_required", False) and not noted(getattr(ctx, "_delivery_candidate", None)):
+    if not (getattr(ctx, "_delivery_control_required", False) or getattr(ctx, "_completion_offered", None)
+            or noted(getattr(ctx, "_delivery_candidate", None))):
         return
     note = acceptance_observation_prompt(ctx, observed)
     if not note:
@@ -830,6 +884,70 @@ def _visible_round_text(content: Any, *, strip: bool = True) -> str:
                           and str(b.get("type") or "") not in ("thinking", "reasoning", "redacted_thinking")
                           and b.get("thought") is not True)
     return (content.strip() if strip else content) if isinstance(content, str) else ""
+
+
+def shown_round(author: Any, content: Any, msg: Dict[str, Any], *, replay: bool = False) -> Tuple[Any, Dict[str, Any]]:
+    """``(content, msg)`` for ``_emit_round_progress`` at a model round's first showing: its visible words with a
+    rejected Mermaid diagram repaired once, keyed by the call that wrote them (``mermaid_repair``; ``replay`` only
+    reads its row). ``msg`` and the transcript keep the words as written; a later showing passes them unchanged."""
+    from ouroboros.llm_messages import DISPLAY_KEY
+    from ouroboros.mermaid_repair import delivered_text
+
+    display = msg.get(DISPLAY_KEY)
+    visible = _visible_round_text((display.get("text") or "") if isinstance(display, dict) else content)
+    shown = delivered_text(author, visible, field="progress", replay=replay) if visible else visible
+    return (content, msg) if shown == visible else (shown, {"content": shown})
+
+
+def _round_words(ctx: Any, content: Any, msg: Dict[str, Any], *, replay: bool = False) -> Optional[tuple]:
+    """``shown_round``'s words, or None when their repair's row or shown words can be neither read nor recorded
+    (``mermaid_repair.UNREADABLE``): a round's progress is an optional showing, so no undetermined words are shown, the
+    transcript keeps them as written and the round goes on. A first showing still meets a control that closed
+    meanwhile first (``mermaid_repair.controls_met``); money and authority refusals are never this."""
+    from ouroboros import mermaid_repair
+
+    try:
+        return shown_round(ctx, content, msg, replay=replay)
+    except mermaid_repair.UNREADABLE:
+        log.warning("A round's words are not shown: their Mermaid repair's row is unreadable", exc_info=True)
+        if not replay:
+            mermaid_repair.controls_met(ctx)
+        return None
+
+
+def show_round(limit: Any, content: Any, msg: Dict[str, Any], emit_progress, *, transport_wait: Any = None,
+               emit: Any = None, batch: Any = None) -> Optional[tuple]:
+    """Show a round's words once (``emit``, default ``_emit_round_progress``) as ``shown_round`` gives them, after the
+    caller saved its boundary, then run its ``batch`` (``loop._dispatch_tool_batch``). While a control or refusal the
+    optional repair met holds, nothing shows: the batch closes NOT STARTED, then a Pause parks (after it, or at an
+    interim round's boundary) and the rest propagate. A held or warm park's Resume, or a launch lock an interim round
+    waited for, returns here: the words show as the repair's row left them and the next round goes on. A terminal rail
+    that ends that wait returns its result for the loop, nothing shown. Words no write or read could place are not
+    shown, and the batch runs through its own checks (``_round_words``)."""
+    from ouroboros.budget_pause import BudgetPauseRequested
+    from ouroboros.loop_delivery import _merge_finalization_trace
+    from ouroboros.loop_round_limits import _handle_model_wait_control
+    from ouroboros.model_wait import ModelWaitInterrupted, pause_control_kind
+    from ouroboros.usage_accounting import BillingAuthorityUnavailable, BudgetExceeded, ControlAuthorityUnavailable
+
+    emit = emit or _emit_round_progress
+    try:
+        shown = _round_words(limit.tools._ctx, content, msg)
+    except (ModelWaitInterrupted, BudgetPauseRequested, BudgetExceeded, BillingAuthorityUnavailable,
+            ControlAuthorityUnavailable) as met:
+        if batch is not None:
+            batch(ended_by=met)  # a Pause parks after the closed batch (``post_batch``); the rest propagate
+        elif not (isinstance(met, ModelWaitInterrupted) and pause_control_kind(met)):
+            raise
+        elif ended := _handle_model_wait_control(limit, met, transport_episode=transport_wait):
+            return (*ended[:2], _merge_finalization_trace(limit.llm_trace, ended[2]))
+        if (shown := _round_words(limit.tools._ctx, content, msg, replay=True)) is not None:
+            emit(*shown, emit_progress, limit.llm_trace)
+        return
+    if shown is not None:
+        emit(*shown, emit_progress, limit.llm_trace)
+    if batch is not None:
+        batch()
 
 
 def _emit_round_progress(content: Any, msg: Dict[str, Any], emit_progress, llm_trace: Dict[str, Any]) -> None:
@@ -907,20 +1025,17 @@ def subagents_fact_line() -> str:
         return "Subagents: unknown (room settings unavailable)"
 
 
-def context_facts_line(ctx: Any, *, money: Optional[Dict[str, Any]] = None, measured: bool = True,
-                       focus_fact: str = "", subagents_fact: Optional[str] = None, now: Optional[float] = None) -> str:
-    """Round facts, no advice (owner decisions 5A, 11 Oct 1A).
-    ``_remember_main_fit`` supplies distinct window/target room, largest residents and own cost; tariffs stay cached.
-    ``money`` is the round's wallet/tree/ceiling observation, each bound named, and ``quota`` the subscription
-    census part when it changed (``subscription_census.quota_part``).
-    Time and nanny burn keep their owners/anchors; tool counts are observed results.
-    ``measured=False`` reports unmeasured input rather than stale numbers.
-    ``now`` is the row's sample instant, shared with the focus line's age; None samples the clock.
-    """
+def _build_context_facts(ctx: Any, *, money: Optional[Dict[str, Any]] = None, measured: bool = True,
+                         focus_fact: str = "", subagents_fact: Optional[str] = None,
+                         now: Optional[float] = None) -> tuple[str, Dict[str, Any]]:
+    """Build the round's ``[CONTEXT_FACTS]`` text and its structured delta state (5A)."""
+    from ouroboros.context_budget import OWNER_LOW_TARGET_TOKENS, facts_delta_baseline, over_target_cue
     from ouroboros.context_runtime_facts import round_clock_fact
     from ouroboros.context_source_view import superseded_host_fact
+    from ouroboros.event_usage import format_cumulative_token_fact
+    from ouroboros.loop_routes import priced_schemas
     from ouroboros.nanny_pacing import nanny_burn_fact
-    from ouroboros.transcript_prefix import cache_facts, reasoning_retirement_fact
+    from ouroboros.transcript_prefix import SCOPED_SANCTION_ATTR, cache_facts, reasoning_retirement_fact
 
     usage = ctx.accumulated_usage
     tool_ctx = getattr(getattr(ctx, "tools", None), "_ctx", None)
@@ -928,6 +1043,12 @@ def context_facts_line(ctx: Any, *, money: Optional[Dict[str, Any]] = None, meas
     reserve = usage.get("_context_reply_allowance_tokens")
     capacity = usage.get("_context_capacity_total_tokens") if measured else None
     target = usage.get("_context_target_total_tokens") if measured else None
+    target_input = usage.get("_context_target_input_tokens") if measured else None
+    if target_input is None and target is not None:
+        profile = str(usage.get("_context_profile") or "")
+        if profile == "owner_low" or (not profile and ctx.active_context_mode == "low" and int(target) == OWNER_LOW_TARGET_TOKENS):
+            floor_hint = int(usage.get("_context_response_reserve_tokens") or reserve or 0)
+            target_input = min(int(target), max(0, int(capacity) - floor_hint)) if capacity is not None else int(target)
     # The task's own anchor outranks comparable same-model witnesses; its largest accepted input floors W.
     anchor, anchor_round = usage.get("_context_anchor_input_tokens"), usage.get("_context_anchor_round")
     accepted = usage.get("_context_accepted_input_tokens") if measured else None
@@ -935,16 +1056,37 @@ def context_facts_line(ctx: Any, *, money: Optional[Dict[str, Any]] = None, meas
     refused = refused_input(usage, getattr(ctx, "context_fit_plan", None)) if measured else None
     from ouroboros.lead_fact import model_fact_words
     from ouroboros.context_view_facts import largest_parts, largest_parts_text, memory_facts, mode_words, window_fact
-    mode = mode_words(getattr(ctx, "context_fit_plan", None), ctx.active_context_mode)  # Low for the window, by name
-    parts = [_round_fact(ctx, tool_ctx), f"mode {mode}", model_fact_words(tool_ctx, ctx.active_model)]
+    carried, over_active, cue_shown = facts_delta_baseline(ctx.messages)
+    scoped_rebuild = bool(getattr(tool_ctx, SCOPED_SANCTION_ATTR, None) or getattr(ctx, SCOPED_SANCTION_ATTR, None))
+    if scoped_rebuild or (usage.get("_context_anchor_rewritten") and anchor_round is not None
+                          and int(anchor_round) == int(ctx.round_idx) - 1):
+        carried, over_active, cue_shown = {}, False, ""
+    mode_seg = f"mode {mode_words(getattr(ctx, 'context_fit_plan', None), ctx.active_context_mode)}"
+    model_seg = model_fact_words(tool_ctx, ctx.active_model)
+    delta_state: Dict[str, Any] = {}
+    parts = [_round_fact(ctx, tool_ctx)]
+    for key, seg in (("mode", mode_seg), ("model", model_seg)):
+        if carried.get(key) != seg:
+            parts.append(seg)
+            delta_state[key] = seg
     notes = [note for note in (f"largest accepted input {int(accepted):,}" if accepted else "",
                                f"refused at ~{int(refused):,}" if refused else "") if note]
     largest = f" ({'; '.join(notes)})" if notes else ""
     source = window_fact(getattr(ctx, "context_fit_plan", None), usage.get("_context_response_reserve_tokens")) if measured else ""
-    parts.append((source or ("window unknown" if capacity is None else f"window {int(capacity):,}")) + largest)
+    window_seg = (source or ("window unknown" if capacity is None else f"window {int(capacity):,}")) + largest
+    if carried.get("window") != window_seg:
+        parts.append(window_seg)
+        delta_state["window"] = window_seg
     parts.extend(filter(None, [memory_facts(getattr(ctx, "context_fit_plan", None), ctx.active_context_mode, ctx.messages)]))
-    if target is not None:
-        parts.append(f"target {int(target):,}")
+    effective_target = target_input if target_input is not None else target
+    capped = False
+    if effective_target is not None:
+        capped = target_input is not None and target is not None and int(target_input) < int(target)
+        target_seg = (f"target {int(effective_target):,} (Low {int(target):,} capped by window)"
+                      if capped else f"target {int(effective_target):,}")
+        if carried.get("target") != target_seg:
+            parts.append(target_seg)
+            delta_state["target"] = target_seg
     if estimate is None:
         parts.append("input unmeasured")
     else:
@@ -963,10 +1105,32 @@ def context_facts_line(ctx: Any, *, money: Optional[Dict[str, Any]] = None, meas
                      if capacity is not None and refused is None else
                      "free unknown (acceptance established no reply room)")
         book = int(usage.get("_context_required_book_tokens") or 0)
-        if target is not None:  # a directly required handbook stands beside the target, never inside it
-            excess = int(estimate) + floor - int(target) - book
-            parts.append((f"over target {excess:,}" if excess > 0 else f"target room {-excess:,}")
-                         + (f" (reply floor {floor:,})" if floor != int(reserve or 0) else ""))
+        if effective_target is not None:  # a directly required handbook stands beside the target, never inside it
+            input_only = target_input is not None
+            excess = (int(estimate) - int(effective_target) - book) if input_only else (
+                int(estimate) + floor - int(effective_target) - book)
+            if excess > 0:
+                raw_schemas = getattr(ctx, "tool_schemas", None)
+                sent_schemas = priced_schemas(ctx) if raw_schemas is not None else None
+                if sent_schemas is not None:
+                    compact_callable = any(isinstance(s, dict) and (s.get("function") or {}).get("name") == "compact_context" for s in sent_schemas)
+                elif raw_schemas is not None:
+                    compact_callable = False  # route explicitly withheld tool catalog (e.g. tool-less Ollama)
+                else:
+                    tools_obj = getattr(ctx, "tools", None)
+                    compact_callable = "compact_context" in (tools_obj.available_tools() if tools_obj is not None and hasattr(tools_obj, "available_tools") else ())
+                cue = over_target_cue(input_only=input_only, compact_callable=compact_callable, window_capped=capped)
+                emit_cue = bool(cue and (not over_active or cue_shown != cue))
+                cue_suffix = f" ({cue})" if emit_cue else ""
+                floor_suffix = f" (reply floor {floor:,})" if (not input_only and floor != int(reserve or 0)) else ""
+                parts.append(f"over target {excess:,}{cue_suffix}{floor_suffix}")
+                delta_state["over_target_active"] = True
+                if emit_cue:
+                    delta_state["over_target_cue_shown"] = cue
+            else:
+                floor_suffix = f" (reply floor {floor:,})" if (not input_only and floor != int(reserve or 0)) else ""
+                parts.append(f"target room {-excess:,}{floor_suffix}")
+                delta_state["over_target_active"] = False
     parts.append("largest by kind " + largest_parts_text(largest_parts(ctx, measured=measured)))
     from ouroboros.context_compaction import _capsule_metadata
     # The mind's own folds stay countable to it (17.10.2026: after 42 folds it told the owner it never folded).
@@ -975,11 +1139,41 @@ def context_facts_line(ctx: Any, *, money: Optional[Dict[str, Any]] = None, meas
     cost = usage.get("cost")
     parts.append((f"own recorded cost ${float(cost):.2f}" + (" (total not final)" if usage.get("cost_final") is False else ""))
                  if cost is not None else "own cost unknown")
+    parts.extend(filter(None, [format_cumulative_token_fact(usage)]))  # beside the cost, unknown counters left out
     facts = dict(money or {})
     parts.extend(_money_facts(facts))
     parts.extend([f"quota {facts['quota']}"] if facts.get("quota") is not None else [])  # never a standing "unknown"
-    parts.extend(filter(None, [cached_tariff_text(ctx.active_model, getattr(ctx.context_fit_plan, "provider", ""),
-                                                  usage.get("_context_prompt_estimate"), unknown="")]))  # a quote, never a standing "unknown"
+    parts.extend([facts["main_room"]] if facts.get("main_room") is not None else [])
+    _prev_cache = usage.get("_last_round_cache_usage") or {}
+    _prev_up = str(_prev_cache.get("served_upstream") or "") if _prev_cache.get("model") == ctx.active_model else ""
+    _prov = getattr(ctx.context_fit_plan, "provider", "")
+    _eff_routing = None
+    if _prov == "openrouter" and ctx.active_model:
+        try:
+            from ouroboros.config import get_runtime_mode
+            from ouroboros.consciousness_authority import effective_runtime_mode
+            from ouroboros.llm_routing import openrouter_chat_routing, resolve_target
+            from ouroboros.serving_preferences import work_route_state
+
+            _t = resolve_target(ctx.active_model)
+            if tool_ctx is not None and (_work := work_route_state(tool_ctx).choice(ctx.active_model)) is not None:
+                _t["work_route_options"] = _work.options
+                _t["work_route_options_by"] = _work.by
+            if tool_ctx is not None:
+                _t["effective_runtime_mode"] = effective_runtime_mode(get_runtime_mode(), getattr(tool_ctx, "task_metadata", None) or {})
+            _droot = getattr(tool_ctx, "budget_drive_root", None) or getattr(tool_ctx, "drive_root", None) if tool_ctx is not None else None
+            _eff_routing = openrouter_chat_routing(_t, [], drive_root=_droot)
+        except Exception:
+            _eff_routing = None
+    tariff_seg = cached_tariff_text(ctx.active_model, _prov, usage.get("_context_prompt_estimate"),
+                                    unknown="", served_provider=_prev_up, routing=_eff_routing)
+    prev_tariff = carried.get("tariff")
+    if tariff_seg and prev_tariff != tariff_seg:
+        parts.append(tariff_seg)
+        delta_state["tariff"] = tariff_seg
+    elif not tariff_seg and prev_tariff and prev_tariff != "tariff unavailable":
+        parts.append("tariff unavailable")
+        delta_state["tariff"] = "tariff unavailable"
     if tool_ctx is not None:
         try:  # a facts row never takes the round down: an unreadable clock is said, not raised
             parts.append(round_clock_fact(tool_ctx, now))
@@ -993,7 +1187,21 @@ def context_facts_line(ctx: Any, *, money: Optional[Dict[str, Any]] = None, meas
     parts.append(_tool_results_fact(usage))
     parts.extend(filter(None, [focus_fact, reasoning_retirement_fact(usage, ctx.round_idx), superseded_host_fact(ctx.messages)]))
     mode_fact = subagents_fact_line() if subagents_fact is None else subagents_fact
-    return f"{CONTEXT_FACTS_HEADER} " + " | ".join(parts) + ("\n" + mode_fact if mode_fact else "")
+    if mode_fact and carried.get("subagents") == mode_fact:
+        mode_fact = ""
+    elif mode_fact:
+        delta_state["subagents"] = mode_fact
+    line = f"{CONTEXT_FACTS_HEADER} " + " | ".join(parts) + ("\n" + mode_fact if mode_fact else "")
+    return line, delta_state
+
+
+def context_facts_line(ctx: Any, *, money: Optional[Dict[str, Any]] = None, measured: bool = True,
+                       focus_fact: str = "", subagents_fact: Optional[str] = None, now: Optional[float] = None) -> str:
+    """Round facts, no advice (owner decisions 5A, 11 Oct 1A)."""
+    line, delta_state = _build_context_facts(ctx, money=money, measured=measured, focus_fact=focus_fact,
+                                             subagents_fact=subagents_fact, now=now)
+    ctx.accumulated_usage["_context_facts_delta_state"] = delta_state
+    return line
 
 
 def _round_fact(ctx: Any, tool_ctx: Any) -> str:
@@ -1100,16 +1308,57 @@ def _tool_results_fact(usage: Dict[str, Any]) -> str:
     return f"observed tool results {calls} ({errors} errored)"
 
 
-def cached_tariff_text(model: str, provider: str, prompt: Optional[int], *, unknown: str = "tariff unknown") -> str:
-    """Quote fresh exact-model endpoint rates when they agree; never invent one. ``unknown`` words their absence: [ROUTE FACTS] says it, the round facts pass ""."""
+def _fmt_tariff_rate(rate: float) -> str:
+    """Format per-1M USD rate preserving sub-$0.10 precision (e.g. $0.069 vs $0.070)."""
+    val = float(rate)
+    if val == 0.0:
+        return "$0.00"
+    if abs(val) < 0.10:
+        return f"${val:.3g}" if abs(val) < 0.01 else f"${val:.3f}"
+    return f"${val:.2f}"
+
+
+def cached_tariff_text(
+    model: str,
+    provider: str,
+    prompt: Optional[int],
+    *,
+    unknown: str = "tariff unknown",
+    served_provider: str = "",
+    routing: Any = None,
+) -> str:
+    """Quote fresh exact-model endpoint rates: unique served upstream match, else honest [min-max] range across admitted pool."""
     try:
+        from ouroboros.openrouter_routing import admitted_endpoints
         from ouroboros.pricing import get_pricing, pricing_at_prompt
         from ouroboros.provider_models import normalize_model_identity
 
         provider = str(provider or "")
         model = str(model or "") if provider == "openrouter" else normalize_model_identity(str(model or ""))
         catalog = get_pricing(provider=provider, model=model if provider == "openrouter" else "", allow_live_fetch=False)
-        rows = list(catalog.values()) if provider == "openrouter" else [catalog[model]] if model in catalog else []
+        if provider == "openrouter":
+            pool = admitted_endpoints(catalog, routing, model=model) if routing else catalog
+            if not pool:
+                return unknown
+            # Quote uniquely matched advertised upstream tariff when provider_name identifies one endpoint.
+            served = str(served_provider or "").strip().lower()
+            if served:
+                matched = [
+                    row for row in pool.values()
+                    if str((getattr(row, "source", {}) or {}).get("provider_name") or "").strip().lower() == served
+                ]
+                if len(matched) == 1:
+                    row = matched[0]
+                    if getattr(row, "tiers", ()) and prompt is None:
+                        return unknown and "tariff unknown (input tier unmeasured)"
+                    rates = pricing_at_prompt(row, prompt or 0)
+                    if len(rates) == 4 and rates[0] is not None and rates[3] is not None:
+                        cache = "unknown" if rates[1] is None else f"{_fmt_tariff_rate(rates[1])}/M"
+                        return (f"cached catalog tariff {_fmt_tariff_rate(rates[0])}/M in, {_fmt_tariff_rate(rates[3])}/M out, "
+                                f"cache read {cache} (advertised for {served_provider}, estimated input tier)")
+            rows = list(pool.values())
+        else:
+            rows = [catalog[model]] if model in catalog else []
         quoted = []
         for row in rows:
             if getattr(row, "tiers", ()) and prompt is None:
@@ -1118,10 +1367,24 @@ def cached_tariff_text(model: str, provider: str, prompt: Optional[int], *, unkn
             if len(rates) != 4 or rates[0] is None or rates[3] is None:
                 return unknown
             quoted.append(tuple(rates))
-        if quoted and all(row == quoted[0] for row in quoted):
+        if not quoted:
+            return unknown
+        if all(row == quoted[0] for row in quoted):
             rates = quoted[0]  # pricing SSOT already uses dollars per MILLION tokens.
-            cache = "unknown" if rates[1] is None else f"${rates[1]:.2f}/M"
-            return f"cached catalog tariff ${rates[0]:.2f}/M in, ${rates[3]:.2f}/M out, cache read {cache} (estimated input tier)"
+            cache = "unknown" if rates[1] is None else f"{_fmt_tariff_rate(rates[1])}/M"
+            return (f"cached catalog tariff {_fmt_tariff_rate(rates[0])}/M in, {_fmt_tariff_rate(rates[3])}/M out, "
+                    f"cache read {cache} (estimated input tier)")
+        in_min, in_max = min(r[0] for r in quoted), max(r[0] for r in quoted)
+        out_min, out_max = min(r[3] for r in quoted), max(r[3] for r in quoted)
+        cache_rates = [r[1] for r in quoted if r[1] is not None]
+        if len(cache_rates) == len(quoted):
+            c_min, c_max = min(cache_rates), max(cache_rates)
+            cache = f"{_fmt_tariff_rate(c_min)}/M" if c_min == c_max else f"{_fmt_tariff_rate(c_min)}-{_fmt_tariff_rate(c_max)}/M"
+        else:
+            cache = "unknown"
+        in_s = f"{_fmt_tariff_rate(in_min)}/M" if in_min == in_max else f"{_fmt_tariff_rate(in_min)}-{_fmt_tariff_rate(in_max)}/M"
+        out_s = f"{_fmt_tariff_rate(out_min)}/M" if out_min == out_max else f"{_fmt_tariff_rate(out_min)}-{_fmt_tariff_rate(out_max)}/M"
+        return f"cached catalog tariff {in_s} in, {out_s} out, cache read {cache} ({len(quoted)} endpoints)"
     except Exception:
         log.debug("cached tariff unavailable for the facts line", exc_info=True)
     return unknown
@@ -1213,6 +1476,7 @@ def append_context_facts(ctx: Any, *, money: Optional[Dict[str, Any]] = None) ->
     """
     from ouroboros.context_compaction import context_reclaim_transcript_sha256
     from ouroboros.context_view_facts import append_refused_sends
+    from ouroboros.main_room_state import main_room_due, main_room_part
     from ouroboros.subscription_census import quota_part
     from ouroboros.transcript_prefix import reasoning_retirement_fact
 
@@ -1226,17 +1490,19 @@ def append_context_facts(ctx: Any, *, money: Optional[Dict[str, Any]] = None) ->
     focus_identity, focus_fact = _own_focus_fact(sent, now)
     subagents_fact = subagents_fact_line()
     quota, quota_term = quota_part(sent)  # the census file alone, change-only against the latest part in view
+    main_room, main_room_term = main_room_part(sent)  # Main room facts, change-only for non-owner-Main roots
     source = [{k: v for k, v in m.items() if k != "cache_control"} for m in ctx.messages if m.get(HOST_CONTEXT_KIND_KEY) != CONTEXT_FACTS_NAME]
     source.append({"role": "system", "content": json.dumps(ctx.tool_schemas, ensure_ascii=False, sort_keys=True)})
     key = (ctx.round_idx, ctx.active_model, ctx.active_context_mode, ctx.active_effort,
            str(getattr(plan, "route_fp", "")), str(getattr(plan, "status", "")),
            bool(getattr(plan, "stale", False)), int(getattr(plan, "window_tokens", 0) or 0),
            context_reclaim_transcript_sha256(source), focus_identity, subagents_fact, reasoning_retirement_fact(usage, ctx.round_idx),
-           quota_term)
+           quota_term, main_room_term)
     visible = any(m.get(HOST_CONTEXT_KIND_KEY) == CONTEXT_FACTS_NAME and m.get("content") == usage.get("_context_facts_line")
                   for m in ctx.messages)
     due = quota if pending is None else quota_part(ctx)[0]  # an unsent row's part is current when nothing more is due
-    if tuple(usage.get("_context_facts_key") or ()) == key and visible and due is None:  # a due quota part is sent
+    main_due = main_room if pending is None else main_room_due(ctx, main_room_term)
+    if tuple(usage.get("_context_facts_key") or ()) == key and visible and due is None and main_due is None:  # a due part is sent
         return refused_added
     if pending is not None:  # before the measure and the superseded count this line states
         if "cache_control" in ctx.messages.pop(pending):  # a recovery sealed it: the mark goes to a row that is sent
@@ -1262,9 +1528,17 @@ def append_context_facts(ctx: Any, *, money: Optional[Dict[str, Any]] = None) ->
                  "cost_ceiling": getattr(tool_ctx, "_cost_ceiling", None)}
     if quota is not None:
         money = {**money, "quota": quota}
+    if main_room is not None:
+        money = {**money, "main_room": main_room}
+    from ouroboros.context_budget import FACTS_DELTA_KEY
+
     line = context_facts_line(ctx, money=money, measured=measured, focus_fact=focus_fact, subagents_fact=subagents_fact,
                               now=now)
-    ctx.messages.append(row := bound_host_row(CONTEXT_FACTS_NAME, line))
+    delta_state = usage.pop("_context_facts_delta_state", None)
+    ctx.messages.append(row := bound_host_row(CONTEXT_FACTS_NAME, line,
+                                              extra={FACTS_DELTA_KEY: delta_state} if isinstance(delta_state, dict) else None))
+    if (trial := getattr(ctx, "unsent_max", None)) is not None:
+        trial.rows.append(row)  # it states a Max not sent yet: one that never goes takes it along (``loop_routes.leave_max``)
     usage[FRESH_FACTS_KEY] = row[HOST_TEXT_SHA_KEY]  # new: no candidate has carried it yet
     usage["_context_facts_round"] = ctx.round_idx
     usage["_context_facts_key"] = key

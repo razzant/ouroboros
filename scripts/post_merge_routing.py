@@ -233,7 +233,7 @@ def issue_body(block: dict, *, head: str, run_url: str, author: str = "", seen: 
         opening = (f"These tests already failed on {system} at the base of the post-merge check, so no merge "
                    "of its window is blamed.")
     else:
-        opening = f"These tests fail on `ouroboros` on {system}, but the post-merge check could not find the merge that broke them."
+        opening = f"These tests were seen red on `ouroboros` on {system}; no merge is confirmed as their cause."
         if isinstance(block.get("at_base"), dict) and block["at_base"]:
             opening += (" Each row says what its own window's base showed and lists that window's candidate merges, "
                         "none confirmed: the merges that touched the files that selected the test, or all of them "

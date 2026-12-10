@@ -114,6 +114,8 @@ HTTP_ENDPOINTS: tuple[str, ...] = (
     "POST /api/update/description",
     "POST /api/update/apply",
     "GET /api/cost-breakdown",
+    "GET /api/route-observation",
+    "DELETE /api/route-preferences",
     "GET /api/storage",
     "POST /api/storage/measure",
     "POST /api/storage/measure/cancel",
@@ -292,7 +294,7 @@ HTTP_SHAPES: dict[str, Shape] = {
     "GET /api/health": Shape("200:HealthResponse"),
     "GET /api/contract": Shape("200:GatewayContractResponse"),
     "GET /api/state": Shape("200:StateResponse 500:ErrorResponse", query="bindings_since"),
-    "GET /api/consciousness": Shape("200:json 503:json", query="switch", note="?switch=on|off: SwitchPreview {to, lines, places[{place_id, label, state, people, people_capped?}] | places null when unread} read at the press; else status/detail, position/gloss, appointment_at, live_wake_held, live_wake_hold, allowance_status/open_rows/room_after, model_route, spend by cause, places_brief; RecentWakesView: recent_wakes: RecentWake[] | null, recent_wakes_coverage names the shared 50-wake/48 h cap or read failure; full Places use /api/places"),
+    "GET /api/consciousness": Shape("200:json 503:json", query="switch localized", note="?switch=on|off: SwitchPreview {to, lines, places[{place_id, label, state, people, people_capped?}] | places null when unread} read at the press; localized=1 translates ordinary preview lines; else status/detail, position/gloss, appointment_at, live_wake_held, live_wake_hold, allowance_status/open_rows/room_after, model_route, spend by cause, places_brief; RecentWakesView: recent_wakes: RecentWake[] | null, recent_wakes_coverage names the shared 50-wake/48 h cap or read failure; full Places use /api/places"),
     "GET /onboarding": Shape("200:html 303:empty", query="builtin",
                              note="selected setup or builtin wizard; builtin=1 forces builtin; interrupted Reset redirects to the selected main interface"),
     "GET /api/onboarding": Shape("200:html 204:empty 409:ErrorResponse",
@@ -487,6 +489,10 @@ HTTP_SHAPES: dict[str, Shape] = {
     "POST /api/tasks/{task_id}/resume": Shape("200:TaskResumeResponse 400,404,409,503:ErrorResponse", "TaskResumeRequest",
                                               note="a budget-paused task; not idempotent: a repeat is refused; "
                                                    "a 409 may list acceptable_unknown ids to name in the body; "
+                                                   "a malformed body answers 400 naming the field; supervisor "
+                                                   "store/authority refusals, including root_accounting_unavailable, "
+                                                   "answer 503 with resume_refused:true and their own message (a record may "
+                                                   "already be written); proven exhaustion is 409; an unmarked 503 is unknown; "
                                                    "an owner Resume at an own wake's allowance may include consciousness_resume"),
     "POST /api/decisions": Shape(
         "200,202:DecisionResponse 400,404:ErrorResponse 409:DecisionResponse|ErrorResponse 501,503:ErrorResponse",
@@ -575,8 +581,8 @@ HTTP_SHAPES: dict[str, Shape] = {
     "GET /api/skills/daemons": Shape("200:SkillDaemonsResponse 500:ErrorResponse"),
     "GET /api/skills/lifecycle-queue": Shape("200:SkillLifecycleQueueResponse"),
     "POST /api/skills/{skill}/review": Shape(
-        "200:SkillReviewResponse 400:ErrorResponse", "SkillReviewRequest",
-        note=f"the review runs inside the request (minutes); a duplicate is status pending; {_IN_LANE}"),
+        "200,409:SkillReviewResponse 400:ErrorResponse", "SkillReviewRequest",
+        note=f"a duplicate joins the running review; another revision returns 409; {_IN_LANE}"),
     "GET /api/skills/{skill}/review-history/{job_id}": Shape("200:SkillReviewHistoryDetailResponse 400,404,503:ErrorResponse"),
     "POST /api/skills/{skill}/grants": Shape(f"200:SkillGrantResponse {_SKILL_REFUSAL}", "SkillGrantRequest", note=_IN_LANE),
     "GET /api/skills/{skill}/mcp-connect": Shape("200,400,403,404,409:SkillMcpConnectPreviewResponse",
@@ -639,7 +645,7 @@ HTTP_SHAPES: dict[str, Shape] = {
     "POST /api/command": Shape(
         "200:CommandResponse|AgentNoteResponse 400,409:CommandRefusal 503:ErrorResponse|CommandRefusal",
         "CommandRequest|AgentNoteRequest",
-        note="queued, not done, except /panic: accepted immediately, never queued; /panic and /restart may end the connection before or after the answer; an agent note is saved, then queued, and never a command"),
+        note="queued, not done, except /panic: never queued, 200 persisted: true once latched and saved for the next start (a bare 200 from an older core confirms no save), 503 panic_unconfirmed while it stops with its save unconfirmed: durability unknown, it may still be saved (never resend); /panic and /restart may end the connection before or after the answer; an agent note is saved, then queued, and never a command"),
     "GET /api/reset": Shape("200:ResetResponse"),
     "POST /api/reset": Shape("400,409:ErrorResponse", "ResetRequest",
                              note="legacy path: refused; the versioned request is POST /api/reset/v1"),
@@ -667,7 +673,17 @@ HTTP_SHAPES: dict[str, Shape] = {
                                      note="503: the ledger is unavailable (accounting.available false); spend is unknown, not zero; "
                                           "?period=24h|7d|30d adds a rolling view; project_days=main|unassigned|project:<id> "
                                           "adds a calendar view (days=7|30, default 7), or a selector-bound refusal even on 503; "
-                                          "view=project_days answers CostProjectDaysResponse, that view alone, its refusal too"),
+                                          "view=project_days answers CostProjectDaysResponse, that view alone, its refusal too; "
+                                          "route_preferences lists Ouroboros's saved per-route provider preferences even when spend is zero"),
+    "GET /api/route-observation": Shape("200:RouteObservationResponse 400,500:ErrorResponse",
+                                        query="route subagent_id role period refresh_catalog",
+                                        note="bounded read-only observation of active serving controls, OpenRouter endpoint claims, "
+                                             "usage ledger facts and conditional cold/warm arithmetic; refresh_catalog=true refreshes "
+                                             "OpenRouter endpoints only on OpenRouter routes"),
+    "DELETE /api/route-preferences": Shape("200:RoutePreferencesClearResponse 400,409,500:ErrorResponse",
+                                           query="route",
+                                           note="clears Ouroboros's saved standing provider preference for one route (?route=) or all routes "
+                                                "without changing owner Settings; 409 when OUROBOROS_SETTINGS_SHA256 pins the run"),
     "GET /api/storage": Shape("200:StorageResponse", query="count",
                               note="passive; ?count=<finished_at> omits a count the client already holds"),
     "POST /api/storage/measure": Shape("202:StorageResponse", note="starts one count in a child, or joins the running one"),
@@ -756,8 +772,9 @@ HTTP_SHAPES: dict[str, Shape] = {
         "200:RemoteCopyReleaseResponse 409:ErrorResponse", note="lets go the files its record names now, so its host "
         "copy may be removed once nothing else holds it; a record it cannot read or change is refused, nothing let go"),
     "GET /api/update/remote-impact": Shape(
-        "200:RemoteImpactResponse", query="target", note="what a code change to target does to connected computers, "
-        "read before Restore, Replace or Update Apply is confirmed; the same report the door says in Main"),
+        "200:RemoteImpactResponse", query="target engine", note="what a code change to target does to connected "
+        "computers (the same report the door says in Main), read before Restore, Replace or Update Apply is confirmed; "
+        "engine=1 (Restore) adds this computer's own engine (engine): passive, one attach-only handshake, never a start"),
     "GET /api/claudexor/maintenance/harnesses": Shape(
         "200:ClaudexorMaintenanceInventory 400,503:ClaudexorMaintenanceProblem", query="harness fresh checkLatest",
         note=f"passive; an engine refusal keeps the engine's status; {_ENGINE}"),
@@ -837,7 +854,7 @@ WS_SHAPES: dict[str, tuple[str, str]] = {
     "command": ("CommandInbound", ""),
     "conversation_finished": ("", "ConversationFinishedOutbound"),
     "connection_profile": ("", "ConnectionProfileOutbound"),
-    "panic_accepted": ("", "PanicAcceptedOutbound"),
+    "panic_accepted": ("", "PanicAcceptedOutbound"),  # always persisted: true; a bare frame (older core) confirms no save
     "photo": ("", "PhotoOutbound"),
     "video": ("", "VideoOutbound"),
     "document": ("", "DocumentOutbound"),

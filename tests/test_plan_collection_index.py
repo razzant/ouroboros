@@ -86,8 +86,9 @@ def test_actual_plan_writes_set_selection_until_the_last_pending_seat_settles(tm
     assert _flags(tmp_path, "task") == (0, 1, 3)
     plan_record.update_participant(tmp_path, "task", ask_id="a1", seat_id="critic", facts={"status": "failed"})
     assert _flags(tmp_path, "task") == (0, 0, 4)
+    # An older pending observation neither reopens the settled seat nor writes a new task version.
     plan_record.update_participant(tmp_path, "task", ask_id="a1", seat_id="critic", facts={"status": "pending"})
-    assert _flags(tmp_path, "task") == (0, 0, 5)
+    assert _flags(tmp_path, "task") == (0, 0, 4)
     assert list(plan_record.pending_participants(plan_record.load_plan_record(tmp_path, "task"))) == []
 
 

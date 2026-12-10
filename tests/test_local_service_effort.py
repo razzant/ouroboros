@@ -3,7 +3,7 @@
 The measurement behind it (S18): on a local Qwen 3.5 9B the project-name call spent all 256 tokens reasoning,
 returned no name and held the model's one slot 6.2 s while the person waited. On a model of the person's own (the
 built-in one, or their own llama.cpp, vLLM, SGLang or Ollama server on a private or tailnet address) project naming,
-UI translation, semantic dedup and verdict extraction send effort ``none``; every other route keeps ``low``. The call
+UI translation and verdict extraction send effort ``none``; every other route keeps ``low``. The call
 sites ask for ``SERVICE_EFFORT`` and the client chooses on the route each attempt finally takes (a Light override, a
 retry after a model change). Safety and the memory draft are not changed here.
 
@@ -127,7 +127,7 @@ def test_one_address_is_one_server_and_the_built_in_model_is_its_own():
 
 
 # ---------------------------------------------------------------------------
-# The four service calls ask the service effort; the client chooses it on the route it sends on
+# The three service calls ask the service effort; the client chooses it on the route it sends on
 # ---------------------------------------------------------------------------
 
 @pytest.mark.parametrize("kind", ["built-in", "own server", "cloud"])
@@ -148,20 +148,6 @@ def test_ui_translation_asks_the_service_effort(tmp_path, monkeypatch, kind):
     light = _Light('{"greeting": "Привет"}')
     ui_translation._call_light(tmp_path, [{"role": "user", "content": "Translate"}], client=light)
     assert [(call["use_local"], call["reasoning_effort"]) for call in light.calls] == [(use_local, SERVICE_EFFORT)]
-
-
-@pytest.mark.parametrize("kind", ["built-in", "own server", "cloud"])
-def test_semantic_dedup_defaults_to_the_service_effort_and_keeps_an_explicit_one(monkeypatch, kind):
-    import ouroboros.llm as llm_module
-    from ouroboros.semantic_dedup import find_semantic_duplicate_id
-
-    _main_on(monkeypatch, kind)
-    light = _Light('{"duplicate_id": null, "confidence": "high", "reason": "new"}', usage={})
-    monkeypatch.setattr(llm_module, "LLMClient", lambda: light)
-    candidates = [{"id": "obl-1", "text": "the old item"}]
-    find_semantic_duplicate_id("a new item", candidates, subject="items", call_type="dedup")
-    find_semantic_duplicate_id("a new item", candidates, subject="items", call_type="dedup", reasoning_effort="high")
-    assert [call["reasoning_effort"] for call in light.calls] == [SERVICE_EFFORT, "high"]
 
 
 @pytest.mark.parametrize("kind", ["built-in", "own server", "cloud"])
@@ -855,6 +841,62 @@ def test_a_gateway_on_a_private_address_keeps_its_naming_call(tmp_path, monkeypa
     _settled("gateway")
     assert [(call["use_local"], call["reasoning_effort"]) for call in light.calls] == [(False, SERVICE_EFFORT)]
     assert results.load_task_result(tmp_path, "gateway")["model_coined_name"] == "Weekly totals"
+
+
+@pytest.mark.parametrize("light_runs_here", [False, True], ids=["light-forwarded-to-the-cloud", "light-local-too"])
+def test_a_light_model_ollama_forwards_to_the_cloud_keeps_its_naming_call(tmp_path, monkeypatch, light_runs_here):
+    """Review r6 (М1): Main and Light on one Ollama address, each model by its own ``/api/show`` record. A Light model
+    Ollama forwards to the cloud computes nowhere near the turn's engine and shares no queue with it, so its naming
+    call is made; a Light model that runs there too would wait behind the turn, so the name is coined without a model
+    call, as before."""
+    from ouroboros import capability_evidence as ce
+    from ouroboros import project_naming
+    from ouroboros import task_results as results
+    from ouroboros.llm_ollama_policy import native_target_key
+    from ouroboros.llm_routing import resolve_target
+
+    monkeypatch.setattr(ce, "canonical_evidence_root", lambda: tmp_path)
+    main, light_model = "openai-compatible::qwen3.5:9b", "openai-compatible::deepseek-v3.1:671b-cloud"
+    monkeypatch.delenv("OPENAI_COMPATIBLE_API_KEY", raising=False)
+    for key, value in {"OUROBOROS_MODEL": main, "USE_LOCAL_MAIN": "false", "OUROBOROS_MODEL_LIGHT": light_model,
+                       "USE_LOCAL_LIGHT": "false", "OPENAI_COMPATIBLE_BASE_URL": "http://127.0.0.1:11434/v1"}.items():
+        monkeypatch.setenv(key, value)
+    for model, local in ((main, True), (light_model, light_runs_here)):
+        ce._store_evidence(tmp_path, "native_protocols", native_target_key(resolve_target(model)),
+                           {"protocol": "ollama", "version": "0.40.16", "local_model": local})
+    light = _Light("Weekly totals")
+    _asked_through(monkeypatch, light)
+    results.write_task_result(tmp_path, "ollama", results.STATUS_RUNNING)
+    request = "Build the weekly totals report"
+    project_naming.spawn_turn_namer(tmp_path, "ollama", request)
+    _settled("ollama")
+    stored = results.load_task_result(tmp_path, "ollama")
+    if light_runs_here:
+        assert light.calls == [] and stored["suggested_name"] == project_naming.fallback_project_name(request)
+    else:
+        assert [call["model"] for call in light.calls] == [light_model]
+        assert stored["model_coined_name"] == "Weekly totals"
+
+
+@pytest.mark.parametrize("light_kind, shared", [("same Ollama without /v1", True), ("cloud model there", False)])
+def test_the_naming_check_and_the_model_queue_read_one_identity(monkeypatch, light_kind, shared):
+    """Review r6 (Astra, with М1): naming and the model queue decide "shares the slot" by one identity, the queue's own
+    key of a local engine (``model_concurrency.engine_address``). One Ollama spelled with and without ``/v1`` is one
+    queue, so the naming call waits there and is skipped; a Light model the same Ollama forwards to the cloud is in no
+    engine's queue, so its call is kept. The queue says the same of both pairs."""
+    from ouroboros import llm_routing, model_concurrency as mc, project_naming
+
+    local = {"provider": "openai-compatible", "api_key": "", "keyless": True,
+             "ollama_record": {"protocol": "ollama", "local_model": True}}
+    turn = {**local, "base_url": "http://127.0.0.1:11434/v1", "resolved_model": "main",
+            "usage_model": "openai-compatible::main"}
+    light = ({**local, "base_url": "http://localhost:11434", "resolved_model": "light",
+              "usage_model": "openai-compatible::light"} if light_kind == "same Ollama without /v1" else
+             {**turn, "resolved_model": "light", "usage_model": "openai-compatible::light",
+              "ollama_record": {"protocol": "ollama", "local_model": False}})
+    monkeypatch.setattr(llm_routing, "resolve_target", lambda model: turn if model == "main" else light)
+    assert project_naming._light_shares_turn_slot(("light", False), {"model": "main", "use_local": False}) is shared
+    assert (mc._route_digest("light", False, light) == mc._route_digest("main", False, turn)) is shared
 
 
 def test_a_standing_name_stays_and_no_thread_starts(tmp_path, monkeypatch):

@@ -2,14 +2,17 @@
 
 The response CAS remains the durable owner. This module finalizes its interpretation
 once, before publication; legacy collection uses the same saved request and parser.
+A seat with no producer outcome to read takes its typed row actor here too (``row_gap_actor``,
+``unread_outcome_actor``).
 """
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import logging
 from dataclasses import asdict
-from typing import Any, List, Mapping
+from typing import Any, List, Mapping, Optional
 
 from ouroboros.triad_review import (
     default_output_contract, parse_review_findings, parse_seat_answer, request_output_shape,
@@ -113,6 +116,37 @@ def finalize_seat_outcome(request: Any, slot: Any, actor: Any) -> dict:
     return actor.outcome
 
 
+UNREAD_OUTCOME = "review_outcome_unread"  # saved review bytes that exist but did not read now: a gap, never a loss
+
+
+def unread_outcome_actor(slot: Any, operation_id: str, row: Optional[dict], exc: BaseException) -> Any:
+    """A seat whose saved assignment or producer outcome is on disk but could not be read now (an ``OSError`` other
+    than a missing file): typed ``UNREAD_OUTCOME``, its answer neither lost nor re-sent, read again at $0 by the next
+    collection (``review_pause._settle_left_record`` leaves its record seat open, a final close too, until it reads)."""
+    actor = row_gap_actor(slot, operation_id, row, state="custody_lost", reason=(
+        f"Its saved review outcome could not be read now ({type(exc).__name__}: {exc}); a later read retries at $0."))
+    actor.failure_code = UNREAD_OUTCOME
+    return actor
+
+
+def row_gap_actor(slot: Any, operation_id: str, row: Optional[dict], *, state: str, reason: str) -> Any:
+    """A seat without a producer outcome, from its ledger row: a typed gap (``custody_lost``) or a proven zero-send
+    row (``not_dispatched``). ``review_operation`` re-exports it as ``_row_actor``."""
+    from ouroboros.review_records import ReviewActorRecord
+
+    row = row or {}
+    lost = state == "custody_lost"
+    usage = copy.deepcopy(dict(row.get("usage") or {}))
+    if lost and row.get("pending_invocation_id"):
+        usage.setdefault("pending_invocation_id", row["pending_invocation_id"])
+    return ReviewActorRecord(
+        slot_id=slot.slot_id, model=slot.model, status="error" if lost else "not_dispatched", error=reason,
+        failure_code="review_custody_lost" if lost else "", operation_id=operation_id,
+        operation_state=state, late_result_pending=lost, usage=usage,
+        prompt_ref=dict(row.get("prompt_ref") or {}), response_ref=dict(row.get("response_ref") or {}),
+        recovery_binding=dict(row.get("recovery_binding") or {}))
+
+
 def answer_received(usage_ctx: Any, request: Any, slot: Any) -> None:
     """The transport has returned bytes; interpretation has not completed yet."""
     from ouroboros.review_execution_projection import review_actor_progress_text
@@ -120,13 +154,15 @@ def answer_received(usage_ctx: Any, request: Any, slot: Any) -> None:
     emit = getattr(usage_ctx, "emit_progress_fn", None)
     if callable(emit):
         try:
-            emit(review_actor_progress_text(request.surface, "answer_received", slot))
+            emit(review_actor_progress_text(request.reporting_surface, "answer_received", slot))
         except Exception:
             log.debug("review answer progress failed", exc_info=True)
 
 
-def publish_seat_execution(request: Any, slot: Any, actor: Any, usage_ctx: Any, *, fallback_root: Any = None) -> None:
-    """A seat publishes its actual execution when it settles, even after its drain left."""
+def publish_seat_execution(request: Any, slot: Any, actor: Any, usage_ctx: Any, *, fallback_root: Any = None,
+                           last_execution: bool = True) -> None:
+    """A seat publishes its actual execution when it settles, even after its drain left. ``last_execution`` False (an
+    unattended collection of an old wave): Settings' last execution of the catalog seat is not overwritten by it."""
     from ouroboros.reviewer_slot_config import record_reviewer_slot_executions
 
     from ouroboros.subagent_metric_events import review_execution
@@ -135,7 +171,8 @@ def publish_seat_execution(request: Any, slot: Any, actor: Any, usage_ctx: Any, 
     except Exception:
         log.debug("review measurement unavailable", exc_info=True)
     try:
-        record_reviewer_slot_executions(request.surface, [actor], {slot.slot_id: slot}, keep_on=usage_ctx)
+        if last_execution:
+            record_reviewer_slot_executions(request.surface, [actor], {slot.slot_id: slot}, keep_on=usage_ctx)
     except Exception:
         log.debug("reviewer-slot last-execution write failed", exc_info=True)
 
@@ -206,16 +243,70 @@ def retain_collected_outcome(root, request, slot, actor, *, transcript="", trans
     return actor
 
 
-def ensure_producer_prompt(root, request, slot, actor):
-    """An exception outside slot preparation still retains its exact assignment."""
+def ensure_producer_prompt(root, request, slot, actor, *, original=None, write=None):
+    """A producer's assignment is durable before its outcome counts as saved; a saved prompt is read, never rewritten.
+    ``original`` is the write the route rendered before its send and failed to save (``call_type``/``payload``/
+    ``manifest``): saved now with those same words, never re-rendered from current settings. Without it, an
+    exception outside slot preparation retains its in-memory assignment."""
     from ouroboros.observability import persist_call, read_call_payload
 
     call_id = f"{actor.operation_id}_prompt"
     try:
         return read_call_payload(root, task_id=request.task_id or "review", call_id=call_id)[2]
     except FileNotFoundError:
-        return persist_call(root, task_id=request.task_id or "review", call_id=call_id,
-                            call_type=f"{request.surface}_review_prompt",
-                            payload={"request": asdict(request), "slot": asdict(slot)},
-                            manifest={"surface": request.surface, "slot_id": slot.slot_id,
-                                      "review_operation_binding": actor.recovery_binding})
+        held = original or {"call_type": f"{request.surface}_review_prompt",
+                            "payload": {"request": asdict(request), "slot": asdict(slot)},
+                            "manifest": {"surface": request.surface, "slot_id": slot.slot_id,
+                                         "review_operation_binding": actor.recovery_binding}}
+        return (write or persist_call)(root, task_id=request.task_id or "review", call_id=call_id, **held)
+
+
+def answer_awaits_its_prompt(root: Any, address: Mapping[str, Any], attempt: Any = None) -> bool:
+    """A reader with no registry entry (another process) finds this seat's own complete producer outcome saved
+    before its prompt (``ReviewCoordinator._save_held_prompt`` failed; ``review_wave.hold_unsaved_answer`` keeps the
+    sent words for a save-only retry): while the holding controller is alive or unverifiable that is a pending gap.
+    A dead or absent holder took the only copy of those words: the seat stays lost, its answer stays on disk. A
+    missing, foreign, differently bound or observed (attach-only) outcome changes nothing; unreadable bytes raise.
+    A row still the wave's early reservation (``parallel_review._reserved_actor_row``: its settlement never wrote the
+    roster back) has no binding of its own: the ``attempt`` that reserved this operation on this seat binds it
+    (``review_owner_custody.reservation_stands``), its own live wave included. The words wait for the saved prompt."""
+    from ouroboros.observability import read_call_payload
+    from ouroboros.review_dispatch import recorded_binding_conflicts, recorded_invocation_tokens
+    from ouroboros.review_operation import attempt_owner_controller, controller_state
+    from ouroboros.review_owner_custody import reservation_stands
+    from ouroboros.review_state_custody import _attempt_review_roster_rows
+
+    row = address["row"]
+    operation, slot_id = str(row.get("operation_id") or ""), str(row.get("slot_id") or row.get("slot") or "")
+    if not operation or str(row.get("operation_state") or "") not in {"in_flight", "pending_dispatch"}:
+        return False
+    holder = (row.get("usage") or {}).get("review_controller") or attempt_owner_controller(attempt)
+    life = controller_state(holder) if isinstance(holder, dict) else "dead"
+    recorded = row.get("recovery_binding")
+    reserved = not recorded and reservation_stands(attempt, operation, str(address.get("retry_key") or "")) and any(
+        (str(seat.get("operation_id") or ""), str(seat.get("slot_id") or seat.get("slot") or "")) == (operation, slot_id)
+        for seat in _attempt_review_roster_rows(attempt))
+    if life not in {"alive", "unknown"} and not (life == "local" and reserved):
+        return False
+    for suffix in ("response", "error"):
+        try:
+            manifest, payload, _refs = read_call_payload(
+                root, task_id=address["task_id"] or "review", call_id=f"{operation}_{suffix}")
+        except FileNotFoundError:
+            continue
+        except (ValueError, KeyError, TypeError):
+            return False
+        outcome = payload.get("producer_outcome") if isinstance(payload, dict) else None
+        binding = manifest.get("review_operation_binding")
+        if (not manifest.get("producer_complete") or manifest.get("collection") == "attach_only_observation"
+                or not isinstance(outcome, dict) or not isinstance(binding, dict) or outcome.get("recovery_binding") != binding):
+            return False
+        bound = {key: value for key, value in binding.items() if key != "pending_invocation_id"}
+        return bool(
+            (outcome.get("operation_id"), outcome.get("slot_id"), bound.get("operation_id"), bound.get("slot_id"),
+             bound.get("task_id"), bound.get("surface")) == (
+                operation, slot_id, operation, slot_id, address["task_id"], address["surface"])
+            and all(not address.get(key) or bound.get(key) == address[key] for key in ("root_task_id", "review_contract"))
+            and (reserved or bool(recorded) and not recorded_binding_conflicts(recorded, bound))
+            and recorded_invocation_tokens(row) in (set(), {str(binding.get("pending_invocation_id") or "")}))
+    return False

@@ -553,21 +553,20 @@ def _review_axis(llm_trace: Dict[str, Any]) -> Dict[str, Any]:
             "eligibility": str(review_decision.get("eligibility") or "not_eligible"),
             **({"mode": review_decision["mode"]} if review_decision.get("mode") else {}),
             "trigger": str(review_decision.get("trigger") or "not_evaluated"),
-            "run_count": 0,
+            "run_count": 0, **({"reason": str(review_decision["reason"])} if review_decision.get("reason") else {}),
         }
         if selection.superseded_only_acceptance_gap:
             axis["superseded_run_count"] = len(selection.all_runs)
             axis["superseded_aggregate_signals"] = selection.superseded_aggregate_signals
         if acceptance_decision:
             axis["acceptance_decision"] = _acceptance_decision_projection(acceptance_decision, str(review_decision.get("binding_hash") or ""))
-        _obligations = [o for o in (llm_trace.get("acceptance_obligations") or []) if isinstance(o, dict)]
-        if _obligations:
-            axis["acceptance_obligations"] = _obligations[:20]
+        if obligations := [o for o in (llm_trace.get("acceptance_obligations") or []) if isinstance(o, dict)]:
+            axis["acceptance_obligations"] = obligations[:20]
         return axis
     signals = [str(run.get("aggregate_signal") or "").upper() for run in runs]
     if "FAIL" in signals:
         status = "fail"
-    elif all(run.get("pending_finish") for run in runs):  # the author finished while its review still ran
+    elif all(run.get("pending_finish") for run in runs) and "PASS" not in signals:  # finished before any verdict
         status = AWAITING_PROJECTION
     elif "DEGRADED" in signals or any(bool(run.get("degraded")) for run in runs):
         # A panel that was only awaited holds no verdict yet: a gap, not a degraded review.
@@ -593,9 +592,11 @@ def _review_axis(llm_trace: Dict[str, Any]) -> Dict[str, Any]:
         if accepted and (status != "pass" or any(run.get("earlier_revision") for run in accepted)):
             axis["author_finish"] = ("author_finish_pending" if status == AWAITING_PROJECTION else
                                      "previous_revision_accepted" if status == "pass" else "author_finish")
-            if status == AWAITING_PROJECTION:  # the review its late verdict will be read from (``late_review_marks``)
-                axis["pending_review"] = {"record_id": str(accepted[0].get("record_id") or ""),
-                                          "subject_sha": str(accepted[0].get("binding_hash") or "")}
+            axis["author_finish_over"] = _outcome_receipts.author_finish_over(accepted[0])
+        late = next((run for run in accepted if run.get("pending_finish") or status == AWAITING_PROJECTION), None)
+        if late is not None and status in {"pass", AWAITING_PROJECTION}:  # awaited, or running beside a received PASS:
+            axis["pending_review"] = {"record_id": str(late.get("record_id") or ""),  # its late verdict's review
+                                      "subject_sha": str(late.get("binding_hash") or "")}  # (``late_review_marks``)
         if any(run.get("enforcement") == "blocking" and run.get("dispatch_refusal") == REASON_REVIEW_CYCLES_EXHAUSTED
                for run in runs):
             axis["blocked_reason"] = REASON_REVIEW_CYCLES_EXHAUSTED  # no review of this result could be bought
@@ -890,7 +891,7 @@ def public_task_result(result: Dict[str, Any], *, include_outcome_axes: bool = T
                 item_key: item_value
                 for item_key, item_value in value.items()
                 if item_key not in {"result_status", "compat_result_status"}
-                and (parent is not None or item_key not in {"swarm_fanouts", "swarm_fanout_basis", "swarm_fanout_rollup"})
+                and (parent is not None or item_key not in {"swarm_fanouts", "swarm_fanout_basis", "swarm_fanout_rollup", "mermaid_repairs"})
             }
             if parent is None:
                 public = clone
@@ -1149,7 +1150,7 @@ def derive_loop_outcome(final_text: str, usage: Dict[str, Any], llm_trace: Dict[
     review = _review_axis(llm_trace)
     if usage_reason in ACCEPTANCE_BYPASS_REASON_BY_RAIL:  # a rail ended the task before its delivery's review step
         review.update(trigger="forced_rail", rail=usage_reason)
-    objective = _objective_axis(review)
+    _merge_objective_warning(objective := _objective_axis(review), _outcome_receipts.required_not_sent(review))
     # The planning gate holds or releases the final answer; it names no objective of its
     # own (plans have no cycle cap, no quorum and no author stop: the stop path is the
     # task's). Its open objections and pending asks ride ``execution.plan_review`` below.

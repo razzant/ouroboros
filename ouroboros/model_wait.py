@@ -44,7 +44,7 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterator
 
-from ouroboros.usage_accounting import current_usage_scope
+from ouroboros.usage_accounting import BillingAuthorityUnavailable, ControlAuthorityUnavailable, current_usage_scope
 from ouroboros.task_store import patch_handoff, put_handoffs
 from ouroboros.utils import utc_now_iso
 
@@ -70,6 +70,18 @@ class ModelWaitInterrupted(RuntimeError):
                     setattr(self, name, getattr(cause, name))
 
 
+def pause_control_kind(error: BaseException | None) -> str:
+    """A typed owner or control-authority park can keep a cut tool batch; a Stop cannot. A raw dispatch interruption
+    reads as its typed form; an unreadable billing authority parks like an unreadable fence, a refused one ends."""
+    if isinstance(error, ControlAuthorityUnavailable) or (
+            isinstance(error, BillingAuthorityUnavailable) and error.kind == "unreadable"):
+        return "authority"
+    reason = str(getattr(error, "control_reason", "") or "") if getattr(error, "code", "") == ModelWaitInterrupted.code else ""
+    if reason.partition(":")[0] in {"owner_pause_authority_unreadable", "owner_launch_authority_unavailable"}:
+        return "authority"
+    return "owner" if reason == "owner_pause" else ""
+
+
 def propagate_model_control(error: Exception, *, role: str = "") -> None:
     """One typed host interruption, whether raised by the live wait or transport."""
     if isinstance(error, ModelWaitInterrupted):
@@ -77,6 +89,15 @@ def propagate_model_control(error: Exception, *, role: str = "") -> None:
     if getattr(error, "code", "") == "model_operation_interrupted" and getattr(error, "control_reason", ""):
         raise ModelWaitInterrupted(error.control_reason, role=getattr(error, "model_role", "") or role,
                                    cause=error) from error
+
+
+def typed_model_control(error: Any) -> Any:
+    """``error`` as the loop's one typed host interruption when it carries one (``propagate_model_control``)."""
+    try:
+        propagate_model_control(error)
+    except ModelWaitInterrupted as typed:
+        return typed
+    return error
 
 
 def model_wait_reason(error: Exception, *, caller_reason: bool = True) -> str:
@@ -95,11 +116,52 @@ def model_wait_reason(error: Exception, *, caller_reason: bool = True) -> str:
         return "connection_unavailable"
     problem = getattr(error, "problem", None)
     context = problem.get("context") if isinstance(problem, dict) else None
-    if code == "credential_pool_exhausted" and isinstance(context, dict) and context.get("poolCause") == "mixed":
-        return "auth_quota"
+    if code == "credential_pool_exhausted" and isinstance(context, dict):
+        if context.get("poolCause") == "quota":
+            return "quota"
+        if context.get("poolCause") == "mixed":
+            return "auth_quota"
     if code == "credential_pool_exhausted" and str(getattr(error, "reset_at", "") or "").strip():
         return "unavailable"
     return ""
+
+
+def owner_wait_allowed(waiter: Any, transport_reason: str) -> bool:
+    """Whether this refusal may open the owner's account-selection wait.
+
+    Direct Presence turns and bounded program returns never open it. Work acting
+    for a Place keeps the ordinary wait for auth, a lost connection, mixed or
+    dated-unavailable pools; a typed quota refusal stays off this wait and uses
+    manual Continue where that path is eligible.
+    """
+    if not getattr(waiter, "waits_allowed", False):
+        return False
+    return transport_reason != "quota" or not getattr(waiter, "place_bound", False)
+
+
+class RoundQuotaAttempt:
+    """An unfinished send invalidates the round; a proven local Max rejection adds no quota attempt."""
+
+    def __init__(self, usage, attempt, round_idx):
+        previous = usage.get("_quota_round") or {}
+        same = previous.get("attempt") == attempt and previous.get("round") == round_idx
+        self.previous_ids = () if not same else (
+            previous.get("attempt_ids") if type(previous.get("attempt")) is type(previous.get("round")) is int else None)
+        self.seen = set()
+        self.record = {"attempt": attempt, "round": round_idx, "attempt_ids": None}
+        usage["_quota_round"] = self.record
+
+    def refused(self, error, prior_id):
+        from ouroboros.llm_attempt import released_local_max_refusal
+        ids = getattr(error, "unstarted_quota_attempt_ids", None)
+        last_id = getattr(getattr(error, "physical_attempt_capture", None), "attempt_id", None)
+        if (self.previous_ids is not None and ids and last_id == ids[-1] and prior_id not in ids
+                and set(self.previous_ids).isdisjoint(ids)
+                and self.seen.issubset(ids) and set(getattr(error, "ledger_attempt_ids", ()) or ()).issubset(ids)
+                and not getattr(error, "route_caution_used", None)):
+            self.record["attempt_ids"] = (*self.previous_ids, *ids)
+        elif released_local_max_refusal(error, prior_id, self.seen):
+            self.record["attempt_ids"] = self.previous_ids
 
 
 def _confirmed_resource_refusal(error: Exception) -> bool:
@@ -525,14 +587,18 @@ class ResourceDeferral:
         self._retained: tuple | None = None
 
     def retain(self, receiver: Any, error: Exception, values: dict) -> None:
-        self._retained = (receiver, error, values)
+        binding = (_REPREPARE.get() or {}).get(self.role)
+        self._retained = (receiver, error, values, bool(binding and binding[2]))
         self.fact = {"reason": model_wait_reason(error), "role": self.role, "model": str(values.get("model") or ""),
+                     "transport_reason": model_wait_reason(error, caller_reason=False),
+                     "physical_attempt_id": getattr(getattr(error, "physical_attempt_capture", None), "attempt_id", None),
                      "reset_at": str(getattr(error, "reset_at", "") or ""),
                      "account_rotation": copy.deepcopy(getattr(error, "account_rotation", None))}
 
     def ask_owner(self, context: "TaskModelWait") -> dict:
-        receiver, error, values = self._retained
-        return context.wait(receiver, error, values)
+        receiver, error, values, wakes = self._retained
+        with context.register_reprepare(self.role, lambda kwargs: kwargs, owner_model_wake=wakes):
+            return context.wait(receiver, error, values, after_fallback_walk=True)
 
     def terminal(self, *, fallbacks_tried: list, owner_wait: str) -> dict:
         """The typed temporary non-success when no route recovered it and no owner wait follows."""
@@ -622,10 +688,20 @@ class TaskModelWait:
 
     @property
     def waits_allowed(self) -> bool:
-        """A correspondent's turn or a bounded program return does not open an owner's account-selection wait."""
-        from ouroboros.extension_late_result import restricted_return
+        """Whether this work has an owner-facing wait surface at all.
 
-        return not self.task.get("_presence_turn") and not restricted_return(self.task)
+        Direct and moved Presence turns and bounded program returns do not; the
+        reason-specific Place quota rule lives in ``owner_wait_allowed``.
+        """
+        from ouroboros.task_carrier import owner_wait_surface
+        return owner_wait_surface(self.task)
+
+    @property
+    def place_bound(self) -> bool:
+        """Whether this work acts for a Place, not the owner's own related work."""
+        from ouroboros.dialogue_provenance import presence_task_binding
+
+        return presence_task_binding(self.task) is not None
 
     def mutate_row(self, wait_id: str, transform: Callable) -> dict:
         if self.row_mutator is not None:
@@ -791,7 +867,7 @@ class TaskModelWait:
 
     def _control_reason(self, *, strict_current: bool) -> str | None:
         """Existing task controls and explicit calendar bounds, never model prose."""
-        from ouroboros.cancel_intents import immediate_stop_pending
+        from ouroboros.cancel_intents import immediate_stop
         from ouroboros.config import resolve_task_execution_timeout_sec
         from ouroboros.deadline_utils import seconds_until
         from ouroboros.owner_mailbox import KIND_FINALIZE_NOW, drain_owner_entries
@@ -802,7 +878,8 @@ class TaskModelWait:
         control_gap = None
         if self.owner_control is None:
             try:
-                if immediate_stop_pending(self.canonical_root, self.task_id):
+                if (stop := immediate_stop(self.canonical_root, self.task_id)) is not None:
+                    self.control_origin = stop  # the read Stop's source and policy: a Restart's is the host's
                     return "cancelled"
             except StoreBusy as exc:
                 control_gap = exc  # No wait here; known Stop wins, then clocks, then an admission gap.
@@ -821,18 +898,17 @@ class TaskModelWait:
         ceiling = resolve_task_execution_timeout_sec(self.task)  # None = unlimited; 0 = exhausted
         if ceiling is not None and self.executed_seconds() >= ceiling:
             return "absolute_ceiling"
-        # The loop owns delivery. A private seen copy leaves that ownership
-        # intact and excludes an already-drained or superseded stop control.
+        # The loop owns delivery: a private seen copy leaves it intact and excludes a drained or superseded stop.
         from ouroboros.outcomes import REASON_OWNER_REQUESTED_FINALIZATION
-        from supervisor.owner_stop import _owner_stop_control_is_current
+        from supervisor.owner_stop import _owner_stop_control_is_current, host_stop_origin, host_stop_source
 
         seen = set(getattr(self.tool_context, "_loop_mailbox_seen_ids", ()) or ())
-        entries = drain_owner_entries(pathlib.Path(self.drive_root), self.task_id, seen,
-                                      kinds={KIND_FINALIZE_NOW})
-        for entry in entries:
+        for entry in drain_owner_entries(pathlib.Path(self.drive_root), self.task_id, seen, kinds={KIND_FINALIZE_NOW}):
             reason = str(entry.get("text") or "").splitlines()[0].strip()
             if reason != REASON_OWNER_REQUESTED_FINALIZATION or _owner_stop_control_is_current(
                     self.tool_context, self.canonical_root, self.task_id, entry.get("msg_id", "")):
+                self.control_cause = reason  # its typed cause: my human's Wrap up or the host's ceiling or deadline
+                self.control_origin = host_stop_origin(host_stop_source(entry.get("text")))  # a teardown's, else none
                 return "finalize_requested"
         if strict_current and control_gap is not None:
             raise control_gap  # only after every control readable here: a busy store hides no local Stop
@@ -946,16 +1022,25 @@ class TaskModelWait:
             return {str(row.get("_slot_id") or "") for row in self.waits.values() if row.get("state") == "waiting"}
 
     def wait(self, llm: Any, error: Exception, kwargs: dict,
-             caller_cancel: threading.Event | None = None) -> dict:
+             caller_cancel: threading.Event | None = None, *, after_fallback_walk: bool = False) -> dict:
         """Hold this call's live stack; metadata checks never generate an answer."""
         from ouroboros import config
         from ouroboros.gateways.claudexor import ClaudexorUnavailable
         from ouroboros.model_slots import MODEL_ACCOUNTS_KEY, model_role_option
+        from ouroboros.provider_connections import api_connection_for_model
         from ouroboros.provider_models import claudexor_engine_kwargs, parse_claudexor_model
+        from ouroboros.route_choice import (
+            CONNECTION_UPDATED_WAKE, ROUTE_MOVED_WAKE, apply_wait_rebind, wait_watch_change, wait_watch_entry,
+        )
 
         role = kwargs["model_role"]
         binding = (_REPREPARE.get() or {}).get(role)
         owner_model_wake = bool(binding and binding[2])
+        watch_state = wait_watch_entry(
+            self, role, kwargs["model"], bool(kwargs.get("use_local")),
+            round_wake=owner_model_wake, after_fallback_walk=after_fallback_walk,
+        )
+        conn_id = api_connection_for_model(kwargs["model"], bool(kwargs.get("use_local")))
         try:  # a call on the local runtime has no subscription access to observe, whatever its model text names
             source, native_model = parse_claudexor_model("" if kwargs.get("use_local") else kwargs["model"])
         except ValueError:
@@ -979,6 +1064,7 @@ class TaskModelWait:
         row = {"wait_id": wait_id, "task_attempt": self.attempt, "role": role,
                "_slot_id": slot_id,
                "model": kwargs["model"], "source": source,
+               **({"connection": conn_id} if conn_id else {}),
                # The tier this call captured before waiting, which its continuation pays (the picker's catalog price).
                "processing_preference": str(kwargs.get("processing_preference") or ""),
                "credential_profile_id":"" if reason == "auth_quota" else str(route.get("credentialProfileId") or problem_context.get("credentialProfileId") or account_intent or ""),
@@ -1020,6 +1106,15 @@ class TaskModelWait:
                 if control:
                     resolution = control
                     raise ModelWaitInterrupted(control, role=role, cause=error)
+                watch_reason, watch_payload = wait_watch_change(self, watch_state)
+                if watch_reason == ROUTE_MOVED_WAKE:
+                    resolution = ROUTE_MOVED_WAKE
+                    if watch_payload is None:
+                        raise ModelWaitInterrupted(ROUTE_MOVED_WAKE, role=role, cause=error)
+                    return apply_wait_rebind(kwargs, watch_payload)
+                if watch_reason == CONNECTION_UPDATED_WAKE:
+                    resolution = CONNECTION_UPDATED_WAKE
+                    return kwargs
                 self._drain_controls()
                 with self.lock:
                     action = row.pop("_action", None)
@@ -1075,7 +1170,8 @@ class TaskModelWait:
                 self.quota_leave(wait_id, slot_id)
             row.update(state="resolved", resolution=resolution)
             self._publish(row, applied_request_id=request_id)
-            if resolution in {"resource_available", "model_switched", "retry_requested"} and (
+            if resolution in {"resource_available", "model_switched", "retry_requested",
+                              ROUTE_MOVED_WAKE, CONNECTION_UPDATED_WAKE} and (
                     self.tool_context is not None or "review_operation" in self.row_facts):
                 from types import SimpleNamespace
 
@@ -1276,46 +1372,6 @@ def owner_awaits_current_call() -> bool:
     return getattr(current_usage_scope(), "category", "") not in _AFTER_THE_REPLY and reply_expected(task)
 
 
-def announce_capability_refusal(error: Exception, *, drive_root: Any) -> None:
-    """One owner notice per account/model episode when no account can serve a model.
-
-    An account-service fact, not a helper's answer and not a timer: the engine's
-    typed facts decide (``capability_notice``), its episode is the delivery id, and
-    the unchanged durable outbox sends one row however many helpers hit it; a
-    successful differential call never enters here. The task that first saw it is
-    named, not part of the id. A bare library caller gets the same diagnostics on
-    its error and no chat side effect.
-    """
-    from ouroboros.llm_substitution import capability_notice
-
-    owner = current_model_wait()
-    if owner is None or owner.closed:
-        return
-    notice = capability_notice(getattr(error, "problem", None) or {})
-    if notice is None:
-        return
-    delivery_id, text = notice
-    root = owner.canonical_root or drive_root
-    try:
-        from ouroboros.projects_registry import task_presentation_snapshot
-
-        label = task_presentation_snapshot(root, owner.task_id, task=owner.task).get("target_label") or ""
-    except Exception:
-        label = ""  # the notice outranks its label
-    try:
-        from supervisor.schedule_notes import owner_chat_id
-        from supervisor.terminal_delivery import enqueue_terminal_delivery_outcome
-
-        enqueue_terminal_delivery_outcome(root, {
-            "type": "send_message", "chat_id": owner_chat_id(root), "task_id": "",
-            "text": text + (f"\nFirst seen in {label}." if label else ""), "role": "system",
-            "system_type": "model_capability_notice", "delivery_id": delivery_id,
-        }, event_queue=owner.event_queue)
-    except Exception:
-        import logging
-        logging.getLogger(__name__).warning("Capability refusal notice could not be queued", exc_info=True)
-
-
 @contextlib.contextmanager
 def operation_wait_scope(owner: TaskModelWait) -> Iterator[TaskModelWait]:
     """Bind an already-paid operation's own wait owner for its caller and workers.
@@ -1357,10 +1413,8 @@ def model_waitable(function: Callable | None = None, *, client_parameter: str = 
 
             # Capture before the logical retry loop, including callers without
             # a task owner. Re-entering after a quota wait never rereads settings.
-            values["processing_preference"] = resolve_processing_preference(
-                str(values.get("model_role") or ""),
-                override=values.get("processing_preference"),
-            )
+            values["processing_preference"] = resolve_processing_preference(str(values.get("model_role") or ""),
+                override=values.get("processing_preference"), model=str(values.get("model") or "") or None, use_local=values.get("use_local", values.get("use_local_model")))
         return receiver, values
 
     def prepare(context, values):
@@ -1390,13 +1444,16 @@ def model_waitable(function: Callable | None = None, *, client_parameter: str = 
         if not (context and not context.closed and values.get("model_role") and reason
                 and (classified or reason == "connection_unavailable" or _confirmed_resource_refusal(error))):
             return False
+        if getattr(current_usage_scope(), "review_skill", "") and reason in {"auth", "connection_unavailable"}:
+            return False  # the skill seat keeps a sign-in or connection refusal; its lifecycle job never parks
         deferral = _deferral(values["model_role"])
         # Account rotation, then every configured route, then the owner: sign-in too, so a
         # healthy configured route keeps working while the refused account awaits repair.
         if deferral is not None:
             deferral.retain(receiver, error, values)
             return False
-        return bool(context.waits_allowed and values.get("wait_for_resources", True))
+        return bool(owner_wait_allowed(context, model_wait_reason(error, caller_reason=False))
+                    and values.get("wait_for_resources", True))
 
     def merged(result, attempts):
         result[1]["ledger_attempt_ids"] = list(dict.fromkeys([*attempts, *result[1].get("ledger_attempt_ids", [])]))
@@ -1427,6 +1484,7 @@ def model_waitable(function: Callable | None = None, *, client_parameter: str = 
             if context is None:
                 return await function(**{client_parameter: receiver, **values})
             attempts = []
+            quota_ids = ()
             preparation = prepare(context, values)
             while True:
                 try:
@@ -1442,6 +1500,9 @@ def model_waitable(function: Callable | None = None, *, client_parameter: str = 
                 except Exception as error:
                     error.model_role_route = route_projection(values)
                     propagate_model_control(error)
+                    current_ids = getattr(error, "unstarted_quota_attempt_ids", None)
+                    quota_ids = (*quota_ids, *current_ids) if quota_ids is not None and current_ids else None
+                    error.unstarted_quota_attempt_ids = quota_ids
                     if not can_wait(context, receiver, error, values):
                         raise
                     record_attempts(attempts, error)
@@ -1463,6 +1524,7 @@ def model_waitable(function: Callable | None = None, *, client_parameter: str = 
         if context is None:
             return function(**{client_parameter: receiver, **values})
         attempts = []
+        quota_ids = ()
         preparation = prepare(context, values)
         while True:
             try:
@@ -1478,6 +1540,9 @@ def model_waitable(function: Callable | None = None, *, client_parameter: str = 
             except Exception as error:
                 error.model_role_route = route_projection(values)
                 propagate_model_control(error)
+                current_ids = getattr(error, "unstarted_quota_attempt_ids", None)
+                quota_ids = (*quota_ids, *current_ids) if quota_ids is not None and current_ids else None
+                error.unstarted_quota_attempt_ids = quota_ids
                 if not can_wait(context, receiver, error, values):
                     raise
                 record_attempts(attempts, error)

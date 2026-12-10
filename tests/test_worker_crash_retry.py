@@ -580,6 +580,107 @@ def test_a_signal_death_takes_the_same_one_retry_and_reserves_no_handoff(tmp_pat
     assert {"worker_crash_signal", "worker_crash_retry_exhausted"} <= TECHNICAL_REASON_CODES  # old rows stay Continue-eligible
 
 
+def test_a_direct_turn_whose_retries_ran_out_before_its_running_row_keeps_its_opening_identity_alone(
+        tmp_path, monkeypatch):
+    """Retries exhausted before the turn's worker wrote its running row (none at all, or only its early origin stub):
+    the failed row the reaper writes keeps the owner row that admitted it in its own reading field, never
+    ``_is_direct_chat``, a chat, metadata or words; a row whose worker ran keeps its own facts and gains nothing. The
+    field changes no Continue decision: with a stored attachment-only original Continue would recover through its own
+    ``origin_message_ref`` (a verified placeholder), the early row's sources still lack it (``owner_source_missing``),
+    exactly as without the field. The crash outcome and its notice are unchanged."""
+    import supervisor.queue as q
+    import supervisor.workers as W
+    from ouroboros import dialogue_store as ds
+    from ouroboros.owner_continue import owner_sources
+    from ouroboros.owner_relay import owner_row_source
+    from ouroboros.task_results import load_task_result, write_task_result
+    from tests._dialogue import chat_rows
+    from tests._store_shared import result_exists
+    from supervisor.worker_health import recover_confirmed_dead_worker
+
+    sent = []
+    monkeypatch.setattr(W, "send_with_budget", lambda chat, text, **_k: sent.append((chat, text)))
+    ds.append(tmp_path, "chat", {"ts": "2027-01-15T11:55:00+00:00", "direction": "in", "chat_id": 1, "user_id": 1,
+                                 "text": "(file attached)", "text_placeholder": True, "source": "web",
+                                 "client_message_id": "fixture-main", "ingress_accepted": True})  # attachment-only
+    ref = owner_row_source(chat_rows(tmp_path)[-1])[0]
+    own = {"chat_id": 7, "client_message_id": "fixture-own", "ts": "2027-01-15T11:56:00+00:00", "text_sha256": "b" * 64}
+    stub = {"chat_id": 1, "origin_message_ref": ref, "origin_message_text": ""}
+    for task_id, before in (("early-death", None), ("stub-death", stub),
+                            ("late-death", {"chat_id": 7, "_is_direct_chat": True, "origin_message_ref": own})):
+        W.WORKERS.clear()
+        W.RUNNING.clear()
+        q.RUNNING = W.RUNNING
+        task = {**_make_task(task_id, attempt=2), "_is_direct_chat": True, "origin_message_ref": ref,
+                "metadata": {"work_kind": "owner", "client_message_id": "fixture-main", "origin_message_ref": ref}}
+        job, _events = _reserved_job(tmp_path, monkeypatch, exitcode=-9, attempt=2, task=task)
+        if before is None:
+            assert not result_exists(tmp_path, task_id)
+        else:
+            write_task_result(tmp_path, task_id, "running", **before)
+        recover_confirmed_dead_worker(job)
+        row = load_task_result(tmp_path, task_id)
+        assert row["status"] == "failed" and row["reason_code"] == "worker_crash_retry_exhausted"
+        assert not row.get("metadata") and "text" not in row
+        if before is None:
+            assert row["admitted_opening_ref"] == ref
+            assert not {"_is_direct_chat", "chat_id", "origin_message_ref", "origin_message_text"} & set(row)
+            gaps = owner_sources(tmp_path, row, task_id)["gaps"]
+            bare = {key: value for key, value in row.items() if key != "admitted_opening_ref"}
+            assert gaps == owner_sources(tmp_path, bare, task_id)["gaps"] and "original_owner_message_text" in gaps
+            # The control: Continue's own field resolves this original, so the earlier write changed admission.
+            assert "original_owner_message_text" not in owner_sources(
+                tmp_path, {**bare, "origin_message_ref": ref}, task_id)["gaps"]
+        elif before is stub:
+            assert row["admitted_opening_ref"] == ref and "_is_direct_chat" not in row
+            assert (row["chat_id"], row["origin_message_ref"]) == (1, ref)  # the stub's own, untouched
+        else:
+            assert "admitted_opening_ref" not in row
+            assert (row["_is_direct_chat"], row["chat_id"], row["origin_message_ref"]) == (True, 7, own)
+    assert [chat for chat, _text in sent] == [1, 1, 1]  # the notice still goes where the task was asked
+
+
+def test_a_direct_turn_retried_before_its_worker_placed_it_keeps_its_opening_ref_on_the_retry_row(
+        tmp_path, monkeypatch):
+    """Review round 3 (N5): the crash's retry row (``interrupted``) of my human's direct turn whose worker recorded
+    nothing keeps the admitting row's ref (``admitted_opening``), so a fence that settles that row alone before the
+    retry places the turn still has it; a row the worker ran gains nothing. The retry is unchanged."""
+    import supervisor.queue as q
+    import supervisor.workers as W
+    from ouroboros import delegate_custody_reconcile
+    from ouroboros import dialogue_store as ds
+    from ouroboros.owner_relay import owner_row_source
+    from ouroboros.task_results import load_task_result, write_task_result
+    from tests._dialogue import chat_rows
+    from supervisor.worker_health import recover_confirmed_dead_worker
+
+    enqueued = []
+    monkeypatch.setattr(q, "enqueue_task", lambda task, front=False: enqueued.append(dict(task)) or task)
+    monkeypatch.setattr(delegate_custody_reconcile, "reconcile_task_runs", lambda *_a, **_k: [])
+    monkeypatch.setattr(W, "reconstruct_task_cost", lambda *_a, **_k: {"cost_accounting_status": "available"})
+    monkeypatch.setattr(W, "send_with_budget", lambda *_a, **_k: None)
+    ds.append(tmp_path, "chat", {"ts": "2027-01-15T11:55:00+00:00", "direction": "in", "chat_id": 1, "user_id": 1,
+                                 "text": "Synthetic two-part request.", "source": "web",
+                                 "client_message_id": "fixture-main", "ingress_accepted": True})
+    ref = owner_row_source(chat_rows(tmp_path)[-1])[0]
+    for task_id, before in (("early-retry", None), ("late-retry", {"chat_id": 1, "_is_direct_chat": True,
+                                                                   "origin_message_ref": ref})):
+        W.WORKERS.clear()
+        W.RUNNING.clear()
+        q.RUNNING = W.RUNNING
+        task = {**_make_task(task_id), "_is_direct_chat": True, "origin_message_ref": ref,
+                "metadata": {"work_kind": "owner", "client_message_id": "fixture-main", "origin_message_ref": ref}}
+        job, _events = _reserved_job(tmp_path, monkeypatch, exitcode=-15, attempt=1, task=task)
+        if before:
+            write_task_result(tmp_path, task_id, "running", **before)
+        recover_confirmed_dead_worker(job)
+        row = load_task_result(tmp_path, task_id)
+        assert row["status"] == "interrupted" and (enqueued[-1]["id"], enqueued[-1]["_attempt"]) == (task_id, 2)
+        assert row.get("admitted_opening_ref") == (ref if before is None else None)
+        if before is None:  # no room fact of its own
+            assert not {"_is_direct_chat", "chat_id", "origin_message_ref"} & set(row)
+
+
 def test_crash_toast_for_a_bound_task_goes_to_its_project_chat(tmp_path):
     """The crash toast is a DIRECT send, so the durable project binding has to
     win over the chat the task was born in: a task converted into a project
@@ -1076,6 +1177,8 @@ def test_retry_queue_transition_is_atomic_and_failure_retains_binding(tmp_path, 
         assert q._queue_lock._is_owned()
         assert job['task_id'] not in W.RUNNING
         assert job['worker'].reaping and task['_attempt'] == 2 and front
+        # The reaper's own readmission of exactly this row: its attested scope stays (``host_readmission``).
+        assert q._HOST_READMISSION.get() == (job['task_id'], 'crash_retry')
         calls.append(task)
         if enqueue_raises:
             raise RuntimeError('fixture enqueue failure')
@@ -1092,6 +1195,7 @@ def test_retry_queue_transition_is_atomic_and_failure_retains_binding(tmp_path, 
         assert job['task_id'] not in W.RUNNING
         W.respawn_worker.assert_called_once_with(0, expected_worker=job["worker"])
     assert len(calls) == 1
+    assert q._HOST_READMISSION.get() is None  # nothing outlives the readmission
 
 
 @pytest.mark.parametrize('cause', ['owner_wait', 'inactive_owner', 'evolution_stopped'])
@@ -1296,7 +1400,6 @@ def test_a_refused_exact_continuation_load_parks_the_same_id_again(tmp_path, mon
     import queue as stdqueue
     import supervisor.queue as q
     from ouroboros import budget_pause
-    from ouroboros.artifacts import task_artifact_dir_path
     from ouroboros.task_results import STATUS_RUNNING, load_task_result, write_task_result
     from supervisor.worker_health import recover_confirmed_dead_worker
     from tests._budget_pause_exact_helpers import _install_queue, _parked
@@ -1307,7 +1410,8 @@ def test_a_refused_exact_continuation_load_parks_the_same_id_again(tmp_path, mon
     assert queue.resume_budget_paused_task("f4")["ok"] is True
     granted = budget_pause.budget_pause_row(tmp_path, "f4")
     if refusal == "source_removed":
-        (task_artifact_dir_path(tmp_path, "f4") / granted["source_ref"]["path"]).unlink()
+        from ouroboros import task_source_store as tss
+        tss.delete_source(tmp_path, "f4", granted["source_ref"]["path"])
     else:  # a newer writer revoked the grant before the worker could load it
         budget_pause.set_budget_pause(
             tmp_path, "f4", {**granted, "state": budget_pause.STATE_PAUSED,

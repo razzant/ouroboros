@@ -391,6 +391,23 @@ def form_counts(snapshot, level):
     return cache[level.addressed]
 
 
+# The floor note's words for its bins of reduced forms (``memory_floor.floor_forms``): first the forms a child's parent
+# sent, then ``form_counts``' kinds.
+FORM_BINS = {"sent": "sent by my parent", "retold": "my telling", "host": "host facts",
+             "emergency": "emergency without my telling", "window": "Window emergency over unread words"}
+
+
+def form_fact(fact):
+    return f"{fact['lines']} lines/{fact['sources']} sources"
+
+
+def forms_text(forms, kinds=("sent", "retold", "host", "emergency")):
+    """Reduced forms as the floor note counts them (``memory_floor.floor_forms``) in its words: each kind's bin, then its
+    labels' lines and sources, or none; the bin of the forms a child's parent sent only where it sent some."""
+    return "; ".join(FORM_BINS[kind] + ": " + (", ".join(f"{label}: {form_fact(fact)}" for label, fact in forms.get(
+        kind, {}).items()) or "none") for kind in kinds if kind != "sent" or forms.get(kind))
+
+
 def _conversation_sources(snapshot):
     sources = snapshot.__dict__.get("_conversation_sources")
     if sources is None:
@@ -695,18 +712,18 @@ def _holding_room(snapshot, level):
             "largest": units}
 
 
-def _rows_reader(room_id, rows):
-    with_pos = [r for r in rows if isinstance(r.get("pos"), int)]
-    if with_pos:
-        low = min(with_pos, key=lambda r: r.get("first_pos", min(r["positions"]) if r.get("positions") else r["pos"]))
-        high = max(with_pos, key=lambda r: r.get("last_pos", max(r["positions"]) if r.get("positions") else r["pos"]))
-        lo = (low.get("stored_bounds") or (low.get("first") or low.get("address"),))[0]
-        hi = (high.get("stored_bounds") or (None, high.get("last") or high.get("address")))[1]
-        if lo and hi:
-            return f"memory_read(room_id='{room_id}', rows=true, from='{lo}', to='{hi}')"
-    addresses = [r["address"] for r in rows if r.get("address")]
-    span = f", from='{addresses[0]}', to='{addresses[-1]}'" if addresses else ""
-    return f"memory_read(room_id='{room_id}', rows=true{span})"
+def _rows_reader(room_id, rows=(), *, bounds=None):
+    """Read captured stored bounds; a legacy multi-row view without positions names only the room."""
+    reader = f"memory_read(room_id='{room_id}', rows=true"
+    if bounds is None:
+        rows = [row for row in rows if row.get("address")]
+        if rows and all(type(row.get("pos")) is int for row in rows):
+            first, last = mv.stored_row_extents(rows)
+            bounds = (first[1], last[1])
+        elif len(rows) == 1:
+            row = rows[0]
+            bounds = row.get("stored_bounds") or (row["address"], row["address"])
+    return f"{reader}, from='{bounds[0]}', to='{bounds[1]}')" if bounds else reader + ")"
 
 
 def _holding_pieces(entries, kind, pieces, label):
@@ -765,6 +782,8 @@ def _hold_conversations(snapshot, gone, hold, price, counts):
                             f"{host_n} host notice{'' if host_n == 1 else 's'}; memory_read(room_id='{remote['room_id']}', rows=true)",
                             _rows_reader(remote["room_id"], host_words))
             rows("owner words in other rooms", "owner", lambda w: conv.owner_pointer(w) if w["id"] in owners else w["line"])
+            if not form:  # a reaction is no word form (``_kind``): the whole form prints each one's fact line
+                rows("reactions in other conversations", "fixed", lambda w: w["line"], lambda w: w.get("kind") == "place_fact")
             for remote in group["rooms"]:
                 for note in remote["notes"] if form < 2 else ():
                     add("notes", mv._note_pointer(note) if form else "\n".join(mv._note_lines([note])),
@@ -797,7 +816,7 @@ def _hold_conversations(snapshot, gone, hold, price, counts):
                     # the capture found it in (the chat in its address only where a view recorded no room).
                     own = gist.get("room_id") or gist["address"].partition("@")[0].removeprefix("row:")
                     spans = (form and data["reply_rooms"].get(work)) or [(own, gist["address"], gist["address"])]
-                    pieces.append((line, [(_rows_reader(room, [{"address": first}, {"address": last}]), 1)
+                    pieces.append((line, [(_rows_reader(room, bounds=(first, last)), 1)
                                           for room, first, last in spans]))
                 _holding_pieces(entries, "work gists", pieces, group["label"])
             if not form:
@@ -815,6 +834,8 @@ def _hold_conversations(snapshot, gone, hold, price, counts):
         if data["owners"]:
             entry = counts.setdefault("owner words in other rooms", {"conversations": 0})
             entry["conversations"] += 1
+        if any(kind == "reactions in other conversations" for kind, *_rest in cache[key]):  # shown whole, not by count
+            counts.setdefault("reactions in other conversations", {"conversations": 0})["conversations"] += 1
 
 
 def telling_emergency(snapshot, level):
@@ -840,14 +861,21 @@ def physical_floor(snapshot, level, mode):
     return False
 
 
+HOLDING = "Holding the room (tokens)"  # the floor note's heading for ``holding_room``'s kinds
+
+
+def whole_text(kind):
+    """Remote untold words are priced whole, what folding them would have to tell, though most stand by count."""
+    return " at whole-text size" if kind == "untold in other conversations" else ""
+
+
 def holding_lines(held, *, short=False):
     """Host facts only: kinds, their source counts and the largest addressable units. A full receipt merges kinds at a
     reader and names up to three largest distinct readers, rooms and ranges holding counted rows; ``short`` (Nano and
     retained ``physical_floor`` stages) shows only the totals by kind."""
     kinds = []
     for kind, tokens in held["tokens"].items():
-        # Remote untold words are priced whole, what folding them would have to tell, though most stand by count.
-        whole = " at whole-text size" if kind == "untold in other conversations" else ""
+        whole = whole_text(kind)
         if short:
             kinds.append(f"{kind} {tokens:,}{whole}")
             continue
@@ -862,6 +890,6 @@ def holding_lines(held, *, short=False):
         if kind == "owner words in other rooms":
             detail.append("whole until I close their conversation with a page")
         kinds.append(f"{kind} {tokens:,}{whole}" + (" (" + "; ".join(detail) + ")" if detail else ""))
-    line = "Holding the room (tokens): " + ", ".join(kinds) + "."
+    line = HOLDING + ": " + ", ".join(kinds) + "."
     return [line] if short else [line, *(
         f"{tokens:,} tokens, {description}" for tokens, description in held["largest"])]

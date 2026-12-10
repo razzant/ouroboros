@@ -12,7 +12,7 @@ from dataclasses import InitVar, dataclass, field, replace
 from functools import cache
 from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional, Tuple
 
-from ouroboros.context_timing import counted
+from ouroboros.context_timing import calibration, counted
 from ouroboros.utils import estimate_tokens
 
 if TYPE_CHECKING:
@@ -35,7 +35,9 @@ def _compact_json(value: Any) -> str:
 
 def resolved_api_surface(route: Any) -> str:
     """The API of the already resolved dispatch target, not an inference from model or account names."""
-    return str((route.get("_resolved_target") or {}).get("api_surface") or "")
+    target = route.get("_resolved_target") or {}
+    from ouroboros.llm_ollama_policy import saved_native_ollama
+    return str(target.get("api_surface") or "") or ("ollama/chat" if saved_native_ollama(target) else "")
 
 
 def _custom_ladder(provider: str, reasoning_effort: str, api_surface: str = "") -> bool:
@@ -131,29 +133,202 @@ def messages_carry_native_images(messages: Any) -> bool:
     return False
 
 
-def estimate_context_prompt_tokens(
-    messages: List[Dict[str, Any]],
-    tools: Optional[List[Dict[str, Any]]] = None,
-    *,
-    provider: str = "",
-    reasoning_effort: str = "",
-    chars: bool = False,
-    base_url: str = "",
-    api_surface: str = "",
-    schema_reference=None,
-) -> int:
-    """Estimate the complete inspectable context shape with bounded images (``chars``: its JSON characters).
+def cold_start_witness(root: Any, route_fp: str, model: str, view_kind: str, local: Any = None,
+                       sendable: Optional[int] = None) -> Optional[Tuple[str, str, int, float, str]]:
+    """A cold local start's private count of what it sends: ``(route_fp, view_kind, size, density, effort)``, or None.
 
-    A local server (``llm_openai_compatible.local_server_route`` of ``provider`` and ``base_url``, the sender's
-    own predicate) is sent a declared leading system message as one system message and a notice opening the task,
-    that system message as one string on the person's own server (``llm_openai_compatible.project_route_system``,
-    the sender's own copy), and is priced so; any other route, a compatible one whose address is not given
-    included, is priced as it is sent, without the notice."""
+    Only a fresh ordinary start in the owner's Nano mode takes one (owner 15.11 and 28.11: the minimum Nano view is
+    priced by an exact count on this computer; chars/4 under-counts Cyrillic, code and JSON). Every other start plans
+    as the development branch does (r36b, four reviewers of four): a Max or Low start (a count of a dense uncut
+    request priced, and lowered, a folded view of another make-up), a restored one (``ContextCore.held_note_resume``,
+    the mark of a cold return, held notes or none: it sends its saved dialogue, which a fresh sample cannot measure)
+    and an own wake (it plans on the density its route has accumulated, else its model's estimate; owner 02.12;
+    Astra r19: a sample's density priced the wake's whole request of another make-up).
+    ``local`` is a start's ``(route, forms, usable)``: ``forms.rows(mode, texts)`` renders its uncut request in a
+    mode (``texts``: the story and room the memory view stands in, one-letter markers without), ``forms.schemas(mode)``
+    its tools, ``forms.core`` its capture, ``forms.preferred`` and ``forms.effort`` its mode and effort; ``sendable``
+    the size the start's density then multiplies. With no fresh witness at that size the instance counts, once and
+    without generating, the Nano request with its story and room up to ``sendable``. The count is this start's own fact, kept on
+    ``forms.cold_sample`` and carried by its plan to its first send while that is the request it measured
+    (``own_count``: its route and effort); no other start reads it (council 04.12, four of four: r31-r34 found a
+    count of a request the send did not carry reaching a second start through the shared store). Only a send's own
+    count is filed (``context_anchor``). Nothing is asked for a request with images (the server counts their
+    placeholders), for one too small to be recorded or too small for the resolver to compare with ``sendable``, or
+    while the server's slot is busy or an owner's limit of zero or less leaves no queue to wait in: then, as where
+    the server cannot count, the start stays cold, as before. The sample it renders and counts is advice beside the
+    build, whose walk renders the same story and room again by design: its work stands in the build's receipt as
+    calibration (``context_timing.calibration``), never read there as work done again (``context_health``)."""
+    route, forms, usable = local or ({}, None, None)
+    # The owner's Nano: the rule of a send's ``owner_nano`` profile (``loop_model_call._main_context_profile``) and of
+    # ``context_fit._wire_room``, ``context_input_selection.rescued_start``.
+    if (str((route or {}).get("provider") or "") != "local" or view_kind == "own_wake"
+            or forms.preferred != "nano" or forms.core.held_note_resume is not None):
+        return None
+    try:
+        with calibration():
+            return _count_cold_start(root, route_fp, model, view_kind, forms, usable, sendable)
+    except Exception:  # a count is advice: the start keeps its estimate
+        return None
+
+
+def own_count(sample: Any, route_fp: Any, effort: Any) -> Any:
+    """``sample``, a start's private count (``cold_start_witness``), where a request is the one it measured, on
+    ``route_fp`` at ``effort``; else None, and a rebind that leaves either drops it for good (r36b, four of four)."""
+    return sample if sample and (sample[0], sample[4]) == (route_fp, effort) else None
+
+
+def start_density(root: Any, route_fp: str, model: Any, view_kind: Any, size: Optional[int],
+                  sample: Any = None, effort: Any = "") -> Tuple[float, str]:
+    """A request's density at ``size``: the comparable witness ``capability_evidence.resolve_main_token_density``
+    reads for this route and view, else its start's own private count where it is that request's (``own_count``),
+    for this view at a comparable size, else that resolver's cold estimate."""
+    from ouroboros.capability_evidence import resolve_main_token_density
+
+    observed = resolve_main_token_density(root, route_fp, model, estimate_tokens=size, view_kind=view_kind)
+    if (observed[1] == "cold_estimate" and (own := own_count(sample, route_fp, effort)) and own[1] == view_kind
+            and size and size / 2 <= own[2] <= size * 2):
+        return float(own[3]), "fresh_route_usage"
+    return observed
+
+
+def _count_cold_start(root, route_fp, model, view_kind, forms, usable, sendable):
+    from ouroboros.capability_evidence import _TOKEN_DENSITY_MIN_CHARS, _density_of
+
+    if not route_fp or not sendable or sendable * 4 < _TOKEN_DENSITY_MIN_CHARS:
+        return None  # an observation this small is never recorded, so every start would ask again
+    known = getattr(forms, "cold_sample", None)
+    if start_density(root, route_fp, model, view_kind, sendable, known, forms.effort)[1] != "cold_estimate":
+        return known  # warm at the size the start consumes
+    shown = []
+
+    def sample():  # rendered once the slot is held (Astra r13): a busy server's start renders no story or room for it
+        shown.append(_cold_start_sample(forms, usable, sendable) or (None, None, 0))
+        rows, schemas, chars = shown[0]
+        if rows is None or messages_carry_native_images(rows) or chars < _TOKEN_DENSITY_MIN_CHARS:
+            return None
+        if not sendable / 2 <= (chars + 3) // 4 <= sendable * 2:
+            return None  # a count the resolver could not compare at ``sendable`` would be asked for on every start
+        return rows, schemas
+
+    exact = _instance_count(sample, None, effort=forms.effort,  # its schemas are the sample's, rendered with it
+                            role=getattr(forms, "model_role", "main"))
+    size = (shown[0][2] + 3) // 4 if exact > 0 else 0
+    if exact > 0 and (density := _density_of(size * 4, exact)) > 0:
+        forms.cold_sample = (route_fp, view_kind, size, density, forms.effort)
+        return forms.cold_sample
+    return None
+
+
+def _cold_start_sample(forms, usable, sendable):
+    """``(rows, schemas, chars)``: the owner-Nano request, its story and room rendered up to ``sendable``; None when
+    ``usable`` does not hold it even without memory."""
+    schemas = forms.schemas("nano")
+    frame = estimate_context_prompt_tokens(forms.rows("nano", ("", "")), schemas, provider="local",
+                                           reasoning_effort=forms.effort, chars=True)
+    if usable is not None and (frame + 3) // 4 > usable:
+        return None
+    story, room = "", ""
+    budget = int(sendable) * 4 - frame
+    if budget > 0 and getattr(forms.core, "memory_view_json", ""):
+        from ouroboros.memory_view import render_room, render_story, snapshot_from_json
+
+        snapshot = snapshot_from_json(forms.core.memory_view_json)
+        room = render_room(snapshot)[:budget]  # the marks and the room first, then the story
+        story = render_story(snapshot)[:max(0, budget - len(room))]
+    rows = forms.rows("nano", (story, room))
+    return rows, schemas, estimate_context_prompt_tokens(rows, schemas, provider="local",
+                                                         reasoning_effort=forms.effort, chars=True)
+
+
+def _instance_count(rows, schemas=None, *, effort: str = "", role: str = "main") -> int:
+    """The serving instance's exact count of these rows, or 0. ``rows`` may instead render them (None: nothing to
+    count), or ``(rows, schemas)`` where no ``schemas`` are given, once the slot is held, so nothing is rendered for a
+    count that cannot open; the count goes to the port of the slot it holds (Astra r13). The helper price a count
+    outside a Main attempt binds stays in its own context copy (``llm_helper_window._PRICED``); the server's slot, an
+    owner's finite one or the one it computes with none chosen, is tried once before anything is rendered, never
+    waited for, and held through the count (Astra r12), and an owner's limit of zero or less has no queue to try, so
+    no count opens beside a generation and its timeout. The count prepares and seals its own candidate as a send
+    does, at the start's ``effort``, so effort ``none``'s template switch is counted as it is sent (Astra r14: 71 808
+    planned, 71 810 sent on Qwen's template), and as the ``role`` of the work it sends (``model_slots.served_work_role``;
+    Astra r30: a local subagent counted with Main's switch): the lane's estimates of it stand in the build's work
+    receipt as calibration (``context_timing.calibration``). The candidate is the ordinary copy, by name
+    (``alternating=False``): an estimate prices that copy and is no sender, so it neither reads nor writes a strict
+    route's record (``local_role_order``: the three senders alone, council S4), and turns a strict template refuses
+    leave no count."""
+    import contextvars
+
+    from ouroboros.context_budget import LocalContextTooLargeError
+    from ouroboros.llm import LLMClient
+    from ouroboros.loop_llm_call import MAIN_LOOP_MAX_TOKENS
+    from ouroboros.model_concurrency import _attempt_measurement_slot, _chosen_cap, built_in_route
+    from ouroboros.send_clock import MainSendClock
+
+    def count(sent, schemas) -> int:
+        with calibration(), MainSendClock(None).bound():  # a planning count stamps no clock line of a Main call
+            target, _candidate = LLMClient()._prepared_local_candidate(
+                sent, schemas, MAIN_LOOP_MAX_TOKENS, "auto", None, effort, held=True, base_url=queue["base_url"],
+                alternating=False, model_role=role)  # the ordinary copy by name; the work's switch, as sent
+        measured = target.get("local_input_measurement") or {}
+        return int(measured.get("input_tokens") or 0) if measured.get("input_is_exact") else 0
+
+    cap, queue = _chosen_cap(), built_in_route()  # the queue its generations stand in
+    held = _attempt_measurement_slot(queue["usage_model"], queue) if cap is None or cap > 0 else None
+    if held is None:  # busy, or no queue at all: a generation may hold the server
+        return 0
+    try:
+        sent = rows() if callable(rows) else rows
+        if schemas is None and sent is not None:  # a renderer that knows its schemas once it rendered
+            sent, schemas = sent
+        return 0 if sent is None else contextvars.copy_context().run(count, sent, schemas)
+    except LocalContextTooLargeError as refused:  # an uncut request over the window was still counted exactly
+        return int((refused.refused_candidate or {}).get("input_tokens") or 0)
+    finally:
+        if held is not None:
+            held.close()
+
+
+def exact_view_fits(view, schemas, usable: Optional[int], start: Any) -> bool:
+    """Whether the serving instance's exact count of a minimum view an estimate refused (``rescued_start``) is within
+    ``usable``, before the round's own lines its send adds and counts. ``view`` renders that view's request rows only
+    once its count can open: a busy slot or no queue walks nothing. ``start`` (the start's request forms) holds the one
+    such count a start asks: the same rows again reuse it, other rows are not counted. Images, a busy slot, a server
+    that cannot count, or a count that raises (advice, as ``cold_start_witness``'s) leave the refusal standing; the
+    view's own error is the start's, as before."""
+    asked, shown, failed = getattr(start, "exact_view", None), [], []
+    if usable is None:
+        return False
+    if asked is not None:  # the start's one count: the same rows again reuse it
+        if view() != asked[0]:
+            return False
+    else:
+        def rows():
+            try:
+                shown.append(view())
+            except Exception as error:  # raised again below, outside the count's advice
+                failed.append(error)
+                return None
+            return None if messages_carry_native_images(shown[0]) else shown[0]
+
+        try:
+            counted = _instance_count(rows, schemas, effort=getattr(start, "effort", ""),  # the send's effort (r15)
+                                      role=getattr(start, "model_role", "main"))  # and its work's role (r31)
+        except Exception:  # a count is advice: the refusal stands
+            counted = 0
+        if failed:
+            raise failed[0]
+        if not shown:
+            return False
+        asked = start.exact_view = (shown[0], counted)
+    return 0 < asked[1] <= usable  # the one rule, the first count's and its reuse alike (Opus r12, A2)
+
+
+def _bounded_prompt_rows(rows):
+    """Normalize estimator rows without consulting a provider or touching the source."""
     from ouroboros.anthropic_native_custody import (
         context_custody_proxy,
         custody_private_key,
     )
-    from ouroboros.context_budget import HOST_CONTEXT_KIND_KEY, HOST_TEXT_SHA_KEY, ROW_ONLY_HOST_KEYS, IMAGE_BLOCK_CHAR_EQUIVALENT
+    from ouroboros.context_budget import IMAGE_BLOCK_CHAR_EQUIVALENT
 
     def project(value: Any, *, part: bool = False, envelope: bool = False) -> Any:
         if isinstance(value, list):
@@ -184,38 +359,127 @@ def estimate_context_prompt_tokens(
                 row[key] = project(child, part=key in ("content", "parts"))
         return row
 
+    return project(rows, envelope=True)
+
+
+def _prompt_estimator_shapes(messages, tools, *, provider="", reasoning_effort="", base_url="", api_surface="",
+                             schema_reference=None):
+    """The canonical row positions and the route's whole estimator candidates."""
+    from ouroboros.context_budget import HOST_CONTEXT_KIND_KEY, HOST_TEXT_SHA_KEY, ROW_ONLY_HOST_KEYS
     from ouroboros.review_history_view import REVIEW_HISTORY_MESSAGE_KEY, REVIEW_CONTEXT_INDEX_KEY
     from ouroboros.tool_result_record import TOOL_RESULT_RECORD_KEY
 
     from ouroboros.llm_messages import DISPLAY_KEY, HOST_ONLY_MESSAGE_KEYS, STABLE_PREFIX_BLOCKS_KEY
+    from ouroboros.reasoning_artifacts import project_wire_reasoning
 
-    # These top-level host receipts remain canonical but are absent from sends (the leading system message's stable
-    # block count included: every send copy pops it, so the density witness never counted it).
-    # Do not strip same-named keys inside native payloads or user/tool arguments.
     hidden = {HOST_CONTEXT_KIND_KEY, HOST_TEXT_SHA_KEY, *ROW_ONLY_HOST_KEYS, REVIEW_HISTORY_MESSAGE_KEY, REVIEW_CONTEXT_INDEX_KEY,
               TOOL_RESULT_RECORD_KEY, STABLE_PREFIX_BLOCKS_KEY, DISPLAY_KEY}
 
     def visible(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        rows = [{key: value for key, value in message.items() if key not in hidden} for message in rows]
+        cleaned = [project_wire_reasoning({k: v for k, v in m.items() if k not in hidden},
+                                          provider=provider, api_surface=api_surface) for m in rows]
         return [{**message, "content": [
             {key: value for key, value in block.items() if key not in HOST_ONLY_MESSAGE_KEYS}
             if isinstance(block, dict) else block for block in message["content"]]}
-            if isinstance(message.get("content"), list) else message for message in rows]
+            if isinstance(message.get("content"), list) else message for message in cleaned]
 
-    def serialized(projected_messages: Any, projected_tools: Any) -> str:
-        text = _compact_json({"messages": project(projected_messages, envelope=True), "tools": projected_tools})
-        counted("request_serializations", key=hash(text))
-        return text
-
-    shapes = _request_shapes(visible(messages), tools, provider, reasoning_effort, api_surface=api_surface,
+    canonical = visible(messages)
+    shapes = _request_shapes(canonical, tools, provider, reasoning_effort, api_surface=api_surface,
                              schema_reference=schema_reference)
     if sends_local_copy(provider, base_url):  # from the declarations visible() drops
         from ouroboros.llm_openai_compatible import project_route_system
 
         local = project_route_system({"provider": provider, "base_url": base_url}, messages)
         shapes = ((visible(local), shapes[0][1]),) if local is not messages else shapes
+    return canonical, shapes
+
+
+def estimate_context_prompt_tokens(
+    messages: List[Dict[str, Any]],
+    tools: Optional[List[Dict[str, Any]]] = None,
+    *,
+    provider: str = "",
+    reasoning_effort: str = "",
+    chars: bool = False,
+    base_url: str = "",
+    api_surface: str = "",
+    schema_reference=None,
+) -> int:
+    """Estimate the complete inspectable context shape with bounded images (``chars``: its JSON characters).
+
+    A local server (``llm_openai_compatible.local_server_route`` of ``provider`` and ``base_url``, the sender's
+    own predicate) is sent a declared leading system message as one system message and a notice opening the task,
+    that system message as one string on the person's own server (``llm_openai_compatible.project_route_system``,
+    the sender's own copy), and is priced so; any other route, a compatible one whose address is not given
+    included, is priced as it is sent, without the notice."""
+    def serialized(projected_messages: Any, projected_tools: Any) -> str:
+        text = _compact_json({"messages": _bounded_prompt_rows(projected_messages), "tools": projected_tools})
+        counted("request_serializations", key=hash(text))
+        return text
+
+    _, shapes = _prompt_estimator_shapes(messages, tools, provider=provider, reasoning_effort=reasoning_effort,
+                                        base_url=base_url, api_surface=api_surface, schema_reference=schema_reference)
     longest = max(len(serialized(*shape)) for shape in shapes)
     return longest if chars else max(1, (longest + 3) // 4)
+
+
+def _prompt_row_chars(row):
+    """Canonical producer weights and the whole row's characters in the compact JSON."""
+    if row.get("role") == "system" and isinstance(row.get("content"), list) and row["content"]:
+        blocks = tuple(len(_compact_json(block)) for block in row["content"])
+        return blocks, len(_compact_json({**row, "content": []})) + sum(blocks) + len(blocks) - 1
+    chars = len(_compact_json(row))
+    return (chars,), chars
+
+
+def producer_prompt_chars(messages, tools, **route):
+    """Canonical row/block weights, message-body budget, declarations and total for one estimate.
+
+    Uses the same bounded representation and longest *whole* route shape as the fit estimate;
+    declarations come from that shape, not the maximum declarations of a different one. The
+    message-body budget excludes the outer array and its commas. Row/block framing, including
+    any route-added material without an attributable slot, is accounted for by the caller.
+    """
+    canonical, shapes = _prompt_estimator_shapes(messages, tools, **route)
+    canonical_sizes = [_prompt_row_chars(row) for row in _bounded_prompt_rows(canonical)]
+    canonical_body = sum(size for _weights, size in canonical_sizes)
+
+    def dimensions(shape):
+        rows, declarations = shape
+        punctuation = 2 + max(0, len(rows) - 1)  # the messages array's brackets and commas
+        body = canonical_body if rows is canonical else len(_compact_json(_bounded_prompt_rows(rows))) - punctuation
+        schemas = len(_compact_json(declarations))
+        return body + punctuation + schemas, body, schemas if declarations else 0
+
+    members, body, schemas = max(map(dimensions, shapes), key=lambda size: size[0])
+    framing = len(_compact_json({"messages": [], "tools": []})) - 4  # exclude both empty array values
+    return [weights for weights, _size in canonical_sizes], body, schemas, members + framing
+
+
+def reconcile_prompt_parts(parts, body, schemas, total, density):
+    """Attribute shares of one estimate, never charge a separate prompt envelope for a part."""
+    # Transformations can shrink canonical rows or add unmapped material. Bound the former
+    # proportionately; leave the latter and all common framing unassigned to transcript owners.
+    weight = sum(chars for _kind, _name, _rows, chars in parts)
+    apportioned = min(weight, body)
+    pieces = [("tool schemas", "tool schemas", (), schemas)]
+    before, through = 0, 0
+    for kind, name, rows, chars in parts:
+        through += chars
+        share = through * apportioned // weight if weight else 0
+        pieces.append((kind, name, rows, share - before))
+        before = share
+    frame = "request framing and unattributed projection"
+    pieces.append((frame, frame, (), total - schemas - apportioned))
+    # Apply the whole estimator's char→token rounding and density to cumulative positions;
+    # adjacent differences telescope even when many small parts carry fractions of a token.
+    previous, through, priced = 0, 0, []
+    for kind, name, rows, chars in pieces:
+        through += chars
+        tokens = math.ceil(((through + 3) // 4) * density)
+        priced.append((kind, name, rows, tokens - previous))
+        previous = tokens
+    return priced
 
 
 def sends_local_copy(provider: str, base_url: str) -> bool:
@@ -227,7 +491,8 @@ def sends_local_copy(provider: str, base_url: str) -> bool:
 
 
 class UncapturedStartToolShape(RuntimeError):
-    """A paired preview requires a tool price input the task never observed."""
+    """A fresh start walk (``context_input_selection.start_view``) requires a tool price input the task never
+    observed."""
 
 
 def start_schema_observer(schemas):
@@ -255,7 +520,8 @@ def start_schema_observer(schemas):
 
 @dataclass(frozen=True)
 class StartToolPrice:
-    """Evidence for the paired memory preview, not a reusable catalog or a grant."""
+    """Evidence of the tool inputs a start priced, for its names (``ContextFitPlan.start_schema_names``) and a fresh
+    start walk of its frame (``context_input_selection.start_view``); not a reusable catalog or a grant."""
 
     route: tuple[str, str, str]
     frames: tuple[tuple[bool, tuple[tuple[str, ...], tuple[str, ...]]], ...]
@@ -272,7 +538,8 @@ class StartToolPrice:
 
 
 def counterfactual_start_shape(plan):
-    """Price a hypothetical memory with the observed tool inputs, without consulting current tool availability."""
+    """Price a fresh start of this plan's frame with the observed tool inputs, without consulting current tool
+    availability."""
     from ouroboros.provider_models import tool_schema_limit
 
     schemas = json.loads(plan.start_tool_schemas_json)
@@ -306,15 +573,13 @@ def counterfactual_start_shape(plan):
             return [by_name[name] for name in names], [{"role": "user", "content": text} for text in notices]
 
         shape["tool_frames"] = lambda mode: frame(mode == "nano")
-        preferred = modes.get(plan.preferred_mode == "nano")
-        return shape, len(preferred[0]) if preferred is not None else None
-    return shape, len(plan.start_schema_names(plan.preferred_mode) or ())
+    return shape
 
 
 def _frame_choices(tool_schemas, *, resident, nano_base, low_tools, nano_tools, tool_frames,
                    window_record, window_tokens, admitted, preferred, output_reserve, working_reserve_tokens,
-                   standing_pins=None):
-    """Resolve per-frame tools and admissible window before pricing any memory; alternative tools stay lazy."""
+                   standing_pins=None, charge_tool_schemas=True):
+    """Resolve the frame's tool names and window. Price schema bytes only if this request can carry them."""
     from ouroboros.context_budget import context_mode_limits
     from ouroboros.tool_policy import passthrough_tool_schemas, select_tool_schemas
 
@@ -339,7 +604,14 @@ def _frame_choices(tool_schemas, *, resident, nano_base, low_tools, nano_tools, 
                   if record and record.usable is not None else window_tokens)
         return target, reserve, window, record
 
-    return tools_for, limits
+    if charge_tool_schemas:
+        return tools_for, limits
+
+    @cache
+    def without_schema_bytes(mode):
+        return replace(tools_for(mode), schemas=())  # keep chosen names for the memory reader's paths
+
+    return without_schema_bytes, limits
 
 
 def required_book_addition(plan: Any, mode: str) -> int:
@@ -437,6 +709,7 @@ class MainFitMeasurement:
     no_memory_tokens: Optional[int] = None
     window_boundary_tokens: Optional[int] = None
     requested_load_window: Optional[int] = None
+    target_input_tokens: Optional[int] = None
     window_record: InitVar[Optional[WindowRecord]] = None  # carried only to the actual admission predicate
 
     reprojection_anchor: InitVar[Optional[InputAnchor]] = None  # only if this round used it to price the input
@@ -535,12 +808,13 @@ def measure_main_fit(
     the reclaim goal (deficit + ``reclaim_low_water_margin``) and the reply allowance are facts for
     the round and recovery. A known window with no tool-result room starts the same refusal
     passes before sending (owner revision, 20 October 2026); an unknown window never does.
-    Both deficits count the mode's reply floor or the route's larger working reserve; the reply the
-    candidate will actually get is ``reply_allowance_tokens``. The recorded target facts compare the
-    whole candidate; the reclaim goal, the reply and tool delivery are sized without a directly required
-    handbook (``required_book_addition``), which only the capacity deficit charges, beside that reply.
+    Owner-selected Low's 250K target is input-only (``min(250K, usable)`` when the window is known,
+    else 250K) and purely economic (never sets an automatic reclaim goal). Nano's target and
+    physical capacity count the mode's reply floor or larger working reserve; the reply the
+    candidate actually gets is ``reply_allowance_tokens``. Recorded target facts compare the whole
+    candidate; reclaim goal, reply and tool delivery size without a directly required handbook.
     """
-    from ouroboros.capability_evidence import canonical_evidence_root, is_known, resolve_main_token_density
+    from ouroboros.capability_evidence import canonical_evidence_root, is_known
     from ouroboros.context_budget import (
         OWNER_LOW_TARGET_TOKENS, OWNER_NANO_TARGET_TOKENS, context_mode_limits, main_reply_ceiling, main_reply_may_grow,
         reply_allowance_tokens,
@@ -553,8 +827,8 @@ def measure_main_fit(
     density, basis = ((1.0, "cold_estimate") if plan.window_basis == "estimator" else
                       (float(refused_density), "refused_input") if refused_density else
                      (float(anchor.density), "fresh_route_usage") if anchor is not None else
-                      resolve_main_token_density(canonical_evidence_root(), plan.route_fp, plan.model,
-                                                 estimate_tokens=raw_input, view_kind=plan.view_kind))
+                      start_density(canonical_evidence_root(), plan.route_fp, plan.model,  # its own count
+                                    plan.view_kind, raw_input, getattr(plan, "cold_sample", None), reasoning_effort))
     # The anchor carries its accepted U: a send's image preparation stays counted, never priced twice.
     price = anchor.measure if anchored else lambda raw: math.ceil(raw * density)
     estimated_input = price(raw_input)
@@ -598,15 +872,15 @@ def measure_main_fit(
         nano=nano, owner_nano=profile == "owner_nano", input_tokens=estimated_input - book,
         raw_input_tokens=raw_input - raw_book, window_tokens=capacity, window_record=current,
         cold_estimate=(basis == "cold_estimate"))
-    target_deficit = max(0, total - target) if target is not None else None
+    target_input = (min(OWNER_LOW_TARGET_TOKENS, current.usable) if current.usable is not None else OWNER_LOW_TARGET_TOKENS
+                    ) if profile == "owner_low" else None
+    target_deficit = (max(0, estimated_input - target_input) if target_input is not None
+                      else max(0, total - target) if target is not None else None)
     physical_input = current.input_room(reply if book else 0, under_way=True)
     capacity_deficit = max(0, estimated_input - physical_input) if physical_input is not None else None
-    economic_deficit = None if target_deficit is None else max(0, target_deficit - book)
+    economic_deficit = None if target_deficit is None or profile == "owner_low" else max(0, target_deficit - book)
     ordinary_capacity_deficit = None if capacity is None else max(0, total - book - capacity)
-    deficit = max(
-        [value for value in (economic_deficit, ordinary_capacity_deficit) if value is not None]
-        or [0]
-    )
+    deficit = max([v for v in (economic_deficit, ordinary_capacity_deficit) if v is not None] or [0])
     margin = reclaim_low_water_margin(target, current.boundary) if deficit > 0 else 0
     goal = deficit + margin
     from ouroboros.context_view_facts import window_projection
@@ -615,6 +889,7 @@ def measure_main_fit(
         window=window_projection(current, under_way=True),
         view_kind=plan.view_kind,
         requested_load_window=getattr(plan, "requested_load_window", None),
+        target_input_tokens=target_input,
         route_fp=str(plan.route_fp or ""),
         round_id=str(round_id or ""),
         profile=profile,
@@ -709,6 +984,7 @@ def _physical_context_for_fit(disposition: MainFitDisposition, plan: Any = None)
         window_witness_bound=getattr(measurement, "window_witness_bound", False),
         window_observation_fp=measurement.window_observation_fp,
         requested_load_window=getattr(measurement, "requested_load_window", None),
+        target_input_tokens=getattr(measurement, "target_input_tokens", None),
         required_book_tokens=measurement.required_book_tokens, preferred_mode=measurement.preferred_mode,
         mode_cause=measurement.mode_cause, no_memory_tokens=measurement.no_memory_tokens,
         window_boundary_tokens=measurement.window_boundary_tokens,

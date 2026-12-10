@@ -126,7 +126,7 @@ def test_evolution_after_a_recovery_waits_for_the_owner_then_resumes(root, monke
     state.update_state(lambda live: live.__setitem__("last_owner_message_at", "now"))  # the recovery write
     pending = []
     queue.init_queue_refs(pending, {}, {"value": 0})
-    monkeypatch.setattr(state, "TOTAL_BUDGET_LIMIT", 0.0)
+    monkeypatch.setenv("TOTAL_BUDGET", "0")  # no global limit
     monkeypatch.setattr(queue, "send_with_budget", lambda *a, **k: None)
     monkeypatch.setattr(lifecycle, "evolution_block_reason", lambda: "")
     queue.enqueue_evolution_task_if_needed()
@@ -1625,8 +1625,10 @@ def test_an_owner_restart_never_replaces_a_panic_flag_still_owed_its_controls(ro
     assert flag.read_text() == "panic" and active_restart_transaction(root)["door"] == "owner_restart"
     monkeypatch.setattr(worker_chat_lane, "_pool", lambda: SimpleNamespace(DRIVE_ROOT=root, load_state=state.load_state))
     state.save_state(_prior())
+    from ouroboros.installation_stop import hold_input, panic_input
+    hold_input(root, panic_input(root))  # what this boot's queue restore held its work by
     worker_chat_lane.auto_resume_after_restart()  # the owner-restart boot still settles the Panic debt
-    assert not flag.exists()
+    assert flag.read_bytes() == b""
     assert state.control_value(state.load_state(), "bg_consciousness_enabled") == (True, False)
 
 
@@ -1640,13 +1642,15 @@ def test_boot_consumes_the_panic_flag_only_after_its_controls_are_durable(root, 
     state.STATE_LAST_GOOD_PATH.unlink()
     flag = root / "state" / "panic_stop.flag"
     _write(flag, b"panic")
+    from ouroboros.installation_stop import hold_input, panic_input
+    hold_input(root, panic_input(root))  # what this boot's queue restore held its work by
     worker_chat_lane.auto_resume_after_restart()  # initialized state unavailable: controls not durable
-    assert flag.exists()
+    assert flag.read_bytes() == b"panic"
     # The retained queue is now prior history: repair known state, never mint defaults.
     state.STATE_PATH.write_bytes(primary)
     state.STATE_LAST_GOOD_PATH.write_bytes(backup)
     worker_chat_lane.auto_resume_after_restart()
-    assert not flag.exists()
+    assert flag.read_bytes() == b""
     live = state.load_state()
     for key, value in (("evolution_mode_enabled", False), ("bg_consciousness_enabled", False),
                        ("evolution_owner_stopped", True)):
@@ -1966,6 +1970,37 @@ def test_recovery_uses_existing_owner_stop_evidence_without_reset(root):
     assert state.control_value(restored, "evolution_owner_stopped") == (True, True)
     assert state.control_value(restored, "evolution_mode_enabled") == (True, False)
     assert state.control_value(restored, "owner_chat_id") == (True, _prior()["owner_chat_id"])
+
+
+@pytest.mark.parametrize("mark", [{"source": "backup"}, {"source": "backup", "unconfirmed": "owner_id"},
+                                  {"unconfirmed": ["owner_id", 7]}, "backup", None], ids=json.dumps)
+@pytest.mark.parametrize("writer", ["none", "routine", "mark", "confirm", "missing", "save", "boot"])
+def test_no_writer_proves_a_control_out_of_a_recovery_mark_that_lists_none(root, writer, mark):
+    """#5015 F2: a present recovery mark that is not an object with a list of names proves no control to a reader, and
+    every writer that carries it on keeps them all unknown but the ones it decides itself."""
+    from supervisor import evolution_lifecycle as lifecycle
+
+    state.save_state(_prior())
+    saved = json.loads(state.STATE_PATH.read_bytes())
+    if writer == "missing":
+        saved.pop("owner_id")
+    _write(state.STATE_PATH, {**saved, "panic_ingress_receipt": {"inode": 1}, state.RECOVERY_KEY: mark})
+    decided = set()
+    if writer == "mark":
+        state.update_state(lambda live: state.mark_unconfirmed(live, "owner_chat_id"))
+    elif writer == "confirm":
+        decided = {"evolution_owner_stopped"}
+        state.update_state(lambda live: live.update(evolution_owner_stopped=True), confirm=tuple(decided))
+    elif writer == "save":
+        state.save_state(_prior(panic_ingress_receipt={"inode": 1}))
+    elif writer == "boot":
+        assert lifecycle.record_evolution_stop_intent("owner", "fixture stop")
+        decided = {"evolution_mode_enabled", "evolution_owner_stopped", "evolution_stop_source", "post_task_autostop"}
+        state.init_state()
+    elif writer != "none":
+        state.update_state(lambda live: live.update(last_owner_message_at="now"))
+    for shown in (state.load_state(), json.loads(state.STATE_PATH.read_bytes())):
+        assert {key for key in state.CONTROL_KEYS if state.control_value(shown, key)[0]} == decided
 
 
 def test_raw_campaign_and_state_errors_do_not_skip_actual_stop_cancellation(root, monkeypatch):

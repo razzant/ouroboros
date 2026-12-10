@@ -68,6 +68,8 @@ _ADDED_OWNERS = {
     "USAGE_DISPLAY_LOCK_TIMEOUT_SEC": runtime_limits,
     # The kill-and-reap bound of one captured local Git read (vcs_read history and identity).
     "GIT_READ_CAPTURE_TIMEOUT_SEC": runtime_limits,
+    # The answer bound of one first clone in a capture's helper process (``artifact_storage._FirstClones``).
+    "ARTIFACT_CLONE_REPLY_SEC": runtime_limits,
     "IMMEDIATE_SETTINGS": settings_scales,
     "RESTART_REQUIRED_SETTINGS": settings_scales,
     # When a saved choice is consumed (the Settings row's timing): one label over the sets above, the route
@@ -133,6 +135,7 @@ _ADDED_OWNERS = {
     "GITHUB_LOCAL_REVISION": settings_defaults,
     "legacy_github_blank": settings_defaults,
     "get_finalization_grace_sec": runtime_limits,
+    "CHILD_RESUME_CONFIRM_WAIT_SEC": runtime_limits,
     "PROMOTE_CONFIRM_WAIT_SEC": runtime_limits,
     "get_promote_confirm_wait_sec": runtime_limits,
     "ROUTING_MANIFEST_RESULT_ROWS": runtime_limits,
@@ -151,6 +154,9 @@ _ADDED_OWNERS = {
     "send_processing_options": model_slots,
     "processing_on_target": model_slots,
     "moved_send_processing_options": model_slots,
+    # The role whose work one send serves: a fallback row's is the work's own binding, so the built-in lane's
+    # template switch and a fresh start's count follow the work, not the fallback slot (context_fit, llm_local).
+    "served_work_role": model_slots,
     "normalize_processing_preference": model_slots,
     "resolve_processing_preference": model_slots,
     # Main and call tiers, including Ultrafast, and their /api/state projection.
@@ -158,6 +164,18 @@ _ADDED_OWNERS = {
     "normalize_call_tier": model_slots,
     "processing_tiers": model_slots,
     "MODEL_ROLE_SETTINGS": model_slots,
+    "ROLE_FOLLOWS": model_slots,
+    "log": model_slots,
+    "_ENV_RETIRED_PROCESSING_WARNED": model_slots,
+    "_role_breaks_follow": model_slots,
+    "_follow_chain": model_slots,
+    "_same_physical_route": model_slots,
+    "_authored_role_option_with_owner": model_slots,
+    "_effective_slot_view": model_slots,
+    "migrate_retired_processing_preference": model_slots,
+    "apply_retired_processing_for_env_slots": model_slots,
+    "carry_env_slot_processing_migration": model_slots,
+    "_legacy_env_processing_preference": model_slots,
     "normalize_model_role_options": model_slots,
     "model_role_option": model_slots,
     # A role's pin and window are its configured route's engine's own (the Remote switch places routes elsewhere).

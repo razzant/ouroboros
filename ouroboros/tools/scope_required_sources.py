@@ -31,7 +31,7 @@ from ouroboros.runtime_mode_policy import (
 # Manifest policy identity. It rides the commit gate's review-contract
 # fingerprint, so a change to what a scope reviewer is owed lapses recorded
 # free-replay authority instead of surviving it.
-SCOPE_REQUIRED_SOURCES_POLICY = "v4"
+SCOPE_REQUIRED_SOURCES_POLICY = "v6"
 
 # The logical root every row addresses — ``read_file``'s own default root, so a
 # reviewer that opens a required source without naming a root already matches.
@@ -53,6 +53,10 @@ PROMPT_PATH_PREFIX = "prompts/"
 _DERIVED_FAMILIES: Tuple[frozenset, ...] = (
     GIT_OPS_FAMILY_PATHS,
     frozenset(path for path in SAFETY_CRITICAL_PATHS if path.startswith("ouroboros/tools/")),
+    frozenset(
+        path for path in SAFETY_CRITICAL_PATHS
+        if path in {"ouroboros/safety.py", "ouroboros/safety_gates.py", "ouroboros/secret_masking.py"}
+    ),
 )
 
 # Wire fields are declared once, in Python. The browser still carries the
@@ -78,35 +82,32 @@ def staged_touched_paths(repo_dir: Any, subject: Any = None) -> List[Tuple[str, 
     A managed resolution states its own reviewed path set (the resolution delta
     plus its conflict anchors); every other subject reads the staged index.
     """
-    from ouroboros.tools.review_file_pack import parse_git_name_status
-    from ouroboros.utils import run_cmd
+    from ouroboros.tools.review_subject import _git_bytes, name_status_rows
 
     declared = getattr(subject, "name_status", None) if subject is not None else None
     pairs: List[Tuple[str, str]] = []
     diff_refs = ["--cached"]
     if declared is not None:
-        pairs = [(str(status or "M"), normalize_repo_path(path)) for status, path in declared]
+        pairs = [(str(status or "M"), str(path)) for status, path in declared]
         named = {path for _status, path in pairs}
-        pairs.extend(("M", normalize_repo_path(path))
-                     for path in (getattr(subject, "conflict_paths", None) or ())
-                     if normalize_repo_path(path) not in named)
+        pairs.extend(("M", str(path)) for path in (getattr(subject, "conflict_paths", None) or ())
+                     if str(path) not in named)
         if not any(status[:1] == "R" for status, _path in pairs) or not getattr(subject, "staged_tree", ""):
             return pairs
         # The managed subject's name-status rows name rename targets only.
         # Recover their old sides from the same pinned trees, never the live index.
         diff_refs = [str(getattr(subject, "m0_tree", "") or "HEAD"), str(subject.staged_tree)]
 
-    try:
-        raw = run_cmd(["git", "diff", "--name-status", *diff_refs], cwd=pathlib.Path(repo_dir))
-    except Exception:
-        return pairs
-    for status, current_path, source_path in parse_git_name_status(raw):
+    # NUL-terminated names: a display-quoted one (``"prompts/\377.md"``) would match no rule and drop out unnamed.
+    # Each name stays as Git spells it: ``prompts/a.md `` is another file than ``prompts/a.md``.
+    rc, raw, _err = _git_bytes(repo_dir, ["diff", "--name-status", "-z", *diff_refs])
+    for status, current_path, source_path in name_status_rows(raw) if rc == 0 else ():
         if declared is None:
-            pairs.append((status, normalize_repo_path(current_path)))
-        if status == "R" and source_path != current_path:
+            pairs.append((status[:1].upper(), current_path))
+        if status[:1] == "R":
             # A rename removes the preimage path: the reviewer is owed it under
             # the same rule that owes it any other deletion.
-            pairs.append(("D", normalize_repo_path(source_path)))
+            pairs.append(("D", source_path))
     return pairs
 
 
@@ -152,6 +153,36 @@ def with_inline_sources(rows: Sequence[Dict[str, Any]], documents: Dict[str, str
     return result
 
 
+def _reader_address(root: pathlib.Path, path: str) -> str:
+    """The path a reviewer's ``read_file`` of ``path`` under ``root`` opens, when that is another name than ``path``
+    (``""`` when it opens this one). Tool dispatch rewrites a root-relative argument before the reader sees it
+    (``tool_resolution``: ``strip`` and ``\\`` to ``/``, then ``tool_access_paths.normalize_root_relative``), so Git's
+    ``prompts/a.md `` is opened as its neighbour ``prompts/a.md``."""
+    from ouroboros.tool_access_paths import normalize_root_relative
+
+    opened = normalize_root_relative(root, path.strip().replace("\\", "/"))
+    return "" if opened == path else opened
+
+
+def _as_opened(root: pathlib.Path, path: str, reviewed: bytes) -> Tuple[Dict[str, Any], str]:
+    """``(identity, "")`` of ``path`` as a reviewer opening it under ``root`` gets it now, when its bytes are the
+    ``reviewed`` ones; else ``({}, why not)``. Other bytes are another source, even the same text under converted line
+    endings: a read receipt stamps the bytes."""
+    from ouroboros.tools.review_file_pack import _working_file
+
+    opened = _working_file(root, path)
+    if opened is None:
+        found = "holds no file at this path"
+    elif opened.gap or opened.data is None:
+        found = f"gives no readable text at this path ({opened.gap or 'binary or over the size a review reads in full'})"
+    elif opened.data == reviewed:
+        return source_text_identity(opened.data), ""
+    else:
+        found = "holds other bytes at this path"
+    return {}, (f"when this brief was made, the folder the reviewer opens {found}; the candidate tree's text is not "
+                "delivered")
+
+
 def scope_required_sources(
     repo_dir: Any,
     touched_paths: Optional[Sequence[Tuple[str, str]]] = None,
@@ -164,11 +195,20 @@ def scope_required_sources(
 
     ``touched_paths`` are ``(git status letter, repo-relative path)`` pairs;
     ``None`` reads the reviewed change from ``subject`` or the staged index.
-    ``staged_tree_sha`` binds every identity to the candidate tree it was read
-    from, so a drifted read is visible in the durable coverage row. A deleted
-    required source names its exact baseline preimage; the brief materializes
-    that source for its reader. An unavailable source stays in the manifest as
-    a diagnostic gap, never disappears into a declared-empty result.
+    ``staged_tree_sha`` names the candidate tree every source is read from: its
+    own objects, in one group (``review_file_pack.read_reviewed_files``). The
+    reviewer opens ``repo_dir`` instead, which after ``git add`` may hold another
+    revision, so a row carries an identity only when that folder gives the same
+    bytes (``_as_opened``) under the name ``read_file`` opens (``_reader_address``);
+    otherwise it is ``source_unavailable`` with what the folder gave. That is
+    one local measurement while the brief is made: a later edit of a live folder
+    is not prevented, its read then matches no row. What the tree cannot give as
+    one text is a gap; without a tree the folder is the candidate. A deleted
+    required source names its exact baseline preimage, which the brief
+    materializes for its reader; a name that may stand for another
+    file's (``review_file_pack.unaddressable``) names none. An unavailable source
+    stays in the manifest as a diagnostic gap, never disappears into a
+    declared-empty result.
 
     ``layer`` is the checklist layer (`review_body_fact.layer_for`). The
     protected-path inventory, the ``prompts/`` rule, the derived families and
@@ -182,10 +222,12 @@ def scope_required_sources(
     root = pathlib.Path(repo_dir)
     if touched_paths is None:
         touched_paths = staged_touched_paths(repo_dir, subject)
+    # Rows, reads and the manifest keep the literal name; only the rules below classify its normal form, so a name
+    # such as ``prompts/a.md `` is owed under its own name and never addresses its neighbour ``prompts/a.md``.
     touched: Dict[str, str] = {}
     for status, raw_path in touched_paths or ():
-        path = normalize_repo_path(raw_path)
-        if not path or path == ".":
+        path = str(raw_path or "")
+        if normalize_repo_path(path) in ("", "."):
             continue
         disposition = _STATUS_DISPOSITIONS.get(str(status or "M")[:1].upper(), "modified")
         # A path that is both added and deleted in one change (a rename pair on
@@ -196,15 +238,15 @@ def scope_required_sources(
     # A touched prompt or protected path is owed to the reviewer in full.
     required: Dict[str, str] = {
         path: disposition for path, disposition in touched.items()
-        if protected_path_category(path) or path.startswith(PROMPT_PATH_PREFIX)
+        if protected_path_category(form := normalize_repo_path(path)) or form.startswith(PROMPT_PATH_PREFIX)
     }
     for family in _DERIVED_FAMILIES:
-        if not family & set(touched):
+        if not family & {normalize_repo_path(path) for path in touched}:
             continue
         for member in family:
             required.setdefault(member, "family")
     for path in touched:
-        twins = _DECLARED_TWINS.get(path, ())
+        twins = _DECLARED_TWINS.get(normalize_repo_path(path), ())
         if not twins:
             continue
         # A shared value can drift on either side; the reviewer is owed both.
@@ -216,12 +258,28 @@ def scope_required_sources(
         for twin in twins:
             required.setdefault(twin, "twin")
 
+    from ouroboros.tools.review_file_pack import UNADDRESSABLE_NAME, read_reviewed_files, unaddressable
+
     rows: List[Dict[str, Any]] = []
     tree = {"candidate_tree": str(staged_tree_sha)} if staged_tree_sha else {}
+    held = None
+    named = [path for path, disposition in required.items() if disposition != "deleted"]
+    if staged_tree_sha and named:
+        held = read_reviewed_files(root, str(staged_tree_sha), named)
     for path in sorted(required):
         disposition = required[path]
         row: Dict[str, Any] = {"root": REQUIRED_SOURCE_ROOT, "path": path,
                                "disposition": disposition, **tree}
+        if unaddressable(path):
+            rows.append({**row, "reason": UNADDRESSABLE_NAME, "coverage_basis":
+                         "preimage_unavailable" if disposition == "deleted" else "source_unavailable"})
+            continue
+        if disposition != "deleted" and (opened_as := _reader_address(root, path)):
+            # The preimage of a deleted one is delivered under an address of its own and keeps its row below.
+            rows.append({**row, "coverage_basis": "source_unavailable", "reason": (
+                f"read_file rewrites this name to {opened_as!r}, another file's address; its text is not delivered "
+                "under it")})
+            continue
         if disposition == "deleted":
             base = str(getattr(subject, "m0_tree", "") or "HEAD")
             rows.append({**row, "coverage_basis": "preimage_unavailable",
@@ -229,12 +287,23 @@ def scope_required_sources(
                          "reason": "the candidate tree no longer carries this path; "
                                    "its preimage is not delivered as a readable source"})
             continue
+        reviewed = held.get(path) if held is not None else None
         try:
-            identity = source_text_identity((root / path).read_bytes())
+            raw = (root / path).read_bytes() if held is None else reviewed.data if reviewed else None
+            identity = source_text_identity(raw) if raw is not None else None
         except (OSError, UnicodeDecodeError):
-            rows.append({**row, "coverage_basis": "source_unavailable",
-                         "reason": "the candidate tree does not carry readable text at this path"})
+            identity = None
+        if identity is None:
+            unread = reviewed is not None and reviewed.data is None  # held, but no text the review takes in full
+            rows.append({**row, "coverage_basis": "source_unavailable", "reason": (reviewed.gap or (
+                "the candidate tree holds it over the size a review reads in full, or under a withheld name"))
+                if unread else "the candidate tree does not carry readable text at this path"})
             continue
+        if held is not None:
+            identity, reason = _as_opened(root, path, raw)
+            if reason:
+                rows.append({**row, "coverage_basis": "source_unavailable", "reason": reason})
+                continue
         rows.append({**row, **identity, "coverage_basis": "candidate_blob"})
     return rows
 
@@ -304,17 +373,19 @@ def render_touched_manifest(rows: Sequence[Dict[str, Any]]) -> str:
 
 def touched_manifest(repo_dir: Any, touched_paths: Sequence[Tuple[str, str]]) -> List[Dict[str, Any]]:
     """Every touched path with its disposition and candidate size."""
+    from ouroboros.tools.review_file_pack import UNADDRESSABLE_NAME, unaddressable
+
     root = pathlib.Path(repo_dir)
     rows: List[Dict[str, Any]] = []
     seen: set = set()
     for status, raw_path in touched_paths or ():
-        path = normalize_repo_path(raw_path)
-        if not path or path in seen:
+        path = str(raw_path or "")
+        if normalize_repo_path(path) in ("", ".") or path in seen:
             continue
         seen.add(path)
         disposition = _STATUS_DISPOSITIONS.get(str(status or "M")[:1].upper(), "modified")
         try:
-            extent = f"{(root / path).stat().st_size:,} bytes"
+            extent = UNADDRESSABLE_NAME if unaddressable(path) else f"{(root / path).stat().st_size:,} bytes"
         except OSError:
             extent = "not in the candidate tree"
         rows.append({"path": path, "disposition": disposition, "extent": extent})

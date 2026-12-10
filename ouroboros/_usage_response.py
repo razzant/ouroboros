@@ -6,6 +6,7 @@ import copy
 import json
 import math
 import re
+import time
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from decimal import Decimal
@@ -55,10 +56,15 @@ def failed_chat_completion_shows_work(body: Any) -> bool:
     return failed_chat_completion(body) and refusal_body_conflicts(body)
 
 
+def responses_body(body: Any) -> bool:
+    """A Responses-shaped reply: it carries its own terminal ``status``."""
+    return isinstance(body, dict) and (body.get("object") == "response" or "output" in body) and "status" in body
+
+
 def _response_failed(body: Any) -> bool:
     if not isinstance(body, dict):
         return False
-    if (body.get("object") == "response" or "output" in body) and "status" in body:
+    if responses_body(body):
         incomplete = body.get("incomplete_details")
         reason = incomplete.get("reason") if isinstance(incomplete, dict) else None
         return reply_usability(reason, body.get("status"), None) == "unusable"
@@ -638,6 +644,47 @@ def chat_usage_fields(source: Any, attempt_id: str) -> dict:
     return {"provider_token_receipt": counts} if counts is not None else {}
 
 
+class PhysicalTiming(dict):
+    """One physical send's wall time as its host dispatch measured it, bound to that attempt (``attempt_id``,
+    ``duration_ms``). Only the host builds this type: a provider body is parsed JSON, so its own field of the
+    same name is a plain dict, never read as timing. A dict, so a reply carrying it stays JSON."""
+
+
+def stamp_physical_timing(carrier: Any, started_mono: float) -> None:
+    """Bind the time since ``started_mono`` to the attempt now sending, on its reply or the error it raised.
+    A carrier taking neither the dict slot nor an attribute keeps its time unknown."""
+    from ouroboros.usage_accounting import last_physical_attempt_capture
+
+    timing = PhysicalTiming(attempt_id=str(getattr(last_physical_attempt_capture(), "attempt_id", "") or ""),
+                            duration_ms=round(max(0.0, time.monotonic() - started_mono) * 1000))
+    try:
+        if isinstance(carrier, dict):
+            carrier["_physical_timing"] = timing
+        else:
+            object.__setattr__(carrier, "_physical_timing", timing)
+    except Exception:
+        pass
+
+
+def physical_timing_fields(source: Any, attempt_id: str) -> dict:
+    """``duration_ms`` (and a stream's ``ttft_ms``) THIS attempt's host measured: its stream assembly's receipt (an
+    assembled reply's, or the one a failed stream raised with), else its dispatch timer. Another attempt's
+    receipt and a provider-supplied field are not evidence; an unknown time stays absent."""
+    from ouroboros.llm_stream import AssembledResponse
+
+    for item in (source, getattr(source, "response", None)) if isinstance(source, BaseException) else (source,):
+        receipt = (item.body.get("_stream_receipt") if isinstance(item, AssembledResponse)
+                   else getattr(item, "stream_receipt", None) if isinstance(item, BaseException) else None)
+        timer = item.get("_physical_timing") if isinstance(item, dict) else getattr(item, "_physical_timing", None)
+        for carrier in (receipt, timer if isinstance(timer, PhysicalTiming) else None):
+            if isinstance(carrier, dict) and attempt_id and carrier.get("attempt_id") == attempt_id:
+                fields = {key: int(value) for key in ("duration_ms", "ttft_ms")
+                          if type(value := carrier.get(key)) in (int, float) and math.isfinite(value) and value >= 0}
+                if "duration_ms" in fields:
+                    return fields
+    return {}
+
+
 _MEDIA_DETAIL_FIELDS = frozenset(_TOKEN_DETAIL_FIELDS) | {
     "input_token_details", "output_token_details", "cached_tokens_details",
     "promptTokensDetails", "responseTokensDetails", "response_tokens_details", "cacheTokensDetails", "cache_tokens_details",
@@ -744,6 +791,9 @@ def usage_from_response(response: Any, *, payload=_UNREAD_PAYLOAD, provider: str
     normalized.pop("effort", None)
     normalized.pop("effort_resolution", None)
     normalized.pop("response_provider", None)  # the response's own outer label below, never a nested claim
+    # Host-measured physical timings reach the ledger at settlement (``physical_timing_fields``), never from here.
+    normalized.pop("duration_ms", None)
+    normalized.pop("ttft_ms", None)
     normalized.pop("processing", None)  # Native session receipts enter through model_operation_usage.
     normalized.pop("provider_reported_cost_only", None)
     # Messages reports capacity in usage and speed separately. Chat/Responses report tier on the envelope.
@@ -1463,30 +1513,37 @@ def _provider_exception_facts(exc: BaseException, *, payload=_UNREAD_PAYLOAD) ->
 def physical_failure_evidence(root, attempt_id: str, *, payload, exc=None, response=None) -> Optional[dict]:
     """Retain full failure source in private CAS and expose only structural facts.
 
-    A returned provider body error is a failure even when its monetary evidence
-    settles. Retention failure leaves the original call outcome and an explicit gap.
+    A returned reply is a failure exactly when the adapters find it no result (``_response_failed``: a provider error
+    beside no usable completion, a Chat ``error`` finish; a Responses body as its adapter reads it, a typed refusal
+    without a valid call included), even when its monetary evidence settles; a raised one marks ``stream_rejected``
+    when its stream ended whole and was judged unusable, whatever it cost. Retention failure leaves an explicit gap.
     """
     from ouroboros.observability import write_blob
-    from ouroboros.transport_custody import attempt_custody_event_fields
+    from ouroboros.openai_responses import body_usability
+    from ouroboros.transport_custody import attempt_custody_event_fields, stream_rejected_on_chain
 
     if not isinstance(payload, dict) and callable(getattr(response, "json", None)):
         try:
             payload = response.json()
         except Exception:
             pass
-    error = payload.get("error") if isinstance(payload, dict) else None
-    if exc is None and not isinstance(error, dict):
+    if exc is None and not (body_usability(payload) == "unusable" if responses_body(payload) else _response_failed(payload)):
         return None
+    error = payload.get("error") if isinstance(payload, dict) and isinstance(payload.get("error"), dict) else {}
     status, code, error_type, _ = _provider_exception_facts(exc, payload=payload) if exc is not None else (
         getattr(response, "status_code", None), error.get("code"), error.get("type"), "")
-    # Provider strings can contain echoed prompt text or secrets. The complete
-    # private source is the diagnostic authority; the row contains no free text.
+    # Complete raw source stays in private CAS (evidence_ref); ``words`` is redacted and bounded.
+    from ouroboros.route_health import extract_openrouter_attempts, extract_provider_words
     body_error = exc is None or getattr(exc, "response_body_error", False)
+    words = extract_provider_words(exc=exc, payload=payload)
+    upstream = extract_openrouter_attempts(exc=exc, payload=payload)
     facts = {"stage": "response_body_error" if body_error else "raised_exception",
              "exception_type": type(exc).__name__ if exc is not None else None,
              "provider_status_code": status if isinstance(status, int) else None,
              "provider_code": int(code) if str(code).isascii() and str(code).isdigit() and len(str(code)) < 10 else None,
-             "transport_cause_type": attempt_custody_event_fields(exc).get("transport_cause_type") if exc is not None else None}
+             "transport_cause_type": attempt_custody_event_fields(exc).get("transport_cause_type") if exc is not None else None,
+             "stream_rejected": exc is not None and stream_rejected_on_chain(exc),
+             **({"words": words} if words else {}), **({"upstream": upstream} if upstream else {})}
     sdk_total = getattr(getattr(exc, "response", None), "total_cost_usd", None)
     alternate = getattr(exc, "refusal_alternate_payload", None)
     prior = getattr(exc, "stream_prior_usage", None)

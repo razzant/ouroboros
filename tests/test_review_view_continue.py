@@ -34,7 +34,8 @@ def successor(ctx):
     row = load_task_result(ctx.drive_root, ctx.task_id, strict=True)
     binding = {'successor_task_id': successor_id(ctx.task_id, 'continue-view-test'), 'chat_id': 7,
                'workspace_root': str(ctx.repo_dir), 'workspace_mode': 'external'}
-    task = _successor_task(None, ctx.task_id, row, binding, {'cause': 'context_overflow'},
+    task = _successor_task(SimpleNamespace(DRIVE_ROOT=ctx.drive_root), ctx.task_id, row, binding,
+                          {'cause': 'context_overflow'},
                           {'original': {'content': OWNER}, 'later': []}, {})
     env = SimpleNamespace(drive_root=ctx.drive_root, repo_dir=ctx.repo_dir)
     assert validate_task_authority_sources(env, task) == {}
@@ -86,7 +87,7 @@ def test_successor_startup_brief_notes_row_exact_read_and_new_gate_unchanged(har
     assert tail == [], 'a fresh successor has no review rows of its own'
     # The notes row: the predecessor's notes as its last fold named them (here with its selected
     # review account), verbatim, right after the assignment, naming their exact retained source.
-    assert NOTE in note['content'] and note['content'].count('[Actor-authored working view') == 1
+    assert NOTE in note['content'] and note['content'].count('[Self-authored working note') == 1
     assert f"get_task_result(task_id={ctx.task_id!r}, include_authority=True)" in note['content']
     working = load_task_result(ctx.drive_root, ctx.task_id)[WORKING_NOTES_FIELD]
     assert working['path'] in note['content'] and working['sha256'] in note['content']
@@ -118,7 +119,6 @@ def test_successor_startup_brief_notes_row_exact_read_and_new_gate_unchanged(har
 
 @pytest.mark.parametrize('lost', ['working_notes', 'legacy_selection'])
 def test_continue_lost_notes_source_is_a_typed_gap_row_without_copying_authority(harness, lost):
-    from ouroboros.artifacts import task_artifact_dir_path
     from ouroboros.context import _task_authority_projection
     from ouroboros.main_context_authority import WORKING_NOTES_FIELD
     from ouroboros.task_results import load_plan_review_state, load_task_result, write_task_result
@@ -132,7 +132,9 @@ def test_continue_lost_notes_source_is_a_typed_gap_row_without_copying_authority
                           _field_projector=lambda existing, _new: {'status': existing.get('status'),
                                                                    WORKING_NOTES_FIELD: None})
         ref = receipt['selected_review_history_view']['source_ref']
-    (task_artifact_dir_path(ctx.drive_root, ctx.task_id, create=False) / ref['path']).unlink()
+    from tests._source_store_helpers import delete_retained_source
+
+    delete_retained_source(ctx.drive_root, ctx.task_id, ref)
     gate = deepcopy(load_plan_review_state(ctx.drive_root, task['id']))
     runtime = _task_authority_projection(env, task)
     assert 'historical_review_context' not in json.dumps(runtime)

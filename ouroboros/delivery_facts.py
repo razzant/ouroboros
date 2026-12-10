@@ -1,9 +1,9 @@
 """One-shot facts at the finish door and the answer they returned (leaf of ``loop_delivery``).
 
-The pre-delivery notice, a red check, children's results and a non-blocking result review's outcome each return an
-answer once. Like an owner follow-up they leave the next answer fresh: prose after them is delivered as written,
-without a selection only ``finish_task`` could make (on the stand Qwen3.5-9B repeated its report instead, and its
-turn never ended). Three rules keep that honest for every model:
+The pre-delivery notice, a red check, children's results and a result review's outcome each return an answer once.
+Like an owner follow-up they leave the next answer fresh: prose after them is delivered as written, without a
+selection only ``finish_task`` could make (on the stand Qwen3.5-9B repeated its report instead, and its turn never
+ended). Three rules keep that honest for every model:
 
 * the text the model wrote to the person never disappears: when a later final (prose, a selection or a forced
   answer) replaces the answer the facts returned, that answer is shown as an interim message first, unless the new
@@ -14,11 +14,12 @@ turn never ended). Three rules keep that honest for every model:
 * work after the facts (evidence changed) leaves the next prose a fresh answer bound to the new evidence; a selection
   by ``answer_sha256`` names the old answer with its old evidence, so changed evidence returns once and a repeated
   selection then delivers until new work.
-Real debts (owner mail, a blocking review, a skill action, handover, plan, services) and an armed episode hold as
-before.
+Real debts (owner mail, a skill action, handover, plan, services) and an armed episode hold as before; a result
+review holds none since Blocking left the product (#3418).
 """
 from __future__ import annotations
 
+import re
 from typing import Any, Dict
 
 FACTS_NOTED_CONTROL = "delivery_facts_noted"
@@ -30,6 +31,11 @@ FACTS_NOTED_QUIET = (" You chose silence, so it stays unspoken, except that pros
 # final's bytes, for consumers outside the room (``task_finalization.build_completion_observations``,
 # ``displaced_answer_note``).
 DISPLACED_ANSWER_KEY = "displaced_answer"
+# The host's own notice after a whole held response (``loop_delivery.hold_completion_response``), its digest fields
+# captured: only that exact row is the provisional pair's (``_rewrite_held``); owner words naming a digest are not.
+_HOLD_NOTICE = re.compile(r"(\[SYSTEM NOTICE\] (?:Selected completion was held|No completion selection was made)\. Use "
+                          r".+? to finish or stop, or continue work\. Retained answer_sha256=)([0-9a-f]{64}|)"
+                          r"(; latest whole held response answer_sha256=)([0-9a-f]{64})\.")
 
 
 def _loop():
@@ -57,6 +63,31 @@ def noted(candidate: Any) -> bool:
     return getattr(candidate, "finalization_control", "") == FACTS_NOTED_CONTROL and not candidate.control_episode_seen
 
 
+def answer_quiet(tools: Any, *, explicit: bool = False) -> bool:
+    """Whether the answer prepared now stays unspoken: a scheduled report's, a wake's silent selection
+    (``explicit``), or prose after one-shot facts that inherits a silent selection, unless my human's reply is owed
+    (then it is a fresh visible answer; a place-bound run's final is speech to its place, so it keeps the silence)."""
+    from ouroboros.dialogue_provenance import presence_caller_binding
+    from ouroboros.loop_messages import owner_reply_owed
+    from ouroboros.task_finalization import schedule_report_ctx
+
+    ctx = tools._ctx
+    held, selected = getattr(ctx, "_delivery_candidate", None), getattr(ctx, "_completion_selected", None) or {}
+    inherited = (not explicit and getattr(held, "quiet", False) and noted(held)
+                 and not (owner_reply_owed(ctx) and presence_caller_binding(ctx) is None))
+    return bool(schedule_report_ctx(ctx) or inherited or (explicit and selected.get("wake_silent")))
+
+
+def private_control_body(tools: Any, raw: str) -> bool:
+    """A held response that is only a control body of an open episode: kept private, neither shown nor offered."""
+    from ouroboros.loop_delivery import _parse_delivery_control_body
+
+    candidate = getattr(tools._ctx, "_delivery_candidate", None)
+    parsed, duplicate, embedded = _parse_delivery_control_body(raw)
+    return bool(candidate and candidate.control_episode_seen and
+                (duplicate or embedded or isinstance(parsed, dict) and "delivery_control" in parsed))
+
+
 def show_replaced_answer(prior: Any, was_noted: bool, current: Any, emit_progress: Any,
                          llm_trace: Dict[str, Any]) -> None:
     """Show the answer the facts returned once, before the final that replaced it. Not shown: the same answer, one the
@@ -70,11 +101,26 @@ def show_replaced_answer(prior: Any, was_noted: bool, current: Any, emit_progres
     _loop()._emit_round_progress(text, {"content": text}, emit_progress, llm_trace)
 
 
-def select_answer(tools: Any, ctx: Any, trace: dict, text: str, request: dict, emit_progress: Any) -> Any:
-    """Retain an explicit choice and show the facts' displaced answer before it is forgotten."""
+def select_answer(tools: Any, ctx: Any, trace: dict, text: str, request: dict, emit_progress: Any, *,
+                  draft: bool = False) -> Any:
+    """Retain an explicit choice and show the facts' displaced answer before it is forgotten. Only the kept answer or
+    the latest whole held response, chosen again by its digest, keeps the proof that its diagrams were checked
+    (``offer_checked``); a literal and a refused call's ``draft`` are new words, also with the same bytes. Words an
+    earlier call wrote keep that call's recorded send on ``request`` (``_drafted_by``): a ``draft``, its offer's author;
+    any other choice by digest, none ({}), since nothing recorded which send wrote them. Only that send repairs them
+    once chosen (``loop._finalize_loop_candidate``, ``mermaid_repair.authoring_route``); without one they are checked
+    and go as written. A literal is this call's own words."""
+    if draft:
+        request["_drafted_by"] = dict((getattr(tools._ctx, "_completion_offered", None) or {}).get("author") or {})
+    elif "answer" not in request:
+        request["_drafted_by"] = {}
     prior = getattr(tools._ctx, "_delivery_candidate", None)
     was_noted = noted(prior)
     by_hash = prior is not None and request.get("answer_sha256") == prior.content_sha256
+    proof, named = getattr(tools._ctx, "_display_checked", None) or {}, request.get("answer_sha256")
+    again = not draft and "answer" not in request and bool(
+        offer_checked(tools._ctx, prior) if by_hash  # the resolver takes the kept answer before an equal held response
+        else named and named == getattr(tools._ctx, "_completion_held_sha256", "") == proof.get("held"))
     evidence = _loop()._delivery_evidence_state(tools, ctx, trace) if by_hash else None
     if by_hash and prior.finalization_control != evidence_notice_control(*evidence):
         candidate = prior  # selection names the old answer, including its old evidence
@@ -83,10 +129,140 @@ def select_answer(tools: Any, ctx: Any, trace: dict, text: str, request: dict, e
     else:  # full bytes, or a repeated selection after the changed evidence was shown
         candidate = _loop()._replace_delivery_candidate(tools, ctx, trace, text, control="selected")
     candidate.quiet = bool(request.get("wake_silent"))
+    note_checked(tools._ctx, text, checked=again, kept=True)
     _loop()._publish_delivery_candidate(tools, candidate, trace)
     if emit_progress is not None:
         show_replaced_answer(prior, was_noted, candidate, emit_progress, trace)
     return candidate
+
+
+def _digest(text: str) -> str:
+    import hashlib
+
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def offer_checked(ctx: Any, answer: Any) -> bool:
+    """Whether the kept ``answer`` of this very version showed its words with their diagrams checked (``note_checked``):
+    a selection of that offering again, or of the held response that showed them, checks nothing. Another emission of
+    equal words (an offered draft, words kept unspoken, a new literal) proves nothing (``loop._finalize_loop_candidate``)."""
+    proof = getattr(ctx, "_display_checked", None)
+    return (isinstance(proof, dict) and answer is not None
+            and [proof.get("revision"), proof.get("sha256")] == [answer.revision, answer.content_sha256])
+
+
+def note_checked(ctx: Any, text: Any, *, checked: bool = True, kept: bool = False, held: bool = False) -> None:
+    """One emission's ``text`` as first shown, its diagrams ``checked`` (False: they were not): the proof of the offers
+    its caller says are that emission's, the ``kept`` answer of this version and the latest whole ``held`` response
+    (``hold_completion_response``), saved with the delivery map (``owner_wait.continuation_state``). An offer of the
+    same words another emission left gains and loses nothing here."""
+    answer, proof = getattr(ctx, "_delivery_candidate", None), getattr(ctx, "_display_checked", None)
+    proof = dict(proof) if isinstance(proof, dict) else {}
+    if kept and isinstance(text, str) and answer is not None and answer.full_text == text:
+        proof.update(revision=answer.revision if checked else None, sha256=answer.content_sha256 if checked else None)
+    if held and isinstance(text, str) and getattr(ctx, "_completion_held_sha256", "") == _digest(text):
+        proof["held"] = _digest(text) if checked else ""
+    ctx._display_checked = proof
+
+
+def unposted_record(tools: Any) -> bool:
+    """A place's own focus turn where the place speaks by tool (``place_reply.records_only_now``): its finish is the
+    record, never posted (``prepare_focus_reply``), so no diagram repair is bought for it. A root that place handed
+    off keeps the final its Project reads."""
+    from ouroboros.place_reply import _focus_turn, records_only_now
+
+    return _focus_turn(getattr(tools._ctx, "task_metadata", None)) and records_only_now(tools._ctx)
+
+
+def _rewrite_held(ctx: Any, old: str, new: str) -> None:
+    """The latest whole held response offering ``old`` (``loop_delivery.hold_completion_response``), still the
+    transcript's last answer with the host's own notice right after it (``_HOLD_NOTICE``), offers ``new``: that row's
+    words and the notice's digest fields naming ``old`` (its retained one only while the kept answer now shows ``new``).
+    Every other row, owner words naming a digest included, stays verbatim."""
+    messages, was = getattr(ctx, "messages", None) or [], getattr(ctx, "_completion_held_sha256", "")
+    at = max((at for at, row in enumerate(messages) if row.get("role") == "assistant"), default=-1)
+    after = messages[at + 1] if 0 <= at < len(messages) - 1 else {}
+    match = (_HOLD_NOTICE.fullmatch(after["content"]) if after.get("role") == "user"
+             and isinstance(after.get("content"), str) else None)
+    if old == new or was != _digest(old) or not match or match[4] != was or messages[at].get("content") != old:
+        return
+    answer, now = getattr(ctx, "_delivery_candidate", None), _digest(new)
+    retained = now if match[2] == was and getattr(answer, "content_sha256", None) == now else match[2]
+    messages[at] = {**messages[at], "content": new}
+    messages[at + 1] = {**after, "content": f"{match[1]}{retained}{match[3]}{now}."}
+    ctx._completion_held_sha256 = now
+
+
+def show_repaired(tools: Any, llm_trace: Dict[str, Any], text: str) -> None:
+    """The kept answer as its diagram repair's row shows it (``mermaid_repair``): the same answer, owner source and
+    evidence binding, named by the bytes it now shows (its display hash). Its author's selection stays as written;
+    this version's display answers for it (``selection_names``), a held pair offering the old bytes offers these, and
+    a Presence completion delivers them. No repair awaits it now (its saved locator is dropped)."""
+    ctx = tools._ctx
+    held = ctx._delivery_candidate
+    old, was = held.full_text, held.content_sha256
+    if text != old:
+        held.revision = ctx._delivery_candidate_revision = int(getattr(ctx, "_delivery_candidate_revision", 0) or 0) + 1
+        held.full_text = held.model_text = text
+        held.content_sha256 = _digest(text)
+        held.acceptance_binding = _loop()._unaccepted_delivery_binding(tools, held.content_sha256)
+        ctx._display_repaired = [held.revision, was, held.content_sha256]  # this version, from its authored bytes
+        completion = getattr(ctx, "_presence_completion", None)
+        if isinstance(completion, dict) and completion.get("message") == old:
+            ctx._presence_completion = {**completion, "message": text}
+        _rewrite_held(ctx, old, text)
+        _loop()._publish_delivery_candidate(tools, held, llm_trace)
+    note_checked(ctx, text, kept=True)
+    ctx._delivery_repair = None
+
+
+def selection_names(ctx: Any, request: Any, content: str) -> bool:
+    """Whether a selection ``request`` names ``content``: its bytes or digest, or the authored bytes the kept answer
+    showing ``content`` was repaired from, for that same version only (``show_repaired``)."""
+    held, repaired = getattr(ctx, "_delivery_candidate", None), getattr(ctx, "_display_repaired", None)
+    digests = {_digest(content)}
+    if (isinstance(repaired, list) and len(repaired) == 3 and held is not None and repaired[0] == held.revision
+            and repaired[2] == held.content_sha256 == _digest(content)):
+        digests.add(repaired[1])
+    answer = request.get("answer") if isinstance(request, dict) else None
+    return isinstance(request, dict) and (request.get("answer_sha256") in digests
+                                          or isinstance(answer, str) and _digest(answer) in digests)
+
+
+def settle_repair(tools: Any, limit_ctx: Any = None, restored: Any = None) -> None:
+    """Restored words whose diagram repair is owed (``loop_delivery.owed_repair``) take what its row left before they
+    are offered or shown; nothing is sent again. Its locator names the offer: the kept answer (``show_repaired``), or
+    new prose held and offered by its digest beside it (``loop._held_display``: its pair and notice), which leaves a
+    kept answer of the same words its own version. Without ``limit_ctx`` (``resume_delivery_candidate``) the row is
+    read once and an unreadable one stays owed; the restored loop's first round (``limit_ctx``) reads it until it
+    answers, on the Pause rail (``mermaid_repair.kept_text``), and only then retires the ``restored`` working source it
+    came from (``working_checkpoint.consume_recovery``)."""
+    from ouroboros.mermaid_repair import kept_text
+
+    ctx = tools._ctx
+    locator, held = getattr(ctx, "_delivery_repair", None), getattr(ctx, "_delivery_candidate", None)
+    if isinstance(locator, dict) and held is not None:
+        offered, prose = getattr(ctx, "_completion_held_sha256", ""), bool(locator.get("held"))  # which offer owes it
+        rows = [row.get("content") for row in getattr(ctx, "messages", None) or () if row.get("role") == "assistant"]
+        old = next((row for row in reversed(rows) if isinstance(row, str) and _digest(row) == offered),
+                   "") if prose else held.full_text
+        try:
+            text = kept_text(ctx, old, locator, owner_pause_context=limit_ctx)
+        except Exception:
+            if limit_ctx is not None:
+                raise
+            return  # unreadable now: the first round reads it before anything is offered or shown
+        if not prose:
+            show_repaired(tools, ctx._execution_trace, text)
+        else:
+            if old:  # the latest whole held response that offers them
+                _rewrite_held(ctx, old, text)
+                note_checked(ctx, text, held=True)
+            ctx._delivery_repair = None
+    if restored and limit_ctx is not None:
+        from ouroboros.working_checkpoint import consume_recovery
+
+        consume_recovery(ctx, restored["_working_handoff"])
 
 
 def evidence_notice_control(revision: int, fingerprint: str) -> str:
@@ -94,9 +270,7 @@ def evidence_notice_control(revision: int, fingerprint: str) -> str:
     return f"evidence_changed:{revision}:{fingerprint}"
 
 
-def note_shown_review(tools: Any, limit_ctx: Any, llm_trace: Dict[str, Any], shown: list, cause: str) -> None:
-    """An outcome shown once is a one-shot fact; a blocking hold is a debt, and nothing is noted for it."""
-    from ouroboros.tools.review_result import BLOCKING_REFUSAL_CAUSE, _blocking_enforcement
-
-    if shown and cause != BLOCKING_REFUSAL_CAUSE and not _blocking_enforcement():
+def note_shown_review(tools: Any, limit_ctx: Any, llm_trace: Dict[str, Any], shown: list) -> None:
+    """A result review's outcome shown once is a one-shot fact; a hold that showed nothing is noted as nothing."""
+    if shown:
         note_delivery_facts(tools, limit_ctx, llm_trace)

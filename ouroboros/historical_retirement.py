@@ -455,7 +455,7 @@ def _attempt(run: Any, record: Dict[str, Any], engine: Any, facts: dict, project
         return "held", "store_unproven"
     answers: Dict[Any, bool] = {}
     classifications: Dict[Any, str] = {}
-    window, bodies, durable = HistoricalWindow(project_id), Bodies(), set()
+    window, bodies, durable = HistoricalWindow(project_id), Bodies(shared=False), set()  # history never fills it
     binding: Any = _UNREAD
     offered = False  # whether the engine offers the bound operations, read with the binding outside the lock
     try:

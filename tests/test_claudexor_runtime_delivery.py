@@ -155,8 +155,8 @@ def test_tracked_pin_names_a_cli_capable_release():
     of this proposal converged on while the pin was still pre-CLI 3.6.0)."""
     pin = runtime.load_runtime_pin()
     assert pin is not None
-    assert pin.version == "6.6.3"
-    assert pin.build_sha == "61f319c73431224c210a4472251395159d9e1e69"
+    assert pin.version == "6.6.4"
+    assert pin.build_sha == "ebd7b77fe14946363a13786070c5209d7274d7a5"
     assert pin.cli_entrypoint == "claudexor.bundle.cjs"
     # The pinned engine must also be a proven pre-admission continuation producer:
     # advancing the pin without re-verifying that property would silently drop the
@@ -916,7 +916,10 @@ def test_status_names_a_newer_engine_before_the_lower_pin_is_installed(tmp_path,
     monkeypatch.setattr(manager, "_install", offline)
     with pytest.raises(runtime.ClaudexorRuntimeError):
         manager.ensure()
-    assert serving("3.5.0")["state"] == "error"  # a failed install still asks for repair
+    # The live newer engine outranks a failed install of the lower pin (no attach retries that install); once it is not
+    # serving, the failed install asks for repair.
+    assert serving("3.5.0")["state"] == "newer_serving"
+    assert serving("3.5.0", running=False)["state"] == "error"
     override = tmp_path / "claudexord-override"
     override.write_text("fixture\n", encoding="utf-8")
     monkeypatch.setenv("OUROBOROS_CLAUDEXOR_BIN", str(override))

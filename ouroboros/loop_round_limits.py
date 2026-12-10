@@ -14,9 +14,9 @@ import queue
 
 from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple
-from ouroboros import task_pacing
+from ouroboros import held_note_relay, task_pacing
 from ouroboros.context import build_incoming_user_content
-from ouroboros.context_budget import HOST_CONTEXT_KIND_KEY, OWNER_WORDS_KIND, WHOLE_CATEGORY
+from ouroboros.context_budget import HOST_CONTEXT_KIND_KEY, OWNER_WORDS_KIND, QUOTE_HANDLES_KIND, WHOLE_CATEGORY
 from ouroboros.deadline_utils import parse_deadline_ts
 from ouroboros.llm import LLMClient
 from ouroboros.loop_llm_call import REFUSED_CANDIDATE_KEY, RESTORED_UNKNOWN_ROUND_KEY
@@ -482,8 +482,8 @@ def _show_held_quote_handles(owner_ctx: Any, messages: List[Dict[str, Any]]) -> 
             getattr(owner_ctx, "task_metadata", None) or {}).get("delegation_role") != "subagent":
         handles = list(owner_ctx._held_owner_messages)  # a helper has no verb that takes a handle: no list for it
         if handles != getattr(owner_ctx, "_quote_handles_shown", None):
-            _loop()._append_or_merge_user_message(messages,
-                "[Host fact: owner_quote_handles held by this turn]\n" + json.dumps(handles), slot=owner_ctx)
+            _loop()._append_or_merge_user_message(messages, "[Host fact: owner_quote_handles held by this turn]\n"
+                                                  + json.dumps(handles), slot=owner_ctx, bound=QUOTE_HANDLES_KIND)
             owner_ctx._quote_handles_shown = handles
 
 
@@ -522,12 +522,10 @@ def _context_overflow_retries(tool_ctx: Any, record: str = "_context_overflow_re
 
 
 def _run_round_compaction(messages: List[Dict[str, Any]], ctx: _CompactionRoundContext) -> List[Dict[str, Any]]:
-    """The round's transcript maintenance before the send: the mind's pending authored
-    view (Main fit owns every automatic decision), then -- on the transcript that will
-    actually go out -- the host roster of independent roots as a TAIL row when it changed
-    (owner 6C; held back one round after an applied fold), and the mark changes no row or memory_mark result in view states yet
-    (``mark_anchors.append_mark_changes``). These rows follow any view so they are never
-    folded into a rewrite, and precede the acceptance observation and the seal."""
+    """Apply the authored view; Main fit owns automatic cuts. Append changed roster, marks and held-note facts to the outgoing
+    tail, after the rewrite but before acceptance and sealing. A fresh fold defers the roster one round (owner 6C);
+    append_mark_changes adds only changes no visible row or memory_mark result states yet."""
+    from ouroboros.loop_routes import settle_max_ask
     from ouroboros.mark_anchors import append_mark_changes
     from ouroboros.peer_roster import maybe_append_roster_note
     from ouroboros.tools.owner_delivery import publish_pending_owner_dialogue
@@ -537,7 +535,8 @@ def _run_round_compaction(messages: List[Dict[str, Any]], ctx: _CompactionRoundC
     selected_names = getattr(ctx.tools._ctx, "_pending_tool_schema_names", None)
     authored = isinstance(pending, dict) or (pending is None and selected_names is not None)
     if authored:
-        messages = _run_authored_context_view(messages, ctx, pending, selected_names)
+        viewed = _run_authored_context_view(messages, ctx, pending, selected_names)
+        messages = settle_max_ask(ctx.tools._ctx, pending, viewed)
     elif pending is not None:
         # A count-only request saved by an earlier version named a helper summarizer that no longer exists.
         ctx.tools._ctx._pending_compaction = None
@@ -560,6 +559,7 @@ def _run_round_compaction(messages: List[Dict[str, Any]], ctx: _CompactionRoundC
     from ouroboros.skill_context_snapshot import maybe_append_skill_snapshots
     maybe_append_skill_snapshots(ctx.tools._ctx, messages, ctx.drive_root)
     append_mark_changes(ctx.tools._ctx, messages)
+    held_note_relay.append_round_changes(ctx, messages)
     return messages
 
 
@@ -931,6 +931,10 @@ def _handle_direct_turn_hard_stop(ctx: _RoundLimitContext) -> Tuple[str, Dict[st
     _loop()._finalize_forced_services(ctx, llm_trace)
     ctx.accumulated_usage["execution_status"] = "failed"
     ctx.accumulated_usage["reason_code"] = REASON_OWNER_REQUESTED_FINALIZATION
+    from supervisor.owner_stop import host_stop_origin
+    # The accepted frame names the host (``owner_stop.host_stop_source``); an open Stop still wins at the terminal.
+    if host := host_stop_origin(getattr(tool_ctx, "_host_stop_source", "")):
+        ctx.accumulated_usage["cancel_origin"] = host
     candidate = _loop()._current_delivery_candidate(ctx, llm_trace)
     if candidate is not None:
         return _loop()._forced_fallback_result(
@@ -939,7 +943,7 @@ def _handle_direct_turn_hard_stop(ctx: _RoundLimitContext) -> Tuple[str, Dict[st
         )
     return _loop()._forced_fallback_result(
         ctx, llm_trace,
-        "⏹ The owner stopped this chat turn; no further work was done.",
+        f"⏹ {'A restart or shutdown' if host else 'The owner'} stopped this chat turn; no further work was done.",
         REASON_OWNER_REQUESTED_FINALIZATION, source="owner_stopped_direct_turn",
     )
 
@@ -979,23 +983,29 @@ def _handle_provider_unavailable(
     output is ``host_salvage``, the host's own notice ``host_notice``, model
     candidates ``model_final``). Read the recognized control here so ordinary
     and delegated-hold terminal paths share the same cause."""
+    owner_ctx = getattr(ctx.tools, "_ctx", None)
     if control_reason is None:
-        owner_ctx = getattr(ctx.tools, "_ctx", None)
         control_reason = str(getattr(owner_ctx, "_transport_repeat_control_reason", "") or "")
+    from supervisor.owner_stop import REASON_OWNER_STOPPED_DIRECT_TURN, host_stop_origin, owner_stop_origin
+    if host := host_stop_origin(getattr(owner_ctx, "_host_stop_source", "")):  # the accepted frame's alone
+        ctx.accumulated_usage["cancel_origin"] = host  # the host's teardown ended the wait; its notice says so
     result = _loop()._provider_unavailable_result(
         ctx, error_kind=error_kind, wait_cause=wait_cause, waited_sec=waited_sec,
         interactive=interactive, control_reason=control_reason,
     )
-    from supervisor.owner_stop import REASON_OWNER_STOPPED_DIRECT_TURN, owner_stop_origin
-
+    if host:
+        result[1].setdefault("cancel_origin", host)
     if control_reason == REASON_OWNER_STOPPED_DIRECT_TURN and result[1].get("reason_code") == "provider_unavailable":
         # This accepted Stop ended the wait. Keep the provider failure/UNKNOWN
         # facts, carrying the control beside them on the existing stop origin.
-        owner_ctx = getattr(ctx.tools, "_ctx", None)
         root = getattr(owner_ctx, "budget_drive_root", None) or ctx.drive_root
         origin = owner_stop_origin(root, ctx.task_id) if root else {}
         if origin.get("stop_policy") == "immediate":
             result[1]["cancel_origin"] = {**origin, "control_reason": control_reason}
+    elif control_reason == REASON_OWNER_REQUESTED_FINALIZATION:
+        # An accepted Wrap up ended the wait: the forced rail's record (``trace_refs``) keeps it beside the provider's
+        # facts, as a model wait's control (``_handle_model_wait_control``); cause and stop origin stay as composed.
+        result[2].setdefault("forced_finalization", {})["control_reason"] = control_reason
     return result
 
 
@@ -1030,7 +1040,7 @@ def _loop_exit_after_exception(
 
 
 def _handle_model_wait_control(
-    ctx: _RoundLimitContext, error: Any, *, transport_episode: Optional[TransportWaitEpisode] = None,
+    ctx: _RoundLimitContext, error: Any, *, transport_episode: Optional[TransportWaitEpisode] = None, post_batch=False,
 ) -> Optional[Tuple[str, Dict[str, Any], Dict[str, Any]]]:
     """Rejoin the existing terminal rails after a model call yields to control.
 
@@ -1039,7 +1049,7 @@ def _handle_model_wait_control(
     remains the supervisor's death-then-settlement transaction.
     """
     from ouroboros.cancel_intents import STOP_POLICY_IMMEDIATE, active_intent, stop_policy
-    from ouroboros.model_wait import OWNER_WORDS_WAITING, ModelWaitInterrupted, current_model_wait
+    from ouroboros.model_wait import OWNER_WORDS_WAITING, ModelWaitInterrupted, current_model_wait, pause_control_kind
     from ouroboros.transport_custody import outcome_unknown_on_chain
 
     reason = error.control_reason
@@ -1050,7 +1060,7 @@ def _handle_model_wait_control(
     error.control_rails_seen = True
     if reason in {"owner_model", OWNER_WORDS_WAITING, "route_moved"}:  # route_moved: route_choice.ROUTE_MOVED_WAKE
         return None  # a refused call's wait or a granted repeat yielded; the next drain applies the primary or the words
-    if reason == "owner_launch_authority_unavailable":
+    if reason == "owner_launch_authority_unavailable" and not post_batch:
         # Only the positively unsent handoff waits, and only on positive lock contention;
         # sent effects never retry. Reuse this task's live stack and control/deadline
         # checks, no scheduler. Any other physical cause (permission, identity, kernel)
@@ -1087,6 +1097,11 @@ def _handle_model_wait_control(
                     raise
             reason = error.control_reason
             break
+
+    def keep_ledger_attempts(*ids: str) -> None:
+        usage = ctx.accumulated_usage
+        usage["ledger_attempt_ids"] = list(dict.fromkeys((*usage.get("ledger_attempt_ids", []), *ids)))
+
     if reason == "owner_pause":
         # Before request bytes (a pre-dispatch wait or the send's launch
         # handoff) nothing is in flight. After them the receiver abandoned its
@@ -1096,22 +1111,23 @@ def _handle_model_wait_control(
 
         if getattr(error, "receiver_abandoned", False):
             abandoned = list(getattr(error, "ledger_attempt_ids", None) or [])
-            ctx.accumulated_usage["ledger_attempt_ids"] = list(dict.fromkeys([
-                *ctx.accumulated_usage.get("ledger_attempt_ids", []), *abandoned]))
+            keep_ledger_attempts(*abandoned)
             owner_ctx = getattr(ctx.tools, "_ctx", None)
             if owner_ctx is not None:
                 owner_ctx._abandoned_model_attempts = list(dict.fromkeys([
                     *(getattr(owner_ctx, "_abandoned_model_attempts", None) or []), *abandoned]))
+        if post_batch:
+            from ouroboros.working_checkpoint import save_before_effects
+            save_before_effects(ctx, "post_batch")
         enter_owner_pause(ctx)
         return None
-    if reason == "owner_pause_authority_unreadable" or reason.startswith("owner_launch_authority_unavailable"):
-        # An unreadable owner-Pause fence or launch lock is neither a Stop nor money: the same work
-        # is saved on the technical rail where that capture works; otherwise this typed cause ends it.
-        from ouroboros.budget_pause import RAIL_CONTROL_AUTHORITY, request_pause
-
-        request_pause(ctx, rail=RAIL_CONTROL_AUTHORITY, scope="task", reason_text=f"control authority unreadable: {reason}", cause=reason)
-        raise error
     if reason not in {"cancelled", "finalize_requested", "deadline", "execution_deadline", "absolute_ceiling", "accounting_wait_expired"}:
+        if pause_control_kind(error) == "authority":
+            # An unreadable owner-Pause fence or launch lock is neither a Stop nor money. Save the
+            # same work on the technical rail if it can be captured; otherwise keep this typed cause.
+            from ouroboros.budget_pause import RAIL_CONTROL_AUTHORITY, request_pause
+
+            request_pause(ctx, rail=RAIL_CONTROL_AUTHORITY, scope="task", reason_text=f"control authority unreadable: {reason}", cause=reason)
         raise error
     owner = current_model_wait()
     root = ctx.status_drive_root or ctx.drive_root
@@ -1130,11 +1146,7 @@ def _handle_model_wait_control(
     )
     capture = getattr(error, "physical_attempt_capture", None)
     unknown = outcome_unknown_on_chain(error)
-    ctx.accumulated_usage["ledger_attempt_ids"] = list(dict.fromkeys([
-        *ctx.accumulated_usage.get("ledger_attempt_ids", []),
-        *getattr(error, "ledger_attempt_ids", []),
-        *([capture.attempt_id] if capture is not None else []),
-    ]))
+    keep_ledger_attempts(*getattr(error, "ledger_attempt_ids", []), *([capture.attempt_id] if capture is not None else []))
     if unknown:
         ctx.accumulated_usage["_last_llm_error_kind"] = "provider_outcome_unknown"
     control_text = str(controls.get("finalize_now") or "")
@@ -1287,10 +1299,8 @@ def _maybe_early_finalize(
         return None
     # An active episode owns the deadline sliver: its last free redial +
     # no-resend terminal replace the paid deadline_local finalize call.
-    if transport_episode is None:
-        deadline_result = _maybe_deadline_local_finalize(limit_ctx, tools)
-        if deadline_result is not None:
-            return deadline_result
+    if transport_episode is None and (deadline_result := _maybe_deadline_local_finalize(limit_ctx, tools)) is not None:
+        return deadline_result
     # Typed soft landing: the ledger fence stays the untouched backstop;
     # an exhausted ceiling wraps up BEFORE spending a round, even in an outage.
     return _loop()._soft_land_exhausted_ceiling(limit_ctx, cost_ceiling) if cost_ceiling is not None else None
@@ -1323,18 +1333,6 @@ def _finalize_limit_ctx(
 # Model-free rungs of size recovery (provider refusal or a known-window prediction; walked by
 # ``loop_model_call._recover_context_overflow`` on the round-call context).
 # ---------------------------------------------------------------------------
-
-
-def _publish_reclaimed_transcript(ctx: Any, rebuilt: list, *, by: str = "compaction") -> None:
-    """Publish a reclaim candidate as the live transcript (the same seams every pass uses).
-
-    ``by`` names the rewrite for the next send's prefix record: a refusal pass or a renewal is no fold."""
-    invalidate_task_cache_splits(ctx.task_id)
-    ctx.messages[:] = rebuilt
-    sanction_rewrite(ctx.tools._ctx, by)
-    ctx.tools._ctx.messages = ctx.messages
-    _loop().seal_task_transcript(ctx.messages)
-    prune_reclaim_trace_refs(ctx.tools._ctx, ctx.messages)
 
 
 def _measure_trial_candidate(ctx: Any, messages: list, *, frame=None, facts_cost=False, refresh_facts=False) -> Any:
@@ -1407,7 +1405,9 @@ def _run_emergency_address_pass(ctx: Any, disposition: Any, *, rung: str, goal_t
            if policy and rung == "bodies" else {}),
     )
     if receipt.status == "applied":
-        _publish_reclaimed_transcript(ctx, rebuilt, by=f"{'refusal_pass' if cause == 'context_size' else cause}:{rung}")
+        from ouroboros.context_renewal import publish_reclaimed_transcript
+
+        publish_reclaimed_transcript(ctx, rebuilt, by=f"{'refusal_pass' if cause == 'context_size' else cause}:{rung}")
         if policy is not None:
             policy["facts_priced"] = True
     elif first:
@@ -1480,7 +1480,7 @@ def _coarsen_memory_view(ctx: Any, fit: Any, *, saving: Optional[int] = None, sl
     if (selected_mode == mode and carried(after) == carried(before)
             and (trial is None or trial.schemas == ctx.tool_schemas and not trial.notice)):
         return False
-    from ouroboros.loop_model_call import _adopt_view_facts, _shown, map_at_parts
+    from ouroboros.loop_model_call import _adopt_view_facts, map_at_parts, shown_fields
 
     maps_retry = mode == "max" and selected_mode == "low"
     books_only = maps_retry and map_at_parts(after) and (  # named only where the Map really stepped
@@ -1500,7 +1500,7 @@ def _coarsen_memory_view(ctx: Any, fit: Any, *, saving: Optional[int] = None, sl
     _loop()._emit_checkpoint_event(ctx.event_queue, ctx.task_id, ctx.drive_logs, {
         "checkpoint_kind": "context_fit_low_retry" if books_only else "context_memory_coarsened", "round": ctx.round_idx,
         **({"preferred_mode": plan.preferred_mode, "owner_visible": True} if maps_retry else {}),
-        "route_fp": measurement.route_fp, **_shown(rebound, mode),
+        "route_fp": measurement.route_fp, **shown_fields(mode),
         "window_tokens": rebound.window_tokens,
         "input_tokens_estimate": measurement.estimated_input_tokens,
     })
@@ -1590,11 +1590,11 @@ def _shorten_book_map(ctx: Any) -> bool:
     ctx.messages[:] = stepped.reproject_transcript(ctx.messages, mode)
     rewrite_view(ctx.tools._ctx, ctx.task_id, "book_map_shortened")
     ctx.tools._ctx.messages = ctx.messages
-    from ouroboros.loop_model_call import _adopt_view_facts, _shown
+    from ouroboros.loop_model_call import _adopt_view_facts, shown_fields
 
     _adopt_view_facts(ctx.tools._ctx, stepped, mode)
     _loop()._emit_checkpoint_event(ctx.event_queue, ctx.task_id, ctx.drive_logs, {  # one owner-visible fact per yield
         "checkpoint_kind": "context_fit_low_retry", "round": ctx.round_idx, "route_fp": str(stepped.route_fp or ""),
         "book_map": stepped.projection(mode).memory_facts["host_sections_addressed"][-1]["section_id"],
-        **_shown(stepped, mode), "owner_visible": True})
+        **shown_fields(mode), "owner_visible": True})
     return True

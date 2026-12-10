@@ -13,7 +13,7 @@ import {
     createAvailableSubagentsEditor,
 } from './subagents_settings.js';
 import { escapeHtmlAttr as escapeHtml } from './utils.js';
-import { PROCESSING_PREFERENCE_KEY, MODEL_PROCESSING_PREFERENCES_KEY } from './route_editor_primitives.js';
+import { MODEL_PROCESSING_PREFERENCES_KEY } from './route_editor_primitives.js';
 
 // Every supported task harness in the linear Available-subagents compiler; reviewer policy stays a separate core-only projection (Agy is task-only, never omitted here).
 export const AGENT_FAMILIES = BOOTSTRAP_HARNESSES.map((harness) => ({ harness }));
@@ -178,7 +178,6 @@ export function onboardingSettingsDraft({
         )),
         OUROBOROS_MODEL_ACCOUNTS: state.modelAccounts || {},
         OUROBOROS_MODEL_CONTEXT_WINDOWS: state.modelContextWindows || {},
-        ...(state.processingPreference !== undefined ? { [PROCESSING_PREFERENCE_KEY]: clean(state.processingPreference) } : {}),
         ...(state.modelProcessingPreferences !== undefined ? { [MODEL_PROCESSING_PREFERENCES_KEY]: state.modelProcessingPreferences } : {}),
         OUROBOROS_RUNTIME_MODE: clean(state.runtimeMode) || 'advanced',
     };
@@ -254,6 +253,8 @@ export function readCompletionAnswer({ status = 0, ok = false, parsed = false, d
                 stage: String(body.post_commit_failed || body.stage || ''),
                 // What a server engine would receive, to confirm on the same Start (remote_recipients).
                 ...(body.recipients && typeof body.recipients === 'object' ? { recipients: body.recipients } : {}),
+                // The ticks whose source changed since the page showed them (409 `starter_source_changed`).
+                ...(Array.isArray(body.items) ? { items: body.items.filter((item) => typeof item === 'string') } : {}),
             },
         };
     }

@@ -10,7 +10,7 @@ import { escapeHtmlAttr as escapeHtml } from './ui_primitives.js';
 import { statusMarkHtml } from './status_mark.js';
 import { controlIcon } from './page_icons.js';
 import { chipHtml } from './skill_presentation.js';
-import { tr, fmt } from './i18n.js';
+import { tr, fmt, fmtInto } from './i18n.js';
 import { failureText, normalizeConsciousness, readConsciousness, readConsciousnessFromState, readPlaces } from './consciousness_api.js';
 import { autonomyOf } from './consciousness_autonomy.js';
 import { CHECK_CHIPS, allowanceText, clockText, consciousnessMark, heldWake, modelRouteWords, safetyLevelOf, splitWakes, durationText, sendsAsHtml, usdText, wakePhaseText, wakeFactsText, wakeCheckChip, wakeCheckText, wakeCostText } from './consciousness_words.js';
@@ -22,8 +22,10 @@ import { openConfirmDialog } from './confirm_dialog.js';
 import { switchActionWords, switchReadingWords, turnConsciousness } from './consciousness_switch.js';
 import { openCircles, openPlaceSheet } from './place_sheet.js';
 import { openTaskReference, taskReferenceHtml } from './task_reference.js';
+import { writeTextInPlace, writeTextNodeInPlace } from './selection_lifecycle.js';
 import { CODECS, GUARDED_WRITERS, WRITERS } from './settings_controls.js';
 import { mountTabSettings } from './dashboard.js';
+import { liveDoor, livePageShown, mountLivePage, watchLivePage } from './live_pages.js';
 import { whenName } from './evolution.js';
 
 const SEP = ' · ';
@@ -67,7 +69,7 @@ export function cardWords(settings, route = null) {
         'consciousness-allowance': { value: !Number.isFinite(allowance) ? '' : Number.isInteger(allowance) ? `$${allowance}` : usdText(allowance) },
         'consciousness-model': { value: modelRouteWords(route) },
         'consciousness-safety': { value: safety?.label || '',
-            ...(safety?.value === 'full' ? { caption: 'Checks selected commands without inspecting the files they run or limiting program access.' } : {}) },
+            ...(safety?.value === 'full' ? { caption: 'Checks selected commands and edits. It does not inspect files a command loads or restrict program access.' } : {}) },
         'consciousness-evolution': { value: 'OUROBOROS_POST_TASK_EVOLUTION' in settings ? whenName(CODECS.evolutionWhen.read(settings)) : '' },
     };
 }
@@ -77,21 +79,38 @@ export function liveWake(snapshot) {
     return (snapshot.recentWakes || []).find((wake) => wake.live) || null;
 }
 
+// Translate the closed host template before inserting its inert values. Old composed sentences remain display-only.
+const phraseText = (text, notice) => notice ? fmt(notice.template, notice.values) : text;
+export const coverageText = (snapshot) => phraseText(snapshot?.coverage || '', snapshot?.coverageNotice);
+
+/** The headline a reason fills (a refused or failed wake, an unread owner chat or usage ledger), already rendered or
+ *  literal legacy English. Its values are not translation input. */
+export function wakeOutcomeDetail(snapshot) {
+    return ['wake_rejected', 'wake_failed', 'allowance_unknown', 'owner_chat_unknown'].includes(snapshot.status)
+        ? { text: phraseText(snapshot.detail, snapshot.detailNotice), composed: true } : null;
+}
+
 /** The alarm clock owns the headline, independently of the recent-wake list; `note` only when the host says what
  *  follows from its state (a held wake's allowance). */
 export function headlineView(snapshot) {
-    return { text: snapshot.detail ? tr(snapshot.detail, snapshot.detail) : tr('task.phase.unknown', 'State unknown'),
+    const outcome = wakeOutcomeDetail(snapshot);
+    const composed = outcome?.composed === true;
+    const text = outcome?.text ?? (snapshot.detail ? tr(snapshot.detail, snapshot.detail) : tr('task.phase.unknown', 'State unknown'));
+    return { text, ...(composed ? { composed } : {}),
         position: snapshot.position ? tr(snapshot.position, snapshot.position) : '',
         ...(snapshot.detailNote ? { note: tr(snapshot.detailNote, snapshot.detailNote) } : {}), moving: snapshot.status === 'thinking' };
 }
 
 const causeWord = (row) => (row.cause === 'own' ? tr('task.title.own_time', 'Own time') : row.cause === 'started' ? tr('consciousness.started_work', 'Started work') : row.label || row.cause.replace(/^place:/, ''));
+// The causes the host names in its own words; any other is a place, named as written.
+const HOST_CAUSES = new Set(['own', 'started']);
 
 /** Where the money of the rolling 24 hours went, for the headline card's Details: each cause that spent something,
- *  every place included; and whether some calls have no price. */
+ *  every place included (`host` when the words are the host's by its cause, never by what they say); and whether some
+ *  calls have no price. */
 export function spendDetails(snapshot) {
     const rows = snapshot.spendByCause.filter((row) => row.usd !== null && row.usd > 0)
-        .map((row) => ({ words: causeWord(row), amount: usdText(row.usd) }));
+        .map((row) => ({ words: causeWord(row), amount: usdText(row.usd), host: HOST_CAUSES.has(row.cause) }));
     const unpriced = snapshot.spendByCause.some((row) => row.unmeteredCalls > 0);
     return { rows, unpriced };
 }
@@ -132,12 +151,13 @@ export function summaryHtml(snapshot, { hasSocket = true, toggling = '' } = {}) 
     const panicChoice = snapshot.enabled === true && snapshot.panicChoiceAvailable
         ? `<button type="button" class="btn btn-default btn-sm" data-cx-act="panic-choice"${hasSocket && !toggling ? '' : ' disabled'}>${toggling === 'read-panic' ? switchReadingWords() : escapeHtml(tr('consciousness.switch.allow_panic_resume', 'Allow Panic resume'))}</button>` : '';
     // It cannot wake until Ouroboros starts again: the next step is beside the words that say so.
-    const restart = snapshot.enabled && snapshot.status === 'stopped'
+    const restart = (snapshot.enabled || snapshot.savedOn) && snapshot.status === 'stopped'
         ? `<button type="button" class="btn btn-default btn-sm" data-cx-act="restart"${hasSocket ? '' : ' disabled'}>Restart</button>` : '';
+    const skip = headline.composed ? ' data-i18n-skip' : '';
     return `<div class="dashboard-hero">
             <p class="dashboard-hero-kicker">${escapeHtml(kicker)}</p>
-            <p class="dashboard-hero-figure consciousness-headline">${escapeHtml(headline.position || headline.text)}${markHtml}</p>
-            ${state ? `<p class="dashboard-hero-meta consciousness-headline-state">${escapeHtml(state)}</p>` : ''}
+            <p class="dashboard-hero-figure consciousness-headline"${headline.position ? '' : skip}>${escapeHtml(headline.position || headline.text)}${markHtml}</p>
+            ${state ? `<p class="dashboard-hero-meta consciousness-headline-state"${skip}>${escapeHtml(state)}</p>` : ''}
             ${note ? `<p class="dashboard-hero-meta consciousness-headline-note">${escapeHtml(note)}</p>` : ''}
             ${money ? `<p class="dashboard-hero-meta">${escapeHtml(money)}</p>` : ''}
             ${roots ? `<p class="dashboard-hero-meta">${escapeHtml(roots.head)}</p>` : ''}
@@ -146,13 +166,14 @@ export function summaryHtml(snapshot, { hasSocket = true, toggling = '' } = {}) 
 }
 
 /** The headline card's Details, after the held wake's block: where the money went, the unpriced caveat and the own
- *  tasks' names. */
+ *  tasks' names. The host's words are its producer's (`data-i18n-skip`, said again on a language change), a place's
+ *  and a task's names are written as they are (`data-i18n-authored`); the overlay says only the disclosure's label. */
 export function summaryDetailsHtml(snapshot, { detailsOpen = false } = {}) {
     const spend = spendDetails(snapshot);
     const roots = countedRootsParts(snapshot);
     const details = [
-        spend.rows.length ? `<dl class="dashboard-facts">${spend.rows.map((row) => `<dt data-i18n-authored>${escapeHtml(row.words)}</dt><dd>${escapeHtml(row.amount)}</dd>`).join('')}</dl>` : '',
-        spend.unpriced ? `<p class="consciousness-foot">${escapeHtml(tr('consciousness.unpriced', 'Some calls have no price'))}.</p>` : '',
+        spend.rows.length ? `<dl class="dashboard-facts">${spend.rows.map((row) => `<dt ${row.host ? 'data-i18n-skip' : 'data-i18n-authored'}>${escapeHtml(row.words)}</dt><dd>${escapeHtml(row.amount)}</dd>`).join('')}</dl>` : '',
+        spend.unpriced ? `<p class="consciousness-foot" data-i18n-skip>${escapeHtml(tr('consciousness.unpriced', 'Some calls have no price'))}.</p>` : '',
         roots?.names.length ? `<p class="consciousness-foot" data-i18n-authored>${escapeHtml(roots.names.join(' · '))}</p>` : '',
     ].join('');
     return details ? `<details class="ui-disclosure consciousness-details"${detailsOpen ? ' open' : ''}><summary>Details</summary>${details}</details>` : '';
@@ -180,7 +201,8 @@ export function wakeRowHtml(wake, { open = false } = {}) {
     const line = wake.summary ? `<p class="consciousness-wake-summary" data-i18n-authored>${escapeHtml(wake.summary)}</p>`
         : wake.note ? `<p class="consciousness-wake-lead" data-i18n-authored>${escapeHtml(String(wake.note ?? '').trim())}</p>`
             : counts ? `<p class="consciousness-wake-facts is-line">${counts}</p>` : '';
-    return `<li class="consciousness-wake${wake.live ? ' is-live' : ''}" data-wake="${escapeHtml(wake.taskId)}">
+    // Every word of the row is its producer's: translated here and said again on a language change (`sayWakeRowAgain`).
+    return `<li class="consciousness-wake${wake.live ? ' is-live' : ''}" data-wake="${escapeHtml(wake.taskId)}" data-i18n-skip>
         <time class="consciousness-wake-time"${wake.startedAt ? ` datetime="${escapeHtml(wake.startedAt)}"` : ''}>${escapeHtml(clockText(wake.startedAt) || '—')}</time>
         <div class="consciousness-wake-main">
             <div class="consciousness-wake-head">${where}${sender ? SEP + sender : ''}${SEP}${escapeHtml(wakePhaseText(wake))}${working ? dots() : ''}${duration ? SEP + escapeHtml(duration) : ''}</div>
@@ -204,9 +226,9 @@ const wakesNoticeHtml = (wakes, coverage) => Array.isArray(wakes) ? ''
 const wakesCaptionHtml = (wakes, coverage) => Array.isArray(wakes) && coverage
     ? `<p class="consciousness-foot" data-i18n-authored>${escapeHtml(coverage)}</p>` : '';
 
-const wakeGroupTitle = (group) => group === 'places' ? tr('consciousness.place_wakes', 'Wakes in places')
+export const wakeGroupTitle = (group) => group === 'places' ? tr('consciousness.place_wakes', 'Wakes in places')
     : tr('consciousness.own_wakes', 'Its own wakes');
-const wakeGroupEmpty = (group) => group === 'places'
+export const wakeGroupEmpty = (group) => group === 'places'
     ? tr('consciousness.no_place_wakes', 'No wakes in places in the last 48 h.')
     : tr('consciousness.no_own_wakes', 'No own wakes with a recorded model call in the last 48 h.');
 
@@ -219,9 +241,92 @@ export function wakesCardHtml(wakes, coverage = '', group = '') {
             + `<div data-cx-wake-coverage>${wakesCaptionHtml(wakes, coverage)}</div>`;
     }
     const body = !Array.isArray(wakes) ? ''
-        : !wakes.length ? `<p class="consciousness-copy">${escapeHtml(wakeGroupEmpty(group))}</p>`
+        : !wakes.length ? `<p class="consciousness-copy" data-i18n-skip>${escapeHtml(wakeGroupEmpty(group))}</p>`
             : `<ol class="consciousness-wakes">${wakes.map((wake) => wakeRowHtml(wake)).join('')}</ol>`;
-    return `<h3 class="dashboard-card-title">${escapeHtml(wakeGroupTitle(group))}</h3>${body}`;
+    return `<h3 class="dashboard-card-title" data-i18n-skip>${escapeHtml(wakeGroupTitle(group))}</h3>${body}`;
+}
+
+const roomUnavailable = () => tr('consciousness.room_unavailable', 'Conversation unavailable');
+const drawnFrom = (doc, html) => {
+    const template = doc.createElement('template');
+    template.innerHTML = html;
+    return template.content.firstElementChild;
+};
+// Each drawn row keeps the wake and the markup it was drawn from, so a language change says the facts the row shows,
+// never those of a newer read an open row has not taken in yet.
+const drawnRows = new WeakMap();
+function noteDrawn(region, wakes) {
+    const byId = new Map((Array.isArray(wakes) ? wakes : []).map((wake) => [wake.taskId, wake]));
+    for (const row of region.querySelectorAll('[data-wake]')) {
+        const wake = byId.get(row.dataset.wake);
+        if (wake) drawnRows.set(row, { wake, html: wakeRowHtml(wake) });
+    }
+}
+
+// Said again by kept_rows.js's rule for Activity's rows: what was drawn is compared with what is drawn now, never with
+// the document, where the reader opened a fold, a note shows as Markdown or a press found a door unavailable. A part
+// whose parts keep their shells is said part by part, and of the words between its parts only those that changed are
+// written, in their own text nodes: a place, a name or a mark beside them stays the node it was, with a selection in
+// it, whichever side of them a template puts its words. Unlike there, a part without parts takes its words in place,
+// so a focused door or a fold's label stays the same node; a part whose parts changed is put in whole unless it holds
+// a fold or the focus. Authored words are never said again.
+const partsOf = (node) => [...node.children];
+const sameShell = (a, b) => a.tagName === b.tagName && a.getAttributeNames().length === b.getAttributeNames().length
+    && a.getAttributeNames().every((name) => b.getAttribute(name) === a.getAttribute(name));
+// A node's text nodes between its parts: before the first, between each two, after the last.
+function textsBetween(node) {
+    const parts = partsOf(node), gaps = [[]];
+    for (const child of node.childNodes) {
+        if (child === parts[gaps.length - 1]) gaps.push([]);
+        else if (child.nodeType === 3) gaps.at(-1).push(child);
+    }
+    return gaps;
+}
+const wordsOf = (texts) => texts.map((text) => text.data).join('');
+function sayWordsBetween(live, was, now) {
+    const [lives, wases, nows] = [live, was, now].map(textsBetween);
+    nows.forEach((texts, at) => {
+        const words = wordsOf(texts);
+        if (words === wordsOf(wases[at])) return;
+        const [kept, ...rest] = lives[at];
+        rest.forEach((text) => text.remove());
+        if (kept) writeTextNodeInPlace(kept, words, live.ownerDocument);
+        else if (words) live.insertBefore(live.ownerDocument.createTextNode(words), partsOf(live)[at] || null);
+    });
+}
+function sayAgain(live, was, now) {
+    if (was.isEqualNode(now) || live.hasAttribute('data-i18n-authored')) return;
+    const [lives, wases, nows] = [live, was, now].map(partsOf);
+    if (!wases.length && !nows.length) { writeTextInPlace(live, now.textContent); return; }
+    if (lives.length === nows.length && wases.length === nows.length
+        && nows.every((part, at) => sameShell(wases[at], part))) {
+        // The words between first: a part put in whole leaves `now` for the document.
+        sayWordsBetween(live, was, now);
+        nows.forEach((part, at) => sayAgain(lives[at], wases[at], part));
+    } else if (!live.querySelector('details') && !live.contains(live.ownerDocument.activeElement)) {
+        live.parentElement.insertBefore(now, live);
+        live.remove();
+    }
+}
+
+/** Say a drawn wake row's facts again in the current words: the signature its painter would now compare, or '' when the
+ *  row says the same. */
+function sayWakeRowAgain(row) {
+    const drawn = drawnRows.get(row);
+    const html = drawn ? wakeRowHtml(drawn.wake) : '';
+    let signature = '';
+    if (drawn && html !== drawn.html) {
+        const now = drawnFrom(row.ownerDocument, html);
+        signature = now.innerHTML;
+        sayAgain(row, drawnFrom(row.ownerDocument, drawn.html), now);
+        drawnRows.set(row, { wake: drawn.wake, html });
+    }
+    // A door its press found without a place keeps saying so.
+    const unavailable = roomUnavailable();
+    for (const door of row.querySelectorAll('[data-cx-open-room]')) {
+        if (door.disabled && door.textContent !== unavailable) door.textContent = unavailable;
+    }
+    return signature;
 }
 
 /** Keyed rows: an open disclosure is a reading surface, retained until its reader closes it. */
@@ -235,20 +340,20 @@ export function paintWakeRows(region, wakes, coverage, opened, put, release = de
     const top = reading?.getBoundingClientRect().top;
     const keepPosition = () => { if (scroller && reading?.isConnected) scroller.scrollTop += reading.getBoundingClientRect().top - top; };
     if (list && (wakes === null && coverage || reading && (!Array.isArray(wakes) || !wakes.length))) { keepPosition(); return; }
-    if (!list || !Array.isArray(wakes) || !wakes.length) { put(region, wakesCardHtml(wakes, coverage, group)); return; }
+    if (!list || !Array.isArray(wakes) || !wakes.length) { put(region, wakesCardHtml(wakes, coverage, group)); noteDrawn(region, wakes); return; }
     const rows = new Map([...list.children].map((row) => [row.dataset.wake, row]));
     let before = list.firstElementChild;
     for (const wake of wakes) {
         let row = rows.get(wake.taskId);
         if (!row) {
-            const template = region.ownerDocument.createElement('template');
-            template.innerHTML = wakeRowHtml(wake);
-            row = template.content.firstElementChild;
+            const html = wakeRowHtml(wake);
+            row = drawnFrom(region.ownerDocument, html);
+            drawnRows.set(row, { wake, html });
         } else if (!opened.has(wake.taskId)) {
-            const template = region.ownerDocument.createElement('template');
-            template.innerHTML = wakeRowHtml(wake);
-            put(row, template.content.firstElementChild.innerHTML);
-            row.className = template.content.firstElementChild.className;
+            const html = wakeRowHtml(wake), drawn = drawnFrom(region.ownerDocument, html);
+            put(row, drawn.innerHTML);
+            row.className = drawn.className;
+            drawnRows.set(row, { wake, html });
         }
         // Defer reordering existing rows while reading; moving a focused node drops its selection.
         if (row !== before && (!reading || !row.isConnected)) list.insertBefore(row, before);
@@ -279,11 +384,12 @@ function mountSettingsCards(host, { state, openSettings, openDashboardTab, route
             { title: 'Around it', rows: ['consciousness-model', 'consciousness-safety', 'consciousness-places', 'consciousness-evolution'] }] });
 }
 
-/** Mount the tab into its Dashboard panel. */
-export function initConsciousnessDashboard({ mount, ws, state, openSettings, openDashboardTab, stateSnapshots = null,
+/** Mount the tab into its Dashboard panel: the one body both lists show (live_pages.js), which takes its own presses. */
+export function initConsciousnessDashboard({ mount, ws, state, openSettings, openDashboardTab: openTab, stateSnapshots = null,
     read = readConsciousness, readFallback = readConsciousnessFromState, readPlacesFn = readPlaces, openSheet = openPlaceSheet,
     markdown = { mount: mountChatMarkdown, enhance: enhanceChatMarkdown, destroy: destroyChatMarkdown } } = {}) {
     if (!mount) return { refresh: () => {}, destroy() {} };
+    const openDashboardTab = liveDoor({ state, openSettings, openDashboardTab: openTab });  // Costs and Evolution, under this list
     // The tab's one root and scroller (style.css "The Dashboard tab body"); the settings cards are drawn once, and a
     // repaint of the tab only paints their rows' words again (the Model door reads the route this read published).
     mount.innerHTML = `<div class="dashboard-body scroll-fade-y consciousness-root">
@@ -293,6 +399,8 @@ export function initConsciousnessDashboard({ mount, ws, state, openSettings, ope
             <div class="dashboard-settings-cards" data-cx-settings></div>
             <section class="ui-card consciousness-card" aria-label="Recent wakes" data-cx-wakes></section>
         </div>`;
+    const body = mount.firstElementChild;
+    const unmount = mountLivePage('consciousness', { state, body });
     const regions = {
         status: mount.querySelector('[data-cx-status]'), summary: mount.querySelector('[data-cx-summary]'),
         held: mount.querySelector('[data-cx-held]'), details: mount.querySelector('[data-cx-summary-details]'),
@@ -305,7 +413,7 @@ export function initConsciousnessDashboard({ mount, ws, state, openSettings, ope
     let generation = 0;
     let timer = 0;
     let destroyed = false;
-    const shown = () => !document.hidden && state?.activePage === 'dashboard' && state?.dashboardActiveSubtab === 'consciousness';
+    const shown = () => !document.hidden && Boolean(livePageShown('consciousness'));
 
     // A refresh that found nothing new leaves a region's nodes alone, so focus and reading position stay.
     const opened = new Set();
@@ -390,8 +498,8 @@ export function initConsciousnessDashboard({ mount, ws, state, openSettings, ope
         }
         paintHeld();
         const wakes = snapshot?.recentWakes ?? null;
-        const coverage = snapshot?.coverage || '';
-        if (!regions.wakes.querySelector('[data-cx-wake-group]')) { put(regions.wakes, wakesCardHtml(wakes, coverage)); return; }
+        const coverage = coverageText(snapshot);
+        if (!regions.wakes.querySelector('[data-cx-wake-group]')) { put(regions.wakes, wakesCardHtml(wakes, coverage)); noteDrawn(regions.wakes, wakes); return; }
         put(regions.wakes.querySelector('[data-cx-wake-notice]'), wakesNoticeHtml(wakes, coverage));
         put(regions.wakes.querySelector('[data-cx-wake-coverage]'), wakesCaptionHtml(wakes, coverage));
         const split = splitWakes(wakes);
@@ -400,11 +508,97 @@ export function initConsciousnessDashboard({ mount, ws, state, openSettings, ope
         }
     }
 
+    // Say the headline from the held read. A language change leaves controls and unchanged
+    // paragraphs mounted; it never runs the row painter or held-wake reconciliation.
+    function sayHeadAgain() {
+        const html = summaryHtml(snapshot, { hasSocket: Boolean(ws?.send), toggling });
+        if (painted.get(regions.summary) === html) return;
+        const live = regions.summary.querySelector('.dashboard-hero');
+        if (!live) { put(regions.summary, html); return; }
+        const template = live.ownerDocument.createElement('template');
+        template.innerHTML = html;
+        const next = template.content.firstElementChild;
+        const actions = live.querySelector('.dashboard-hero-actions');
+        const nextActions = next.querySelector('.dashboard-hero-actions');
+        for (const button of actions?.querySelectorAll('[data-cx-act]') || []) {
+            const word = nextActions?.querySelector(`[data-cx-act="${button.dataset.cxAct}"]`)?.textContent;
+            if (typeof word === 'string' && button.textContent !== word) button.textContent = word;
+        }
+        const before = [...live.children].filter((node) => node !== actions);
+        const after = [...next.children].filter((node) => node !== nextActions);
+        after.forEach((node, at) => {
+            const old = before[at];
+            // Reword a compatible paragraph in place, including text beside the status mark. The reason inside a
+            // composed sentence is literal; its selection survives even when the template on either side changes.
+            if (old && sameShell(old, node)) { sayAgain(old, old, node); return; }
+            live.insertBefore(node, old || actions);
+            old?.remove();
+        });
+        for (const node of before.slice(after.length)) node.remove();
+        painted.set(regions.summary, html);
+    }
+
+    // The card's Details from the held read, its host words said again where they stand: the fold, its label (the
+    // overlay's) and the places' names keep their nodes.
+    function sayDetailsAgain() {
+        const html = summaryDetailsHtml(snapshot, { detailsOpen });
+        const was = painted.get(regions.details), live = regions.details.firstElementChild;
+        if (was === html) return;
+        if (!was || !html || !live) { put(regions.details, html); return; }
+        const doc = live.ownerDocument;
+        sayAgain(live, drawnFrom(doc, was), drawnFrom(doc, html));
+        painted.set(regions.details, html);
+    }
+
+    // The tab's read status: a failure is the host's template around its literal reason, kept so a language change says
+    // it again (`fmtInto` keeps the overlay off the reason); "Reading…" is the overlay's. A sentence the status already
+    // says is not written again: words written into a live status can be announced again.
+    let statusPhrase = null;
+    function sayStatus(phrase, words = '') {
+        statusPhrase = phrase;
+        if (phrase) {
+            const { status } = regions;
+            if (status.dataset.i18nFmt !== phrase.template || status.textContent !== fmt(phrase.template, phrase.values)) {
+                fmtInto(status, phrase.template, phrase.values);
+            }
+            return;
+        }
+        delete regions.status.dataset.i18nFmt;
+        regions.status.textContent = words;
+    }
+
+    const onLanguage = () => {
+        if (destroyed) return;
+        if (snapshot) { sayHeadAgain(); sayDetailsAgain(); }
+        if (statusPhrase) sayStatus(statusPhrase);
+        for (const row of regions.wakes.querySelectorAll('[data-wake]')) {
+            const signature = sayWakeRowAgain(row);
+            if (signature) painted.set(row, signature);  // the next identical read leaves the row as said
+        }
+        const wakes = snapshot?.recentWakes ?? null, coverage = coverageText(snapshot);
+        const notice = regions.wakes.querySelector('[data-cx-wake-notice]');
+        const caption = regions.wakes.querySelector('[data-cx-wake-coverage]');
+        if (notice) put(notice, wakesNoticeHtml(wakes, coverage));
+        if (caption) put(caption, wakesCaptionHtml(wakes, coverage));
+        for (const region of regions.wakes.querySelectorAll('[data-cx-wake-group]')) {
+            const group = region.dataset.cxWakeGroup;
+            const title = wakeGroupTitle(group);
+            if (region.getAttribute('aria-label') !== title) region.setAttribute('aria-label', title);
+            const heading = region.querySelector('.dashboard-card-title');
+            if (heading && heading.textContent !== title) heading.textContent = title;
+            const empty = region.querySelector('.consciousness-copy');
+            if (empty) {
+                const words = wakeGroupEmpty(group);
+                if (empty.textContent !== words) empty.textContent = words;
+            }
+        }
+    };
+
     async function refresh() {
         if (destroyed) return;
         const current = ++generation;
         const earlier = Boolean(snapshot);
-        regions.status.textContent = earlier ? '' : 'Reading…';
+        sayStatus(null, earlier ? '' : 'Reading…');
         let next = null;
         let readError = '';
         try { next = await read(); } catch (error) {
@@ -413,8 +607,11 @@ export function initConsciousnessDashboard({ mount, ws, state, openSettings, ope
             if (served) readError = failureText(error);
             try {
                 const state = await readFallback();
+                // Without earlier rows, the failure is the lists' notice: the host's template, the error its literal value.
                 next = served ? { ...state, recentWakes: snapshot?.recentWakes ?? null,
-                    coverage: snapshot?.recentWakes ? snapshot.coverage : fmt('Recent wakes could not be read: {error}', { error: readError }) } : state;
+                    coverageNotice: snapshot?.recentWakes ? snapshot.coverageNotice
+                        : { template: 'Recent wakes could not be read: {error}', values: { error: readError } },
+                    coverage: snapshot?.recentWakes ? snapshot.coverage : `Recent wakes could not be read: ${readError}` } : state;
             } catch (fallbackError) { readError = failureText(fallbackError); }
         }
         if (destroyed || current !== generation) return;
@@ -422,7 +619,8 @@ export function initConsciousnessDashboard({ mount, ws, state, openSettings, ope
         if (toggling && Date.now() - toggledAt >= COMMAND_SETTLE_MS) toggling = '';
         // One sentence per fact, each ending once: a reason that already ends its sentence gets no second full stop.
         const reason = /[.!?]$/.test(readError) ? readError : `${readError}.`;
-        regions.status.textContent = readError ? `Could not read consciousness: ${reason}${earlier ? ' Earlier values are shown.' : ''}` : '';
+        sayStatus(readError ? { template: earlier ? 'Could not read consciousness: {reason} Earlier values are shown.'
+            : 'Could not read consciousness: {reason}', values: { reason } } : null);
         regions.status.dataset.tone = readError ? 'error' : '';
         paint();
         schedule();
@@ -455,18 +653,18 @@ export function initConsciousnessDashboard({ mount, ws, state, openSettings, ope
             // The places are read at the press: the conversation's place as it stands now, never an older list's.
             const chatId = Number(roomDoor.dataset.cxOpenRoom);
             roomDoor.dataset.pending = '1';
-            let place = null, failed = '';
+            let place = null, failed = null;
             try { place = (await readPlacesFn()).places.find((entry) => entry.rooms.some((room) => room.chatId === chatId)) || null; }
-            catch (error) { failed = fmt('Places could not be read: {reason}', { reason: failureText(error) }); }
+            catch (error) { failed = { template: 'Places could not be read: {reason}', values: { reason: failureText(error) } }; }
             finally { delete roomDoor.dataset.pending; }
             if (destroyed) return;
             if (failed) {  // the tab's status says so; the door stays for another try
-                regions.status.textContent = failed;
+                sayStatus(failed);
                 regions.status.dataset.tone = 'error';
                 return;
             }
             if (place) openSheet(place, { returnFocus: roomDoor, openRoomChatId: chatId });
-            else if (roomDoor.isConnected !== false) { roomDoor.disabled = true; roomDoor.textContent = tr('consciousness.room_unavailable', 'Conversation unavailable'); }
+            else if (roomDoor.isConnected !== false) { roomDoor.disabled = true; roomDoor.textContent = roomUnavailable(); }
             return;
         }
         const button = event.target.closest('[data-cx-act]');
@@ -507,15 +705,11 @@ export function initConsciousnessDashboard({ mount, ws, state, openSettings, ope
             await refresh();
         }
     };
-    // Shown by its subtab or by returning to the Dashboard on it.
-    const onShown = (event) => {
-        if (event?.detail?.tab === 'consciousness' || (event?.detail?.page === 'dashboard' && shown())) void refresh();
-        else clearTimeout(timer);
-    };
-    mount.addEventListener('click', onClick);
-    mount.addEventListener('toggle', onToggle, true);
-    window.addEventListener('ouro:dashboard-subtab-shown', onShown);
-    window.addEventListener('ouro:page-shown', onShown);
+    body.addEventListener('click', onClick);
+    body.addEventListener('toggle', onToggle, true);
+    // Shown by its tab or its Settings row (it reads), or by returning to the list that shows it (it reads in a window in view).
+    const offShown = watchLivePage('consciousness', state, { shown: (how) => { if (how === 'opened' || shown()) void refresh(); }, hidden: () => clearTimeout(timer) });
+    window.addEventListener('ouro:language-changed', onLanguage);
     // The card's frame at once, before any read: the wake rows then always arrive through the keyed per-group painter.
     paint();
     if (shown()) void refresh();
@@ -526,12 +720,13 @@ export function initConsciousnessDashboard({ mount, ws, state, openSettings, ope
             unwatchState();
             held?.destroy();
             cards.dispose();
-            releaseNotes(mount);
+            releaseNotes(body);
             clearTimeout(timer);
-            mount.removeEventListener('click', onClick);
-            mount.removeEventListener('toggle', onToggle, true);
-            window.removeEventListener('ouro:dashboard-subtab-shown', onShown);
-            window.removeEventListener('ouro:page-shown', onShown);
+            body.removeEventListener('click', onClick);
+            body.removeEventListener('toggle', onToggle, true);
+            offShown();
+            unmount();
+            window.removeEventListener('ouro:language-changed', onLanguage);
         },
     };
 }

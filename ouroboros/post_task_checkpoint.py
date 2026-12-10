@@ -307,7 +307,8 @@ _ENDING_FIELDS = (
     "final_answer", "terminal_origin", "terminal_host_notice", "terminal_provider_notice", "terminal_provider_cause",
     "terminal_salvage_path",
     "trace_summary", "trace_refs", "model_execution", "completion_observations", "tool_calls", "resource_limit",
-    "child_status", "wake_summary", "suggested_name", "model_coined_name", "wake_silent", "fold_read", "read_spans", "owner_message_sent",
+    "child_status", "wake_summary", "suggested_name", "model_coined_name", "own_time_title", "wake_silent", "fold_read", "read_spans",
+    "owner_message_sent", "main_message_sent", "main_message_sent_latest",
     "_result_text_present", "cancel_origin", "schedule_name", "review_overrides", "finalization_recovery",
     "body_adoptions",
     *_TERMINAL_ACCOUNTING_SCRUB_FIELDS,
@@ -399,6 +400,10 @@ def project_replica_task_result_fields(
             overlay.pop("metadata")
     for field in canonical_name_fields(canonical_fields):
         overlay.pop(field, None)
+        if field == "suggested_name":  # title words and proof come from one record
+            overlay.pop("own_time_title", None)
+    if "suggested_name" in overlay and "own_time_title" not in overlay and canonical_fields.get("own_time_title") is True:
+        overlay["own_time_title"] = False  # the selected replica's unstamped name replaces the canonical proof
     # A compatible replica may enrich the loop, but an unobserved count cannot erase a measured one (including zero).
     held_rounds = _stated_rounds(canonical_fields)
     if held_rounds is not None and "loop_outcome" in overlay and _stated_rounds(overlay) is None:

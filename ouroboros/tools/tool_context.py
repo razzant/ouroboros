@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:  # annotation-only imports (inert at runtime)
     from ouroboros.contracts.task_constraint import TaskConstraint
     from ouroboros.llm_claudexor import ModelTurnState
+    from ouroboros.serving_preferences import WorkRouteOptions
     from typing import Any
     from typing import Callable
     from typing import Dict
@@ -132,6 +133,10 @@ class ToolContext:
     _review_advisory: List[Any] = field(default_factory=list)
     _review_iteration_count: int = 0
     _review_history: list = field(default_factory=list)
+
+    # This work's own OpenRouter serving options per exact route (``switch_model`` route_scope="work"),
+    # an immutable value replaced on each change; read through ``serving_preferences.work_route_state``.
+    work_route_options: Optional[WorkRouteOptions] = None
 
     @property
     def call_ref(self) -> str:

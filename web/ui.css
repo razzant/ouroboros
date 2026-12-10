@@ -45,7 +45,6 @@
     --accent-18: rgba(201, 53, 69, 0.18);
     --accent-22: rgba(201, 53, 69, 0.22);
     --accent-25: rgba(201, 53, 69, 0.25);
-    --accent-45: rgba(201, 53, 69, 0.45);
     --accent-55: rgba(201, 53, 69, 0.55);
     /* Project identity (vivid fuchsia): a converted task card, its sidebar marker,
        and the project panel header share this so "this is a project" reads as a
@@ -672,6 +671,8 @@
 .btn-danger:not(:disabled):hover { background: var(--tone-red-hover); }
 .btn-save { background: var(--tone-green); color: var(--status-ok-fg); box-shadow: var(--elev-rest); }
 .btn-save:not(:disabled):hover { background: var(--tone-green-hover); }
+.btn-warn { background: var(--tone-amber); color: var(--status-warn-fg); box-shadow: var(--elev-rest); }
+.btn-warn:not(:disabled):hover { background: var(--tone-amber-hover); }
 /* A capsule over content uses the same geometry, focus and disabled state, on glass. */
 .btn-float {
     background: var(--surface-float); color: var(--text-primary); box-shadow: var(--elev-float);
@@ -989,8 +990,8 @@ html[data-layout="stack"] { --card-pad: var(--space-4) 18px; }
    a part no entry covers is added here with its recipe. The home test (web/tests/ui_primitives.test.js) reads this
    list both ways: what an entry names is selected in this sheet, and every class this sheet selects, and every part
    it draws by an attribute alone, is named by an entry, each part by one entry.
-   - .btn .btn-default .btn-primary .btn-ghost .btn-danger .btn-save .btn-float .btn-sm .btn-glyph — a command, a capsule
-     on the rest shadow: neutral, the crimson primary, ghost (no body), danger, save; float is glass over moving content,
+   - .btn .btn-default .btn-primary .btn-ghost .btn-danger .btn-save .btn-warn .btn-float .btn-sm .btn-glyph — a command, a capsule
+     on the rest shadow: neutral, the crimson primary, ghost (no body), danger, save, warn (amber); float is glass over moving content,
      .btn-sm the small capsule in a row and .btn-glyph a round one holding one shared glyph alone (page_icons.js
      SHELL_ICONS: a sheet's or a dialog's head closes it with the ×, never the word; a Close among a dialog's own
      actions keeps its word), named by its accessible name, which is also its tooltip. Hover and press change its
@@ -1811,6 +1812,7 @@ select.ui-source-backing {
     padding: var(--space-2) var(--space-3) var(--space-1);
     color: var(--text-meta);
     font-size: var(--type-meta);
+    line-height: inherit;
     font-weight: 600;
 }
 .ui-source-options [data-active] { outline: 2px solid var(--focus-accent-border); outline-offset: -2px; }
@@ -2364,6 +2366,7 @@ html[data-layout="stack"] { --search-h: 44px; }
     gap: var(--space-1);
     color: var(--text-meta);
     font-size: var(--type-meta);
+    line-height: var(--line-meta);
 }
 /* One line that grows with its text up to four, then scrolls: the browser sizes it (`field-sizing`); a shell without
    that property keeps the one-line field and manual resize. 22px is the control's own padding and border. */
@@ -2371,12 +2374,13 @@ html[data-layout="stack"] { --search-h: 44px; }
     width: 100%;
     field-sizing: content;
     line-height: var(--line-body);
-    min-height: calc(var(--type-body) * var(--line-body) + 22px);
+    min-height: max(var(--touch-target-min), calc(var(--type-body) * var(--line-body) + 22px));  /* never under a control's reach */
     max-height: calc(4 * var(--type-body) * var(--line-body) + 22px);
     overflow-y: auto;
     resize: vertical;
 }
-.available-subagent-meta { overflow-wrap: anywhere; }
+/* The card's lines under its fields break a word longer than the card is wide (a narrow, enlarged, translated card). */
+.available-subagent-meta, .available-subagent-purpose > .ui-field-help { overflow-wrap: anywhere; }
 /* A current exception in words (a specific refusal, a marked row switched off): the status title needs a hover a
    phone lacks. */
 .available-subagent-status-reason {
@@ -2441,6 +2445,7 @@ html[data-layout="stack"] { --search-h: 44px; }
     gap: var(--space-2);
     color: var(--status-warn-fg);
     font-size: var(--type-meta);
+    line-height: var(--line-meta);
 }
 .available-subagent-route-identity-wrap {
     display: flex;
@@ -2729,8 +2734,8 @@ body.keyboard-open .ui-modal { margin-block: 0 auto; }
 .status-mark[data-hue="failed"] { color: var(--red); }
 .status-mark[data-hue="neutral"] { color: var(--text-meta); }
 @keyframes status-mark-bounce {
-    0%, 52%, 100% { transform: translateY(0) scale(1); opacity: 0.55; }
-    26% { transform: translateY(-4px) scale(1.18); opacity: 1; }
+    0%, 100% { transform: translateY(0) scale(1); opacity: 0.55; }
+    50% { transform: translateY(-4px) scale(1.18); opacity: 1; }
 }
 @media (prefers-reduced-motion: reduce) {
     .status-mark[data-shape="moving"] > i { animation: none; }

@@ -73,13 +73,22 @@ class RemoteSent(TypedDict):
 
 
 class RemoteReturned(TypedDict):
-    """What came home from the session's host copy (its card's Still to come, once it returned)."""
+    """What came home from the session's host copy (its card's Still to come, once it returned), or, ``unlisted``,
+    how its return settled with nothing delivered."""
 
-    state: str  # applied | already_applied | no_changes | outputs_returned (full receipt still owed)
+    # Delivered: applied | already_applied | no_changes | outputs_returned (full receipt still owed) | returned (a
+    # No-folder room's folder copy: its results came home as files, never applied; ``RemoteReturn.settle``).
+    # Settled with nothing delivered: unlisted (a folder copy whose list of changed files never came back, once
+    # nothing of it waits; ``delegate_folder_results._unlisted``), its changed and evidence counts and ``at`` null
+    state: str
     changed_files: Optional[int]
     ignored: Optional[int]
     evidence_files: Optional[int]
     at: Optional[float]  # an observed delivery time, never a verification time; null if never recorded
+    # unlisted only: released (the owner let its files go) | unavailable (its engine no longer held that list, so its
+    # files could not be fetched) | ended (the run ended without success and made no list: no file work product);
+    # absent from a delivered receipt and from any receipt kept before it
+    outcome: NotRequired[Literal["released", "unavailable", "ended"]]
 
 
 class RemoteEnforcement(TypedDict):
@@ -184,12 +193,28 @@ class RemotePermissionResponse(TypedDict, total=False):
     message: str
 
 
+class RemoteImpactEngine(TypedDict):
+    """The same target's effect on this computer's own Claudexor (``update_impact.engine_impact``): the pin rule's
+    transition (``engine_pin_policy``) and the lines it says, empty for an unchanged or forward pin; never a refusal."""
+
+    target: Optional[Dict[str, str]]  # the target's pin (version, build_sha); null when it pins none or is unreadable
+    serving: Optional[Dict[str, str]]  # the engine's own handshake; null when it did not answer or is not provisioned
+    action: str  # keep | replace | unknown
+    direction: str  # unchanged | backward | forward | same_release | unordered | unknown
+    data_direction: str  # forward_only
+    source_sha: str
+    error: str  # what could not be read, "" when nothing failed
+    lines: List[str]  # the rule's sentence, or that the effect could not be checked; empty when nothing changes
+
+
 class RemoteImpactResponse(TypedDict):
-    """``GET /api/update/remote-impact``: what a code change to ``target`` does to connected computers."""
+    """``GET /api/update/remote-impact``: what a code change to ``target`` does to connected computers (``supported``,
+    ``lines``) and, asked with ``engine=1`` (Restore's dialog), to this computer's own engine (``engine``)."""
 
     target: str
     supported: bool
     lines: List[str]
+    engine: NotRequired[RemoteImpactEngine]
 
 
 class SshHostsResponse(TypedDict):
@@ -392,6 +417,7 @@ __all__ = [
     "RemoteRunPlace",
     "EngineConnectionsResponse",
     "RemotePermissionResponse",
+    "RemoteImpactEngine",
     "RemoteImpactResponse",
     "SshHostsResponse",
     "RemoteCopyReleaseResponse",

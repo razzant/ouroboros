@@ -411,27 +411,77 @@ def release_metadata_preflight(
         repo_dir, paths, source=source, neutral_allowed=neutral_allowed))
 
 
+def _index_rows(repo_dir: pathlib.Path, rel: str) -> List[List[bytes]]:
+    """Every index entry named exactly REL, each ``[mode, object, stage]``, through the work domain's own Git: an
+    entry below it, as ``rel/child``, is not REL (#2417). Raises when Git cannot read the index: unknown is no absence."""
+    from ouroboros import work_domain
+
+    rows = work_domain.run(
+        ["git", "-c", "core.precomposeunicode=false", "--no-optional-locks", "--literal-pathspecs", "ls-files", "-s",
+         "-z", "--", rel], cwd=str(repo_dir), capture_output=True, timeout=10, check=True).stdout
+    name = rel.encode("utf-8", "surrogateescape")
+    return [meta.split() for meta, _tab, path in (row.partition(b"\t") for row in rows.split(b"\0")) if path == name]
+
+
+def _python_bytes(repo_dir: pathlib.Path, rel: str, source: str) -> Optional[bytes]:
+    """REL's exact bytes as SOURCE holds them: the index's stage-0 blob (the version a commit takes) or the file on
+    disk. None when that projection holds no such file: a deletion, a directory now at that name, or in the index a
+    symlink or gitlink. Raises when the read fails or the entry is unmerged: neither is absence."""
+    from ouroboros import work_domain
+
+    if source != "index":
+        try:
+            return work_domain.read_bytes(repo_dir / rel)
+        except (FileNotFoundError, IsADirectoryError, NotADirectoryError):
+            return None
+    own = _index_rows(repo_dir, rel)
+    if not own:
+        return None
+    mode, sha = next(((m, sha) for m, sha, stage in own if stage == b"0"), (b"", b""))
+    if not sha:
+        raise RuntimeError("the entry is unmerged")
+    if mode in (b"120000", b"160000"):
+        return None
+    return work_domain.run(["git", "--no-optional-locks", "cat-file", "blob", sha.decode("ascii")],
+                           cwd=str(repo_dir), capture_output=True, timeout=10, check=True).stdout
+
+
 def syntax_preflight_staged_py_files(
     repo_dir: pathlib.Path,
     resolved_paths: List[str],
+    *,
+    source: str = "worktree",
 ) -> Optional[str]:
-    """Compile staged repo Python files before any paid review spend."""
-    if not (repo_dir / "ouroboros" / "__init__.py").exists():
+    """Compile staged repo Python files before any paid review spend, as the interpreter reads their bytes (a BOM,
+    a PEP 263 declaration, bytes it rejects): the file on disk, or with ``source="index"`` the staged version a
+    commit takes. The ``ouroboros/__init__.py`` marker that names an agent repo is looked up in that same
+    projection; a read that fails blocks, unchecked."""
+    python = [rel for rel in resolved_paths if rel.endswith(".py")]
+    if not python:
+        return None
+    marker = "ouroboros/__init__.py"
+    errors: List[str] = []
+    try:  # present by entry or path, whatever its bytes: an empty marker is still one
+        from ouroboros import work_domain
+
+        agent = bool(_index_rows(repo_dir, marker)) if source == "index" else work_domain.exists(repo_dir / marker)
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        agent, python = True, []
+        errors.append(f"{marker}:?: its {source} presence could not be read ({exc}); the syntax is unchecked")
+    if not agent:
         return None
 
-    errors: List[str] = []
-    for rel in resolved_paths:
-        if not rel.endswith(".py"):
-            continue
-        file_path = repo_dir / rel
+    for rel in python:
         try:
-            source = file_path.read_text(encoding="utf-8", errors="replace")
-        except FileNotFoundError:
+            data = _python_bytes(repo_dir, rel, source)
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:  # a missing Git is no absence
+            version = "staged version" if source == "index" else "file on disk"
+            errors.append(f"{rel}:?: its {version} could not be read ({exc}); its syntax is unchecked")
             continue
-        except OSError:
+        if data is None:
             continue
         try:
-            compile(source, rel, "exec", dont_inherit=True)
+            compile(data, rel, "exec", dont_inherit=True)
         except SyntaxError as exc:
             line = getattr(exc, "lineno", None) or "?"
             msg = getattr(exc, "msg", None) or str(exc)
@@ -549,10 +599,15 @@ def log_preflight_test_proof(ctx, proof: PreflightTestProof, *, reused: bool, ph
 
 def preflight_test_workload(
     repo, *, timeout=None, pytest_args=None, passes=None, agent_python=None, probe_module="", selection=None,
+    packages=None, data_root=None, lock=None,
 ) -> tuple:
-    """Effective runner inputs, with generated paths and probe names normalized."""
+    """Effective runner inputs, with generated paths and probe names normalized.
+
+    ``packages``: the identity of the managed packages a run tested ("" for none); omitted, of those a run would
+    test now under the caller's ``data_root`` by the runtime ``lock`` (``preflight_packages``; HEAD's by default).
+    Only an interpreter that has them gains this last element; every other workload keeps its shape."""
     import sys
-    from ouroboros import preflight_probe, preflight_runner as pr
+    from ouroboros import preflight_packages, preflight_probe, preflight_runner as pr
     from ouroboros.preflight_node import candidate_node_tests, resolve_node
     from ouroboros.process_containment import CONTAINMENT_ENV_PREFIX
     from ouroboros.test_environment import OUTPUT_LOCATION_KEYS, default_temp_parent
@@ -575,6 +630,7 @@ def preflight_test_workload(
                                             sort_keys=True).encode()).hexdigest()
     python = agent_python or os.environ.get("OUROBOROS_AGENT_PYTHON") or sys.executable or "python3"
     specs = passes if passes is not None else (selection_passes(selection) if selection else pr._preflight_pass_specs(pytest_args))
+    packages = preflight_packages.installed_identity(python, data_root, repo, lock) if packages is None else packages
     return (
         tuple((p.label, tuple(preflight_probe.WORKER_PROBE_MODULE if probe_module and arg == probe_module else
                              MODULE if arg.startswith(MODULE + "_") else arg
@@ -583,11 +639,12 @@ def preflight_test_workload(
         environment, _executable_identity(python),
         (_executable_identity(node), node_tests) if node_tests else (),
         preflight_probe.WORKER_PROBE_SOURCE,
-    )
+    ) + (((preflight_packages.WORKLOAD, packages),) if packages else ())
 
 
 def capture_preflight_test_subject(
     repo, *, timeout=None, pytest_args=None, passes=None, agent_python=None, probe_module="", selection=None,
+    packages=None, data_root=None, lock=None,
 ) -> PreflightTestProof | None:
     """Describe the actual checkout before execution, or decline reuse.
 
@@ -611,7 +668,8 @@ def capture_preflight_test_subject(
         head = head.stdout.strip()
         workload = preflight_test_workload(
             repo, timeout=timeout, pytest_args=pytest_args, passes=passes,
-            agent_python=agent_python, probe_module=probe_module, selection=selection,
+            agent_python=agent_python, probe_module=probe_module, selection=selection, packages=packages,
+            data_root=data_root, lock=lock,
         )
         return PreflightTestProof(tree, index_tree, workload, head, selection)
     except (OSError, RuntimeError, subprocess.SubprocessError, TypeError, ValueError):
@@ -623,27 +681,30 @@ def preflight_test_proof_matches(ctx, repo, *, require_full=True) -> bool:
     proof = getattr(ctx, "_preflight_test_proof", None)
     if not isinstance(proof, PreflightTestProof) or (require_full and proof.tier != "full"):
         return False
+    from ouroboros.preflight_packages import lock_of
+    from ouroboros.preflight_receipts import canonical_data_root
     from ouroboros.test_selection import refresh_selection
 
     selection = refresh_selection(pathlib.Path(repo), proof.selection) if proof.selection else None
-    return proof.covers(capture_preflight_test_subject(repo, selection=selection))
+    return proof.covers(capture_preflight_test_subject(repo, selection=selection, data_root=canonical_data_root(ctx),
+                                                       lock=lock_of(proof.workload)))
 
 
-def preflight_test_workload_unchanged(proof, repo, *, timeout, pytest_args) -> bool:
+def preflight_test_workload_unchanged(proof, repo, *, timeout, pytest_args, data_root=None, packages=None) -> bool:
     try:
         return (pytest_args is not None or proof.tier == "full") and proof.workload == preflight_test_workload(
-            repo, timeout=timeout, pytest_args=pytest_args)
+            repo, timeout=timeout, pytest_args=pytest_args, data_root=data_root, packages=packages)
     except (OSError, RuntimeError, subprocess.SubprocessError, TypeError, ValueError):
         return False  # inability to bind reuse is not a failed test
 
 
-def selected_workload_unchanged(proof, repo, *, timeout, selection) -> bool:
+def selected_workload_unchanged(proof, repo, *, timeout, selection, data_root=None, packages=None) -> bool:
     """Selected proof reuse is separate from the full-only managed workload check."""
     from ouroboros.test_selection import refresh_selection
 
     try:
         return selection == refresh_selection(pathlib.Path(repo), selection) and proof.workload == preflight_test_workload(
-            repo, timeout=timeout, selection=selection)
+            repo, timeout=timeout, selection=selection, data_root=data_root, packages=packages)
     except (OSError, RuntimeError, subprocess.SubprocessError, TypeError, ValueError):
         return False
 

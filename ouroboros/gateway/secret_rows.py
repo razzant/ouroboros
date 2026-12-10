@@ -13,6 +13,7 @@ from __future__ import annotations
 from typing import Any, Callable, Dict
 
 from ouroboros.provider_models import CONNECTIONS_KEY, PROVIDER_KINDS
+from ouroboros.qwencloud import qwencloud_key_moves
 from ouroboros.secret_masking import (
     MCP_RESPONSE_ONLY_FIELDS, looks_masked_mcp_secret, looks_masked_settings_secret,
     mask_mcp_url, mask_prefixed_secret, mask_settings_secret, rehydrate_mcp_url,
@@ -45,6 +46,12 @@ def rehydrate_rows(incoming: Any, current: Any, *, identity: Callable[[dict], An
 
 # --- MCP_SERVERS ------------------------------------------------------------------
 
+# The flags read by mcp_client.normalize_server_config. A JSON float 1.0 is off
+# under setting_flag, but a browser reposts it as integer 1 (on), even in a
+# neighbouring row. Put only that ambiguous value in its canonical off form.
+_MCP_SETTINGS_FLAGS = ("enabled", "schemas_at_start", "task_session", "browser_policy")
+
+
 def mask_mcp_servers(servers: Any) -> list:
     from ouroboros.mcp_headers import mask_headers
     if not isinstance(servers, list):
@@ -58,6 +65,10 @@ def mask_mcp_servers(servers: Any) -> list:
         if not isinstance(entry, dict):
             continue
         clone = dict(entry)
+        for key in _MCP_SETTINGS_FLAGS:
+            value = clone.get(key)
+            if isinstance(value, float) and value == 1.0:
+                clone[key] = False
         if clone.get("id"):
             clone["id"] = _mcp_canonical_id(clone.get("id"))
         if "url" in clone:
@@ -194,6 +205,17 @@ class ConnectionSecretIdentityAmbiguous(ValueError):
             "nothing was saved.")
 
 
+class QwenCloudKeyMoved(ConnectionSecretIdentityAmbiguous):
+    """A kept (masked) key on a row whose QwenCloud profile or endpoint changed (``qwencloud.qwencloud_key_moves``)."""
+
+    code = "QWENCLOUD_KEY_ADDRESS_CHANGED"
+
+    def __init__(self, identity: Any) -> None:  # noqa: D107 - the parent's message is about another case
+        ValueError.__init__(self, f"{self.code}: a QwenCloud key works only in the region it was created in, and "
+                            f"{'@'.join(identity) if identity else 'this key'}'s Base URL or QwenCloud choice changed. "
+                            "Enter the key again and save; nothing was saved.")
+
+
 def rehydrate_connections(incoming: Any, current: Any) -> list:
     """Restore each row's masked secrets from the ONE saved row with the same kind and name.
 
@@ -202,9 +224,11 @@ def rehydrate_connections(incoming: Any, current: Any) -> list:
         return any(looks_masked_settings_secret(flat, row.get(field)) for field, flat in _secret_fields(row)
                    if field in row)
 
-    def restore(row: dict, existing: dict, _identity: Any) -> dict:
+    def restore(row: dict, existing: dict, identity: Any) -> dict:
         for field, flat in _secret_fields(row):
             if field in row and looks_masked_settings_secret(flat, row[field]):
+                if existing and qwencloud_key_moves(existing, row):  # a row is saved whole: an absent profile is none
+                    raise QwenCloudKeyMoved(identity)
                 row[field] = str(existing.get(field) or "")
         return row
 

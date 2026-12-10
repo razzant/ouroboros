@@ -73,22 +73,31 @@ class _Engine:
 
 
 @pytest.fixture
-def stopped_wave(author, fake_route, monkeypatch):
+def stopped_wave(author, fake_route, monkeypatch, request):
     from ouroboros.review_execution import ReviewRouteKind
     from ouroboros.tools import review
     from ouroboros.triad_review import REVIEW_TWO_PART_OBJECT_CONTRACT
 
     a = author
-    set_review_pool(monkeypatch, pool_roster(pool_seat("first", "test/m1", delivery="native"),
-                                             pool_seat("second", "fake-review=fake-small", kind="agent_session")))
-    routes = [ReviewRouteKind.API_CHAT, ReviewRouteKind.AGENT_SESSION]
-    plan = {"models": ["m1", "fake-review=fake-small"], "routes": routes, "efforts": ["high"] * 2,
-            "slot_ids": ["first", "second"], "use_local": [False] * 2, "subagent_ids": ["", ""],
-            "session_targets": ["", "fake-review=fake-small"], "session_profiles": ["", ""],
-            "retrieves": [True, True], "parts": [("change", "coupling")] * 2,
-            "session_tasks": ["Review this candidate."] * 2,
-            "session_policies": [{"output_contract": REVIEW_TWO_PART_OBJECT_CONTRACT}] * 2,
-            "brief_shas": ["brief-sha"] * 2}
+    api, session = ReviewRouteKind.API_CHAT, ReviewRouteKind.AGENT_SESSION
+    assignments = [("first", "m1", api), ("second", "fake-review=fake-small", session)]
+    variant = getattr(request, "param", False)
+    access = "workspace_write" if variant == "writable" else "readonly"
+    if variant is True:  # a real quorum can settle even with the session seat stopped
+        assignments.append(("third", "m2", api))
+    slot_ids, models, routes = map(list, zip(*assignments))
+    set_review_pool(monkeypatch, pool_roster(*(
+        pool_seat(slot, f"test/{model}", delivery="native") if route == api
+        else pool_seat(slot, model, kind="agent_session", access=access) for slot, model, route in assignments)))
+    n = len(assignments)
+    plan = {"models": models, "routes": routes, "efforts": ["high"] * n,
+            "slot_ids": slot_ids, "use_local": [False] * n, "subagent_ids": [""] * n,
+            "session_targets": [model if route == session else "" for _, model, route in assignments],
+            "session_accesses": [access if route == session else "" for _, _, route in assignments],
+            "session_profiles": [""] * n, "retrieves": [True] * n, "parts": [("change", "coupling")] * n,
+            "session_tasks": ["Review this candidate."] * n,
+            "session_policies": [{"output_contract": REVIEW_TWO_PART_OBJECT_CONTRACT}] * n,
+            "brief_shas": ["brief-sha"] * n}
 
     def prepared(ctx, commit_message, review_rebuttal="", repo_dir=None, goal="", scope="", subject=None):
         root = subject.review_root if subject is not None else ctx.repo_dir
@@ -103,6 +112,16 @@ def stopped_wave(author, fake_route, monkeypatch):
     monkeypatch.setattr(FakeGateway, "get_run", lambda self, run_id, **_kw: engine.detail(self, run_id))
     monkeypatch.setattr(FakeGateway, "agent_capabilities", lambda self: {
         "harnesses": [dict(FakeGateway.catalog_entry)], "runControlKeys": ["continueFrom"]})
+    if variant == "writable":
+        monkeypatch.setitem(FakeGateway.catalog_entry, "accessProfilesSupported", ["readonly", "workspace_write", "full"])
+        original_init = FakeGateway.__init__
+
+        def init(self, *args, **kwargs):
+            original_init(self, *args, **kwargs)
+            self.engine_version = "3.22.0"
+            self.ensure_full_access = lambda root: {"allowFullAccess": True}
+
+        monkeypatch.setattr(FakeGateway, "__init__", init)
     _git(a.repo, "add", "change.py")
     a.engine = engine
     a.reviewer.release()
@@ -449,9 +468,11 @@ def test_a_choice_waiting_on_a_publishing_operation_ends_at_pause_or_its_window_
     if ending == "pause":
         budget_pause.begin_dispatch_fence(TASK)
     else:  # the stopped run's own window, which the choice would continue, ends while it waits
+        from ouroboros import delegate_invocation
+
         end = parse_deadline_ts(review_continuation._window_end(
-            delegate_custody.custody_root(a.ctx), review_continuation._invocation(
-                delegate_custody.custody_root(a.ctx), "second", choice[0]["operation_id"], _seat(a, record_id))))
+            delegate_custody.custody_root(a.ctx), delegate_invocation.operation_record(
+                delegate_custody.custody_root(a.ctx), choice[0]["operation_id"], "second")))
         monkeypatch.setattr(deadline_utils, "utc_now", lambda: end + timedelta(seconds=1))
     try:
         refused = finish()
@@ -460,12 +481,19 @@ def test_a_choice_waiting_on_a_publishing_operation_ends_at_pause_or_its_window_
     assert refused["status"] == "refused", refused
     assert refused["reason"] == ("stopped_or_paused" if ending == "pause" else "window_spent"), refused
     assert load_record(ledger_root(a.ctx), record_id) == before and len(a.engine.posts) == 1  # decided nothing
+    if ending == "window":
+        assert not refused["continuable_seats"]
+        [gap] = refused["continuation_unavailable"]
+        assert (gap["seat_id"], gap["operation_id"], gap["reason"]) == ("second", choice[0]["operation_id"], "window_spent")
+        assert "still published its settlement" in refused["message"]
     if ending == "pause":  # after Resume, and once the worker has published, the same choice continues
         continued = _call(a, review_reference=reference, continue_seats=choice)
         assert continued["state"] == "settled" and len(a.engine.posts) == 2, continued
 
 
-def test_a_choice_at_a_reached_budget_fence_decides_and_sends_nothing_and_with_room_it_continues(stopped_wave, monkeypatch):
+@pytest.mark.parametrize("expires_during_admission", [False, True])
+def test_a_choice_at_a_reached_budget_fence_decides_and_sends_nothing_and_with_room_it_continues(
+        stopped_wave, monkeypatch, expires_during_admission):
     """No Pause fence anywhere; the task's own known spend has reached its fence. The successor would be new
     generation, so the known-spend admission every review wave rides refuses it at $0 before anything is decided;
     collecting the paid record stays free, and under a raised fence the same choice continues."""
@@ -500,9 +528,33 @@ def test_a_choice_at_a_reached_budget_fence_decides_and_sends_nothing_and_with_r
         text = out["text"]
         return json.JSONDecoder().raw_decode(text, 0 if text.startswith("{") else text.index("\n{") + 1)[0]
     before = load_record(ledger_root(a.ctx), record_id)
-    refused = call(5.0, continue_seats=choice)
+    with monkeypatch.context() as timed:
+        if expires_during_admission:
+            from datetime import timedelta
+
+            from ouroboros import deadline_utils
+
+            end = deadline_utils.utc_now() + timedelta(minutes=10)
+            timed.setattr(review_continuation, "_window_end", lambda *_: end.isoformat())
+            admit = review_continuation._admit_new_generation
+
+            def expire_when_refused(*args):
+                try:
+                    return admit(*args)
+                except review_continuation.ContinuationRefused:
+                    timed.setattr(deadline_utils, "utc_now", lambda: end + timedelta(seconds=1))
+                    raise
+
+            timed.setattr(review_continuation, "_admit_new_generation", expire_when_refused)
+        refused = call(5.0, continue_seats=choice)
     assert refused["status"] == "refused" and refused["reason"] == "budget_insufficient", refused
     assert "per-task budget fence $5.000000" in refused["message"] and len(a.engine.posts) == 1
+    if expires_during_admission:
+        assert not refused["continuable_seats"]
+        [gap] = refused["continuation_unavailable"]
+        assert (gap["seat_id"], gap["operation_id"], gap["reason"]) == ("second", choice[0]["operation_id"], "window_spent")
+    else:
+        assert refused["continuable_seats"] == first["continuable_seats"]
     assert load_record(ledger_root(a.ctx), record_id) == before  # nothing decided
     assert call(5.0)["state"] == "settled" and len(a.engine.posts) == 1  # collecting the paid record stays free
     continued = call(50.0, continue_seats=choice)
@@ -582,12 +634,24 @@ def test_a_lost_original_start_keeps_its_window_when_recovered(stopped_wave, mon
     held = delegate_custody.replay(a.data)["run-1"]
     assert held.started_ts == now["value"].isoformat(), "publication time is not rewritten as the old request time"
     assert held.window_origin == original.isoformat() and held.max_seconds == 30
-    choice = [{"seat_id": "second", "operation_id": first["continuable_seats"][0]["operation_id"]}]
-    continued = _call(a, review_reference=first["review_reference"], continue_seats=choice)
+    assert first["state"] == "settled", first
+    record_id = first["record_id"]
+    choice = [{"seat_id": "second", "operation_id": _seat(a, record_id)["operation_id"]}]
+    expected = ("second", choice[0]["operation_id"], "run-1")
     if elapsed > 30:
-        assert continued.get("reason") == "window_spent" and len(a.engine.posts) == 1, continued
+        assert first["continuable_seats"] == [], first
+        [gap] = first["continuation_unavailable"]
+        assert (gap["seat_id"], gap["operation_id"], gap["run_id"]) == expected and gap["reason"] == "window_spent"
+        before = load_record(ledger_root(a.ctx), record_id)
+        refused = _call(a, review_reference=first["review_reference"], continue_seats=choice)
+        assert (refused["status"], refused["reason"], refused["continuable_seats"]) == ("refused", "window_spent", [])
+        assert len(a.engine.posts) == 1 and load_record(ledger_root(a.ctx), record_id) == before
     else:
+        [offer] = first["continuable_seats"]
+        assert (offer["seat_id"], offer["operation_id"], offer["run_id"]) == expected
+        continued = _call(a, review_reference=first["review_reference"], continue_seats=choice)
         assert continued["state"] == "settled" and len(a.engine.posts) == 2, continued
+        assert a.engine.posts[1][0]["continueFrom"] == "run-1"
         assert 0 < a.engine.posts[1][0]["maxSeconds"] <= 30 - elapsed
 
 
@@ -812,6 +876,150 @@ def test_a_released_read_only_checkout_is_materialized_again_from_its_record_bef
     assert SESSION_ANSWER in json.dumps(_seat(a, first["record_id"]))
     marker = json.loads((root.parent / "checkout.json").read_text(encoding="utf-8"))
     assert marker["task_id"] == a.ctx.task_id, "the checkout pass retires it as any checkout of this task"
+
+
+def _framed_released_wave(a, monkeypatch, tmp_path, *, recorded=False):
+    """``_released_range_wave`` whose session seat's brief names one frozen frame of the author's as a project file
+    of the wave's isolated checkout: ``(first, original, exhibit, the frame's project path)``. ``recorded``: the
+    wave carries the exhibit as an in-process caller hands it (``_frames``), so its record names the frames."""
+    import hashlib
+
+    from ouroboros.review_frames import freeze_frames_manifest, materialize_frames_session_view
+    from ouroboros.tools import review, review_change
+    from tests.test_commit_review_task_evidence import _frames_manifest, _png
+
+    raw = _png("red")
+    exhibit = freeze_frames_manifest(_frames_manifest(tmp_path / "shots", {"after.png": raw}), data_root=a.data,
+                                     task_id=a.ctx.task_id)
+    (a.repo / ".gitignore").write_text("/.review-drive/\n", encoding="utf-8")  # the reviewed tree ignores the view
+    _git(a.repo, "add", ".gitignore")
+    inner = review._prepare_unified_review
+
+    def framed(ctx, *args, **kwargs):  # the real preparation's step for a session seat (tools/review.py)
+        prepared, early, exited = inner(ctx, *args, **kwargs)
+        ctx._commit_review_frames = prepared["authored_frames"] = materialize_frames_session_view(
+            exhibit, prepared["target_repo"])
+        return prepared, early, exited
+    monkeypatch.setattr(review, "_prepare_unified_review", framed)
+    if recorded:
+        run = review_change.run_review_change
+        monkeypatch.setattr(review_change, "run_review_change", lambda ctx, **kwargs: run(ctx, **kwargs, _frames=exhibit))
+    first, original = _released_range_wave(a, monkeypatch)
+    return first, original, exhibit, f".review-drive/{a.ctx.task_id}/frames/{hashlib.sha256(raw).hexdigest()}.png"
+
+
+def _frame_at_start(a, relative):
+    """Wrap the scripted engine: at each START, the digest of the frame at its project path, or that it is absent."""
+    import hashlib
+    import pathlib
+
+    seen, real = [], a.engine.start
+
+    def start(gateway, request, key):
+        here = pathlib.Path(request["scope"]["root"]) / relative
+        seen.append(hashlib.sha256(here.read_bytes()).hexdigest() if here.is_file() else "the frame is not there")
+        return real(gateway, request, key)
+    a.engine.start = start
+    return seen
+
+
+def test_a_continued_read_only_seat_gets_the_authors_frames_back_with_its_sources(stopped_wave, monkeypatch, tmp_path):
+    """The seat's original request names the author's frames as project files of its released checkout. Its
+    continuation puts each back at that path from the frozen store copy, byte for byte, before the successor START
+    is POSTed, though the author's own files are gone by then."""
+    import pathlib
+    import shutil
+
+    a = stopped_wave
+    first, original, exhibit, relative = _framed_released_wave(a, monkeypatch, tmp_path)
+    assert not pathlib.Path(original["scope"]["root"]).exists() and first["continuable_seats"], first
+    shutil.rmtree(tmp_path / "shots")
+    seen = _frame_at_start(a, relative)
+    out = _call(a, review_reference=first["review_reference"], continue_seats=[
+        {"seat_id": "second", "operation_id": first["continuable_seats"][0]["operation_id"]}])
+    assert out.get("status") not in {"refused", "decided_unsent"}, out
+    assert seen == [exhibit["frames"][0]["sha256"]], "the continued seat reads the frame its original brief names"
+    assert SESSION_ANSWER in json.dumps(_seat(a, first["record_id"]))
+
+
+@pytest.mark.parametrize("gone", ["before_the_choice", "at_the_restoration"])
+def test_a_continued_read_only_seat_whose_frozen_frame_is_gone_continues_without_it(
+        stopped_wave, monkeypatch, tmp_path, gone):
+    """A frame is optional for a continuation. Only its frozen copy is gone, every text source and Git object is
+    intact: the checkout is put back without the picture and the successor starts and answers. Both places that read
+    the copy: the lookup before the choice is recorded, and the restoration before the POST of a start whose mapping
+    still names the frame. (A missing text source stays the refusal of the test below.)"""
+    from ouroboros.artifacts import task_artifact_dir_path
+    from ouroboros.tools import review_subject
+
+    a = stopped_wave
+    first, _original, exhibit, relative = _framed_released_wave(a, monkeypatch, tmp_path)
+    frozen = task_artifact_dir_path(a.data, a.ctx.task_id) / exhibit["frames"][0]["ref"]["path"]
+    mapped, real = [], review_subject.restore_released_subject
+    if gone == "before_the_choice":
+        frozen.unlink()
+    else:
+        def restore(data_root, mapping):  # held when the choice mapped it, unreadable when the checkout is put back
+            mapped.append(relative in [view["relative"] for view in mapping["sources"]])
+            frozen.unlink(missing_ok=True)
+            return real(data_root, mapping)
+        monkeypatch.setattr(review_subject, "restore_released_subject", restore)
+    seen = _frame_at_start(a, relative)
+    out = _call(a, review_reference=first["review_reference"], continue_seats=[
+        {"seat_id": "second", "operation_id": first["continuable_seats"][0]["operation_id"]}])
+    assert out.get("status") not in {"refused", "decided_unsent"}, out
+    assert seen == ["the frame is not there"] and all(mapped) and bool(mapped) is (gone == "at_the_restoration")
+    assert SESSION_ANSWER in json.dumps(_seat(a, first["record_id"]))
+
+
+def test_an_older_collection_of_the_settled_wave_leaves_a_continued_seats_restored_frame(stopped_wave, monkeypatch, tmp_path):
+    """Two calls on one reference. One collects the settled wave and reaches its release of the frames' copies; the
+    other continues the stopped seat, which puts the frame back in the restored checkout and STARTs. The first then
+    finishes its release: the frame it would take was let go at the wave's settlement, its holder mark with it, so
+    the copy the successor reads is not that collection's to take. Ordered by events at the release and at the
+    scripted engine's START."""
+    import pathlib
+    import threading
+
+    from ouroboros import review_frames
+
+    a = stopped_wave
+    first, original, _exhibit, relative = _framed_released_wave(a, monkeypatch, tmp_path, recorded=True)
+    reference, frame = first["review_reference"], pathlib.Path(original["scope"]["root"]) / relative
+    assert first["continuable_seats"] and not frame.exists()
+    release, begin = review_frames.release_recorded_frames, a.engine.start
+    waiting, started, released = (threading.Event() for _ in range(3))
+    at_start = []
+
+    def held_release(*args):  # the first collection stops at its release until the successor has started
+        if waiting.is_set():
+            return release(*args)
+        waiting.set()
+        started.wait(60)
+        try:
+            return release(*args)
+        finally:
+            released.set()
+    monkeypatch.setattr(review_frames, "release_recorded_frames", held_release)
+
+    def start(gateway, request, key):
+        before, response = frame.is_file(), begin(gateway, request, key)
+        started.set()
+        at_start.append((before, released.wait(60), frame.is_file()))
+        return response
+    a.engine.start = start
+    other = copy.copy(a)
+    other.ctx = copy.copy(a.ctx)
+    older = _produce(a, lambda: _call(other, review_reference=reference))
+    try:
+        assert waiting.wait(60), "the settled wave's collection reaches its release of the frames"
+        _call(a, review_reference=reference, continue_seats=[
+            {"seat_id": "second", "operation_id": first["continuable_seats"][0]["operation_id"]}])
+    finally:
+        started.set()
+        _join(older)
+    assert at_start == [(True, True, True)], "the frame at the successor's START: before it, released, after the release"
+    assert SESSION_ANSWER in json.dumps(_seat(a, first["record_id"]))
 
 
 def test_a_released_checkout_whose_sources_are_gone_is_refused_before_any_choice(stopped_wave, monkeypatch):
@@ -1075,6 +1283,9 @@ def test_an_existing_checkout_is_held_for_the_deciding_task_against_a_pass_that_
     judged = _marker_text(checkout.parent)  # an already-started pass judged this checkout removable
     if actor == "same_owner":
         successor = predecessor
+        # #4987: the handback now keeps the hand-staged reviewed bytes; this case continues on the author's
+        # unstaged state, so its index is HEAD's again (the gate path has its own test below)
+        _git(a.repo, "reset", "-q", "HEAD", "--", "change.py")
     else:
         write_task_result(a.data, predecessor, "completed", chat_id=7)
         write_task_result(a.data, successor, "running", chat_id=7)
@@ -1122,3 +1333,122 @@ def test_a_gate_continuation_on_the_reviewed_bytes_posts_with_every_paged_view(s
     assert post["root"] == original["scope"]["root"] and post["tree"], (post, continued)
     assert all(post["files"][name] == name.rsplit("/", 1)[1][:-4] for name in named), post["files"]
     assert "read-only" not in continued, "the exact bytes continue inside the paid gate itself"
+
+
+def test_an_exact_gate_continuation_left_unobserved_keeps_its_checkout_until_its_seat_settles(stopped_wave, monkeypatch):
+    """#4987, the gate's own non-terminal exit: with the reviewed bytes staged the continued seat runs in the gate's
+    re-frozen checkout. After run-2 is POSTed no reply about it arrives and the deadline cancel reaches no daemon, so
+    what run-2 does stays unobserved: its poll ends ``in_flight`` (``ReviewPollUnavailable``, never resent) and the
+    ordinary gate returns the author. That exit, and a retirement pass while the seat is unsettled, leave the
+    checkout, its marker, the prepared source, every paged view and the author's hand-staged Git byte for byte.
+    Collecting the same reference once run-2's answer can be read starts nothing, settles the seat and lets the gate's
+    own exit release the checkout."""
+    import hashlib
+    import pathlib
+    import subprocess
+    import threading
+
+    from ouroboros import claudexor_daemon, review_execution
+    from ouroboros.review_checking_prune import prune_review_checkouts
+    from ouroboros.tools.review_subject import CHECKOUT_MARKER
+    from tests.test_receptive_commit_review import TASK
+
+    a = stopped_wave
+    # A real margin for preparing the continuation before its POST; only run-2's poll budget is spent (below).
+    monkeypatch.setenv("OUROBOROS_REVIEW_MODEL_TIMEOUT_SEC", "600")
+    monkeypatch.setattr(FakeGateway, "ask_input_limits", lambda self: _AnyRoute({"*": {"prompt_budget": 1200}}), raising=False)
+    # Attach-only collection opens its own read connection to the engine: the same scripted one.
+    monkeypatch.setattr(claudexor_daemon, "read_owned_gateway", lambda **_kw: FakeGateway())
+    # The author's own Git before any gate: HEAD, the hand-staged index and its blob B, byte for byte.
+    head, staged = _git(a.repo, "rev-parse", "HEAD"), _git(a.repo, "ls-files", "-s")
+    staged_b = subprocess.run(["git", "show", ":change.py"], cwd=a.repo, check=True, capture_output=True).stdout
+    handback = _commit_json(_commit_call(a))
+    reference, offer = handback["review_reference"], handback["continuable_seats"]
+    record_id = reference["review_record_id"]
+    original = a.engine.posts[0][0]
+    checkout, named = pathlib.Path(original["scope"]["root"]), _drive_files(json.dumps(original))
+    marker = checkout.parent / CHECKOUT_MARKER
+    assert named and not checkout.exists()
+    assert _git(a.repo, "ls-files", "-s") == staged, "the handback kept the hand-staged reviewed bytes"
+    rounds, lost, answered = sorted(a.reviewer.rounds), threading.Event(), a.engine.detail
+    lost.set()
+    blind, reads, cancels, budgets = [], [], [], []
+    real_cancel, real_poll = FakeGateway.cancel_run, review_execution._poll_session_terminal
+
+    def detail(gateway, run_id):  # while lost, no reply about run-2 arrives
+        if run_id == "run-2" and lost.is_set():
+            blind.append(run_id)
+            raise ClaudexorUnavailable("daemon_unreachable", "this poll reply about run-2 was lost")
+        reads.append(run_id)
+        return answered(gateway, run_id)
+
+    def cancel(gateway, run_id, *, reason=""):  # the deadline cancel reaches no daemon either
+        if run_id == "run-2" and lost.is_set():
+            cancels.append(reason)
+            raise ClaudexorUnavailable("daemon_unreachable", "the deadline cancel was not delivered")
+        return real_cancel(gateway, run_id, reason=reason)
+
+    def poll(gateway, custody, custody_drive, entry, run_id, seconds):  # run-2's poll budget alone has run out
+        if run_id == "run-2" and lost.is_set():
+            budgets.append((seconds, len(a.engine.posts)))
+            seconds = 0.0
+        return real_poll(gateway, custody, custody_drive, entry, run_id, seconds)
+    a.engine.detail = detail
+    monkeypatch.setattr(FakeGateway, "cancel_run", cancel)
+    monkeypatch.setattr(review_execution, "_poll_session_terminal", poll)
+
+    def held():  # what run-2 reads (the marker as data, the source and views as bytes) beside the author's Git
+        return {"marker": json.loads(marker.read_text(encoding="utf-8")), "source": (checkout / "change.py").read_bytes(),
+                "views": {name: hashlib.sha256((checkout / name).read_bytes()).hexdigest() for name in named},
+                "head": _git(a.repo, "rev-parse", "HEAD"), "index": _git(a.repo, "ls-files", "-s")}
+
+    def states():  # the ledger's own seat beside the attempt and its raw seat row: separate records of one seat
+        [attempt] = [row for row in load_state(a.data).attempts if row.review_record_id == record_id]
+        [row] = [row for row in attempt.triad_raw_results if row["slot_id"] == "second"]
+        seat = _seat(a, record_id)
+        return {"ledger": {"status": seat["status"], "operation_state": seat.get("operation_state"),
+                           "failure_code": seat.get("failure_code"),
+                           "continuations": [c["invocation_id"] for c in seat["continuations"]]},
+                "attempt": (attempt.attempt, attempt.status, attempt.phase),
+                "seat": {key: row.get(key) for key in ("status", "operation_state", "late_result_pending",
+                                                        "failure_code", "pending_invocation_id", "delegated_run_id")}}
+    left = _commit_call(a, review_reference=reference, continue_seats=[
+        {"seat_id": "second", "operation_id": offer[0]["operation_id"]}])
+    assert left.startswith("Review outcome returned before commit: reviewers are still running."), left
+    assert budgets and all(0 < budget <= 600 and posted == 2 for budget, posted in budgets), (
+        "each run-2 poll began after its POST with real budget left, which the test alone spent", budgets)
+    assert blind and not reads and cancels and set(cancels) == {"review_slot_timeout"}, (blind, reads, cancels)
+    [choice] = _seat(a, record_id)["continuations"]
+    assert [key for _body, key in a.engine.posts][1:] == [choice["invocation_id"]]
+    assert a.engine.posts[1][0]["continueFrom"] == "run-1" and 0 < a.engine.posts[1][0]["maxSeconds"] <= 600
+    assert [post[0]["scope"]["root"] for post in a.engine.posts] == [str(checkout)] * 2
+    waiting = states()
+    assert waiting == {"ledger": {"status": "pending", "operation_state": "in_flight", "failure_code": "review_poll_unavailable",
+                                  "continuations": [choice["invocation_id"]]},
+                       "attempt": (1, "reviewing", "late_wait"),
+                       "seat": {"status": "pending", "operation_state": "in_flight", "late_result_pending": True,
+                                "failure_code": "review_poll_unavailable",
+                                "pending_invocation_id": choice["invocation_id"], "delegated_run_id": "run-2"}}, waiting
+    kept = held()
+    assert kept == {"marker": kept["marker"], "source": staged_b, "head": head, "index": staged,
+                    "views": {name: name.rsplit("/", 1)[1][:-4] for name in named}}, kept
+    assert kept["marker"]["task_id"] == TASK, kept["marker"]
+    # The author has returned and run-2 is unobserved: a retirement pass holds everything it reads, unchanged.
+    swept = prune_review_checkouts(a.data, {TASK}, retention_days=0)
+    assert (swept["checkouts_kept"], swept["checkouts_removed"]) == (1, 0), swept
+    assert [hold["class"] for hold in swept["holds"]] == ["review_custody_active"], swept
+    assert held() == kept and states() == waiting
+    lost.clear()  # replies about run-2 arrive again, and it has answered
+    collected = _commit_call(a, review_reference=reference)
+    assert collected.startswith("Review outcome returned before commit.") and "still running" not in collected, collected
+    assert "run-2" in reads and len(a.engine.posts) == 2 and sorted(a.reviewer.rounds) == rounds, "collected, never sent"
+    settled = states()
+    assert settled == {"ledger": {"status": "responded", "operation_state": "late_settled", "failure_code": "",
+                                  "continuations": [choice["invocation_id"]]},
+                       "attempt": (1, "reviewed", "review_only"),
+                       "seat": {"status": "responded", "operation_state": "late_settled",
+                                "late_result_pending": False, "failure_code": "", "pending_invocation_id": "",
+                                "delegated_run_id": "run-2"}}, settled
+    assert _git(a.repo, "rev-parse", "HEAD") == head and _git(a.repo, "ls-files", "-s") == staged
+    # Nothing reads it any more: the collecting gate's own exit released the checkout.
+    assert not checkout.exists() and not marker.exists()

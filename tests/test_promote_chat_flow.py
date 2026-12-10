@@ -1343,14 +1343,14 @@ def test_restart_drain_uses_generic_queue_heartbeat_not_retired_planning_knob(
 def test_direct_chat_project_thread_skips_letters_home(tmp_path, monkeypatch):
     """A project-thread CONVERSATION (direct chat) is project-scoped for context
     only: it must not block on post-processing or write journal/digest."""
-    from ouroboros.project_lease import running_project_ids
+    from ouroboros.project_lease import lane_holders
 
-    # Sanity: a direct-chat task is never a lease occupant (no project lane),
+    # Sanity: the project scope is context, not a lane: a direct-chat task with no folder holds none,
     # and _is_direct_chat tasks are excluded from letters-home by the pipeline.
     direct = {"id": "d1", "type": "task", "project_id": "racer", "_is_direct_chat": True}
-    # The lease only counts top-level project tasks; a direct-chat task still
-    # carries project_id but the pipeline gates letters-home on _is_direct_chat.
-    assert running_project_ids([{"task": direct}]) == {"racer"}  # context scope is real
+    # The lane is a shared folder's only (#4538); a direct-chat task still carries project_id
+    # (its context scope is real) but the pipeline gates letters-home on _is_direct_chat.
+    assert lane_holders([{"task": direct}], []) == {} and direct["project_id"] == "racer"
     # (full pipeline gating is covered by the agent_task_pipeline branch; this
     # pins the flag the branch reads.)
     assert direct.get("_is_direct_chat") is True

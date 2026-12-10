@@ -1,9 +1,9 @@
 """Explicit continuation of a stopped session reviewer seat (owner, 2 November 2026).
 
 A stopped seat continues only when its author names it: ``continue_seats`` beside the exact
-``review_reference`` (Plan: beside nothing, the ask is found by the operation) lists
-``{seat_id, operation_id}`` as the result's ``continuable_seats`` offer recorded them. The
-choice is ONE compared transition of the existing review ledger record: a new operation of
+``review_reference`` (Plan finds the ask by operation) lists ``{seat_id, operation_id}`` from ``continuable_seats``.
+The passive offer checks the roster, original run, time and writable-copy custody (``checked_offers``, #4281).
+The choice is ONE compared transition of the existing review ledger record: a new operation of
 the same seat in the same paid wave, whose start body is the seat's ORIGINAL retained request
 with only its prompt, its remaining original clock and (one-shot runs) ``continueFrom``
 replaced. Repeating a choice rejoins its recorded successor without a revision; a new choice
@@ -76,9 +76,10 @@ CONTINUE_SEATS_SCHEMA = {
 
 
 class ContinuationRefused(ValueError):
-    """A typed $0 refusal of a continuation choice; ``offers`` is the record's current offer."""
+    """A typed $0 refusal, with any checked offers and unavailable seats read at refusal."""
 
     recorded: List[Dict[str, Any]] = []
+    unavailable: List[Dict[str, Any]] = []
 
     def __init__(self, reason: str, message: str, offers: Optional[List[Dict[str, Any]]] = None) -> None:
         super().__init__(f"{reason}: {message}")
@@ -89,7 +90,7 @@ class ContinuationRefused(ValueError):
 
     def payload(self) -> Dict[str, Any]:
         return {"status": "refused", "reason": self.reason, "message": str(self), "consequence": self.consequence(),
-                "continuable_seats": self.offers}
+                "continuable_seats": self.offers, **({"continuation_unavailable": self.unavailable} if self.unavailable else {})}
 
 
 class ContinuationUnsent(ContinuationRefused):
@@ -200,14 +201,45 @@ def continuable_seats(record: Optional[Dict[str, Any]]) -> List[Dict[str, Any]]:
     return [offer for seat in (record or {}).get("rows") or [] if isinstance(seat, dict) and (offer := _offer(seat))]
 
 
-def offers_for(ctx: Any, record_id: Any) -> List[Dict[str, Any]]:
-    """The offer of one ledger record by id, for a surface that holds only its id; unreadable offers nothing."""
+def checked_offers(ctx: Any, custody: Any, record: Dict[str, Any], roster: Any) -> Dict[str, List[Dict[str, Any]]]:
+    """Check the roster and retained start, time and writable custody without writing or sending."""
+    from ouroboros.review_operation import stopped_review_start
+
+    found = {"continuable_seats": []}
+    for row in record.get("rows") or []:
+        if not isinstance(row, dict) or (offer := _offer(row)) is None:
+            continue
+        decision = _last_decision(row)
+        seat, named = offer["seat_id"], offer["operation_id"]
+        surface, row = roster.rows.get(seat) or ("", {})
+        try:
+            if str(row.get("operation_id") or "") != named:
+                raise ContinuationRefused("roster_unavailable", f"the recorded roster row of seat {seat} is not operation {named}")
+            start, _, reason, why, original = stopped_review_start(
+                custody, task_id=roster.task_id, root_task_id=roster.root_task_id, surface=surface, seat_id=seat,
+                row=row, named=named, run_id=offer["run_id"], decision=decision)
+            if reason:
+                raise ContinuationRefused(reason, why)
+            _checked_stopped_prerequisites(ctx, custody, start, decision, roster.task_id, named, original["request"])
+        except (OSError, ValueError, RuntimeError) as exc:
+            reason, message = ((exc.reason, str(exc)) if isinstance(exc, ContinuationRefused) else
+                               ("offer_unreadable", "offer_unreadable: the seat's continuation cannot be read now"))
+            found.setdefault("continuation_unavailable", []).append(
+                {"seat_id": seat, "operation_id": named, "run_id": offer["run_id"], "reason": reason, "message": message})
+        else:
+            found["continuable_seats"].append(offer)
+    return found
+
+
+def record_with_continuation_candidates(ctx: Any, record_id: Any) -> Optional[Dict[str, Any]]:
+    """Read the named record only. Its stopped seats still need their attempt roster and original start checked."""
     from ouroboros.review_ledger import ledger_root, load_record
 
     try:
-        return continuable_seats(load_record(ledger_root(ctx), str(record_id))) if record_id else []
+        record = load_record(ledger_root(ctx), str(record_id)) if record_id else None
     except ValueError:
-        return []
+        return None
+    return record if continuable_seats(record) else None
 
 
 def _checking_home(custody: Any, task_id: str, operation: str) -> Tuple[Dict[str, Any], Any, str]:
@@ -220,6 +252,8 @@ def _checking_home(custody: Any, task_id: str, operation: str) -> Tuple[Dict[str
         marker = json.loads((seat_dir(custody, task_id, operation) / "checking.json").read_text(encoding="utf-8"))
     except FileNotFoundError:
         return {}, None, ""
+    if not isinstance(marker, dict):
+        raise ValueError("checking marker is not an object")
     seat, held = str(marker.get("thread_seat") or ""), str(marker.get("held_home") or "")
     kind = "thread" if seat else "held" if held else "own"
     return marker, seat_dir(custody, task_id, f"thread:{seat}" if seat else held or operation), kind
@@ -242,6 +276,8 @@ def checking_copy_holder(custody: Any, task_id: str, operation: str) -> Tuple[bo
         if not marker:
             return False, "no checking copy was recorded for this operation"
         physical = marker if kind == "own" else json.loads((home / "checking.json").read_text(encoding="utf-8"))
+        if not isinstance(physical, dict):
+            raise ValueError("physical checking marker is not an object")
     except (OSError, ValueError) as exc:
         return False, f"checking marker unreadable: {exc}"
     if _holder(physical, kind) != operation:
@@ -293,9 +329,12 @@ def _window_end(custody: Any, invocation: Dict[str, Any]) -> str:
     from ouroboros.deadline_utils import parse_deadline_ts
     from ouroboros.delegate_custody import run_timing
 
-    started, cap = run_timing(custody, str(invocation.get("run_id") or ""), window=True) if invocation.get("run_id") else ("", 0)
-    body = invocation.get("request") or {}
-    cap = int(cap or invocation.get("max_seconds") or body.get("maxSeconds") or 0)
+    try:
+        run_id = str(invocation.get("run_id") or "")
+        started, cap = run_timing(custody, run_id, window=True) if run_id else ("", 0)
+        cap = int(cap or invocation.get("max_seconds") or (invocation.get("request") or {}).get("maxSeconds") or 0)
+    except (OSError, ValueError, RuntimeError) as exc:  # includes a busy store after the start lookup
+        raise ContinuationRefused("window_unreadable", "the original review window cannot be read now") from exc
     if cap <= 0:
         return ""
     start = parse_deadline_ts(started or invocation.get("requested_at"))
@@ -331,6 +370,22 @@ def _remaining_seconds(ctx: Any, window_end: str) -> Optional[int]:
     return _seconds_left(_window_closes(ctx, window_end))
 
 
+def _checked_stopped_prerequisites(ctx: Any, custody: Any, invocation: Dict[str, Any], decision: Dict[str, Any],
+                                  task_id: str, operation: str, original: Dict[str, Any]) -> Tuple[str, Optional[int], bool]:
+    """Read the original window and, for writable seats, the named operation's checking copy."""
+    window_end = (str(decision.get("window_end") or "") if decision or invocation.get("state") != "started"
+                  else _window_end(custody, invocation))
+    seconds = _remaining_seconds(ctx, window_end)
+    if seconds is not None and seconds <= 0:
+        raise ContinuationRefused("window_spent", "no original review time remains within the current deadline; start a fresh review instead")
+    writable = str(original.get("access") or "readonly") in {"workspace_write", "full"}
+    if writable:
+        held, why = checking_copy_holder(custody, task_id, operation)
+        if not held:
+            raise ContinuationRefused("checking_progress_unavailable", f"the reviewer's writable checking copy is not held: {why}")
+    return window_end, seconds, writable
+
+
 def continuation_prompt(seat_id: str, run_id: str, cause: str, stop: Dict[str, Any]) -> str:
     """Host facts only: which run stopped, the engine's own words, and that the assignment is unchanged."""
     why = "; ".join(part for part in (cause, f"engine stop cause: {stop.get('cause')}" if stop.get("cause") else "") if part)
@@ -340,107 +395,66 @@ def continuation_prompt(seat_id: str, run_id: str, cause: str, stop: Dict[str, A
             "your complete final answer under the original output contract.")
 
 
-def _invocation(custody: Any, slot_id: str, operation: str, row: Dict[str, Any]) -> Dict[str, Any]:
-    from ouroboros import delegate_invocation
-    from ouroboros.review_dispatch import recorded_invocation_tokens
-
-    tokens = recorded_invocation_tokens(row)
-    if len(tokens) == 1:
-        token = next(iter(tokens))
-        found = delegate_invocation.invocation_record(custody, token)
-        return {**found, "invocation_id": token} if found else {}
-    found = delegate_invocation.operation_record(custody, operation, slot_id)
-    return dict(found or {})
-
-
-def _stopped_run(custody: Any, seat: Dict[str, Any], invocation: Dict[str, Any]) -> str:
-    """The run the operation last stopped in: its own, or the head of a legacy automatic chain under it."""
-    from ouroboros.review_session_custody import review_continuation_descends_from
-
-    own = str(invocation.get("run_id") or "")
-    head = str(((seat.get("outcome") or {}).get("usage_ref") or {}).get("delegated_run_id") or "")
-    if head and head != own:
-        if not review_continuation_descends_from(custody, head, invocation):
-            raise ContinuationRefused("run_lineage_unproven", f"run {head} is not proven to continue {own}")
-        return head
-    return own
-
-
 RESTORE_KEY = "review_subject_restore"  # the START row's exact mapping of what a released checkout held (#2796)
 
 
 def _prepare(ctx: Any, custody: Any, record: Dict[str, Any], roster: Roster, seat_id: str, named: str) -> _Choice:
     """Validate one choice and build its successor from retained sources; writes nothing."""
-    from ouroboros.delegate_invocation import invocation_record
     from ouroboros.review_execution import _CLAUDEXOR_MAX_SECONDS
-    from ouroboros.review_operation import recorded_review_assignment
+    from ouroboros.review_operation import recorded_review_assignment, stopped_review_start
     from ouroboros.deadline_utils import bounded_seconds
-
-    offers = continuable_seats(record)
-
-    def refuse(reason: str, message: str) -> ContinuationRefused:
-        return ContinuationRefused(reason, message, offers)
 
     seat = next((row for row in record.get("rows") or [] if str(row.get("seat_id") or "") == seat_id), None)
     if seat is None:
-        raise refuse("unknown_seat", f"the review has no seat {seat_id}")
+        raise ContinuationRefused("unknown_seat", f"the review has no seat {seat_id}")
     if not _session(seat):
-        raise refuse("not_a_session_route", f"seat {seat_id} ran no engine session that could be continued")
+        raise ContinuationRefused("not_a_session_route", f"seat {seat_id} ran no engine session that could be continued")
     rejoin = next((entry for entry in seat.get("continuations") or [] if entry.get("supersedes") == named), None)
     if rejoin is not None:
         actor = str(getattr(ctx, "task_id", "") or "")
         return _Choice(seat_id, named, rejoin=dict(rejoin), entry={"holder_task_id": actor} if actor else {})
     if str(seat.get("operation_id") or "") != named:
-        raise refuse("not_current", f"seat {seat_id}'s current operation is {seat.get('operation_id')}, not {named}")
-    offer = next((item for item in offers if item["seat_id"] == seat_id), None)
+        raise ContinuationRefused("not_current", f"seat {seat_id}'s current operation is {seat.get('operation_id')}, not {named}")
+    offer = _offer(seat)
     if offer is None:
-        raise refuse("not_continuable", f"seat {seat_id} is running, unknown, answered or reported no continuable work")
+        raise ContinuationRefused("not_continuable", f"seat {seat_id} is running, unknown, answered or reported no continuable work")
     if _fenced(ctx, roster.task_id):
-        raise refuse("stopped_or_paused", "the owning task is stopped or entering a pause; nothing was decided")
+        raise ContinuationRefused("stopped_or_paused", "the owning task is stopped or entering a pause; nothing was decided")
     surface, row = roster.rows.get(seat_id) or ("", {})
     if str(row.get("operation_id") or "") != named:  # also a compacted attempt whose roster is gone
-        raise refuse("roster_unavailable", f"the recorded roster row of seat {seat_id} is not operation {named}")
+        raise ContinuationRefused("roster_unavailable", f"the recorded roster row of seat {seat_id} is not operation {named}")
     try:
         request, slot = recorded_review_assignment(
             custody, task_id=roster.task_id, surface=surface, row=row, retry_key=roster.retry_key,
             root_task_id=roster.root_task_id, review_contract=roster.review_contract)
     except (OSError, ValueError, KeyError, TypeError) as exc:
-        raise refuse("assignment_unavailable", f"the seat's original assignment is unreadable: {exc}") from exc
-    invocation, decision = _invocation(custody, seat_id, named, row), _last_decision(seat)
-    own_run = ""
-    if decision and invocation.get("state") != "started":  # refused or never sent before any run: its target stays
-        target, stop = str(decision.get("continues_run") or ""), dict(decision.get("stop") or {})
-        origin, window_end = str(decision.get("origin_invocation_id") or ""), str(decision.get("window_end") or "")
-    else:
-        if invocation.get("state") != "started":
-            raise refuse("no_stopped_run", f"operation {named} has no recorded run to continue")
-        target = own_run = _stopped_run(custody, seat, invocation)
-        stop = dict((seat.get("failure_details") or {}).get("resumable") or {})
-        origin = str(decision.get("origin_invocation_id") or invocation.get("invocation_id") or "")
-        window_end = str(decision["window_end"]) if decision else _window_end(custody, invocation)
-    original = (invocation_record(custody, origin) or {}).get("request") if origin else None
-    if not isinstance(original, dict) or not isinstance(original.get("prompt"), str) or "continueFrom" in original:
-        raise refuse("original_request_unavailable", "the seat's original start body is not retained")
+        raise ContinuationRefused("assignment_unavailable", f"the seat's original assignment is unreadable: {exc}") from exc
+
+    decision = _last_decision(seat)
+    invocation, target, lost, why, original_start = stopped_review_start(
+        custody, task_id=roster.task_id, root_task_id=roster.root_task_id, surface=surface, seat_id=seat_id, row=row,
+        named=named, run_id=offer["run_id"], decision=decision)  # the same reading as its offer (``checked_offers``)
+    if lost:
+        raise ContinuationRefused(lost, why)
+    own_run = target if invocation.get("state") == "started" else ""
+    # A recorded choice proven never sent keeps its target's stop and original invocation.
+    stop = dict(((seat.get("failure_details") or {}).get("resumable") if own_run else decision.get("stop")) or {})
+    origin = str(decision.get("origin_invocation_id") or (invocation.get("invocation_id") if own_run else "") or "")
+    original = original_start["request"]
     thread = str(original.get("_thread_id") or "")
     if surface == "plan_review" and not thread:
-        raise refuse("thread_unavailable", "the plan seat's original thread is not recorded")
-    seconds = _remaining_seconds(ctx, window_end)
-    if seconds is not None and seconds <= 0:
-        raise refuse("window_spent", "no original review time remains within the current deadline; start a fresh review instead")
+        raise ContinuationRefused("thread_unavailable", "the plan seat's original thread is not recorded")
+    window_end, seconds, writable = _checked_stopped_prerequisites(ctx, custody, invocation, decision, roster.task_id, named, original)
     from ouroboros.tools.review_subject import readonly_scope_root
 
-    if str(original.get("access") or "readonly") in {"workspace_write", "full"}:
-        held, why = checking_copy_holder(custody, roster.task_id, named)
-        if not held:
-            raise refuse("checking_progress_unavailable", f"the reviewer's writable checking copy is not held: {why}")
-    elif (read := readonly_scope_root(original)) and not pathlib.Path(read).exists():  # put back before each send
+    if not writable and (read := readonly_scope_root(original)) and not pathlib.Path(read).exists():  # put back before each send
         from ouroboros.tools.review_subject import released_subject
 
         try:
-            released_subject(custody, record, read, invocation_record(custody, origin) or {}, str(ctx.task_id))
+            released_subject(custody, record, read, original_start, str(ctx.task_id))
         except ValueError as exc:
-            raise refuse("subject_unavailable", f"the read-only reviewer's checkout was released and its reviewed "
-                                                f"subject cannot be materialized again: {exc}") from exc
+            raise ContinuationRefused("subject_unavailable", f"the read-only reviewer's checkout was released and its reviewed "
+                                                            f"subject cannot be materialized again: {exc}") from exc
     successor = successor_operation_id(str(record.get("record_id") or ""), seat_id, named)
     from ouroboros.delegate_custody import idempotency_key
 
@@ -465,13 +479,12 @@ def _prepare(ctx: Any, custody: Any, record: Dict[str, Any], roster: Roster, sea
 
 
 def _admit_new_generation(ctx: Any, custody: Any, roster: Roster,
-                          starts: List[Tuple[str, Dict[str, Any], str, Any, int]],
-                          offers: List[Dict[str, Any]]) -> None:
-    """A successor START is new generation, so before one is decided or written it rides the known-spend admission
-    every review wave rides (``review_wave_budget_gate``: global, root and original-group fences, fail-open on an
-    unknown) under its original payer's scope (``admit_continuation_starts``); a fence already reached refuses at
-    $0. ``starts``: (seat, decision, model, max tokens, prompt chars). Admitted again where it is POSTed, replays
-    included (``continuation_send_admitted``); collecting a known run is never admitted."""
+                          starts: List[Tuple[str, Dict[str, Any], str, Any, int]]) -> None:
+    """A successor START is new generation, so before one is decided or written it rides, as a session seat, the
+    known-spend admission every review wave rides (``review_wave_budget_gate``: root and original-group fences,
+    fail-open on an unknown) under its original payer's scope (``admit_continuation_starts``); a fence already reached
+    refuses at $0. ``starts``: (seat, decision, model, max tokens, prompt chars). Admitted again where it is POSTed,
+    replays included (``continuation_send_admitted``); collecting a known run is never admitted."""
     from ouroboros.review_substrate import admit_continuation_starts
     from ouroboros.tools.review_helpers import review_wave_binding_fence
 
@@ -480,9 +493,9 @@ def _admit_new_generation(ctx: Any, custody: Any, roster: Roster,
         fence, remedy = review_wave_binding_fence(admission)
         if admission.get("reason") == "billing_authority_unavailable":
             raise ContinuationRefused("billing_authority_unavailable",
-                                      f"{fence}; no successor was started. To continue, {remedy}.", offers)
+                                      f"{fence}; no successor was started. To continue, {remedy}.")
         raise ContinuationRefused("budget_insufficient", f"known spend has reached the {fence}; no successor was "
-                                  f"started. To continue, {remedy}.", offers)
+                                  f"started. To continue, {remedy}.")
 
 
 def _retain_sources(custody: Any, task_id: str, choices: List[_Choice]) -> None:
@@ -655,7 +668,7 @@ def _fenced(ctx: Any, task_id: str) -> bool:
     return bool(fence_closed(fence) and member not in (fence.get("selected_members") or {}))
 
 
-def _await_publication(ctx: Any, task_id: str, choices: List[_Choice], offers: List[Dict[str, Any]]) -> None:
+def _await_publication(ctx: Any, task_id: str, choices: List[_Choice]) -> None:
     """Before a choice is recorded, the worker of each chosen operation in THIS process has finished publishing
     its settlement. Custody keeps that worker's live entry (``review_custody._ACTIVE``) after its seat settled
     and its reply landed, until its notices are out; the successor shares that attempt key, where custody
@@ -675,10 +688,10 @@ def _await_publication(ctx: Any, task_id: str, choices: List[_Choice], offers: L
             read_at = time.monotonic()
             if _fenced(ctx, task_id):
                 raise ContinuationRefused("stopped_or_paused", "the owning task is stopped or entering a pause while "
-                                          f"{', '.join(live)} still publishes its settlement; nothing was decided", offers)
+                                          f"{', '.join(live)} still publishes its settlement; nothing was decided")
             if any((left := _remaining_seconds(ctx, ends[op])) is not None and left <= 0 for op in live):
                 raise ContinuationRefused("window_spent", "the original review window ended while the stopped run "
-                                          "still published its settlement; start a fresh review instead", offers)
+                                          "still published its settlement; start a fresh review instead")
         time.sleep(PUBLICATION_POLL_SEC)
 
 
@@ -786,7 +799,7 @@ def _start_requested(custody: Any, task_id: str, slot_id: str, decision: Dict[st
             handoff=HANDOFF_UNSENT,  # this newly selected START has left nowhere yet (``delegate_invocation``)
             continuation_of="" if decision.get("thread_id") else str(decision.get("continues_run") or ""),
             surface=decision["surface"], slot_id=slot_id, route=str(source.get("route") or ""),
-            project_id=project_id, project_owned=owned, review_source_delivery=facts, work_order_source_request=facts,
+            project_id=project_id, project_owned=owned, work_order_source_request=facts,
             **({"project_persistent": persistent} if registration_resolution is not None else {}),
             prompt_cache_ttl=source.get("prompt_cache_ttl") or None, **({RESTORE_KEY: restore} if restore else {}),
             **({"engine_ref": source["engine_ref"]} if source.get("engine_ref") else {}),  # the predecessor's engine
@@ -890,6 +903,14 @@ def _project(ctx: Any, custody: Any, record: Dict[str, Any], roster: Roster,
     from ouroboros.review_operation import recorded_review_assignment
 
     written, fresh, joined, bindings, unsent, slots = [], {}, [], {}, {}, {}
+    def kept_unsent(seat_id, row):
+        # Only these two outcomes belong to the unsent-start repair. A transport refusal has its own receipt.
+        code = row.get("failure_code")
+        if row.get("operation_state") == "not_dispatched" and code in _UNSENT_CAUSES:
+            unsent[seat_id] = code
+            return True
+        return False
+
     for seat_id, decision in decisions.items():
         request, slots[seat_id] = recorded_review_assignment(
             custody, task_id=roster.task_id, surface=str(decision["surface"]),
@@ -901,9 +922,7 @@ def _project(ctx: Any, custody: Any, record: Dict[str, Any], roster: Roster,
         row = roster.carried(seat_id)
         operation = str(row.get("operation_id") or "")
         if operation == str(decision["operation_id"]):  # another call already moved this row
-            if row.get("operation_state") == "not_dispatched":
-                unsent[seat_id] = str(row.get("failure_code") or START_UNSENT)
-            else:
+            if not kept_unsent(seat_id, row):
                 joined.append(seat_id)  # carried: possibly sent, so it is only ever joined or replayed exactly
             continue
         if operation != str(decision["supersedes"]):
@@ -920,9 +939,7 @@ def _project(ctx: Any, custody: Any, record: Dict[str, Any], roster: Roster,
             fresh[seat_id] = closes  # the instant, carried into the START: the steps below take from it
             continue
         now = roster.transition(seat_id, decision, lambda current, d=decision, b=bindings[seat_id], c=code: unsent_row(current, d, b, c))
-        if now.get("operation_state") == "not_dispatched":
-            unsent[seat_id] = code
-        else:
+        if not kept_unsent(seat_id, now):
             joined.append(seat_id)  # another call carried it between the read and the swap: join it
     if fresh:  # the recorded successor body is what would be sent
         from ouroboros.observability import read_blob_ref
@@ -930,19 +947,15 @@ def _project(ctx: Any, custody: Any, record: Dict[str, Any], roster: Roster,
         bodies = {seat_id: read_blob_ref(custody, decisions[seat_id]["request_ref"], expected_kind="json") for seat_id in fresh}
         _admit_new_generation(ctx, custody, roster, [(seat_id, decisions[seat_id], str(slots[seat_id].model),
                                                       slots[seat_id].max_tokens, len(str(bodies[seat_id].get("prompt") or "")))
-                                                     for seat_id in fresh], [])
+                                                     for seat_id in fresh])
     for seat_id, closes in fresh.items():
         decision = decisions[seat_id]
         transfer_checking_copy(custody, roster.task_id, str(decision["supersedes"]), str(decision["operation_id"]))
         recorded_now = _start_requested(custody, roster.task_id, seat_id, decision, closes, record)
         now = roster.transition(seat_id, decision, lambda current, d=decision, b=bindings[seat_id], ended=recorded_now is None: (
             unsent_row(current, d, b, WINDOW_SPENT) if ended else continued_row(current, d, b)))  # ended: no START written
-        if now.get("operation_state") == "not_dispatched":  # its window closed first, or another call settled it unsent
-            unsent[seat_id] = str(now.get("failure_code") or WINDOW_SPENT)
-        elif recorded_now:
-            written.append(seat_id)
-        else:
-            joined.append(seat_id)
+        if not kept_unsent(seat_id, now):
+            (written if recorded_now and now.get("operation_state") != "not_dispatched" else joined).append(seat_id)
     for seat_id, code in unsent.items():
         _retire_start(custody, roster.task_id, seat_id, decisions[seat_id], code)
     if unsent:  # a seat the record no longer holds open is left as it is
@@ -968,15 +981,20 @@ def arm(ctx: Any, record: Dict[str, Any], roster: Roster, selections: Any, *, dr
     """Validate, retain, record and project one explicit choice; the caller's collector sends it."""
     from ouroboros.review_state_custody import record_explicit_selection
 
-    choices = [_prepare(ctx, custody, record, roster, seat_id, named) for seat_id, named in parse_selections(selections)]
-    new = [choice for choice in choices if choice.rejoin is None]
-    if new:
-        _await_publication(ctx, roster.task_id, new, continuable_seats(record))
-        _admit_new_generation(ctx, custody, roster, [(c.seat_id, c.entry, str(c.prompt_payload["slot"]["model"]),
-                                                      c.prompt_payload["slot"].get("max_tokens"), len(c.body["prompt"])) for c in new],
-                              continuable_seats(record))
-        _retain_sources(custody, roster.task_id, new)
-    record = record_explicit_selection(ctx, drive, record, roster, choices, _record_choice, attempt=attempt, attempt_root=attempt_root)
+    try:
+        choices = [_prepare(ctx, custody, record, roster, seat_id, named) for seat_id, named in parse_selections(selections)]
+        new = [choice for choice in choices if choice.rejoin is None]
+        if new:
+            _await_publication(ctx, roster.task_id, new)
+            starts = [(c.seat_id, c.entry, str(c.prompt_payload["slot"]["model"]),
+                       c.prompt_payload["slot"].get("max_tokens"), len(c.body["prompt"])) for c in new]
+            _admit_new_generation(ctx, custody, roster, starts)
+            _retain_sources(custody, roster.task_id, new)
+        record = record_explicit_selection(ctx, drive, record, roster, choices, _record_choice, attempt=attempt, attempt_root=attempt_root)
+    except ContinuationRefused as exc:  # before the choice; projection failures below remain decided_unsent
+        listed = checked_offers(ctx, custody, record, roster)
+        exc.offers, exc.unavailable = listed["continuable_seats"], listed.get("continuation_unavailable", [])
+        raise
     decided = {str(row.get("seat_id") or ""): row for row in record.get("rows") or []}
     decisions = {}
     for choice in choices:

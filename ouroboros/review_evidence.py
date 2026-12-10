@@ -14,7 +14,7 @@ import copy
 import hashlib
 import logging
 import pathlib
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 from ouroboros.utils import truncate_within_limit
 log = logging.getLogger(__name__)
@@ -163,9 +163,8 @@ def capture_commit_review_evidence(ctx: Any) -> dict:
             "original_refs": copy.deepcopy(refs)}
 
 
-def pending_commit_review_evidence(ctx: Any, key: str = "task_execution") -> dict:
-    """Read the frozen request's evidence on reconciliation, never current trace (``key``:
-    this browser/vision exhibit, or ``preflight_execution``, the test execution fact)."""
+def _pending_review_facts(ctx: Any, key: str):
+    """The requested exhibit and billing identity from each retained original seat request."""
     from ouroboros.tools.review_change_custody import recorded_commit_assignment
 
     attempt = getattr(ctx, "_pending_review_attempt", None)
@@ -179,40 +178,92 @@ def pending_commit_review_evidence(ctx: Any, key: str = "task_execution") -> dic
                 # The write-ahead roster survives a crash before result prompt_refs.
                 # Validate its original request against this operation's full custody.
                 request, _slot = recorded_commit_assignment(ctx, surface, row)
-                evidence = (request.evidence or {}).get(key)
+                original = vars(request)
             else:  # Older rows retain only their exact selected prompt source.
                 payload = _commit_source_payload(ctx, (row.get("prompt_ref") or {}).get("redacted_projection_ref") or {})
-                request = payload.get("request") or {}
-                if request.get("task_id") != ctx.task_id:
+                original = payload.get("request") or {}
+                if original.get("task_id") != ctx.task_id:
                     continue
-                evidence = (request.get("evidence") or {}).get(key)
-            if isinstance(evidence, dict) and evidence:
-                return evidence
+            evidence = original.get("evidence")
+            exhibit = evidence.get(key) if isinstance(evidence, dict) else None
+            wave_id = original.get("resolved_wave_id")
+            yield exhibit if isinstance(exhibit, dict) else {}, wave_id if isinstance(wave_id, str) else ""
         except (OSError, ValueError, TypeError, KeyError, AttributeError):
             continue
-    return {}  # Legacy/pending-without-source is not permission to make a new one.
 
 
-def materialize_commit_review_session_view(evidence: dict, repo_dir: Any) -> dict:
-    """Put exact canonical bytes inside this review's already-ignored project."""
+def pending_commit_review_evidence(ctx: Any, key: str = "task_execution") -> dict:
+    """Read the frozen request's evidence on reconciliation, never current trace (``key``:
+    this browser/vision exhibit, or ``preflight_execution``, the test execution fact)."""
+    for evidence, _ in _pending_review_facts(ctx, key):
+        if evidence:
+            return evidence
+    return {}
+
+
+def pending_skill_review_origin(ctx: Any) -> tuple[dict, str]:
+    """Recover the original preflight exhibit and billing identity before the first ledger write."""
+    execution, wave_id = {}, ""
+    for exhibit, original_wave_id in _pending_review_facts(ctx, "preflight_execution"):
+        execution = execution or exhibit
+        wave_id = wave_id or original_wave_id
+        if wave_id and execution:
+            break
+    return execution, wave_id
+
+
+def place_view_copy(repo_dir: Any, relative: Any, raw: bytes, *, private: bool = False, project: bool = False) -> pathlib.Path:
+    """The one writer of a disposable ``.review-drive`` copy, at ``relative`` inside ``repo_dir``; raises when it
+    cannot place it. By default the tree must already ignore the path (a review checkout). ``project``: a tree the
+    review did not prepare (a reader's own project): the view's own ignore file is written first, so nothing of ours
+    can enter a contributor's index whatever the project ignores (Astra RA6D D5), and an ordinary non-Git workspace,
+    where no ignore check is meaningful, takes the copy directly. ``private``: a seat's host-made copy, whose
+    capture leaves ``.review-drive/`` out: no ignore rule is consulted or written, and a linked placement refuses."""
+    from ouroboros.utils import run_cmd, write_bytes_atomic
+
+    repo, relative = pathlib.Path(repo_dir).resolve(), pathlib.PurePath(relative)
+    path = repo / relative
+    if private:
+        if any(part.is_symlink() for part in (path.parent.parent, path.parent, path)):
+            raise OSError(f"{relative.as_posix()} is linked in the private copy")  # never written through
+    else:
+        if project and not (ignore := repo / ".review-drive" / ".gitignore").is_file():
+            write_bytes_atomic(ignore, b"# Ouroboros review copies: disposable, never part of the project\n*\n")
+        try:
+            run_cmd(["git", "check-ignore", "--quiet", "--", relative.as_posix()], cwd=repo)
+        except (OSError, RuntimeError):
+            if not project or (repo / ".git").exists():
+                raise
+    if not path.is_file() or path.read_bytes() != raw:
+        write_bytes_atomic(path, raw)
+    return path
+
+
+def materialize_commit_review_session_view(evidence: dict, repo_dir: Any, *, private: bool = False,
+                                           project: bool = False, held: Optional[bytes] = None) -> dict:
+    """Put exact canonical bytes inside this review's ``.review-drive`` view through its one writer
+    (``place_view_copy``, which reads ``private`` and ``project``), read back from the store by their ref.
+    ``held``: the caller's own bytes of that source (a history page it has just stored). They stand in for a
+    read-back that fails only in an ordinary non-Git project workspace and only when their digest is the ref's; a
+    caller that holds only a ref, a Git project and a private copy keep the read-back mandatory."""
     if not evidence or not evidence.get("source_ref"):
         return evidence or {}
     from ouroboros.artifacts import read_actor_source_bytes
     from ouroboros.task_results import validate_task_id
-    from ouroboros.utils import run_cmd, write_bytes_atomic
 
     result = dict(evidence)
     try:
         task_id = validate_task_id(evidence["task_id"])
         source_ref = evidence["source_ref"]
-        digest = str(source_ref["sha256"])
-        raw = read_actor_source_bytes(evidence["data_root"], task_id, source_ref)
-        relative = pathlib.Path(".review-drive") / task_id / (digest + ".txt")
-        repo = pathlib.Path(repo_dir).resolve()
-        run_cmd(["git", "check-ignore", "--quiet", "--", relative.as_posix()], cwd=repo)
-        path = repo / relative
-        if not path.is_file() or path.read_bytes() != raw:
-            write_bytes_atomic(path, raw)
+        try:
+            raw = read_actor_source_bytes(evidence["data_root"], task_id, source_ref)
+        except (OSError, ValueError):
+            if (held is None or not project or (pathlib.Path(repo_dir).resolve() / ".git").exists()
+                    or hashlib.sha256(held).hexdigest() != str(source_ref["sha256"])):
+                raise
+            raw = held
+        relative = pathlib.Path(".review-drive") / task_id / (str(source_ref["sha256"]) + ".txt")
+        path = place_view_copy(repo_dir, relative, raw, private=private, project=project)
         result.update(session_path=str(path), session_relative_path=relative.as_posix(), session_source_status="ready")
     except (OSError, ValueError, TypeError, KeyError, RuntimeError) as exc:
         result.update(session_source_status="unavailable", session_source_error=type(exc).__name__)

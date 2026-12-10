@@ -585,7 +585,8 @@ AGENT_FORM_PART = re.compile(r"\.(?:available-subagents?-[\w-]+|harness-identity
 AGENT_FORM_HOST_LAYOUT = {
     ("web/settings.css", ".agent-page .available-subagent-purpose textarea"): {"min-height", "max-height"},  # a taller description
     ("web/settings.css", ".settings-head-glyph .harness-identity-label"): {"display"},  # a list head's glyph keeps the mark
-    ("web/style.css", ".review-seat-head > .harness-identity"): {"color", "font-size"},  # a review seat's head ink and size
+    # a review seat's head ink and size, and the leading its small size states (test_web_typography_static.py)
+    ("web/style.css", ".review-seat-head > .harness-identity"): {"color", "font-size", "line-height"},
     ("web/style.css", ".chat-live-executor-chip .harness-identity-label"): {"overflow-wrap"},  # a chip's long name wraps
 }
 

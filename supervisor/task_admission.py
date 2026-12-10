@@ -22,6 +22,7 @@ from ouroboros.task_results import (
     STATUS_REQUESTED,
     STATUS_SCHEDULED,
     load_task_result,
+    initial_card,
     write_task_result,
 )
 from ouroboros.store import StoreError, acquisition_budget
@@ -360,6 +361,10 @@ def restored_handoff_unproven(task: dict, existing: Optional[dict], *, ancestor_
     if "_working_recovery" in task:
         from supervisor import queue
 
+        source = task["_working_recovery"]
+        if isinstance(source, dict) and source.get("pending_rolling_sha256") and not (
+                task.get("project_id") or existing.get("project_id") or "_project_admission" in task or "_project_admission" in existing):
+            return ancestor_unknown  # the chooser excludes this digest until the exact attempt is verified
         return ancestor_unknown or not _working_resume_granted(task, queue.DRIVE_ROOT, existing=existing)
     possible = (bool(existing.get("started_at")) or existing.get("admitted_dispatch", "none") != "none"
                 or ancestor_unknown)
@@ -469,61 +474,57 @@ def prestart_returned_unsent(task: dict, stored: Optional[dict] = None) -> dict:
     return {}
 
 
-def enqueue_with_admission_receipt(task: Dict[str, Any], *, receipt_required: bool = True,
-                                   prepare_admission: Optional[Callable[[dict], bool]] = None, **enqueue_kwargs: Any) -> Any:
-    """Admit a host producer's row together with its positive scheduled receipt.
+# A host admission's own hold on its row while its receipt is undecided: published outside Q (a durable one), or read
+# back unknown (a required one). The chooser, the tick's unreadable-store terminalization and a returning stop's names
+# skip it, readers judge it held (``room_reader.DISPATCH_HOLDS``), and no snapshot field or answer carries it, so a
+# saved copy is an ordinary unnamed row the next start holds for Resume (``queue_snapshot``). An admitted answer ends
+# it, or later its own receipt read accepted once written (``queue.release_read_receipts``); otherwise it stays on its
+# object, queued or withdrawn (no earlier copy reads as accepted). ``queue.enqueue_with_admission_receipt`` sets it.
+ADMISSION_RECEIPT_HOLD = "_admission_receipt_hold"
 
-    Optional host preparation runs after queue validation and before the receipt;
-    a refusal removes the still-unobserved row. It must never dispatch work.
-    Append and receipt are ONE Q transaction, so no worker observes the row
-    first; hold release later reads this receipt, never an absent result. A
-    receipt proved missing rolls the unobserved row back as a typed refusal, or
-    keeps it receipt-less when not ``receipt_required``. An unreadable readback
-    retains custody with the receipt unconfirmed: that return proves no receipt,
-    so hold release still reads it and assignment still persists dispatch first.
-    A consciousness root's allowance is read before Q, as ``enqueue_task`` does.
-    """
-    from supervisor import queue
 
-    if enqueue_kwargs.get("consciousness_window") is None and not enqueue_kwargs.get("restoring_snapshot"):
-        window = queue.consciousness_admission_window(task)
-        if window is not None:
-            enqueue_kwargs["consciousness_window"] = window
-    with queue.prepared_root_billing(task), queue._queue_lock:  # the ledger read happens before the lock
-        admitted = queue.enqueue_task(task, **enqueue_kwargs)
-        if not isinstance(admitted, dict) or admitted.get("_admission_blocked"):
-            return admitted
-        if prepare_admission is not None:
-            try:
-                prepared = prepare_admission(admitted)
-            except Exception:
-                log.warning("Host admission preparation failed; unobserved row removed", exc_info=True)
-                prepared = False
-            if not prepared:
-                queue.PENDING[:] = [row for row in queue.PENDING if row is not admitted]
-                return {**admitted, "_admission_blocked": "admission_preparation_failed",
-                        "_admission_never_admitted": True}
-        tid, token = str(admitted.get("id") or ""), uuid.uuid4().hex
-        try:
-            write_task_result(queue.DRIVE_ROOT, tid, STATUS_SCHEDULED, strict_existing_dict=True, create_only=True,
-                              chat_id=admitted.get("chat_id"), root_task_id=admitted.get("root_task_id") or tid,
-                              metadata=admitted.get("metadata") if isinstance(admitted.get("metadata"), dict) else {},
-                              **{key: admitted[key] for key in ("suggested_name",) if admitted.get(key)},
-                              host_admission={"token": token, "status": "accepted"},
-                              result="Task accepted and scheduled.")
-        except Exception:
-            log.warning("Host admission receipt write raised for %s; reading it back", tid, exc_info=True)
-        try:
-            stored = load_task_result(queue.DRIVE_ROOT, tid, strict=True) or {}
-        except Exception:
-            log.warning("Host admission receipt for %s is unreadable; custody retained", tid, exc_info=True)
-            return admitted
-        if (stored.get("status") == STATUS_SCHEDULED and (stored.get("host_admission") or {}).get("token") == token
-                or not receipt_required):
-            return admitted
-        queue.PENDING[:] = [row for row in queue.PENDING if row is not admitted]
-        return {**admitted, "_admission_blocked": "scheduled_result_persist_failed", "_admission_never_admitted": True,
-                "_admission_detail": "its durable scheduled receipt could not be persisted"}
+def _host_receipt(drive_root: Any, row: Dict[str, Any], token: str, *, write: bool = True,
+                  physical_root: bool = False) -> str:
+    """Under Q, this admission's scheduled receipt: ``landed``, ``absent`` (read back: no record), ``unknown``
+    (unreadable, or its own seed left pending) or ``occupied`` (another record, never rewritten). It is the row's whole
+    first card (``initial_card``), its input and kind included. Only a control's ``pending`` seed of this row is
+    completed, with what it lacks, in the write that checks it; a returned receipt needs no readback.
+    ``write=False`` reads only: no receipt of it may land (unsaved, or missed by a returning stop's list).
+    ``physical_root``: an update's optional resolver keeps its former independent card root (its row's
+    ``root_task_id`` or its own id); its metadata still names the earlier budget's root."""
+    tid = str(row.get("id") or "")
+    fields = {**initial_card(row), "metadata": row.get("metadata") if isinstance(row.get("metadata"), dict) else {},
+              "host_admission": {"token": token, "status": "accepted"}, "result": "Task accepted and scheduled."}
+    if physical_root:
+        fields["root_task_id"] = row.get("root_task_id") or tid
+    def completed_seed(existing: Dict[str, Any], _incoming: Any) -> Optional[Dict[str, Any]]:  # None: nothing written
+        return None if _own_receipt(existing, token) != "pending" else {
+            key: value for key, value in fields.items() if key == "host_admission" or key not in existing}
+    try:
+        stored = write_task_result(drive_root, tid, STATUS_SCHEDULED, strict_existing_dict=True,
+                                   create_only=True, **fields) if write else {}
+        if _own_receipt(stored, token) == "pending":
+            stored = write_task_result(drive_root, tid, STATUS_SCHEDULED, strict_existing_dict=True,
+                                       _field_projector=completed_seed, **fields)
+        if _own_receipt(stored, token) == "accepted":
+            return "landed"
+    except Exception:
+        log.warning("Host admission receipt write raised for %s; reading it back", tid, exc_info=True)
+    try:
+        stored = load_task_result(drive_root, tid, strict=True) or {}
+    except Exception:
+        log.warning("Host admission receipt for %s is unreadable; custody retained", tid, exc_info=True)
+        return "unknown"
+    own = _own_receipt(stored, token)
+    if stored and not own:
+        log.warning("Host admission %s: its task id holds a record it did not write; that record is kept", tid)
+    return {"accepted": "landed", "pending": "unknown"}.get(own) or ("occupied" if stored else "absent")
+
+
+def _own_receipt(stored: Any, token: str) -> str:  # "accepted", "pending" (a control's seed, still scheduled) or ""
+    receipt = stored.get("host_admission") if isinstance(stored, dict) else None
+    status = receipt.get("status") if isinstance(receipt, dict) and receipt.get("token") == token else ""
+    return status if status == "accepted" or (status == "pending" and stored.get("status") == STATUS_SCHEDULED) else ""
 
 
 def record_project_dispatch_possible(task: dict) -> bool:
@@ -540,18 +541,23 @@ def project_dispatch_projection(task: dict) -> Optional[SimpleNamespace]:
     snapshot cannot overrule it if the best-effort RUNNING mirror fails. Its
     attempt mark never decreases; fresh admission's positive 'none' lives
     on the queue row. No early result may preempt the admission receipt owner.
-    Only the governing continuation's own check applies (``governing_continuation``).
+    Only the governing continuation's own check applies (``governing_continuation``). A saved-work
+    successor also yields to an answer of its task the outbox holds (owed, sent, given up, or an
+    unreadable registry), read inside the write and again by every readback: an earlier attempt that
+    registered its answer during the source read keeps the successor from being handed off.
     """
     if not task.get("project_id") and task.get("_project_scope_none") is not True and "_working_recovery" not in task:
         return None
     from supervisor import queue
     from ouroboros.task_results import _TRULY_TERMINAL_STATUSES, STATUS_CANCEL_REQUESTED
+    from ouroboros.working_checkpoint import final_answer_registered
 
     attempt = task.get("_attempt") or 1
     if type(attempt) is not int or attempt < 1:
         return SimpleNamespace(project=lambda current, incoming: None, verify=lambda stored: False)
     governing = governing_continuation(task)
     source = _working_source(task, queue.DRIVE_ROOT) if governing == "working" else None
+    outbox, task_id = pathlib.Path(task.get("budget_drive_root") or queue.DRIVE_ROOT), str(task.get("id") or "")
     mark = uuid.uuid4().hex[:12]  # this commit's own: an earlier mark of the same attempt never verifies it
 
     def project(current, _incoming):
@@ -565,7 +571,8 @@ def project_dispatch_projection(task: dict) -> Optional[SimpleNamespace]:
                 or "admitted_dispatch_attempt" in current and marked is None
                 or governing == "owner_wait" and not _owner_wait_current(task, current)
                 or governing == "exact_pause" and not _exact_resume_granted(task, queue.DRIVE_ROOT, existing=current)
-                or source is not None and not _working_attempt_unstarted(task, current, source)):
+                or source is not None and not _working_attempt_unstarted(task, current, source)
+                or source is not None and final_answer_registered(outbox, task_id)):
             return None
         return {"admitted_dispatch": "possible", "admitted_dispatch_attempt": attempt,
                 "admitted_dispatch_mark": mark, "status": current.get("status") or STATUS_REQUESTED}
@@ -575,7 +582,8 @@ def project_dispatch_projection(task: dict) -> Optional[SimpleNamespace]:
                 and type(stored.get("admitted_dispatch_attempt")) is int
                 and stored["admitted_dispatch_attempt"] == attempt and stored.get("admitted_dispatch_mark") == mark
                 and stored.get("status") not in _TRULY_TERMINAL_STATUSES | {STATUS_CANCEL_REQUESTED}
-                and not stored.get("_owner_hold"))
+                and not stored.get("_owner_hold")
+                and (source is None or not final_answer_registered(outbox, task_id)))
 
     return SimpleNamespace(project=project, verify=verify)
 
@@ -736,6 +744,36 @@ def _exact_resume_granted(task: dict, drive_root: Any, *, existing: Optional[dic
             and stored.get("status") not in _TRULY_TERMINAL_STATUSES | {STATUS_CANCEL_REQUESTED})
 
 
+def remaining_project_hold(task_id: str) -> Dict[str, Any]:
+    """The Project hold an accepted Resume leaves on its queued row, else ``{}``: a Resume lifts a Pause, never this
+    hold, which only ``revalidate_project_holds`` releases. Memory only, under Q."""
+    from ouroboros.project_admission import project_hold_fact
+    from supervisor import queue
+
+    with queue._queue_lock:
+        fact = next((project_hold_fact(task) for task in queue.PENDING if str(task.get("id") or "") == task_id), {})
+    return {"project_admission_hold": fact} if fact else {}
+
+
+def _unproven_assignment(task: Dict[str, Any]) -> str:
+    """Why a held row's own carried Project assignment can never prove itself, read from memory alone ("" when it can,
+    or the host attested its absence). No store read changes it; a committed placement replaces the carrier."""
+    from ouroboros.project_admission import ProjectAdmissionError, host_unscoped, validate_project_admission
+
+    basis = task.get("_project_admission")
+    if host_unscoped(task):
+        return ""
+    if (not isinstance(basis, dict) or basis.get("legacy_basis") or isinstance(basis.get("project"), dict) and not {
+            "id", "chat_id", "lifecycle", "routing_generation", "working_dir",
+            "routing_incarnation", "created_at"} <= basis["project"].keys()):
+        return "The original Project identity is missing or invalid; automatic recovery is not authorized."
+    try:
+        validate_project_admission(basis)
+    except ProjectAdmissionError:
+        return "The saved Project assignment is invalid; automatic recovery is not authorized."
+    return ""
+
+
 def revalidate_project_holds() -> None:
     """Revalidate accepted work under Q; a hold never grants replay authority.
 
@@ -743,6 +781,9 @@ def revalidate_project_holds() -> None:
     unless exact budget Resume or owner-wait/update authority continues the run.
     Unknown facts retain custody; interrupted parents and semantic refusals use
     existing settlement. Deadline, cancellation and independent holds still bind.
+    A hold names what is known first: a possible handoff, then an assignment its
+    own carrier cannot prove, then a check that could not finish. No deadline
+    ends a schedule whose receipt says its handoff may have happened.
     """
     import os
     import time
@@ -751,12 +792,12 @@ def revalidate_project_holds() -> None:
     from contextlib import nullcontext
 
     from ouroboros.project_admission import (
-        ProjectAdmissionError, _strict_admission_snapshot, host_unscoped,
-        project_admission_guard, task_project_membership, validate_project_admission,
+        ASSIGNMENT_UNPROVEN, ProjectAdmissionError, _strict_admission_snapshot, host_unscoped, own_room,
+        project_admission_guard,
     )
     from supervisor import queue, workers
     from supervisor.queue_snapshot import _descends_from, _interrupted_ancestors, _fence_snapshot_running_rows, _exact_pause_row
-    from supervisor.schedule_occurrence import first_dispatch_unsent, restore_allowed
+    from supervisor.schedule_occurrence import first_dispatch_unsent, own_receipt, restore_verdict
     from supervisor.update_merge import assisted_resume_authorizes
     from ouroboros.projects_registry import project_binding_for_task
     from ouroboros.store_bindings import projection
@@ -795,7 +836,7 @@ def revalidate_project_holds() -> None:
         if task.get("_terminalization_retry"):
             continue
         tid = str(task.get("id") or "")
-        hold = task["_project_admission_restore_hold"]
+        hold, placement = task["_project_admission_restore_hold"], None
         try:
             if tid in queue.RUNNING or tid in queue.ADMISSION_RESERVATIONS or counts[tid] != 1:
                 raise ValueError("Another queue owner holds this task id; recovery remains closed.")
@@ -831,9 +872,15 @@ def revalidate_project_holds() -> None:
             if expired:
                 from supervisor.queue_timeouts import pending_deadline_expirable
 
-                if not pending_deadline_expirable(task):
-                    continue  # Pause and unconfirmed dispatch keep their own custody.
-                raise ProjectAdmissionError("deadline", "The task deadline elapsed while waiting for its Project.")
+                why: list = []
+                if pending_deadline_expirable(task, why=why):
+                    raise ProjectAdmissionError("deadline", "The task deadline elapsed while waiting for its Project.")
+                # Kept past it by its one read (no other for the words): the occurrence's own receipt says its
+                # handoff may have happened, named over what held it first.
+                if why and not (isinstance(hold, dict) and hold.get("reason") == "project_dispatch_unconfirmed"):
+                    raise ProjectAdmissionError("project_dispatch_unconfirmed",
+                                                "The schedule's original no-dispatch receipt is unconfirmed.")
+                continue  # Pause and unconfirmed dispatch keep their own custody.
             if any(task is child for child in children):
                 if _descends_from(task, interrupted, pending_by_id):
                     task["_terminalization_retry"] = {
@@ -844,6 +891,9 @@ def revalidate_project_holds() -> None:
                     continue
                 if _descends_from(task, lineage_unknown, pending_by_id):
                     raise ValueError("The parent task's state is unreadable; automatic recovery is not authorized.")
+            source = task.get("_working_recovery") or {}
+            if isinstance(source, dict) and (source.get("pending_rolling_sha256") or source.get("unavailable_rolling_sha256")):
+                continue  # keep the original Project hold until its own proof can be read
             stored = load_task_result(queue.DRIVE_ROOT, tid, strict=True) or {}
             governing = governing_continuation(task)  # the final dispatch's selection, no fallback
             granted = (owner_resume if governing == "owner_wait"
@@ -865,10 +915,13 @@ def revalidate_project_holds() -> None:
                     "The original task's no-dispatch evidence is unconfirmed; automatic recovery is not authorized.")
             owner_hold = task.get("_owner_hold")
             # The schedule receipt proves no first dispatch; a grant continues one.
-            schedule_allowed = granted or restore_allowed(task)
+            verdict = "replay" if granted else restore_verdict(task)
             if owner_hold:
                 task["_owner_hold"] = owner_hold
-            if not schedule_allowed:
+            if verdict == "possible":  # a handoff may have happened: no reread promises a start
+                raise ProjectAdmissionError("project_dispatch_unconfirmed",
+                                            "The schedule's original no-dispatch receipt is unconfirmed.")
+            if verdict != "replay":
                 raise ValueError("The schedule's original no-dispatch receipt is unconfirmed.")
             if stored.get("_owner_hold"):
                 task["_owner_hold"] = stored["_owner_hold"]
@@ -890,30 +943,31 @@ def revalidate_project_holds() -> None:
                 raise ValueError("The committed placement cannot be readmitted yet.")
             basis = task.get("_project_admission")
             unscoped = host_unscoped(task)
-            if not unscoped and (not isinstance(basis, dict) or basis.get("legacy_basis")
-                    or isinstance(basis.get("project"), dict) and not {
-                        "id", "chat_id", "lifecycle", "routing_generation", "working_dir",
-                        "routing_incarnation", "created_at"} <= basis["project"].keys()):
-                raise ValueError("The original Project identity is missing or invalid; automatic recovery is not authorized.")
-            if not unscoped:
-                validate_project_admission(basis)
-                if basis["project_id"] != str(task.get("project_id") or ""):
-                    raise ProjectAdmissionError("project_routing_fence_changed", "The original Project scope changed.")
+            unproven = _unproven_assignment(task)  # a damaged carrier, never a store read retried
+            if unproven:
+                raise ProjectAdmissionError(ASSIGNMENT_UNPROVEN, unproven)
+            if not unscoped and basis["project_id"] != str(task.get("project_id") or ""):
+                raise ProjectAdmissionError("project_routing_fence_changed", "The original Project scope changed.")
+            # The occurrence's own accepted receipt (its token, schedule and row) keeps the folder that row froze; the
+            # top level beside it may omit it. One saved folder is compared, for a Project and an attested absence.
+            receipt = own_receipt(task, stored)
+            ours = bool(receipt) and receipt.get("status", "accepted") == "accepted"
+            saved = str(stored.get("workspace_root") or ours and receipt["task"].get("workspace_root") or "")
             if (unscoped and "_project_admission" in stored
-                    or unscoped and str(stored.get("workspace_root") or "") != str(task.get("workspace_root") or "")
-                    or stored.get("workspace_root") and stored["workspace_root"] != task.get("workspace_root")):
+                    or (unscoped or saved) and saved != str(task.get("workspace_root") or "")):
                 raise ProjectAdmissionError("project_routing_fence_changed", "The saved task assignment changed.")
             if (stored.get("project_id") and stored["project_id"] != task.get("project_id")
                     and not (binding and binding["project_id"] == task.get("project_id"))):
                 raise ProjectAdmissionError("project_routing_fence_changed", "The saved task assignment changed.")
-            if unscoped:
-                pid, known = task_project_membership(queue.DRIVE_ROOT, task, bindings_snapshot=bindings)
+            if unscoped:  # its attested absence, read against its own room alone (``enqueue_task``)
+                pid, known = own_room(task, bindings)
                 if pid or known:
                     raise ProjectAdmissionError("project_routing_fence_changed", "The task's original unscoped assignment changed.")
                 guard = nullcontext()
             else:
                 if binding and basis["project"] is None:
-                    raise ValueError("The original registered Project identity is missing; automatic recovery is not authorized.")
+                    raise ProjectAdmissionError(ASSIGNMENT_UNPROVEN, "The original registered Project identity is "
+                                                "missing; automatic recovery is not authorized.")
                 if binding and binding["project_id"] != basis["project_id"]:
                     raise ProjectAdmissionError("project_routing_fence_changed", "The task's original Project binding changed.")
                 guard = project_admission_guard(queue.DRIVE_ROOT, basis, snapshot=snapshot)
@@ -941,7 +995,15 @@ def revalidate_project_holds() -> None:
                     "status": STATUS_FAILED, "trigger": reason, "reason": str(exc),
                     "reconcile_delegate_custody": reason == "deadline",
                 }
-            task["_project_admission_restore_hold"] = {"reason": reason, "detail": str(exc)}
+            # A possible earlier dispatch, then an unproven assignment, outlast a check that could not finish: only
+            # what this pass read (a grant, a placement, a readable receipt) replaces them. Memory alone proves a
+            # carrier damaged before any read answers, unless this pass found the placement that repairs it.
+            failed = reason == "project_routing_fence_lookup_failed"
+            kept = failed and isinstance(hold, dict) and hold.get("reason") in {
+                "project_dispatch_unconfirmed", ASSIGNMENT_UNPROVEN}
+            unproven = failed and not kept and not placement and _unproven_assignment(task)
+            task["_project_admission_restore_hold"] = hold if kept else {
+                "reason": ASSIGNMENT_UNPROVEN if unproven else reason, "detail": unproven or str(exc)}
     # No worker sees a released row before its restart-visible removal is saved.
     # Unknown persistence puts the exact original hold back; later passes recheck.
     changed = any(prior != {key: task[key] for key in effects if key in task}
@@ -1381,7 +1443,12 @@ def enqueue_subagent_with_scheduled_result(
         )
 
     def put() -> tuple[str, Any]:
-        with queue.bindings_before_q(queue.DRIVE_ROOT), queue._queue_lock:
+        from ouroboros.projects_registry import origin_claim_lock
+
+        # A placement binds under this lock, then Q (``move_task_to_project``): one committed before it is in this
+        # put's own fresh read (its prepared room refused under Q), one after it waits for this row. Q is taken last,
+        # so other queue work runs meanwhile; a contended read leaves both locks before the gate tries again.
+        with origin_claim_lock(), queue.bindings_before_q(queue.DRIVE_ROOT, fresh=True), queue._queue_lock:
             refused = refused_under_q(None, count)
             if refused is not None:
                 return "refused", refused

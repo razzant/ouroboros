@@ -29,7 +29,7 @@ import copy
 import logging
 import pathlib
 import threading
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from ouroboros.post_task_checkpoint import post_task_synthesis_in_flight
 from ouroboros.utils import utc_now_iso
@@ -416,11 +416,9 @@ def pending_member_replay_safe(q: Any, member: Dict[str, Any]) -> Tuple[bool, st
                      and pause.get("physical_calls") == 0 and pause.get("cause") == "owner_pause")
     if not (never_started(member) or legacy_saved_zero or prestart_zero or returned_before_body(member)):  # #2555
         return False, "dispatch_outcome_unknown", "dispatch_unconfirmed"
-    member_id = str(member.get("id") or "")
     cost_fields = q.reconstruct_task_cost(
-        member_id, fields=True,
-        drive_root=pathlib.Path(member.get("budget_drive_root") or q.DRIVE_ROOT),
-    )
+        str(member.get("id") or ""), fields=True,
+        drive_root=pathlib.Path(member.get("budget_drive_root") or q.DRIVE_ROOT))
     if cost_fields.get("cost_accounting_status") != "available":
         return False, "accounting_unavailable", ""
     retry_lineage = bool(
@@ -434,20 +432,27 @@ def pending_member_replay_safe(q: Any, member: Dict[str, Any]) -> Tuple[bool, st
     ), "replay_unsafe", ""
 
 
-def resume_budget_paused_task(task_id: str, *, selected_by: str = "", expected_panic_hold_id: str = "") -> Dict[str, Any]:
+def resume_budget_paused_task(task_id: str, *, selected_by: str = "", expected_panic_hold_id: str = "",
+                              request_id: str = "", record_child_answer: Optional[Callable[[dict], None]] = None) -> Dict[str, Any]:
     from ouroboros.owner_pause import paused_gap
     from ouroboros.delegate_resume import with_resume_decisions
     from ouroboros.pause_notices import gap_fact
     from ouroboros.work_stop import resume_asked, resume_outcome
+    from supervisor.task_admission import remaining_project_hold
 
     gap = paused_gap(_queue_module().DRIVE_ROOT, task_id)  # read before this Resume ends that Pause
-    answered = resume_asked(_queue_module(), task_id, selected_by=selected_by)  # and the control it answers about
+    answered = resume_asked(_queue_module(), task_id, selected_by=selected_by, request_id=request_id)
     seen: List[Dict[str, str]] = []  # what this Resume's own census found; the Pause's record keeps its own
     outcome = with_resume_decisions(task_id, lambda: _resume_budget_paused_task(
         task_id, selected_by=selected_by, gaps=seen, expected_panic_hold_id=expected_panic_hold_id),
         child=bool(selected_by), panic_selection=bool(expected_panic_hold_id))
     gap = {"membership_gaps": gap_fact(seen, gap.get("membership_gaps"))} if seen else gap
-    return answered(resume_outcome({**outcome, **gap} if outcome.get("ok") else outcome))
+    if outcome.get("ok") or outcome.get("error") == "task_not_budget_paused":
+        outcome = {**outcome, **remaining_project_hold(task_id)}
+    outcome = resume_outcome({**outcome, **gap} if outcome.get("ok") else outcome)
+    if record_child_answer is not None:
+        record_child_answer(outcome)  # before the target's latest answer becomes a readable fallback
+    return answered(outcome)
 
 
 def _resume_budget_paused_task(task_id: str, *, selected_by: str = "", expected_panic_hold_id: str = "",
@@ -462,11 +467,13 @@ def _resume_budget_paused_task(task_id: str, *, selected_by: str = "", expected_
     """
     from ouroboros.control_actor import control_actor, observed_control_stop, resume_author
     from ouroboros.delegate_resume import names_start
+    from ouroboros.usage_origin import payer_root
     from ouroboros.work_stop import SELECTION_KEY, clear_refusal, release_refusal, selection_record, unsafe_replay_response
     from supervisor.budget_resume import (
         observe_panic_resume_money, panic_resume_refusal, panic_selection_lock, panic_working_resume_refusal,
     )
     from supervisor.park_confirmation import confirmed_during_resume_observation
+    from supervisor.restart_retention import RETAIN_OWNER_PAUSE, RETAIN_SLEEP, park_saved_pause, pause_retention, settling_pause
     q = _queue_module()
     task_id = str(task_id or "").strip()
     if not task_id:
@@ -484,6 +491,8 @@ def _resume_budget_paused_task(task_id: str, *, selected_by: str = "", expected_
         if refusal := release_refusal(observed_control_stop(
                 q.DRIVE_ROOT, located, budget=q.BUDGET_ROOT_FENCES), resume_author()):
             return refusal
+        if settling_pause(located):  # its source is still being saved: nothing to grant until it is
+            return {"ok": False, "error": "pause_source_settling"}
     if located is None:
         # A member parked WARM under the owner's Pause (its stack retained while a
         # started critic finishes) wakes on the fence; the owner's own Resume and
@@ -515,13 +524,11 @@ def _resume_budget_paused_task(task_id: str, *, selected_by: str = "", expected_
             from supervisor.budget_resume import repark_after_active_start
             if refusal := repark_after_active_start(q, located):
                 return refusal
+        result_root = pathlib.Path(payer_root(located or {}, q.DRIVE_ROOT))  # its payer: its saved pause, its money
         if located is not None and not located.get("_budget_pause"):
-            from supervisor.restart_retention import pause_retention, park_saved_pause, RETAIN_SLEEP, RETAIN_OWNER_PAUSE
-
-            retention_root = pathlib.Path(located.get("budget_drive_root") or q.DRIVE_ROOT)
             attempt = int(located.get("_attempt") or 1)
-            if pause_retention(retention_root, task_id, attempt) in {RETAIN_SLEEP, RETAIN_OWNER_PAUSE}:
-                parked = park_saved_pause(located, attempt, retention_root, pause_source="explicit_resume")
+            if pause_retention(result_root, task_id, attempt) in {RETAIN_SLEEP, RETAIN_OWNER_PAUSE}:
+                parked = park_saved_pause(located, attempt, result_root, pause_source="explicit_resume")
                 if not parked or not parked.get("_budget_pause"):
                     return {"ok": False, "error": "sleep_retention_unwritable"}
                 located.update(parked)
@@ -530,7 +537,6 @@ def _resume_budget_paused_task(task_id: str, *, selected_by: str = "", expected_
                     return {"ok": False, "error": "snapshot_not_persisted"}
         exact = bool(located is not None and isinstance(located.get("_budget_pause"), dict)
                      and located["_budget_pause"].get("exact_continuation"))
-        result_root = pathlib.Path((located or {}).get("budget_drive_root") or q.DRIVE_ROOT)
         located_state = copy.deepcopy(located)
         needs_selection = located is not None and budget_pause_fact(located) is not None
     if exact:
@@ -673,7 +679,7 @@ def _resume_budget_paused_task(task_id: str, *, selected_by: str = "", expected_
         from ouroboros.task_results import STATUS_SCHEDULED, write_task_result
 
         write_task_result(
-            pathlib.Path(task.get("budget_drive_root") or q.DRIVE_ROOT),
+            pathlib.Path(payer_root(task, q.DRIVE_ROOT)),
             task_id,
             STATUS_SCHEDULED,
             reason_code="",
@@ -951,8 +957,8 @@ def task_subtree_is_live(task_id: str, *, ignore_intents: bool = False, count_ru
     True when the task itself is queued/running, when it still has live
     descendants in the queue, when THIS process still runs its paid post-task
     synthesis (the direct-chat turn's in-flight key), when its live review
-    operation still owns paid work, when custody holds an open run or an accepted
-    lookup-only start of this subtree, or when it
+    operation still owns paid work, when custody holds an open bound run of
+    this subtree (an unbound start is none), or when it
     holds an ACTIVE durable cancel intent (or the legacy ``cancel_requested``
     status latch of pre-redesign files) — the intent's settle still has honest
     work to do. Everything else is inactive and must keep today's 404 contract.

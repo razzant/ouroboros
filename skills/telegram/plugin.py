@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+from functools import partial
 import json
 import os
 import pathlib
@@ -40,7 +41,7 @@ from .lib.telegram_state import (
     _mirror_options, _owner_message_seen, _owner_ingress_fields, _replaceable_progress,
     _quiet_progress, _reply_target, _reply_ingress_transport, _carried_here, _bridged,
 )
-from .lib import telegram_i18n, telegram_inbound, telegram_pairing, telegram_places, telegram_quiz
+from .lib import telegram_i18n, telegram_inbound, telegram_mind, telegram_pairing, telegram_places, telegram_quiz
 from .lib.telegram_origin import origin_label
 from .lib.telegram_health import _collect_health, _build_menu_tasks
 from .lib.telegram_notifier import _make_notifier, _notify_enabled, _completion_text, _relay_text, _routing_notice_text
@@ -185,26 +186,6 @@ def _build_menu_status(command_mode: str, lang: str = "en", info_text: str = "")
         [{"text": t["btn_refresh"], "callback_data": "cmd_act:update_status"}],
         [{"text": t["btn_back"], "callback_data": "nav:menu"}]
     ]
-    return header, keyboard
-
-
-def _build_menu_mind(command_mode: str, lang: str = "en", bg_enabled: bool = False) -> tuple[str, list[list[dict]]]:
-    """Return mind controlling header and buttons."""
-    t = _LOCALIZED_TEXTS[lang]
-    state_str = t["mind_state_active"] if bg_enabled else t["mind_state_sleeping"]
-    header = t.format("mind_title", state_str=state_str)
-
-    row = []
-    if command_mode == _COMMAND_MODE_FULL:
-        if bg_enabled:
-            row.append({"text": t["btn_stop_bg"], "callback_data": "cmd_act:bg_stop"})
-        else:
-            row.append({"text": t["btn_start_bg"], "callback_data": "cmd_act:bg_start"})
-
-    keyboard = []
-    if row:
-        keyboard.append(row)
-    keyboard.append([{"text": t["btn_back"], "callback_data": "nav:menu"}])
     return header, keyboard
 
 
@@ -382,6 +363,15 @@ def _panic_update(update: Dict[str, Any]) -> bool:
     return str(message.get("text") or message.get("caption") or "").strip().lower().startswith("/panic")
 
 
+def _panic_is_current(update: Dict[str, Any]) -> bool:
+    """Use the same generation boundary in intake and when a Mind preview might wait."""
+    message = update.get("message") or {}
+    try:
+        return int(message.get("date") or 0) >= int(_POLL_GENERATION_STARTED)
+    except (TypeError, ValueError, OverflowError):
+        return False
+
+
 # The pause before an update the host did not accept is asked again; any other failure is never retried.
 _NOT_ACCEPTED_RETRY_SEC = 2.0
 
@@ -438,18 +428,6 @@ def _extract_sender_label(sender: dict, fallback_chat_id: int) -> str:
         )
         or f"Telegram {sender.get('id') or fallback_chat_id}"
     )
-
-
-def _is_bg_consciousness_active(api) -> bool:
-    """Check if background consciousness is actively enabled in state.json."""
-    state_file = _data_dir(api) / "state" / "state.json"
-    if state_file.exists():
-        try:
-            state_data = json.loads(state_file.read_text(encoding="utf-8"))
-            return bool(state_data.get("bg_consciousness_enabled") or False)
-        except Exception:
-            pass
-    return False
 
 
 async def _compile_status_text(api, lang: str = "en") -> str:
@@ -535,17 +513,9 @@ async def _authorized_owner(api, client, update, pinned_chat: str, lang: str) ->
     return None
 
 
-async def _edit_panel(api, client, chat_id: int, message_id: int, text: str, keyboard: list[list[dict]],
-                      **mode) -> None:
-    if await client.edit_message_text_with_inline_keyboard(chat_id, message_id, text, keyboard, **mode):
-        return
-    api.log("warning", "Telegram panel edit failed; sending a fresh panel.")
-    await client.send_message_with_inline_keyboard(chat_id, text, keyboard, **mode)
-
-
-async def _edit_status_panel(api, client, chat_id: int, message_id: int, command_mode: str, lang: str) -> None:
+async def _edit_status_panel(api, command_mode: str, lang: str, replace_panel) -> None:
     header, keyboard = _build_menu_status(command_mode, lang, await _compile_status_text(api, lang))
-    await _edit_panel(api, client, chat_id, message_id, header, keyboard)
+    await replace_panel(header, keyboard)
 
 
 async def _validate_bot(api, client, command_mode: str, lang: str, generation: int | None = None) -> None:
@@ -619,7 +589,7 @@ async def _start_poller(api):
         raise
 
 
-async def _handle_poll_callback(api, client, update, pinned_chat, command_mode, lang, confirm):
+async def _handle_poll_callback(api, client, update, pinned_chat, command_mode, lang, confirm, *, panels, panic_ahead=None):
     """Handle an authorized inline panel press and return the language for this poll."""
     callback_query = update["callback_query"]
     cb_id = str(callback_query.get("id") or "")
@@ -637,32 +607,34 @@ async def _handle_poll_callback(api, client, update, pinned_chat, command_mode, 
         await client.answer_callback_query(cb_id, text=_LOCALIZED_TEXTS[lang]["not_authorized"])
         return lang
 
+    async def replace_panel(header, keyboard, **mode):
+        await panels.replace(api, client, cb_chat_id, cb_message_id, header, keyboard, **mode)
+
     # --- Dynamic Tab Navigation (Category 1) ---
     if cb_data.startswith("nav:"):
         target = cb_data.split(":", 1)[1]
+        if target == "mind":
+            telegram_mind.show(panels, api, client, cb_chat_id, cb_message_id, command_mode, lang, callback_id=cb_id)
+            return lang
         await client.answer_callback_query(cb_id)
         if target == "menu":
             header, keyboard = _build_menu_keyboard(command_mode, lang)
-            await _edit_panel(api, client, cb_chat_id, cb_message_id, header, keyboard)
+            await replace_panel(header, keyboard)
         elif target == "status":
             async with telegram_i18n.panel_draw(lang):
-                await _edit_status_panel(api, client, cb_chat_id, cb_message_id, command_mode, lang)
-        elif target == "mind":
-            bg_enabled = _is_bg_consciousness_active(api)
-            header, keyboard = _build_menu_mind(command_mode, lang, bg_enabled)
-            await _edit_panel(api, client, cb_chat_id, cb_message_id, header, keyboard)
+                await _edit_status_panel(api, command_mode, lang, replace_panel)
         elif target == "language":
             header, keyboard = _build_language_keyboard(lang)
-            await _edit_panel(api, client, cb_chat_id, cb_message_id, header, keyboard)
+            await replace_panel(header, keyboard)
         elif target == "tasks":
             async with telegram_i18n.panel_draw(lang):
                 header, keyboard = await asyncio.to_thread(  # the window's works (/api/state)
                     _build_menu_tasks, await _load_runtime_state(api), command_mode, lang
                 )
-                await _edit_panel(api, client, cb_chat_id, cb_message_id, header, keyboard, parse_mode="")
+                await replace_panel(header, keyboard, parse_mode="")
         elif target == "settings":
             header, keyboard = _build_menu_settings(api, command_mode, lang)
-            await _edit_panel(api, client, cb_chat_id, cb_message_id, header, keyboard)
+            await replace_panel(header, keyboard)
         return lang
 
     # --- Command Actions / Control (Category 2) ---
@@ -672,7 +644,7 @@ async def _handle_poll_callback(api, client, update, pinned_chat, command_mode, 
         if action == "update_status":
             async with telegram_i18n.panel_draw(lang):
                 await client.answer_callback_query(cb_id, text=_LOCALIZED_TEXTS[lang]["updating_status"])
-                await _edit_status_panel(api, client, cb_chat_id, cb_message_id, command_mode, lang)
+                await _edit_status_panel(api, command_mode, lang, replace_panel)
             return lang
 
         elif action == "toggle_silent":
@@ -690,49 +662,24 @@ async def _handle_poll_callback(api, client, update, pinned_chat, command_mode, 
             toast_key = "quiet_toggled_on" if new_value == "on" else "quiet_toggled_off"
             await client.answer_callback_query(cb_id, text=_LOCALIZED_TEXTS[lang][toast_key])
             header, keyboard = _build_menu_settings(api, command_mode, lang)
-            await _edit_panel(api, client, cb_chat_id, cb_message_id, header, keyboard)
+            await replace_panel(header, keyboard)
             return lang
 
-        elif action == "bg_thoughts":
-            # The retired thoughts button of a panel sent earlier: settle its spinner
-            # and show the current panel, reading nothing.
-            await client.answer_callback_query(cb_id)
-            bg_enabled = _is_bg_consciousness_active(api)
-            header, keyboard = _build_menu_mind(command_mode, lang, bg_enabled)
-            await _edit_panel(api, client, cb_chat_id, cb_message_id, header, keyboard)
-            return lang
+        elif action.partition(":")[0] in telegram_mind.ACTIONS:
+            async def inject_turn(command):
+                client.check_binding()
+                sender_label = f"Telegram ({_extract_sender_label(cb_sender, cb_chat_id)})"
+                await _inject(api, {
+                    "text": command, "chat_id": cb_chat_id, "user_id": int(cb_sender["id"]),
+                    "source": "telegram", "sender_label": sender_label,
+                    "transport": {"kind": "telegram", "conversation_id": str(cb_chat_id), "sender_label": sender_label},
+                    # The press is the owner's; the button composes the command.
+                    "ui_control": {"name": "telegram_mind_panel"},
+                })
 
-        elif action in ("bg_start", "bg_stop"):
-            if command_mode != _COMMAND_MODE_FULL:
-                await client.answer_callback_query(cb_id, text=_LOCALIZED_TEXTS[lang]["restricted_safe"])
-                return lang
-            await client.answer_callback_query(cb_id, text=_LOCALIZED_TEXTS[lang]["injecting_consciousness"])
-            translated = "/bg start" if action == "bg_start" else "/bg stop"
-            sender_name = _extract_sender_label(cb_sender, cb_chat_id)
-            sender_label = f"Telegram ({sender_name})"
-            await _inject(api, {
-                "text": translated,
-                "chat_id": cb_chat_id,
-                "user_id": int(cb_sender.get("id") or cb_chat_id or 1),
-                "source": "telegram",
-                "sender_label": sender_label,
-                "transport": {
-                    "kind": "telegram",
-                    "conversation_id": str(cb_chat_id),
-                    "sender_label": sender_label,
-                },
-                "image_base64": "",
-                "image_mime": "",
-                "image_caption": "",
-                # The press is the owner's; the command is this button's words, not theirs.
-                "ui_control": {"name": "telegram_mind_panel"},
-            })
-            confirm()  # the host took the command: it is not injected again
-            # Give it a tiny moment to commit setting then refresh mind panel
-            await asyncio.sleep(0.8)
-            bg_enabled = _is_bg_consciousness_active(api)
-            header, keyboard = _build_menu_mind(command_mode, lang, bg_enabled)
-            await _edit_panel(api, client, cb_chat_id, cb_message_id, header, keyboard)
+            await telegram_mind.handle(panels, api, client, action, callback_id=cb_id, chat_id=cb_chat_id,
+                                       message_id=cb_message_id, command_mode=command_mode, lang=lang,
+                                       inject_turn=inject_turn, confirm=confirm, panic_ahead=panic_ahead)
             return lang
 
     # --- Handle language selection buttons ---
@@ -748,7 +695,7 @@ async def _handle_poll_callback(api, client, update, pinned_chat, command_mode, 
             lang = new_lang
         # Smoothly return to menu panel in the language now in effect
         header, keyboard = _build_menu_keyboard(command_mode, lang)
-        await _edit_panel(api, client, cb_chat_id, cb_message_id, header, keyboard)
+        await replace_panel(header, keyboard)
         return lang
 
     # --- Quiz answers (#472): a tapped option reaches the host's
@@ -772,6 +719,14 @@ async def _handle_poll_callback(api, client, update, pinned_chat, command_mode, 
 
 
 async def _poller(api) -> None:
+    panels = telegram_mind.PanelSession()
+    try:
+        await _poll_bound(api, panels)
+    finally:
+        await panels.close()
+
+
+async def _poll_bound(api, panels) -> None:
     binding = binding_for(api)
 
     def accepted_token() -> str:
@@ -797,10 +752,13 @@ async def _poller(api) -> None:
         revalidating = False
         try:
             if not accepted_token():
+                await panels.close()
                 await _wait_for_bot_token(api, binding)
             saved = _saved_server(api)
             token_changed = not binding.current(generation)
             if saved != server or token_changed:
+                await panels.close()
+                saved, token_changed = _saved_server(api), not binding.current(generation)
                 # A Save reaches polling at the next cycle, as it reaches every send at once:
                 # getUpdates, the replies and the downloads made here follow it. A new server
                 # or token validates there again; a new server or another bot is polled from its
@@ -834,9 +792,11 @@ async def _poller(api) -> None:
                 local_settings, pinned_chat, max_updates, command_mode, lang = _poller_preferences(api)
             deferred, lang = await handle_poll_batch(
                 api, client, updates, cursor, binding, generation, pinned_chat, max_updates, command_mode, lang,
-                authorize=_authorized_owner, is_panic=_panic_update, on_message=_handle_owner_message,
-                on_callback=_handle_poll_callback, group_period=period,
+                authorize=_authorized_owner, is_panic=_panic_update, panic_is_current=_panic_is_current,
+                on_message=partial(_handle_owner_message, panels=panels),
+                on_callback=partial(_handle_poll_callback, panels=panels), group_period=period,
                 on_group=group_wiring.on_group(api, feed, client, period, cursor=cursor),
+                is_mind_switch=telegram_mind.is_switch_press,
             )
             await asyncio.sleep(_NOT_ACCEPTED_RETRY_SEC if deferred else 0.1)
         except (TelegramBindingChanged, TelegramTokenMissing):
@@ -871,7 +831,7 @@ async def _poller(api) -> None:
 
 
 async def _handle_owner_message(
-    api, client, update: Dict[str, Any], update_id: int, command_mode: str, lang: str, *, reply_target=None,
+    api, client, update: Dict[str, Any], update_id: int, command_mode: str, lang: str, *, reply_target=None, panels=None,
 ) -> None:
     """One authorized owner message: local /menu /language /help, command-mode
     translation, a reply to a quiz card (#472), then text/photo/file relay (#668).
@@ -919,9 +879,11 @@ async def _handle_owner_message(
         # This assumes aligned clocks: a host ahead rejects fresh commands until
         # Telegram reaches that second; a host behind may admit retained ones.
         # The boundary second is indistinguishable from fresh input; accept it.
-        if int(message.get("date") or 0) < int(_POLL_GENERATION_STARTED):
+        if not _panic_is_current(update):
             await client.send_message(chat_id, _LOCALIZED_TEXTS[lang]["panic_earlier"])
             return
+        if panels is not None:
+            panels.pending = None  # An old switch offer cannot outlive this owner's stop.
         try:
             sender_label = f"Telegram ({_extract_sender_label(sender, chat_id)})"
             await asyncio.wait_for(_inject(api, {**_owner_ingress_fields(api, client.bot_id, chat_id, message, update_id),

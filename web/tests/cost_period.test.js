@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import { COST_PERIODS, compactTokens, costPeriodPresentation, mountCostPeriod } from '../modules/cost_period.js';
+import { routePreferencesPresentation } from '../modules/costs.js';
+import { NodeStub, setup } from './dashboard_dom_fixture.js';
 
 // The period view as `GET /api/cost-breakdown?period=7d` answers it (ouroboros/gateway/cost_period.py).
 const VIEW = {
@@ -119,7 +121,7 @@ test('a write’s price in read tokens is promised only where one is known, and 
     }
 });
 
-test('a standard and a priority payment show only the standard tokens beside the shared dollars', async () => {
+test('a standard and a priority payment show only the standard tokens beside the shared dollars', async (t) => {
     const tiny = 0.00000025;
     const view = { available: true, models: [{
         model: 'vendor/mixed', calls: 2, cost: 1 + tiny, tokens: { cache_write: 100 }, tokens_shared: { cache_write: 10 },
@@ -132,13 +134,12 @@ test('a standard and a priority payment show only the standard tokens beside the
     assert.equal(write.cost, '<$0.0001 for 10 tokens · 1 not split');
     assert.equal(write.tokens, '100');
 
-    const cells = {};
-    const host = { querySelector: (selector) => (cells[selector] ??= {}), querySelectorAll: () => [], addEventListener() {} };
+    setup(t);
+    const host = new NodeStub();
     await mountCostPeriod(host, { load: async () => view }).reload();
-    const html = cells['.costs-period-models'].innerHTML;
-    assert.ok(html.includes('&lt;$0.0001 · &lt;1% · 10 tokens'));
-    assert.ok(cells['.costs-period-writes-host'].innerHTML.includes('&lt;$0.0001 for 10 tokens · 1 not split'));
-    const width = html.match(/data-cost-class="cache_write" style="--share:([^"]+)"/);
+    assert.ok(host.querySelector('.costs-period-models').textContent.includes('<$0.0001 · <1% · 10 tokens'));
+    assert.ok(host.querySelector('.costs-period-writes-host').textContent.includes('<$0.0001 for 10 tokens · 1 not split'));
+    const width = host.querySelector('.costs-period-bar').querySelector('[data-cost-class="cache_write"]').getAttribute('style').match(/^--share:(.+)$/);
     assert.ok(width && Number(width[1]) > 0 && Number(width[1]) < 0.005);
 });
 
@@ -172,31 +173,31 @@ test('token counts keep a glance\'s precision, and the periods are the three the
     assert.deepEqual(COST_PERIODS.map(([key]) => key), ['24h', '7d', '30d']);
 });
 
-test('the page leaving ends the period read out and drops its answer, and a read already out is kept when asked', async () => {
+test('the page leaving ends the period read out and drops its answer, and a read already out is kept when asked', async (t) => {
+    setup(t);
     const reads = [];
-    const cells = {};
-    const host = { innerHTML: '', querySelector: (selector) => (cells[selector] ??= { textContent: '', innerHTML: '' }), querySelectorAll: () => [],
-        addEventListener: () => {} };
+    const host = new NodeStub();
+    const said = (part) => host.querySelector(`.costs-period-${part}`).textContent;
     const card = mountCostPeriod(host, { load: (period, signal) => new Promise((resolve) => reads.push({ period, signal, resolve })) });
     assert.equal(card.leave(), false, 'nothing is out before the first read');
     const first = card.reload();
     card.reload({ ifIdle: true });
     assert.equal(reads.length, 1, 'a read out is kept when the caller asks for one only if none is');
-    assert.equal(cells['.costs-period-status'].textContent, 'Counting…');
+    assert.equal(said('status'), 'Counting…');
     assert.equal(card.leave(), true, 'the page leaves with a read out');
     assert.equal(reads[0].signal.aborted, true, 'its transport is released at once');
-    assert.equal(cells['.costs-period-status'].textContent, '', 'and the card does not say it is counting');
+    assert.equal(said('status'), '', 'and the card does not say it is counting');
     reads[0].resolve({ available: true, models: [{ model: 'late/model', calls: 1, cost: 1 }], cache_writes: [] });
     await first;
-    assert.equal(cells['.costs-period-models'].innerHTML, '', 'an answer that comes after leaving paints nothing');
+    assert.equal(said('models').trim(), '', 'an answer that comes after leaving paints nothing');
     assert.equal(card.leave(), false, 'nothing is out now');
     const second = card.reload({ ifIdle: true });
     assert.equal(reads.length, 2, 'an idle card reads when asked');
     reads[1].resolve({ available: true, models: [{ model: 'now/model', calls: 1, cost: 1 }], cache_writes: [] });
     await second;
-    assert.match(cells['.costs-period-models'].innerHTML, /now\/model/);
+    assert.match(said('models'), /now\/model/);
     assert.equal(card.leave(), false, 'an answered read is not cut short by leaving');
-    assert.equal(cells['.costs-period-models'].innerHTML.includes('now/model'), true, 'and its answer stays');
+    assert.match(said('models'), /now\/model/, 'and its answer stays');
 });
 
 test('a later period choice abandons the read it replaces', async () => {
@@ -218,4 +219,131 @@ test('a recorded cost of nothing is said, never called unsplit', () => {
     assert.match(local.notes.at(-1), /^The bar is by tokens: the recorded cost is \$0\.00\.$/);
     assert.deepEqual(local.parts.filter((part) => part.share > 0).map((part) => [part.key, Math.round(part.share * 100)]),
         [['output', 23], ['unclassified', 77]]);  // 30 input tokens in no class beside 9 output, not 100% output
+});
+
+test('multi-upstream rows render collapsed disclosure preserving open state across Refresh, plus uncached_input with moved_upstream', async (t) => {
+    const multiView = {
+        available: true,
+        models: [
+            {
+                model: 'z-ai/glm-5.3', calls: 10, cost: 4.5, open_rows: 0, unpriced_rows: 0, unshared_cost: 0,
+                tokens: { cache_write: 0, cache_read: 4_000_000, output: 50_000, uncached_input: 2_000_000 },
+                by_class: null,
+                by_upstream: [
+                    { provider: 'Baidu', calls: 4, cost: 3.6, prompt_tokens: 2_000_000, cached_tokens: 0, completion_tokens: 20_000, effective_usd_per_m: 1.8, cache_hit_rate: 0 },
+                    { provider: 'Wafer', calls: 6, cost: 0.9, prompt_tokens: 4_000_000, cached_tokens: 3_400_000, completion_tokens: 30_000, effective_usd_per_m: 0.22, cache_hit_rate: 0.85 },
+                ],
+            },
+            {
+                model: 'openai/gpt-5', calls: 3, cost: 1.0, open_rows: 0, unpriced_rows: 0, unshared_cost: 0,
+                tokens: { cache_write: 0, cache_read: 0, output: 100, uncached_input: 1000 },
+                by_class: null,
+                by_upstream: [{ provider: 'OpenAI', calls: 3, cost: 1.0, prompt_tokens: 1000, cached_tokens: 0, completion_tokens: 100, effective_usd_per_m: 0.9, cache_hit_rate: 0 }],
+            },
+        ],
+        cache_writes: [],
+        uncached_input: [
+            { class: 'moved_upstream', detail: 'Wafer -> Baidu', calls: 4, uncached_tokens: 1_800_000 },
+            { class: 'tools_changed', detail: '', calls: 2, uncached_tokens: 200_000 },
+        ],
+    };
+    const shown = costPeriodPresentation(multiView);
+    assert.equal(shown.models[0].upstreams.length, 2);
+    assert.equal(shown.models[0].upstreams[0].perM, '$1.80/M');
+    assert.equal(shown.models[0].upstreams[0].cacheHit, '0%');
+    assert.equal(shown.models[0].upstreams[1].perM, '$0.22/M');
+    assert.equal(shown.models[0].upstreams[1].cacheHit, '85%');
+    assert.equal(shown.models[1].upstreams.length, 0);  // single-upstream stays omitted
+    assert.deepEqual(shown.uncached.map((r) => [r.label, r.calls, r.tokens]), [
+        ['Another provider served it (Wafer -> Baidu)', '4', '1.8M'],
+        ['The tool list changed', '2', '200k'],
+    ]);
+
+    setup(t);
+    const host = new NodeStub();
+    let view = multiView;
+    const card = mountCostPeriod(host, { load: async () => view });
+    await card.reload();
+    const fold = (name) => host.querySelector(`details[data-cost-upstreams="${name}"]`);
+    const glm = fold('z-ai/glm-5.3');
+    assert.deepEqual([glm.hidden, Boolean(glm.open), glm.querySelector('summary').textContent], [false, false, 'By provider (2)']);
+    assert.deepEqual(glm.querySelector('tbody').children.map((tr) => tr.children.map((td) => td.textContent)),
+        shown.models[0].upstreams.map((row) => [row.provider, row.calls, row.cost, row.perM, row.cacheHit]));
+    assert.equal(fold('openai/gpt-5').hidden, true, 'a single provider is no fold');
+    assert.ok(!host.querySelector('.costs-period-models').textContent.includes('By provider (1)'));
+    const below = host.querySelector('.costs-period-writes-host').textContent;
+    assert.ok(below.includes('Uncached input by what preceded it'));
+    assert.ok(below.includes('Another provider served it (Wafer -> Baidu)'));
+
+    // The owner opens the fold (DESIGN §10): Refresh keeps that very node open; a period without the model drops its row,
+    // and the row drawn when the model comes back opens as the owner left it.
+    glm.open = true;
+    host.dispatchEvent({ type: 'toggle', target: glm });
+    await card.reload();
+    assert.deepEqual([fold('z-ai/glm-5.3') === glm, glm.open], [true, true]);
+    view = { available: true, models: [], cache_writes: [] };
+    await card.reload();
+    assert.equal(fold('z-ai/glm-5.3'), null);
+    view = multiView;
+    await card.reload();
+    assert.deepEqual([fold('z-ai/glm-5.3') === glm, fold('z-ai/glm-5.3').open], [false, true]);
+});
+
+test('routePreferencesPresentation stays empty when no preferences exist and formats saved entries cleanly', () => {
+    assert.deepEqual(routePreferencesPresentation([]), []);
+    assert.deepEqual(routePreferencesPresentation(null), []);
+    const rows = routePreferencesPresentation([
+        { route: 'openrouter::z-ai/glm-5.3', options: { ignore: ['baidu'], allow_fallbacks: true }, by: 'mind', why: 'Avoid 0% cache', updated_at: '2026-12-05T20:00:00Z' },
+        { route: 'openrouter::qwen/qwen3', options: { only: ['wafer/us'] }, by: 'owner_words', updated_at: '2026-12-05T21:00:00Z' },
+    ]);
+    assert.equal(rows.length, 2);
+    assert.equal(rows[0].route, 'openrouter::z-ai/glm-5.3');
+    assert.equal(rows[0].summary, 'ignore: baidu · allow_fallbacks: true');
+    assert.equal(rows[0].meta, 'Saved by Ouroboros · Avoid 0% cache · 2026-12-05');
+    assert.equal(rows[1].meta, 'From your instruction · 2026-12-05');
+});
+
+test('an equal period answer keeps every node; a changed one writes only its own cells and a row that moved is the same row', async (t) => {
+    setup(t);
+    const host = new NodeStub();
+    let view = structuredClone(VIEW);
+    const card = mountCostPeriod(host, { load: async () => view });
+    await card.reload();
+    const writes = () => host.querySelector('.costs-period-writes').querySelector('tbody').children;
+    const models = () => host.querySelector('.costs-period-models').children;
+    const [table, drawnWrites, drawnModels] = [host.querySelector('.costs-period-writes'), [...writes()], [...models()]];
+    assert.ok(drawnWrites.length >= 2 && drawnModels.length >= 2);
+    const steps = [];
+    for (const cell of [...drawnWrites, ...drawnModels].flatMap((row) => row.children)) {
+        const own = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(cell), 'textContent');
+        Object.defineProperty(cell, 'textContent', { configurable: true, get: () => own.get.call(cell),
+            set: (value) => { steps.push(value); own.set.call(cell, value); } });
+    }
+    view = structuredClone(VIEW);
+    await card.reload();
+    assert.deepEqual([host.querySelector('.costs-period-writes') === table, [...writes()], [...models()], steps],
+        [true, drawnWrites, drawnModels, []]);
+    view = structuredClone(VIEW);
+    view.cache_writes[1].calls += 1;
+    view.cache_writes.reverse();
+    await card.reload();
+    assert.deepEqual([...writes()].reverse(), drawnWrites, 'each write keeps its own row under its new order');
+    assert.equal(steps.length, 1, 'and only the count that changed is written');
+    view = { ...structuredClone(VIEW), cache_writes: [] };
+    await card.reload();
+    assert.equal(host.querySelector('.costs-period-writes-host').children.length, 0, 'no write leaves no heading');
+});
+
+test('past twenty models one kept button shows the rest and fewer again', async (t) => {
+    setup(t);
+    const host = new NodeStub();
+    const models = Array.from({ length: 21 }, (_, at) => ({ model: `m/${at}`, calls: 1, cost: 21 - at }));
+    const card = mountCostPeriod(host, { load: async () => ({ available: true, models, cache_writes: [] }) });
+    await card.reload();
+    const list = host.querySelector('.costs-period-models');
+    const more = host.querySelector('[data-cost-period-more]');
+    assert.deepEqual([list.querySelectorAll('.costs-period-model').length, more.textContent], [20, 'Show all (1 more)']);
+    await host.fire('click', { target: more });
+    assert.deepEqual([list.querySelectorAll('.costs-period-model').length, host.querySelector('[data-cost-period-more]') === more, more.textContent],
+        [21, true, 'Show fewer']);
 });

@@ -12,7 +12,7 @@ import pytest
 from ouroboros import loop, model_wait, usage_accounting as ua
 from ouroboros.context_budget import HOST_CONTEXT_KIND_KEY
 from ouroboros.llm_attempt import _attempt_request, _candidate_before_dispatch
-from ouroboros.llm_claudexor import cache_key_for_model
+from ouroboros.llm_claudexor import ClaudexorModelNotDispatched, cache_key_for_model
 from ouroboros.loop_model_call import _reprepare_waiting_main
 from ouroboros.model_slots import MODEL_ACCOUNTS_KEY
 from ouroboros.send_clock import CLOCK_NOTE_PREFIX
@@ -99,6 +99,38 @@ def test_quota_auto_wait_rejoins_same_round_then_repairs_changed_account(main_ca
     assert [event["state"] for event in waits] == ["waiting", "waiting", "resolved"]
     assert waits[-1]["resolution"] == "resource_available"
     assert [row["state"] for row in ledger(ctx.drive_root)].count("settled") == 1
+
+
+def linked_rows(ctx, tool_ctx=None):
+    """Two invented rows of a linked conversation (``held_note_relay``) appended to ``ctx``'s acting list, their
+    record on the work's context (``tool_ctx``, else the round's own): one an accepted request carried (KEPT_WORDS),
+    one staged since (PENDING_WORDS), whose links this work cannot read now (no note of it links that conversation).
+    Returns the pending row."""
+    from ouroboros.context_budget import HOST_TEXT_SHA_KEY, bound_host_row
+    from ouroboros.held_note_sources import SOURCE_HEADER, SOURCE_ROWS_KIND, linked_by, source_header
+
+    link = linked_by({"name": "conversation:chat/T/C", "links": [("team-page", "room:1", 3)]})
+    kept, pending = (bound_host_row(SOURCE_ROWS_KIND, f"{SOURCE_HEADER}\n{source_header(7, seq, seq, link)}\n{words}")
+                     for seq, words in ((4, "KEPT_WORDS: carried by an accepted request."), (5, "PENDING_WORDS: staged since.")))
+    ctx.messages.extend([kept, pending])
+    (tool_ctx or ctx.tools._ctx)._held_note_relay = {"shown": ["conversation:chat/T/C"],
+                                                     "rows": {kept[HOST_TEXT_SHA_KEY]: {"credited": True}}}
+    return pending
+
+
+def test_the_send_after_a_quota_wait_holds_only_the_linked_rows_heard_after_it(main_call, monkeypatch):
+    """The send after an in-call wait carries the linked row an accepted request carried and not the pending one
+    whose links cannot be read now (``linked_rows``); the send before the wait held both."""
+    ctx, gateway, _controller, _events, _decide, _observations = main_call
+    saved_settings(monkeypatch, ctx.drive_root, OUROBOROS_MODEL_FALLBACKS="")  # no configured route: the wait is in place
+    pending = linked_rows(ctx)
+    gateway.results = [_failed("subscription_window_exhausted"), result()]
+    gateway.dispatch = ["not_started", "response_received"]
+    answer, _cost, _mode = _dispatch(ctx)
+    assert answer and len(gateway.uploads) == 2
+    before, after = (json.dumps(upload[0]["messages"], ensure_ascii=False) for upload in gateway.uploads)
+    assert "KEPT_WORDS" in before and "PENDING_WORDS" in before
+    assert "KEPT_WORDS" in after and "PENDING_WORDS" not in after and pending not in ctx.messages
 
 
 @pytest.mark.parametrize("image_mode", ["off", "caption"])
@@ -396,9 +428,66 @@ def test_native_repair_without_main_callback_refuses_stale_physical_fit(setup):
         measurement_basis="cold_estimate", round_id="round-one", target_total_tokens=None,
         capacity_total_tokens=900_000, context_target_miss=False, automatic_pass_used=False)
     with ua.bind_physical_attempt_context(physical):
-        with pytest.raises(model_wait.ModelWaitInterrupted, match="model_wait_reprepare_required"):
+        with pytest.raises(ClaudexorModelNotDispatched) as raised:
             client.chat([result()["message"]], MODEL, model_role="main")
+    assert raised.value.code == "invalid_continuation" and raised.value.operation_id == "op-0"
     assert len(gateway.accepted_operations) == 1
+
+
+@pytest.mark.parametrize("dispatch", ["response_received", "not_started", "unknown"])
+def test_reading_child_finishes_at_round_limit_without_redialing_an_unprepared_send(main_call, monkeypatch, tmp_path, dispatch):
+    """Wrap-up binds a physical fit, outside the ordinary round's reprepare scope."""
+    from ouroboros.tools.registry import ToolRegistry
+    from tests.test_main_authored_context import call
+
+    ctx, gateway, controller, events, _, _ = main_call
+    monkeypatch.setenv("OUROBOROS_MAX_ROUNDS", "1")
+    monkeypatch.setenv("OUROBOROS_TASK_REVIEW_MODE", "off")
+    monkeypatch.setenv("MCP_ENABLED", "false")
+    repo = tmp_path / "reader"
+    repo.mkdir()
+    (repo / "source.txt").write_text("A complete synthetic observation.\n", encoding="utf-8")
+    registry = ToolRegistry(repo_dir=repo, drive_root=ctx.drive_root)
+    registry._ctx.context_fit_plan = replace(ctx.context_fit_plan, model_role="subagent:reader")
+    registry._ctx.task_model_override = MODEL
+    registry._ctx.exact_model_route = True
+    registry._ctx._configured_subagent_route_kind = "api_model"
+    controller.tool_context = registry._ctx
+    # Observe the real controller's refusal, without changing the role binding.
+    reprepare, refusals = controller.reprepare, []
+
+    def observe_reprepare(role, values):
+        try:
+            return reprepare(role, values)
+        except model_wait.ModelWaitInterrupted as error:
+            refusals.append((role, error.control_reason, ua.current_physical_attempt_context() is not None))
+            raise
+
+    monkeypatch.setattr(controller, "reprepare", observe_reprepare)
+    first = {**result(), "message": call("read_file", {"path": "source.txt"}, "read")}
+    last = ({**result(), "message": {"role": "assistant", "content": "The observation was read."}}
+            if dispatch == "response_received" else _failed("auth_changed"))
+    gateway.results, gateway.dispatch = [first, last], ["response_received", dispatch]
+
+    answer, usage, trace = loop.run_llm_loop(
+        messages=list(ctx.context_fit_plan.messages_for("max")), tools=registry,
+        llm=ctx.llm, drive_logs=ctx.drive_logs, drive_root=ctx.drive_root,
+        incoming_messages=queue.Queue(), emit_progress=lambda *_a, **_k: None,
+        event_queue=events, task_id="task-one")
+
+    assert len(gateway.uploads) == len(gateway.creates) == 2
+    [read] = [m for m in gateway.uploads[-1][0]["messages"] if m.get("tool_call_id") == "read"]
+    assert "A complete synthetic observation." in read["content"]
+    assert refusals == ([("subagent:reader", "model_wait_reprepare_required", True)] if dispatch == "not_started" else [])
+    assert usage["reason_code"] == "round_limit"
+    assert trace["forced_finalization"]["reason_code"] == "round_limit"
+    if dispatch == "response_received":
+        assert answer == "The observation was read."
+        assert ledger(ctx.drive_root)[-1]["state"] == "settled"
+    else:
+        assert "MAX_ROUNDS (1)" in answer
+        assert usage["_last_llm_error_kind"] == ("bad_request" if dispatch == "not_started" else "provider_outcome_unknown")
+        assert ledger(ctx.drive_root)[-1]["state"] == ("released" if dispatch == "not_started" else "unresolved")
 
 
 def test_unknown_main_outcome_never_retries_or_waits_for_quota(main_call):
@@ -647,8 +736,8 @@ def test_live_owner_wait_reprojects_affinity(main_call, monkeypatch, destination
 
     reprepare = loop_model_call._reprepare_waiting_main
 
-    def observed_reprepare(call, values, *carried):
-        answer = reprepare(call, values, *carried)
+    def observed_reprepare(call, values, *carried, **options):  # the seam passes ``hint=`` by keyword
+        answer = reprepare(call, values, *carried, **options)
         prepared.append(
             {
                 "model": answer.kwargs["model"],

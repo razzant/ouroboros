@@ -247,12 +247,57 @@ def model_identity_delta(requested: str, applied: str) -> Dict[str, Any]:
                     "not compared. A disclosure, not a failure."}
 
 
+def session_model_delta(requested: str, attempt: Dict[str, Any] | None, *,
+                        exact: bool = False) -> Dict[str, Any] | None:
+    """The one model identity record of a delegated session (a review seat's, a delegate run's): the request
+    against this run's final ``attempt`` (``final_attempt_facts``). A native request compares the observed model,
+    normalized unless ``exact`` (the delegate run's literal reading). A ``family/<key>`` selector is never compared
+    with an observation: the engine chose a member, so the member it recorded sending
+    (``claudexor_identity.submitted_model_argument``) is compared with the observed model or, where the engine
+    validated it for this attempt, that label's catalog id, and only for an attempt whose own ``requested_model`` is
+    the selector (a fallback names its own). The selector, the member and the raw observed label stay three separate
+    facts; an unrecorded member or request stays unknown, never assumed."""
+    from ouroboros.provider_models import normalize_model_identity
+    from ouroboros.route_spec import is_model_family_selector
+
+    attempt = attempt if isinstance(attempt, dict) else {}
+    applied = str(attempt.get("model") or "")
+    same = (lambda a, b: a == b) if exact else (lambda a, b: normalize_model_identity(a) == normalize_model_identity(b))
+    if not is_model_family_selector(requested):
+        return model_identity_delta(requested, applied) if requested and applied and not same(requested, applied) else None
+    if not applied:
+        return None
+    asked = attempt.get("requested_model")
+    if asked != requested:  # a fallback asked for another model; its agreement proves nothing about the family
+        return {"kind": "capability_delta", "requested": f"model {requested}", "effective": f"model {applied}",
+                **({"attempt_requested": f"model {asked}", "reason": "family_request_differs",
+                    "note": "The final attempt asked for another model, not this family; its model is not credited "
+                            "to the family. A disclosure, not a failure."} if isinstance(asked, str) and asked else
+                   {"reason": "family_request_not_recorded",
+                    "note": "The final attempt did not record what it asked for, so whether it ran this family was "
+                            "not checked. A disclosure, not a failure."})}
+    member = str(attempt.get("submitted_model") or "")
+    if not member:
+        return {"kind": "capability_delta", "requested": f"model {requested}", "effective": f"model {applied}",
+                "reason": "family_member_not_recorded",
+                "note": "The engine did not record which listed member of the family it sent, so whether this model "
+                        "is one of them was not checked. A disclosure, not a failure."}
+    match = attempt.get("observed_model_catalog_match")
+    observed = str(match.get("id") or "") if isinstance(match, dict) else ""
+    if same(member, observed or applied):
+        return None
+    return {"kind": "capability_delta", "requested": f"model {requested}", "submitted": f"model {member}",
+            "effective": f"model {applied}", "reason": "family_member_differs",
+            "note": "The engine recorded sending this member of the family and the session named a different model; "
+                    "why (an alias, a substitution) was not established. A disclosure, not a failure."}
+
+
 def session_attempt_id(session_id: str) -> str:
     """The existing one-shot ledger identity, also used by coverage readers."""
     return "session-" + hashlib.sha256(str(session_id or "").strip().encode("utf-8")).hexdigest()[:24]
 
 
-def cost_snapshot(root, *, task_id="", root_task_id="", custody_root=None, allow_stale=False):
+def cost_snapshot(root, *, task_id="", root_task_id="", custody_root=None, allow_stale=False, review_wave_id=""):
     """Observe custody BEFORE money, over addressed indexes; never replay history.
 
     Canonical custody and an explicitly bound execution store may differ. A
@@ -271,6 +316,7 @@ def cost_snapshot(root, *, task_id="", root_task_id="", custody_root=None, allow
     for address in sorted(roots):
         try:
             view = task_snapshot(address, task_id, root_task_id=root_task_id,
+                                 **({"review_wave_id": review_wave_id} if review_wave_id else {}),
                                  wait_sec=max(0.0, deadline - time.monotonic()) if deadline is not None else store.STORE_WAIT_SEC)
             for rid, entry in view["runs"].items():
                 if rid in snapshot["runs"] and vars(entry) != vars(snapshot["runs"][rid]):
@@ -286,7 +332,7 @@ def cost_snapshot(root, *, task_id="", root_task_id="", custody_root=None, allow
     return snapshot
 
 
-def cost_coverage(snapshot, txn, root) -> dict:
+def cost_coverage(snapshot, txn, root, *, review_wave=None) -> dict:
     """Join fresh ledger receipts and amounts in the SAME ledger transaction.
 
     Counts/dollars stay ledger-owned. Even SETTLED/LEDGER_RECORDED is only a
@@ -313,7 +359,8 @@ def cost_coverage(snapshot, txn, root) -> dict:
         matching = (receipt is not None and receipt.get("kind") == "subscription_session" and receipt.get("state") == "settled"
                     and receipt.get("task_id") == entry.task_id
                     and receipt.get("root_task_id") == (entry.root_task_id or entry.task_id)
-                    and ledger_roots[address] == root)
+                    and ledger_roots[address] == root
+                    and (review_wave is None or (receipt.get("review_skill"), receipt.get("review_wave_id")) == review_wave))
         if not matching:
             missing.add(rid)
     return {**snapshot, "unrecorded": missing,

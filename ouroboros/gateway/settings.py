@@ -586,19 +586,24 @@ def _review_pool_costs(items: list) -> Dict[str, Dict[str, Any]]:
     (``review_price_reader``: the median of its recent reviews on its model, with their count and
     range), the number ``## Review`` shows for its seat; a row without history stays unknown."""
     from ouroboros.provider_models import provider_for_model, review_model_uses_local
-    from ouroboros.review_price import review_price_reader
+    from ouroboros.review_price import SKILL_USAGE_CATEGORY, review_price_reader
 
     costs, price_of = {}, review_price_reader(DATA_DIR, publish=False)
     for item in items:
         row_id, route = str(item.get("subagent_id") or ""), item.get("route") or {}
         target = str(route.get("target_id") or "")
         seat = route.get("kind") == "agent_session" or provider_for_model(target) == "claudexor"
-        if target and not seat and review_model_uses_local(target):
+        if seat or not target:
+            costs[row_id] = {"usd_per_review": None, "basis": "subscription_seat" if seat else "unknown"}
+            continue
+        if review_model_uses_local(target):
             costs[row_id] = {"usd_per_review": 0.0, "basis": "local_route"}
             continue
-        price = None if seat or not target else price_of(row_id, target)
-        costs[row_id] = ({"usd_per_review": None, "basis": "subscription_seat" if seat else "unknown"}
-                         if price is None else price.as_cost())
+        price, skill_price = price_of(row_id, target), price_of(row_id, target, SKILL_USAGE_CATEGORY)
+        unknown = {"usd_per_review": None, "basis": "unknown"}
+        costs[row_id] = price.as_cost() if price else unknown.copy()
+        if price or skill_price:
+            costs[row_id]["skill_review"] = skill_price.as_cost() if skill_price else unknown
     return costs
 
 
@@ -948,7 +953,12 @@ async def api_settings_get(request: Request) -> JSONResponse:
         ),
         "automatic": automatic_catalog(document),
     }
-    meta["connections"] = connection_revisions(connections_meta(settings, document), document)  # each with its revision
+    from ouroboros.route_health import attach_connection_refusals
+
+    meta["connections"] = attach_connection_refusals(
+        connection_revisions(connections_meta(settings, document), document),
+        os.environ.get("OUROBOROS_DATA_DIR") or DATA_DIR,
+    )  # each with its revision and active refusal episode if any
     meta["main_connection_choice"] = main_connection_choice(settings, document)  # Main waits for the owner's pick
     try:  # what the limits cannot count, said under them on Dashboard › Costs
         from ouroboros.pricing import spend_coverage
@@ -1049,11 +1059,8 @@ def _apply_settings_save_side_effects(
     from supervisor.git_ops_remotes import follow_settings_save
     side_effect_warnings.extend(follow_settings_save(current, old_effective_settings, all_changed))
 
-    try:
-        from supervisor.state import refresh_budget_from_settings
-        refresh_budget_from_settings(current)
-    except Exception:
-        pass
+    # TOTAL_BUDGET needs no refresh: every process reads the saved document through
+    # ``resolve_total_budget_usd`` (re-parsed when its stat stamp moves), and no copy is held.
     try:
         from supervisor.queue import refresh_timeouts_from_settings
         refresh_timeouts_from_settings(current)

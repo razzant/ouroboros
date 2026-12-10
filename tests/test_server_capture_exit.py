@@ -18,6 +18,7 @@ from ouroboros import review_checking as rc
 from ouroboros.gateway.history_reader import HistoryReader, PURPOSE as HISTORY_READER_PURPOSE
 from ouroboros.process_containment import ProcessContainer
 from ouroboros.test_environment import isolated_environment, retain_tree
+from tests._shared import suite_python
 from tests._usage_store_testing import ledger_rows
 from tests.test_recovered_capture import ANSWER, EVIDENCE, Engine, prepared
 
@@ -88,7 +89,7 @@ def running(scratch, generation, entrypoint="script", ingress="pipe", broken_str
     try:
         with (gates / "console.log").open("wb") as log:
             proc = container.spawn(
-                [sys.executable, "-u", str(REPO / "tests" / "_server_capture_exit.py"),
+                [suite_python(), "-u", str(REPO / "tests" / "_server_capture_exit.py"),
                  str(scratch), generation, entrypoint], cwd=REPO, env=env,
                 stdin=subprocess.PIPE, stdout=log, stderr=subprocess.STDOUT,
             )
@@ -447,7 +448,7 @@ def test_executable_does_not_turn_early_failures_into_success(tmp_path, entrypoi
     container = ProcessContainer(lifeline=True, overload=True)
     proc = None
     try:
-        proc = container.spawn([sys.executable, "-c", script, entrypoint, *args], cwd=REPO, env=env,
+        proc = container.spawn([suite_python(), "-c", script, entrypoint, *args], cwd=REPO, env=env,
                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         output, _ = proc.communicate(timeout=20)
         assert proc.returncode == code, output.decode(errors="replace")

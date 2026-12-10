@@ -37,7 +37,7 @@ from ouroboros.transport_custody import (  # noqa: F401 -- shared with the catal
 from ouroboros.request_wire_contract import physical_candidate_bytes as _canonical_candidate_bytes
 from ouroboros.request_wire_recovery import prepare_wire_payload_for_send
 from ouroboros.transport_custody import (  # noqa: F401 -- consumers import these two scopes through this module
-    ProcessingNotStarted, ProviderNotDispatched, is_loopback_base_url,
+    ProcessingNotStarted, ProviderNotDispatched, YieldedToOwnerTurn, attempt_end_known, is_loopback_base_url,
     is_processing_refusal, physical_attempt_tracker, single_physical_send,
     single_physical_send_active, track_physical_attempts)
 from ouroboros.tool_result_record import TOOL_RESULT_RECORD_KEY
@@ -45,6 +45,7 @@ from ouroboros.transcript_prefix import sent_tools
 from ouroboros.review_history_view import REVIEW_HISTORY_MESSAGE_KEY, REVIEW_CONTEXT_INDEX_KEY
 from ouroboros.usage_accounting import (
     AttemptRequest,
+    PhysicalAttemptCapture,
     PhysicalAttemptPreconditionFailed,
     PhysicalAttemptPreparationFailed,
     adopt_physical_attempt_capture,
@@ -191,7 +192,8 @@ class ConnectionUnavailable(ProviderPolicyRefusal):
     """The route names an API connection that cannot serve it: ``missing`` (no such row,
     or one without its endpoint; one without its key: ``credential_refusal.CredentialMissing``),
     ``disabled``, ``kind_mismatch`` (the name belongs to another kind), ``invalid`` (a malformed
-    spelling) or ``invalid_api_surface`` (an OpenAI API choice outside its closed set). Raised
+    spelling), ``invalid_api_surface`` (an OpenAI API choice outside its closed set) or
+    ``not_a_qwencloud_endpoint`` (a QwenCloud key saved at another address, ``ouroboros.qwencloud``). Raised
     while the target is resolved, so nothing is dispatched ($0); never re-sent on another
     connection's key (``provider_connections.connection_values``)."""
 
@@ -376,6 +378,8 @@ def _applied_payload_cache_ttl(payload: Dict[str, Any]) -> Optional[str]:
 # local projection's insertion fact, each block's range in a system message sent as one string, and the sent blocks that
 # hold each one where the send cut or moved some. Every reader of the sent copy locates a block by these alone.
 _SEALED_LAYOUT = {"notice": "local_notice", "system_spans": "system_spans", "system_parts": "system_parts"}
+# A serving choice this send's routing set aside, and why (``openrouter_routing.compose_openrouter_routing_for_dispatch``).
+_ROUTE_DROP = ("_dropped_layer", "_drop_code", "_drop_message", "_dropped_keys")
 
 
 def _sent_start(payload: Dict[str, Any], parts: Any) -> Dict[str, Any]:
@@ -532,12 +536,30 @@ def _exact_local_measurement(target: Dict[str, Any], payload: Dict[str, Any]) ->
 
 
 def refused_candidate_facts(request: AttemptRequest, **measurement: Any) -> Dict[str, Any]:
-    """The same immutable comparison facts for local counts and Main predictions."""
+    """The same immutable comparison facts for local counts and Main predictions. An exact count keeps the instance
+    that made it (``counting_instance``: ``llm_local``'s ``local-instance:<pid>``, set only where that pid is the one
+    its window was confirmed on), a dispatch witness the physical context's record leaves out (``retry_smaller``).
+    Such a count of a text request of a Main view on the built-in lane also keeps that request's estimate
+    (``counted_input_estimate_tokens``), the pair the current recovery pass measures at
+    (``context_anchor.refused_request_density``)."""
+    from ouroboros.vision_routing import candidate_images
+
+    instance = getattr(request.physical_context, "dispatch_account", "") if "input_tokens" in measurement else ""
+    counted_estimate = (
+        request.prompt_tokens_bounded_estimate
+        if (instance.startswith("local-instance:")
+            and request.provider == "local"
+            and getattr(request.physical_context, "view_kind", "") in ("owner_turn", "focus", "child", "nanny")
+            and candidate_images(request) == frozenset())
+        else 0
+    )
     return {
         **{key: getattr(request, key) for key in (
             "model", "provider", "max_completion_tokens", "candidate_measurement_kind", "candidate_raw_sha256",
             "candidate_raw_size_bytes", "candidate_context_sha256", "candidate_context_size_bytes")},
         "physical_context": asdict(request.physical_context) if request.physical_context else None,
+        **({"counting_instance": instance} if instance else {}),
+        **({"counted_input_estimate_tokens": counted_estimate} if counted_estimate else {}),
         **measurement,
     }
 
@@ -559,8 +581,10 @@ def main_context_response_reserve(request: AttemptRequest) -> int:
     return reserve
 
 
-def main_context_fit_refusal(request: AttemptRequest) -> Optional[Dict[str, Any]]:
-    """Final-candidate W/R/P for Main admission; exact local input outranks density."""
+def main_context_fit_refusal(request: AttemptRequest, *, start_room: Optional[int] = None) -> Optional[Dict[str, Any]]:
+    """Final-candidate W/R/P for Main admission; exact local input outranks density. ``start_room``: the work's room a
+    start keeps (a Max I asked back, ``loop_routes.max_unfit``), beside the whole reply reserve instead of the line a
+    running request goes out at."""
     from ouroboros.context_fit import reclaim_low_water_margin
 
     physical = request.physical_context
@@ -576,8 +600,8 @@ def main_context_fit_refusal(request: AttemptRequest) -> Optional[Dict[str, Any]
     if not exact and physical.view_kind == "helper":
         size = max(size, request.prompt_tokens_bounded_estimate)  # same raw floor as the reply policy
     record = getattr(physical, "window_record", None) if not request.context_window_tokens_exact else None
-    room = record.input_room(reserve, under_way=True) if record is not None else None
-    free = (window - reserve if room is None else room) - size
+    room = record.input_room(reserve, under_way=start_room is None) if record is not None else None
+    free = (window - reserve if room is None else room) - size - int(start_room or 0)
     if free >= 0:
         return None  # only physical W gates; the owner target never vetoes a send
     boundary = getattr(physical, "window_boundary_tokens", None) or window
@@ -610,6 +634,24 @@ def _provider_receipt_binding(target: Dict[str, Any]) -> dict | None:
     surface = "messages" if provider == "anthropic" else ("responses" if responses_route(target) else "chat.completions")
     return {"endpoint": target["base_url"].rstrip("/"), "api_surface": surface,
             "credential_sha256": hashlib.sha256(key.encode("utf-8")).hexdigest()}
+
+
+def recipient_scope(target: Dict[str, Any]) -> str:
+    """The opaque binding of the physical target a request resolved (``context_window.bound_target_scope``, as its
+    window observations are scoped), "" where nothing binds it: no credential and no keyless route. The local runtime
+    is keyless, as its route is, and bound by the endpoint it dispatches to (``local_dispatch_base_url``) and the server
+    instance its window evidence already confirmed, if any: read, never asked over the network. A recipient a Max I ask
+    back compares (``compact_context.bound_for``)."""
+    from ouroboros.context_window import bound_target_scope
+
+    try:
+        local = {"keyless": True, "base_url": target.get("local_dispatch_base_url") or target.get("base_url", "")
+                 } if target["provider"] == "local" else {}
+        instance = str(target.get("window_instance_id") or "") if local and target.get("context_window_confirmed") else ""
+        model = target.get("requested_model") or target.get("resolved_model") or target.get("usage_model") or ""
+        return bound_target_scope({**target, **local}, f"{model}@{instance}" if instance else str(model))
+    except Exception:  # an unreadable target binds nothing; the send itself is unchanged
+        return ""
 
 
 def _attempt_request(
@@ -649,29 +691,53 @@ def _attempt_request(
     context = _canonical_candidate_bytes({
         key: payload[key] for key in CANDIDATE_CONTEXT_KEYS if key in payload
     })
-    from ouroboros.send_clock import alternating_form, alternating_layout, record_candidate, split_clock_note
+    from ouroboros.send_clock import alternating_form, alternating_layout, joined_tail_layout, record_candidate, split_clock_note
     from ouroboros.vision_routing import note_candidate_images, payload_image_digests
 
     # The same bytes carry the Main clock line; its clock-free twin identifies
     # the candidate across two samples (the forced-final admission predicate),
     # exactly, beside the other turn order a local server may be sent (``local_role_order``).
-    clock_note, clock_free = split_clock_note(payload, alternating=alternating_layout(target))
+    clock_note, clock_free = split_clock_note(payload, alternating=alternating_layout(target),
+                                              joined=joined_tail_layout(target))
     alternate = alternating_form(clock_free, target) if image_context is None else clock_free
     raw_sha256, layout = hashlib.sha256(raw).hexdigest(), target.get("wire_layout") or {}
     record_candidate(raw_sha256, clock_note)
+    if "pieces" in (layout.get("notice") or {}):  # a size refusal of it retries the one notice first
+        from ouroboros.local_request_pages import note_paged
+
+        note_paged(raw_sha256)
     if image_context is None:
         note_candidate_images(raw_sha256, payload)
+    from ouroboros.provider_connections import PROVIDER_KINDS
+    from ouroboros.route_health import connection_revision_key
+
     measured = _exact_local_measurement(target, payload)
     reply_cap = int(payload.get("max_completion_tokens") or payload.get("max_tokens") or payload.get("max_output_tokens") or 0)
+    provider = str(target.get("provider") or "unknown")
+    usage_model = str(target.get("usage_model") or target.get("resolved_model") or payload.get("model") or "")
+    raw_conn = str(target.get("connection") or "").strip()
+    attempt_conn = raw_conn or ("default" if provider in PROVIDER_KINDS else "")
+    skip_health_rev = (
+        target.get("settings_test")
+        or str(request_source or "") == "provider_test"
+        or (target.get("_explicit_settings") and not target.get("dispatch_account"))
+    )
+    conn_rev = ("" if skip_health_rev else connection_revision_key(
+        usage_model, dispatch_account=str(target.get("dispatch_account") or ""),
+        connection_document=str(target.get("connection_document") or ""), use_local=(provider == "local")))
     return AttemptRequest(
-        model=str(target.get("usage_model") or target.get("resolved_model") or payload.get("model") or ""),
-        provider=str(target.get("provider") or "unknown"),
+        model=usage_model,
+        provider=provider,
+        connection=attempt_conn,
+        connection_revision=conn_rev,
         prompt_tokens_estimate=max(0, prompt_chars // 4),
         max_completion_tokens=reply_cap,
         source=str(request_source or ""),
         prompt_count_basis="" if target.get("settings_test") else "prompt",
         sealed_layout={**{name: copy.deepcopy(layout[key]) for key, name in _SEALED_LAYOUT.items() if layout.get(key)},
-                       **({"joined_turns": joined} if (joined := _joined_turns(target, payload, clock_free)) else {})},
+                       **({"joined_turns": joined} if (joined := _joined_turns(target, payload, clock_free)) else {}),
+                       **({"route_drop": drop} if (drop := {key[1:]: value for key, value in (
+                           target.get("_routing_provenance") or {}).items() if key in _ROUTE_DROP}) else {})},
         prompt_cache_ttl=_applied_payload_cache_ttl(payload) or "",
         candidate_raw_sha256=raw_sha256,
         candidate_image_digests=tuple(sorted(payload_image_digests(image_context))) if image_context is not None else None,
@@ -679,9 +745,10 @@ def _attempt_request(
         candidate_context_sha256=hashlib.sha256(context).hexdigest(),
         candidate_context_size_bytes=len(context),
         candidate_measurement_kind="canonical_json_v1",
-        physical_context=with_sent_start(with_dispatch_account(
+        physical_context=with_sent_start(with_dispatch_account(  # the account it names and the binding of the target it resolved
             signed_first_contact(current_physical_attempt_context(), target, payload, reply_cap)
-            or helper_context_for(target, image_context or payload), str(target.get("dispatch_account") or "")),
+            or helper_context_for(target, image_context or payload), str(target.get("dispatch_account") or ""),
+            recipient_scope(target)),
             _sent_start(payload, layout.get("system_parts"))),
         route_is_loopback=is_loopback_base_url(target.get("base_url")),
         prompt_tokens_bounded_estimate=bounded_tokens,
@@ -747,13 +814,14 @@ def _finalized_physical_candidate(
     target: Dict[str, Any], payload: Dict[str, Any], api_surface: str, *, fresh_clock: bool = False,
 ) -> Dict[str, Any]:
     from ouroboros.request_wire_recovery import refresh_wire_clock
-    from ouroboros.send_clock import alternating_layout
+    from ouroboros.send_clock import alternating_layout, joined_tail_layout
 
     # Bind the caller's exact logical input before removing host/socket metadata
     # or sampling a fresh clock; recovery must not guess those transformations.
     physical = _physical_candidate({key: value for key, value in payload.items() if key != "timeout"})
     if fresh_clock:
-        physical = refresh_wire_clock(physical, api_surface=api_surface, alternating=alternating_layout(target))
+        physical = refresh_wire_clock(physical, api_surface=api_surface, alternating=alternating_layout(target),
+                                      joined=joined_tail_layout(target))
     physical = bound_reply_allowance(target, physical)
     return priced_for(prepare_wire_payload_for_send(  # the context priced here serves its request too
         {**target, "contract_headers": processing_contract_headers(target, physical)},
@@ -773,10 +841,14 @@ def bound_reply_allowance(target: Dict[str, Any], payload: Dict[str, Any]) -> Di
     then follows the window down to the reserve. A
     payload without a numeric field (the web-search Responses body) is left alone too;
     the field is never created. An exact Nano shortfall is the typed local overflow before
-    any send, carrying this candidate's facts; an estimate never refuses.
+    any send, carrying this candidate's facts; an estimate never refuses. A paged copy
+    (``local_request_pages``) is sized as its one notice (``send_clock.one_notice_form``), so its
+    frames take nothing from the reply: an estimate's slack holds them, and on an exact count, which
+    leaves none, the copy goes only while the whole ceiling fits beside it (else the same typed
+    overflow, on which its sender takes the one notice).
     """
     from ouroboros.context_budget import MAIN_REPLY_RESERVE_TOKENS, LocalContextTooLargeError
-    from ouroboros.llm_helper_window import main_wire_ceiling, window_reply_candidate
+    from ouroboros.llm_helper_window import window_reply_candidate, wire_reply_ceiling
     from ouroboros.response_limits import response_limit_for_target
     from ouroboros.transport_custody import sealed_provider_routing
 
@@ -787,16 +859,23 @@ def bound_reply_allowance(target: Dict[str, Any], payload: Dict[str, Any]) -> Di
     if field is None:
         return payload
     limit = response_limit_for_target(target)
-    payload = {**payload, field: limit.route_ceiling(payload[field], target, sealed_provider_routing(payload) or {}) if helper else main_wire_ceiling(payload[field], limit, context, target, payload)}
+    payload = {**payload, field: wire_reply_ceiling(payload[field], limit, target, sealed_provider_routing(payload) or {}, context)}
     context = context or _helper_attempt_context(target, payload)
-    if context is None or (context.rendered_mode != "nano" and payload[field] <= MAIN_REPLY_RESERVE_TOKENS):
-        return priced_for(payload, context) if helper else payload  # only a context built here is bound
-    nano = context.rendered_mode == "nano"
-    window, measured = context.capacity_total_tokens, _exact_local_measurement(target, payload)
+    measured = _exact_local_measurement(target, payload)
+    window = context.capacity_total_tokens if context is not None else None
     if target.get("provider") == "local":
         window = target.get("context_window_tokens") if target.get("context_window_confirmed") else window
-    candidate, shortfall, input_tokens, window = window_reply_candidate(
-        payload, field, context, window, measured, helper=helper, nano=nano)
+    if (measured and "pieces" in ((target.get("wire_layout") or {}).get("notice") or {})
+            and int(measured.get("context_window") or window or 0) - int(measured["input_tokens"]) < payload[field]):
+        raise LocalContextTooLargeError("a paged copy's frames would take room the reply has: its one notice goes")
+    if context is None or (context.rendered_mode != "nano" and payload[field] <= MAIN_REPLY_RESERVE_TOKENS):
+        return priced_for(payload, context) if helper else payload  # only a context built here is bound
+    from ouroboros.send_clock import one_notice_form
+
+    nano = context.rendered_mode == "nano"
+    sized, shortfall, input_tokens, window = window_reply_candidate(payload if measured else one_notice_form(
+        payload, target), field, context, window, measured, helper=helper, nano=nano)
+    candidate = {**payload, field: sized[field]}
     if shortfall:
         request = _attempt_request(target, priced_for(candidate, context) if helper else candidate)
         error = LocalContextTooLargeError(
@@ -809,8 +888,58 @@ def bound_reply_allowance(target: Dict[str, Any], payload: Dict[str, Any]) -> Di
     return priced_for(candidate, context) if helper else candidate
 
 
-def _candidate_before_dispatch(candidate: Dict[str, Any], request: AttemptRequest, *, prepare=None):
-    """Close over one final candidate without putting it in accounting rows."""
+def pages_fit(target: Dict[str, Any], payload: Dict[str, Any], *, whole: bool = False) -> bool:
+    """Whether ``payload``, a local server's paged copy (``local_request_pages``), passes the check Main's admission makes
+    of a candidate (``main_context_fit_refusal``): the window, less the reply's reserve at its floor and the clock line
+    still to come, holds its input by the same count (an exact one where the candidate has it), with no estimate slack.
+    Above the floor the reply is sized as the one notice's (``bound_reply_allowance``), the frames held by the
+    estimate's slack, so they never turn a send the one notice's copy would make into a refusal; the fit priced the one
+    notice, so no frame is ever paid by memory. ``whole``: the built-in model's copy, whose exact count leaves no slack,
+    is checked with the whole reply ceiling the send would carry (its route's own reply limit applied) instead of the
+    floor, by its calibrated estimate before it is counted, so a copy the frames would cost reply room is not counted
+    twice. A Max I asked back takes no pages at all (``local_request_pages.pages_allowed``). Without a Main view, a
+    known window or a reply field the paged copy stays."""
+    from types import SimpleNamespace
+
+    from ouroboros.context_budget import MAIN_REPLY_RESERVE_TOKENS, NANO_MIN_HEADROOM_TOKENS
+    from ouroboros.context_fit import bounded_prompt_tokens_for_payload
+    from ouroboros.llm_helper_window import wire_reply_ceiling
+    from ouroboros.response_limits import response_limit_for_target
+    from ouroboros.send_clock import pending_line_tokens
+
+    context = current_physical_attempt_context() or _helper_attempt_context(target, payload)
+    field = next((key for key in ("max_completion_tokens", "max_tokens") if type(payload.get(key)) is int), None)
+    window = context.capacity_total_tokens if context is not None else None
+    if target.get("provider") == "local" and target.get("context_window_confirmed"):
+        window = target.get("context_window_tokens") or window
+    if context is None or field is None or not window:
+        return True
+    measured = _exact_local_measurement(target, payload)
+    size = int(measured["input_tokens"]) if measured else math.ceil(
+        bounded_prompt_tokens_for_payload(payload, 0) * float(context.measurement_density or 1.0))
+    floor = wire_reply_ceiling(payload[field], response_limit_for_target(target), target, {}, context) if whole else min(
+        NANO_MIN_HEADROOM_TOKENS if context.rendered_mode == "nano" else MAIN_REPLY_RESERVE_TOKENS, payload[field])
+    reserve = main_context_response_reserve(SimpleNamespace(  # the admission's own reserve, at the reply's floor
+        physical_context=context, max_completion_tokens=floor, working_reserve_tokens=0,
+        provider=str(target.get("provider") or ""), candidate_measurement_kind="canonical_json_v1"))
+    record = getattr(context, "window_record", None) if not measured else None
+    room = record.input_room(reserve, under_way=True) if record is not None else None
+    return (window - reserve if room is None else room) - size - pending_line_tokens() >= 0
+
+
+def released_local_max_refusal(error: BaseException, prior_id: str | None, observed_ids: set[str]) -> bool:
+    """The final Max predicate refused locally, and no other physical attempt in this call is unaccounted for."""
+    if not (type(error) is PhysicalAttemptPreconditionFailed and getattr(error, "local_max_predicate_refused", False)
+            and (attempt_id := error.attempt_id) and attempt_id != prior_id and observed_ids == {attempt_id}):
+        return False
+    capture = getattr(error, "physical_attempt_capture", None)  # never borrow the last capture
+    return (isinstance(capture, PhysicalAttemptCapture) and capture.attempt_id == attempt_id
+            and capture.state == "released" and not getattr(error, "route_caution_used", None)
+            and set(getattr(error, "ledger_attempt_ids", ()) or ()).issubset(observed_ids))
+
+
+def _candidate_before_dispatch(candidate: Dict[str, Any], request: AttemptRequest, *, prepare=None, exposure=None):
+    """Close over the final candidate; adapter exposure facts describe it only in the seal."""
     predicate = current_physical_attempt_predicate()
 
     def _persist(reservation):
@@ -846,6 +975,7 @@ def _candidate_before_dispatch(candidate: Dict[str, Any], request: AttemptReques
                 "candidate_context_sha256": request.candidate_context_sha256,
                 "candidate_context_size_bytes": request.candidate_context_size_bytes,
                 "candidate_measurement_kind": request.candidate_measurement_kind,
+                "exposure_facts": exposure(candidate) if exposure is not None else None,
                 "physical_context": asdict(request.physical_context) if request.physical_context is not None else None,
                 "file_witness": getattr(request.physical_context, "base_prompt_source", None),  # the seal's check only
                 "bible_witness": getattr(request.physical_context, "bible_source", None),
@@ -873,6 +1003,7 @@ def _candidate_before_dispatch(candidate: Dict[str, Any], request: AttemptReques
                     "physical candidate precondition rejected dispatch",
                     attempt_id=reservation.attempt_id,
                 )
+                failure.local_max_predicate_refused = getattr(request.physical_context, "rendered_mode", None) == "max"
                 failure.candidate_manifest_ref = persisted["manifest_ref"]
                 raise failure
         from ouroboros.physical_attempt_context import check_wire_admission
@@ -898,24 +1029,46 @@ def _candidate_before_dispatch(candidate: Dict[str, Any], request: AttemptReques
 
 
 def _execute_candidate(request: AttemptRequest, send: Any, before_dispatch: Any) -> Any:
-    """Keep existing two-argument injected executors usable."""
-    adopt_physical_attempt_capture(None)
-    from ouroboros._usage_wait import retry_presend
-    retry_presend(require_physical_dispatch_window, check=False)
-    send, before_dispatch = _deadline_checked_send(send, before_dispatch)
-    if "before_dispatch" not in inspect.signature(execute_physical_attempt).parameters:
-        return execute_physical_attempt(request, send)
-    return execute_physical_attempt(request, send, before_dispatch=before_dispatch)
+    """Keep existing two-argument injected executors usable. A send that gave a local engine to a turn the owner
+    awaits (``YieldedToOwnerTurn``, settled with no answer) goes again: the same prepared request as a new physical
+    attempt behind that turn in the model's queue, past the same controls and its admission after a wait, spending no
+    retry, backoff, cooldown or fallback. Never a strict send (``single_physical_send``), a yield the ledger did not
+    settle (``attempt_end_known``: it stays open) or one whose worker's caller left (``caller_left``). A local one
+    notice its server got holds its turn's form on that route (``local_request_pages.reached_form``)."""
+    from ouroboros._usage_wait import caller_left, retry_presend
+    from ouroboros.local_request_pages import reached_form
+    sent, prepared = _deadline_checked_send(send, before_dispatch)
+    while True:
+        adopt_physical_attempt_capture(None)
+        retry_presend(require_physical_dispatch_window, check=False)
+        with reached_form(request):
+            try:
+                if "before_dispatch" not in inspect.signature(execute_physical_attempt).parameters:
+                    return execute_physical_attempt(request, sent)
+                return execute_physical_attempt(request, sent, before_dispatch=prepared)
+            except YieldedToOwnerTurn as yielded:
+                capture = vars(yielded).get("physical_attempt_capture")  # its own settlement, as the ledger recorded it
+                if single_physical_send_active() or not attempt_end_known(capture, yielded) or caller_left():
+                    raise
 
 
 async def _execute_candidate_async(request: AttemptRequest, send: Any, before_dispatch: Any) -> Any:
-    adopt_physical_attempt_capture(None)
+    """``_execute_candidate`` for an async sender, the same repeat of a yielded send and the same form note."""
     from ouroboros._usage_wait import presend_off_loop, retry_presend
-    await presend_off_loop(retry_presend, require_physical_dispatch_window, check=False)
-    send, before_dispatch = _deadline_checked_send(send, before_dispatch)
-    if "before_dispatch" not in inspect.signature(execute_physical_attempt_async).parameters:
-        return await execute_physical_attempt_async(request, send)
-    return await execute_physical_attempt_async(request, send, before_dispatch=before_dispatch)
+    from ouroboros.local_request_pages import reached_form
+    sent, prepared = _deadline_checked_send(send, before_dispatch)
+    while True:
+        adopt_physical_attempt_capture(None)
+        await presend_off_loop(retry_presend, require_physical_dispatch_window, check=False)
+        with reached_form(request):
+            try:
+                if "before_dispatch" not in inspect.signature(execute_physical_attempt_async).parameters:
+                    return await execute_physical_attempt_async(request, sent)
+                return await execute_physical_attempt_async(request, sent, before_dispatch=prepared)
+            except YieldedToOwnerTurn as yielded:
+                capture = vars(yielded).get("physical_attempt_capture")  # its own settlement, as the ledger recorded it
+                if single_physical_send_active() or not attempt_end_known(capture, yielded):
+                    raise
 
 
 def _deadline_checked_send(send: Any, before_dispatch: Any):
@@ -1074,6 +1227,11 @@ class _PayloadCachePolicyMixin:
                     global_ttl not in _VALID_CACHE_TTLS and type(hour) is int and 0 <= hour < kept_joined):
                 for holder in breakpoints:
                     holder["cache_control"]["ttl"] = "1h"
+            from ouroboros.qwencloud import qwencloud_drops_cache_ttl
+
+            if qwencloud_drops_cache_ttl(target):
+                for holder in breakpoints:  # QwenCloud lists ``ttl`` for a few models; the rest get its bare 5-minute marker
+                    holder["cache_control"].pop("ttl", None)
         if not hasattr(self, "_cache_breakpoint_tls"):
             self._cache_breakpoint_tls = threading.local()
         self._cache_breakpoint_tls.pending = note

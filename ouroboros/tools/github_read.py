@@ -852,49 +852,52 @@ def run_read(ctx: ToolContext, method: str = "", repo: str = "", **args: Any) ->
 SCHEMA: Dict[str, Any] = {
     "name": "github_read",
     "description": (
-        "Read GitHub (issues, pull requests, discussions, comments, reviews, checks, notifications, releases, labels) for "
-        "the active Project or an explicit repo. Read-only; concise by default, detail='full' for whole objects, fields=[…] "
-        "to keep only some keys; every cut is stated (body_chars, omitted) and a result too large for one answer is saved "
-        "whole as a task artifact. Methods: whoami = the acting login, token kind and scopes; get = one object by kind and "
-        "target (issue/pr number, comment id, release tag, label name, discussion number) with optional include facets "
-        "(pr: comments, review_comments, reviews, threads, files, diff, commits; issue: comments); list = a page of a kind "
-        "with since + cursor + complete (kind='comment' is the conversation thread of issues AND pull requests, repo-wide "
-        "when target is omitted; kind='review_comment' is inline code review comments, repo-wide when target is omitted; "
-        "kind='review' is review submissions of one PR; kind='discussion' lists discussions, or one discussion's comments "
-        "with replies when target is set); search = GitHub search syntax in query, kind issue|pr|discussion, with "
-        "total_count; checks = the recorded checks of one commit (target = PR number or full SHA, optional wait_seconds); "
-        "api = any REST GET route (query string allowed, {owner}/{repo} placeholders follow repo) or a GraphQL query, "
-        "never a mutation (that is github_write(method='api')). get kind='run', target=run_id, include=['log'] reads "
-        "a completed run's log, or a completed job's plain-text log while its parent run is still queued/in progress "
-        "(optional job_id, attempt, failed_only, max_bytes, tail_lines); exact gh stdout bytes, size and sha256 are "
-        "retained as task artifacts before a bounded preview when the log fits max_bytes; past the cap, max_bytes "
-        "describes each run-log path's outcome. failed_only maps to gh --log-failed; a CLI failure is a "
-        "typed error and never silently falls back to REST. The stdout cap does not bound gh's internal cache. "
-        "list kind='artifact', target=run_id pages artifacts using limit/cursor; download kind='artifact', target=artifact_id "
-        "requires max_bytes and retains the exact zip without extraction. Writes are github_write; merges are pr_merge."
+        (
+            'Read GitHub issues, PRs, discussions, comments, reviews, checks, notifications, releases and labels '
+            "in the active Project or named repo. Concise by default. detail='full' returns whole objects, "
+            'fields=[…] selects keys. Cuts name body_chars/omitted. Oversized results are saved whole as task '
+            'artifacts. Methods: whoami = the acting login, token kind and scopes; get = one object by kind and '
+            'target (issue/pr number, comment id, release tag, label name, discussion number) with optional '
+            'include facets (pr: comments, review_comments, reviews, threads, files, diff, commits; issue: '
+            "comments); list = a page of a kind with since + cursor + complete (kind='comment' is the "
+            'conversation thread of issues AND pull requests, repo-wide when target is omitted; '
+            "kind='review_comment' is inline code review comments, repo-wide when target is omitted; "
+            "kind='review' is review submissions of one PR; kind='discussion' lists discussions, or one "
+            "discussion's comments with replies when target is set); search = GitHub search syntax in query, "
+            'kind issue|pr|discussion, with total_count; checks = the recorded checks of one commit (target = PR '
+            'number or full SHA, optional wait_seconds); api = any REST GET route (query string allowed, '
+            '{owner}/{repo} placeholders follow repo) or a GraphQL query, never a mutation (that is '
+            "github_write(method='api')). get kind='run', target=run_id, include=['log'] reads a completed run's "
+            "log, or a completed job's plain-text log while its parent run is still queued/in progress (optional "
+            'job_id, attempt, failed_only, max_bytes, tail_lines); exact gh stdout bytes, size and sha256 are '
+            'retained as task artifacts before a bounded preview when the log fits max_bytes; past the cap, '
+            "max_bytes describes each run-log path's outcome. failed_only maps to gh --log-failed; a CLI failure "
+            "is a typed error and never silently falls back to REST. The stdout cap does not bound gh's internal "
+            "cache. list kind='artifact', target=run_id pages artifacts using limit/cursor; download "
+            "kind='artifact', target=artifact_id requires max_bytes and retains the exact zip without "
+            'extraction. Writes are github_write; merges are pr_merge.'
+        )
     ),
     "parameters": {"type": "object", "properties": {
         "method": {"type": "string", "enum": list(METHODS),
-                   "description": "whoami | get | list | search | checks | download | api"},
+                   "description": "Operation (see tool description)."},
         "kind": {"type": "string", "enum": list(KINDS),
-                 "description": "Object kind for get/list/search: issue, pr, discussion, comment (conversation), review_comment "
-                                "(inline code review), review, notification, release, label, run, artifact"},
+                 "description": "Object kind for get/list/search/download (see tool description)."},
         "target": {"type": ["integer", "string"], "default": "",
                    "description": "issue/PR/discussion number; comment id (get kind=comment|review_comment); release tag; label name; "
                                   "PR number or 40-hex commit SHA for checks; run id for get run/list artifact, artifact id for download"},
         "include": {"type": "array", "items": {"type": "string", "enum": list(FACETS)}, "default": [],
-                    "description": "get facets, first page each: comments, review_comments, reviews, threads (review threads with ids "
-                                   "for github_write resolve_thread), files, diff, commits; run: log"},
+                    "description": "get facets, first page each (threads includes review-thread ids for github_write resolve_thread); run: log"},
         "job_id": {"type": "integer", "default": 0, "description": "Run log: job id belonging to the selected run/attempt; omitted reads all jobs"},
         "attempt": {"type": "integer", "default": 0, "description": "Run: 0 selects latest; logs pin the observed attempt before capture"},
         "failed_only": {"type": "boolean", "default": False, "description": "Run log: failed steps only; empty when none failed"},
         "max_bytes": {"type": "integer",
-                      "description": "Run log: default 4 MiB, ceiling 32 MiB — a completed run's CLI log past the "
-                                     "cap keeps its first max_bytes as a disclosed truncated prefix, while a "
-                                     "completed job's own log (its run still queued/in progress) past the cap is "
-                                     "refused with the partial bytes discarded and nothing retained, so choose "
-                                     "max_bytes for that job's whole final log before requesting it; artifact "
-                                     "download: required explicit cap, ceiling 64 MiB"},
+                      "description": (
+                          'Run log: default 4 MiB, ceiling 32 MiB. Oversize completed run: retain a disclosed prefix of '
+                          'max_bytes. Oversize completed job while parent queued/in progress: refuse, discard partial bytes, '
+                          'retain nothing. Choose enough for its final log. Artifact download requires an explicit cap up to '
+                          '64 MiB.'
+                      )},
         "tail_lines": {"type": "integer", "default": 120, "description": "Run log preview: last 1–2000 lines, clipped to 400 chars each; read_file pages retained text"},
         "since": {"type": "string", "default": "", "description": "ISO-8601 UTC instant for supported list/facet timestamps; labels have no since filter"},
         "cursor": {"type": "string", "default": "", "description": "next_cursor of the previous page (list, search, or get with one facet)"},

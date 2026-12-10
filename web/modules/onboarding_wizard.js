@@ -19,7 +19,7 @@ import { bindScrollFade } from './scroll_fade.js';
 import { installAltMenuSuppression, installDesktopShellLinkInterceptor } from './ui_helpers.js';
 import { createModelRolesEditor, modelRolesHost, modelRoleMap, parseModelSource } from './model_roles.js';
 import { ALLOW_EMPTY_REVIEW_POOL, availableSubagentsEditorHost, reviewPoolRows, reviewerTickCaption } from './subagents_settings.js';
-import { PROCESSING_PREFERENCE_KEY, MODEL_PROCESSING_PREFERENCES_KEY,
+import { MODEL_PROCESSING_PREFERENCES_KEY,
     configuredApiProviders, apiProviderLabel, connectionDefaults, isLocalFilesystemSource, isSubscriptionSource, setupProviderProfile,
     spendGapsWords, subscriptionSlotDefaults } from './route_editor_primitives.js';
 import { mergeModelCatalog, catalogReadState, summarizeReadErrors } from './settings_catalog.js';
@@ -216,11 +216,9 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
         });
         state.modelAccounts = modelRoleMap(settings.OUROBOROS_MODEL_ACCOUNTS);
         state.modelContextWindows = modelRoleMap(settings.OUROBOROS_MODEL_CONTEXT_WINDOWS);
-        if (PROCESSING_PREFERENCE_KEY in settings) state.processingPreference = settings[PROCESSING_PREFERENCE_KEY];
         if (MODEL_PROCESSING_PREFERENCES_KEY in settings || state.modelProcessingPreferences !== undefined) {
             state.modelProcessingPreferences = modelRoleMap(settings[MODEL_PROCESSING_PREFERENCES_KEY]);
         }
-        agentsStep?.setProcessingPreference(state.processingPreference);
     }
 
     function hasApiAccess() {
@@ -712,7 +710,7 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
         return (!state.recoveryPrepared || state.recoveryMain !== mainBinding()) && (state.skipSubscriptionPresets || Boolean(state.presetFailure)
             || (state.agentsConnected.length > 0 && Boolean(agentsStep?.previewError)));
     }
-    function mainBinding() { return JSON.stringify([state.mainModel, state.modelAccounts.main || '', state.modelProcessingPreferences?.main || state.processingPreference || '']); }
+    function mainBinding() { return JSON.stringify([state.mainModel, state.modelAccounts.main || '', state.modelProcessingPreferences?.main || '']); }
 
         function providerKeyField({ id, label, placeholder, stateKey, note, inputType, settingKey }) {
             const type = inputType || 'password', fixed = checkerFieldsNote(checkerReads(bootstrap.deployment, settingKey) ? [label] : []);
@@ -827,7 +825,6 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
         }
         agentsStep.setSkipPresets(state.skipSubscriptionPresets);
         agentsStep.mount();
-        agentsStep.setProcessingPreference(state.processingPreference);
         syncCurrentStepActionState();
     }
 
@@ -1172,8 +1169,7 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
             // Back remounts the draft, not what is saved: a consent box SHOWS the draft, a Test adds only what differs from what is
             // stored. The editor reads settings keys and INITIAL_STATE has state keys, so the saved state goes through the draft's projection.
             connectionsEditor.rebaseConsent(savedSettings);
-            // Show and Test must still
-            // use edited values locally rather than look up an unsaved row's key.
+            // Show and Test use edited values locally rather than look up an unsaved row's key.
             panel.querySelectorAll('[data-connection-row][data-uid]').forEach((row) => {
                 const saved = (INITIAL_STATE.connections || []).find((entry) => entry.kind === row.dataset.kind && entry.name === row.dataset.name);
                 row.querySelectorAll('[data-connection-field]').forEach((input) => {
@@ -1300,7 +1296,6 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
         }
         if (state.agentsConnected.length) void discovery.sources();
         agentsStep?.mount();
-        agentsStep?.setProcessingPreference(state.processingPreference);
         syncCurrentStepActionState();
     }
 
@@ -1533,6 +1528,7 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
         const kept = notice.saveUnknown ? sent : (notice.saved === false && earlier.attempt ? earlier : {});
         state.saveAttempt = kept.attempt || '';
         state.saveAttemptDraft = kept.draft || '';
+        if (notice.code === 'starter_source_changed') void starterSkills.reconfirm(error?.items);
         state.error = kept === earlier ? `${notice.text} — ${EARLIER_SAVE_KEPT_TEXT}` : notice.text;
         render();
     }

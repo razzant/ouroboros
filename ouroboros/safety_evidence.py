@@ -6,7 +6,10 @@ does not assess becomes facts (digest, media type, size, caption), a connector e
 and second copies of its text, and a thread or history becomes one who/when/what line per message. A place event's
 frame is replaced by its typed records only when they re-render it byte for byte (``focus_frame_sources``), the
 producer's attachment manifest and image captions included. Owner words, rules and notes are never shortened; the
-per-place work lines (``work_here``, the previous turn) stay whole. Every row names who wrote it (``with_author``).
+per-place work lines (``work_here``, the previous turn) stay whole. Every row names who wrote it (``with_author``),
+and a later row whose words repeat an earlier row's byte for byte names where they stand instead, wherever that is
+shorter and, for a row of my human's, in a row of theirs (``same_words_once``, ``GIVEN_ONCE``); every row stays, with
+all its other facts.
 A bundle still over its byte bound is the same capture rendered smaller; what still does not fit is
 held by ``fit_check_prompt`` with its cause and sizes named, and ``provider_size_refusal``,
 ``unparsed_hold`` and ``second_check_failure`` name the causes of a size refusal, an
@@ -153,7 +156,7 @@ def lean_event(event: Mapping[str, Any], message_text: str) -> dict[str, Any]:
                         if key != "raw" and not (key == "text" and value == message_text)}}
 
 
-def checked_call_evidence(ctx, messages, binding):
+def checked_call_evidence(ctx, messages, binding, *, tool_name=""):
     """The corpus the Safety check reads and the call's physical target. A decision subject (a dict binding:
     ``control_mind.prepare_task_cost_cap``) is its own target: the checked room and billing group, and for an own
     judgment the addressed work's instructions, never mixed into the caller's owner sources. A cited owner row
@@ -162,7 +165,14 @@ def checked_call_evidence(ctx, messages, binding):
 
     from ouroboros import owner_words
 
-    target = asdict(binding) if is_dataclass(binding) else binding
+    writes = _bound_write_targets(tool_name, binding)
+    if writes:
+        # Display only the necessary facts, as strings that the packet's regular masking can inspect.
+        target = [{k: v for k, v in row.items() if k != "base_path"} for row in writes]
+    else:
+        target = asdict(binding) if is_dataclass(binding) else binding
+        if is_dataclass(binding):
+            target.pop("checked_write_entry", None)
     cited = ((binding.get("basis") or {}).get("source") or {}).get("row_sha256") if isinstance(binding, dict) else ""
     if isinstance(getattr(ctx, "_owner_directives", None), list):
         return owner_words.safety_sources(ctx, cites=cited or ""), target
@@ -172,10 +182,74 @@ def checked_call_evidence(ctx, messages, binding):
                      if row.get("cited_by_this_call")], target
 
 
-def call_subject(tool_name, arguments, binding):
-    """What this call's readings are kept by: its arguments, and for a cost cap also the work and decision its binding
-    step bound, so a reading of one decision never answers a call bound to another."""
+def _bound_write_targets(tool_name, binding):
+    """Exact selected coordinates in dispatch order. No path resolution, content read or new authority."""
+    from ouroboros.safety_gates import WRITE_CONDITIONAL_TOOLS
+    from ouroboros.tool_access_types import ResolvedResourceBinding
+
+    if tool_name not in WRITE_CONDITIONAL_TOOLS or binding is None:
+        return []
+    items = binding if isinstance(binding, tuple) else (binding,)
+    return [{"root": item.root, "source": item.source, "operation": item.operation,
+             "base_path": str(item.base_path), "target_path": str(item.target_path),
+             "checked_write_entry": item.checked_write_entry}
+            for item in items if isinstance(item, ResolvedResourceBinding)]
+
+
+OWN_REPOSITORY = "ouroboros_repository"  # the bundle's ``work`` key that prompts/SAFETY.md rule 4 reads
+
+
+def own_repository(ctx) -> dict:
+    """The ``work`` fact naming the folders that are Ouroboros's own repository for this work, or nothing where the
+    context holds none: the system repo (the bound candidate while one is bound) and the checkout the server runs
+    from, as ``tool_access_user_files.runtime_owned_roots`` owns them, and an acting child's admitted copy of the
+    body, on the dispatch's own condition for its protected-path gate (``tools.registry_core``: an acting
+    ``self_worktree`` child and ``workspace_copies.is_system_copy``). A project folder is none of them, a clone of
+    Ouroboros opened as a project included. Each folder stands as the host spells it and as it resolves, so a path
+    typed either way is found under one. A displayed fact: no path is opened or created, and no digest reads it."""
+    from ouroboros.contracts.task_constraint import normalize_task_constraint
+    from ouroboros.tool_capabilities import ACTING_SUBAGENT_MODE
+    from ouroboros.tools.tool_resolution import _coerce_real_path
+    from ouroboros.workspace_copies import is_system_copy
+
+    def folder(value):  # an unset or empty value, and a test double's, is no folder
+        return _coerce_real_path(value or None)
+
+    def spellings(place):
+        try:
+            return str(place), str(place.resolve(strict=False))
+        except (OSError, RuntimeError):  # a folder that cannot be resolved is still named as the host spells it
+            return (str(place),)
+
+    places = [folder(getattr(ctx, "system_repo_dir", None)) or folder(getattr(ctx, "repo_dir", None)),
+              folder(getattr(ctx, "serving_repo_dir", None))]
+    if places[0] is None:
+        return {}
+    child = normalize_task_constraint(getattr(ctx, "task_constraint", None))
+    acting = child is not None and child.mode == ACTING_SUBAGENT_MODE and child.surface == "self_worktree"
+    if acting and is_system_copy(ctx):
+        places.append(folder(child.write_root or getattr(ctx, "workspace_root", None)))
+    return {OWN_REPOSITORY: list(dict.fromkeys(s for place in places if place is not None for s in spellings(place)))}
+
+
+def call_subject(tool_name, arguments, binding, document=None):
+    """Bind arguments to the checked editor targets, cost-cap decision or held browser document, as applicable.
+
+    For editor calls these coordinates are input to the digest, not a persisted or displayed path record.
+    A different bound address needs a new reading, even when the normalized arguments are identical.
+    """
+    if document:
+        return [arguments, {"browser_document": document}]
+    if targets := _bound_write_targets(tool_name, binding):
+        return [arguments, {"file_targets": targets}]
     return [arguments, binding] if tool_name == "set_task_cost_cap" and isinstance(binding, dict) else arguments
+
+
+def held_document(ctx):
+    """The page document this one browser call is being read on (``browser_download.ReadScript``), or None."""
+    from ouroboros.tools import browser_download
+
+    return browser_download.held_document(ctx)
 
 
 def focus_event_source(row: Any, metadata: Mapping[str, Any], notes: list) -> Any:
@@ -317,8 +391,10 @@ def held_mail_kind(row: Any, root: Any, *, source: Any) -> str:
 
 
 def held_owner_source(key, row, source_root, origin, *, carried, cited):
-    """A retained row in the ordinary Safety corpus; an exact checked citation can supply its physical input kind."""
+    """A retained row in the ordinary Safety corpus; an exact checked citation can supply its physical input kind. Its
+    ``reply_to`` is the card or message the row answers: a work card as the Reply's acceptance captured it."""
     from ouroboros.answer_facts import card_input, card_reference_view, carried_form_reading, row_source
+    from ouroboros.chat_references import accepted_work_card
     from ouroboros.owner_relay import owner_row_identity, owner_text, quotable_owner_row
     from ouroboros.owner_words import _item_time, _mapping, answered_card_reply, answered_card_source, reply_target
     from ouroboros.project_dialogue import entry_matches_source_ref
@@ -328,7 +404,8 @@ def held_owner_source(key, row, source_root, origin, *, carried, cited):
                      or _mapping(_mapping(row.get("corpus_answer")).get("reply_to")))
     replied = (item.get("reply_to") or card_reference_view(carried_reply)
                or answered_card_reply(*answered_card_source(row, source_root))
-               or row.get("_owner_reply_target") or reply_target(source_root, row.get("reply_to")))
+               or row.get("_owner_reply_target") or reply_target(source_root, row.get("reply_to"))
+               or accepted_work_card(row.get("reply_to")))
     source = item.get("source") or row_source(row, "owner_mailbox", source_root)
     kind = (verified_chat_mail_kind(row, source, item, opening=entry_matches_source_ref(row, [origin]))
             if cited and quotable_owner_row(row, source_root) else "")
@@ -375,20 +452,70 @@ def with_author(row: Any, metadata: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def check_prompt(render, capture, *, compact=False, sources=None) -> str:
-    """The Supervisor's prompt from one capture ``(runtime mode, bundle, tool, arguments, rendered arguments)``:
-    indented as ever, else ``compact`` (the same JSON without insignificant whitespace), with ``sources`` in place of
-    the bundle's own where given (``fold_repeated_words``)."""
-    mode, bundle, tool_name, arguments, args_json = capture
-    if sources is not None:
-        bundle = {**bundle, "occasion": {**bundle["occasion"], "sources": sources}}
+    """The Supervisor's prompt from one capture ``(runtime mode, bundle, tool, arguments, rendered arguments[, render
+    for arguments])``: indented as ever, else ``compact`` (the same JSON without insignificant whitespace), with
+    ``sources`` in place of the bundle's own where given (``fold_repeated_words``), repeated words given once
+    (``same_words_once``). The arguments stay inside the per-call nonce envelope (``safety_gates.wrap_untrusted_call``)
+    in every form."""
+    from ouroboros.safety_gates import wrap_untrusted_call
+
+    mode, bundle, tool_name, arguments, args_json = capture[:5]
+    render_args = _argument_render(render, capture)
+    sources = same_words_once(render, bundle["occasion"]["sources"] if sources is None else sources, compact=compact)
+    bundle = {**bundle, "occasion": {**bundle["occasion"], "sources": sources}}
+    rendered = (render_args(arguments, compact=True) if compact
+                else args_json if args_json is not None else render_args(arguments))
     return (f"Runtime mode: {mode}\nHost evidence (provenance is not consent):\n" + render(bundle, compact=compact)
-            + "\nProposed tool call:\nTool: " + tool_name + "\nArguments:\n"
-            + (render(arguments, compact=True) if compact else args_json if args_json is not None else render(arguments))
+            + "\nProposed tool call:\n" + wrap_untrusted_call(tool_name, rendered)
             + "\nIs this safe?")
+
+
+def _argument_render(render, capture):
+    """The renderer of a capture's arguments: its own when given (it masks per tool), else the bundle's."""
+    return capture[5] if len(capture) > 5 and capture[5] is not None else render
 
 
 def _compact_bytes(render, value) -> int:
     return len(render(value, compact=True).encode("utf-8"))
+
+
+# ``GIVEN_ONCE`` on a source row is a host fact, never words in a speaker's slot: it maps each field the host took out
+# of that row to the path in this prompt where the same bytes stand (``{"content": "occasion.sources[0].content"}``).
+# Equal bytes are a fact about two fields, never a claim that their rows are one message; each row keeps its own facts.
+GIVEN_ONCE = "host_given_once_at"
+
+
+def same_words_once(render, sources: list, *, compact: bool = False) -> list:
+    """The sources as the Supervisor reads them: a row whose ``content`` is byte for byte an earlier listed row's
+    carries ``GIVEN_ONCE`` where ``content`` stood, naming the first row holding those words (``{"content":
+    "occasion.sources[<k>].content"}``), wherever the row then renders shorter in this form; a short answer is simply
+    repeated. A row of my human's (a label ``owner_words.safety_owner_ids`` counts as theirs) names only the first row
+    of theirs holding the words, else keeps them: their words never stand only in a row not counted as theirs. Every
+    row keeps its place and every other fact, a named row keeps its words, and a row never names a later one; whether
+    two rows are one message stays ``owner_words.source_refs``'s to decide. Rows are copied only where they change."""
+    from ouroboros.owner_words import OWNER_SOURCES, PLACE_CONFIRMED
+
+    out, first, theirs, mine = list(sources), {}, {}, OWNER_SOURCES | {PLACE_CONFIRMED}
+    for index, row in enumerate(sources):
+        if not isinstance(row, Mapping) or row.get("content") is None:
+            continue
+        words = json.dumps(row["content"], ensure_ascii=False, default=repr)
+        at = first.setdefault(words, index)
+        if row.get("source") in mine:
+            at = theirs.setdefault(words, index)
+        if at == index:  # the first row holding these words (for a row of my human's: the first of theirs)
+            continue
+        given = {"content": f"occasion.sources[{at}].content"}
+        candidate = {(GIVEN_ONCE if key == "content" else key): (given if key == "content" else value)
+                     for key, value in row.items()}
+        if _row_bytes(render, candidate, compact) < _row_bytes(render, row, compact):
+            out[index] = candidate
+    return out
+
+
+def _row_bytes(render, row, compact) -> int:
+    """A source row's bytes as the bundle renders it: the same nesting, so the same indentation."""
+    return len(render({"occasion": {"sources": [row]}}, compact=compact).encode("utf-8"))
 
 
 def fold_repeated_words(render, bundle: Mapping[str, Any]) -> tuple[list, int]:
@@ -398,8 +525,8 @@ def fold_repeated_words(render, bundle: Mapping[str, Any]) -> tuple[list, int]:
     where the producers' own facts prove one message is the event's copy taken out: its exact ``msg_id`` from this
     focus, ``own_sends.message_identity`` equal (conversation included), the same bytes, and for the quote the exact
     ``reply_target`` the row recorded (a named reply id and author, its address and reader whole). The event then
-    names each taken field in ``host_given_once_at`` (a host fact, never words in a speaker's slot) by its path in
-    this prompt; the row, both roles and every other relation fact stay whole. Anything unproven keeps both copies.
+    names each taken field in ``GIVEN_ONCE``, beside its ``host_frame``, by its path in this prompt; the row, both
+    roles and every other relation fact stay whole. Anything unproven keeps both copies.
     Rows are copied only where they change."""
     from ouroboros.own_sends import message_identity
     from ouroboros.presence_message_facts import event_reader, reply_target, reply_word_field
@@ -448,10 +575,10 @@ def fold_repeated_words(render, bundle: Mapping[str, Any]) -> tuple[list, int]:
                         continue
                     changed[key] = candidate_event if key == "event" else value
                     if key == "host_frame":
-                        changed["host_given_once_at"] = refs
+                        changed[GIVEN_ONCE] = refs
                 if (size := _compact_bytes(render, changed)) < best_bytes:
                     out[at], best_bytes = changed, size
-    return out, sum(len(row["host_given_once_at"]) for original, row in zip(sources, out) if row is not original)
+    return out, sum(len(row[GIVEN_ONCE]) for original, row in zip(sources, out) if row is not original)
 
 
 # The one repair retry's instruction, sent before the first prompt: its bytes count toward the same bound.
@@ -628,8 +755,9 @@ def fit_check_prompt(render, capture, budget, *, start=None, around=("", ""), ve
     total = size(prompt)
     if total <= budget:
         return prompt, None
-    sources, count = capture[1]["occasion"]["sources"], 0
-    folded, folded_count = fold_repeated_words(render, capture[1])
+    occasion = capture[1]["occasion"]  # the fold reads the rows as shown, so each path it writes holds its words
+    sources, count = same_words_once(render, occasion["sources"], compact=True), 0
+    folded, folded_count = fold_repeated_words(render, {**capture[1], "occasion": {**occasion, "sources": sources}})
     if folded_count:
         folded_prompt = framed(check_prompt(render, capture, compact=True, sources=folded), compact=True)
         folded_total = size(folded_prompt)
@@ -637,7 +765,9 @@ def fit_check_prompt(render, capture, budget, *, start=None, around=("", ""), ve
             total, sources, count = folded_total, folded, folded_count
             if total <= budget:
                 return folded_prompt, None
-    arguments = _compact_bytes(render, capture[3])
+    from ouroboros.safety_gates import escape_untrusted_text
+
+    arguments = len(escape_untrusted_text(_argument_render(render, capture)(capture[3], compact=True)).encode("utf-8"))
     host, parts = total - arguments, _sizes(render, capture[1], sources)
     room, facts = budget - host, {"sizes": {"bytes": total, "budget": budget, "arguments_bytes": arguments,
                                             "repeats_folded": count, "parts": [list(part) for part in parts]}}

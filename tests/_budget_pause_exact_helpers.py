@@ -6,6 +6,7 @@ supervisor-side context and parked row (``test_budget_pause_exact``,
 
 from __future__ import annotations
 
+import os
 import time
 from types import SimpleNamespace
 
@@ -49,7 +50,9 @@ def _install_fresh_supervisor_memory(monkeypatch):
 def _install_queue(tmp_path, monkeypatch):
     from supervisor import queue, state, workers
 
-    state.init(tmp_path, total_budget_limit=10.0)
+    state.init(tmp_path)
+    if "TOTAL_BUDGET" not in os.environ:  # the fixture's $10 global limit, unless the test already chose one
+        monkeypatch.setenv("TOTAL_BUDGET", "10")
     queue.init(tmp_path)
     monkeypatch.setattr(workers, "DRIVE_ROOT", tmp_path)
     # The fixture owns these maps. In-place clearing leaked its last live task
@@ -164,7 +167,6 @@ def _daily_wake_pause(tmp_path, monkeypatch, *, scope="global", source="allowanc
     queue, state, _workers = _install_queue(tmp_path, monkeypatch)
     monkeypatch.setattr(config, "SETTINGS_PATH", tmp_path / "settings.json")
     monkeypatch.setenv("TOTAL_BUDGET", "100")
-    monkeypatch.setattr(state, "TOTAL_BUDGET_LIMIT", 100.0)
     state.save_state({"owner_chat_id": 1, "bg_consciousness_enabled": True,
                       OWN_WAKE_STATE_KEY: {"task_id": "own-wake", "wake_cause": "own_clock",
                                            "initiator": "consciousness", "finished": False}})

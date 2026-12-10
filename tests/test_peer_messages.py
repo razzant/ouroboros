@@ -25,6 +25,14 @@ import pytest
 from tests._peer_letters_shared import introduce, letter, receiver_client, safety_reads
 
 
+@pytest.fixture(autouse=True)
+def _tariff_catalog_offline(monkeypatch):
+    """No live price catalog: the letter door's one question (#5062) reads this test's own empty cache."""
+    from tests._usage_store_testing import fresh_tariff_reads
+
+    fresh_tariff_reads(monkeypatch)
+
+
 def _msg(**fields) -> dict:
     return letter(kind="message", text=fields.pop("text", "Epoch 4 finished on train-1; loss=0.142."), **fields)
 
@@ -35,7 +43,7 @@ def _enable_consciousness(root, monkeypatch, *, enabled: bool = True, autonomy: 
 
     prev_drive, prev_path = st.DRIVE_ROOT, st.STATE_PATH
     try:
-        st.init(root, root)
+        st.init(root)
         st.save_state(st.ensure_state_defaults({"bg_consciousness_enabled": bool(enabled)}))
     finally:
         st.DRIVE_ROOT, st.STATE_PATH = prev_drive, prev_path
@@ -246,6 +254,7 @@ def test_claim_2_peer_cannot_be_confirmed_as_owner_and_wakes_follow_place_rules(
     allowance leaves the message heard without starting a model turn; peer can never be confirmed as owner."""
     from ouroboros import places, presence_carrier
     from ouroboros.install_identity import acting_as
+    from ouroboros.usage_ledger import UsageLedgerCorrupt
 
     pair = introduce(tmp_path, monkeypatch, b_lets_a_start=False)
     _enable_consciousness(pair.root_b, monkeypatch, enabled=True, autonomy="act", allowance_usd=5.0)
@@ -306,6 +315,21 @@ def test_claim_2_peer_cannot_be_confirmed_as_owner_and_wakes_follow_place_rules(
         assert len(dispatched) == 2  # the resent letter met the same intake once; its room row stays one
         rows = client.get("/api/chat/history", params={"chat_id": chat_id}).json()["messages"]
         assert [m["text"] for m in rows].count("No allowance") == 1
+
+        # 4. A cost ledger that cannot be read: whether the total budget is spent is unknown, so the same letter is
+        # asked for again (503 retry), never heard and never a start.
+        def unreadable(*_args, **_kwargs):
+            raise UsageLedgerCorrupt("the usage ledger cannot be read")
+
+        monkeypatch.setattr("ouroboros.usage_admission.global_limit_refusals", unreadable)
+        r4 = client.post("/api/letters", json=_msg(letter_id="wake-ledger-1", text="Ledger unreadable"),
+                         headers=pair.headers())
+        assert r4.status_code == 503, r4.text
+        assert (r4.json()["refusal_code"], r4.json()["disposition"], r4.json()["retry_after"]) == (
+            "cost_accounting_unavailable", "retry", 60)
+        assert len(dispatched) == 2
+        rows = client.get("/api/chat/history", params={"chat_id": chat_id}).json()["messages"]
+        assert "attention" not in next(m for m in rows if m["text"] == "Ledger unreadable")["place_history"]
 
 
 def test_claim_2_silent_advises_and_safety_govern_peer_focus_replies(tmp_path, monkeypatch):
@@ -1526,7 +1550,7 @@ def test_lost_receipt_preserves_confirmed_outcome_across_pause_revoke_and_panic(
         # Now Panic + Pause + Revoke all happen on A, and receipt storage recovers: retry still reconciles delivered
         # with ZERO extra POSTs!
         fail_receipt["on"] = False
-        monkeypatch.setattr(place_projection, "switch_state", lambda root: "panic")
+        monkeypatch.setattr(place_projection, "linked_speech_switch_state", lambda root: "panic")
         with acting_as(pair.root_a):
             places.edit_place(pair.root_a, pair.place_a, "set_state", author=places.AUTHOR_OWNER, state="paused")
             peer_links.revoke(pair.root_a, pair.link_id)
@@ -1543,7 +1567,7 @@ def test_lost_receipt_preserves_confirmed_outcome_across_pause_revoke_and_panic(
 
     # Definite first-send refusal whose receipt write fails also preserves confirmed_state="failed" across pause.
     pair_f = introduce(tmp_path / "fail_case", monkeypatch, b_lets_a_start=False)
-    monkeypatch.setattr(place_projection, "switch_state", lambda root: "on")
+    monkeypatch.setattr(place_projection, "linked_speech_switch_state", lambda root: "on")
     fail_receipt["on"] = True
     f_posts = {"n": 0}
     monkeypatch.setattr(peer_gw.PeerGateway, "send_message", lambda *a, **kw: (
@@ -1629,7 +1653,7 @@ def test_tool_retry_keeps_proven_address_on_rebind_and_unreadable_never_advertis
 
     ctx = SimpleNamespace(task_id="t-bound", drive_root=tmp_path, budget_drive_root=tmp_path,
                           task_metadata={}, task_contract={})
-    monkeypatch.setattr(place_projection, "switch_state", lambda root: "on")
+    monkeypatch.setattr(place_projection, "linked_speech_switch_state", lambda root: "on")
     monkeypatch.setattr(peer_gw, "peer_outgoing_speech_refusal", lambda root, place_id: None)
     monkeypatch.setattr(peer_replies, "_RETRY_PAUSE_SEC", 0.0)
 

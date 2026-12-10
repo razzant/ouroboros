@@ -499,7 +499,7 @@ def owner_message_entries(drive_root: Any, refs: Iterable[Any]) -> Dict[tuple, A
     Each answers with its first stored occurrence (an identical replay is the same source) or None: no row, two
     distinct rows its saved fields cannot tell apart, or a partial address while the import still runs (a row still
     importing may share it; an unread line hides only itself). It never requires the import (``owner_message_entry``)."""
-    from ouroboros.chat_chain import source_row_id
+    from ouroboros.chat_chain import indexed_stamps, source_row_id
     from ouroboros.owner_relay import source_words
 
     wanted = {key: ref for ref in refs if isinstance(ref, dict) and (key := _source_ref_identity(ref)) is not None}
@@ -511,7 +511,7 @@ def owner_message_entries(drive_root: Any, refs: Iterable[Any]) -> Dict[tuple, A
         if client_id and not physical:
             clients.add(client_id)
         elif ts:
-            stamps.update((room, ts) for room in ([chat_id, None] if chat_id == 1 else [chat_id]))  # a missing chat is 1
+            stamps.update((room, key) for room in legacy_owner_source_chat_keys(chat_id) for key in indexed_stamps(ts))
         else:
             rooms.setdefault(chat_id, set()).add(digest)
     candidates = list(dialogue_store.iter_probes(drive_root, "chat", [("client_message_id", client) for client in sorted(clients)]))
@@ -707,8 +707,12 @@ TASK_CAUSE_PHRASES = {
     "admission_close_unconfirmed": "Reviewers approved this answer; the supervisor did not confirm that task admission was closed.",
     "author_stop": "Ouroboros stopped with unfinished work.",
     "review_outcome_received": "Ouroboros received the reviewers' outcome and finished on that.",
-    "author_finish": "Ouroboros delivered this answer without the reviewers' sign-off.",
-    "author_finish_pending": "Ouroboros delivered this answer before the reviewers answered; their verdict is kept when it arrives.",
+    "author_finish": "Ouroboros chose to finish with this answer without the reviewers' sign-off.",  # the decision, never its delivery (``finish_cause``)
+    "author_finish_pending": "Ouroboros chose to finish before the reviewers' verdict; it is kept when it arrives.",
+    "author_finish_over_fail": "Ouroboros received the reviewers' FAIL of this answer and chose to finish with it unchanged.",
+    "author_finish_revised": "The reviewers judged an earlier version of this answer; Ouroboros chose to finish with a revised one they did not review.",
+    "author_finish_revised_unjudged": "No verdict formed on the review of an earlier version of this answer; Ouroboros chose to finish with a revised one nobody reviewed.",
+    "author_finish_revised_unsent": "The review of an earlier version of this answer was never sent; Ouroboros chose to finish with a revised one nobody reviewed.",
     "review_degraded": "The reviewers did not reach a verdict on this answer.",
     "infra_failure": "The review could not run because of an infrastructure failure, so there is no verdict.",
     "acceptance_preparation_failed": "Ouroboros could not assemble the evidence for this answer's review, so this preparation attempt dispatched no new reviewers; the work itself is kept.",
@@ -723,6 +727,7 @@ TASK_CAUSE_PHRASES = {
     "no_actionable_changes": "The re-review was not clean and suggested nothing to change.",
     "identical_acceptance_refused": "Nothing had changed since the last review, so the recorded verdict stands.",
     "review_skipped_deadline_reserve": "There was not enough time left to review the answer.",
+    "result_review_not_dispatched": "The required review of this answer was not sent.",
     "delivery_binding_superseded": "The answer or its evidence changed, so the earlier review no longer covered it.",
     "owner_followup": "A new message from you arrived, so the review was set aside for it.",
     "evidence_refresh": "The work changed after the review was frozen, so it no longer covered the answer.",
@@ -782,6 +787,8 @@ TASK_CAUSE_PHRASES = {
     # #869: the provider-death rail's terminal words; the amount of retained text is
     # said by the notice, this clause only names why the task ended.
     "provider_unavailable": "The task could not get a usable model answer, so it could not finish",
+    "resource_refusal_no_resend": "Model access did not become available, so the task could not finish.",
+    "subscription_window_exhausted": "Model subscription quota ran out before the task could finish.",
     "accounting_wait_expired": "Accounting access did not recover within this turn’s wait window",
     "delivery_control_degraded": "Ouroboros's final delivery instruction could not be applied, so the answer stands as delivered.",
     "authoring_handover_incomplete": "The saved result records an incomplete model handover.",
@@ -830,7 +837,9 @@ TASK_CAUSE_PHRASES = {
     # The Done card's delivery disposition (terminal_projection._project_row): not reason codes but the
     # row-level warning keys of a delivery the host could not confirm; terminal_delivery_clause adds the copy pointer.
     "terminal_delivery_exhausted": "Sending the final answer was not confirmed after the delivery attempts ran out",
-    "terminal_delivery_unknown": "Delivery of the final answer could not be confirmed because the delivery registry could not be read; the result is in task details.",
+    "terminal_delivery_unknown": "Delivery of this final answer is unconfirmed. The result is in task details.",
+    "answer_sent": "Ouroboros sent this exact answer to the task's room.",  # beside an author's finish (FINISH_DELIVERY)
+    "answer_delivery_unconfirmed": "Sending this exact answer to the task's room is not confirmed.",
     # Presentation only, not a producer's reason code; the exact code remains in details.
     "reason_undescribed": "The recorded reason has no description yet.",
 }
@@ -844,6 +853,10 @@ def _cause_phrase(code: str, undescribed: Optional[List[str]] = None) -> str:
     return TASK_CAUSE_PHRASES["reason_undescribed"]
 
 
+TERMINAL_DELIVERY_REGISTRY_UNREADABLE = ("Delivery of the final answer could not be confirmed because the delivery "
+                                         "registry could not be read. The result is in task details.")
+
+
 def terminal_delivery_clause(delivery: dict) -> str:
     """The card's one sentence about a delivery the host could not confirm (exhausted / unknown).
 
@@ -851,6 +864,8 @@ def terminal_delivery_clause(delivery: dict) -> str:
     does not — never a claimed copy. The browser twin is terminalDeliveryClause.
     """
     state = delivery.get("state")
+    if state == "unknown" and delivery.get("registry") == "unreadable":
+        return TERMINAL_DELIVERY_REGISTRY_UNREADABLE
     if state == "exhausted" and delivery.get("scope") == "task":
         return "Delivery attempts ran out for a terminal message from this task. The affected answer is unknown."
     sentence = TASK_CAUSE_PHRASES.get(f"terminal_delivery_{state}", "")
@@ -1038,15 +1053,6 @@ def resolve_legacy_continuation_narrative(
     return None
 
 
-def _append_terminal_task_projection(
-    drive_root: Any, task_id: str, task: Dict[str, Any], result: Dict[str, Any],
-    task_done_event: Dict[str, Any],
-) -> bool:
-    from ouroboros.terminal_projection import append_terminal_projection
-
-    return append_terminal_projection(drive_root, task_id, task, task_done_event, result=result)
-
-
 def historical_terminal_projection(entry: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     """Small immutable lifecycle observation, never revived review/cost truth."""
     from ouroboros.task_status import SETTLED_STATUSES
@@ -1071,9 +1077,9 @@ def append_terminal_task_projection(
 ) -> bool:
     """Fail-soft terminal projection; lifecycle cleanup must always continue."""
     try:
-        return _append_terminal_task_projection(
-            drive_root, task_id, task, result, task_done_event,
-        )
+        from ouroboros.terminal_projection import append_terminal_projection
+
+        return append_terminal_projection(drive_root, task_id, task, task_done_event, result=result)
     except Exception:
         log.warning("Failed to append canonical terminal projection for %s", task_id, exc_info=True)
         return False
@@ -1133,25 +1139,6 @@ def _completion_excerpt(result: Dict[str, Any], *, chat_id: Any = None,
     if _stop_receipt_reached_chat(result, chat_id):
         return f"{SALVAGE_EXCERPT_LABEL}."
     return f"{SALVAGE_EXCERPT_LABEL}: {excerpt}"
-
-
-def _custody_debt_reason(reason: str, result: Dict[str, Any], event: Dict[str, Any]) -> tuple:
-    """Current debt stands beside the execution cause, including a retained rail.
-
-    The debt is the record's current list, never its reason (#1583), and healing
-    rewrites only that list. Absence is not proof of reconciliation. An older row's
-    custody stamp is read beneath, from its typed execution reason.
-    """
-    from ouroboros.outcomes import WARN_DELEGATED_CUSTODY_UNRECONCILED, current_custody_debt
-
-    execution_reason = ""
-    for source in (result, event):
-        axes = source.get("outcome_axes") if isinstance(source.get("outcome_axes"), dict) else {}
-        execution = axes.get("execution") if isinstance(axes.get("execution"), dict) else {}
-        typed = _code_text(execution.get("reason_code"))  # a stamp read back as the cause names none
-        execution_reason = execution_reason or ("" if typed == WARN_DELEGATED_CUSTODY_UNRECONCILED else typed)
-    return (execution_reason if reason == WARN_DELEGATED_CUSTODY_UNRECONCILED else reason,
-            WARN_DELEGATED_CUSTODY_UNRECONCILED if current_custody_debt(result, event) else "")
 
 
 # Open-review classes stating a standing limitation (never the merely awaited); all but unreadable say the work went on.
@@ -1223,21 +1210,26 @@ def _completion_verdict(result: Dict[str, Any], event: Dict[str, Any], *, includ
     """
     from ouroboros.outcomes import (
         ACCEPTANCE_ACCEPTED, ACCEPTANCE_BYPASS_REASON_BY_RAIL, REASON_FINAL_MESSAGE, REASON_OWNER_REQUESTED_FINALIZATION, DETAIL_ONLY_WARNINGS,
-        WARN_DELEGATED_CUSTODY_UNRECONCILED, WARN_RESIDUAL_TOOL_ERRORS_WITHOUT_REVIEW, WARN_VERIFICATION_RED, plan_review_awaiting,
+        WARN_DELEGATED_CUSTODY_UNRECONCILED, WARN_RESIDUAL_TOOL_ERRORS_WITHOUT_REVIEW, WARN_VERIFICATION_RED,
+        current_custody_debt, plan_review_awaiting,
     )
     from ouroboros.tool_error_words import (
         configured_actor_cause_key, first_attempt_clause_key, red_check_phrase, residual_tool_errors_phrase)
 
     first_attempt = ""  # the first coding attempt's proven fact, stated beside a different primary reason
-    decision: Dict[str, Any] = {}
+    review: Dict[str, Any] = {}  # the decision and what its author's finish went over (``finish_cause``)
     veto: Dict[str, Any] = {}
     objective: Dict[str, Any] = {}
     completion: Dict[str, Any] = {}
     execution: Dict[str, Any] = {}
     artifacts: Dict[str, Any] = {}
+    unstamped_execution_reason = ""
     for source in (event, result):
         axes = source.get("outcome_axes") if isinstance(source.get("outcome_axes"), dict) else {}
         execution = axes.get("execution") if isinstance(axes.get("execution"), dict) else execution
+        typed = _code_text(execution.get("reason_code"))
+        if typed and typed != WARN_DELEGATED_CUSTODY_UNRECONCILED:
+            unstamped_execution_reason = typed
         artifacts = axes.get("artifacts") if isinstance(axes.get("artifacts"), dict) else artifacts
         value = source.get("task_completion", execution.get("task_completion"))
         if isinstance(value, dict):
@@ -1245,20 +1237,23 @@ def _completion_verdict(result: Dict[str, Any], event: Dict[str, Any], *, includ
         objective = axes.get("objective") if isinstance(axes.get("objective"), dict) else objective
         if isinstance(objective.get("receipt_veto"), dict):
             veto = objective["receipt_veto"]
-        canonical = axes.get("review") if isinstance(axes.get("review"), dict) else None
-        holder = canonical if canonical is not None else source.get("review_status")
-        value = holder.get("acceptance_decision") if isinstance(holder, dict) else None
-        decision = value if isinstance(value, dict) else ({} if canonical is not None else decision)
+        if isinstance(canonical := axes.get("review"), dict):
+            review = canonical
+        elif isinstance(old := source.get("review_status"), dict) and isinstance(old.get("acceptance_decision"), dict):
+            review = {"acceptance_decision": old["acceptance_decision"]}
+    decision = raw_decision if isinstance(raw_decision := review.get("acceptance_decision"), dict) else {}
     status = str(decision.get("status") or "").strip()
     cause = str(decision.get("reason") or "")
     raw_reason = _code_text(result.get("reason_code") or event.get("reason_code"))
+    record = {**event, **result}
     origin = result.get("cancel_origin") or event.get("cancel_origin")
     phase = outcome_phase(result, event)
     from supervisor.owner_stop import owner_stop_ending
     stopped = owner_stop_ending({"reason_code": raw_reason, "cancel_origin": origin,
                                  "outcome_axes": {"execution": execution}})[1] == "stop"
-    reason, custody = _custody_debt_reason(raw_reason, result, event)
-    typed = _code_text(execution.get("reason_code"))
+    # An old custody stamp can hide the cause; current debt is a separate fact (#1583).
+    reason = unstamped_execution_reason if raw_reason == WARN_DELEGATED_CUSTODY_UNRECONCILED else raw_reason
+    custody = WARN_DELEGATED_CUSTODY_UNRECONCILED if current_custody_debt(result, event) else ""
     earlier = execution.get("earlier_stop") if phase == "cancelled" else None
     if ((reason in {REASON_FINAL_MESSAGE, ""} and typed != WARN_DELEGATED_CUSTODY_UNRECONCILED)
             or (typed == "cancelled" and reason == earlier)):
@@ -1297,9 +1292,12 @@ def _completion_verdict(result: Dict[str, Any], event: Dict[str, Any], *, includ
         # state a debt the same record shows as empty. The recorded open-review
         # reason speaks through the wave's class when the record names one.
         detail = veto.get("detail") if veto.get("reason") == reason else ""
+        from ouroboros.task_finalization import resource_refusal_cause
         from ouroboros.working_checkpoint import delivered_answer_cause
         key = configured_actor_cause_key(_plan_review_key(result, event, reason) if reason == "plan_review_advisory"
-                                         else delivered_answer_cause({**event, **result}, reason) or reason, execution)
+                                         else delivered_answer_cause(record, reason) or resource_refusal_cause(record, reason), execution)
+        if key == "resource_refusal_no_resend" and record.get("card_quota_refusal") is True:
+            key = "subscription_window_exhausted"
         incident = provider_incident_line(result) if phase == "error" and reason in {"provider_unavailable", "context_capacity"} else ""
         clause = (" ".join(strip_markdown(str(detail)).split()) if detail
                   else incident or _cause_phrase(key, undescribed))
@@ -1309,7 +1307,8 @@ def _completion_verdict(result: Dict[str, Any], event: Dict[str, Any], *, includ
         clause = ""
     warnings = list(objective.get("warnings") or []) if isinstance(objective.get("warnings"), list) else []
     warnings.append(objective.get("warning") or "")
-    excluded = {"", "delegated_custody_unreconciled", "terminal_delivery_unknown", "terminal_delivery_exhausted"}
+    from ouroboros.project_completion_facts import FINISH_DELIVERY, finish_cause
+    excluded = {"", "delegated_custody_unreconciled", "terminal_delivery_unknown", "terminal_delivery_exhausted", *FINISH_DELIVERY}
     context = [f"Earlier recorded stop: {_cause_phrase(earlier, undescribed)}"] if isinstance(earlier, str) and earlier else []
     if phase == "cancelled" and execution.get("cancel_policy_reason") == "evolution_disabled_in_light_mode":
         context.insert(0, TASK_CAUSE_PHRASES["evolution_disabled_in_light_mode"])
@@ -1318,7 +1317,6 @@ def _completion_verdict(result: Dict[str, Any], event: Dict[str, Any], *, includ
     # The failure the record holds, in owner words; a record without the fact keeps its code's sentence.
     named = {WARN_RESIDUAL_TOOL_ERRORS_WITHOUT_REVIEW: residual_tool_errors_phrase(execution), WARN_VERIFICATION_RED: red_check_phrase(objective)}
     warning_clauses = [named.get(str(w)) or TASK_CAUSE_PHRASES.get(str(w), str(w)) for w in warnings if str(w) not in excluded]
-    record = {**event, **result}
     bundle = record.get("artifact_bundle") if isinstance(record.get("artifact_bundle"), dict) else {}
     artifact_status = bundle.get("status") or record.get("artifact_status") or artifacts.get("status")
     if artifact_status in {"failed", "missing"}:
@@ -1333,7 +1331,9 @@ def _completion_verdict(result: Dict[str, Any], event: Dict[str, Any], *, includ
     remainder_clause = ("Uncommitted files in the saved candidate could not be checked" if remainder.get("state") == "unknown"
                         else f"{count} uncommitted file{'s' if count != 1 else ''} remain{'s' if count == 1 else ''} in the saved candidate"
                         if remainder.get("state") == "known" and type(count) is int and count > 0 else "")
-    line = _join_cause_clauses([clause, first_attempt, *context, *warning_clauses, _cause_phrase(review_cause, undescribed),
+    line = _join_cause_clauses([clause, first_attempt, *context, *warning_clauses,
+                                _cause_phrase(finish_cause(review_cause, review.get("author_finish_over")), undescribed),
+                                *(TASK_CAUSE_PHRASES[code] for code in FINISH_DELIVERY if code in warnings),
                                 _author_stop_rationale(decision, completion), remainder_clause,
                                 str((execution.get("evolution_cleanup") or {}).get("line") or ""),
                                 *_incident_cause_clauses(decision, reason),

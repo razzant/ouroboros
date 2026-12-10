@@ -33,6 +33,8 @@ _PRICE_ONLY = {
     "ouroboros.context_renewal.renewal_view",
     "ouroboros.context_source_view._emergency_host_copies",
     "ouroboros.context_source_view.fresh_room_rows",
+    "ouroboros.context_review_menu.bounded_review_menu",
+    "ouroboros.mermaid_repair._shown",  # reads its done words by their key
     "ouroboros.section_floor.predicted_section",
     "ouroboros.tools.process_facts.check_output_views",
     "ouroboros.tools.review_brief_coupling._diff_page_preview",
@@ -63,8 +65,13 @@ _RELAYS = {
 _SINKS = {_WRITE, _STREAM, _ADDRESS}
 _CALLS = _RELAYS | _SINKS
 _WORDS = re.compile(r"\b(?:" + "|".join(sorted({key.rsplit(".", 1)[1] for key in _CALLS | {_SESSION_CALL}})) + r")\b")
-_VALUE_HELPERS = {"ouroboros.delegate_activity._source_id", "ouroboros.review_ledger.new_record_id"}
-_COPY_ONLY = {"ouroboros.source_retention.RetentionWalk._source", "ouroboros.review_source_closure.promote_source_payload"}
+_VALUE_HELPERS = {"ouroboros.delegate_activity._source_id", "ouroboros.mermaid_repair._source",
+                  "ouroboros.review_ledger.new_record_id"}
+_COPY_ONLY = {
+    "ouroboros.owner_mailbox.promote_owner_attachments",
+    "ouroboros.review_source_closure.promote_source_payload",
+    "ouroboros.source_retention.RetentionWalk._source",
+}
 _FN = (ast.FunctionDef, ast.AsyncFunctionDef)
 _HOLE = "\x01"
 _PARAM = re.compile(r"\x00(\w+)\x00")
@@ -717,13 +724,11 @@ UNROWED_SOURCE_KINDS = frozenset().union(
         "legacy_flat-*.md": "chronicle_import._import",
         "memory_fallback_response-*.md": "memory_fallback._refuse",
         "plan-dialogue-*-*.jsonl": "tools.plan_dialogue.attach_own_dialogue",
-        "plan-evidence-*.txt": "tools.plan_evidence.own_source_retention.retain",
         "plan-revision-*-*.json": "plan_record.retain_revision",
         "review-complete-brief-*.txt": "tools.review_brief_coupling._retrieving_brief",
         "{*,review-letter}-*.txt": "tools.review_brief_coupling._history_reader.reader",
         "review-ledger-*-*-{failure,pending,response}{,-*}-*.txt":
             "review_ledger.build_wave_record review_ledger.settle_from_collected._mutate",
-        "review-ledger-*-*-response-intention-*.txt": "tools.plan_ask.record_reply",
         "review-ledger-*-*-response-report-*.txt": "tools.review_change._as_report",
         "review-ledger-*-author-author_decision-*.txt": "review_history.retain_author_decision",
         "review-ledger-{*,preparation}-author-rebuttal-*.txt": "review_history.prepare_history",

@@ -63,7 +63,7 @@ UNSUPPORTED_PEER = "unsupported_peer"  # non-text frame for a known unbound peer
 _LOCAL_ROW_FRAMES = frozenset({"send_photo", "send_video", "send_document", "send_links", "send_card"})
 
 
-def _retain_dialogue(ctx: Any, evt: dict, mode: str) -> None:
+def _retain_dialogue(ctx: Any, evt: dict, mode: str, *, reply_revision: int | None = None) -> None:
     """Stage explicit outward words, independently of their tool-call batch.
 
     This producer knows which fields it addresses to the human. Progress can
@@ -105,7 +105,10 @@ def _retain_dialogue(ctx: Any, evt: dict, mode: str) -> None:
 
         # The owner rows admitted so far now have a live reply (loop_messages.owner_reply_owed): only a text that
         # lands where my human reads it (a reply stored in the hidden task record answers no one there).
-        ctx._owner_reply_revision = owner_input_revision(ctx)
+        if not private_contact:
+            ctx._owner_reply_revision = owner_input_revision(ctx)
+        elif reply_revision is not None:
+            ctx._owner_reply_revision = max(reply_revision, getattr(ctx, "_owner_reply_revision", None) or 0)
     # Card labels, details and declared assumptions remain exact too. Binary
     # attachments and host-composed card facts are not addressed model prose.
     text = str(next(iter(words.values()))) if len(fields) == 1 else json.dumps(words, ensure_ascii=False, indent=2)
@@ -219,7 +222,8 @@ def _delivery_chat(root: Any, evt: Dict[str, Any]) -> Any:
                                            evt.get("root_task_id")) or evt.get("chat_id")
 
 
-def deliver_owner_event(ctx: Any, evt: Dict[str, Any]) -> str:
+def deliver_owner_event(ctx: Any, evt: Dict[str, Any], *, retain_dialogue: bool = True,
+                        reply_revision: int | None = None) -> str:
     """Deliver an owner-directed chat event live, or buffer it. Returns ``"live"``,
     ``"deferred"``, ``UNDELIVERED`` or ``UNSUPPORTED_PEER``; receipts keep the distinction.
 
@@ -227,12 +231,53 @@ def deliver_owner_event(ctx: Any, evt: Dict[str, Any]) -> str:
     can resolve project binding for live deliveries exactly as it does for the
     end-of-task drain.
     """
-    from ouroboros.contracts.chat_id_policy import is_a2a_chat_id
+    from ouroboros.contracts.chat_id_policy import WEB_UI_CHAT_ID, is_a2a_chat_id
+    from ouroboros.dialogue_provenance import presence_caller_binding
+    from ouroboros.dialogue_store import OWNER_ROOMS
+
+    def _record_main_delivery(mode: str) -> None:
+        if is_a2a_chat_id(evt.get("chat_id")):
+            return
+        from ouroboros.project_dialogue import ROOM_FIXED_ROW_TYPES
+        from ouroboros.projects_registry import project_thread_name
+        from ouroboros.tool_access import canonical_data_root
+
+        kind = evt.get("type")
+        owner_visible_kind = kind in (*_LOCAL_ROW_FRAMES, "send_message", "send_quiz")
+        fixed_room = evt.get("system_type") in ROOM_FIXED_ROW_TYPES or (
+            kind == "send_quiz" and bool(evt.get("presence_contact")))
+        try:
+            if fixed_room:
+                chat = evt.get("chat_id")
+                project_name = (None if chat == WEB_UI_CHAT_ID or is_a2a_chat_id(chat)
+                                else project_thread_name(canonical_data_root(ctx), chat))
+            else:
+                chat, project_name = _resolved_room(ctx, evt)
+        except Exception:
+            if owner_visible_kind:
+                ctx._main_message_sent_latest = False
+            return
+        if not owner_visible_kind:
+            return
+        in_main = project_name is None and type(chat) is int and (
+            chat == WEB_UI_CHAT_ID
+            or (OWNER_ROOMS[0] <= chat <= OWNER_ROOMS[1] and presence_caller_binding(ctx) is None)
+        )
+        if in_main:
+            ctx._main_message_sent = True
+            if mode != "live":
+                ctx._main_message_sent_latest = False
+            elif kind == "send_message":
+                ctx._main_message_sent_latest = True
+        elif project_name is not None or lands_with_my_human(ctx, evt):
+            ctx._main_message_sent_latest = False
 
     def _accepted(mode: str) -> str:
         if not is_a2a_chat_id(evt.get("chat_id")):
             ctx._owner_message_sent = True
-        _retain_dialogue(ctx, evt, mode)
+        _record_main_delivery(mode)
+        if retain_dialogue:
+            _retain_dialogue(ctx, evt, mode, reply_revision=reply_revision)
         return mode
 
     def _deferred() -> str:

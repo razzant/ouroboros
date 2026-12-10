@@ -9,13 +9,15 @@ import pytest
 
 
 
-@pytest.mark.parametrize("surface", ["http", "ws", "ws_chat", "external", "external_correlated"])
+@pytest.mark.parametrize("surface", ["http", "http_unconfirmed", "ws", "ws_chat", "ws_unconfirmed", "external",
+                                     "external_correlated", "external_unconfirmed"])
 def test_panic_reaches_emergency_owner_with_stalled_normal_consumer(tmp_path, surface):
     from ouroboros.test_environment import isolated_environment
+    from tests._shared import suite_python
 
     repo = pathlib.Path(__file__).resolve().parents[1]
     result = subprocess.run(
-        [sys.executable, "-m", "tests.test_panic_live_ingress", surface], cwd=repo,
+        [suite_python(), "-m", "tests.test_panic_live_ingress", surface], cwd=repo,
         env=isolated_environment(tmp_path, repo), capture_output=True, text=True, timeout=40)
     assert result.returncode == 0, result.stdout + result.stderr
     assert "PANIC_INGRESS_OK" in result.stdout
@@ -24,8 +26,9 @@ def test_panic_reaches_emergency_owner_with_stalled_normal_consumer(tmp_path, su
 @pytest.mark.parametrize("surface", ["http_unbound", "ws_unbound", "ws_chat_unbound", "external_unbound"])
 def test_panic_unavailable_never_enters_ordinary_admission(tmp_path, surface):
     from ouroboros.test_environment import isolated_environment
+    from tests._shared import suite_python
     repo = pathlib.Path(__file__).resolve().parents[1]
-    result = subprocess.run([sys.executable, "-m", "tests.test_panic_live_ingress", surface], cwd=repo,
+    result = subprocess.run([suite_python(), "-m", "tests.test_panic_live_ingress", surface], cwd=repo,
                             env=isolated_environment(tmp_path, repo), capture_output=True, text=True, timeout=40)
     assert result.returncode == 0, result.stdout + result.stderr
     assert "PANIC_INGRESS_OK" in result.stdout
@@ -59,15 +62,31 @@ def _exercise(surface):
     # No thread drains the inbox. Ordinary consumer and state/chat writes cannot
     # help the emergency path; mark the supervisor live to cover startup routing.
     server._supervisor_thread = SimpleNamespace(is_alive=lambda: True)
-    request_made, completed = threading.Event(), threading.Event()
+    request_made, completed, written = threading.Event(), threading.Event(), threading.Event()
     mp = pytest.MonkeyPatch()
     prior_threads = set(threading.enumerate())
 
     def acknowledged(socket):
         for _ in range(10):
-            if socket.receive_json().get("type") == "panic_accepted":
+            frame = socket.receive_json()
+            if frame.get("type") == "panic_accepted":
+                assert frame.get("persisted") is True, frame  # a page trusts only a frame that says it saved
+                assert written.is_set(), "acknowledged before its stop was saved for the next start (#5015)"
                 return
         raise AssertionError("missing immediate Panic acceptance")
+
+    def save_input(*_a):
+        request_made.wait(1)
+        if surface.endswith("_unconfirmed"):
+            raise OSError("fixture: the saved input cannot be written")
+        written.set()
+
+    def unconfirmed(response, **shape):
+        # The stop runs and nothing says it was refused; it says the saved stop is unconfirmed (#5015).
+        from ouroboros.server_control import PANIC_UNCONFIRMED
+        assert response.status_code == 503, response.text
+        assert response.json() == {**shape, "error": PANIC_UNCONFIRMED, "code": "panic_unconfirmed"}
+        assert not written.is_set()
 
     def forbidden(*_a, **_k):
         raise AssertionError("emergency request reached ordinary state/chat I/O")
@@ -89,7 +108,7 @@ def _exercise(surface):
     mp.setattr("ouroboros.platform_layer.kill_process_on_port", lambda *_a: None)
     mp.setattr(server_control, "_persist_panic_controls", lambda *_a: None)
     mp.setattr(server_control, "_record_unconfirmed_daemon_stop", lambda *_a: None)
-    mp.setattr(server_control, "_write_panic_flag", lambda *_a: request_made.wait(1))
+    mp.setattr(server_control, "_write_panic_flag", save_input)
     mp.setattr(server_control.os, "_exit", lambda *_a: completed.set())
     mp.setattr(state, "load_state", forbidden)
     mp.setattr(state, "init", forbidden)
@@ -118,7 +137,10 @@ def _exercise(surface):
                     assert not server_control._restart_stop_requested
                     print("PANIC_INGRESS_OK", surface)
                     return
-                assert response.status_code == 202
+                if surface.endswith("_unconfirmed"):
+                    unconfirmed(response, ok=False)  # never not_accepted: a skill resends only those
+                else:
+                    assert response.status_code == 202 and written.is_set()
         else:
             mp.setattr(server_auth, "get_configured_network_password", lambda: "test-only-password")
             app = server_auth.NetworkAuthGate(Starlette(routes=[
@@ -160,9 +182,13 @@ def _exercise(surface):
                     assert not server_control._restart_stop_requested
                     print("PANIC_INGRESS_OK", surface)
                     return
-                if surface == "http":
+                if surface.startswith("http"):
                     response = client.post("/api/command", headers=headers, json={"cmd": "/panic"})
-                    assert response.status_code == 200
+                    if surface == "http_unconfirmed":
+                        unconfirmed(response)
+                    else:  # its stop saved: the one success an Android host accepts (#5015 X6)
+                        assert response.status_code == 200 and written.is_set()
+                        assert response.json() == {"status": "ok", "persisted": True}
                 elif surface == "ws_chat":
                     # The composer sends slash text as type=chat, not type=command.
                     # Keep an earlier acceptance on this authenticated socket held:
@@ -192,7 +218,18 @@ def _exercise(surface):
                     with client.websocket_connect("/ws", headers=headers) as socket:
                         socket.send_json({"type": "command", "cmd": "/panic"})
                         assert request_made.wait(3), "live WS Panic remained in the ordinary inbox"
-                        acknowledged(socket)
+                        if surface == "ws_unconfirmed":
+                            # Frames are answered in order: the next one's answer comes after the Panic's.
+                            socket.send_json({"type": "command", "cmd": 7})
+                            for _ in range(10):
+                                frame = socket.receive_json()
+                                assert frame.get("type") != "panic_accepted", "an unsaved stop was acknowledged"
+                                if frame.get("type") == "log" and "schema rejected" in frame["data"]["message"]:
+                                    break
+                            else:
+                                raise AssertionError("missing the later frame's answer")
+                        else:
+                            acknowledged(socket)
         assert request_made.wait(3), "live Panic remained in the ordinary inbox"
         assert completed.wait(5)
         # Other commands retain their ordinary routing.
@@ -339,5 +376,276 @@ def test_a_free_slot_follows_the_ordinary_writer_and_reset_closes_it(free_door):
     assert calls == []
 
 
+@pytest.mark.parametrize("early", ["slow", "stuck", "failed", "failed_flush_held"])
+def test_the_hard_exit_looks_at_the_name_within_the_old_bound(tmp_path, monkeypatch, early):
+    """The exit waits for the name to hold Panic's input, never for its flush, within the old final write's
+    bound from its own start. While the name does not hold it, the exit writes it again at once: beside an early
+    write still running (slow, stuck) or in place of one that failed, so no early write holds it (#5015 R7)."""
+    import os
+    import threading
+    import time
+
+    from ouroboros import installation_stop, server_control
+
+    release, second, calls = threading.Event(), threading.Event(), []
+    real = installation_stop.write_panic_input
+
+    class _Os:  # the flush held until the release below
+        def __getattr__(self, name):
+            return getattr(os, name)
+
+        @staticmethod
+        def fsync(fd):
+            assert release.wait(5)
+            os.fsync(fd)
+
+    def early_write(root, placed=None):
+        calls.append(root)
+        if len(calls) == 1:
+            if early.startswith("failed"):
+                raise OSError("fixture: the early write fails")
+            # Still running when the exit looks: it ends beside the exit's write (slow) or after the release (stuck).
+            (second if early == "slow" else release).wait(5)
+        else:
+            second.set()
+        real(root, placed)
+
+    monkeypatch.setattr(server_control, "PANIC_INPUT_BOUND_SEC", 1.0)
+    monkeypatch.setattr(installation_stop, "write_panic_input", early_write)
+    if early == "failed_flush_held":
+        monkeypatch.setattr(installation_stop, "os", _Os())
+    try:
+        server_control.publish_panic_input(tmp_path)
+        started = time.monotonic()
+        saved = server_control._panic_input_saved(tmp_path)
+        elapsed = time.monotonic() - started
+        held = server_control.panic_input_written(0.1, tmp_path)  # read while the release below is still owed
+    finally:
+        release.set()
+    assert saved and elapsed < 0.9  # the exit's own write placed it: never the bound, never an early write's end
+    assert not held or early != "failed_flush_held"  # a held flush is never reported written
+    assert len(calls) == 2
+    assert server_control.panic_input_written(5, tmp_path)  # what a later acknowledgement reads, flushed
+    assert installation_stop.installation_panic(tmp_path)
+    for thread in [thread for thread in threading.enumerate() if thread.name == "panic-input"]:
+        thread.join(5)  # the early write the exit wrote beside ends here too
+
+
+def test_an_acknowledgement_waits_for_the_flush_the_exit_does_not(tmp_path, monkeypatch):
+    import os
+    import threading
+    import time
+
+    from ouroboros import installation_stop, server_control
+
+    entered, release = threading.Event(), threading.Event()
+
+    class _Os:
+        def __getattr__(self, name):
+            return getattr(os, name)
+
+        @staticmethod
+        def fsync(fd):
+            entered.set()
+            assert release.wait(5)
+            os.fsync(fd)
+
+    monkeypatch.setattr(installation_stop, "os", _Os())
+    try:
+        server_control.publish_panic_input(tmp_path)
+        assert entered.wait(5)
+        started = time.monotonic()
+        assert server_control._panic_input_saved(tmp_path) and time.monotonic() - started < 1.0
+        assert installation_stop.installation_panic(tmp_path)  # the next start reads it already
+        assert not server_control.panic_input_written(0.1, tmp_path)
+    finally:
+        release.set()
+    assert server_control.panic_input_written(5, tmp_path)
+
+
+_BARRIERS = {"before_write": "BEFORE_WRITE", "after_write": "AFTER_WRITE", "after_confirm": "AFTER_CONFIRM",
+             "after_ack": "AFTER_ACK", "flush_held": None}
+_ANSWERS = {"before_write": ["ANSWER 503"], "after_write": ["ANSWER 503"], "after_confirm": [],
+            "after_ack": ["ANSWER 200"], "flush_held": []}  # flush_held: its own check below
+
+
+@pytest.mark.parametrize("barrier", list(_BARRIERS))
+def test_a_panic_killed_at_its_barrier_leaves_what_it_acknowledged(tmp_path, monkeypatch, barrier):
+    """A real authenticated POST /api/command in this test's own child, killed by its handle at a barrier; then
+    the next start's restore and resume in this process. An acknowledged Panic survives; one killed after its write
+    but before its flush does too, and so does one killed once its save was confirmed but before any answer left
+    (``after_confirm``: the client saw no success); one killed before its write was never acknowledged (#5015).
+    ``flush_held``: nothing
+    kills it; its flush held for good, its own hard exit ends it with 99, never acknowledged, the input in place.
+    Deterministic (W7): the writer stays at its barrier through the door's decision, and the parent kills only after
+    the client printed the door's answer: unconfirmed (503) at a write or flush held for good. At ``after_ack`` and
+    ``flush_held`` no byte is written before the door waits for it, so a door that answers before its save answers
+    with nothing saved. A killed child's stop is held at its start, so nothing its exit writes races the barrier."""
+    import threading
+
+    from ouroboros.control_actor import mind_control
+    from ouroboros.installation_stop import PANIC_RECEIPT, installation_panic, panic_input
+    from ouroboros.presence_admission import assignment_hold
+    from ouroboros.test_environment import isolated_environment
+    from ouroboros.work_stop import current_stop
+    from supervisor import worker_chat_lane
+    from tests._budget_pause_exact_helpers import _install_queue
+    from tests._shared import suite_python
+    from tests.test_model_sleep import _cold_park
+    from tests.test_state_authority import _prior
+
+    repo = pathlib.Path(__file__).resolve().parents[1]
+    env = isolated_environment(tmp_path, repo)
+    root = pathlib.Path(env["OUROBOROS_DATA_DIR"])
+    q, state, workers = _install_queue(root, monkeypatch)
+    state.save_state(_prior())
+    monkeypatch.setattr(state, "budget_remaining", lambda *a, **kw: 5.0)
+    _cold_park(root, monkeypatch, workers, wake_after_sec=3600)
+    assert q.persist_queue_snapshot(reason="before_panic")
+    lines, reached = [], threading.Event()
+    child = subprocess.Popen([suite_python(), "-m", "tests.test_panic_live_ingress", f"durable_{barrier}"], cwd=repo,
+                             env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+
+    def read():
+        for line in child.stdout:
+            lines.append(line.strip())
+            answered = any(seen.startswith("ANSWER") for seen in lines)
+            if (answered or not _ANSWERS[barrier]) and _BARRIERS[barrier] in lines \
+                    or "ANSWER 200" in lines and barrier != "after_ack":
+                reached.set()  # its barrier and the door's answer, or an acknowledgement that must not come
+        reached.set()  # the child ended
+
+    reader = threading.Thread(target=read, name="fixture-child-output", daemon=True)
+    reader.start()
+    try:
+        if _BARRIERS[barrier]:
+            assert reached.wait(60), "\n".join(lines)
+        else:
+            assert child.wait(60) == 99, "\n".join(lines)  # its own Panic exit, the flush still held
+    finally:
+        child.kill()  # this test's own child, by its own handle (nothing once it was reaped)
+        child.wait(10)
+        reader.join(5)
+    answers = [line for line in lines if line.startswith("ANSWER")]  # all read before the kill was decided
+    if barrier == "flush_held":  # its own exit ends the door's wait; a 503 that came first acknowledges nothing either
+        assert answers in ([], ["ANSWER 503"]), lines
+    else:
+        assert answers == _ANSWERS[barrier] and _BARRIERS[barrier] in lines, lines
+    workers.PENDING.clear()
+    assert q.restore_pending_from_snapshot() == 1
+    identity = panic_input(root)
+    worker_chat_lane.auto_resume_after_restart()
+    after, sleeper = state.load_state(), current_stop(workers.PENDING[0])
+    if barrier == "before_write":  # nothing was saved, and nothing said it was
+        assert not identity and PANIC_RECEIPT not in after and after["bg_consciousness_enabled"] is True
+        assert sleeper.get("release") != "owner" and assignment_hold(root) == ""
+        return
+    assert identity and after[PANIC_RECEIPT] == identity and not installation_panic(root)
+    assert (root / "state/panic_stop.flag").read_bytes() == b""
+    assert after["bg_consciousness_enabled"] is False and after["evolution_mode_enabled"] is False
+    assert sleeper["release"] == "owner" and assignment_hold(root) == "panic"
+    with mind_control("mind", "continue saved work"):
+        assert q.resume_budget_paused_task("sleeper")["error"] == "panic_requires_owner_resume"
+
+
+def _durable(barrier):
+    """The child: one authenticated Panic over the real HTTP door, held at ``barrier`` until its parent kills it.
+    The parent's saved state and queue stay as they are; no worker, engine or service is touched."""
+    import os
+    import threading
+    from types import SimpleNamespace
+
+    from starlette.applications import Starlette
+    from starlette.routing import Route
+    from starlette.testclient import TestClient
+
+    import server
+    from ouroboros import config, installation_stop, server_auth, server_control, utils
+    from ouroboros.gateway import control
+    from supervisor import message_bus, state
+
+    root = pathlib.Path(config.DATA_DIR)
+    state.init(root)
+    bridge = message_bus.LocalChatBridge()
+    bridge.panic = server_control.PanicIngress(server._startup_owner_command("/panic"))
+    message_bus.init(drive_root=root, chat_bridge=bridge)
+    server._supervisor_thread = SimpleNamespace(is_alive=lambda: True)
+    forever, deciding = threading.Event(), threading.Event()  # deciding: the door waits for the saved stop
+    mp = pytest.MonkeyPatch()
+    real_confirmed = server_control.panic_input_confirmed
+
+    async def confirmed(*args, **kwargs):
+        deciding.set()
+        saved = await real_confirmed(*args, **kwargs)
+        if saved and barrier == "after_confirm":
+            held("AFTER_CONFIRM")  # the save confirmed, its answer not yet sent
+        return saved
+
+    def held(marker):
+        print(marker, flush=True)
+        forever.wait()
+
+    real_write = utils.write_bytes_atomic
+
+    def write(path, content, **kwargs):
+        if barrier == "before_write" and pathlib.Path(path).name == "panic_stop.flag":
+            held("BEFORE_WRITE")
+        return real_write(path, content, **kwargs)
+
+    class _Os:
+        def __getattr__(self, name):
+            return getattr(os, name)
+
+        @staticmethod
+        def open(path, flags, mode=0o777, **kwargs):  # the input's own new file, before any byte of it
+            if pathlib.Path(path).name.startswith(".panic_stop.flag.tmp"):
+                if barrier == "before_write":
+                    held("BEFORE_WRITE")
+                if barrier in ("after_confirm", "after_ack", "flush_held"):
+                    deciding.wait()  # nothing saved before the door waits: one answering first answers unsaved
+            return os.open(path, flags, mode, **kwargs)
+
+        @staticmethod
+        def fsync(fd):
+            if barrier == "after_write":
+                held("AFTER_WRITE")
+            if barrier == "flush_held":
+                forever.wait()
+            os.fsync(fd)
+
+    from ouroboros.startup_historical_audit import audit
+    # A child its parent kills keeps its stop at the start, so the exit's own writes never race the barrier.
+    mp.setattr(audit, "stop", (lambda: None) if barrier == "flush_held" else forever.wait)
+    mp.setattr("ouroboros.local_model.get_manager", lambda **_kw: None)
+    mp.setattr("ouroboros.claudexor_daemon.get_owned_daemon", lambda **_kw: None)
+    mp.setattr("ouroboros.tools.shell.kill_all_tracked_subprocesses", lambda **_kw: [])
+    mp.setattr("ouroboros.workspace_executor.kill_all_foreground", lambda *_a, **_k: [])
+    mp.setattr("ouroboros.tools.services.kill_all_services", lambda *_a, **_k: [])
+    mp.setattr("ouroboros.extension_companion.panic_kill_all", lambda **_kw: [])
+    mp.setattr("multiprocessing.active_children", lambda: [])
+    mp.setattr("ouroboros.platform_layer.kill_process_on_port", lambda *_a: None)
+    mp.setattr("ouroboros.process_scope.panic_scope_census", lambda *_a, **_k: None)
+    mp.setattr("ouroboros.process_custody.stop_ledgered_processes", lambda *_a, **_k: [])
+    mp.setattr(server_control, "_persist_panic_controls", lambda *_a: None)  # the dying generation saves no controls
+    mp.setattr(server_control, "_record_unconfirmed_daemon_stop", lambda *_a: None)
+    if barrier != "flush_held":  # there the real hard exit ends this child
+        mp.setattr(server_control.os, "_exit", lambda *_a: forever.wait())
+    mp.setattr(utils, "write_bytes_atomic", write)
+    mp.setattr(installation_stop, "os", _Os())
+    mp.setattr(server_control, "panic_input_confirmed", confirmed)
+    mp.setattr(server_auth, "get_configured_network_password", lambda: "test-only-password")
+    app = server_auth.NetworkAuthGate(Starlette(routes=[Route("/api/command", control.api_command, methods=["POST"])]))
+    with TestClient(app) as client:
+        response = client.post("/api/command", headers={"Authorization": "Bearer test-only-password"},
+                               json={"cmd": "/panic"})
+        print("ANSWER", response.status_code, flush=True)
+        if barrier == "after_ack":
+            held("AFTER_ACK")
+        forever.wait()
+
+
 if __name__ == "__main__":
-    _exercise(sys.argv[1])
+    if sys.argv[1].startswith("durable_"):
+        _durable(sys.argv[1].removeprefix("durable_"))
+    else:
+        _exercise(sys.argv[1])

@@ -90,6 +90,41 @@ def test_registered_catalogs_join_the_enumeration(monkeypatch):
                                                  "context": {"table": "tg.phase", "note": "Telegram's card phase word"}}
 
 
+@pytest.mark.parametrize("provenance", ["owner", "imported", "generated"])
+def test_delivery_words_keep_their_schema_one_keys_and_refresh_only_stale_generated(tmp_path, provenance):
+    from ouroboros.project_dialogue import terminal_delivery_clause
+
+    registry, unknown = "code:task.cause.terminal_delivery_unknown", "code:task.delivery.unconfirmed"
+    old_registry = "The delivery registry could not be read. The result is in task details."
+    texts = {
+        registry: terminal_delivery_clause({"state": "unknown", "registry": "unreadable"}),
+        unknown: terminal_delivery_clause({"state": "unknown"}),
+    }
+    sources = {registry: old_registry, unknown: texts[unknown]}
+    _ru(tmp_path)
+    entries = {
+        key: {"text": text, "provenance": provenance, "source": sources[key],
+              "source_hash": memory.source_hash(sources[key])}
+        for key, text in [(registry, "Реестр доставки недоступен."), (unknown, "Доставка не подтверждена.")]
+    }
+    memory.update_memory(tmp_path, "ru", lambda doc: {**doc, "entries": entries})
+    path = memory.memory_path(tmp_path, "ru")
+    before = path.read_bytes()
+    assert set(json.loads(before)["entries"]) == set(entries)
+    catalog = gen.catalog_entries()
+    assert texts[registry] != texts[unknown]
+    assert {key: catalog[key]["text"] for key in texts} == texts
+    gen.enqueue_catalog(tmp_path, "ru", prefixes=("task.cause", "task.delivery"))
+    pending = dict(memory.take_pending(tmp_path, "ru", 10_000))
+    assert unknown not in pending
+    if provenance == "generated":
+        assert pending[registry]["context"]["stale"] is True
+        assert pending[registry]["context"]["source"] == texts[registry]
+    else:
+        assert registry not in pending
+    assert path.read_bytes() == before
+
+
 def test_enqueue_catalog_queues_missing_and_stale_codes_but_never_an_owner_pin(tmp_path, monkeypatch):
     monkeypatch.setattr(gen, "_EXTRA_CATALOGS", {})
     _ru(tmp_path)
@@ -278,12 +313,19 @@ def test_the_hook_queues_the_catalog_on_a_language_choice_and_the_worker_drains_
     light.setattr(gen, "_EXTRA_CATALOGS", {})
     _ru(tmp_path)
     catalog = gen.catalog_entries()
-    answers = []
-    # Every batch answers every id with a marked translation.
-    for start in range(0, len(catalog), gen.BATCH_KEYS):
-        count = min(gen.BATCH_KEYS, len(catalog) - start)
-        answers.append(_answer([{"id": i, "text": f"RU#{i}"} for i in range(count)]))
-    client = FakeLight(answers)
+    # Follow the request contract rather than guessing the catalog's queue order.
+    class CatalogLight(FakeLight):
+        def chat(self, **kwargs):
+            batch = json.loads(kwargs["messages"][-1]["content"].split("\n", 1)[1])
+            translated = []
+            for item in batch:
+                text = f"RU#{item['id']} " + item["text"]
+                value = {"forms": dict.fromkeys(("one", "few", "many", "other"), text)} if item["plural"] else {"text": text}
+                translated.append({"id": item["id"], **value})
+            self.answers.append(_answer(translated))
+            return super().chat(**kwargs)
+
+    client = CatalogLight([])
     done = threading.Event()
     frames = []
 
@@ -306,7 +348,7 @@ def test_the_hook_queues_the_catalog_on_a_language_choice_and_the_worker_drains_
     assert doc["entries"]["code:task.headline.done"]["text"].startswith("RU#")
     assert all(frame["type"] == "ui_i18n_updated" for frame in frames)
     assert gen.generator_status()["state"] == "idle" and gen.generator_status()["applied"] == len(catalog)
-    assert len(client.calls) == len(answers)
+    assert client.calls and not client.answers
 
 
 def test_the_worker_stops_when_the_language_changes_under_it(tmp_path, light):

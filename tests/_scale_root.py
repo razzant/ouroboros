@@ -51,7 +51,7 @@ the process data root then write there) and ``OUROBOROS_SETTINGS_PATH``, when se
 ``settings.json``: ``python -m tests._scale_root ROOT K OUT.json``. The
 build names ``<home>/worktrees`` the process's worktree root, as the measured boot must too; the
 meter's execution root is the copies' own folder inside it, so resolving the configured root on a
-pass is no walk of a checkout. The root's configured budget (state and ``settings.json``) is the limit its
+pass is no walk of a checkout. The root's configured budget (its ``settings.json``) is the limit its
 money is settled under (``spend_limit_usd``), so an owner's turn has room at every size; ``facts["budget"]``
 records what admission reads back from the root: the budget its settings resolve to (no limit is handed to
 the read), the settled spend and what remains.
@@ -409,7 +409,8 @@ def execution_root(root: pathlib.Path) -> pathlib.Path:
 def checkout(exec_root: pathlib.Path, name: str, *, legacy: bool = False) -> Tuple[pathlib.Path, str]:
     """A private copy of a fixture source (``snap-<name>``, owned by ``<name>-task``) whose declared
     evidence folder holds a read-only Git object (copied as Git writes them, 0444), a log, and a
-    symlinked entry (a recorded gap). ``legacy``: its record carries ``file_baseline``, as a copy made
+    linked entry (a recorded gap): a symlink, or on Windows without the symlink privilege a junction to
+    a non-empty folder outside it. ``legacy``: its record carries ``file_baseline``, as a copy made
     before the one-primitive update does, so its checkout stays until disposition."""
     from ouroboros import subagent_worktrees as worktrees
     from ouroboros.delegate_start_instructions import EVIDENCE_DIRNAME
@@ -432,7 +433,17 @@ def checkout(exec_root: pathlib.Path, name: str, *, legacy: bool = False) -> Tup
     shutil.copy2(loose, kept)
     os.chmod(kept, 0o444)
     (evidence / "check.log").write_text("ran the checks\n" * 50, encoding="utf-8")
-    os.symlink(os.path.join("..", "README.md"), evidence / "linked-readme")
+    try:
+        os.symlink(os.path.join("..", "README.md"), evidence / "linked-readme")
+    except OSError as exc:
+        if getattr(exc, "winerror", None) != 1314:
+            raise
+        import _winapi
+
+        target = exec_root.parent.parent / "sources" / f"{name}-target"
+        target.mkdir(parents=True, exist_ok=True)
+        (target / "outside-marker").write_text("never evidence\n", encoding="utf-8")  # a followed link would copy it
+        _winapi.CreateJunction(str(target), str(evidence / "linked-dir"))
     return area, handle.baseline_sha
 
 
@@ -684,7 +695,7 @@ def build(root: Any, k: int) -> Dict[str, Any]:
     (root / "logs").mkdir(parents=True, exist_ok=True)
     (root / "state").mkdir(parents=True, exist_ok=True)
     limit = spend_limit_usd(k)  # the budget the history's money is settled under, so a turn still has room
-    state.init(root, limit)
+    state.init(root)
     state.init_state()  # a first boot's state, before any history exists
     # No fallback model: the turn law (B10) ends a turn at its first model request, which the driver refuses.
     (root / "settings.json").write_text(json.dumps({"TOTAL_BUDGET": limit, "OUROBOROS_MAX_WORKERS": 2,

@@ -12,6 +12,7 @@ from ouroboros.utils import (
     truncate_review_artifact,  # noqa: F401 -- facade import surface; leaves read it through the call-time handle
 )
 from ouroboros import config as _cfg  # noqa: F401 -- facade import surface; leaves read it through the call-time handle
+from ouroboros import review_frames
 from ouroboros.review_overrides import record_override
 from ouroboros.owner_words import owner_words_text
 from ouroboros.review_substrate import SLOT_ID_PREFIX, TYPED_FAILURE_FACT_KEYS, slot_id_for_row  # noqa: F401 -- facade import surface; leaves read it through the call-time handle
@@ -42,7 +43,7 @@ from ouroboros.tools.review_helpers import (
     build_touched_file_pack,
     pack_omission_note,
     triad_pack_exclusions,
-    build_goal_section,
+    goal_forms,
     build_scope_section,
     review_drive_root,  # noqa: F401 -- facade import surface; leaves read it through the call-time handle
     build_rebuttal_section,
@@ -426,7 +427,8 @@ def _build_preflight_staged(target_repo: str, fallback: str = "") -> str:
 
 # The api pack's guaranteed-fit ladder lives with the rest of the pre-dispatch
 # assembly machinery; the module-level name stays importable and patchable here.
-from ouroboros.tools.review_admission import fit_triad_prompt as _fit_triad_prompt, packet_quorum_limit, packet_seats
+from ouroboros.tools.review_admission import (fit_triad_prompt as _fit_triad_prompt, index_compact_diff, index_moved,
+                                              packet_quorum_limit, packet_seats)
 from ouroboros.tools.review_brief_coupling import release_wave_copies as _release_wave_copies
 
 
@@ -452,7 +454,7 @@ def _triad_governance_context(ctx: ToolContext, touched_paths: list,
                               checklist_section: str, api_models: list, api_slots: list,
                               *, delivery: str = "packet", governance_root=None,
                               layer: str = "body", subject_root: Optional[pathlib.Path] = None,
-                              review_words=None, votes=None):
+                              review_words=None, votes=None, full_files=None):
     """The triad's shared governance tiers for either delivery class.
 
     ``governance_root`` is the installed body (a frozen subject names it; the
@@ -464,7 +466,8 @@ def _triad_governance_context(ctx: ToolContext, touched_paths: list,
     receives BIBLE.md inline from this shared builder. Core layer (the subject
     is not the Ouroboros body): neither document is owed, so nothing is
     declared already inline; ``subject_root`` is the reviewed repository whose
-    own documents the navigation names."""
+    own documents the navigation names. ``full_files`` is a packet's word on its
+    own touched-file pack (``review_admission.pack_carries``)."""
     from ouroboros.tools.governance_context import GovernanceContext, governance_context
 
     if not api_models:
@@ -485,6 +488,7 @@ def _triad_governance_context(ctx: ToolContext, touched_paths: list,
         layer=layer,
         subject_root=subject_root,
         review_words=review_words,
+        full_files=full_files,
     )
 
 
@@ -525,25 +529,44 @@ def _capture_triad_staged_diff(
         return None, None, None
 
 
-def _subject_changed_paths(frozen: Any, target_repo) -> tuple[str, str]:
-    """``(changed, preflight_staged)`` of the reviewed subject: the gate asks the
+def _subject_changed_paths(frozen: Any, target_repo) -> tuple[list, str]:
+    """``(paths, preflight_staged)`` of the reviewed subject: the gate asks the
     staged index of the reading root; a frozen worktree/base..head subject has
-    no staged index to ask and carries its own frozen path set."""
+    no staged index to ask and carries its own frozen path set. ``paths`` are the
+    names as the tree holds them, a line feed included; only the preflight's
+    text joins them into lines."""
     if frozen is not None and not frozen.is_system_index:
-        changed = "\n".join(path for _status, path in frozen.name_status)
-        return changed, format_name_status_for_preflight(
-            "\n".join(f"{status}\t{path}" for status, path in frozen.name_status), fallback=changed)
+        paths = [path for _status, path in frozen.name_status]
+        return paths, format_name_status_for_preflight(
+            "\n".join(f"{status}\t{path}" for status, path in frozen.name_status), fallback="\n".join(paths))
     from ouroboros.tools.review_subject import subject_changes
 
     # NUL-decoded paths: a display-quoted name (a UTF-8 rename on default Git) would not open in the touched-file
     # pack. Git's display form is for the preflight's text alone.
-    changed = "\n".join(path for _status, path, _source in subject_changes(target_repo))
-    if not changed:
+    paths = [path for _status, path, _source in subject_changes(target_repo)]
+    if not paths:
         try:
-            changed = run_cmd(["git", "diff", "--cached", "--name-only"], cwd=target_repo)
+            # Git's display lines, the last resort once the NUL list came back empty.
+            paths = [p for p in run_cmd(["git", "diff", "--cached", "--name-only"], cwd=target_repo).split("\n") if p.strip()]
         except Exception:
-            changed = ""
-    return changed, _build_preflight_staged(target_repo, fallback=changed)
+            paths = []
+    return paths, _build_preflight_staged(target_repo, fallback="\n".join(paths))
+
+
+def _staged_index_tree(frozen: Any, target_repo) -> str:
+    """The tree a staged-index packet's full files are read from, while its diff and file list are read live: the
+    frozen subject's own tree, or the gate's index as written before its reads. "" for a subject with no live index
+    to read (its frozen trees are its evidence) and for an index that cannot be written as a tree (unmerged), which
+    keeps reading the index itself."""
+    from ouroboros.tools.review_binary_context import StagedDiffUnavailable
+    from ouroboros.tools.review_subject import _real_index_tree
+
+    if frozen is not None:
+        return frozen.tree_sha if frozen.is_system_index else ""
+    try:
+        return _real_index_tree(target_repo)
+    except StagedDiffUnavailable:
+        return ""
 
 
 def _review_history_brief(ctx: ToolContext, frozen: Any, rebuttal: str = "") -> dict:
@@ -606,17 +629,23 @@ def _prepare_unified_review(ctx: ToolContext, commit_message: str,
         return prepare_recorded_commit_review(ctx, target_repo=target_repo, layer=layer,
                                               frozen=frozen, review_rebuttal=review_rebuttal)
 
+    index_tree = _staged_index_tree(frozen, target_repo)
     diff_text, subject, capture_block = _capture_triad_staged_diff(ctx, target_repo, frozen=frozen)
     if diff_text is None or not diff_text.strip():  # capture block, advisory skip, or empty diff
         return None, capture_block, True
 
-    changed, preflight_staged = _subject_changed_paths(frozen, target_repo)
+    paths, preflight_staged = _subject_changed_paths(frozen, target_repo)
+    if index_tree and (moved := index_moved(target_repo, index_tree)):
+        ctx._last_review_block_reason = "infra_failure"
+        _handle_review_block_or_warning(ctx, moved, "The staged index changed under the review; nothing was reviewed. ")
+        return None, None, True
     # Reviewers of a managed resolution read the RESOLUTION path set (delta ∪
     # conflict anchors); the preflight staged list stays on the FULL candidate
     # (I2 — full-tree invariants are never narrowed). The release preflight
     # (version carriers, Architecture rows) is the installed body's own contract:
     # a foreign root under the body's rules (layer ``core``) does not carry it.
-    review_changed = "\n".join(subject.touched_paths()) if subject is not None else changed
+    touched_paths = [name for name in (subject.touched_paths() if subject is not None else paths) if name]
+    review_changed = "\n".join(touched_paths)  # the packet's "Changed files" lines; a name keeps its own place above
     preflight_err = _preflight_check(commit_message, preflight_staged, target_repo) if layer == "body" else ""
     if preflight_err:
         from ouroboros.commit_admission import preflight_evidence_unavailable
@@ -646,8 +675,6 @@ def _prepare_unified_review(ctx: ToolContext, commit_message: str,
     history = _review_history_brief(ctx, frozen, review_rebuttal)
     review_history_section = history["whole"]  # every round whole unless the packet cannot hold them (A2_REWORK 12)
 
-    touched_paths = [f.strip() for f in review_changed.strip().splitlines() if f.strip()]
-
     # Per-row identity/delivery/strength from the ONE review-pool builder
     # (``review_pool_slots``): the catalog's marked rows (a never-configured install
     # owns the factory rows minted at the settings read seam), else the Main seat
@@ -658,7 +685,8 @@ def _prepare_unified_review(ctx: ToolContext, commit_message: str,
     from ouroboros.review_execution import ReviewRouteKind
     from ouroboros.reviewer_slot_config import commit_triad_delivery, row_plan_retrieves
     from ouroboros.tools.review_admission import (
-        assemble_packet_prompt, counted_retrieving_seats, prepare_retrieving_seats, seat_vectors)
+        assemble_packet_prompt, commit_checking_source, counted_retrieving_seats, drop_api_rows, pack_carries,
+        prepare_retrieving_seats, seat_vectors, triad_not_dispatched_records)
     try:
         row_plan = seat_vectors(commit_triad_delivery())
     except ValueError as exc:
@@ -686,28 +714,24 @@ def _prepare_unified_review(ctx: ToolContext, commit_message: str,
     words = (frozen.review_words if frozen is not None and frozen.diff_text == diff_text
              else words_for_diff(target_repo, diff_text))
     words_section = words.render(section_budget(_triad_governance_usable_window(api_models, api_slots, votes))) if api_models else ""
-    governance = _triad_governance_context(
-        ctx, touched_paths, checklist_section, api_models, api_slots, votes=votes,
-        governance_root=governance_root, layer=layer, subject_root=subject_root, review_words=words)
 
     # Build touched-file pack for full current context (managed: the reviewed
     # resolution set; binary rows carry the M0 baseline identity). A plain
     # commit withholds the two disclosed pack-exclusion classes (span-only
     # release carriers, prefix-duplicated governance docs); a managed subject
     # keeps every full text — its reviewed delta is M0→staged, not HEAD→staged.
+    pack = {"represent_binary": subject is not None, "m0_tree": getattr(subject, "m0_tree", "") or "",
+            "staged_tree": getattr(subject, "staged_tree", "") or "", "exclude_paths": set()}
+    carries = pack_carries(target_repo, touched_paths, pack, build_touched_file_pack,
+                           tree=pack["staged_tree"] or getattr(frozen, "tree_sha", "") or index_tree)
+    governance = _triad_governance_context(
+        ctx, touched_paths, checklist_section, api_models, api_slots, votes=votes, governance_root=governance_root,
+        layer=layer, subject_root=subject_root, review_words=words, full_files=carries)
     try:
-        exclude_paths, exclusion_note = (set(), "") if subject is not None else triad_pack_exclusions(
-            pathlib.Path(target_repo), touched_paths,
-            prefix_texts=dict(governance.inline_whole_documents),
-        )
-        current_files_section, _omitted = build_touched_file_pack(
-            pathlib.Path(target_repo),
-            touched_paths,
-            represent_binary=subject is not None,
-            m0_tree=getattr(subject, "m0_tree", "") or "",
-            staged_tree=getattr(subject, "staged_tree", "") or "",
-            exclude_paths=exclude_paths,
-        )
+        pack["exclude_paths"], exclusion_note = (set(), "") if subject is not None else triad_pack_exclusions(
+            pathlib.Path(target_repo), touched_paths, prefix_texts=dict(governance.inline_whole_documents),
+            files=pack["files"])
+        current_files_section, _omitted = carries.section()
         if _omitted:
             current_files_section += f"\n\n{pack_omission_note(_omitted)}"
         if exclusion_note:
@@ -717,30 +741,33 @@ def _prepare_unified_review(ctx: ToolContext, commit_message: str,
     except Exception as e:
         log.warning("Failed to build touched file pack for triad review: %s", e)
         current_files_section = f"(touched file pack unavailable: {e})"
+        pack["exclude_paths"] = set(touched_paths)  # no file carries a document now: the selection is made again
+        governance = governance.resettle({}) if getattr(governance, "resettle", None) else governance
 
-    from ouroboros.preflight_receipts import execution_section
     from ouroboros.review_evidence import commit_review_evidence_section, materialize_commit_review_session_view
     task_evidence = dict(getattr(ctx, "_commit_review_evidence", None) or {})
     if any(route is ReviewRouteKind.AGENT_SESSION for route in row_routes):
         task_evidence = materialize_commit_review_session_view(task_evidence, target_repo)
         ctx._commit_review_evidence = task_evidence
+    frames = review_frames.prepared_frames(ctx, row_routes, target_repo)  # the author's frames, frozen at intake
     task_evidence_compact = False
     owner_words, execution = owner_words_text(ctx), dict(getattr(ctx, "_preflight_execution", None) or {})
     # The same subject lines on every seat's brief: its growth, then the selected composition's attribution gap.
     from ouroboros.mutation_attribution import selection_disclosure
     pulse = "\n\n".join(line for line in (review_subject_pulse(target_repo, layer, subject, frozen),
                                           selection_disclosure(getattr(ctx, "_commit_attribution", None))) if line)
-    goal_section = build_goal_section(goal, scope, commit_message, owner_words, execution_section(execution), pulse)
+    goals = goal_forms(goal, scope, commit_message, owner_words, execution, pulse)  # whole, and the exhibit counted
     scope_section = build_scope_section(scope)
 
     def _assemble_prompt(files_section: str, staged_diff: str) -> tuple:
         """Return (prompt, stable_prefix_len) — the packet seat's Part-1 prompt."""
         return assemble_packet_prompt(
             layer=layer, checklist_section=checklist_section, governance=governance,
-            goal_section=goal_section, scope_section=scope_section, files_section=files_section,
+            goal_section=goals.text, scope_section=scope_section, files_section=files_section,
             diff_text=staged_diff, changed_files=review_changed, rebuttal_section=rebuttal_section,
             review_history_section=review_history_section,
-            task_evidence_section=commit_review_evidence_section(task_evidence, delivery="packet", compact=task_evidence_compact),
+            task_evidence_section=review_frames.section_with_frames(commit_review_evidence_section(
+                task_evidence, delivery="packet", compact=task_evidence_compact), frames, delivery="packet"),
             words_section=words_section,
         )
 
@@ -750,6 +777,7 @@ def _prepare_unified_review(ctx: ToolContext, commit_message: str,
         words_section = words.omission()
     if task_evidence or words_section:
         _assemble_prompt.compact_optional_evidence = _compact_task_evidence
+    _assemble_prompt.compact_tests_exhibit = goals.shorten  # the ladder's first step, before anything is cut
 
     def _shorten_history(reason: str) -> None:  # the fit ladder's measured unfit, or an unevidenced window
         nonlocal review_history_section
@@ -759,18 +787,18 @@ def _prepare_unified_review(ctx: ToolContext, commit_message: str,
 
     def _fallback():  # the older selection, with evidence compaction undone: it may fit beside it whole
         nonlocal governance, task_evidence_compact, words_section
-        governance, task_evidence_compact, words_section = governance.fallback, False, full_words
+        governance, task_evidence_compact, words_section, goals.text = governance.fallback, False, full_words, goals.whole
     full_words = words_section
     _assemble_prompt.fallback = _fallback if getattr(governance, "fallback", None) else None
 
-    def _settle(candidate):  # the fit ladder's last word on what the inline share selected
+    def _settle(candidate):  # the fit ladder's word on the governance: without full files, then settled by fit
         nonlocal governance
         governance = candidate
     _assemble_prompt.governance, _assemble_prompt.settle = (lambda: governance), _settle
-    initial = (governance, review_history_section)
+    initial = (governance, review_history_section, task_evidence_compact, words_section, goals.text)
     def _reset():  # the ladder again from the whole reading: a pass that fit no seat keeps none of its cuts
         nonlocal governance, review_history_section, task_evidence_compact, words_section
-        (governance, review_history_section), task_evidence_compact, words_section = initial, False, full_words
+        governance, review_history_section, task_evidence_compact, words_section, goals.text = initial
         _assemble_prompt.shorten_history = _shorten_history if history["choice"] else None
         _assemble_prompt.fallback = _fallback if getattr(governance, "fallback", None) else None
     _assemble_prompt.reset = _reset
@@ -784,8 +812,9 @@ def _prepare_unified_review(ctx: ToolContext, commit_message: str,
         prompt, stable_prefix_len, fit_error = _fit_triad_prompt(
             api_models, _assemble_prompt, current_files_section, diff_text,
             review_changed, target_repo, ctx=ctx, subject=subject, votes=votes, layer=layer,
-            slots=api_slots,  # a frozen non-index subject re-renders ITS pinned trees at -U0
-            compact_diff=(lambda: frozen.render_prompt_diff(0)) if frozen is not None and not frozen.is_system_index else None,
+            slots=api_slots,  # a frozen non-index subject re-renders ITS pinned trees at -U0; a staged index holds its tree
+            compact_diff=(lambda: frozen.render_prompt_diff(0)) if frozen is not None and not frozen.is_system_index
+            else index_compact_diff(target_repo, index_tree) if index_tree else None,
         )
         for i, slot in zip(api_indices, api_slots):
             models[i], row_plan["session_profiles"][i], row_plan["use_local"][i] = slot.model, slot.session_profile, slot.use_local
@@ -797,10 +826,6 @@ def _prepare_unified_review(ctx: ToolContext, commit_message: str,
                 # retrieving rows remain for the counted quorum (an added critic
                 # is heard, never a vote), so the api rows are DROPPED (recorded
                 # loudly, never silent) and the panel proceeds on retrieving delivery.
-                from ouroboros.tools.review_admission import (
-                    drop_api_rows,
-                    triad_not_dispatched_records,
-                )
                 # Seat identity survives the drop: each yielded api seat leaves
                 # a typed $0 not_dispatched actor record, merged into the
                 # durable raw results after the dispatched panel reports.
@@ -827,6 +852,7 @@ def _prepare_unified_review(ctx: ToolContext, commit_message: str,
                 # already IN the fit terminal — fit_triad_prompt replaces the
                 # split clause for a managed subject, never appends below it.
                 ctx._last_review_block_reason = "fixed_overflow"
+                review_frames.release_frames_session_view(frames)  # nothing is sent
                 return None, fit_error, True
 
     # Every retrieving seat receives ITS OWN two-part brief; one seat's missing
@@ -839,6 +865,7 @@ def _prepare_unified_review(ctx: ToolContext, commit_message: str,
         review_words=words)
     if brief_failure is not None:
         _release_wave_copies(retrieving_manifests)  # nothing is sent: the copies made for earlier seats go
+        review_frames.release_frames_session_view(frames)
         failed_slot, exc = brief_failure
         ctx._last_review_block_reason = "infra_failure"
         _handle_review_block_or_warning(
@@ -855,12 +882,11 @@ def _prepare_unified_review(ctx: ToolContext, commit_message: str,
     # prepared packet so the durable prompt record and the api rows' actor
     # records can carry it.
     ctx._last_triad_governance_manifest = list(governance.manifest)
-    from ouroboros.tools.review_admission import commit_checking_source
     return {
         "prompt": prompt, "stable_prefix_len": stable_prefix_len,
         "models": models, "routes": row_routes, "row_plan": row_plan,
         "session_task": "", "target_repo": target_repo,
-        "task_evidence": task_evidence, "preflight_execution": execution,
+        "task_evidence": task_evidence, "preflight_execution": execution, "authored_frames": frames,
         "layer": layer,
         "governance_manifest": list(governance.manifest), "checking_source": commit_checking_source(ctx, row_plan, target_repo, frozen),
         "governance_packet_slots": [slot.slot_id for slot in api_slots],
@@ -918,7 +944,7 @@ def _dispatch_unified_review(ctx: ToolContext, commit_message: str, prepared: di
             row_plan=prepared["row_plan"],
             retry_key=str(prepared.get("retry_key") or ""),
             task_evidence=prepared.get("task_evidence"), preflight_execution=prepared.get("preflight_execution"),
-            layer=str(prepared.get("layer") or "body"),
+            authored_frames=prepared.get("authored_frames"), layer=str(prepared.get("layer") or "body"),
             checking_source=prepared.get("checking_source"),
         )
         result = json.loads(result_json)
@@ -978,7 +1004,8 @@ def _dispatch_unified_review(ctx: ToolContext, commit_message: str, prepared: di
     pending_models = [_review_actor_label(r) for r in pending_rows if (
         r.get("late_result_pending") or str(r.get("operation_state") or "")
         in {"in_flight", "custody_lost"})]
-    rows = rows_from_plan(prepared.get("row_plan") or {}, prepared.get("routes") or [], triad_raw)
+    assigned = prepared.get("assigned_plan") or prepared.get("row_plan") or {}
+    rows = rows_from_plan(assigned, assigned.get("routes") or prepared.get("routes") or [], triad_raw)
     # The decision is over the ASSIGNED seats; a seat the author added beside the
     # pool is heard (its Part-2 findings below) but never counted in the quorum.
     verdict = reduce_verdict(rows, pending=bool(pending_models))
@@ -1082,9 +1109,9 @@ def _dispatch_unified_review(ctx: ToolContext, commit_message: str, prepared: di
         return None
 
     if critical_fails:
-        # All parse issues get a parse_failure block reason.
-        all_parse = all("Could not parse" in f for f in critical_fails)
-        ctx._last_review_block_reason = "parse_failure" if all_parse else "critical_findings"
+        # Unparseable seats never reach this list (they are advisory above), so a
+        # critical answer is always a verdict, whatever words its reason uses.
+        ctx._last_review_block_reason = "critical_findings"
         record_override(ctx, "; ".join(critical_fails[:5]))
         _append_review_warning(
             ctx,

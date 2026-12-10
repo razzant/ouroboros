@@ -84,12 +84,15 @@ def _peer(request: Request) -> dict | None:
     return caller if isinstance(caller, dict) and caller.get("kind") == "peer" else None
 
 
-def _known_budget_exhausted() -> bool:
-    """A known exhausted global budget refuses; an unreadable ledger is unknown, left to the queue's own admission."""
-    from supervisor.state import budget_remaining
+def _known_budget_exhausted(root: Any) -> bool:
+    """A total budget known to be spent refuses new work that needs paid admission: owner 2A's one question
+    (``usage_admission.global_limit_refuses``) asked of the route a new task opens on, read on this request's thread,
+    so work whose next call can still run free is admitted at the limit. An unreadable ledger is unknown, left to
+    the queue's own admission."""
+    from ouroboros.usage_admission import global_limit_refuses
 
     try:
-        return budget_remaining({}, strict=True) <= 0
+        return bool(global_limit_refuses({"metadata": {}}, root=root, read="fetch"))
     except Exception:
         return False
 
@@ -122,11 +125,10 @@ def _link_refusal(request: Request, caller: dict, *, read_only: bool = False) ->
 
 
 def _admission(root: Any, caller: dict, *, new_work: bool) -> tuple[tuple[str, str] | None, Any]:
-    """What a new letter (``new_work``) or a new answer meets after the link checks, and the link's place: the one
-    reading the place's card states (``peer_links.effective_permissions``, a Panic read for new work only). A repeat
-    of what this link already sent never meets it again: it reads, as GET does."""
+    """Link permissions for new work or an answer. Only new work also meets the authoritative Panic check.
+    Already accepted letters still replay and read without readmission."""
     from ouroboros.peer_links import DOOR_REFUSALS, effective_permissions
-    from ouroboros.place_projection import switch_state
+    from ouroboros.presence_admission import assignment_hold
 
     records = _places(root)
     place = records.places.get(caller["place_id"])
@@ -134,9 +136,10 @@ def _admission(root: Any, caller: dict, *, new_work: bool) -> tuple[tuple[str, s
         return ("link_unknown", "this link's place is no longer connected"), None
     effect = effective_permissions(records.peer(caller["place_id"]), state=place.state,
                                    link={"code_check": "confirmed" if caller.get("code_confirmed") else "pending"},
-                                   switch=switch_state(root) if new_work else "")
-    refused = not effect["messages"] or (new_work and not effect["assignments"])
-    return (DOOR_REFUSALS[effect["reason"]] if refused else None), place
+                                   switch=assignment_hold(root) if new_work else "")
+    if not effect["messages"] or (new_work and not effect["assignments"]):
+        return DOOR_REFUSALS[effect["reason"]], place
+    return None, place
 
 
 def _room(place: Any) -> int:
@@ -261,7 +264,7 @@ def _accept_new(request: Request, caller: dict, letter: dict, sha: str, facts: d
         refusal, place = _admission(root, caller, new_work=True)
         if refusal is not None:
             return _refuse(root, *refusal, **facts)
-        if _known_budget_exhausted():
+        if _known_budget_exhausted(root):
             return _refuse(root, "no_budget", "this installation's budget is exhausted", **facts)
         ceiling = letter_ceiling(letter.get("cost_ceiling_usd"))
         metadata = {

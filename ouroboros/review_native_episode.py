@@ -180,14 +180,16 @@ def native_or_packet_attempt_rail(slot: Any, two_send_surface: bool) -> Any:
 
 _INSPECTION_TOOL_NAMES = (
     "read_file", "list_files", "search_code", "query_code", "query_data",
-    "vcs_read", "compact_context", "view_image",
+    "vcs_read", "compact_context", "view_image", "extract_pdf_text", "read_archive", "extract_video_frames",
 )
 
 _NATIVE_REVIEW_INSTRUCTIONS = (
     "You are an independent Ouroboros reviewer running a bounded read-only "
     "inspection episode. Retrieve the evidence yourself with the tools you are "
     "given over the bound repository and admitted retained evidence. You cannot "
-    "modify anything and have no shell. Read LARGE files in bounded chunks "
+    "modify anything and have no shell. None of your tools draws a page, a slide or a web page or plays sound: "
+    "what a person would see or hear there and you could not is \"not seen\", never judged from source, file "
+    "names or bytes. Read LARGE files in bounded chunks "
     "(read_file supports start_line/max_lines and start_char for long lines) instead of requesting a whole large "
     "document at once. The full required review surface may need several working views. "
     "compact_context(inspect=true) reports the observed view, complete units, window "
@@ -295,7 +297,10 @@ def inspection_registry(root: str, drive_root: Any, task_id: str = "") -> tuple[
     Reuses the existing capability machinery wholesale instead of a new
     allowlist mechanism: the ``local_readonly_subagent`` constraint gives
     the read-only operation/root matrix, ``disabled_tools`` trims its
-    broader name allowlist down to inspection tools, and the resource
+    broader name allowlist down to inspection tools (a held tool's registered
+    alias stays: the dispatch guard withholds a spelling pair together, so a
+    withheld ``ocr_pdf`` would withhold ``extract_pdf_text``; the schemas name
+    the held tools only), and the resource
     contract keeps extension/MCP discovery off. ``registry._ctx`` is
     per-instance, so the worker's own registry/context is never touched.
     ``drive_root`` is the data plane the inspection tools may read: an
@@ -312,6 +317,8 @@ def inspection_registry(root: str, drive_root: Any, task_id: str = "") -> tuple[
     from ouroboros.tools.review_helpers import REPO_ROOT
 
     registry = ToolRegistry(repo_dir=_pathlib.Path(root), drive_root=_pathlib.Path(drive_root))
+    held = {*_INSPECTION_TOOL_NAMES, *(entry.name for entry in registry._entries.values()
+                                       if entry.alias_for in _INSPECTION_TOOL_NAMES)}
     ctx = ToolContext(
         repo_dir=_pathlib.Path(root),
         system_repo_dir=REPO_ROOT,
@@ -321,9 +328,7 @@ def inspection_registry(root: str, drive_root: Any, task_id: str = "") -> tuple[
         task_constraint={"mode": "local_readonly_subagent"},
         task_contract={
             "allowed_resources": {"network": False, "web": False},
-            "disabled_tools": sorted(
-                set(LOCAL_READONLY_SUBAGENT_TOOL_NAMES) - set(_INSPECTION_TOOL_NAMES)
-            ),
+            "disabled_tools": sorted(set(LOCAL_READONLY_SUBAGENT_TOOL_NAMES) - held),
         },
     )
     from ouroboros.usage_accounting import current_usage_scope
@@ -407,6 +412,7 @@ class NativeToolRoundReviewExecutor(ReviewSlotExecutor):
         self._round_messages: list[dict] = []
         self._last_persisted_round = 0
         self._tool_abandoned = False  # a loose worker retires this episode's read attribution
+        self._episode_ended = False  # set as the episode removes its scratch (``_execute_bounded``'s late removal)
         self._images = NativeReviewImages()
 
     def _source_root(self) -> Optional[pathlib.Path]:
@@ -688,7 +694,7 @@ class NativeToolRoundReviewExecutor(ReviewSlotExecutor):
             raise
         return self._verdict_result()
 
-    def _inspection_registry(self, root: str, drive_root: Any) -> tuple[Any, List[Dict[str, Any]]]:
+    def _inspection_registry(self, root: str, drive_root: Any, scratch: Any = "") -> tuple[Any, List[Dict[str, Any]]]:
         """``inspection_registry`` pinned to ``root``, read-only, over ``drive_root`` (scratch, or the
         surface's ``policy["native_data_root"]``: a stored paged source or skill index resolves there;
         deep self-review exposes the runtime root while its memory whitelist arrives inline). A body
@@ -696,11 +702,15 @@ class NativeToolRoundReviewExecutor(ReviewSlotExecutor):
         task keeps its own folder, ``plan_ask.planning_roots``) becomes the context's workspace edge, the
         one a candidate author's child records (``tool_access_reads.inherited_read_roots``): its absolute
         paths READ as ``active_workspace``; subject, governance, writes and path class are unchanged.
+        ``scratch``, this episode's own folder (removed when it ends), is ``native_episode_scratch``: the frame
+        cutter writes there and view_image reads there, so a seat's frames never enter the reviewed task's store.
         """
         registry, self._inspection_ctx, schemas = inspection_registry(
             root, drive_root, str(self.assignment.request.task_id or "review"))
         if candidate := str((self.assignment.request.policy or {}).get("native_candidate_root") or ""):
             self._inspection_ctx.task_metadata["parent_workspace"] = {"root": candidate, "mode": "", "source": "system_repo"}
+        if scratch:
+            self._inspection_ctx.task_metadata["native_episode_scratch"] = str(scratch)
         return registry, schemas
 
     def _reprepare_model_call(self, values: dict, *, messages: list) -> dict:
@@ -709,14 +719,14 @@ class NativeToolRoundReviewExecutor(ReviewSlotExecutor):
         Only routing and provider-private continuation state change. The same
         inspection schemas and completed tool results remain on the call.
         """
-        from ouroboros.llm import LLMClient
+        from ouroboros.loop_routes import working_messages_on_model_switch
         from ouroboros.review_records import apply_review_model_override
 
         slot = self.assignment.slot
         updated = apply_review_model_override(slot, {slot.model_role: {
             "model": values["model"], "use_local": values.get("use_local", False),
             "model_account_override": values.get("model_account_override", slot.session_profile)}})
-        messages[:] = LLMClient.sanitize_reasoning_on_model_switch(messages, slot.model, updated.model)
+        messages[:] = working_messages_on_model_switch(messages, slot.model, updated.model)
         self.assignment = replace(self.assignment, slot=updated)
         self._refresh_window(values.pop("_model_observed_route", None))
         self._retire_reasoning(messages, values.get("tools"), self._rounds_used + 1)
@@ -761,7 +771,7 @@ class NativeToolRoundReviewExecutor(ReviewSlotExecutor):
 
         try:
             end_reason = "registry_unavailable"
-            registry, schemas, messages, transcript_chars = self._open_episode(root, data_root or scratch)
+            registry, schemas, messages, transcript_chars = self._open_episode(root, data_root or scratch, scratch)
             end_reason = "running"
             logical_deadline = getattr(self, "_logical_deadline_monotonic", None)
             while True:
@@ -915,6 +925,7 @@ class NativeToolRoundReviewExecutor(ReviewSlotExecutor):
                 episode.setdefault(key, value)
             # Only the host's own scratch is removed; an opted-in data root
             # belongs to the caller and survives a failed episode untouched.
+            self._episode_ended = True
             shutil.rmtree(scratch, ignore_errors=True)
             if (not final_answer or episode.get("native_incomplete")) and any(
                 m.get("role") == "assistant" for m in messages
@@ -996,14 +1007,15 @@ class NativeToolRoundReviewExecutor(ReviewSlotExecutor):
             })
         self._raw_transcript = final_answer
 
-    def _open_episode(self, root: str, drive_root: Any) -> tuple[Any, List[Dict[str, Any]], List[Dict[str, Any]], int]:
-        """Complete the assignment before declaring its stable cache prefix."""
+    def _open_episode(self, root: str, drive_root: Any,
+                      scratch: Any = "") -> tuple[Any, List[Dict[str, Any]], List[Dict[str, Any]], int]:
+        """Complete the assignment before declaring its stable cache prefix (``scratch``: ``_inspection_registry``)."""
         if not root:
             raise ReviewRouteUnavailable(
                 "native tool-round slot has no session root: the surface must name "
                 "the repository root the reviewer episode runs in",
                 code="session_root_missing")
-        registry, schemas = self._inspection_registry(root, drive_root)
+        registry, schemas = self._inspection_registry(root, drive_root, scratch)
         policy = self.assignment.request.policy or {}
         required = policy.get("native_required_sources")
         ref = None if required is None else (
@@ -1081,10 +1093,19 @@ class NativeToolRoundReviewExecutor(ReviewSlotExecutor):
         remaining = dispatch_deadline_remaining_sec()
         if remaining is not None:
             timeout = min(timeout, max(0.0, remaining))
+        scratch = (getattr(getattr(registry, "_ctx", None), "task_metadata", None) or {}).get("native_episode_scratch")
+
         def execute():
             from ouroboros.delegate_output import staged_read_delivery_scope
-            with staged_read_delivery_scope():
-                return registry.execute_result(name, args)
+            try:
+                with staged_read_delivery_scope():
+                    return registry.execute_result(name, args)
+            finally:
+                # A loose worker may still write into the episode's scratch (a frame), even while the episode's
+                # own removal runs. Finishing after the episode ended, it removes that scratch before its future
+                # settles, so nothing that waits for settled work sees it done first; earlier, it leaves it.
+                if scratch and self._episode_ended:
+                    shutil.rmtree(scratch, ignore_errors=True)
 
         with abandoned_on_timeout(timeout) as submit:
             from ouroboros.tool_custody import submit_tool_future

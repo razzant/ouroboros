@@ -140,7 +140,7 @@ test('the Safety scale reads Off, Outgoing, + Commands wherever it is drawn, and
     for (const id of ['OUROBOROS_SAFETY_MODE', 'OUROBOROS_CONSCIOUSNESS_SAFETY_MODE']) {
         assert.deepEqual(page.row(id).querySelectorAll('[data-setting-value]').map((button) => button.textContent), ['Off', 'Outgoing', '+ Commands']);
     }
-    assert.equal(page.meta('OUROBOROS_SAFETY_MODE'), 'Also checks selected commands and inline scripts. It does not open the files they run (including tests) or check ordinary file edits.');
+    assert.equal(page.meta('OUROBOROS_SAFETY_MODE'), 'Also checks selected commands and edits, including some hooks, skill files and agent instructions. Routine reads, test runs and ordinary edits in your workspace or home usually need no model check. It does not inspect files a command loads or restrict program access.');
     assert.equal(page.meta('OUROBOROS_CONSCIOUSNESS_SAFETY_MODE'), 'Messages, posts, skills, connectors and starting work are read first.');
     // No module of the client spells the old labels of this scale beside its stored values.
     for (const name of fs.readdirSync(new URL('../modules/', import.meta.url)).filter((file) => file.endsWith('.js'))) {
@@ -172,7 +172,7 @@ test('Permissions paints both Safety sources, drops the old source on press, and
             routes.set(route, async (...args) => { await write.promise; return send(...args); });
         } });
     assert.match(page.meta(owner), /read first\. From the launch environment\.$/);
-    assert.match(page.meta(own), /ordinary file edits\. Saved in Settings\.$/);
+    assert.match(page.meta(own), /or restrict program access\. Saved in Settings\.$/);
     known = false;
     await page.shown();
     assert.equal(page.meta(own), 'Could not read the Safety level. Reopen Settings to try again.');
@@ -185,7 +185,7 @@ test('Permissions paints both Safety sources, drops the old source on press, and
     const press = page.press(page.option(owner, 'full'));
     await settle();
     try {
-        assert.match(page.meta(owner), /^Also checks selected commands and inline scripts\./);
+        assert.match(page.meta(owner), /^Also checks selected commands and edits,/);
         assert.doesNotMatch(page.meta(owner), /From the launch environment/);
     } finally {
         write.resolve();
@@ -1018,6 +1018,97 @@ test('a page opened after a read paints its own facts and tunes its choices from
     await settle();
     assert.deepEqual(access(), before);
 });
+
+for (const path of ['computer', 'permissions']) {
+    test(`${path}: a page of rows opened cold applies the first read that lands, whoever made it: its own failed, a neighbour's answered`, async (t) => {
+        forgetSettingRows();
+        const env = setup(t);
+        const server = fakeServer(env.routes);
+        const document = server.document;
+        server.document = () => {
+            const read = document();
+            Object.assign(read._meta, { reachability: 'lan_reachable', recommended_url: 'http://192.0.2.1:8000' });
+            read._meta.policy_state.deployment = { access_max: 'pro', min_coverage: 'full', checker: { model: 'anthropic@safety::checker' } };
+            return read;
+        };
+        const answer = env.routes.get('/api/settings');
+        const gates = [];
+        env.routes.set('/api/settings', async (url, init = {}) => {
+            if (init.method === 'POST') return answer(url, init);
+            const gate = deferred();
+            gates.push(gate);
+            return (await gate.promise) ? answer(url, init) : response({ error: 'offline' }, 500);
+        });
+        const neighbour = readSettings().catch(() => null);  // another page's read, made first and still out
+        const container = new NodeStub();
+        const handle = settingsPageFor(path).mount(container, { path, row: '', ctx: { readSettings } });
+        env.window.dispatchEvent(new CustomEvent('ouro:settings-page-shown', { detail: { path } }));
+        await settle();
+        gates.slice(1).forEach((gate) => gate.resolve(false));  // the page's own read fails
+        await settle();
+        gates[0].resolve(true);
+        await neighbour;
+        await settle();
+        const row = (id) => container.querySelectorAll('[data-setting-row]').find((node) => node.dataset.settingRow === id);
+        if (path === 'computer') {
+            assert.match(container.querySelector('[data-lan-address]').textContent, /^http:\/\/192\.0\.2\.1:8000/, 'This computer says the address for other devices');
+        } else {
+            const offered = row('OUROBOROS_RUNTIME_MODE').querySelectorAll('[data-setting-value]').map((button) => button.dataset.settingValue);
+            assert.equal(offered.includes('cyber_pro'), false, 'Permissions offers nothing the organization closes');
+        }
+        handle.unmount();
+    });
+}
+
+for (const path of ['computer', 'permissions']) {
+    test(`${path}: a page of rows ends on the document the reader accepted when its own read answers late with an older one`, async (t) => {
+        forgetSettingRows();
+        const env = setup(t);
+        const server = fakeServer(env.routes);
+        const document = server.document;
+        let newer = false;  // the newer document: reached on the network, an organization holding Access at Pro
+        server.document = () => {
+            const read = document();
+            if (!newer) return read;
+            Object.assign(read._meta, { reachability: 'lan_reachable', recommended_url: 'http://192.0.2.1:8000' });
+            read._meta.policy_state.deployment = { access_max: 'pro', min_coverage: 'full', checker: { model: 'anthropic@safety::checker' } };
+            return read;
+        };
+        const answer = env.routes.get('/api/settings');
+        const gates = [];
+        env.routes.set('/api/settings', async (url, init = {}) => {
+            if (init.method === 'POST') return answer(url, init);
+            const gate = deferred();
+            gates.push(gate);
+            await gate.promise;
+            return answer(url, init);
+        });
+        const container = new NodeStub();
+        const handle = settingsPageFor(path).mount(container, { path, row: '', ctx: { readSettings } });
+        env.window.dispatchEvent(new CustomEvent('ouro:settings-page-shown', { detail: { path } }));
+        await settle();
+        const own = gates.slice();
+        assert.ok(own.length > 0, 'the page made its own read');
+        newer = true;
+        const neighbour = readSettings();  // made elsewhere after the page's own, and answered first
+        await settle();
+        gates.at(-1).resolve();
+        await neighbour;
+        await settle();
+        const row = (id) => container.querySelectorAll('[data-setting-row]').find((node) => node.dataset.settingRow === id);
+        const facts = () => (path === 'computer' ? container.querySelector('[data-lan-address]').textContent
+            : row('OUROBOROS_RUNTIME_MODE').querySelectorAll('[data-setting-value]').map((button) => button.dataset.settingValue).includes('cyber_pro'));
+        const landed = facts();
+        if (path === 'computer') assert.match(landed, /^http:\/\/192\.0\.2\.1:8000/, 'This computer says the address the newer read gives');
+        else assert.equal(landed, false, 'Permissions offers nothing the organization closes');
+        // The page's own read answers last with what the server held before: the page keeps the newer document.
+        newer = false;
+        own.forEach((gate) => gate.resolve());
+        await settle();
+        assert.deepEqual(facts(), landed, 'an overtaken answer puts no older document on the page');
+        handle.unmount();
+    });
+}
 
 test('Your rules follows the reads made anywhere: its own fails while a newer one runs, then says what that one and the next find', async (t) => {
     forgetSettingRows();

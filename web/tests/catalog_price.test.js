@@ -300,7 +300,7 @@ async function mainRole(settings = {}) {
 }
 
 test('a role on Fast or Economy names no catalog price: its tier is priced by its own endpoint, so the price is unknown', async () => {
-    for (const settings of [{}, { OUROBOROS_PROCESSING_PREFERENCE: 'standard' }]) {
+    for (const settings of [{}, { OUROBOROS_MODEL_PROCESSING_PREFERENCES: '{"main":"standard"}' }]) {
         const { editor, status, suggestions, input } = await mainRole(settings);
         assert.equal(status.textContent, '$4 in / $20 out per 1M tokens', JSON.stringify(settings));
         assert.equal(status.dataset.i18nFmt, 'model price', 'composed words: the overlay leaves them alone');
@@ -311,8 +311,7 @@ test('a role on Fast or Economy names no catalog price: its tier is priced by it
         assert.equal(status.dataset.i18nFmt, undefined);
         editor.destroy();
     }
-    for (const settings of [{ OUROBOROS_MODEL_PROCESSING_PREFERENCES: '{"main":"fast"}' }, { OUROBOROS_PROCESSING_PREFERENCE: 'economy' },
-        { OUROBOROS_PROCESSING_PREFERENCE: 'fast', OUROBOROS_MODEL_PROCESSING_PREFERENCES: '{"light":"standard"}' }]) {
+    for (const settings of [{ OUROBOROS_MODEL_PROCESSING_PREFERENCES: '{"main":"fast"}' }, { OUROBOROS_MODEL_PROCESSING_PREFERENCES: '{"main":"economy"}' }]) {
         const { editor, status, suggestions } = await mainRole(settings);
         assert.equal(status.textContent, 'Price unknown', JSON.stringify(settings));
         assert.equal(status.dataset.i18nFmt, undefined, 'no composed price: the overlay reads the line again');
@@ -322,7 +321,7 @@ test('a role on Fast or Economy names no catalog price: its tier is priced by it
     }
 });
 
-test('a fallback with no tier of its own names a price only while Main and the default both pay Standard', async () => {
+test('a fallback with no tier of its own names a price only while Main pays Standard', async () => {
     const line = async (settings) => {
         const { editor, host } = await mainRole({ OUROBOROS_MODEL_FALLBACKS: OPUS.value, ...settings });
         const text = host.querySelector('[data-model-role-group="fallback"] [data-model-role-status]').textContent;
@@ -331,7 +330,7 @@ test('a fallback with no tier of its own names a price only while Main and the d
     };
     assert.equal(await line({}), '$4 in / $20 out per 1M tokens');
     assert.equal(await line({ OUROBOROS_MODEL_PROCESSING_PREFERENCES: '{"main":"fast"}' }), 'Price unknown', "Main's calls through it pay Fast");
-    assert.equal(await line({ OUROBOROS_PROCESSING_PREFERENCE: 'economy' }), 'Price unknown', 'a lead on the default pays Economy');
+    assert.equal(await line({ OUROBOROS_MODEL_PROCESSING_PREFERENCES: '{"main":"economy"}' }), 'Price unknown', "Main's calls through it pay Flex");
     assert.equal(await line({ OUROBOROS_MODEL_PROCESSING_PREFERENCES: '{"main":"fast","fallback":["standard"]}' }),
         '$4 in / $20 out per 1M tokens', 'its own tier is the one paid');
 });
@@ -355,19 +354,18 @@ test('a circle or a place names the price beside a model only while its lead pay
         readSettings: async () => ({}) });
     const said = () => modelSuggestions({ items: [OPUS, direct, { id: 'local', use_local: true }] }, { tierPriced: store.tierPriced('lead') });
     assert.equal(said()[0].meta, undefined, 'before the settings document is read the tier is unknown');
-    // A lead pays the default tier: Main's own tier changes nothing here.
-    for (const settings of [{}, { OUROBOROS_PROCESSING_PREFERENCE: 'standard', OUROBOROS_MODEL_PROCESSING_PREFERENCES: '{"main":"fast"}' }]) {
+    // A lead pays its default (route default after global tier retirement): Main's own tier changes nothing here.
+    for (const settings of [{}, { OUROBOROS_MODEL_PROCESSING_PREFERENCES: '{"main":"fast"}' }]) {
         store.adoptSettings(settings);
         const [priced, plain] = said();
         assert.equal(priced.meta, '$4 in / $20 out', JSON.stringify(settings));
         assert.equal(plain.meta, undefined, 'a model without a catalog price reads as before');
         assert.match(modelChooserHtml('aria-label="Model"', '', 'room-models', [priced, plain]), /ui-model-option-meta" data-i18n-skip>\$4 in \/ \$20 out</);
     }
-    for (const settings of [{ OUROBOROS_PROCESSING_PREFERENCE: 'fast' },
-        { OUROBOROS_PROCESSING_PREFERENCE: 'economy', OUROBOROS_MODEL_PROCESSING_PREFERENCES: '{"main":"standard"}' }]) {
-        store.adoptSettings(settings);
+    for (const tiers of [{ main: '', default: 'fast' }, { main: 'standard', default: 'economy' }]) {
+        store.adoptTiers(tiers);
         const [offered] = said();
-        assert.equal(offered.meta, undefined, JSON.stringify(settings));
+        assert.equal(offered.meta, undefined, JSON.stringify(tiers));
         assert.equal(offered.value, OPUS.value, 'the model is still offered');
     }
 });
@@ -461,12 +459,12 @@ test('where a row\'s context runs on Fast, Ultrafast or Economy the composer lis
     };
     // The window's index keeps the price whatever the tiers; the tiers say where a role pays another tier's.
     assert.deepEqual(await read({}), { kept: '$4 in / $20 out', main: false, lead: false });
-    assert.deepEqual(await read({ OUROBOROS_PROCESSING_PREFERENCE: 'standard' }), { kept: '$4 in / $20 out', main: false, lead: false });
-    assert.deepEqual(await read({ OUROBOROS_PROCESSING_PREFERENCE: 'fast' }), { kept: '$4 in / $20 out', main: true, lead: true });
+    assert.deepEqual(await read({ OUROBOROS_MODEL_PROCESSING_PREFERENCES: '{"main":"standard"}' }), { kept: '$4 in / $20 out', main: false, lead: false });
+    assert.deepEqual(await read({ OUROBOROS_MODEL_PROCESSING_PREFERENCES: '{"main":"fast"}' }), { kept: '$4 in / $20 out', main: true, lead: false });
     assert.deepEqual(await read({ OUROBOROS_MODEL_PROCESSING_PREFERENCES: '{"main":"economy"}' }), { kept: '$4 in / $20 out', main: true, lead: false });
-    // A room's new work, a lead, pays the default tier's price whatever Main's own one is.
+    // Retired global OUROBOROS_PROCESSING_PREFERENCE is ignored by adoptSettings: default stays empty.
     assert.deepEqual(await read({ OUROBOROS_PROCESSING_PREFERENCE: 'fast', OUROBOROS_MODEL_PROCESSING_PREFERENCES: { main: 'standard' } }),
-        { kept: '$4 in / $20 out', main: false, lead: true });
+        { kept: '$4 in / $20 out', main: false, lead: false });
 });
 
 test('a local role says the local model\'s window, never the window of a cloud id its slot still holds', async () => {

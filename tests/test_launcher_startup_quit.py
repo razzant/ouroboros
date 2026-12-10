@@ -121,7 +121,7 @@ def test_startup_quit_only_cleans_owned_or_identity_proven_server(native_guard, 
         "_prepare_first_run_settings": lambda: ({}, door.startswith("setup_")),
         "_requested_server_port": lambda: 0, "_await_server_ready": awaited,
         "stop_agent": lambda: events.append("owned server stop"), "_server_process_record_path": lambda: record,
-        "_recorded_server_identity": lambda row: identity, "_retained_shared_daemon_pids": lambda: set(),
+        "_recorded_server_identity": lambda row: identity, "_retained_shared_daemon_pids": lambda bounded=False: set(),
         "kill_pid_tree": lambda pid, **kw: events.append(("proven server", pid)), "_confirm_gone": lambda pid: True,
     }.items():
         monkeypatch.setattr(launcher, name, value)
@@ -169,14 +169,22 @@ def test_true_panic_keeps_runtime_finalizer(native_guard, monkeypatch, tmp_path)
     ("failed", "close", "", 1), ("failed", "close", "true", 0), ("failed", "panic", "", 0),
     ("failed", "tray_then_close", "true", 1), ("git", "close", "", 1), ("git", "close", "true", 0),
     ("headless", "none", "", 0)])
-def test_closing_a_window_that_ends_startup_is_the_owners_quit(native_guard, monkeypatch, tmp_path, window, gesture,
-                                                              kept, stops):
+def test_closing_a_window_that_ends_startup_is_the_owners_quit(native_guard, monkeypatch, tmp_path, capsys, window,
+                                                              gesture, kept, stops):
     """Closing the Startup Failed or Git-setup window ends the app: a Quit unless keep-running is saved, one engine
     stop after the server stop and before the PID lock's release; an accepted Panic decides nothing and waits for
-    nothing; a startup failure with no owner gesture (headless, no signal) keeps the engine."""
+    nothing; a startup failure with no owner gesture (headless, no signal) keeps the engine. The failed start's
+    window, or a headless launcher's stderr, names its exit code, both log paths and its own masked last output."""
     import launcher
     from ouroboros import claudexor_daemon, launcher_background as background, launcher_bootstrap as boot
     from ouroboros import launcher_server_reaper
+    from ouroboros.launcher_startup_failure import StartOutput
+
+    secret = "sk-ant-api03-" + "B" * 90
+    exited = threading.Event()
+    exited.set()  # the server ended by itself before it served: its exit code is its own
+    own_output = StartOutput(SimpleNamespace(returncode=3), SimpleNamespace(join=lambda timeout: None),
+                             bytearray(f"ModuleNotFoundError: No module named 'x' ({secret})\n".encode()))
 
     events, owners, finalizers, decisions = [], [], [], []
     shutdown = threading.Event()
@@ -202,7 +210,14 @@ def test_closing_a_window_that_ends_startup_is_the_owners_quit(native_guard, mon
 
     def create_window(title, **kwargs):
         assert title == {"failed": "Ouroboros — Startup Failed", "git": "Ouroboros — Setup Required"}[window]
-        assert "js_api" not in kwargs and "install-btn" not in kwargs["html"], "the Git page installs nothing"
+        if window == "git":
+            assert "js_api" not in kwargs and "install-btn" not in kwargs["html"], "the Git page installs nothing"
+        else:  # its bridge opens the logs folder and nothing else; Copy details runs in the page itself
+            assert [name for name in dir(kwargs["js_api"]) if not name.startswith("_")] == ["open_logs_folder"]
+            for text in ("exited with code 3", "No module named", str(launcher._log_dir / "launcher.log"),
+                         str(launcher._log_dir / "agent_stdout.log"), "Open logs folder", "Copy details"):
+                assert text in kwargs["html"], text
+            assert secret not in kwargs["html"]
         closed = SimpleNamespace(destroy=lambda: webview.windows.remove(closed))
         webview.windows.append(closed)
         return closed
@@ -236,14 +251,22 @@ def test_closing_a_window_that_ends_startup_is_the_owners_quit(native_guard, mon
         "_prepare_first_run_settings": lambda: ({}, False), "_requested_server_port": lambda: 0,
         "_await_server_ready": lambda *a: (False, 0), "_cleanup_recorded_server_process": lambda reason: False,
         "stop_agent": lambda: events.append("owned server stop") or True,
+        "_start_output": own_output, "_agent_exit_before_ready": exited,
     }.items():
         monkeypatch.setattr(launcher, name, value)
     try:
         launcher.main([])
-    except SystemExit as exited:
-        assert exited.code == 1
+    except SystemExit as ended:
+        assert ended.code == 1
     for finalizer in finalizers:  # atexit, after main
         finalizer()
+    if window == "headless":  # the same details on stderr: exit code, both paths, the masked last output
+        printed = capsys.readouterr().err
+        for text in ("exited with code 3", f"Launcher log: {launcher._log_dir / 'launcher.log'}",
+                     f"Server output log: {launcher._log_dir / 'agent_stdout.log'}", "Last output from this start:",
+                     "No module named 'x'"):
+            assert text in printed, text
+        assert secret not in printed
     assert events.count("engine stop") == stops
     if stops:
         assert events.index("engine stop") < events.index("lock released")
@@ -373,7 +396,7 @@ def test_a_macos_app_quit_over_a_window_before_the_main_one_is_the_owners_quit(n
         "_prepare_first_run_settings": lambda: ({}, window in {"setup", "notice"}), "_requested_server_port": lambda: 0,
         "_await_server_ready": await_ready, "_cleanup_recorded_server_process": lambda reason: False,
         "_request_agent_restart": lambda: events.append("recycle"), "_shell_facts": lambda: {},
-        "stop_agent": lambda: events.append("owned server stop") or True,
+        "stop_agent": lambda: events.append("owned server stop") or True, "_start_output": None,
     }.items():
         monkeypatch.setattr(launcher, name, value)
     try:
@@ -404,3 +427,21 @@ def test_a_macos_app_quit_over_a_window_before_the_main_one_is_the_owners_quit(n
         assert decisions == [] and quit_.disclosed is None, "an accepted Panic owns the exit: no new decision or wait"
     if gesture == "completed":
         assert not quit_.requested.is_set() and not owners[0].quit.is_set(), "a programmatic destroy is no Quit"
+
+
+def test_the_windows_box_before_pywebview_names_the_real_launcher_log(native_guard, monkeypatch):
+    """When WebView2/pythonnet cannot start, the native box is the only window: it names launcher.log's own path."""
+    import launcher
+    from ouroboros import delegate_recovery
+
+    shown = []
+    monkeypatch.setattr(delegate_recovery, "observe_restart_parent", lambda: {})
+    for name in ("_external_ui", "_external_host_update", "_external_seed_bundle", "_launch_argv", "_launch_intent"):
+        monkeypatch.setattr(launcher, name, getattr(launcher, name))
+    monkeypatch.setattr(launcher, "IS_WINDOWS", True)
+    monkeypatch.setattr(launcher, "_prepare_windows_webview_runtime", lambda: (False, "WebView2 is missing"))
+    monkeypatch.setattr(launcher, "_show_windows_message", lambda title, message: shown.append((title, message)))
+    monkeypatch.setattr(launcher, "acquire_pid_lock", lambda: pytest.fail("no lock before the runtime exists"))
+    launcher.main([])
+    assert shown == [("Ouroboros — Startup Failed", "Windows UI runtime initialization failed.\n\n"
+                      f"WebView2 is missing\n\nCheck {launcher._log_dir / 'launcher.log'} for details.")]

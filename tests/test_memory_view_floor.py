@@ -114,6 +114,62 @@ def test_a_project_roots_sealed_owner_rows_fold_only_under_physical_pressure_old
     assert dict(noted.addressed)["F7"] == (sealed[0]["address"],)
 
 
+def test_my_range_remembers_open_owner_words_but_not_unrelated_sealed_cuts():
+    from types import SimpleNamespace
+
+    from ouroboros import context_fit as cf
+    from ouroboros.capability_evidence import CapabilityEvidence
+    from ouroboros.primary_route_observation import FormReplay, hold_selection, restored_selection
+
+    # The full rows must be longer than their address forms to be offered by the floor.
+    sealed = [syn.said(i, "human", f"Sealed direction {i}. " * 20) for i in range(2)]
+    for row in sealed:
+        row["short"] = f"{row['head']} (read by address {row['address']})"
+    prior, new = [syn.said(i, "human", (text + " ") * 16, owner_side=True) for i, text in (
+        (2, "An open instruction my fold covers."), (3, "A fresh instruction my fold never covered."))]
+
+    def capture(*open_rows):
+        snap = syn.snapshot(room_facts={**syn.room("1", lane1=list(open_rows)), "project_words": sealed})
+        core = cf.ContextCore("Core", "BIBLE", "", "", "Identity", "Facts", '"Assignment"',
+                              memory_view_json=mv.snapshot_json(snap))
+        evidence = CapabilityEvidence(1_000_000, "confirmed", "metadata", "range-test")
+        plan = cf.build_context_fit_plan(None, core, {"id": "range-cut"}, preferred_mode="max",
+            route_resolver=lambda *_a, **_kw: ({"provider": "test", "model": "fixture"}, evidence))
+        return snap, plan
+
+    _, acting = capture(prior)
+    by_address = [f"F7:{row['address']}" for row in [*sealed, prior]]
+    short = mf.select_view(acting, "max", by_address, owner_note=True)  # model the prior window's F7 cuts
+    authored = [by_address[1], "F7a:1"]  # name only one sealed row; the range groups the open one
+    assert mf.capsule_rows(short, authored) == {row["address"]: row["line"] for row in (sealed[1], prior)}
+
+    snap, fresh = capture(prior, new)
+    owner = SimpleNamespace(context_fit_plan=short, active_context_mode="max", _primary_view=(("primary", False), fresh))
+    hold_selection(owner, authored, owner_note=True)
+    assert owner._view_forms == [by_address[2], *authored]
+
+    def check(level, *, waited=False):
+        text = mv.render_room(snap, level)
+        assert sealed[0]["line"] in text and sealed[1]["short"] in text
+        assert prior["line"] not in text
+        assert (new["line"] in text) is not waited
+        assert ("F7a" in dict(level.addressed)) is not waited
+
+    check(mf.kept_level(snap, owner._primary_view[1].projection("max").memory_facts))
+    replay = FormReplay(owner._view_forms)
+    check(replay(snap, mv.FULL_VIEW))  # fresh Max can recover an incidental sealed cut
+    narrowed = mf.select_view(fresh, "max", [f"F7:{new['address']}"], owner_note=True)
+    cut = mf.kept_level(snap, narrowed.projection("max").memory_facts)
+    check(replay(snap, cut), waited=True)  # don't group a newer row the window shortened elsewhere
+
+    messages = []
+    cold = restored_selection(owner, narrowed, messages)
+    check(mf.kept_level(snap, cold.projection("max").memory_facts), waited=True)
+    assert replay.waiting(cold.projection("max").memory_facts) == ["F7a:1"]
+    assert "F7a:1 (it waits:" in messages[-1]["content"]
+    assert owner._view_forms == [by_address[2], *authored]
+
+
 @pytest.mark.parametrize("lane1, owners", [
     ([{**syn.spoken(i, "human", 8_000), "owner_side": True} for i in range(3)], True),
     ([syn.spoken(i, "ouroboros", 1_000) for i in range(400)], False),
@@ -194,7 +250,7 @@ def test_an_owner_target_keeps_every_conversation_by_its_line_and_only_the_windo
     steps, floor = dict(missed.level.addressed), missed.facts["floor"]
     assert "F6a" not in steps and len(steps["F6g"]) == 164 and floor["target_missed"] is True
     assert all(conversations.identity_line(group) in missed.room for group in groups)
-    assert "Low's target (250,000 tokens) is not met at this start" in missed.note and "shortest forms" not in missed.note
+    assert "Low's target (250,000 input tokens) is not met at this start" in missed.note and "shortest forms" not in missed.note
     shortest = tokens(snapshot, missed.level)  # every conversation by its line: the floor a target may not cross
     window = (shortest + 300_000 + 65_536) * 8 // 7 - 2_000  # its start bound cannot hold one line per conversation
     counted = low(window)
@@ -322,6 +378,166 @@ def test_story_giveback_does_not_restore_an_old_small_page_over_a_newer_retellin
     level = mf.fit_memory_view(snapshot, frame(tokens(snapshot) - 2_000))
     assert dict(level.addressed)["F5l"] == (old["id"], part["id"])
     assert mf.fit_memory_view(snapshot, frame(tokens(snapshot))) == mv.FULL_VIEW
+
+
+def _held_story(count, chars, shortened):
+    """A parent's view of ``count`` placed pages, the level that holds ``shortened`` (step, page index) forms, and the
+    floor it carries to a default child (``story_floor_of``)."""
+    story = syn.placed_pages(count, chars)
+    parent = syn.snapshot(story=story)
+    level = mf._elements(parent).level({(step, story[n]["id"]) for step, n in shortened})
+    return story, parent, level, mf.story_floor_of(syn.held_plan(parent, level), "max")
+
+
+def test_a_default_child_starts_at_its_parents_level_of_my_story_each_shortened_record_by_its_address():
+    """Owner, 6 Dec 2026: a default child's start holds my story no finer than its parent held it when it scheduled
+    the child. The parent carries places and ids alone (no text, no revision), two places a run; the child's story is
+    the parent's byte for byte, names every shortened record's reader and keeps the rest whole, and a roomy start
+    walks from there and takes nothing back. A story held whole carries nothing; an integrating view, a nanny and an
+    unseeded child start from the whole view."""
+    import dataclasses
+    import json
+
+    shortened = [("F5", n) for n in range(10)] + [("F5l", n) for n in range(10, 30)]
+    story, parent, level, carried = _held_story(40, 3_000, shortened)
+    text = json.dumps(carried)
+    assert set(carried) == {"forms", "sequence", "F5", "F5l"} and carried["sequence"] == 10_000
+    assert [len(run) for step in ("F5", "F5l") for run in carried[step]] == [2, 2]  # one run each: its two places
+    assert "Page" not in text and "revision" not in text and len(text) < 300, text
+    child = dataclasses.replace(syn.snapshot(role="child", story=story), story_floor=mf.carried_story_floor(carried))
+    start = mf.inherited_level(child)
+    assert mv._story_key(start) == mv._story_key(level)
+    shown = mv.render_story(child, start)
+    assert shown == mv.render_story(parent, level)  # the same story bytes as its parent holds
+    assert all(f"memory_read(node_id='{page['id']}')" in shown for page in story[:30])
+    assert all(page["text"] in shown for page in story[30:]) and story[10]["text"] not in shown
+    roomy = mf.render_view_for_mode(child, mode="max", owner_mode="max", window_tokens=10**7, known_window=True,
+                                    output_reserve=0, ratio=1.0, non_memory_tokens=0)
+    assert roomy.level == start and mf.PARENT_LEVEL in roomy.note and "the window" not in roomy.note
+    assert mf.story_floor_of(syn.held_plan(parent, mv.FULL_VIEW), "max") == {}  # a story held whole carries nothing
+    assert mf.story_floor_of(syn.held_plan(parent, level, sequence=None), "max") == {}  # nor a view that read none
+    for view in (parent, syn.snapshot(role="child", story=story), syn.snapshot(role="nanny", story=story),
+                 dataclasses.replace(syn.snapshot(role="nanny", story=story), story_floor=carried)):
+        assert not mf.inherited_pairs(view) and mf.inherited_level(view) == mv.FULL_VIEW
+        assert mf.render_view_for_mode(view, mode="max", owner_mode="max", window_tokens=10**7, known_window=True,
+                                       output_reserve=0, ratio=1.0, non_memory_tokens=0).level == mv.FULL_VIEW
+
+
+def test_a_childs_inherited_story_keeps_records_sealed_since_whole_and_outlives_a_fold_of_its_boundary(caplog):
+    """A record sealed after the parent's capture comes whole even where its period falls inside a carried range, and
+    a fold since then (the range's first pages gone into a part sealed after the capture) leaves the range's other
+    pages at the parent's form: nothing finer than the parent held, nothing less. A floor written for other forms is
+    not read, and that child's story starts whole, named once in the log."""
+    import dataclasses
+
+    story, _parent, _level, carried = _held_story(20, 2_000, [("F5l", n) for n in range(12)])
+    late = {**story[0], "id": "page-late", "text": "Late page. " + syn.prose(2_000), "floor_order": [1_005, 10_001]}
+    part = {**story[0], "id": "part-new", "kind": "part", "text": "A part of three pages. " + syn.prose(3_000),
+            "floor_order": [1_000, 10_002]}
+    now = [part, *story[3:5], late, *story[5:]]
+    child = dataclasses.replace(syn.snapshot(role="child", story=now), story_floor=mf.carried_story_floor(carried))
+    assert mf.inherited_pairs(child) == {("F5l", page["id"]) for page in story[3:12]}
+    shown = mv.render_story(child, mf.inherited_level(child))
+    assert late["text"] in shown and part["text"] in shown and story[12]["text"] in shown
+    assert not any(page["text"] in shown for page in story[3:12])
+    assert mf.carried_story_floor(carried) == carried
+    assert mf.carried_story_floor({**carried, "forms": mf.FORMS_VERSION + 1}) == {}
+    assert "A carried story floor of other forms is not read" in caplog.text
+
+
+def test_a_carried_run_of_lead_tellings_never_spans_two_stages():
+    """A step's order lists its stages one after another: the lead tellings of pages with a lead rule, then the first
+    sentences of pages without one. A parent holding the last of the one and the first of the other carries two runs,
+    so a page of the first stage that its parent never listed (a fold withdrawn between the captures) is not taken
+    for one of the second's run and comes whole; every form its parent held is found again."""
+    import dataclasses
+
+    story = syn.placed_pages(10, 3_000)
+    for page in story[6:]:
+        page.pop("lead_rule")  # first sentences: the later stage of the same step
+    held = {("F5l", page["id"]) for page in story[3:8]}  # the last three lead tellings and the first two openings
+    parent = syn.snapshot(story=story)
+    carried = mf.story_floor_of(syn.held_plan(parent, mf._elements(parent).level(held)), "max")
+    assert [[mf.STAGES[place[0]] for place in run] for run in carried["F5l"]] == [
+        ["story_ordinary", "story_ordinary"], ["story_openings", "story_openings"]]
+    withdrawn = {**story[5], "id": "page-unfolded", "text": "Unfolded page. " + syn.prose(3_000),
+                 "floor_order": [1_006, 99]}  # after the held lead tellings, read by the parent's capture
+    child = dataclasses.replace(syn.snapshot(role="child", story=[*story, withdrawn]),
+                                story_floor=mf.carried_story_floor(carried))
+    assert held <= mf.inherited_pairs(child) and ("F5l", "page-unfolded") not in mf.inherited_pairs(child)
+    assert withdrawn["text"] in mv.render_story(child, mf.inherited_level(child))
+
+
+def test_a_childs_inherited_story_leaves_out_exactly_the_owner_quotes_its_parent_held_by_address():
+    """My human's words carried on a page (F7 story quotes) are found again by their index on the page: a child starts
+    without exactly the quotes its parent's level held by their address, and every quote its parent kept stays in its
+    story whole (BIBLE P1: my human's words come last)."""
+    import dataclasses
+
+    story = syn.placed_pages(6, 2_000)
+    for page in story:  # two human quotes on every page
+        page["quotes"] = [{"speaker": "human", "address": f"row:{page['id']}:{n}",
+                           "text": f"OWNER QUOTE {page['id']} #{n}"} for n in range(2)]
+    parent = syn.snapshot(story=story)
+    dropped = {("F7", f"quote:{page['id']}:1") for page in story[:3]}  # the second quote of the first three pages
+    carried = mf.story_floor_of(syn.held_plan(parent, mf._elements(parent).level(dropped)), "max")
+    child = dataclasses.replace(syn.snapshot(role="child", story=story), story_floor=mf.carried_story_floor(carried))
+    assert len(carried["F7"]) == 3 and mf.inherited_pairs(child) == dropped
+    shown = mv.render_story(child, mf.inherited_level(child))
+    kept = [(page, 0) for page in story] + [(page, 1) for page in story[3:]]
+    assert all(f"OWNER QUOTE {page['id']} #{n}" in shown for page, n in kept)
+    assert not any(f"OWNER QUOTE {page['id']} #1" in shown for page in story[:3])
+
+
+def test_a_childs_inherited_forms_are_its_roles_slice_never_the_windows_cut():
+    """The forms a child starts with from its parent's level of my story are the slice its role names (BIBLE P1): its
+    shortest views hold them (``ordinary_level``, ``telling_level``, which the Max gate prices), the Body Map's test
+    does not count them as memory a walk took below a telling (``untold_forms``), and its floor note names its
+    parent's level for them and the window only for what its own walk took. The same forms in an unseeded child's
+    view are the window's: below a telling, and named as the window's cut."""
+    import dataclasses
+
+    story, _parent, level, carried = _held_story(30, 3_000, [("F5", n) for n in range(10)])
+    seeded = dataclasses.replace(syn.snapshot(role="child", story=story), story_floor=carried)
+    plain = syn.snapshot(role="child", story=story)
+    inherited = {("F5", page["id"]) for page in story[:10]}
+    pairs = lambda shown: {(step, ident) for step, ids in shown.addressed for ident in ids}  # noqa: E731
+    for minimum in (mf.ordinary_level, mf.telling_level):
+        assert inherited <= pairs(minimum(seeded)) and not inherited & pairs(minimum(plain)), minimum
+    assert tokens(seeded, mf.telling_level(seeded)) < tokens(plain, mf.telling_level(plain))
+    assert mf.untold_forms(seeded, level, mf.TELLING_STAGES) == frozenset()
+    assert mf.untold_forms(plain, level, mf.TELLING_STAGES) == inherited
+    more = mf._elements(seeded).level(inherited | {("F5l", story[10]["id"])})
+    assert mf.untold_forms(seeded, more) == frozenset() and mf.untold_forms(plain, more) == inherited
+    notes = [mf.floor_note(shown, window_tokens=200_000, mode="max", snapshot=view)
+             for view, shown in ((seeded, level), (seeded, more), (plain, level))]
+    assert mf.PARENT_LEVEL in notes[0] and "the window" not in notes[0]
+    assert mf.PARENT_LEVEL in notes[1] and "the window (200000 tokens)" in notes[1]
+    assert mf.PARENT_LEVEL not in notes[2] and "the window (200000 tokens)" in notes[2]
+
+
+def test_a_childs_floor_note_files_only_its_own_cuts_as_the_windows_and_as_emergencies():
+    """Openings a child starts with from its parent's level of my story are that level, never an emergency of its own:
+    a roomy start names the level and its forms apart, with no emergency wording and no sources said to hold a room
+    nothing presses. A cut its own walk takes on top (one more page's opening) is the window's, named as an emergency
+    with what holds the room. A first send's soft ask whose start held only the parent's level names no window."""
+    import dataclasses
+
+    story, _parent, level, carried = _held_story(30, 3_000, [("F5", n) for n in range(10)])
+    seeded = dataclasses.replace(syn.snapshot(role="child", story=story), story_floor=carried)
+    roomy = mf.render_view_for_mode(seeded, mode="max", owner_mode="max", window_tokens=10**7, known_window=True,
+                                    output_reserve=0, ratio=1.0, non_memory_tokens=0).note
+    assert f"for {mf.PARENT_LEVEL}. Reduced forms — sent by my parent: story pointers: 10 lines/10 sources;" in roomy
+    assert "emergency without my telling: none" in roomy and "Holding the room" not in roomy, roomy
+    more = mf._elements(seeded).level({*((step, ident) for step, ids in level.addressed for ident in ids),
+                                       ("F5", story[10]["id"])})
+    cut = mf.floor_note(more, window_tokens=200_000, mode="max", snapshot=seeded)
+    assert f"for {mf.PARENT_LEVEL} and the window (200000 tokens)" in cut
+    assert "emergency without my telling: story pointers: 1 lines/1 sources" in cut and "Holding the room" in cut, cut
+    soft = mf.floor_note(more, window_tokens=200_000, mode="max", snapshot=seeded, preference=dict(level.steps))
+    assert "the window" not in soft and "this first send's smaller view" in soft, soft  # the window took none of mine
+    assert "the window (200000 tokens)" in mf.floor_note(more, window_tokens=200_000, mode="max", snapshot=seeded,
+                                                          preference=dict(more.steps))  # it took page 10 before the ask
 
 
 def test_capture_protects_governing_words_and_does_not_recapture_for_fitting(tmp_path):
@@ -537,8 +753,8 @@ def test_this_rooms_notes_never_yield_to_lows_target_and_the_window_owns_its_cut
             known_window=True, output_reserve=65536, ratio=1, non_memory_tokens=fixed)
     roomy = fit('low', 1_000_000, 250_000)  # the rest of the request alone exceeds Low's 250,000
     assert 'F8' not in roomy.facts['floor']['steps'] and roomy.facts['floor']['target_missed']
-    assert "Low's target (250,000 tokens) is not met at this start" in roomy.note
-    assert roomy.facts['floor']['no_memory_tokens'] == 250_000 + 65_536  # what the mode's screen names (3A)
+    assert "Low's target (250,000 input tokens) is not met at this start" in roomy.note
+    assert roomy.facts['floor']['no_memory_tokens'] == 250_000  # Low's input-only target screen (2A)
     tight = fit('low', 300_000, 250_000)  # the window's own start bound cannot hold the note
     assert tight.facts['floor']['steps']['F8'] == 1 and tight.facts['floor']['by_budget'] == 0
     assert 'only physical pressure can narrow them' not in tight.room
@@ -556,22 +772,84 @@ def test_lows_target_never_counts_the_windows_cut_of_my_humans_words():
     uncovered row of them, its address is the window's cut: the target's count (``by_budget``) never names it."""
     rows = [{**syn.spoken(0, "human", 200_000), "owner_side": True}]
     snap = syn.snapshot(room_facts=syn.room("1", lane1=rows))
-    fit = mf.render_view_for_mode(snap, mode="low", owner_mode="low", window_tokens=300_000, known_window=True,
-                                  output_reserve=65_536, ratio=1, non_memory_tokens=210_000)
+    fit = mf.render_view_for_mode(snap, mode="low", owner_mode="low", window_tokens=400_000, known_window=True,
+                                  output_reserve=65_536, ratio=1, non_memory_tokens=310_000)
     floor = fit.facts["floor"]
     assert floor["steps"]["F7"] == 1 and floor["target_missed"]  # 24,464 left beside the rest: the window's cut
     assert floor["by_budget"] == 0
-    # At the boundary the range the window adds is priced as the window's too: four rows and the range fit the
-    # physical room exactly, so a fifth row keeps its words (Astra's case). The exact room moved from 225,983 when
-    # #4798 printed the room's stored moments in UTC with Z (2 tokens more); one token less room addresses the fifth too.
+    # Price the room with its real receipt at two edges. At the wider one four separate addresses also fit,
+    # but the window has already chosen the range. In either case the fifth row keeps its words; one token less
+    # room than the tight edge addresses the fifth too (the measured edge: Astra's case).
     rows = [{**syn.spoken(i, "human", 8_000), "owner_side": True} for i in range(8)]
     snap = syn.snapshot(room_facts=syn.room("1", lane1=rows))
-    edge = mf.render_view_for_mode(snap, mode="low", owner_mode="low", window_tokens=300_000, known_window=True,
-                                   output_reserve=65_536, ratio=1, non_memory_tokens=225_981).facts["floor"]
-    assert (edge["steps"]["F7"], edge["steps"]["F7a"], edge["by_budget"]) == (4, 1, 0)
-    over = mf.render_view_for_mode(snap, mode="low", owner_mode="low", window_tokens=300_000, known_window=True,
-                                   output_reserve=65_536, ratio=1, non_memory_tokens=225_982).facts["floor"]
-    assert (over["steps"]["F7"], over["steps"]["F7a"], over["by_budget"]) == (5, 1, 0)
+    ids = tuple(row["address"] for row in rows[:4])
+    span = ("F7a", ("1",))
+    grouped = mv.FloorLevel((("F7", ids), span))
+    separate = mv.FloorLevel((("F7", ids),))
+    three = mv.FloorLevel((("F7", ids[:-1]), span))
+    low = dict(mode="low", owner_mode="low", window_tokens=300_000, known_window=True,
+               output_reserve=65_536, ratio=1)
+
+    def price(level, fixed=225_000):
+        drawn = mf.render_view_for_mode(snap, **low, non_memory_tokens=fixed, level=level)
+        return mf.view_tokens(drawn.story) + mf.view_tokens(drawn.room)
+
+    tight, wider = price(grouped), price(separate)
+    assert tight < wider < price(three)
+    for shape, bound in ((grouped, tight), (separate, wider)):
+        fixed = low["window_tokens"] - low["output_reserve"] - bound
+        assert price(shape, fixed) == bound < price(three, fixed)
+        edge = mf.render_view_for_mode(snap, **low, non_memory_tokens=fixed)
+        floor = edge.facts["floor"]
+        assert (floor["steps"]["F7"], floor["steps"]["F7a"], floor["by_budget"]) == (4, 1, 0)
+        assert rows[4]["line"] in edge.room
+    over = mf.render_view_for_mode(snap, **low,  # one token less room than the tight edge: the fifth row's address
+                                   non_memory_tokens=low["window_tokens"] - low["output_reserve"] - tight + 1)
+    floor = over.facts["floor"]
+    assert (floor["steps"]["F7"], floor["steps"]["F7a"], floor["by_budget"]) == (5, 1, 0)
+
+
+def test_a_range_i_keep_takes_in_no_words_the_window_cuts_now():
+    """A range of my human's rows I keep (``F7a``, my note written for the rows it then held) meets the window's own
+    physical stage, which cuts a newer row of theirs to its address. The range never takes that row in: the words stand
+    at their own address beside my rows. Only where even that leaves no room does the window range them as its own cut.
+    Neither cut is the target's (``by_budget``)."""
+    rows = [{**syn.spoken(i, "human", 20_000), "owner_side": True} for i in range(6)]
+    snap = syn.snapshot(room_facts=syn.room("1", lane1=rows))
+    mine, newer = [f"F7:{row['address']}" for row in rows[:5]], rows[5]["address"]
+    kept = mf.level_with(snap, mv.FULL_VIEW, [*mine, "F7a:1"], owner_note=True)
+    assert dict(kept.addressed)["F7a"] == ("1",) and newer not in dict(kept.addressed)["F7"]
+
+    def measure(level):
+        return tokens(snap, level)
+
+    alone = measure(mf.level_with(snap, mv.FULL_VIEW, [*mine, f"F7:{newer}"], owner_note=True))
+    ranged = measure(mf.level_with(snap, mv.FULL_VIEW, [*mine, f"F7:{newer}", "F7a:1"], owner_note=True))
+    assert ranged < alone < measure(kept)
+    cut = mf.fit_memory_view(snap, frame(None, alone), kept=kept, measure=measure)
+    assert newer in dict(cut.addressed)["F7"] and "F7a" not in dict(cut.addressed) and cut.by_budget == 0
+    window = mf.fit_memory_view(snap, frame(None, ranged), kept=kept, measure=measure)
+    assert newer in dict(window.addressed)["F7"] and dict(window.addressed)["F7a"] == ("1",) and window.by_budget == 0
+
+
+def test_shortening_sealed_project_words_leaves_my_open_range_in_place():
+    """The window shortens an older, separately rendered owner row. Both separate open addresses and
+    the already selected range fit after that cut; dropping the selected range is therefore observable."""
+    sealed = syn.spoken(0, "human", 20_000)
+    sealed["short"] = f"{sealed['head']} (read by address {sealed['address']})"
+    opened = [{**syn.spoken(i, "human", 8_000), "owner_side": True} for i in range(1, 6)]
+    snap = syn.snapshot(room_facts={**syn.room("1", lane1=opened), "project_words": [sealed]})
+    mine = [f"F7:{row['address']}" for row in opened[:4]]
+    kept = mf.level_with(snap, mv.FULL_VIEW, [*mine, "F7a:1"], owner_note=True)
+    wanted = [f"F7:{sealed['address']}", *mine]
+    separate = mf.level_with(snap, mv.FULL_VIEW, wanted, owner_note=True)
+    grouped = mf.level_with(snap, separate, ["F7a:1"], owner_note=True)
+    bound = tokens(snap, separate)
+    assert tokens(snap, grouped) < bound < tokens(snap, kept)
+    level = mf.fit_memory_view(snap, frame(None, bound), kept=kept)
+    assert level.addressed == grouped.addressed and level.by_budget == 0
+    text = mv.render_room(snap, level)
+    assert sealed["short"] in text and sealed["line"] not in text and opened[-1]["line"] in text
 
 
 def test_a_max_start_keeps_my_humans_words_while_its_books_are_whole():

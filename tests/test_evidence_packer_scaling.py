@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 import pytest
 
-from ouroboros import evidence_packer as packer, evidence_packs as packs, maintenance, obligations, observability, store, usage_store
+from ouroboros import evidence_packer as packer, evidence_packs as packs, maintenance, obligations, observability, store, task_source_store as tss, usage_store
 from supervisor import terminal_delivery
 from tests.test_evidence_pack_lock_holds import _HookedUnlinks
 from tests.test_evidence_packs import _blob, _handle_path, _result, _task
@@ -166,15 +166,15 @@ def test_no_global_scan_or_foreign_stamp_inside_unlink_locks(root, monkeypatch):
     assert set(rows) == {f"settled-{number}" for number in range(12)}  # each candidate's row read under its barrier
 
 
-@pytest.mark.parametrize("step", ["census", "pack", "unlink", "writer"])
+@pytest.mark.parametrize(("step", "kept"), [("pack", 2), ("census", 1), ("unlink", 1), ("writer", 1)])
 def test_a_blob_named_before_the_census_stays_loose_and_one_named_after_it_reads_from_the_pack(
-        root, monkeypatch, step):
+        root, monkeypatch, step, kept):
     """The keep-set is the pass's one census of live sharers, taken before its first unlink and never refreshed
     (``PackSweep``): a blob a live task's manifest named before it stays loose until that task's own pass; one a
     live task's manifest names after it leaves with the packed task, and its bytes read from that task's verified
-    pack, so every ref a manifest names stays readable, at whichever step of the pass its writer names it: the census
-    taken, the pack written, the blob's own unlink next, or the whole pass between the writer storing the blob
-    (present, so kept as it is) and publishing its manifest."""
+    pack, so every ref a manifest names stays readable, at whichever step of the pass its writer names it: the pack
+    written (the first one waits for no census, so this is before it), the census taken, the blob's own unlink next,
+    or the whole pass between the writer storing the blob (present, so kept as it is) and publishing its manifest."""
     (early, late), _ = _task(root, "packing", blobs=2)
     _task(root, "live", status="running", blobs=1)
     observability.write_call_manifest(root, task_id="live", call_id="early", manifest={"ref": early})
@@ -194,11 +194,12 @@ def test_a_blob_named_before_the_census_stays_loose_and_one_named_after_it_reads
 
     def publish(*args, **kwargs):
         result = write(*args, **kwargs)
-        assert "live" in manifests, "no keep-set census was taken before compression"
+        assert "live" not in manifests, "the first pack waited for the keep-set"
         name_late("pack")
         return result
 
     def unlink(path):
+        assert "live" in manifests, "no keep-set census was taken before the first unlink"
         if str(path) == late["path"]:
             name_late("unlink")
 
@@ -211,9 +212,9 @@ def test_a_blob_named_before_the_census_stays_loose_and_one_named_after_it_reads
             observability.write_blob_bytes(root, packs.blob_bytes(root, late))
         report = packer.run_pass(root)
     name_late("writer")
-    assert report["faults"] == 0 and (report["kept"], report["unlinked"]) == (1, 2)  # unlinked: `late` and the handle
+    assert report["faults"] == 0 and (report["kept"], report["unlinked"]) == (kept, 3 - kept)  # the handle, and `late`
     assert len([task for task in manifests if task == "live"]) == 1  # one census
-    assert pathlib.Path(early["path"]).exists() and not pathlib.Path(late["path"]).exists()
+    assert pathlib.Path(early["path"]).exists() and pathlib.Path(late["path"]).exists() == (kept == 2)
     assert packs.blob_bytes(root, early) and packs.blob_bytes(root, late)
     _result(root, "live")
     assert packer.run_pass(root)["faults"] == 0
@@ -248,27 +249,24 @@ def test_a_sharer_resumed_after_the_census_reads_its_shared_blob_from_the_pack(r
     raw = b'{"shared": "retained"}'
     refs, _ = _task(root, "packing", blobs=1, payloads=[raw])
     other, other_handle = _task(root, "other", blobs=1, payloads=[raw], handle=b"small")
-    write, resumed = packs.write_pack, []
+    collect = packer.PackSweep.collect_keep
 
-    def resume(*args, **kwargs):
-        result = write(*args, **kwargs)
-        if not resumed:
-            if reader == "resumed":
-                resumed.append(_result(root, "other", "running"))
-            else:
-                resumed.append(_result(root, "other", plan_record={"schema_version": 3,
-                    "asks": [{"participants": [{"status": "pending"}]}]}))
-        return result
+    def resume(sweep, rows):
+        collect(sweep, rows)
+        if reader == "resumed":
+            _result(root, "other", "running")
+        else:
+            _result(root, "other", plan_record={"schema_version": 3, "asks": [{"participants": [{"status": "pending"}]}]})
 
     with monkeypatch.context() as edits:
-        edits.setattr(packs, "write_pack", resume)
+        edits.setattr(packer.PackSweep, "collect_keep", resume)
         report = packer.run_pass(root)
     assert report["faults"] == 0 and (report["packed"], report["unlinked"], report["kept"]) == (2, 2, 0)
     assert packs.blob_bytes(root, refs[0]) == raw and packs.blob_bytes(root, other[0]) == raw
-    assert len(packs.published_generations(root, "other")) == 1 and _handle_path(root, "other", other_handle).exists()
+    assert len(packs.published_generations(root, "other")) == 1 and (_handle_path(root, "other", other_handle).exists() or tss.get_source_info(root, "other", other_handle["path"]) is not None)
     _result(root, "other")
     assert packer.run_pass(root)["faults"] == 0
-    assert not _handle_path(root, "other", other_handle).exists() and packs.blob_bytes(root, other[0]) == raw
+    assert not _handle_path(root, "other", other_handle).exists() and tss.get_source_info(root, "other", other_handle["path"]) is None and packs.blob_bytes(root, other[0]) == raw
 
 
 def test_a_manifest_the_candidate_writes_during_its_unlink_keeps_it_owed_until_packed(root, monkeypatch):
@@ -376,7 +374,7 @@ def test_production_shaped_backfill_packs_every_terminal_task_beside_live_sharer
         assert pathlib.Path(ref["path"]).exists(), sharer  # kept loose for the live sharer
     for sharer in shared:
         assert not packs.published_generations(root, sharer)
-        assert all(pathlib.Path(ref["path"]).exists() for ref in refs[sharer]) and _handle_path(root, sharer, handles[sharer]).exists()
+        assert all(pathlib.Path(ref["path"]).exists() for ref in refs[sharer]) and (_handle_path(root, sharer, handles[sharer]).exists() or tss.get_source_info(root, sharer, handles[sharer]["path"]) is not None)
 
 
 # ---- the census after the first pass: the rows written terminal since, never the history ------------
@@ -511,7 +509,9 @@ def test_a_terminal_write_under_another_body_that_ran_no_pass_owes_one_whole_cen
     maintenance.run_job(root, "evidence_packing")
     assert "evidence_packing" not in maintenance.due(root)
 
-    store_import.ensure_current_store(root, with_children=False, body_sha=older_body)  # Restore: the older body boots
+    with monkeypatch.context() as old_writer:
+        old_writer.setattr(packer, "packing_body_stamp", lambda _, sha: {"sha": sha, "at": "older boot"})
+        store_import.ensure_current_store(root, with_children=False, body_sha=older_body)
     refs, _handle = _task(root, "under-the-older-body", blobs=1)
     with store.open_store(root, write=True) as txn:  # its writer: the counter moved, the row carries no stamp
         txn.conn.execute("UPDATE tasks SET terminal_seq=NULL WHERE task_id='under-the-older-body'")

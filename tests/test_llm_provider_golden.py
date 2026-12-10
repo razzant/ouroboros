@@ -56,9 +56,13 @@ _ROUTE_ENV_NAMES = (
     "OPENROUTER_API_KEY",
     "OPENAI_API_KEY",
     "OPENAI_BASE_URL",
+    "OPENAI_ORG_ID",
+    "OPENAI_PROJECT_ID",
+    "OPENAI_CUSTOM_HEADERS",
     "OPENAI_COMPATIBLE_API_KEY",
     "OPENAI_COMPATIBLE_BASE_URL",
     "OPENAI_COMPATIBLE_CONTINUE_UNCONFIRMED",
+    "OPENAI_COMPATIBLE_OLLAMA_KEEP_ALIVE",
     "ANTHROPIC_API_KEY",
     "MINIMAX_API_KEY",
     "MINIMAX_REGION",
@@ -233,6 +237,8 @@ class _FakeOpenAI:
 
     def __init__(self, **kwargs: Any) -> None:
         http_client = kwargs.get("http_client")
+        # Direct OpenAI construction reconciles the SDK's header map with the resolved account.
+        self._custom_headers = dict(kwargs.get("default_headers") or {})
         self.observed = {
             "api_key": kwargs.get("api_key"),
             "base_url": kwargs.get("base_url"),
@@ -743,6 +749,20 @@ def test_llm_provider_route_matches_golden(subtests):
             )
 
 
+def test_openai_target_golden_ignores_ambient_sdk_account(monkeypatch):
+    case = next(case for case in _CASES if case["id"] == "target.openai_direct")
+    monkeypatch.setenv("OPENAI_ORG_ID", "ambient-fixture-org")
+    monkeypatch.setenv("OPENAI_PROJECT_ID", "ambient-fixture-project")
+    monkeypatch.setenv("OPENAI_CUSTOM_HEADERS", "OpenAI-Project: ambient-header-project")
+    assert _observe(case["spec"]) == case["expected"]
+
+    spec = copy.deepcopy(case["spec"])
+    spec["env"].update(OPENAI_ORG_ID="", OPENAI_PROJECT_ID="explicit-fixture-project",
+                       OPENAI_CUSTOM_HEADERS="OpenAI-Project: explicit-header-project")
+    assert _observe(spec)["returned"]["value"]["sdk_account"] == {
+        "organization": "", "project": "explicit-header-project",
+    }
+
 
 @pytest.mark.parametrize("role", ["", "main"])
 def test_processing_environment_isolated_but_explicit_case_options_apply(monkeypatch, role):
@@ -821,7 +841,10 @@ if __name__ == "__main__":
 
 # Host-only fields never reach a provider (review 8, Fable): each key in ``HOST_ONLY_MESSAGE_KEYS`` is placed where the
 # host carries it, on a message row or inside a content block, and every send path's wire is read for it.
+from ouroboros.context_budget import NATIVE_TOOL_FOLD_HOLD_KEY  # noqa: E402  (beside the test it parametrizes)
+
 _HOST_ROW_KEYS = frozenset({
+    NATIVE_TOOL_FOLD_HOLD_KEY,
     "_host_context_kind", "_host_text_sha256", "_tool_result_record", "_review_history_source", "_review_context_index",
     "_stable_prefix_blocks", "_context_capsule", "acceptance_observation", "_acceptance_observation", "review_feedback",
     "_review_image_id", "_display", "cache_control",
@@ -842,7 +865,7 @@ def _carrying(key: str, base: list) -> list:
     return [*base, {"role": "user", "content": [{"type": "text", "text": "An earlier block.", key: marker}]}]
 
 
-@pytest.mark.parametrize("key", sorted(HOST_ONLY_MESSAGE_KEYS))
+@pytest.mark.parametrize("key", sorted(HOST_ONLY_MESSAGE_KEYS | {NATIVE_TOOL_FOLD_HOLD_KEY}))
 def test_no_send_path_carries_a_host_only_field(key, monkeypatch, install_http):
     from ouroboros import llm_claudexor
     from tests.test_openai_responses import MODEL, _body, _install, _message

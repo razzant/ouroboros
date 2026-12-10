@@ -190,7 +190,7 @@ def test_failed_publication_replays_the_frozen_source_and_room_before_reading_ne
         fail.setattr(late, "_publish", lambda root, mark_id, facts: late.LateReviewMark("failed", mark_id))
         assert late.publish_late_review(world.root, frozen).status == "failed"
     patch_document(world.root, "merge-task", lambda row: {**row, "chat_id": 777, "merge_receipts": []})
-    monkeypatch.setattr(review_pause, "_left_seats", lambda *_: pytest.fail("a settled publication was recomposed"))
+    monkeypatch.setattr(review_pause, "_left_seats", lambda *_, **__: pytest.fail("a settled publication was recomposed"))
     assert review_pause.ended_left_review(left) == "saved"
     mark, = receptive._late_marks(world.root)
     assert mark["room_id"] == "1" and mark["target_ref"] == {**frozen["source_ref"], "task_id": "merge-task"}
@@ -244,7 +244,7 @@ def test_an_unreadable_frozen_mark_does_not_recompose_or_lose_its_pending_public
     with monkeypatch.context() as fail:
         fail.setattr(late, "_publish", lambda root, mark_id, facts: late.LateReviewMark("failed", mark_id))
         assert late.publish_late_review(world.root, frozen).status == "failed"
-    monkeypatch.setattr(review_pause, "_left_seats", lambda *_: pytest.fail("unreadable custody must not be recomposed"))
+    monkeypatch.setattr(review_pause, "_left_seats", lambda *_, **__: pytest.fail("unreadable custody must not be recomposed"))
     with monkeypatch.context() as fail:
         def unreadable(*args, **kwargs):
             raise OSError("unreadable mark")
@@ -254,7 +254,9 @@ def test_an_unreadable_frozen_mark_does_not_recompose_or_lose_its_pending_public
 
 
 @pytest.mark.parametrize(("room_state", "merged"), [("unreadable", False), ("unproven", True)])
-def test_room_read_failure_keeps_the_mark_owed_but_proven_absence_discharges_it(world, monkeypatch, merged, room_state):
+def test_a_room_read_failure_and_a_proven_absence_both_keep_the_mark_owed(world, monkeypatch, merged, room_state):
+    """An unreadable room is a failure a later pass retries; a room proven absent is never guessed into another
+    room: its publication stays owed as a frozen row, and a later pass neither rewrites nor places it."""
     from ouroboros import late_review_marks as late, review_operation, store
 
     record = _record(world.root, "merge-task")
@@ -282,10 +284,12 @@ def test_room_read_failure_keeps_the_mark_owed_but_proven_absence_discharges_it(
         outcome = late.replay_owed_late_reviews(world.root)
     assert receptive._late_marks(world.root) == []
     if room_state == "unproven":
-        assert outcome == {"settled": 1, "waiting": 0, "retired": 0, "failed": 0}
-        assert owed() is None
-        assert late.replay_owed_late_reviews(world.root)["settled"] == 0
-        assert receptive._late_marks(world.root) == []
+        assert outcome == {"settled": 0, "waiting": 1, "retired": 0, "failed": 0}
+        assert owed()["status"] == "not_activated" and "left_review" not in owed()
+        with monkeypatch.context() as fault:
+            fault.setattr(late, "owning_room", room)
+            assert late.replay_owed_late_reviews(world.root)["settled"] == 0
+        assert owed()["status"] == "not_activated" and receptive._late_marks(world.root) == []
         return
 
     assert outcome == {"settled": 0, "waiting": 0, "retired": 0, "failed": 1}
@@ -298,3 +302,52 @@ def test_room_read_failure_keeps_the_mark_owed_but_proven_absence_discharges_it(
     assert mark["room_id"] == "1" and mark["target_ref"]["sha256"] == frozen["source_ref"]["sha256"]
     assert read_actor_source_bytes(world.root, "merge-task", mark["target_ref"]) == source
     assert owed() is None and late.replay_owed_late_reviews(world.root)["settled"] == 0
+
+
+def test_a_merge_naming_another_works_record_is_noted_on_it_alone_and_changes_no_card(world):
+    """1A RQ1 (Fable F1/F2, Astra F7/F10): a merge naming a record another task reviewed (a parent merging its child's
+    change) keeps that merge on the record (``merged_under``), so the owning work's own reading concludes it; the
+    merging task's accounts are told by the family alone, so the foreign record enters none of its rows and no gap,
+    and no body returns as news. The note, and the author's later word, each name the revision they wrote: the card
+    reads no later review from them (RQ1D, Astra D12), while a real later seat settlement still is one, an adviser's
+    own verdict beside an unchanged counted verdict included, and a word after it leaves the card on that settlement's
+    revision (RQ1M, Astra M3). A repeated readback of the receipt notes nothing."""
+    from ouroboros import review_history_view as view
+    from ouroboros.review_doctrine import MERGED_UNDER_KEY
+    from ouroboros.review_history import review_dispute_history
+
+    rid = review_ledger.write_record(world.root, review_ledger.ReviewLedgerRecord(
+        record_id="child-review", task_id="child-task", state="settled",
+        subject={"kind": "base..head", "head": merges.HEAD, "base": merges.BASE, "root": str(world.root / "child")},
+        verdict={"aggregate": "PASS"}, panel={"seats": [{"seat_id": "critic"}]}))["record_id"]
+    world.ctx._pending_review_context = {}
+    merges._merge(world, review_record_id=rid)
+    receipt, = merges._receipts(world)
+    noted = review_ledger.load_record(world.root, rid)
+    assert noted[MERGED_UNDER_KEY] == [{"task_id": "merge-task", "receipt_id": receipt["receipt_id"], "pr": 7,
+                                        "merged_at": receipt["outcome"].get("merged_at"), "revision": noted["revision"]}]
+    assert world.ctx._pending_review_context == {"commit": ""}
+    rows = view.review_context_updates(world.ctx, families=world.ctx._pending_review_context, messages=[])
+    assert [view._review_index_identity(row) for row in rows] == [("commit", "accounts")] and rid not in rows[0]["content"]
+    assert not view._resident_view(rows[0]).get("gaps")
+    child = review_dispute_history(drive_root=world.root, repo_root=None, task_id="child-task", discover=True)
+    assert child["concluded"][rid] == {"by": "merge_receipt", **{k: v for k, v in noted[MERGED_UNDER_KEY][0].items()
+                                                                 if k != "revision"}}
+    assert merge_receipts.card_row_projection(world.root, receipt)["late_evidence"] == {}
+    review_ledger.revise_record(world.root, rid, lambda now: {**now, "author_conclusions": [{  # as the writer keeps it
+        "state": "in_work", "rationale": "One more delivery.", "recorded_at": "2099-01-01T00:00:00+00:00",
+        "revision": now["revision"] + 1}]})
+    assert merge_receipts.card_row_projection(world.root, receipt)["late_evidence"] == {}
+    merges._merge(world, review_record_id=rid)
+    assert review_ledger.load_record(world.root, rid)["revision"] == noted["revision"] + 1  # the word only
+    review_ledger.revise_record(world.root, rid, lambda now: {**now, "rows": [{"seat_id": "adviser", "status": "responded",
+        "additional": True}], "verdict": {**now["verdict"], "per_row": {"critic": "PASS", "adviser": "FAIL"}}})
+    late = merge_receipts.card_row_projection(world.root, receipt)["late_evidence"]  # the counted verdict still PASS
+    assert late["kind"] == "merge_review" and late["verdict"] == "PASS" and late["revision"] == noted["revision"] + 2
+    review_ledger.revise_record(world.root, rid, lambda now: {**now, "author_conclusions": [
+        *now["author_conclusions"], {"state": "merged", "rationale": "Delivered.",
+                                     "recorded_at": "2099-01-02T00:00:00+00:00", "revision": now["revision"] + 1}]})
+    assert merge_receipts.card_row_projection(world.root, receipt)["late_evidence"] == late  # the settlement's revision
+    review_ledger.revise_record(world.root, rid, lambda now: {**now, "verdict": {"aggregate": "FAIL"}})
+    late = merge_receipts.card_row_projection(world.root, receipt)["late_evidence"]
+    assert late["verdict"] == "FAIL" and late["revision"] == noted["revision"] + 4

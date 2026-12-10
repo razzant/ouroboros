@@ -80,6 +80,8 @@ import uuid
 from dataclasses import asdict
 from typing import Any, Callable, Dict, List, Optional
 
+from ouroboros.pause_notices import pause_hold_facts as _hold_row
+
 log = logging.getLogger(__name__)
 
 # Rails (which monetary stop produced the pause). GRACEFUL_RAILS are the
@@ -389,23 +391,20 @@ def set_budget_pause(root: Any, task_id: str, row: Dict[str, Any],
                      expected_pause_id: Optional[str] = None, *,
                      expected_state: Any = None,
                      expected_grant_id: Optional[str] = None,
+                     expected_request: Optional[dict] = None,
                      expected_owner_wait: Optional[Dict[str, Any]] = None, row_update: Any = None) -> Dict[str, Any]:
     """CAS the pause; optional warm-sleep retention transfers its exact wait.
 
-    ``expected_owner_wait`` matches the owner-wait row and marks it ``retained`` atomically;
-    ``row_update`` rewrites the task's row in the same write. Compare-and-set checks
-    ``expected_pause_id``, ``expected_state``, and ``expected_grant_id`` under the lock,
-    raising ``BudgetPauseSuperseded`` on mismatch (#1196). Empty ``expected_grant_id`` means
-    "no grant"; ``None`` skips that comparison. Direct-turn ``park_task`` is stored as a
-    sibling top-level field outside ``budget_pause`` and cleared on resume/abandon."""
+    ``expected_owner_wait`` matches the full wait, retaining it without moving its source. ``row_update`` shares the write.
+    Pause, state, grant and request compare under lock; mismatch raises ``BudgetPauseSuperseded`` (#1196).
+    ``None`` skips a comparison; an empty grant id means no grant. Direct ``park_task`` stays a sibling until resume or abandon."""
     from ouroboros.task_results import (
         _TRULY_TERMINAL_STATUSES, require_writable_task_result_schema, stamp_task_result_schema,
     )
-    expected_states = None
-    if expected_state is not None:
-        expected_states = {expected_state} if isinstance(expected_state, str) else set(expected_state)
-    park_task = row.get("park_task") if isinstance(row.get("park_task"), dict) else None
-    pause_row = {k: v for k, v in row.items() if k != "park_task"} if "park_task" in row else dict(row)
+    expected_states = ({expected_state} if isinstance(expected_state, str) else set(expected_state)
+                       if expected_state is not None else None)
+    pause_row = dict(row)
+    park_task = pause_row.pop("park_task", None)
 
     def update(current: dict) -> dict:
         require_writable_task_result_schema(current)
@@ -416,6 +415,9 @@ def set_budget_pause(root: Any, task_id: str, row: Dict[str, Any],
         if expected_owner_wait is not None and current.get("owner_wait") != expected_owner_wait:
             raise BudgetPauseSuperseded("sleep checkpoint changed before retention")
         old = current.get("budget_pause") or {}
+        if expected_request is not None and (current.get("status") == "cancel_requested" or
+                any(old.get(k) != expected_request.get(k) for k in ("pause_id", "task_attempt", "state", "source_ref"))):
+            raise BudgetPauseSuperseded("pause request changed during checkpoint recovery")
         if expected_pause_id is not None and str(old.get("pause_id") or "") != expected_pause_id:
             raise BudgetPauseSuperseded("budget pause identity changed")
         if expected_states is not None and str(old.get("state") or "") not in expected_states:
@@ -429,11 +431,13 @@ def set_budget_pause(root: Any, task_id: str, row: Dict[str, Any],
                   if pause_row.get("state") == STATE_PAUSED and pause_row.get("reason") in {"budget", REASON_AUTHORITY}
                   and (old.get("state") != STATE_PAUSED or old.get("pause_id") != pause_row.get("pause_id")) else {})
         from ouroboros.model_detach import detached_fields
-        updated = {**current, **retained_wait, **notice, **detached_fields(current, pause_row), "budget_pause": dict(pause_row)}
+        park = {"park_task": park_task} if isinstance(park_task, dict) else {}
+        updated = {**current, **retained_wait, **notice, **detached_fields(current, pause_row), **park, "budget_pause": dict(pause_row)}
         if pause_row.get("state") in {STATE_RESUMED, STATE_ABANDONED}:
             updated.pop("park_task", None)
-        elif park_task is not None:
-            updated["park_task"] = park_task
+        if expected_request is not None:
+            from ouroboros.task_custody import fence_publication
+            fence_publication()
         return stamp_task_result_schema(row_update(updated) if row_update else updated)
 
     from ouroboros.task_store import patch_document
@@ -508,24 +512,6 @@ class ColdDetachBlocked(ValueError):
     """A background handoff's final census still finds work: it stays awake instead of holding."""
 
 
-def _hold_row(reason: str, *, exc: Optional[BaseException] = None,
-              detail: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-    """One typed hold fact: WHY this task is still fenced and nonterminal."""
-    from ouroboros.store import StoreBusy
-    row: Dict[str, Any] = {"hold_reason": reason, "observed_at": time.time()}
-    if exc is not None:
-        row["error"] = f"{type(exc).__name__}: {str(exc)[:200]}"
-        row["retryable_contention"] = (isinstance(exc, StoreBusy) and exc.reason == "contention"
-                                       and getattr(exc, "rollback_confirmed", False) is True)
-    if detail is not None:
-        row["unsettled"] = {
-            "review_attempts": (detail.get("review_attempts") or {}).get("unsettled") or [],
-            "tool_futures": (detail.get("tool_futures") or {}).get("unsettled") or [],
-            "observation_error": str(detail.get("observation_error") or ""),
-        }
-    return row
-
-
 # The control families that end a HOLD, named exactly: owner Stop/cancel, Panic,
 # an explicit deadline and the finite lifetime. A "finalize now" request or a
 # closed wait is NEITHER a stop NOR a bound, and must not abort a pause the
@@ -590,10 +576,12 @@ def _publish_hold(ctx: Any, row: Dict[str, Any]) -> None:
 
 
 def _exact_continuation_row(limit_ctx: Any, ctx: Any, *, pause_id: str, rail: str, scope: str,
-                            reason_text: str, root_task_id: str,
+                            reason_text: str, root_task_id: str, fault: dict,
                             local: Dict[str, Any], context_view: tuple | None = None, delivery_candidate: bool = False) -> Dict[str, Any]:
     """Observe external custody, store the ONE continuation source, build the row."""
+    from ouroboros.loop_output_exhaustion import pause_round
     from ouroboros.owner_wait import continuation_state, pause_resume_point, store_continuation_source
+    from ouroboros.pause_notices import observe_pause_save
 
     if rail == RAIL_MODEL_SLEEP:  # its own work only: a sleep never fences or waits for its tree's members
         from ouroboros.model_detach import is_detach
@@ -632,12 +620,13 @@ def _exact_continuation_row(limit_ctx: Any, ctx: Any, *, pause_id: str, rail: st
                        if key not in ("execution_status", "reason_code",
                                       "_best_effort_extracted", "budget_pause_hold", "_llm_round_started")}
     state = {
-        **continuation_state(ctx, messages, trace, usage_for_state, limit_ctx.round_idx,
+        **continuation_state(ctx, messages, trace, usage_for_state, pause_round(limit_ctx),
                              list(limit_ctx.tool_schemas or []), set(limit_ctx.owner_msg_seen or ()), context_view=context_view),
         "pause_id": pause_id, "reason": reason, "rail": rail, "scope": scope,
         "resume_point": point, "external_runs": external, "local_producers": local,
     }
-    source = store_continuation_source(ctx, state, "budget-pause-" + pause_id)
+    with observe_pause_save(fault, "continuation_source_store"):
+        source = store_continuation_source(ctx, state, "budget-pause-" + pause_id)
     cost_ceiling = getattr(ctx, "_cost_ceiling", None)
     physical_calls = None
     try:
@@ -689,8 +678,8 @@ def _exact_continuation_row(limit_ctx: Any, ctx: Any, *, pause_id: str, rail: st
         "model_wait_quota_clock": (state.get("model_wait") or {}).get("quota_clock", {}),
     }
     if reason in (REASON_SLEEP, REASON_AUTHORITY):  # sent ordinary runs pass to the body's exact custody
-        from ouroboros.sleep_custody import request_fields, seen_interactions
-        row["project_id"] = str(getattr(ctx, "project_id", "") or (getattr(ctx, "task_metadata", None) or {}).get("project_id") or "")
+        from ouroboros.sleep_custody import custody_project, request_fields, seen_interactions
+        row["project_id"] = custody_project(ctx)
         try:
             transfer = request_fields(ctx, row)
         except ValueError as exc:  # an unbound or unknown sent run: ambiguous custody holds, never releases
@@ -780,11 +769,14 @@ def request_pause(limit_ctx: Any, *, rail: str, scope: str, reason_text: str,
             "source_ref": None, "started_at": getattr(ctx, "task_started_at", None),
             "pausing_since": time.time(), "exact_continuation": True,
             "replay_safe": False, "auto_resume": False, **envelope}
+    seed_write = {**seed, "park_task": park_task}  # the one row every contended retry of the seed offers again
     hold: Dict[str, Any] = {}
     prepared: Optional[Dict[str, Any]] = None
     published, opened, interrupted = "", False, None
     from ouroboros.model_wait import ModelWaitInterrupted  # a typed transfer control ends the hold as itself, at once
+    from ouroboros.pause_notices import observe_pause_save, pause_save_failure
     while True:
+        fault, save_error = {}, None
         control = interrupted.control_reason if interrupted is not None else _hold_control_reason(ctx)
         if control:
             # The owner's own control, not a monetary decision. No durable pause
@@ -811,13 +803,12 @@ def request_pause(limit_ctx: Any, *, rail: str, scope: str, reason_text: str,
             try:
                 from ouroboros.owner_pause import launch_lock
 
-                # Close durable cold-tree admission before proving quiescence.
-                # The lock ends before any process/remote observation or wait.
-                with launch_lock(root, root_task_id):
-                    set_budget_pause(root, task_id, seed,
-                                     row_update=(lambda doc: {**doc, "park_task": park_task}) if park_task else None)
+                # Close durable cold-tree admission before quiescence, releasing the lock before observation or wait.
+                with launch_lock(root, root_task_id), observe_pause_save(fault, "pause_row_write"):
+                    set_budget_pause(root, task_id, seed_write)
                 opened = True
             except Exception as exc:
+                save_error = exc
                 hold = _hold_row(HOLD_PAUSE_RECORD_UNWRITABLE, exc=exc)
                 hold["retryable_contention"] |= isinstance(exc, LaunchBusy) and exc.reason == "contention"
         if opened:
@@ -838,7 +829,7 @@ def request_pause(limit_ctx: Any, *, rail: str, scope: str, reason_text: str,
                         prepared = _exact_continuation_row(
                             limit_ctx, ctx, pause_id=pause_id, rail=rail, scope=scope,
                             reason_text=reason_text, root_task_id=root_task_id, local=local, context_view=context_view,
-                            delivery_candidate=delivery_candidate)
+                            delivery_candidate=delivery_candidate, fault=fault)
                         prepared.update(envelope)
                     # A publication that failed is retried with the SAME prepared
                     # snapshot: its custody stop requests and its stored source are
@@ -855,15 +846,18 @@ def request_pause(limit_ctx: Any, *, rail: str, scope: str, reason_text: str,
                                 "The exact sleep request was withdrawn; your external work remains yours.")})
                             return
                     else:
-                        set_budget_pause(root, task_id, prepared, expected_pause_id=pause_id)
+                        with observe_pause_save(fault, "pause_row_publication"):
+                            set_budget_pause(root, task_id, prepared, expected_pause_id=pause_id)
                         row = prepared
                     break
                 except ColdDetachBlocked as exc:
                     try:
-                        set_budget_pause(root, task_id, {**seed, "state": STATE_ABANDONED,
-                            "abandon_reason": "cold_detach_blocked", "abandoned_at": time.time()},
-                            expected_pause_id=pause_id, expected_state=STATE_PAUSING)
+                        with observe_pause_save(fault, "pause_row_close"):
+                            set_budget_pause(root, task_id, {**seed, "state": STATE_ABANDONED,
+                                "abandon_reason": "cold_detach_blocked", "abandoned_at": time.time()},
+                                expected_pause_id=pause_id, expected_state=STATE_PAUSING)
                     except Exception as write_error:
+                        save_error = write_error
                         hold = _hold_row(HOLD_PAUSE_RECORD_UNWRITABLE, exc=write_error)
                     else:
                         end_dispatch_fence(task_id)
@@ -878,19 +872,24 @@ def request_pause(limit_ctx: Any, *, rail: str, scope: str, reason_text: str,
                     interrupted = exc
                     continue
                 except Exception as exc:  # a transfer already in flight is ambiguous custody: it holds
+                    save_error = exc
                     hold = _hold_row(HOLD_COLD_WRITERS_UNSETTLED if (prepared or {}).get("external_custody")
                                      else HOLD_CHECKPOINT_UNWRITABLE, exc=exc)
         if (authority and hold.get("hold_reason") in {HOLD_PAUSE_RECORD_UNWRITABLE, HOLD_CHECKPOINT_UNWRITABLE}
                 and not (hold.get("retryable_contention") and (not opened or prepared is not None))):
             # Only confirmed save contention retries the same seed/prepared row; other save failures end as infrastructure.
+            failure = pause_save_failure(save_error, fault) if save_error is not None else {}
             try:
                 if opened:  # the seed is closed typed, keeping any captured source; a broken store may refuse even that
                     set_budget_pause(root, task_id, {**seed, **({"source_ref": prepared.get("source_ref")} if prepared else {}),
-                                     "state": STATE_ABANDONED, "abandoned_at": time.time(), "abandon_reason": hold["hold_reason"]}, expected_pause_id=pause_id)
+                                     "state": STATE_ABANDONED, "abandoned_at": time.time(), "abandon_reason": hold["hold_reason"],
+                                     **({"abandon_save_failure": failure} if failure else {})}, expected_pause_id=pause_id)
             except Exception:
                 log.warning("Abandoned authority pause row for %s could not be closed", task_id, exc_info=True)
             end_dispatch_fence(task_id)
             ctx._budget_pausing, usage["exact_pause_unavailable"] = False, str(hold["hold_reason"])
+            if failure:
+                usage["pause_save_failure"] = failure
             return None
         usage["budget_pause_hold"] = dict(hold)
         if str(hold.get("hold_reason") or "") != published:
@@ -1343,16 +1342,17 @@ def _resume_disclosure(ctx: Any, row: Dict[str, Any], state: Dict[str, Any], gra
     from ouroboros import model_sleep  # its wake notice, and who granted any Resume
 
     if str(row.get("reason") or "") == REASON_SLEEP and not pending:
-        slept = max(0.0, float(grant["consumed_at"]) - float(row.get("paused_at") or grant["consumed_at"]))
-        messages.append(model_sleep.wake_notice({**(row.get("sleep") or {}), "mode": "cold"},
-                                    str((row.get("sleep_ready") or {}).get("reason") or ""), slept, by=grant.get("by")))
+        ready, start = row.get("sleep_ready") or {}, grant["consumed_at"]  # it slept until ready; its turn came after
+        slept = max(0.0, float(ready.get("observed_at") or start) - float(row.get("paused_at") or ready.get("observed_at") or start))
+        messages.append(model_sleep.wake_notice({**(row.get("sleep") or {}), "mode": "cold"}, str(ready.get("reason") or ""), slept,
+                        by=grant.get("by"), ready_at=ready.get("observed_at"), granted_at=grant.get("granted_at_ts"), started_at=start))
         if row.get("external_custody"):
             messages.append({"role": "user", "content": (
                 "[SYSTEM NOTICE]\nThe body retained your exact external runs while you slept. "
                 "You remain their author and may inspect, answer, message or cancel them. "
                 "Retained output is not consumed or accepted. Current observations: "
                 + json.dumps(external, ensure_ascii=False))})
-        model_sleep.append_question_notice(ctx, str((row.get("sleep_ready") or {}).get("reason") or ""), messages,
+        model_sleep.append_question_notice(ctx, str(ready.get("reason") or ""), messages,
                                            shown=external if row.get("external_custody") else ())
         if owner_runs:  # the owner's Pause stopped or observed these runs while it slept
             messages.append({"role": "user", "content": "[SYSTEM NOTICE]\nWhile you slept the Pause stopped or observed "

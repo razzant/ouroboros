@@ -30,11 +30,15 @@ from ouroboros.provider_models import (
     COMPATIBLE_LEGACY_PAIR, PROVIDER_CREDENTIAL_GROUPS, PROVIDER_KINDS, RouteParts, choice_error, compatible_endpoint,
     compatible_endpoint_configured, connection_id, openai_api_surface, parse_model_route,
 )
+from ouroboros.qwencloud import canonical_row, is_qwencloud_row, qwencloud_address, qwencloud_row_error
 from ouroboros.settings_integrity import runtime_setting
 
 log = logging.getLogger(__name__)
 Reader = Callable[..., Any]  # read(flat_setting_key, default) -> the raw saved value
 _ROW_META = ("kind", "name", "label", "enabled")
+# A named row's fields beyond its kind's: OpenRouter's provider routing, a compatible key's explicit profile
+# (``"qwencloud"``, ``ouroboros.qwencloud``; an older Settings refuses a row carrying it).
+_ROW_EXTRAS = {"openrouter": {"provider_routing"}, "openai-compatible": {"profile"}}
 _SURFACE_KEY = PROVIDER_KINDS["openai"].flat_key("api_surface")
 # The built-in compatible address: the dedicated key and the legacy one it falls back to (``compatible_endpoint``).
 _COMPATIBLE_ADDRESS = PROVIDER_KINDS["openai-compatible"].flat_key("base_url")
@@ -109,17 +113,27 @@ def connection_values(route: RouteParts, read: Reader, rows: Iterable[Mapping[st
         raise unavailable(route, "kind_mismatch" if named_elsewhere else "missing")
     if not _enabled(row):
         raise unavailable(route, "disabled")
-    if not _ready(route.kind, row.get):
-        if _keyed(route.kind):
-            from ouroboros.credential_refusal import CredentialMissing
-
-            raise CredentialMissing(route.kind, route.connection, route.model)
-        raise unavailable(route, "missing")
+    require_connection_credential(route, read, rows)
+    if is_qwencloud_row(row):  # it sends to the one endpoint its key is bound to, in that spelling
+        row = {**row, "base_url": qwencloud_address(row.get("base_url"))}
     return lambda field, default="": row.get(field, default)
+
+
+def _qwencloud_refusal(route: RouteParts, rows: tuple[dict, ...]) -> str:
+    """Why a named QwenCloud key (``ouroboros.qwencloud``) cannot send, or '': ``credential`` without its key (that
+    endpoint has no no-auth setting), ``not_a_qwencloud_endpoint`` at an address that is no pay-as-you-go one (a
+    document Settings did not write); either refuses before any request."""
+    row = find_row(rows, route.kind, route.connection) if route.connection else None
+    if not is_qwencloud_row(row):
+        return ""
+    return "credential" if not _text(row.get("api_key")) else "" if qwencloud_address(
+        row.get("base_url")) else "not_a_qwencloud_endpoint"
 
 
 def _has_credential(route: RouteParts, read: Reader, rows: tuple[dict, ...]) -> bool:
     """Whether the connection carries its credential/endpoint, enabled or not."""
+    if _qwencloud_refusal(route, rows):
+        return False
     if route.connection:
         row = find_row(rows, route.kind, route.connection)
         return row is not None and _ready(route.kind, row.get)
@@ -127,6 +141,18 @@ def _has_credential(route: RouteParts, read: Reader, rows: tuple[dict, ...]) -> 
         return compatible_endpoint_configured(lambda key: _text(read(key, "")))
     spec = PROVIDER_KINDS[route.kind]
     return _ready(route.kind, lambda field: read(spec.flat_key(field), ""))
+
+
+def require_connection_credential(route: RouteParts, read: Reader, rows: tuple[dict, ...]) -> None:
+    """Raise the connection's typed refusal for an absent credential or endpoint."""
+    if _has_credential(route, read, rows):
+        return
+    qwen = _qwencloud_refusal(route, rows)
+    if _keyed(route.kind) or qwen == "credential":
+        from ouroboros.credential_refusal import CredentialMissing
+
+        raise CredentialMissing(route.kind, route.connection, route.model)
+    raise unavailable(route, qwen or "missing")
 
 
 def connection_configured(route: RouteParts, read: Reader, rows: Iterable[Mapping[str, Any]]) -> bool:
@@ -404,7 +430,7 @@ def normalize_connections(raw: Any) -> tuple[list[dict], str]:
             return [], f"{where}: enabled must be true or false."
         fields = {field for field, _flat, _secret in spec.fields}
         allowed = {"kind", "name", "enabled"} if name == BUILTIN_CONNECTION else (
-            set(_ROW_META) | fields | ({"provider_routing"} if kind == "openrouter" else set()))
+            set(_ROW_META) | fields | _ROW_EXTRAS.get(kind, set()))
         unknown = sorted(set(row) - allowed)
         if unknown:
             return [], (f"{where}: the built-in {spec.label} connection's row carries only kind, name and enabled; "
@@ -420,9 +446,11 @@ def normalize_connections(raw: Any) -> tuple[list[dict], str]:
                 isinstance(routing, str) and (routing.strip().lower() in _OR_PROVIDER_PRESETS
                                               or isinstance(_json_object(routing), dict))):
             return [], f"{where}: provider_routing must be a preset ({', '.join(_OR_PROVIDER_PRESETS)}) or a JSON object."
+        if "profile" in row and (error := qwencloud_row_error({**row, "kind": kind})):
+            return [], f"{where}: {error}."
         # A consent is saved as the id of the endpoint it names, never that URL.
         consent = {CONSENT_FIELD: consent_token(row[CONSENT_FIELD])} if _text(row.get(CONSENT_FIELD)) else {}
-        rows.append({**row, **consent, "kind": kind, "name": name})
+        rows.append(canonical_row({**row, **consent, "kind": kind, "name": name}))
     return rows, ""
 
 

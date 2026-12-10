@@ -202,15 +202,19 @@ def read(root, invocation_id: str, request_facts) -> Optional[dict]:
     return _answer(root, record, request_facts)
 
 
-def operation_record(root, operation_id: str, slot_id: str) -> Optional[dict]:
-    """The first matching REQUESTED in chain order, addressed by (operation, slot)."""
+def operation_record(root, operation_id: str, slot_id: str, *, run_id: str = "") -> Optional[dict]:
+    """The first matching REQUESTED in chain order, addressed by (operation, slot). With ``run_id``, an index that
+    has no answer (absent row, or a store older than the index) yields the start that run was bound by instead;
+    whose start that is, the caller proves (``review_operation.stopped_review_start``)."""
     from ouroboros import store
 
     with store.open_store(root, write=False) as txn:
-        if not txn.meta(COMPLETE):
+        complete = txn.meta(COMPLETE)
+        first = txn.get_row(OPERATIONS, operation_key(str(operation_id), str(slot_id))) if complete else None
+        iid = str((first or {}).get("invocation_id") or "") or (
+            str((txn.custody_row(str(run_id)) or {}).get("invocation_id") or "") if run_id else "")
+        if not complete and not iid:
             return {"state": LEGACY_GAP, "run_id": "", "reason": "request_order_not_backfilled"}
-        first = txn.get_row(OPERATIONS, operation_key(str(operation_id), str(slot_id)))
-        iid = str((first or {}).get("invocation_id") or "")
         record = _read(txn, iid) if iid else None
     answer = _answer(root, record, _request_facts)
     return {**answer, "invocation_id": iid} if answer is not None else None
@@ -275,7 +279,7 @@ def invocation_record(drive_root: Any, invocation_id: str, *,
 
 def _request_facts(drive_root: Any, row: Dict[str, Any]) -> Dict[str, Any]:
     """The attempt facts of ONE START_REQUESTED row, the shape ``invocation_record`` returns."""
-    from ouroboros.delegate_pending import request_body, store_facts
+    from ouroboros.delegate_pending import replay_input_evidence, request_body, store_facts
 
     return {
         "task_id": str(row.get("task_id") or ""),
@@ -283,6 +287,7 @@ def _request_facts(drive_root: Any, row: Dict[str, Any]) -> Dict[str, Any]:
         "slot_id": str(row.get("slot_id") or ""),
         "operation_id": str(row.get("operation_id") or ""),
         "request": request_body(drive_root, row),
+        **replay_input_evidence(row),
         "route": str(row.get("route") or ""),
         "project_id": str(row.get("project_id") or ""),
         **({"project_resolution": row["project_resolution"]} if "project_resolution" in row else {}),

@@ -3,10 +3,11 @@
 A wait whose mode the mind does not name sleeps (``request_default_sleep``, owner Q2=A):
 cold once nothing live keeps its process, else warm with what kept it named; an explicit
 ``in_slot`` keeps the bounded slot wait, and warm/cold stay the model's choice, never a
-duration threshold. It selects senders, readable task terminals, own run terminals, own
-service exits (warm only) and/or a wake time, any number of each. Without selectors, any
-addressed mail wakes it. Owner words/controls and typed descendant escalations bypass
-sender filters; ordinary unselected mail waits.
+duration threshold. It names readable tasks (a named task's letter, its end or the host's
+notice about it wakes it; ``named_tasks``), own run terminals, own service exits (warm only)
+and/or a wake time, any number of each. Without selectors, any addressed mail wakes it.
+Owner words/controls and typed descendant escalations bypass the selection; mail from
+tasks it did not name waits.
 A sleeping ``wait_task``/``wait_tasks`` adds its descriptor (``task_wait``,
 ``native_task_wait``): its all/any mode decides the task terminal over the effective
 result its answer reads, a selected child's unseen attention beacon wakes it too and
@@ -31,13 +32,13 @@ If nothing is ready, an explicit source's original error reaches the caller
 (pollers keep sleeping; arming raises). Pollers and implicit question reads
 (open custody rows only) never wait on store contention; arming still does.
 Unavailable implicit observations are logged, not new prerequisites.
-A terminal counts once as the stable fact that the task settled, never as a
-later enrichment of its result. Readiness while the task cannot
+A terminal counts once as the stable fact that the task settled (its effective
+result: files captured, a retry followed), never as a later enrichment of its result. Readiness while the task cannot
 run (no capacity, a lease, money, an owner Pause or a Restart hold) stays
 recorded; readiness is never permission to bypass those.
 
 Warm sleep parks the SAME stack through the existing owner wait: a pooled
-worker lends its capacity and keeps its project lane; a direct turn keeps its
+worker lends its capacity and keeps its folder's lane; a direct turn keeps its
 actor. The sleep interval is not execution: it is folded into the one
 paused-interval carrier every finite-lifetime reader subtracts (live while
 parked), so overlapping exclusions count once and prior elapsed time is kept.
@@ -52,6 +53,7 @@ import logging
 import pathlib
 import time
 import uuid
+from collections.abc import Mapping
 from typing import Any, Dict, Iterator, List
 
 log = logging.getLogger(__name__)
@@ -96,25 +98,109 @@ def _canonical_root(ctx: Any) -> pathlib.Path:
     return pathlib.Path(getattr(ctx, "budget_drive_root", None) or ctx.drive_root)
 
 
+def named_tasks(sleep: Any) -> List[str]:
+    """The tasks a sleep names, each once: its ``tasks``, then the ``senders`` a sleep saved before one list read
+    into the same set. Every reader of a saved sleep reads its named tasks here."""
+    sleep = sleep if isinstance(sleep, Mapping) else {}
+    return [str(task) for task in dict.fromkeys([*(sleep.get("tasks") or ()), *(sleep.get("senders") or ())]) if task]
+
+
+# What a sleep waits for, said once for the mind (its arming answer, a writer's receipt) and the owner (the work line,
+# ``gateway.work_status``): one short clause per kind of its selection, in this order and joined by "or" after
+# "Sleeping until", its chosen time last. A named task's letter and end are one clause; a task wait says its own
+# terminal rule; a sleep that chose only a time also wakes on any message and says so. A record that saved no selection
+# keeps STOP_TEXT's "until it is woken". Browser twin: web/modules/work_status.js SLEEP_CLAUSES (the web fixture pins both).
+SLEEP_CLAUSES = {
+    "task_or_writes": "“{name}” writes or finishes",
+    "tasks_or_writes": ("the task it chose writes or finishes", "one of {count} tasks writes or finishes"),
+    "task": "“{name}” finishes",
+    "tasks": ("the task it chose finishes", "one of {count} tasks finishes"),
+    "all_tasks": "all {count} tasks it chose finish",
+    "runs": ("its external run finishes", "one of {count} external runs finishes"),
+    "service": "a service it started stops",
+    "reviewer": "a reviewer answers",
+    "mail": "a message arrives",
+    "time": "{time}",
+}
+
+
+def sleep_wake(sleep: Any, names: Mapping[str, str]) -> List[Dict[str, Any]]:
+    """The clauses a saved sleep is said by, ``{kind, name|count|at}`` per kind it chose; ``[]`` when it saved none.
+
+    Its named tasks (``named_tasks``) are said once, named only by ``names`` (the work line passes the census's own
+    names, never an id): a task it cannot name, or several, read as a count. A task wait (``task_wait``) wakes on its
+    own all/any terminal rule and, besides, on any message."""
+    sleep = sleep if isinstance(sleep, Mapping) else {}
+    tasks, wake, waited = named_tasks(sleep), [], isinstance(sleep.get("task_wait"), Mapping)
+    name = names.get(tasks[0]) if len(tasks) == 1 else ""
+    if len(tasks) > 1 and waited and sleep["task_wait"].get("mode") == "all_terminal":
+        wake.append({"kind": "all_tasks", "count": len(tasks)})
+    elif tasks:
+        one, many = ("task", "tasks") if waited else ("task_or_writes", "tasks_or_writes")
+        wake.append({"kind": one, "name": name} if name else {"kind": many, "count": len(tasks)})
+    for key, kind in (("runs", "runs"), ("services", "service"), ("reviewer_slots", "reviewer")):
+        if sleep.get(key):
+            wake.append({"kind": kind, "count": len(sleep["runs"])} if kind == "runs" else {"kind": kind})
+    if sleep.get("any_mail") is True:
+        wake.append({"kind": "mail"})
+    if sleep.get("wake_at"):
+        wake.append({"kind": "time", "at": str(sleep["wake_at"])})
+    return wake
+
+
+def sleep_text(wake: List[Dict[str, Any]], mark: Any = str) -> str:
+    """``wake`` (``sleep_wake``) in one sentence, "Sleeping until …", ``""`` for none. ``mark`` sets a name inside its
+    clause: the mind reads a task's id as it is; the work line sets a census name apart in its own direction."""
+    def said(clause: Dict[str, Any]) -> str:
+        phrase = SLEEP_CLAUSES[clause["kind"]]
+        phrase = (phrase[0] if clause["count"] == 1 else phrase[1]) if isinstance(phrase, tuple) else phrase
+        return phrase.format(name=mark(clause.get("name")), count=clause.get("count"), time=clause.get("at"))
+
+    return "Sleeping until " + " or ".join(map(said, wake)) if wake else ""
+
+
+def letter_waits(recipient: Any, writer: str) -> str:
+    """A writer's receipt (``tools.core._forward_to_worker``): the sentence saying that this letter waits for its
+    recipient's wake, ``""`` when the recipient is not asleep in its own model sleep or the letter wakes it.
+
+    Read from the recipient's effective record the writer already loaded, no further read: a warm sleep's selection
+    rides its waiting ``owner_wait``, a cold one's its paused ``budget_pause``. A letter wakes a sleep that takes any
+    mail or names the writer (owner words and a descendant's typed escalation never come this way)."""
+    from ouroboros.model_detach import is_detach
+
+    row = recipient if isinstance(recipient, Mapping) else {}
+    wait, pause = row.get("owner_wait"), row.get("budget_pause")
+    sleep = (wait.get("sleep") if isinstance(wait, Mapping) and wait.get("reason") == "sleep"
+             and wait.get("state") == "waiting" and not wait.get("wait_ended_at") else
+             pause.get("sleep") if isinstance(pause, Mapping) and pause.get("reason") == "sleep"
+             and pause.get("state") == "paused" else None)
+    if (not isinstance(sleep, Mapping) or is_detach(sleep) or sleep.get("any_mail") is True
+            or str(writer or "") in named_tasks(sleep)):
+        return ""
+    said = sleep_text(sleep_wake(sleep, {task: task for task in named_tasks(sleep)})).removeprefix("Sleeping until ")
+    return (f" Task {row.get('task_id') or ''} is asleep" + (f" until {said}" if said else "")
+            + "; this message waits until it wakes.")
+
+
 def selectors(ctx: Any, *, senders: Any = None, tasks: Any = None, runs: Any = None, services: Any = None,
               wake_at: Any = None, wake_after_sec: Any = None, reviewers: Any = None, selected_runs: list | None = None) -> Dict[str, Any]:
     """Validate the selected sources; ``ValueError`` names the first bad one.
 
-    Senders and tasks must be tasks this installation knows (a readable result);
-    runs must be delegated runs THIS task owns (its custody rows); services must be
-    this task's own, pinned to their current start. ``selected_runs`` receives checked custody, not part of the sleep.
+    Named tasks must be tasks this installation knows (a readable result): ``tasks``, with an older call's
+    ``senders`` read into the same list, each checked once; runs must be delegated runs THIS task owns (its
+    custody rows); services must be this task's own, pinned to their current start. ``selected_runs``
+    receives checked custody, not part of the sleep.
     """
     from ouroboros.task_results import load_task_result, validate_task_id
 
-    chosen = {"senders": _ids(senders, "senders"), "tasks": _ids(tasks, "tasks"), "runs": _ids(runs, "runs"),
+    chosen = {"tasks": list(dict.fromkeys(_ids(tasks, "tasks") + _ids(senders, "senders"))), "runs": _ids(runs, "runs"),
               "wake_at": _wake_at(wake_at, wake_after_sec)}
-    if chosen["senders"] or chosen["tasks"]:  # the root is read only when a task id needs checking
+    if chosen["tasks"]:  # the root is read only when a task id needs checking
         root = _canonical_root(ctx)
-        for key in ("senders", "tasks"):
-            for task_id in chosen[key]:
-                validate_task_id(task_id)
-                if not load_task_result(root, task_id, strict=True):
-                    raise ValueError(f"{key}: task {task_id} is unknown")
+        for task_id in chosen["tasks"]:
+            validate_task_id(task_id)
+            if not load_task_result(root, task_id, strict=True):
+                raise ValueError(f"tasks: task {task_id} is unknown")
     if chosen["runs"]:
         owned = _owned_runs(ctx)
         missing = [run_id for run_id in chosen["runs"] if run_id not in owned]
@@ -125,7 +211,7 @@ def selectors(ctx: Any, *, senders: Any = None, tasks: Any = None, runs: Any = N
     pins = _service_pins(ctx, _ids(services, "services"))
     if pins:  # absent otherwise: a sleep without services keeps its existing shape
         chosen["services"] = pins
-    chosen["any_mail"] = not (chosen["senders"] or chosen["tasks"] or chosen["runs"] or pins)
+    chosen["any_mail"] = not (chosen["tasks"] or chosen["runs"] or pins)
     if reviewers is not None:
         chosen.update(reviewer_slots=_ids(reviewers, "reviewers"), reviewers=[])
         chosen["any_mail"] = chosen["any_mail"] and not chosen["reviewer_slots"]
@@ -264,19 +350,28 @@ HOLD_NOTICE = "held_dependency_notice"  # tool-result meta flag: the result show
 
 
 def unshown_holds(ctx: Any, rows: Dict[str, Any]) -> list:
-    """The current stops of selected unsettled tasks (``rows``: id -> effective result) this actor has not
-    been shown at their present identity, then any a call of this tool batch returned and the batch has not
-    delivered yet (``from_earlier_call``). Read only where a wait is chosen and at its park: never a wake source,
-    so a re-armed wait is never woken by a stop it already saw, and a stop that begins after the park wakes nothing."""
+    """The current stops of selected unsettled tasks (``rows``: id -> effective result) this actor has not been
+    shown as they are now, each with the Project hold beside it that promises no start by itself (a fact apart,
+    ``HOLD_LABELS``; alone where no stop stands; none once its ending is recorded), then any a call of this tool
+    batch returned and the batch has not delivered yet (``from_earlier_call``). A stop keeps its own ``identity``; a
+    row a hold is in also carries the key it is deduplicated by (``observation_key``). Read only where a wait is
+    chosen and at its park: never a wake source, so a re-armed wait is never woken by a stop it already saw, and one
+    that begins after the park wakes nothing."""
+    from ouroboros.project_admission import HOLD_LABELS, hold_after_resume
     from ouroboros.task_status import SETTLED_STATUSES
     from ouroboros.work_stop import stop_for_reader
 
     seen, reader, shown = getattr(ctx, "_held_dependencies_seen", None) or {}, str(getattr(ctx, "task_id", "") or ""), {}
     for task_id, data in rows.items():
-        stop = data.get("current_stop") if isinstance(data, dict) else None
-        if (isinstance(stop, dict) and stop and str(data.get("status") or "").lower() not in SETTLED_STATUSES
-                and seen.get(task_id) != stop.get("identity")):
-            shown[task_id] = {"task_id": task_id, **stop_for_reader(stop, data, reader)}
+        stop, hold = (data.get(key) if isinstance(data, dict) and isinstance(data.get(key), dict) else {}
+                      for key in ("current_stop", "project_admission_hold"))
+        hold = ({**hold, "explanation": hold_after_resume(hold).strip()}
+                if hold.get("reason") in HOLD_LABELS and "ending" not in hold else {})  # an ending is its result's
+        key = "|".join(filter(None, (str(stop.get("identity") or ""), hold and "project:" + hold["reason"] + (
+            ":stale" if hold.get("queue_freshness") else ""))))
+        if key and str(data.get("status") or "").lower() not in SETTLED_STATUSES and seen.get(task_id) != key:
+            shown[task_id] = {"task_id": task_id, **stop_for_reader(stop, data, reader),
+                              **({"project_admission_hold": hold, "observation_key": key} if hold else {})}
     for row in getattr(ctx, "_held_dependencies_pending", None) or ():
         shown.setdefault(str(row.get("task_id") or ""), {**row, "from_earlier_call": True})
     return [row for task_id, row in shown.items() if task_id]
@@ -330,10 +425,10 @@ def _record_holds(ctx: Any, rows: Any, order: int | None = None) -> None:
     order = _next_order(ctx) if order is None else order
     seen = dict(getattr(ctx, "_held_dependencies_seen", None) or {})
     places = dict(getattr(ctx, "_held_dependencies_order", None) or {})
-    for row in rows or ():
-        if (isinstance(row, dict) and row.get("task_id") and row.get("identity")
-                and _place(places.get(str(row["task_id"]))) <= order):
-            seen[str(row["task_id"])], places[str(row["task_id"])] = str(row["identity"]), order
+    for row in rows or ():  # a stop's own identity, or the key of a row a Project hold is in (``unshown_holds``)
+        key = isinstance(row, dict) and str(row.get("observation_key") or row.get("identity") or "")
+        if key and row.get("task_id") and _place(places.get(str(row["task_id"]))) <= order:
+            seen[str(row["task_id"])], places[str(row["task_id"])] = key, order
     ctx._held_dependencies_seen, ctx._held_dependencies_order = seen, places
 
 
@@ -394,7 +489,7 @@ def credit_hold_source(ctx: Any, row: Dict[str, Any], view: Dict[str, Any]) -> N
 
 def withdraw_for_new_holds(ctx: Any, messages: list) -> bool:
     """At the actual park of an armed sleep (warm ``owner_wait.wait_after_tools``, cold ``enter_cold_sleep``):
-    one addressed read of each selected task and sender. A stop this actor was not shown, begun since arming
+    one addressed read of each named task. A stop this actor was not shown, begun since arming
     (a later call of the batch, another process), withdraws the sleep and reaches the mind as one complete
     notice that records it, so the same request then sleeps. No wake source: a stop that begins after the
     park wakes nothing. A failed read is logged and that task parks unrefreshed, as before."""
@@ -404,7 +499,7 @@ def withdraw_for_new_holds(ctx: Any, messages: list) -> bool:
     sleep, rows = getattr(ctx, "_model_sleep", None), {}
     if not isinstance(sleep, dict) or is_detach(sleep):
         return False
-    for task_id in dict.fromkeys([*(sleep.get("tasks") or ()), *(sleep.get("senders") or ())]):
+    for task_id in named_tasks(sleep):
         try:
             rows[task_id] = load_effective_task_result(_canonical_root(ctx), task_id, materialize_artifacts=False)
         except Exception:
@@ -417,14 +512,18 @@ def withdraw_for_new_holds(ctx: Any, messages: list) -> bool:
     _withdraw_sleep(ctx)
     messages.append({"role": "user", "content": (
         f"[SYSTEM NOTICE]\nYour {sleep.get('mode') or MODE_WARM} sleep was not taken: since it was armed, a current "
-        "stop holds a task it waits for.\n[HELD_DEPENDENCY]\n" + json.dumps(holds, ensure_ascii=False, indent=2)
+        "stop or a Project hold holds a task it waits for.\n[HELD_DEPENDENCY]\n"
+        + json.dumps(holds, ensure_ascii=False, indent=2)
         + "\n[/HELD_DEPENDENCY]\n" + HOLD_NOTE)})
     _record_holds(ctx, holds)
     return True
 
 
-HOLD_NOTE = ("A task this wait depends on is held by a current stop, or its control could not be read; it is "
-             "shown here once and reaches no terminal state while that stop stands. Waiting for its release stays "
+HOLD_NOTE = ("A task this wait depends on is held by a current stop, or its control could not be read, or a lasting "
+             "Project hold keeps it from starting by itself (its project_admission_hold explains how to go on; one read "
+             "from an old queue snapshot says so and asks nothing). A Project only unreadable for now is checked again "
+             "by itself and is never shown here. What is shown is shown once and reaches no terminal state while that "
+             "stop or hold stands. Waiting for its release stays "
              "your choice: the same request waits, or arms its sleep, while what is shown stays the same. Nothing "
              "was resumed or acknowledged. A door named here is a request that the supervisor still checks.")
 IN_SLOT_HOLD_NOTE = ("An earlier call of this batch returned a held dependency that has not reached you yet, so this "
@@ -433,20 +532,34 @@ IN_SLOT_HOLD_NOTE = ("An earlier call of this batch returned a held dependency t
 
 def terminal_readiness(ctx: Any, chosen: Dict[str, Any], seen: Any = (), *, ordinary_only: bool = False,
                        task_results: Any = None, review_entries: Any = ()) -> list:
-    """Peek selected terminal facts only: no mailbox materialization or acknowledgement."""
+    """Peek selected terminal facts only: no mailbox materialization or acknowledgement.
+
+    A named task has ended once its effective result settled, as ``wait_task`` reads it: its files captured, a
+    retry followed. The one indexed status read answers for live ids; an id that column calls final or
+    ``interrupted`` (and not yet delivered) is confirmed through ``task_status.load_effective_task_result``, so a
+    capture still running or a retry still owed keeps it unready, and one id's failed read hides no other. A
+    native task wait passes the effective rows its own answer reads (``task_results``)."""
     from ouroboros.delegate_custody import TERMINAL_STATES
-    from ouroboros.task_status import SETTLED_STATUSES
+    from ouroboros.task_results import STATUS_INTERRUPTED
+    from ouroboros.task_status import SETTLED_STATUSES, load_effective_task_result
     from ouroboros.task_store import task_versions
 
-    ready, errors, delivered = [], [], set(seen)
+    ready, errors, delivered, named = [], [], set(seen), named_tasks(chosen)
     try:
         versions = ({tid: (None, (task_results.get(tid) or {}).get("status"), None) for tid in chosen.get("tasks", ())}
-                    if task_results is not None else
-                    task_versions(_canonical_root(ctx), chosen["tasks"]) if chosen.get("tasks") else {})
+                    if task_results is not None else task_versions(_canonical_root(ctx), named) if named else {})
         for task_id, (_, status, _) in versions.items():
-            status = str(status or "").strip().lower()
-            identity = f"task:{task_id}"
-            if status in SETTLED_STATUSES and identity not in delivered:
+            status, identity = str(status or "").strip().lower(), f"task:{task_id}"
+            if identity in delivered:
+                continue
+            if task_results is None and (status in SETTLED_STATUSES or status == STATUS_INTERRUPTED):
+                try:
+                    status = str(load_effective_task_result(_canonical_root(ctx), task_id, materialize_artifacts=False)
+                                 .get("status") or "").strip().lower()
+                except Exception as exc:
+                    errors.append(exc)
+                    continue
+            if status in SETTLED_STATUSES:
                 ready.append({"id": identity, "reason": f"{identity}:{status}"})
         if (chosen.get("task_wait") or {}).get("mode") == "all_terminal" and len(ready) < len(chosen.get("tasks") or ()):
             ready = []  # a native all_terminal wait wakes once every selected task settled
@@ -473,8 +586,9 @@ def terminal_readiness(ctx: Any, chosen: Dict[str, Any], seen: Any = (), *, ordi
 
 
 def wake_reason(ctx: Any, chosen: Dict[str, Any], *, seen: Any = (), review_entries: Any = (),
-                wake_fact: Dict[str, Any] | None = None) -> str:
-    """Why the sleep is ready now (``""`` = not yet). Owner input is never filtered."""
+                wake_fact: Dict[str, Any] | None = None, mailbox_read: Dict[str, bool] | None = None) -> str:
+    """Why the sleep is ready now (``""`` = not yet). Owner input is never filtered. ``mailbox_read``, when given,
+    receives ``complete``: whether the mailbox read was whole (``owner_mailbox.drain_owner_entries``)."""
     from ouroboros.deadline_utils import parse_deadline_ts, utc_now
     from ouroboros.owner_mailbox import (KIND_CARD_INPUT, KIND_OWNER_TEXT, KIND_QUIZ_ANSWER, KIND_QUIZ_CLOSED,
                                          KIND_TASK_MESSAGE, passive_mail, place_arrival_wake, tier_only)
@@ -495,7 +609,8 @@ def wake_reason(ctx: Any, chosen: Dict[str, Any], *, seen: Any = (), review_entr
                 log.debug("Sleep readiness source unreadable for %s", ctx.task_id, exc_info=True)
             return None
 
-    entries = read_source(_wait_entries, ctx) or ()
+    asked = {} if mailbox_read is None else {"read_status": mailbox_read}  # only a reader that tells unknown apart
+    entries, named = read_source(_wait_entries, ctx, **asked) or (), named_tasks(chosen)
     # A later control/owner input outranks an earlier ordinary message.
     owner_kinds = {KIND_OWNER_TEXT, KIND_QUIZ_ANSWER, KIND_QUIZ_CLOSED, KIND_CARD_INPUT}
     for entry in sorted(entries, key=lambda row: 2 if row.get("kind") == KIND_TASK_MESSAGE
@@ -517,11 +632,11 @@ def wake_reason(ctx: Any, chosen: Dict[str, Any], *, seen: Any = (), review_entr
         attention = attention if isinstance(attention, dict) else {}
         if (entry.get("provenance") == "system" and attention.get("kind") in {"silence", "deadline_expired"}
                 and attention.get("task_id") == source and attention.get("episode_id")
-                and attention.get("waiting_for_task_id") in chosen.get("tasks", [])):
+                and attention.get("waiting_for_task_id") in named):
             return f"work_attention:{source}"
         if (entry.get("provenance") == "descendant_task" or chosen.get("any_mail")
-                or source in chosen.get("senders", [])):
-            return f"mail:{source or 'unknown'}"
+                or source in named and entry.get("provenance") != "system"):  # a named task's own letter: host mail
+            return f"mail:{source or 'unknown'}"  # about it wakes as its end or the typed notice above, never as a letter
     from ouroboros.sleep_custody import seen_interactions
 
     # Questions need their responsible author, even when it selected another
@@ -573,9 +688,9 @@ def cold_blockers(ctx: Any, *, chosen: Dict[str, Any] | None = None, allow_trans
     Only exact bound ordinary external runs can be handed to the body. Local
     producers, services and unknown starts still keep the actor. A queued or running
     member of its tree never does: a sleep is this actor's wait, the member's own actor
-    watches its custody and the tree keeps its project lane (``project_lease.lane_holders``).
+    watches its custody and a writing one keeps its tree's folder lane (``project_lease.lane_holders``).
     An ended member's open custody, which no queued row carries to that lane, still holds a
-    top-level project sleeper (the one whose cold sleep releases the lane), never a helper.
+    root (its retry too) that holds a folder's lane (the one whose cold sleep releases it), never a helper.
     Arming may propose a transfer; release needs its exact accepted pairs.
     ``gaps`` receives the damaged rows the tree census tied to no tree: named, never a blocker, and
     only once its custody and model-request links were read; until then such a row holds.
@@ -613,18 +728,19 @@ def cold_blockers(ctx: Any, *, chosen: Dict[str, Any] | None = None, allow_trans
     blockers.extend({"kind": "service", "name": record.name} for record in records
                     if record.proc.poll() is None)
     # Only this actor's accepted external obligations transfer. An ended member's retained custody
-    # matters only to a top-level project sleeper: its cold sleep is the one that releases the tree's
-    # project lane, and no queued row of its tree carries that custody to the lane. A helper's (or a
-    # project-less root's) sleep releases no lane: a sibling's leftover run is that sibling's.
+    # matters only to a root that holds a folder's lane: its cold sleep is the one that releases it,
+    # and no queued row of its tree carries that custody to the lane. A helper's (or a folderless
+    # root's) sleep releases no lane: a sibling's leftover run is that sibling's.
     from ouroboros.owner_pause import (tree_member_results, tree_model_requests, current_tool_operation,
                                        _member_coordinates)
     from ouroboros.delegate_custody_current import tree_task_ids
     from ouroboros.task_status import SETTLED_STATUSES
 
+    from ouroboros.task_results import resolve_ctx_lineage
+
     root = _canonical_root(ctx)
     tree_id = _member_coordinates(ctx)[1]
-    lane = tree_id == str(ctx.task_id) and bool(str(getattr(ctx, "project_id", "") or (
-        getattr(ctx, "task_metadata", None) or {}).get("project_id") or ""))
+    lane = resolve_ctx_lineage(ctx)["is_root_task"] and bool(_own_lane_folder(ctx))  # a root's retry is a root
     members, links_known = {str(ctx.task_id)}, True  # a row is unlinked only once every link source answered
     try:
         members.update(tree_task_ids(root, tree_id) if lane else ())  # the store answers or raises: unreadable holds
@@ -691,14 +807,71 @@ class ColdSleepBlocked(ValueError):
                          + " — sleep warm, wait for them, or stop them first")
 
 
+def _named_rows(ctx: Any, chosen: Dict[str, Any]) -> tuple:
+    """``(rows, unread, ended)`` at arming: each named task's effective row, read once for its end and its holds (the
+    first failed read kept for the holds check), and the named tasks that already ended (settled, the end
+    ``terminal_readiness`` wakes on), by id and status. A native task wait keeps its own all/any rule: none ended."""
+    from ouroboros.task_status import SETTLED_STATUSES, load_effective_task_result
+
+    rows, unread = {}, None
+    for task_id in named_tasks(chosen):
+        try:
+            rows[task_id] = load_effective_task_result(_canonical_root(ctx), task_id, materialize_artifacts=False)
+        except Exception as exc:
+            unread = unread or exc
+    ended = [] if isinstance(chosen.get("task_wait"), dict) else [
+        {"task_id": task_id, "status": status} for task_id, row in rows.items()
+        if (status := str((row or {}).get("status") or "").strip().lower()) in SETTLED_STATUSES]
+    return rows, unread, ended
+
+
+def _own_lane_folder(ctx: Any) -> str:
+    """The folder whose lane this root's tree holds, as its own row records it (``project_lease.lane_folder``): its
+    recorded folder, or the serving checkout an explicit ``system_repo`` intent edits in place; ``""`` for none."""
+    from ouroboros.project_lease import lane_folder, note_serving_body
+
+    note_serving_body(getattr(ctx, "serving_repo_dir", None) or getattr(ctx, "repo_dir", None))
+    return lane_folder({"workspace_root": str(getattr(ctx, "workspace_root", "") or ""),
+                        "workspace_mode": str(getattr(ctx, "workspace_mode", "") or ""),
+                        "metadata": getattr(ctx, "task_metadata", None) or {}})
+
+
+def _cold_sleep_words(ctx: Any, chosen: Dict[str, Any]) -> str:
+    """What a cold sleep without accepted custody gives up with its process, said in every arming answer
+    (``gives_up``): a root's folder's turn (``_own_lane_folder``), a root's retry included, as its lineage tells a
+    root (``task_results.resolve_ctx_lineage``), only where its process holds one: a turn on the conversation lane
+    holds no folder lane (``execution_owner``, as the warm rule reads it); a helper whose sleep names nothing and set
+    no clock is closed if its work ends while it sleeps (``supervisor.ended_work_helpers``, the same lineage test), its
+    saved words and files kept."""
+    from ouroboros.task_carrier import LANE_CONVERSATION, execution_owner
+    from ouroboros.task_results import resolve_ctx_lineage
+
+    lineage = resolve_ctx_lineage(ctx)
+    if not lineage["is_root_task"]:
+        if not lineage["parent_task_id"] or chosen.get("wake_at") or any(
+                chosen.get(key) for key in ("tasks", "senders", "runs", "services", "reviewer_slots")):
+            return ""
+        return ("If your work ends while you sleep, you are closed with it and your saved words and files are kept; "
+                "name your parent's task or set a wake time to be woken instead.")
+    folder = "" if execution_owner(ctx).get("lane") == LANE_CONVERSATION else _own_lane_folder(ctx)
+    return (f"The turn in your folder {folder} goes with this process unless a writing helper of yours still runs: "
+            "another work may write there before you wake (commit first, or sleep warm to keep it).") if folder else ""
+
+
 def request_sleep(ctx: Any, chosen: Dict[str, Any], mode: str) -> Dict[str, Any]:
     """Check, then arm the sleep: warm parks after this tool batch
     (``wait_after_tools``), cold at the next round boundary (``enter_cold_sleep``).
 
     Already ready (selected mail unread, a selected terminal reached, the time
-    passed, owner input waiting): answered at once, nothing parks. A selected
-    task or sender held by a current stop this actor was not shown yet, or a
-    hold an earlier call of this batch returned, is answered the same way
+    passed, owner input waiting): answered at once, nothing parks. A named task
+    that already ended is told in the answer (``ended``) and left out of the
+    saved sleep, which arms on what can still happen (its unread letter still
+    answers at once); when nothing else named is left (a wake time is only a
+    safety net beside them) its end answers at once, as the effective result read
+    it, so an answer never lists as ended a task its sleep still waits on. A
+    cold sleep without accepted custody says what it gives up with its process
+    (``gives_up``, ``_cold_sleep_words``). A named task held by a current stop this actor was not shown
+    yet, or a hold an earlier call of this batch returned, is answered the same way
     (``dependency_held``; its caller's ``hold_notice`` withdraws a sleep this
     batch armed): the mind sees it before any park; the same request then arms. A cold request proposes
     transfer of exact bound external work; other live writers and services
@@ -708,53 +881,61 @@ def request_sleep(ctx: Any, chosen: Dict[str, Any], mode: str) -> Dict[str, Any]
         raise ValueError("services wake only a warm sleep: a cold sleep ends the process that holds them")
     from ouroboros.model_detach import is_detach
 
-    ready = wake_reason(ctx, chosen)
-    if ready and (not is_detach(chosen) or ready.startswith("control:")):
+    detach = is_detach(chosen)
+    rows, unread, ended = ({}, None, []) if detach else _named_rows(ctx, chosen)
+    told, seen, armed = ({"ended": ended} if ended else {}), (), chosen
+    over = {row["task_id"] for row in ended}
+    live = [task_id for task_id in named_tasks(chosen) if task_id not in over]
+    rest = live or any(chosen.get(key) for key in ("runs", "services", "reviewer_slots"))  # a wake time is a net only
+    if ended and rest:
+        seen = [f"task:{row['task_id']}" for row in ended]  # told now: its end wakes no sleep, its letter still does
+        armed = {**{key: value for key, value in chosen.items() if key != "senders"}, "tasks": live}
+    ready = wake_reason(ctx, chosen, seen=seen)
+    if ended and not rest and not ready:  # nothing named is left: the end the effective result read answers now
+        ready = f"task:{ended[0]['task_id']}:{ended[0]['status']}"
+    if ready and (not detach or ready.startswith("control:")):
         questions = [] if ready.startswith("control:") else question_sources(ctx)
         return {"reason": "ready", "woke_by": ready, "slept": False, "mode": mode,
-                **({"questions": questions} if questions else {})}
-    if not is_detach(chosen):
-        from ouroboros.task_status import load_effective_task_result
-
-        holds = unshown_holds(ctx, {task_id: load_effective_task_result(
-            _canonical_root(ctx), task_id, materialize_artifacts=False)
-            for task_id in dict.fromkeys(chosen.get("tasks", []) + chosen.get("senders", []))})
+                **({"questions": questions} if questions else {}), **told}
+    if not detach:
+        if unread is not None:
+            raise unread
+        holds = unshown_holds(ctx, rows)
         if holds:
-            return {"reason": "dependency_held", "slept": False, "mode": mode, "held": holds, "note": HOLD_NOTE}
-    from ouroboros.sleep_custody import transferable_pairs
+            return {"reason": "dependency_held", "slept": False, "mode": mode, "held": holds, "note": HOLD_NOTE, **told}
+    chosen = armed
+    from ouroboros.sleep_custody import custody_project, transferable_pairs
     from ouroboros.task_carrier import LANE_CONVERSATION, execution_owner
     retains_lane = mode == MODE_WARM and execution_owner(ctx).get("lane") != LANE_CONVERSATION  # a turn holds none
-    if mode == MODE_COLD:  # its accepted custody keeps the lane until it wakes; members keep it only while they live
-        try:
-            retains_lane = bool(transferable_pairs(_canonical_root(ctx), str(ctx.task_id)))
+    if mode == MODE_COLD:  # accepted custody of work with a Project keeps the lane until it wakes (``sleep_custody``);
+        try:  # writing members keep it only while they live
+            retains_lane = bool(custody_project(ctx) and transferable_pairs(_canonical_root(ctx), str(ctx.task_id)))
         except Exception:
             retains_lane = False  # cold_blockers reports the actual unavailable custody
     if retains_lane:
-        from ouroboros.task_results import load_task_result
-
-        project_id = str(getattr(ctx, "project_id", "") or (getattr(ctx, "task_metadata", None) or {}).get("project_id") or "")
         from ouroboros.owner_pause import _member_coordinates
         tree_id = _member_coordinates(ctx)[1]
+        # The tree holds its root's folder lane (``project_lease.lane_folder``), whatever room waits for it: a root's
+        # own, a helper's or a retry's root's as the queue lists it. A root that records none keeps no lane: nothing
+        # below is read, so a busy store cannot refuse its sleep.
+        from ouroboros.task_results import resolve_ctx_lineage
+
+        own = _own_lane_folder(ctx) if resolve_ctx_lineage(ctx)["is_root_task"] else None  # a root's retry is a root
+        retains_lane = own != ""
+    if retains_lane:
         from ouroboros.native_task_wait import lane_rows, tree_folder_waits
 
-        if isinstance(chosen.get("task_wait"), dict):  # who answers needs the lane: a queued retry too
-            selected_rows = lane_rows(ctx, chosen.get("tasks") or ()) if project_id else {}
-        else:
-            selected_rows = {selected: load_task_result(_canonical_root(ctx), selected, strict=True) or {}
-                             for selected in set(chosen.get("tasks", []) + chosen.get("senders", []))}
+        # Who answers for each named task (a queued retry for its original) is the work that needs the lane: one
+        # reader for a task wait and an ordinary sleep, as their end is one effective result.
+        selected_rows = lane_rows(ctx, named_tasks(chosen))
         queued = {selected: str(row.get("task_id") or selected) for selected, row in selected_rows.items()
-                  if project_id and row.get("status") in {"requested", "scheduled"}
-                  and str(row.get("root_task_id") or selected) != tree_id}
-        # The tree also holds its root's folder lane (``project_lease.lane_folder``), whatever room waits for it:
-        # a root's own recorded folder, a helper's root's as the queue lists it.
-        own = (str(getattr(ctx, "workspace_root", "") or "") if getattr(ctx, "workspace_mode", "") == "external"
-               else "") if tree_id == str(ctx.task_id) else None
+                  if row.get("status") in {"requested", "scheduled"} and str(row.get("root_task_id") or selected) != tree_id}
         folder, waits = tree_folder_waits(ctx, tree_id, own, queued.values()) if queued else ("", {})
-        if any(selected_rows[selected].get("project_id") == project_id or folder and waits.get(answer) == folder
-               for selected, answer in queued.items()):
-            raise ValueError("this sleep retains the project lane (or its folder's) needed by the selected queued root, "
-                             "so it cannot start while you wait for it here: wait on another source or end this turn; a "
-                             "cold sleep releases the lane unless your bound external runs or live members keep it")
+        if folder and any(folder in waits.get(answer, ()) for answer in queued.values()):  # each folder it waits for
+            raise ValueError(f"this sleep keeps the lane of your folder {folder}, which the selected queued work waits "
+                             "for, so it cannot start while you wait for it here: wait on another source or end this "
+                             "turn; a cold sleep releases the lane unless your bound external runs or live writing "
+                             "members keep it")
     gaps: List[Dict[str, str]] = []
     if mode == MODE_COLD:
         blockers = cold_blockers(ctx, chosen=chosen, allow_transfer=True, gaps=gaps)
@@ -763,17 +944,21 @@ def request_sleep(ctx: Any, chosen: Dict[str, Any], mode: str) -> Dict[str, Any]
     from ouroboros.pause_notices import gap_fact, gap_words
 
     unwatched = gap_fact(gaps)  # damaged rows no link ties to this tree: armed beside, never waited for
+    given_up = _cold_sleep_words(ctx, chosen) if mode == MODE_COLD and not retains_lane else ""
     sleep_id = uuid.uuid4().hex
     ctx._owner_wait_requested = f"sleep:{sleep_id}"
     ctx._model_sleep = {"sleep_id": sleep_id, "mode": mode, **chosen}
     ctx._owner_wait_deadline_at = chosen.get("wake_at") or ""
+    said = sleep_text(sleep_wake(chosen, {task: task for task in named_tasks(chosen)}))  # the work line's clauses
     return {"reason": "sleep_armed", "sleep_id": sleep_id, "mode": mode, "slept": False,
-            "note": ("The sleep begins after this tool batch completes; you wake at the next round with the "
-                     "reason. Selected mail wakes you" if not chosen.get("any_mail")
-                     else "The sleep begins after this tool batch completes; any addressed mail wakes you")
-                    + "; owner input and a new question from your own executors always do."
+            "note": "The sleep begins after this tool batch completes; you wake at the next round with the reason. "
+                    + (said or "Sleeping until it is woken")
+                    + "; owner input and a new question from your own executors always wake you."
+                    + (" The named tasks under ended had already ended: read their results; this sleep does not "
+                       "wait for them." if ended else "")
                     + gap_words(unwatched, "This cold sleep does not watch"),
-            **({"membership_gaps": unwatched} if unwatched else {})}
+            **({"gives_up": given_up} if given_up else {}), **({"membership_gaps": unwatched} if unwatched else {}),
+            **told}
 
 
 def request_default_sleep(ctx: Any, chosen: Dict[str, Any]) -> Dict[str, Any]:
@@ -784,7 +969,9 @@ def request_default_sleep(ctx: Any, chosen: Dict[str, Any]) -> Dict[str, Any]:
     from ouroboros.task_carrier import LANE_CONVERSATION, execution_owner
 
     kept: List[Dict[str, str]] = []
-    if not chosen.get("services") and execution_owner(ctx).get("lane") != LANE_CONVERSATION:
+    if getattr(ctx, "_child_resumes_before_sleep", None):
+        kept = [{"kind": "child Resume", "detail": "selection answers are still held by this process"}]
+    elif not chosen.get("services") and execution_owner(ctx).get("lane") != LANE_CONVERSATION:
         try:
             return request_sleep(ctx, chosen, MODE_COLD)
         except ColdSleepBlocked as exc:
@@ -912,11 +1099,32 @@ def resumer_words(by: Any) -> str:
             + (f', saying "{reason}"' if reason else ""))
 
 
-def wake_notice(chosen: Dict[str, Any], outcome: str, slept: float | None, by: Any = None) -> Dict[str, Any]:
+def _wake_times(ready_at: Any, granted_at: Any, started_at: Any) -> str:
+    """A cold return's times, each said only when known (an epoch time, never invented): when its wake became ready,
+    when it was granted and when the work started, with the wait for a turn after readiness named apart."""
+    def utc(stamp: Any) -> str:
+        try:
+            return (datetime.datetime.fromtimestamp(float(stamp), datetime.timezone.utc).isoformat(timespec="seconds")
+                    if stamp and not isinstance(stamp, bool) else "")
+        except (TypeError, ValueError, OverflowError, OSError):
+            return ""
+
+    ready, granted, started = utc(ready_at), utc(granted_at), utc(started_at)
+    wake = " and ".join(filter(None, (ready and f"became ready at {ready}", granted and f"was granted at {granted}")))
+    turn = (f": you waited {max(0.0, float(started_at) - float(ready_at)):.0f}s for your turn after the wake was ready"
+            if ready and started else "")
+    return (f"The wake {wake}. " if wake else "") + (f"Your work started at {started}{turn}. " if started else "")
+
+
+def wake_notice(chosen: Dict[str, Any], outcome: str, slept: float | None, by: Any = None, *,
+                ready_at: Any = None, granted_at: Any = None, started_at: Any = None) -> Dict[str, Any]:
     """Host facts for the woken model: what woke it — a fact, never a verdict.
 
     ``slept`` is ``None`` when no sleep start was recorded: no duration is claimed. ``by`` is the declared actor of
-    the Resume grant that ended a cold sleep (``budget_resume``); it names that Resume instead of an unnamed control."""
+    the Resume grant that ended a cold sleep (``budget_resume``); it names that Resume instead of an unnamed control.
+    A cold return passes the epoch times its wake became ready (the sleep-wake pass's observation), was granted and
+    started the work (the grant's consumption), and its caller measures ``slept`` to readiness when that is known:
+    the time spent waiting for a turn after it is said apart (``_wake_times``). A warm wake passes none."""
     native = isinstance(chosen.get("task_wait") or chosen.get("run_wait"), dict)  # its result: a host notice
     what = {
         "timeout": "the wake time you chose",
@@ -954,8 +1162,8 @@ def wake_notice(chosen: Dict[str, Any], outcome: str, slept: float | None, by: A
         what = resumer
     return {"role": "user", "content": (
         "[SYSTEM NOTICE]\nYou slept" + ("" if slept is None else f" {slept:.0f}s")
-        + f" ({chosen.get('mode') or 'warm'}) and were woken by {what}. "
-        "Mail you did not select stayed unread and reaches you now with everything else pending. "
+        + f" ({chosen.get('mode') or 'warm'}) and were woken by {what}. " + _wake_times(ready_at, granted_at, started_at)
+        + "Mail you did not select stayed unread and reaches you now with everything else pending. "
         + ("The wait's current result follows in a separate notice. " if native else "")
         + "The sleep did not count as execution time; an explicit deadline did not move."
         + (" A cold sleep ended your previous process: its browser and task-local services are gone; "
@@ -963,38 +1171,37 @@ def wake_notice(chosen: Dict[str, Any], outcome: str, slept: float | None, by: A
 
 
 def enter_cold_sleep(limit_ctx: Any) -> None:
-    """The round boundary after a COLD sleep was armed (``model_sleep``).
+    """At an armed cold sleep, save the loop on the exact-pause carrier; only its chosen sources wake it.
 
-    The loop's own continuation is saved and the process parks under the same
-    exact-pause carrier; nothing wakes it but its selected sources through the
-    supervisor's sleep-wake policy. Bound external work needs the body's exact
-    acceptance before release. Other writers and local services refuse the park:
-    the model is told the blockers and stays awake — never a killed helper.
+    Observe the original child choices before writing a newer park. Bound runs
+    need exact body acceptance; other writers/services block the park without
+    ending any helper. Report the blockers and keep the model awake.
     """
     from ouroboros.budget_pause import request_pause, RAIL_MODEL_SLEEP
     from ouroboros.model_detach import is_detach, pool_available
-
+    from ouroboros.tools.control_events import child_resume_sleep_gaps
     ctx = getattr(getattr(limit_ctx, "tools", None), "_ctx", None)
-    sleep = getattr(ctx, "_model_sleep", None) if ctx is not None else None
-    if not isinstance(sleep, dict) or sleep.get("mode") != "cold":
+    sleep = getattr(ctx, "_model_sleep", None)
+    if not isinstance(sleep, dict) or sleep.get("mode") != MODE_COLD:
         return
     blockers = cold_blockers(ctx, allow_transfer=True)
-    if is_detach(sleep) and not pool_available().get("available"):
+    detach = is_detach(sleep)
+    if detach and not pool_available().get("available"):
         blockers.append({"kind": "worker_pool_unavailable"})
+    if gaps := ([] if blockers or detach else child_resume_sleep_gaps(ctx)):
+        blockers = [{"kind": "child Resume", "detail": "; ".join(gaps)}]
     if blockers:
         if getattr(ctx, "_owner_wait_requested", "") == "sleep:" + str(sleep.get("sleep_id") or ""):
             ctx._owner_wait_requested, ctx._owner_wait_deadline_at = "", ""
         ctx._model_sleep = None
         limit_ctx.messages.append({"role": "user", "content": (
-            "[SYSTEM NOTICE]\nYour cold sleep was not taken: this task still runs "
+            "[SYSTEM NOTICE]\nYour cold sleep was not taken: " + ("" if gaps else "this task still runs ")
             + "; ".join(f"{b['kind']} {b.get('run_id') or b.get('name') or b.get('detail') or ''}" for b in blockers)
-            + ". Sleep warm, wait for it, or stop it first.")})
+            + ("." if gaps else ". Sleep warm, wait for it, or stop it first."))})
         return
     if withdraw_for_new_holds(ctx, limit_ctx.messages):
-        return  # a stop begun since arming reaches the mind before the park; the same request then sleeps
+        return  # a newly seen hold reaches the mind before the park
     request_pause(limit_ctx, rail=RAIL_MODEL_SLEEP, scope="task", reason_text="The model chose a cold sleep.")
     if getattr(ctx, "_owner_wait_requested", "") == "sleep:" + str(sleep.get("sleep_id") or ""):
         ctx._owner_wait_requested, ctx._owner_wait_deadline_at = "", ""
     ctx._model_sleep = None  # no continuation owner: the ordinary loop continues awake
-
-

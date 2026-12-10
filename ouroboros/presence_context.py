@@ -857,9 +857,14 @@ def _when(message: Mapping[str, Any]) -> str:
 
 def _allowance_line(allowance: Mapping[str, Any], task_id: str) -> str:
     """The consciousness allowance as counts (money, window, how many roots it counts); the root ids stay behind an
-    exact reader of this task's own record, never a dump in the frame (BIBLE P1: a raw payload behind an exact reader)."""
-    roots = allowance.get("roots")
+    exact reader of this task's own record, never a dump in the frame (BIBLE P1: a raw payload behind an exact reader).
+    Calls recorded without a price make the known spend a floor, said in the own wake's words
+    (``consciousness_view.known_spend_text``); the allowance still decides on the known dollars alone."""
+    from ouroboros.consciousness_view import known_spend_text
+    roots, unmetered = allowance.get("roots"), int(allowance.get("unknown_unmetered") or 0)
     folded = {key: allowance[key] for key in ("status", "limit_usd", "settled_usd", "remaining_usd", "resets_at") if key in allowance}
+    if unmetered and isinstance(folded.get("settled_usd"), (int, float)):
+        folded["settled_usd"] = known_spend_text(folded["settled_usd"], unmetered)
     if isinstance(roots, list):
         folded["counted_roots"] = len(roots)
         folded["root_ids"] = (f'query_data(op="json", kind="task_result", ids=["{task_id}"], '

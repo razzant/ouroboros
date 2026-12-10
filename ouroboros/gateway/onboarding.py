@@ -2,7 +2,7 @@
 
 ``POST /api/onboarding/complete`` is the single ordered settings transaction.
 Separate provider/runtime-mode saves could leave half-configured installs and
-could not atomically include subscription presets or the fresh safety default.
+could not atomically include subscription presets.
 
 1. re-prove FRESH-INSTALL status server-side — a browser boolean is a request,
    never an authority;
@@ -74,6 +74,7 @@ from ouroboros.server_runtime import (
 )
 from ouroboros.settings_scales import LOCAL_FALLBACK_ONLY_KEY
 from ouroboros.settings_integrity import operator_variables, skill_environ, skill_settings
+from ouroboros.skill_sources import moved_source_tokens
 from ouroboros.skill_starter import (
     RESET_SELECTION_SETTING, after_onboarding, onboarding_skill_choices, reset_claim_refusal,
     reset_selection_for_completion,
@@ -515,8 +516,8 @@ def preset_eligible(settings: Dict[str, Any]) -> bool:
     * onboarding has never completed here (the durable ``…COMPLETED_AT`` fact,
       written on EVERY completion — skipped and subscription-less included);
     * no preset generation has been applied;
-    * the install still has no settings file at all, the same "genuinely fresh
-      install" rule the wizard already uses for the ``light`` safety default.
+    * the install still has no settings file at all, the same "new install" rule
+      every settings reader takes its defaults by (``defaults_for_settings_document``).
 
     Marker ABSENCE alone would prove nothing (every install that predates this
     release lacks both), which is what the file-existence proof answers."""
@@ -530,14 +531,13 @@ def preset_eligible(settings: Dict[str, Any]) -> bool:
 
 
 def _fresh_settings_file() -> bool:
-    """No settings.json at all — the narrow condition under which onboarding may
-    author the ``light`` safety default (same rule the desktop wizard uses)."""
-    from ouroboros.settings_setup_contract import wizard_authors_safety_light
+    """No settings.json at all: a genuinely fresh install (``preset_eligible``)."""
+    from ouroboros.config import SETTINGS_PATH
 
-    return wizard_authors_safety_light()
+    return not SETTINGS_PATH.exists()
 
 
-def _write_precondition(expect_preset: bool, expect_safety_light: bool, read_fingerprint: str,
+def _write_precondition(expect_preset: bool, read_fingerprint: str,
                         prepare_cards: Optional[Callable[[], None]] = None,
                         reset_claim: Optional[Callable[[], str]] = None):
     """Re-prove eligibility INSIDE the settings lock, against the state this
@@ -546,7 +546,7 @@ def _write_precondition(expect_preset: bool, expect_safety_light: bool, read_fin
     Use the same settings view as preparation but with ``load_settings_lock_held``:
     the ordinary loader re-reads an undecodable document behind this non-reentrant lock."""
     def _check() -> str:
-        from ouroboros.config import SETTINGS_PATH, load_settings_lock_held
+        from ouroboros.config import load_settings_lock_held
 
         # FRESHNESS FIRST, because it is the one condition that is about the
         # document rather than about this install's phase. The write that
@@ -567,9 +567,6 @@ def _write_precondition(expect_preset: bool, expect_safety_light: bool, read_fin
             return ("The settings file changed while onboarding was being saved, "
                     "so this save would have overwritten it; nothing was written. "
                     "Try finishing again.")
-        if expect_safety_light and SETTINGS_PATH.exists():
-            return ("A settings file appeared while onboarding was being saved; "
-                    "refusing to author the first-install safety default over it.")
         if expect_preset and not preset_eligible(skill_settings(load_settings_lock_held)):
             return ("This install is no longer in first-run onboarding; refusing "
                     "to apply install-time agent defaults over it.")
@@ -591,11 +588,11 @@ _CLAIMED_CARD = ("Ouroboros already started this Reset's default skills while se
                  "connection chosen here cannot be applied and nothing was written. Reload this page to finish setup "
                  "without the Skills step; reloading clears what you entered in setup, including the connection's "
                  "token, so enter it again there. Set up skills and the connection later in Extensions › Skills.")
+STARTER_SOURCE_CHANGED = "Nothing was saved. Review the skills whose source changed, then finish setup."
 ASSIGNMENTS_FIELD = "assignments_if_unchanged"
 ASSIGNMENTS_CODE = "settings_changed_elsewhere"
 ASSIGNMENTS_CHANGED = ("Saved agents or their engines changed after setup read them, so nothing was saved. "
                        "Reload saved agents, check them, then start again.")
-_PROCESSING_KEY = "OUROBOROS_PROCESSING_PREFERENCE"
 # A preview's own field: the model settings its proposals may fill (absent: any the catalog proposes; ``[]``: none,
 # the draft is compiled exactly as sent). The wizard names the slots nobody chose.
 PROPOSE_MODELS_FIELD = "propose_models"
@@ -603,10 +600,10 @@ PROPOSE_MODELS_FIELD = "propose_models"
 
 def _assignment_keys(body: Mapping[str, Any]) -> Tuple[str, ...]:
     """The saved facts that decide where each agent runs and which agents are copies: the roster and both engine
-    settings, and the processing tier unless this body writes it itself (the save then writes what was compared)."""
+    settings."""
     from ouroboros.remote_placement import PLACEMENT_KEYS
 
-    return (SUBAGENTS_SETTING, *PLACEMENT_KEYS, *(() if _PROCESSING_KEY in body else (_PROCESSING_KEY,)))
+    return (SUBAGENTS_SETTING, *PLACEMENT_KEYS)
 
 
 def _assignment_tokens(body: Mapping[str, Any], document: Mapping[str, Any]) -> Optional[Dict[str, str]]:
@@ -1045,7 +1042,7 @@ async def api_onboarding_subagents_preview(request: Request) -> JSONResponse:
         "model_settings": preset.model_settings,
         "available_subagents": shown,
         "computers": {"new_sessions": new_sessions_computer(current), "agents": agents},
-        "processing_preference": str(current.get("OUROBOROS_PROCESSING_PREFERENCE") or ""),
+        "processing_preference": "",
         **({ASSIGNMENTS_FIELD: read} if read else {}),
         # What the limits of this draft cannot count, as Dashboard › Costs names it after the save.
         "known_spend_gaps": gaps, "partly_counted_spend": partial,
@@ -1055,9 +1052,9 @@ async def api_onboarding_subagents_preview(request: Request) -> JSONResponse:
 
 
 def _persist(request: Request, old_settings: Dict[str, Any], current: Dict[str, Any],
-             pending_mode: str, safety_light: bool, install_preset_applied: bool,
+             pending_mode: str, install_preset_applied: bool,
              boundary: CommitBoundary, read_fingerprint: str, condition: Optional[Dict[str, str]] = None,
-             *, reset_cards: Optional[Tuple[dict, dict]] = None, explicit_choice: bool = False,
+             *, consent: Any = None, explicit_choice: bool = False,
              keep_saved_safety_model: bool = False, unsaved: frozenset = frozenset(),
              beside: Optional[Mapping[str, Any]] = None) -> None:
     """The ONE write, plus the established post-save seams.
@@ -1075,35 +1072,24 @@ def _persist(request: Request, old_settings: Dict[str, Any], current: Dict[str, 
 
     to_save = {**{key: value for key, value in current.items() if key not in unsaved}, **(beside or {}),
                "OUROBOROS_RUNTIME_MODE": pending_mode}
-    authored = ("OUROBOROS_SAFETY_MODE", "OUROBOROS_CONSCIOUSNESS_SAFETY_MODE")
-    if keep_saved_safety_model:  # the write prologue would otherwise elide a saved blank
-        authored += ("OUROBOROS_MODEL_SAFETY",)
+    authored = ("OUROBOROS_MODEL_SAFETY",) if keep_saved_safety_model else ()  # the prologue would elide a saved blank
     # Under the seam-wide document lock: the fingerprint precondition protects
     # THIS write from a stale merge, but not a generic save whose (locked)
     # read happened before this write — without the lock that save would land
     # after us and silently erase the whole onboarding transaction. Holding it
     # orders the two: either the save finishes first and the precondition
     # refuses honestly, or this write finishes first and the save's read sees
-    # the onboarded document.
-    prepare_cards = None
-    if reset_cards:
-        from ouroboros.onboarding_connections import committed_reset_cards, record_consent
-        from ouroboros.skill_starter import update_marker
-
-        selection, cards = reset_cards
-        drive = request_drive_root(request)
-
-        def prepare_cards() -> None:
-            record_consent(drive, cards, selection=selection)
-
+    # the onboarded document. A Finish's card consent (``FinishConsent``) rides
+    # in it too: noted in this write's precondition, taken back in this lock
+    # where the write positively did not land.
     with settings_document_mutation():
         try:
             _owner_write_settings(
                 to_save,
                 authored_keys=authored,
-                allow_safety_lowering=True,
+                allow_safety_lowering=True,  # the owner's own setup: the models it saves move the Safety checker
                 precondition=_write_precondition(
-                    install_preset_applied, safety_light, read_fingerprint, prepare_cards,
+                    install_preset_applied, read_fingerprint, consent.record if consent else None,
                     lambda: reset_claim_refusal(request_drive_root(request),
                                                 str(current.get(RESET_SELECTION_SETTING) or ""), old_settings,
                                                 explicit=explicit_choice),
@@ -1112,10 +1098,8 @@ def _persist(request: Request, old_settings: Dict[str, Any], current: Dict[str, 
                 if_unchanged=condition,
             )
         finally:
-            if reset_cards and not boundary.committed:
-                update_marker(drive, lambda marker: {"pending_connections": None} if
-                              (marker.get("pending_connections") or {}).get("receipt") == selection["connection_receipt"]
-                              else {})
+            if consent and not boundary.committed:
+                consent.unsaved()
         # STILL under the lock, symmetric with the generic save's locked body:
         # released after the write alone, a concurrent writer could persist AND
         # project a newer document before this transaction projects its
@@ -1123,9 +1107,9 @@ def _persist(request: Request, old_settings: Dict[str, Any], current: Dict[str, 
         # environment the newer write just projected.
         # The RUNNING process keeps its boot runtime mode; the owner's next-boot
         # choice lives on disk only (identical to the endpoint this replaces).
-        if reset_cards:
+        if consent and consent.selection:  # a Reset draft is activated by the receipt this write committed
             boundary.at("connection card consent")
-            update_marker(drive, lambda marker: committed_reset_cards(marker, selection), fsync=True)
+            consent.saved()
         boundary.at("environment projection")
         env_view = dict(current)
         env_view["OUROBOROS_RUNTIME_MODE"] = get_runtime_mode()
@@ -1180,16 +1164,6 @@ async def api_onboarding_complete(request: Request) -> JSONResponse:
 
     subscriptions_connected, skip_presets = parse_subscription_intent(body)
     eligible = preset_eligible(old_settings)
-    from ouroboros.deployment_policy import choice_refusal
-
-    # The new-install Light default is a proposal: under a deployment's coverage floor it is never authored.
-    safety_light = _fresh_settings_file() and not choice_refusal("OUROBOROS_SAFETY_MODE", "light")
-    if safety_light:
-        current["OUROBOROS_CONSCIOUSNESS_SAFETY_MODE"] = "full"
-        # Rev.3-2 desktop-wizard parity: a genuinely FRESH install authors the new-install ``light``
-        # safety here (the shared validator must not: web/Docker reach it through the generic path);
-        # the persist seam re-proves "no settings file yet" under the lock.
-        current["OUROBOROS_SAFETY_MODE"] = "light"
     preset: Optional[SubscriptionInstallPreset] = None
     preset_reason = "not_requested"
     install_preset_applied = False
@@ -1234,13 +1208,17 @@ async def api_onboarding_complete(request: Request) -> JSONResponse:
     # The completion facts ride in the SAME write, whatever the preset did (a completion that connected nothing still
     # closes the window); whether a first state is to come is read before this write and the supervisor it starts.
     drive = request_drive_root(request)
-    ids = body.get("starter_skills")
+    ids, shown = body.get("starter_skills"), body.get("starter_sources")
+    if moved := moved_source_tokens(ids, shown, current):
+        # Each tick is bound to the source this page showed it from; one changed meanwhile is asked again, never
+        # installed from the newer source on the old tick. The write's own precondition covers a change racing it.
+        return unsaved_error(STARTER_SOURCE_CHANGED, 409, code="starter_source_changed", items=moved)
     current.update(completion_facts(body, attempt_id, first_state_pending=first_state_due(drive)))
     # If this process exits after the save, the successor must see the first committed Reset choice, even [].
-    reset_cards = None
-    selection = reset_selection_for_completion(drive, old_settings, ids, settings=current)
+    consent = None  # the Finish's connection cards, noted inside its one write (``FinishConsent``)
+    selection = reset_selection_for_completion(drive, old_settings, ids, settings=current, shown=shown)
     if cards := body.get("connections"):
-        from ouroboros.onboarding_connections import selected_reset_cards
+        from ouroboros.onboarding_connections import FinishConsent, selected_reset_cards
         from ouroboros.skill_starter import read_marker, reset_governs
 
         reset_id = read_marker(drive).get("reset_id")
@@ -1248,6 +1226,7 @@ async def api_onboarding_complete(request: Request) -> JSONResponse:
             # The Reset's offer marker is gone but its receipt or committed choice is not: never an ordinary card.
             return unsaved_error("This Reset is no longer accepting connection cards.",
                                  409, code="onboarding_state_changed")
+        consent = FinishConsent(drive, None, cards, current)  # an ordinary Finish: replaces the same skills' cards
         if reset_id:
             chosen = json.loads(selection) if selection and selection != old_settings.get(RESET_SELECTION_SETTING) else {}
             if chosen.get("reset_id") != reset_id:
@@ -1260,7 +1239,7 @@ async def api_onboarding_complete(request: Request) -> JSONResponse:
                 return unsaved_error("A Reset connection card requires its selected built-in skill.", 400)
             chosen["connection_receipt"] = uuid.uuid4().hex  # minted here, even for identical drafts
             selection = json.dumps(chosen, ensure_ascii=False, separators=(",", ":"))
-            reset_cards = (chosen, cards)
+            consent = FinishConsent(drive, chosen, cards, current)
     if selection:
         current[RESET_SELECTION_SETTING] = selection
     pending_mode = normalize_runtime_mode(current.get("OUROBOROS_RUNTIME_MODE"))
@@ -1280,8 +1259,8 @@ async def api_onboarding_complete(request: Request) -> JSONResponse:
         # this endpoint used to map itself (issue #464's second half).
         try:
             _persist(
-                request, old_settings, current, pending_mode, safety_light,
-                install_preset_applied, boundary, read_fingerprint, condition, reset_cards=reset_cards,
+                request, old_settings, current, pending_mode,
+                install_preset_applied, boundary, read_fingerprint, condition, consent=consent,
                 explicit_choice=ids is not None,  # the owner's own ticks: never dropped for a claimed offer
                 keep_saved_safety_model=_SAFETY_KEY in stored, unsaved=_left_to_access(declared, authored, current),
                 beside=beside,
@@ -1315,6 +1294,10 @@ async def api_onboarding_complete(request: Request) -> JSONResponse:
                 return unsaved_error(ASSIGNMENTS_CHANGED, 409, code=ASSIGNMENTS_CODE)
             if isinstance(exc, SettingsPreconditionFailed):
                 return unsaved_error(str(exc), 409, code="onboarding_state_changed")
+            from ouroboros.onboarding_connections import ConsentNotRecorded
+            if isinstance(exc, ConsentNotRecorded):  # a shown code whose consent cannot be noted saves nothing
+                return unsaved_error("The connection shown in setup could not be recorded, so nothing was saved. "
+                                     "Try finishing setup again.", 503, code="connection_not_recorded")
             if isinstance(exc, BindingRefused):
                 return unsaved_error(str(exc), 400, code="invalid_onboarding_settings")
             # The typed refusals every settings writer shares: unreadable, locked (skipping presets needs this lock
@@ -1325,6 +1308,9 @@ async def api_onboarding_complete(request: Request) -> JSONResponse:
                 return unsaved_error(str(exc), 403)
             log.exception("onboarding completion failed")
             return unsaved_error(f"{type(exc).__name__}: {exc}", 500)
+        finally:
+            if consent and boundary.committed and not consent.selection:
+                consent.saved()  # an ordinary consent settles once its write landed and released its lock
 
         payload: Dict[str, Any] = {
             "ok": True,

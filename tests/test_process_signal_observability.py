@@ -196,6 +196,7 @@ def _run_single(tmp_path, execute, tool="run_command"):
         execute_result=lambda name, args: LegacyTextResultAdapter.from_text(
             name, str(execute(name, args))
         ),
+        get_schema_by_name=lambda _name: None,
     )
     return _execute_single_tool(
         tools,
@@ -387,7 +388,7 @@ def test_verify_receipt_healthy_default_has_duration_and_no_other_new_keys(tmp_p
     assert isinstance(row["duration_ms"], int)
     assert "signal" not in row
     assert "resolved_runtime" not in row
-    assert "PASS: exit=0" in out_text and "duration_ms" not in out_text
+    assert "recorded: exit=0" in out_text and "PASS" not in out_text and "duration_ms" not in out_text
 
 
 @pytest.mark.skipif(os.name != "posix", reason="uses sh")

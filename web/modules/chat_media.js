@@ -8,12 +8,12 @@ import { MAX_LINK_ACTIONS } from './api_types.js';
 import { apiFetch, taskArtifactDownloadUrl } from './api_client.js';
 import { bindMenu } from './ui_interactions.js';
 import { stampHistoryNode } from './chat_history_replay.js';
-import { isFileDrag } from './chat_activity.js';
 import { buildAttachmentBlock } from './chat_attachments.js';
 import { createDocumentReader, documentReaderKind } from './document_reader.js';
 import { createChatCards } from './chat_cards.js';
 import { recordCardSource } from './message_actions.js';
 import { artifactNameText } from './result_files.js';
+import { takeFileDrops } from './window_file_drop.js';
 
 // Player controls draw the set's Regular action glyphs; each button's aria-label names its
 // current action and is rewritten with the icon whenever the state flips.
@@ -199,12 +199,13 @@ export function decorateContactSource(bubble, contact) {
     sender.append(separator, source);
 }
 
-export function bindComposerFileTargets({ page, inputArea, input, stagePendingFiles }) {
+export function bindComposerFileTargets({ page, inputArea, input, hint, isMain, stagePendingFiles }) {
     // The two implicit routes a file takes into the composer beside
-    // "+" → Attach file: an image pasted into the textarea, and a file dropped
-    // anywhere on the page. Both end in the caller's local stager, so
-    // nothing uploads before Send, and the drop target is the whole page
-    // while only the input area shows the active state.
+    // "+" → Attach file: an image pasted into the textarea, and a file dragged
+    // from the desktop and let go anywhere in the window while the room is on
+    // screen (window_file_drop.js: who receives, what lights). Both end in the
+    // caller's local stager, so nothing uploads before Send; the returned
+    // disposer withdraws the room from the window's drags with the composer.
     input.addEventListener('paste', (e) => {
         const items = e.clipboardData && e.clipboardData.items;
         if (!items) return;
@@ -216,10 +217,7 @@ export function bindComposerFileTargets({ page, inputArea, input, stagePendingFi
                 if (!blob) continue;
                 const ext = (item.type.split('/')[1] || 'png').split(';')[0].trim() || 'png';
                 const ts = Date.now() + i;
-                const safeBlob = blob instanceof File
-                    ? new File([blob], `clipboard-${ts}.${ext}`, { type: blob.type })
-                    : new File([blob], `clipboard-${ts}.${ext}`, { type: item.type });
-                pastedImages.push(safeBlob);
+                pastedImages.push(new File([blob], `clipboard-${ts}.${ext}`, { type: blob.type }));  // getAsFile gives a File
             }
         }
         if (!pastedImages.length) return;
@@ -227,34 +225,7 @@ export function bindComposerFileTargets({ page, inputArea, input, stagePendingFi
         stagePendingFiles(pastedImages);
     });
 
-    let fileDragDepth = 0;
-    function setFileDragActive(active) {
-        inputArea.classList.toggle('drag-active', Boolean(active));
-    }
-    page.addEventListener('dragenter', (event) => {
-        if (!isFileDrag(event)) return;
-        event.preventDefault();
-        fileDragDepth += 1;
-        setFileDragActive(true);
-    });
-    page.addEventListener('dragover', (event) => {
-        if (!isFileDrag(event)) return;
-        event.preventDefault();
-        if (event.dataTransfer) event.dataTransfer.dropEffect = 'copy';
-        setFileDragActive(true);
-    });
-    page.addEventListener('dragleave', (event) => {
-        if (!isFileDrag(event)) return;
-        fileDragDepth = Math.max(0, fileDragDepth - 1);
-        if (fileDragDepth === 0) setFileDragActive(false);
-    });
-    page.addEventListener('drop', (event) => {
-        if (!isFileDrag(event)) return;
-        event.preventDefault();
-        fileDragDepth = 0;
-        setFileDragActive(false);
-        stagePendingFiles(event.dataTransfer?.files || []);
-    });
+    return takeFileDrops({ page, inputArea, hint, main: isMain, stage: stagePendingFiles });
 }
 
 export function createChatMedia({

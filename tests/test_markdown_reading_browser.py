@@ -92,6 +92,8 @@ FIDELITY = "\n\n".join([
     "![unsafe](javascript:alert(1))",
     "![](https://images.example/empty.png)",
     "![see [the source](https://example.com/src)](https://images.example/c.png)",
+    "Refused: a [relative note](notes/next.md), a [script](javascript:alert(2)) and a "
+    "[row near miss](<row:1@2026-01-01T00:00:00+00:00#0123456789ab>) read as *their* words.",
     "- [ ] Compute \\(x_1 + 1\\)\n- [x] Checked $$y_1 *c*$$",
 ])
 # Compact Markdown (a Skill Review report, a task timeline) keeps its density,
@@ -487,6 +489,11 @@ def test_code_images_and_raw_html_keep_the_author_text(reading_ui):
     assert unsafe.count() == 1 and unsafe.evaluate("""el => [el.tagName, el.closest('a') === null,
         getComputedStyle(el).color === getComputedStyle(el.parentElement).color,
         getComputedStyle(el).textDecorationLine]""") == ["SPAN", True, True, "none"]
+    # So is a link whose address a message may not follow: its words stand in its place, with no anchor left to
+    # look like an action (a path of its own, a script, a row address in a form no room follows).
+    refused = bubble.locator("p", has_text="Refused:")
+    assert refused.inner_text() == "Refused: a relative note, a script and a row near miss read as their words."
+    assert [refused.locator("a, [role=link]").count(), refused.locator("em").inner_text()] == [0, "their"]
     assert bubble.locator("a.md-image-ref[href='https://images.example/empty.png']").inner_text() == "Image"
     # Words that already carry a link keep that link; anchors never nest.
     worded = bubble.locator(".md-image-ref", has_text="Image: see the source")
@@ -594,6 +601,66 @@ def test_a_code_span_across_lines_keeps_its_bytes_and_the_math_after_it(reading_
         {"code": [], "tex": ["x_1 *c* + \\text{`q'}"], "marks": []},
     ], seen
     assert not [url for url in reading_ui["foreign"] if "images.example" in url], reading_ui["foreign"]
+
+
+ASKED_WORDS = """async (sources) => {
+    const {mountChatMarkdown, enhanceChatMarkdown} = await import('/static/modules/chat_markdown.js');
+    const {askedWords, messageRow} = await import('/static/modules/message_actions.js');
+    return sources.map((source) => {
+        const bubble = document.createElement('div');
+        bubble.className = 'chat-bubble assistant';
+        bubble.dataset.rowAddress = 'row:1@2026-12-08T10:00:00Z#abcdef012345';
+        const card = document.createElement('div');
+        card.className = 'chat-quiz-card';
+        const question = document.createElement('div');
+        question.className = 'chat-quiz-question';
+        const option = document.createElement('button');
+        option.textContent = 'Yes';
+        card.append(question, option);
+        bubble.append(card);
+        document.body.append(bubble);
+        mountChatMarkdown(question, source);
+        const dispose = enhanceChatMarkdown(question);
+        const seen = {drawn: question.textContent, asked: askedWords(question).replace(/\\s+/g, ' ').trim(),
+            action: messageRow(bubble).text.replace(/\\s+/g, ' ')};
+        dispose();
+        bubble.remove();
+        return seen;
+    });
+}"""
+
+
+def test_a_questions_quote_and_actions_read_what_its_card_draws_as_the_host_preview_does(reading_ui):
+    from ouroboros.chat_references import _snippet, drawn_words
+
+    page = open_chat(reading_ui, 1280)
+    sources = [
+        r"**Проверь** `[x](y)` и `2**8`, [описание](https://example.invalid/a_(b)?q=1), \(2+2=?\)",
+        "Run:\n\n```python\nx = 2**8\n```\n\n- **Сейчас:** [the spec](https://example.invalid/s) and https://example.invalid/p",
+        r"Escaped \*not\* and $$x_1 *c*$$, ***both***, a_b_c, _it_ and ~~gone~~",
+        "Open [the [draft] guide](https://example.invalid/nested)?",
+        "Use the [guide][manual]?\n\n[manual]: https://example.invalid/reference",
+        "Which release should we\nship?",
+        r"Fish &amp; chips, `a &amp; b`, \(a &lt; b\)",
+        "Cost ~$5, time ~2 h, risk ~10%.",
+        "Удалить или оставить ~/tmp (~2 ГБ)?",
+        "Файлы *.py, *.js и *.css менять?",
+        "Что лучше: «**быстро**» или «**надёжно**»?",
+        r"Open C:\Users\…\AppData or \*cache\*?",
+    ]
+    seen = page.evaluate(ASKED_WORDS, sources)
+    # The DOM holds a formula three times (MathML, its TeX annotation, the drawn glyphs) and a fence's label and Copy.
+    assert seen[0]["drawn"].count("2+2=?") == 3 and "pythonCopy" in seen[1]["drawn"]
+    for source, words in zip(sources, seen):
+        host = _snippet(drawn_words(source))  # the saved quote's words
+        assert words["asked"] == words["action"] == host, (source, words, host)
+        assert "example.invalid/a" not in host and "example.invalid/s" not in host and "Copy" not in host
+    assert seen[0]["asked"] == "Проверь [x](y) и 2**8, описание, 2+2=?"
+    assert [row["asked"] for row in seen[3:]] == [
+        "Open the [draft] guide?", "Use the guide?", "Which release should we ship?", "Fish & chips, a &amp; b, a < b",
+        *sources[7:10], "Что лучше: «быстро» или «надёжно»?",
+        r"Open C:\Users\…\AppData or *cache*?",
+    ]
 
 
 def test_compact_consumers_show_the_same_code(reading_ui):

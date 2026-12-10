@@ -521,7 +521,7 @@ def test_registry_tool_resolution_owner_facades_preserve_identity():
         "system_repo_dir_for": "(ctx: 'Any') -> 'pathlib.Path'",
         "_normalize_dispatch_path_args": "(ctx: 'Any', name: 'str', args: 'Dict[str, Any]') -> 'str'",
         "_target_binding_operation": "(name: 'str', args: 'dict[str, Any]') -> 'str | None'",
-        "_build_builtin_target_binding": "(ctx: 'Any', name: 'str', args: 'dict[str, Any]') -> 'Any'",
+        "_build_builtin_target_binding": "(ctx: 'Any', name: 'str', args: 'dict[str, Any]', *, checked_entries=frozenset()) -> 'Any'",
         "_binding_items": "(binding: 'Any') -> 'tuple[Any, ...]'",
         "_binding_set_targets_system_repo": "(ctx: 'Any', binding: 'Any') -> 'bool'",
         "_binding_set_is_light_restricted": "(ctx: 'Any', binding: 'Any') -> 'bool'",

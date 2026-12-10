@@ -19,7 +19,7 @@ from ouroboros.secret_masking import (
 )
 from ouroboros.model_slots import (
     MODEL_ACCOUNTS_KEY, MODEL_CONTEXT_WINDOWS_KEY, MODEL_PROCESSING_PREFERENCES_KEY,
-    PROCESSING_PREFERENCE_KEY, normalize_model_role_options, normalize_processing_preference,
+    normalize_model_role_options,
 )
 from ouroboros.provider_models import compatible_endpoint_configured, parse_claudexor_model, provider_for_model
 from ouroboros.provider_connections import canonical_builtin_consent, configured_connections, connection_rows, normalize_connections
@@ -31,8 +31,9 @@ from ouroboros.settings_integrity import operator_variables, skill_environ
 _SAVED_TOTAL_BUDGET: Dict[str, Any] = {"stamp": None, "raw": ""}
 
 
-def _saved_total_budget() -> str:
-    """The owner's CURRENT saved ``TOTAL_BUDGET``, or "" when the document has none.
+def _saved_total_budget() -> Optional[str]:
+    """The owner's CURRENT saved ``TOTAL_BUDGET``, "" when the verified document has none, None when no verified
+    document answers (a missing file, a refused pin, a failed read).
 
     ``TOTAL_BUDGET`` is an immediate setting, but a worker process re-projects the
     settings document into its environment only when a task STARTS, so for the
@@ -53,7 +54,7 @@ def _saved_total_budget() -> str:
     try:
         found = path.stat()
     except OSError:
-        return ""
+        return None
     stamp = (str(path), found.st_dev, found.st_ino, found.st_mtime_ns, found.st_size)
     if _SAVED_TOTAL_BUDGET["stamp"] != stamp:
         try:
@@ -62,12 +63,12 @@ def _saved_total_budget() -> str:
             # Never remembered: a refused pin or a transient read error must not
             # become a sticky answer; the environment (the last verified
             # projection of this same document) answers until a read succeeds.
-            return ""
+            return None
         if not isinstance(document, dict):
             # Without a pin the verified reader answers None for an absent,
             # unreadable or undecodable file instead of raising: the same
             # failure, the same rule -- the environment answers, nothing is kept.
-            return ""
+            return None
         saved = document.get("TOTAL_BUDGET")
         _SAVED_TOTAL_BUDGET.update(stamp=stamp, raw="" if saved is None else str(saved).strip())
     return str(_SAVED_TOTAL_BUDGET["raw"])
@@ -81,12 +82,10 @@ def resolve_total_budget_usd() -> Optional[float]:
     reader used to invent its own fallback for an absent key and they disagreed
     threefold on the same install ($1, no limit at all, $200): the same machine
     could reject a task at round one on the loop's money axis while the ledger
-    fence still allowed $200 of work. An absent key is not an owner decision --
-    ``config.apply_settings_to_env`` deliberately projects only what the
-    settings file actually says, so a raw harness run with no settings.json has
-    no entry at all -- so absence resolves to the product default here. A
-    non-positive value IS an owner decision and keeps its historical meaning of
-    no finite global budget.
+    fence still allowed $200 of work. An absent key is not an owner decision,
+    so absence (no saved value and no launch variable) resolves to the product
+    default here. A non-positive value IS an owner decision and keeps its
+    historical meaning of no finite global budget.
 
     A run cap a launcher set BEFORE settings load (``review_run_isolation``; its one
     producer is the isolated contributor review lane) is that process tree's whole
@@ -97,7 +96,13 @@ def resolve_total_budget_usd() -> Optional[float]:
     run_cap = run_cap_from_env()
     if run_cap is not None:
         return run_cap
-    raw = _saved_total_budget() or str(os.environ.get("TOTAL_BUDGET", "") or "").strip()
+    raw = _saved_total_budget()
+    if not raw:
+        # A verified document without the key ("") leaves it to an operator's own launch variable, one a save
+        # shadowed included, never to this process tree's projection of an earlier save
+        # (``settings_integrity.skill_environ``, as the server reads it after an Undo); with no verified document
+        # (None) the environment answers as it is (a launch-only install, the last verified projection).
+        raw = str((os.environ if raw is None else skill_environ()).get("TOTAL_BUDGET", "") or "").strip()
     default = float(SETTINGS_DEFAULTS["TOTAL_BUDGET"])
     if not raw:
         return default
@@ -232,10 +237,12 @@ _BUDGET_NOTE = (
     "known $0 local calls are priced at $0 and do not use the limit. Unpriced calls stay without a price "
     "and are not counted as $0: they add nothing to known spend, so unpriced spending alone never triggers a limit. "
     "Open reservations and unresolved charges are not counted as spending. The Total Budget covers all work: once "
-    "known spend reaches it, new paid calls are refused, API calls with an unknown price included, while known $0 "
-    "calls and subscription or local calls on a route that has charged nothing continue. The Per-task Cost Cap "
-    "covers one task's whole tree, subagents included: once that tree's known spend reaches it, every new model call "
-    "of the tree is refused, known $0 and unpriced calls included. A resumable task pauses with its work saved; "
+    "known spend reaches it, new paid calls are refused, API calls with an unknown price included (a call that "
+    "sends an image or other media to a model whose tariff charges media separately among them), while known $0 "
+    "calls and subscription or local calls on a route that has charged nothing continue; a route whose receipt "
+    "shows a charge is refused from its next call, so a tariff that turns paid overshoots by one call. The Per-task "
+    "Cost Cap covers one task's whole tree, subagents included: once that tree's known spend reaches it, every new "
+    "model call of the tree is refused, known $0 and unpriced calls included. A resumable task pauses with its work saved; "
     "without a continuation it ends budget-exhausted. Calls already in flight settle normally and can overshoot the "
     "limit. Raising the cap does not resume a paused task; it must be resumed explicitly."
 )
@@ -546,7 +553,6 @@ def build_initial_setup_state(settings: dict, host_mode: str = "desktop", docume
     state.update(budget_state)
     state["modelAccounts"] = normalize_model_role_options(MODEL_ACCOUNTS_KEY, settings.get(MODEL_ACCOUNTS_KEY))[0]
     state["modelContextWindows"] = normalize_model_role_options(MODEL_CONTEXT_WINDOWS_KEY, settings.get(MODEL_CONTEXT_WINDOWS_KEY))[0]
-    state["processingPreference"] = normalize_processing_preference(settings.get(PROCESSING_PREFERENCE_KEY))
     state["modelProcessingPreferences"] = normalize_model_role_options(MODEL_PROCESSING_PREFERENCES_KEY, settings.get(MODEL_PROCESSING_PREFERENCES_KEY))[0]
     # A loaded settings document carries every slot (defaults-merged), so a blank one
     # is a saved "inherit Main" and shows as saved; only a slot the document lacks
@@ -615,23 +621,6 @@ def build_setup_bootstrap(settings: dict, host_mode: str = "desktop", *, fresh_i
         "consciousnessOffer": offer,
         "deployment": policy_state(),
     }
-
-
-def wizard_authors_safety_light() -> bool:
-    """Whether a DESKTOP first-run wizard save may author the ``light`` safety
-    default. True only for a genuinely FRESH install — no settings file on disk yet.
-
-    Key absence alone is deliberately NOT the test: an older install re-entering the
-    wizard (or one whose file is unreadable) would then be silently moved off the
-    fail-closed ``full``. This predicate is HOST-AGNOSTIC by design and its one
-    caller is the onboarding gateway (`gateway/onboarding.py`) — the shared
-    validator must not author it, because web/Docker onboarding posts the same
-    payload through generic `/api/settings`, which is a non-owner path. The persist
-    seam re-proves freshness under the settings lock, so this is the caller-side
-    eligibility check, not the authority."""
-    from ouroboros.config import SETTINGS_PATH
-
-    return not SETTINGS_PATH.exists()
 
 
 def draft_access(data: dict, current_settings: dict) -> Tuple[Any, Dict[str, str], set, str | None]:
@@ -804,15 +793,12 @@ def validate_setup_payload(data: dict, current_settings: dict) -> Tuple[dict, st
                 prepared[key] = normalize_model_role_options(key, data[key])[1]
             except ValueError as exc:
                 return {}, str(exc)
-    if PROCESSING_PREFERENCE_KEY in data:
-        try:
-            prepared[PROCESSING_PREFERENCE_KEY] = normalize_processing_preference(data[PROCESSING_PREFERENCE_KEY])
-        except ValueError as exc:
-            return {}, str(exc)
     prepared.update(models)
     prepared.update(keys)
     if _COMPATIBLE_CONSENT in data:
         canonical_builtin_consent(prepared, data)  # a consent the body names is saved as the id of its endpoint
+    if _string(current_settings.get("OPENAI_COMPATIBLE_BASE_URL")) and not _string(prepared.get("OPENAI_COMPATIBLE_BASE_URL")):
+        prepared["OPENAI_COMPATIBLE_OLLAMA_KEEP_ALIVE"] = ""  # goes with the address it was chosen for, as Settings' Remove
     from ouroboros.provider_connections import seed_new_api_surfaces
 
     seed_new_api_surfaces(prepared, current_settings)  # a key new to this install starts on Responses

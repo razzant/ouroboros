@@ -249,18 +249,11 @@ test('a plan wave of a task that is not running is a recorded gap, never live wo
 });
 
 // --- "since HH:MM": the host's own record of when it sent the request ---------
-// The clock is the VIEWER's local time, so every expectation is computed with the
-// same platform API the renderer uses; the suite must pass in any timezone.
-const localClock = (iso) => new Date(iso)
-    .toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false });
-const localDay = (iso) => new Date(iso).toLocaleDateString([], { month: 'short', day: 'numeric' });
+// The clock is the VIEWER's local time, so each instant is made from the local clock it
+// must read as; the words are the interface language's (English here), whatever the device
+// speaks. The suite must pass in any timezone and locale.
 const todayAt = (hour, minute) => {
     const at = new Date();
-    at.setHours(hour, minute, 0, 0);
-    return at.toISOString();
-};
-const daysAgoAt = (days, hour, minute) => {
-    const at = new Date(Date.now() - days * 86400000);
     at.setHours(hour, minute, 0, 0);
     return at.toISOString();
 };
@@ -273,7 +266,7 @@ test('an awaited reviewer says since when, in the viewer local clock', () => {
     });
     const [line] = availabilityLines(group.attempts[0], ' · awaiting');
     assert.match(line, /^.* · awaiting · since \d{2}:\d{2}$/);
-    assert.equal(line, `codex=gpt-6-astra · awaiting · since ${localClock(sent)}`);
+    assert.equal(line, 'codex=gpt-6-astra · awaiting · since 09:15');
 });
 
 test('a reviewer row the host never timed keeps exactly its untimed line', () => {
@@ -291,13 +284,14 @@ test('a reviewer row the host never timed keeps exactly its untimed line', () =>
     }
 });
 
-test('a wait that began on an earlier day names that day too', () => {
-    // "since 23:50" must never be misread as tonight when the wait is 30 hours old.
-    const sent = daysAgoAt(1, 23, 50);
+test('a wait that began on an earlier day names that day too', (t) => {
+    // "since 23:50" must never be misread as tonight once the local date has changed.
+    const now = new Date(2026, 10, 12, 9, 0).getTime();
+    t.mock.method(Date, 'now', () => now);
+    const sent = new Date(2026, 10, 11, 23, 50).toISOString();
     const group = planGroup({ custody_pending: true, actors: [{ ...AWAITING, awaiting_since: sent }] });
     const [line] = availabilityLines(group.attempts[0], ' · awaiting');
-    assert.equal(line, `codex=gpt-6-astra · awaiting · since ${localDay(sent)} ${localClock(sent)}`);
-    assert.doesNotMatch(line, /^.* · awaiting · since \d{2}:\d{2}$/);
+    assert.equal(line, 'codex=gpt-6-astra · awaiting · since Nov 11 23:50');
 });
 
 test('an unresolved reviewer says since when it was sent, under the same rule', () => {
@@ -308,7 +302,7 @@ test('an unresolved reviewer says since when it was sent, under the same rule', 
     };
     const timed = planGroup({ custody_pending: true, actors: [{ ...lost, awaiting_since: sent }] });
     assert.deepEqual(availabilityLines(timed.attempts[0], ' · no answer'), [
-        `codex=gpt-6-astra · no answer · since ${localClock(sent)}`,
+        'codex=gpt-6-astra · no answer · since 07:05',
     ]);
     const untimed = planGroup({ custody_pending: true, actors: [lost] });
     assert.deepEqual(availabilityLines(untimed.attempts[0], ' · no answer'), [
@@ -347,7 +341,7 @@ test('the acceptance panel reviewer line says since when, under the same rule', 
     }).split('\n').filter((line) => line.startsWith('Reviewer s1:'));
 
     assert.deepEqual(panelText({ awaiting_since: sent }), [
-        `Reviewer s1: role=task acceptance · provider=openrouter · model=codex=gpt-6-astra · transport=awaiting · parse=awaiting · verdict=none · quorum=abstains · enforcement=abstains · since ${localClock(sent)}`,
+        'Reviewer s1: role=task acceptance · provider=openrouter · model=codex=gpt-6-astra · transport=awaiting · parse=awaiting · verdict=none · quorum=abstains · enforcement=abstains · since 08:41',
     ]);
     assert.deepEqual(panelText({}), [
         'Reviewer s1: role=task acceptance · provider=openrouter · model=codex=gpt-6-astra · transport=awaiting · parse=awaiting · verdict=none · quorum=abstains · enforcement=abstains',

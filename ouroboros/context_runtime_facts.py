@@ -15,6 +15,7 @@ unchanged; ``round_clock_fact`` is the per-round time segment of the facts line
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import pathlib
 from typing import Any, Dict, Optional, Tuple
@@ -308,18 +309,11 @@ def _queue_context_fact(task: Dict[str, Any]) -> Dict[str, Any]:
         fact["free_worker_slots"] = None
         fact["free_worker_slots_basis"] = "unknown"
     fact["note"] = (
-        "Last recorded queue counts at ts; freshness and age date from this context's build "
-        "and do not refresh during the task. Stale or unknown observations do not "
-        "establish current load. Legacy free-slot estimates are not measured capacity. "
-        "pending_count counts rows, not runnable demand: paused or held rows and cold sleepers (no process) say so; "
-        "other rows record no wait cause here. acting_worker_count holds a task and acts; parked_worker_count waits on "
-        "its own process (warm sleep, owner wait or in-slot wait), uncounted by the owner's cap, which counts acting "
-        "tasks only (recorded_max_workers; null: no number, the machine's memory limits; "
-        f"max_active_subagents_per_root likewise, within {MAX_ACTIVE_SUBAGENTS_HARD_CAP} children per root). "
-        "free_worker_slots is assignable idle existing capacity, not headroom; booting and reaping overlap for "
-        "fresh slots. memory_admission is the supervisor's last reading of the machine (dated read_at): available, "
-        "reserve, typical worker size, processes still starting, new processes admitted and why a start waits. "
-        "Scheduling owns admission; these observations reserve no slots."
+        "Snapshot at ts (unrefreshed during run; reserves no slots; stale/unknown proves no load). "
+        "Owner caps (recorded_max_workers, max_active_subagents_per_root within "
+        f"{MAX_ACTIVE_SUBAGENTS_HARD_CAP}; null=memory-bounded) count acting tasks only, not parked waiters "
+        "or cold sleepers; pending_count includes held/sleeping rows; free_worker_slots is idle existing workers; "
+        "memory_admission is supervisor's last machine reading."
     )
     return fact
 
@@ -430,31 +424,19 @@ def _runtime_budget_info(env: Any, task: Dict[str, Any], ctx: Any = None) -> Dic
         if root_limit is not None:
             budget_info["per_task_root_limit_usd"] = float(root_limit)
         budget_info["per_task_tree_cap_rule"] = (
-            "Effective hard cap for THIS task's WHOLE tree (own model calls + all subagents), read "
-            "from the work's money snapshot: the whole billing GROUP's KNOWN spend (confirmed and "
-            "estimated, other roots' spend included) plus this tree's remaining room on that basis; "
-            "the ROOT's own limit, labelled separately, binds this tree's own spend when tighter. "
-            "The per-task setting only defaulted the start cap; a mid-run amendment "
-            "(set_task_cost_cap) may since have changed it. Enforced by the physical-attempt "
-            "ledger: new dispatches are refused once KNOWN spend reaches a binding axis's own "
-            "limit — the root tree's or the whole group's; the room, when shown, is what this "
-            "tree can still add before that refusal. A task with an exact continuation then "
-            "pauses with its work saved; an actor without one (no continuation owner, task id "
-            "or durable root) ends with a typed budget_exhausted result and no paid recap. Open "
-            "reservations and unresolved charges are not counted as spending, and calls in flight "
-            "or charged late can take the tree past the cap. The facts line of each round "
-            "reports the live tree number."
+            "Effective hard cap for THIS task's WHOLE tree (own calls + subagents): measures the "
+            "whole billing GROUP's KNOWN spend (confirmed + estimated; open holds/late charges "
+            "excluded; root limit binds when tighter; amendable via set_task_cost_cap). "
+            "At a binding cap, continuable work pauses with its work saved; other actors end "
+            "budget_exhausted with no paid recap; [CONTEXT_FACTS] reports live spend."
         )
     elif root_cap > 0:
         budget_info["per_task_tree_cap_default_usd"] = root_cap
         budget_info["per_task_tree_cap_rule"] = (
-            f"The per-task setting (OUROBOROS_PER_TASK_COST_USD, ${root_cap:.2f}) is the DEFAULT "
-            "cap for new works, not this task's measured limit: this work's own effective cap could "
-            "not be read right now, so no number is shown for it. The ledger still enforces the "
-            "work's actual cap on every call; at it, a task with an exact continuation then pauses "
-            "with its work saved, an actor without one (no continuation owner, task id or durable "
-            "root) ends with a typed budget_exhausted result and no paid recap. The facts line of "
-            "each round reports the live tree number."
+            f"OUROBOROS_PER_TASK_COST_USD (${root_cap:.2f}) is the DEFAULT cap for new works, not "
+            "this task's measured limit (could not be read right now). The ledger still enforces the "
+            "actual cap (continuable work pauses with its work saved; others end budget_exhausted "
+            "with no paid recap); [CONTEXT_FACTS] reports live spend."
         )
     if ctx is not None:
         budget_info["in_task_cost_ceiling"] = _in_task_cost_ceiling(ctx, budget_info.get("remaining_usd"))
@@ -541,13 +523,18 @@ def storage_fact(data_root: Any, *, observed_at: Optional[str] = None) -> Option
             fact["growth_flag"] = count["growth_flag"]  # either count had unreadable items: the growth is qualified
     if removers:
         fact["removers"] = removers
+    with contextlib.suppress(Exception):
+        from ouroboros.task_source_store import read_write_amp
+
+        if write_amp := read_write_amp(data_root):
+            fact["write_amplification"] = write_amp
     return fact or None
 
 
 # The body's own facts: bounds here are transport and memory limits, never judgments. Each item is one
 # short line of text (the Runtime section is indented JSON), kept small for small context windows: clocks
 # are UTC HH:MM of observed_at's day (MM-DD HH:MM on another day), and no phrase carries a verdict.
-_SUPERVISOR_TAIL_BYTES = 256_000  # the same bounded tail the health block reads
+_SUPERVISOR_TAIL_BYTES = 256_000  # the supervisor journal's bounded tail the body facts read
 _OWNER_TURNS_SHOWN = 2  # receipts rendered per context; the ring keeps 100 and the journal every one
 _STALL_ENDS = {"direct_turn_stall": "direct_turn_stall_end", "host_duty_stall": "host_duty_stall_end",
                "supervisor_loop_stall": "supervisor_loop_stall_end"}
@@ -590,8 +577,8 @@ def _supervisor_tail(root: pathlib.Path) -> Dict[str, Any]:
     """One pass over the journal's bounded tail: the newest boot and ``supervisor_load`` rows, the newest
     ``direct_turn`` receipts (a pooled worker has no ring), stall onsets whose end is not in the window
     (an onset's ``_end`` row with the same identity closes it; a closed episode's ``top_frames`` is kept
-    by execution for the receipts). The tail is the one the health block reads, memoized on the file's
-    identity (``jsonl_tail.cached_tail_objects``): one read per context build serves both. An
+    by execution for the receipts). The tail is memoized on the file's identity
+    (``jsonl_tail.cached_tail_objects``): the body fact and the load fact share one read per context build. An
     unreadable or absent journal is no fact: empty, never an error. The newest route-health row is not
     read here: its own file keeps it past this tail (``claudexor_exit_facts.latest_route_health``)."""
     from ouroboros.jsonl_tail import cached_tail_objects
@@ -750,6 +737,20 @@ def _route_health_line(root: pathlib.Path, today: Any) -> str:
         return ""
 
 
+def _engine_pin_line() -> str:
+    """Where this computer's engine stands after this version's pin went back below the release recorded as having
+    served its data (``claudexor_served_runtime.engine_standing`` in ``engine_pin_policy.standing_lines``' words), from
+    this installation's engine files alone: no engine call, no subprocess; "" otherwise or unreadable."""
+    try:
+        from ouroboros.claudexor_served_runtime import engine_standing
+        from ouroboros.engine_pin_policy import standing_lines
+
+        return " ".join(standing_lines(engine_standing()))
+    except Exception:
+        log.debug("engine pin fact unreadable for the body fact", exc_info=True)
+        return ""
+
+
 def _runtime_facts(root: pathlib.Path) -> Tuple[str, str]:
     """CPython and SQLite as this process runs them with each present store's journal as its header
     says (read once per process: a boot or a handoff is the only writer of that choice), and the WAL
@@ -815,6 +816,7 @@ def vitals_fact(data_root: Any, *, observed_at: str, captured_at: Optional[str] 
     the engine's per-route failure shares (the newest ``claudexor_route_health`` row, kept
     in its own file, which the custody sweep replaces only when they change: failed/runs and the top
     cause per route, most failed first, or a window without runs; no row, no key),
+    where the engine stands below the release that served its data (``_engine_pin_line``; otherwise no key),
     the runtime (CPython, SQLite, journal per store, the WAL gate while a store runs a
     rollback journal), the retained update's before/after, the boot row, and a note that names the
     journal's reader. ``observed_at`` is the fact's own instant (the clocks' day); it is written only
@@ -862,6 +864,9 @@ def vitals_fact(data_root: Any, *, observed_at: str, captured_at: Optional[str] 
         routes = _route_health_line(root, observed_at)
         if routes:
             fact["route_health"] = routes
+        engine = _engine_pin_line()
+        if engine:
+            fact["engine_pin"] = engine
         fact["runtime"], gate = _runtime_facts(root)
         if gate:
             fact["wal_gate"] = gate
@@ -926,7 +931,7 @@ def vitals_line(fact: Optional[Dict[str, Any]]) -> str:
         return ""
     parts = [f"body as of {fact['observed_at']}" if fact.get("observed_at") else "body"]
     for key in ("owner_turns", "owner_turns_note", _STALLS_KEY, "busy_minute", "engine_pool", "vendor_programs", "conversation_carriers",
-                "inline_executors", "route_health", "runtime", "wal_gate", "last_update", "boot"):
+                "inline_executors", "route_health", "engine_pin", "runtime", "wal_gate", "last_update", "boot"):
         value = fact.get(key)
         if isinstance(value, list) and value:
             parts.append(f"{key.replace('_', ' ')} " + " | ".join(str(item) for item in value))

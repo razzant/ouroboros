@@ -9,7 +9,9 @@ import contextvars
 import datetime
 import logging
 from dataclasses import InitVar, dataclass, field, replace
-from typing import TYPE_CHECKING, Any, Callable, Iterator, Literal, Optional, Tuple, TypedDict
+from typing import TYPE_CHECKING, Any, Callable, Dict, Iterator, Literal, Optional, Tuple, TypedDict
+
+from ouroboros.transport_custody import ProviderNotDispatched
 
 if TYPE_CHECKING:
     from ouroboros.context_window import WindowRecord
@@ -67,18 +69,23 @@ class PhysicalAttemptContext:
     # The native Ollama load this send's plan asked for (0: Auto), None for every other route. A record field, so the
     # ledger row and a restored receipt carry it; last, so a positional caller of the fields above is unchanged.
     requested_load_window: Optional[int] = None
+    target_input_tokens: Optional[int] = None  # Low's 2A input-only target (disambiguates input-only vs historical total)
 
     bible_source: InitVar[Optional[Tuple[str, str, int, str]]] = None
     assembly_witnesses: InitVar[tuple] = ()
     contribution_input: InitVar[Optional[tuple]] = None
     planned_api_surface: InitVar[str] = ""  # the direct OpenAI fit, not a transport override or ledger field
+    # The opaque binding of the physical target this request resolved (``context_window.bound_target_scope``; on
+    # Claudexor the answer's row it rests on, ``llm_substitution.sought_continuation``), set where the request is built:
+    # a private witness like ``dispatch_account``, no key or URL in clear, never serialized.
+    recipient: InitVar[str] = ""
 
     def __post_init__(self, base_prompt_source: Optional[Tuple[str, str, int, str]], first_contact_scope: str,
                       first_contact_dispatch: Optional[Tuple[int, str]],
                       first_contact_plan: Optional[Tuple[str, bool]], window_boundary_tokens: Optional[int],
                       window_record: Optional[WindowRecord], dispatch_account: str,
                       bible_source: Optional[Tuple[str, str, int, str]],
-                      assembly_witnesses: tuple, contribution_input: Optional[tuple], planned_api_surface: str) -> None:
+                      assembly_witnesses: tuple, contribution_input: Optional[tuple], planned_api_surface: str, recipient: str) -> None:
         # Only a witness is kept on the instance: without one, ``vars`` holds just the record's fields, and ``replace``
         # reads the class's None back (it reads every InitVar with ``getattr``).
         if base_prompt_source is not None:
@@ -102,10 +109,15 @@ class PhysicalAttemptContext:
             object.__setattr__(self, "contribution_input", contribution_input)
         if planned_api_surface:
             object.__setattr__(self, "planned_api_surface", planned_api_surface)
+        if recipient:
+            object.__setattr__(self, "recipient", recipient)
 
 
-def with_dispatch_account(context: Optional[PhysicalAttemptContext], account: str) -> Optional[PhysicalAttemptContext]:
-    return replace(context, dispatch_account=account) if context is not None and account else context
+def with_dispatch_account(context: Optional[PhysicalAttemptContext], account: str,
+                          recipient: str = "") -> Optional[PhysicalAttemptContext]:
+    """``context`` naming the account its send names and, where given, the opaque binding of the target it resolved."""
+    named = {**({"dispatch_account": account} if account else {}), **({"recipient": recipient} if recipient else {})}
+    return replace(context, **named) if context is not None and named else context
 
 
 def with_sent_start(context: Optional[PhysicalAttemptContext], sent: dict) -> Optional[PhysicalAttemptContext]:
@@ -131,6 +143,40 @@ def check_wire_admission(request, candidate, reservation) -> None:
         check(request, candidate, reservation)
 
 
+class LinkedRowsWithheld(ProviderNotDispatched):
+    """A prepared request whose queue wait outlasted its permission to show a linked conversation's rows: never sent;
+    its caller's next attempt withdraws them and prepares anew (``held_note_relay.queue_wait_admission``)."""
+    code = "linked_rows_withheld"
+
+
+_QUEUE_WAIT_ADMISSION = contextvars.ContextVar("physical_queue_wait_admission", default=None)
+
+
+@contextlib.contextmanager
+def with_queue_wait_admission(check):
+    """The same caller's admission of its prepared request once more after a queue wait that actually waited
+    (``model_concurrency``: the sender's slot, the built-in server's count before it); read-only, it raises a typed
+    not-dispatched error and the caller prepares its next attempt. A send that never queued never calls it."""
+    token = _QUEUE_WAIT_ADMISSION.set(check)
+    try:
+        yield
+    finally:
+        _QUEUE_WAIT_ADMISSION.reset(token)
+
+
+def queue_wait_admission():
+    """The check bound for this logical call, or ``None``: an async sender reads it before it leaves its loop."""
+    return _QUEUE_WAIT_ADMISSION.get()
+
+
+def rebind_queue_wait_admission(sent) -> None:
+    """A request prepared anew inside the same attempt (``loop_model_call._reprepare_waiting_main``) is admitted by
+    what it holds; a sender already handed off keeps the check its context carried when it was handed off."""
+    current = _QUEUE_WAIT_ADMISSION.get()
+    if callable(getattr(current, "for_send", None)):
+        _QUEUE_WAIT_ADMISSION.set(current.for_send(sent))  # the enclosing scope's reset ends it with the attempt
+
+
 def with_dispatch_stamp(request: Any, stamp: Tuple[int, str]) -> Any:
     """Bind the exact ledger dispatch order to a candidate prepared for the start preference."""
     context = request.physical_context
@@ -151,6 +197,13 @@ def shown_mode(rendered_mode: str) -> Tuple[str, str]:
     return rendered_mode, "body_map"
 
 
+def shown_fields(rendered_mode: str) -> Dict[str, str]:
+    """``shown_mode`` as a context-fit checkpoint's ``effective_mode`` and ``books`` fields (``loop_model_call``,
+    ``loop_round_limits``)."""
+    effective, books = shown_mode(str(rendered_mode))
+    return {"effective_mode": effective, "books": books}
+
+
 class ContextAttemptObservation(TypedDict, total=False):
     """One attempt's context as its task's activity row carries it (the base of ``ContextAttemptFact``): the
     ``attempt_fact`` fields, then the call identity of the frame that delivered it (``supervisor.events``).
@@ -168,6 +221,7 @@ class ContextAttemptObservation(TypedDict, total=False):
     cause: Literal["", "memory", "request", "route", "window", "after_start"]  # why applied is lower than preferred_at_send; "" also when unknown
     target_missed: bool  # this send exceeded the owner's mode target (``context_target_miss``)
     no_memory_tokens: Optional[int]  # Low's missed target: the start's request with no memory at all, else None
+    target_input_tokens: Optional[int]  # Low's 2A input-only target when active, else None (historical total-budget rows)
     observed_at: str
     task_attempt: int
     llm_call_id: str
@@ -199,6 +253,7 @@ def attempt_fact(capture: Any, round_id: str = "") -> Optional[ContextAttemptFac
                 "preferred_at_send": preferred, "applied": applied, "books": books,
                 "profile": context.profile, "cause": context.mode_cause,
                 "target_missed": bool(context.context_target_miss), "no_memory_tokens": context.no_memory_tokens,
+                "target_input_tokens": context.target_input_tokens,
                 "observed_at": datetime.datetime.now(datetime.timezone.utc).isoformat()}
     except Exception:  # a projection, never the send's authority
         return None

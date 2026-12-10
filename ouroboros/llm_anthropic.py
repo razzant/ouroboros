@@ -13,11 +13,17 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from typing import Any, Dict, List, Optional, Tuple
+import re
+import time
+from collections import defaultdict
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from ouroboros.model_concurrency import limit_physical_send
+from ouroboros.openai_responses_custody import RESPONSES_RECEIPT_KEY, following_result_ids
 
 from ouroboros.anthropic_native_custody import (
+    ANTHROPIC_NATIVE_RECEIPT_KEY,
+    ANTHROPIC_OPAQUE_PROJECTION_KEY,
     anthropic_replay_scoped,
     mark_replayed_receipts_consumed,
     native_content_for_replay,
@@ -39,6 +45,7 @@ from ouroboros.llm_attempt import (
     reasoning_strip_retry_allowed,
 )
 from ouroboros.deadline_utils import physical_dispatch_timeout
+from ouroboros.llm_messages import _MessageShapingMixin
 from ouroboros.llm_stream import consume_stream
 from ouroboros.llm_capability_policy import normalize_reasoning_effort
 from ouroboros.provider_models import anthropic_thinking_off_type
@@ -55,12 +62,229 @@ from ouroboros.usage_accounting import UsageAccountingError, last_physical_attem
 from ouroboros._usage_response import (
     _bounded_response_metadata_label, cache_pricing_usage, cache_write_split, cache_write_total,
     malformed_token_counts, native_prompt_tokens, observed_processing_mode, preserve_round_finish, reported_price,
-    text_token_counts,
+    stamp_physical_timing, text_token_counts,
 )
 from ouroboros.event_usage import REPORTED_TOKENS_KEY, anthropic_token_counts, token_count
 
 
 log = logging.getLogger("ouroboros.llm")
+
+
+ANTHROPIC_EXPOSURE_BASIS = "anthropic_ordered_blocks_v1_pre_redaction"
+ROUTE_ONLY_MASK = "route-only-masked"  # a retained projection's masked reasoning block: a position to skip, no digest
+_RETAINED_BLOCK_PATH = re.compile(r"^(?:\$\.)?messages\[(\d+)\](?:\.content\[(\d+)\])?(?=\.|\[|$)")
+
+
+def _without_cache(block: Any) -> Any:
+    return {key: value for key, value in block.items() if key != "cache_control"} if isinstance(block, dict) else block
+
+
+def _exposure_block(role: str, block: Any) -> Optional[str]:
+    from ouroboros.context_compaction import _canonical_bytes, _sha256
+
+    block = _without_cache(block)
+    if not isinstance(block, dict) or ANTHROPIC_OPAQUE_PROJECTION_KEY in block or role not in ("assistant", "user"):
+        return None
+    if block.get("type") == "tool_result" and isinstance(block.get("content"), list):
+        block["content"] = [_without_cache(part) for part in block["content"]]
+    try:
+        return _sha256(_canonical_bytes((role, block)))
+    except (RecursionError, UnicodeError):
+        return None  # no identity on either side can prove this block
+
+
+def anthropic_wire_exposure(messages: Any, *, excluded_paths=()) -> Optional[List[Optional[str]]]:
+    """Hash the ordered role/block stream before redaction. Coalescing only removes row boundaries."""
+    if not isinstance(messages, list) or not all(isinstance(row, dict) and isinstance(row.get("content"), list)
+            and row.get("role") in ("assistant", "user") for row in messages):
+        return None
+    excluded = set()
+    for path in excluded_paths:  # legacy projection only: keep each unavailable block's position
+        if path in {"$", "$.messages", "messages"}:
+            return None
+        if match := _RETAINED_BLOCK_PATH.match(path):
+            i, j = match.groups()
+            excluded.add((int(i), None if j is None else int(j)))
+    from ouroboros.llm_messages import route_only_block
+
+    def entry(i, j, role, block):
+        masked = (i, None) in excluded or (i, j) in excluded
+        digest = None if masked else _exposure_block(role, block)
+        masked = masked or isinstance(block, dict) and ANTHROPIC_OPAQUE_PROJECTION_KEY in block
+        return ROUTE_ONLY_MASK if masked and role == "assistant" and route_only_block(block) else digest
+
+    return [entry(i, j, row["role"], block) for i, row in enumerate(messages) for j, block in enumerate(row["content"])]
+
+
+def anthropic_exposure_facts(candidate: Dict[str, Any]) -> Dict[str, Any]:
+    """Describe one final native candidate for the seal without changing the payload."""
+    try:
+        blocks = anthropic_wire_exposure(candidate.get("messages"))
+    except Exception:  # optional evidence never blocks dispatch or falls back to unordered matches
+        log.debug("Anthropic exposure unavailable for the prepared candidate", exc_info=True)
+        blocks = None
+    return {"exposure_anthropic_blocks": blocks, "exposure_atoms_basis": ANTHROPIC_EXPOSURE_BASIS}
+
+
+def anthropic_wire_shape(payload: Any) -> bool:
+    """Recognize the native envelope on old retained captures lacking a transport stamp."""
+    rows = payload.get("messages") if isinstance(payload, dict) else None
+    return bool(isinstance(rows, list) and rows and all(isinstance(row, dict) and
+        row.get("role") in ("assistant", "user") and isinstance(row.get("content"), list) for row in rows) and
+        ("system" in payload or any(isinstance(block, dict) and block.get("type") in ("tool_use", "tool_result")
+                                    for row in rows for block in row["content"])))
+
+
+def _canonical_exposure_row(row: Dict[str, Any]) -> Tuple[List[tuple], Optional[List[tuple]]]:
+    """A row's ``(digest, route_only)`` blocks in the order this adapter sends them; ``None`` is shown content they lose.
+
+    A bound native turn is its exact blocks and, beside them, the ordinary projection another route gets. Any other turn
+    is that projection alone: neither a Responses reply's items nor a damaged receipt ride here."""
+    from ouroboros.context_source_view import native_exposure
+    from ouroboros.llm_messages import route_only_block, text_part
+
+    role, content, lost = row.get("role"), row.get("content"), (None, False)
+    if role == "system":
+        return [], None
+    try:
+        if role == "tool":
+            # The send adapter wraps a marked string in one text block. Strip
+            # cache metadata after rendering that exact shape, not by flattening wire blocks.
+            if isinstance(content, str) and isinstance(row.get("cache_control"), dict):
+                content = _MessageShapingMixin._content_with_cache_boundary(content, row["cache_control"])
+            return [(_exposure_block("user", _AnthropicLaneMixin._anthropic_tool_result(row, content)), False)], None
+        if role not in ("user", "assistant"):
+            return [lost], None
+        ordinary = []
+        for part in content if isinstance(content, list) else [content]:
+            blocks = _AnthropicLaneMixin._anthropic_blocks_from_content([part])
+            if role == "assistant" and route_only_block(part):  # sent as a text block of its text, or not at all
+                ordinary.extend((_exposure_block(role, block), True) for block in blocks or [part])
+                continue
+            ordinary.extend((_exposure_block(role, block), False) for block in blocks)
+            if isinstance(part, dict) and not text_part(part) and not (blocks and part.get("type") == "image_url"):
+                ordinary.append(lost)  # the retained blocks still constrain the order
+        calls, arguments_lost = _AnthropicLaneMixin._anthropic_assistant_blocks({**row, "content": None})
+        ordinary.extend((_exposure_block(role, block), False) for block in calls)
+        whole, native, _ = native_exposure(row)
+    except (TypeError, ValueError, AttributeError, RecursionError):
+        return [lost], None
+    if not whole or arguments_lost:
+        ordinary.append(lost)
+    if native is None:
+        return ordinary, None
+    exact = [(_exposure_block(role, block), route_only_block(block)) for block in native]
+    return [*exact, *([lost] if arguments_lost else ())], ordinary
+
+
+def _ordered_exposure_positions(source: Sequence[tuple], wire: Sequence[Optional[str]]) -> List[Optional[int]]:
+    """Pair all occurrences of a repeated identity, else its shown ones alone (the route-only ones may be absent), else
+    none. A shown pair must be ordered against every other shown pair. One paired alone stands only if a certain pair,
+    of an identity paired whole, lies between it and every occurrence that could have been sent in its place."""
+    expected, actual = defaultdict(list), defaultdict(list)
+    for i, (digest, _) in enumerate(source):
+        if digest is not None:
+            expected[digest].append(i)
+    for i, digest in enumerate(wire):
+        actual[digest].append(i)
+    pairs: List[Optional[int]] = [None] * len(source)
+    alone = []  # each identity paired by its shown occurrences alone, beside its route-only ones left unpaired
+    for digest, wanted in expected.items():
+        for chosen in (wanted, [i for i in wanted if not source[i][1]]):
+            if len(chosen) == len(actual[digest]):
+                for left, right in zip(chosen, actual[digest]):
+                    pairs[left] = right
+                if chosen is not wanted:
+                    alone.append((chosen, [i for i in wanted if source[i][1]]))
+                break
+    shown = [i for i, (_, route_only) in enumerate(source) if not route_only and pairs[i] is not None]
+    verified, high, low = pairs.copy(), -1, len(wire)
+    for i in shown:
+        if pairs[i] < high:
+            verified[i] = None
+        high = max(pairs[i], high)
+    for i in reversed(shown):
+        if pairs[i] > low:
+            verified[i] = None
+        low = min(pairs[i], low)
+    # A position's region counts the certain pairs before it. In a region that holds a route-only occurrence, or a shown
+    # one out of order, nothing sent tells which occurrence a copy there is, so no shown one of that identity is proven.
+    guessed = {i for chosen, _ in alone for i in chosen}
+    regions, certain = [], 0
+    for i, pair in enumerate(verified):
+        regions.append(certain)
+        if pair is not None and not source[i][1] and i not in guessed:
+            certain += 1
+    for chosen, unpaired in alone:
+        doubt = {regions[i] for i in unpaired} | {regions[i] for i in chosen if verified[i] is None}
+        for i in chosen:
+            if regions[i] in doubt:
+                verified[i] = None
+    return verified
+
+
+def anthropic_exposed_units(messages: list, wire: Sequence[Optional[str]]) -> tuple:
+    """Units whose shown blocks, results included, reached this native send contiguously and in order.
+
+    Route-only blocks may lie between them or be absent: they never prove or withhold a unit and only name
+    ``replay_field`` as the atom reader does (``model_send_seal.replay_field_exposure``). One this adapter renders with a
+    shown block's own bytes takes its own copy, never the shown one's; one copy of the two proves neither unless a block
+    sent between them tells which it is. A flat reasoning carrier never rides this lane."""
+    from collections import Counter
+    from ouroboros.context_compaction import context_units
+
+    rows = [_canonical_exposure_row(row) for row in messages]
+    optional = Counter(digest for blocks, _ in rows for digest, route_only in blocks if route_only and digest)
+    between = {*optional, ROUTE_ONLY_MASK}
+
+    def ends_before(anchor: int, blocks: Sequence[tuple]) -> bool:
+        for digest in reversed([digest for digest, route_only in blocks if digest and not route_only]):
+            while anchor and wire[anchor - 1] != digest and wire[anchor - 1] in between:
+                anchor -= 1
+            if not anchor or wire[anchor - 1] != digest:
+                return False
+            anchor -= 1
+        return True
+
+    # The first exact result supplies the same anchor on either representation. Reserve all
+    # occurrences in order before choosing a shape, so repeated calls cannot borrow that result.
+    results = [i for i, row in enumerate(messages) if row.get("role") == "tool"]
+    anchors = dict(zip(results, _ordered_exposure_positions([rows[i][0][0] for i in results], wire)))
+    source, offsets, replayed, projected = [], [0], set(), set()
+    for i, (blocks, ordinary) in enumerate(rows):
+        if ANTHROPIC_NATIVE_RECEIPT_KEY in messages[i] and (anchor := anchors.get(i + 1)) is not None:
+            if list(wire[max(0, anchor - len(blocks)):anchor]) == [digest for digest, _ in blocks]:
+                replayed.add(i)
+            elif ordinary and not ends_before(anchor, blocks) and ends_before(anchor, ordinary):
+                blocks = ordinary
+                projected.add(i)
+        source.extend(blocks)
+        offsets.append(len(source))
+    pairs = _ordered_exposure_positions(source, wire)
+    copies = {pair for pair, (_, route_only) in zip(pairs, source) if not route_only}
+    visible = [position for position, digest in enumerate(wire) if position in copies or digest not in between]
+    places = {position: place for place, position in enumerate(visible)}
+    shown = Counter(digest for digest, route_only in source if not route_only)
+    sent = {digest: max(0, count - shown[digest]) for digest, count in Counter(wire).items() if digest in optional}
+    exposed = []
+    for unit in context_units(messages, scope="dialogue"):
+        span = [places.get(pairs[i]) for i in range(offsets[unit.start], offsets[unit.end + 1]) if not source[i][1]]
+        if not span or span[0] is None or span != list(range(span[0], span[0] + len(span))):
+            continue
+        unit_rows, native = messages[unit.start:unit.end + 1], ANTHROPIC_NATIVE_RECEIPT_KEY in messages[unit.start]
+        own = [] if unit.start in replayed else [
+            digest for blocks, _ in rows[unit.start:unit.end + 1] for digest, route_only in blocks if route_only and digest]
+        absent = any(not sent.get(digest) for digest in own)
+        carried = any(row.get(key) for row in unit_rows if row.get("role") == "assistant"
+                      for key in ("reasoning", "reasoning_details", "reasoning_content", RESPONSES_RECEIPT_KEY))
+        # Native optional blocks are replayed only when their exact position agrees. A matching
+        # hash elsewhere in this send is not enough; the ordinary projection omits the exact form.
+        field = ("unknown" if absent and ROUTE_ONLY_MASK in wire else
+                 "unbound" if any(sent.get(d) and (native or sent[d] < optional[d]) for d in own) else
+                 "omitted" if absent or carried or unit.start in projected else None)
+        exposed.append({"unit_id": unit.unit_id, "raw_sha256": unit.raw_sha256,
+                        **({"replay_field": field} if field else {})})
+    return tuple(exposed)
 
 
 class _AnthropicLaneMixin:
@@ -152,13 +376,14 @@ class _AnthropicLaneMixin:
             },
         }
 
-    def _anthropic_blocks_from_content(self, content: Any) -> List[Dict[str, Any]]:
+    @classmethod
+    def _anthropic_blocks_from_content(cls, content: Any) -> List[Dict[str, Any]]:
         if content is None:
             return []
         if isinstance(content, str):
             return [{"type": "text", "text": content}] if content else []
         if not isinstance(content, list):
-            text = self._stringify_anthropic_content(content)
+            text = cls._stringify_anthropic_content(content)
             return [{"type": "text", "text": text}] if text else []
 
         blocks: List[Dict[str, Any]] = []
@@ -168,7 +393,7 @@ class _AnthropicLaneMixin:
                     blocks.append({"type": "text", "text": block})
                 continue
             if not isinstance(block, dict):
-                text = self._stringify_anthropic_content(block)
+                text = cls._stringify_anthropic_content(block)
                 if text:
                     blocks.append({"type": "text", "text": text})
                 continue
@@ -189,7 +414,7 @@ class _AnthropicLaneMixin:
                 continue
             if block_type == "image_url":
                 image_url = str((block.get("image_url") or {}).get("url") or "")
-                image_block = self._anthropic_image_block(image_url)
+                image_block = cls._anthropic_image_block(image_url)
                 if image_block:
                     blocks.append(image_block)
                 continue
@@ -225,6 +450,36 @@ class _AnthropicLaneMixin:
         text = "" if content is None else str(content)
         return text if text.strip() else placeholder
 
+    @classmethod
+    def _anthropic_assistant_blocks(cls, msg: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], bool]:
+        """Fallback assistant blocks and the host-only fact that any call lost its argument representation."""
+        from ouroboros.llm_messages import project_tool_call_arguments_object
+
+        blocks = cls._anthropic_blocks_from_content(msg.get("content"))
+        arguments_lost = False
+        for tool_call in msg.get("tool_calls") or []:
+            function = tool_call.get("function") or {}
+            arguments, lost = project_tool_call_arguments_object(function.get("arguments"))
+            blocks.append({"type": "tool_use", "id": str(tool_call.get("id") or ""),
+                           "name": str(function.get("name") or ""), "input": arguments})
+            arguments_lost |= lost
+        return blocks, arguments_lost
+
+    @classmethod
+    def _anthropic_tool_result(cls, msg: Dict[str, Any], content: Any) -> Dict[str, Any]:
+        tool_use_id = str(msg.get("tool_call_id") or "")
+        if not tool_use_id:
+            raise ValueError("Anthropic direct tool result is missing tool_call_id.")
+        if isinstance(content, list):
+            content = _MessageShapingMixin._copy_messages_with_cache_policy(
+                [{"role": "tool", "content": content}], allow_message_cache_control=True,
+                flatten_tool_content_blocks=False,
+            )[0]["content"]
+        else:
+            content = cls._stringify_anthropic_content(content)
+        return {"type": "tool_result", "tool_use_id": tool_use_id,
+                "content": cls._sanitize_anthropic_tool_result_content(content)}
+
     def _build_anthropic_messages(
         self,
         messages: List[Dict[str, Any]],
@@ -253,53 +508,18 @@ class _AnthropicLaneMixin:
                 continue
 
             if role == "assistant":
-                matching_results = []
-                cursor = message_index + 1
-                while cursor < len(messages) and str(messages[cursor].get("role") or "") == "tool":
-                    matching_results.append(str(messages[cursor].get("tool_call_id") or ""))
-                    cursor += 1
                 assistant_blocks = (
-                    native_content_for_replay(msg, target, matching_results)
+                    native_content_for_replay(msg, target, following_result_ids(messages, message_index))
                     if target is not None else None
                 )
                 if assistant_blocks is None:
-                    from ouroboros.llm_messages import normalize_tool_call_arguments_object
-
-                    assistant_blocks = self._anthropic_blocks_from_content(msg.get("content"))
-                    for tool_call in msg.get("tool_calls") or []:
-                        function = tool_call.get("function") or {}
-                        assistant_blocks.append({
-                            "type": "tool_use",
-                            "id": str(tool_call.get("id") or ""),
-                            "name": str(function.get("name") or ""),
-                            "input": normalize_tool_call_arguments_object(function.get("arguments")),
-                        })
+                    assistant_blocks, _ = self._anthropic_assistant_blocks(msg)
                 self._coalesce_anthropic_message(anthropic_messages, "assistant", assistant_blocks)
                 continue
 
             if role == "tool":
-                tool_use_id = str(msg.get("tool_call_id") or "")
-                if not tool_use_id:
-                    raise ValueError("Anthropic direct tool result is missing tool_call_id.")
-                raw_content = content
-                # Anthropic accepts list tool_result content; stringify only scalars/dicts.
-                if isinstance(raw_content, list):
-                    tool_result_content: Any = self._copy_messages_with_cache_policy(
-                        [{"role": "tool", "content": raw_content}],
-                        allow_message_cache_control=True,
-                        flatten_tool_content_blocks=False,
-                    )[0]["content"]
-                else:
-                    tool_result_content = self._stringify_anthropic_content(raw_content)
-                tool_result_content = self._sanitize_anthropic_tool_result_content(tool_result_content)
                 self._coalesce_anthropic_message(
-                    anthropic_messages,
-                    "user",
-                    [{
-                        "type": "tool_result",
-                        "tool_use_id": tool_use_id,
-                        "content": tool_result_content,
-                    }],
+                    anthropic_messages, "user", [self._anthropic_tool_result(msg, content)],
                 )
 
         return system_blocks, anthropic_messages
@@ -551,6 +771,7 @@ class _AnthropicLaneMixin:
 
             def _post():
                 single_send = single_physical_send_active()
+                t_dispatch = time.monotonic()
 
                 def receive(sent):
                     if single_send and 300 <= sent.status_code < 400:
@@ -568,15 +789,24 @@ class _AnthropicLaneMixin:
                         if refusal is error:
                             raise error
                         raise refusal from error
-                    return consume_stream(sent, native=True) if candidate.get("stream") else sent
+                    return consume_stream(sent, native=True, started_mono=t_dispatch) if candidate.get("stream") else sent
 
                 def post(sender):
+                    nonlocal t_dispatch
+                    t_dispatch = time.monotonic()
                     from ouroboros.net_transport import requests_verify_kwargs
-                    return receive(sender(url, headers={**headers, **processing_contract_headers(target, candidate)}, json=candidate,
-                                          timeout=physical_dispatch_timeout(request_timeout),
-                                          **({"allow_redirects": False} if single_send else {}),
-                                          **requests_verify_kwargs(),
-                                          **({"stream": True} if candidate.get("stream") else {})))
+                    try:
+                        out = receive(sender(url, headers={**headers, **processing_contract_headers(target, candidate)},
+                                             json=candidate, timeout=physical_dispatch_timeout(request_timeout),
+                                             **({"allow_redirects": False} if single_send else {}),
+                                             **requests_verify_kwargs(),
+                                             **({"stream": True} if candidate.get("stream") else {})))
+                    except Exception as error:
+                        stamp_physical_timing(error, t_dispatch)  # a refused send's measured time rides its error
+                        raise
+                    if not candidate.get("stream"):
+                        stamp_physical_timing(out, t_dispatch)
+                    return out
 
                 if no_proxy:
                     with requests.Session() as session:
@@ -588,7 +818,7 @@ class _AnthropicLaneMixin:
                 result = _execute_candidate(
                     request,
                     limit_physical_send(target, _post),
-                    _candidate_before_dispatch(candidate, request),
+                    _candidate_before_dispatch(candidate, request, exposure=anthropic_exposure_facts),
                 )
                 note_wire_send_succeeded(last_physical_attempt_capture(), target)
                 prior_capture = strongest_dispatch_capture(prior_capture, last_physical_attempt_capture())

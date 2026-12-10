@@ -308,8 +308,8 @@ def test_lifecycle_cards_keep_their_own_toggle(bridge, cards):
 def test_the_mind_panel_no_longer_offers_recent_thoughts(bridge):
     """Recent thoughts is retired; a button from an earlier panel just shows the panel."""
     for mode in ("full_access", "safe_commands"):
-        for active in (True, False):
-            header, keyboard = bridge.plugin._build_menu_mind(mode, "en", active)
+        for active in (True, False, None):
+            header, keyboard = bridge.plugin.telegram_mind.menu(mode, "en", {"enabled": active})
             data = [button["callback_data"] for row in keyboard for button in row]
             assert "cmd_act:bg_thoughts" not in data and data[-1] == "nav:menu"
             assert "Recent thoughts" not in header
@@ -329,14 +329,39 @@ def test_an_earlier_panels_thoughts_tap_settles_and_shows_the_current_panel(tmp_
             super().__init__(token, **kwargs)
             clients.append(self)
 
-    monkeypatch.setattr(quiz_tests, "Client", Tapped)  # the poller harness installs this client
-    monkeypatch.setattr(Tapped, "updates", [{"update_id": 60, "callback_query": {
+        async def edit_message_text_with_inline_keyboard(self, *args, **kwargs):
+            result = await super().edit_message_text_with_inline_keyboard(*args, **kwargs)
+            delivered.set()
+            return result
+
+    monkeypatch.setattr(plugin, "TelegramClient", Tapped)
+    monkeypatch.setattr(quiz_tests.Client, "updates", [{"update_id": 60, "callback_query": {
         "id": "cb60", "data": "cmd_act:bg_thoughts", "from": {"id": 42},
         "message": {"message_id": 77, "chat": {"id": 42, "type": "private"}}}}])
-    monkeypatch.setattr(plugin, "_is_bg_consciousness_active", lambda _api: True)
-    posts = []
-    assert quiz_tests._run_poller(plugin, quiz_tests.Api(tmp_path), monkeypatch, posts) == [] and posts == []
+    async def current_state(_api, path):
+        assert path == "/api/state"
+        return {"bg_consciousness_state": {"enabled": True, "position": "Also on its own"}}
+
+    monkeypatch.setattr(plugin.telegram_mind, "_load_runtime_state", current_state)
+    async def no_command(*_args):
+        pytest.fail("Legacy Thoughts must not submit a command")
+
+    monkeypatch.setattr(plugin, "_inject", no_command)
+
+    async def poll_until_delivered():
+        nonlocal delivered
+        delivered = asyncio.Event()
+        poll = asyncio.create_task(plugin._make_poller(quiz_tests.Api(tmp_path))())
+        try:
+            await asyncio.wait_for(delivered.wait(), timeout=5)
+        finally:
+            poll.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await poll
+
+    delivered = None
+    asyncio.run(poll_until_delivered())
     assert [toast for client in clients for toast in client.toasts] == [("cb60", "")]
     (edit,) = [edit for client in clients for edit in client.edits]
-    assert edit[:2] == (42, 77) and "Background Consciousness" in edit[2]
+    assert edit[:2] == (42, 77) and "Also on its own" in edit[2]
     assert [button["callback_data"] for row in edit[3] for button in row] == ["cmd_act:bg_stop", "nav:menu"]

@@ -99,10 +99,13 @@ def turn(tmp_path, monkeypatch):
     return runner(tmp_path, monkeypatch)
 
 
-def hold_first_delivery(monkeypatch, *, cause="blocking_refusal"):
-    """A result-review double that holds the first delivery once. By default a blocking hold, a debt that arms
-    selection; another ``cause`` is an outcome shown once, a one-shot fact (``delivery_facts``)."""
+def hold_first_delivery(monkeypatch, *, cause="debt"):
+    """A delivery-step double that holds the first delivery once. By default a debt that arms selection (the real
+    result review holds none since Blocking left the product, so its shown text is kept from being noted); another
+    ``cause`` is a result review's outcome shown once, a one-shot fact (``delivery_facts``)."""
     seen = []
+    if cause == "debt":
+        monkeypatch.setattr("ouroboros.loop_delivery.note_shown_review", lambda *_args: None)
 
     def review(ctx, content, _trace, hold):
         seen.append(content)
@@ -287,7 +290,7 @@ def test_a_later_hold_names_the_current_candidate_never_an_earlier_held_response
 
     assert text == interim and seen == ["Report", interim] and len(turn.calls) == 4
     assert [facts(row) for row in holds(turn.root)] == [
-        (1, "prose", "result_review", "blocking_refusal", sha("Report")),
+        (1, "prose", "result_review", "debt", sha("Report")),
         (2, "prose", "selection_required", None, sha("Report")),
         (3, "selection", "selection_refused", "selection_unavailable", sha("Report")),
     ]
@@ -949,7 +952,7 @@ def test_a_zero_refused_result_review_does_not_count_as_an_examination(turn, mon
     assert [(row["reason"], row["subreason"]) for row in holds(turn.root)] == [
         ("finalization_nudge", "pre_delivery_notice")], "the finish door warned again"
     reminders = [row["content"] for row in turn.calls[-1] if str(row.get("content") or "").startswith("[SYSTEM REMINDER]")]
-    assert "has examined this result" in reminders[0], "the pre-delivery notice itself"
+    assert "no recorded check or result review followed the last tracked change" in reminders[0], "the pre-delivery notice itself"
     outcome = derive_loop_outcome(text, usage, trace)
     apply_receipt_absent_flag(outcome, trace, turn.root, "author-task")
     assert "receipt_absent" in (outcome["outcome_axes"]["objective"].get("warnings") or []), "the record keeps the fact"
@@ -1003,10 +1006,10 @@ def test_the_notice_offers_a_result_review_only_where_this_actor_can_ask_for_one
     if mode == "auto_without_review_tool":
         tools.callable_rows = lambda namespace="": [{"name": n} for n in ("write_file", "verify_and_record", "finish_task")]
     notice = _pre_delivery_facts(tools, tmp_path, "t", trace, [])[0]
-    assert notice.startswith("Before delivery: no recorded check (verify_and_record) or result review has examined")
+    assert notice.startswith("Before delivery: no recorded check or result review followed the last tracked change.")
     assert ('review_change with subject="result"' in notice) is (mode == "auto")
     assert ("off on this install" in notice) is (mode == "off")
-    assert "verify_and_record runs the check" in notice and "or deliver it as it is" in notice
+    assert "run a discriminating check (verify_and_record)" in notice and "deliver your complete answer now citing" in notice
 
 
 @pytest.mark.parametrize("level", ["observe", "full"])
@@ -1027,7 +1030,7 @@ def test_the_notice_offers_the_check_only_where_this_actor_can_call_it(tmp_path,
     assert "verify_and_record" in registry.available_tools(), "shown at every level"
     notice = _pre_delivery_facts(registry, tmp_path, "w", trace, [])[0]
     assert notice.startswith("Before delivery:")
-    assert ("verify_and_record runs the check" in notice) is (level == "full")
+    assert ("run a discriminating check (verify_and_record)" in notice) is (level == "full")
 
 
 @pytest.mark.parametrize("cause", ["findings", "pass"])

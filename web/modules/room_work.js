@@ -20,10 +20,11 @@ import { fetchTaskDetail, fetchTaskDetailStrict } from './api_client.js';
 import { bindContentButton, confirmAndSendRestart } from './chat_activity.js';
 import { openConfirmDialog } from './confirm_dialog.js';
 import { createStartFailure, startFailureCause, startingStatus } from './host_starting_status.js';
-import { compareHistoryPosition } from './chat_history_replay.js';
+import { compareTimelineOrder } from './chat_timeline_order.js';
 import { createHistoryReveal } from './chat_history_reveal.js';
 import { readBand } from './project_read_state.js';
 import { fmt, tr, tx } from './i18n.js';
+import { verifiedRunTitle, workTitle } from './task_episodes.js';
 import { questionPresentation, questionWords } from './question_presentation.js';
 import { taskCancelPending } from './log_events.js';
 import { desiredLiveCardPhase, replayTerminalPhase } from './task_phase_chip.js';
@@ -62,11 +63,16 @@ const ASKS = ['question', 'unanswered'];
 
 /** The latest represented root card: the newest unfinished one, else the newest of all. */
 export function latestRepresentedRoot(records = []) {
-    const roots = records.filter((record) => !record.isSubagent && record.root?.isConnected)
-        .sort((a, b) => Number(a.root.dataset?.ts || 0) - Number(b.root.dataset?.ts || 0)
-            || compareHistoryPosition(a.historyPosition, b.historyPosition));
+    const roots = records.filter((record) => !record.isSubagent && drawnCard(record))
+        .sort((a, b) => compareTimelineOrder(a.root.dataset || {}, b.root.dataset || {}));
     return roots.filter((record) => !record.finished).at(-1) || roots.at(-1) || null;
 }
+
+/** A card drawn where the reader sees it: neither a folded earlier episode's hidden shell nor inside one. */
+const drawnCard = (record) => {
+    const root = record?.root;
+    return Boolean(root?.isConnected) && !root.hidden && !root.closest?.('[hidden]');
+};
 
 /** A card's own words as a row's view (a settled row, the Project's latest root): a known outcome keeps its tone and
  *  its dot; any other state of a card is unconfirmed here (a ring). The owner's move is a work's turn, never a card's. */
@@ -82,7 +88,10 @@ export function cardRowView(view = {}, { settled = false, closing = '' } = {}) {
 export function workCard(work, records) {
     for (const id of [work?.episode?.task_id, work?.work_id, ...listOf(work?.members?.ids)]) {
         const record = records?.get?.(String(id || ''));
-        if (record && !record.isSubagent && record.root?.isConnected && !record.root.hidden) return record;
+        // A folded earlier episode keeps a hidden shell: the successor card shown in its place is the work's card.
+        const owner = !record?.isSubagent && record?.root?.dataset?.episodeOf && records?.get?.(record.root.dataset.episodeOf);
+        const shown = record && !record.isSubagent ? owner || record : null;
+        if (shown && !shown.isSubagent && drawnCard(shown)) return shown;
     }
     return null;
 }
@@ -161,7 +170,7 @@ export function createRoomWork({
     pendingSubmissions: pending = new Map(), pendingSuggestedNames: names = new Map(),
     cancelRunFromCard = null, refreshHeaderControlState = async () => {},
     captureVisibleTimelineAnchor = () => null, restoreVisibleTimelineAnchor = () => false, hostReady = () => true, hostBoot = () => null,
-    historyPager = null, showLatest = null, search = null,
+    historyPager = null, showLatest = null, search = null, surfaceRow = (node) => node,
 } = {}) {
     if (!page || !statusBadge || !messagesDiv) return null;
     const doc = page.ownerDocument;
@@ -302,7 +311,7 @@ export function createRoomWork({
     const expanded = new Set();  // keys whose details are open (cleared on close)
     const lookups = new Map();   // id -> what a press found for an unloaded row, and for which census facts (cleared on close)
     const history = historyPager && createHistoryReveal({ pager: historyPager, reading, feed: messagesDiv, records,
-        present: () => !destroyed && !page.hidden && page.isConnected });
+        present: () => !destroyed && !page.hidden && page.isConnected, surface: surfaceRow });
     const views = new Map();     // key -> painted row
     const detailNames = new Map();
     const detailReads = new Set();
@@ -333,18 +342,23 @@ export function createRoomWork({
     }
 
     // `text` is the bounded visible name; `full` is the whole one, for the accessible name and the details.
-    // Its card's coined name first (the newest), then the work's own name (never a Continue's "Continue: …"
-    // title), then the card's title.
+    // Its card's name first; a root without a card can use the same census's proven run name. The work's own
+    // name follows (never a Continue's "Continue: …" title).
     function nameOf(item, bubble) {
         const named = (full, source) => ({ text: clip(full, NAME_CHARS), full, source });
         const coinedOnCard = clean(item.record?.suggestedName);
-        if (coinedOnCard) return named(coinedOnCard, 'card');
+        if (coinedOnCard) return named(workTitle(coinedOnCard, item.record.ownTimeTitle), 'card');
+        const early = names.get(item.episode);
+        const runName = item.runTitle;
+        if (runName && !early?.adopted && !early?.coinedName) return named(workTitle(runName.text, runName.own_time_title), 'work');
         const work = clean(item.work?.name);
         if (work) return named(work, 'work');
         const own = clean(item.record?.titleEl?.textContent);
         if (own) return named(own, 'card');
-        const coined = clean(names.get(item.episode) || names.get(item.id));
-        if (coined) return named(coined, 'task_named');
+        // Before a first root has a census name, the early notification can name it in its own right.
+        const coined = clean(early?.name);
+        if (coined) return named(workTitle(coined, early.ownTimeTitle && item.id === item.episode
+            && (item.attempt == null || item.attempt <= 1)), 'task_named');
         const read = clean(detailNames.get(item.id));
         if (read) return named(read, 'task_detail');
         const said = clean(bubble?.querySelector?.('.message')?.textContent);
@@ -380,8 +394,13 @@ export function createRoomWork({
             const shown = current ? work : { ...work, activity: 'unknown', because: [], tails: [], last_resume: undefined,
                 turn: [], confirmed: false, mark: 'ring' };
             const view = workRowView(shown, { stopping: records.get(episode)?.cancelPendingPolicy || '' });
+            const attempt = state.attempts?.get(episode) ?? null;
+            const memberAttempt = state.memberStates?.get(episode)?.queue_attempt;
+            const runTitle = current && work.confirmed !== false && work.episode?.live === true && id === episode
+                && (memberAttempt == null || memberAttempt === attempt)
+                ? verifiedRunTitle(state.runTitles?.get(episode), episode, attempt) : null;
             items.push({ id, kind: work.kind === 'task' ? 'task' : 'direct', work, record: workCard(work, records), view,
-                episode, attempt: state.attempts?.get?.(episode) ?? null, activity: current ? String(work.activity || '') : 'unknown',
+                episode, attempt, runTitle, activity: current ? String(work.activity || '') : 'unknown',
                 online: current, confirmed: current && work.confirmed !== false, cmid: String(work.client_message_id || ''),
                 startedAt: Number(work.since) || 0 });
         }
@@ -429,7 +448,7 @@ export function createRoomWork({
 
     function decorate(item) {
         const { view, record, work } = item;
-        const card = record?.root?.isConnected ? record.root : null;
+        const card = drawnCard(record) ? record.root : null;
         const bubble = item.cmid && !card ? bubbleFor(item.cmid) : null;
         const name = nameOf(item, bubble);
         const finished = Boolean(item.latest && record?.finished);
@@ -466,7 +485,7 @@ export function createRoomWork({
     function settled(row) {
         const record = records.get(row.episode) || records.get(row.id);
         const outcome = record?.finished ? desiredLiveCardPhase(record, replayTerminalPhase(record)) : null;
-        const card = record?.root?.isConnected ? record.root : null;
+        const card = workCard({ episode: { task_id: row.episode }, work_id: row.id }, records)?.root || null;
         const target = card || (row.cmid ? bubbleFor(row.cmid) : null);
         const view = outcome ? cardRowView(outcome, { settled: true, closing: closingLine(record) })
             : { word: tr('room_work.ended', 'No longer listed as active'), secondary: '', tone: 'ended', mark: 'ring',
@@ -1107,25 +1126,32 @@ export function createRoomWork({
         reading.scroll();
     }
 
+    // Where a work's card stands: a Project keeps its one merged card at the current episode (task_episodes.js);
+    // Main keeps its portal at the original request, so its jump stays the work's own id.
+    const placeId = (row) => (asPanel && row.kind === 'task' && row.episode ? row.episode : row.id);
+
     // Going to a card closes the list: the reader came to read it. Back to reading undoes the trip.
     function navigate(row) {
         const target = row?.target;
-        if (!target?.isConnected) return;
+        if (!drawnCard({ root: target })) return;
         navigationIntent += 1;
-        arrive(row, target, departure());
+        arrive(target, departure());
     }
 
     const captureReturnAnchor = () => captureVisibleTimelineAnchor(null, { inPlace: false });
     const departure = () => (history ? history.departure(captureReturnAnchor())
         : { anchor: captureReturnAnchor(), present: reading?.stick === true && reading.nearBottom?.() === true });
 
-    function arrive(row, target, place) {
+    function arrive(target, place) {
         close({ restoreFocus: false });
+        history?.surface?.(target);
         scrollToNode(target);
         showBack(place.anchor, place);
         // The card's one control of its own, "Details", takes the keyboard; a portal (which hides it) takes it itself.
-        const disclosure = records.get(row.id)?.disclosureEl;
-        const focus = disclosure?.isConnected && disclosure.getClientRects?.().length ? disclosure : target;
+        // The episode the reader actually reached can differ from the row's work and current episode IDs.
+        const owner = records.get(target.dataset?.taskId);
+        const disclosure = owner?.root === target ? owner.disclosureEl : null;
+        const focus = disclosure?.getClientRects?.().length ? disclosure : target;
         if (focus === target && !target.hasAttribute?.('tabindex')) target.setAttribute('tabindex', '-1');
         focus.focus?.({ preventScroll: true });
     }
@@ -1139,14 +1165,18 @@ export function createRoomWork({
         expanded.add(row.key);
         live.textContent = tr('room_work.lookup.loading', 'Loading its message…');
         schedule();
-        const found = await history.task(row.id, () => intent === navigationIntent);
+        const placed = placeId(row);
+        const current = () => intent === navigationIntent;
+        let found = await history.task(placed, current);
+        // A new episode may not have written a row yet. Only a confirmed absence warrants trying the work's first row.
+        if (found?.state === 'absent' && placed !== row.id && current()) found = await history.task(row.id, current);
         if (!found) {
             if (intent === navigationIntent) live.textContent = '';
             if (lookups.get(row.id)?.intent === intent) { lookups.delete(row.id); expanded.delete(row.key); schedule(); }
             return;
         }
         lookups.delete(row.id);
-        if (found.target) { arrive(row, found.target, place); return; }
+        if (found.target) { arrive(found.target, place); return; }
         if (found.left) showBack(place.anchor, place);  // its page was drawn yet shows nothing of it: Back undoes that
         // The owner's own message is a message: a row that carries one is never told it has none.
         const state = found.state === 'absent' && row.cmid ? 'unknown' : found.state;

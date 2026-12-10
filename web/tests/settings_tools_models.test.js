@@ -128,7 +128,7 @@ test('the MCP servers list: the client switch is a plain row, each server is a h
     assert.equal(input.checked, true, 'the row shows the stored value');
     // The sizes are said as the status gives them; no sentence advises switching a server off.
     const lead = () => page.container.querySelector('[data-mcp-global]').textContent;
-    assert.match(lead(), /^2 servers configured, 3 tools discovered\. Connections map ≈420 tokens in every Low\/Max request; call schemas from task start ≈0 tokens\.$/);
+    assert.equal(lead(), '2 servers configured, 3 tools discovered. Main Low/Max estimate (tokens): map ≈420; schemas ≈0 at start, others on demand.');
     assert.doesNotMatch(readFileSync(new URL('../modules/mcp_settings.js', import.meta.url), 'utf8'), /fewer tools|shorter requests|to save tokens|adds .* to every request/i);
     input.checked = false;
     await page.change(input);
@@ -234,6 +234,33 @@ test('a server\'s page saves its one entry and keeps the switch out of the form;
     assert.deepEqual(page.server.posts.at(-1).settings.MCP_SERVERS.map((entry) => entry.id), ['slack']);
     assert.deepEqual(page.opened, ['tools']);
 });
+
+// The switch a server was saved with is the loader's reading (mcp_client.setting_flag): a Save that only moves the
+// schema pin keeps it, and no older value turns on by JavaScript's truthiness or text (`Boolean('false')`, `String([true])`).
+// A value that is no flag (a list, an object) is off and is kept as saved; the switch still writes the owner's choice.
+for (const [flag, on, kept = on] of [[true, true], [undefined, false], [false, false], ['false', false], ['0', false], ['True', true],
+    ['yes', true], [[true], false, [true]], [{ on: true }, false, { on: true }]]) {
+    test(`a pin-only Save keeps a server saved with enabled ${JSON.stringify(flag) ?? 'absent'} ${on ? 'on' : 'off'}`, async (t) => {
+        const { enabled: _enabled, ...files } = SERVERS[1];
+        const page = await open(t, 'tools/files', { values: { MCP_SERVERS: [SERVERS[0], flag === undefined ? files : { ...files, enabled: flag }] } });
+        const card = page.container.querySelector('[data-mcp-card]');
+        assert.equal(inside(card, '[data-entry-switch]').getAttribute('aria-checked'), String(on), 'the page shows the switch the loader applies');
+        const pin = card.querySelectorAll('[data-mcp-field]').find((node) => node.dataset.mcpField === 'schemas_at_start');
+        pin.checked = true;
+        await pin.fire('change');
+        await page.container.querySelector('[data-editor-save]').fire('click');
+        await settle();
+        const [post] = page.server.posts;
+        assert.equal(post.settings.MCP_SERVERS[1].schemas_at_start, true);
+        assert.deepEqual(post.settings.MCP_SERVERS[1].enabled, kept, 'the saved switch as the loader reads it');
+        assert.deepEqual(post.settings.MCP_SERVERS[0], SERVERS[0], 'the other entry is untouched');
+        const use = inside(page.container.querySelector('[data-mcp-card]'), '[data-entry-switch]');
+        use.checked = !on;
+        await use.fire('change', { target: use });
+        await settle();
+        assert.equal(page.server.posts.at(-1).settings.MCP_SERVERS[1].enabled, !on, 'the switch writes the owner\'s choice');
+    });
+}
 
 test('a server\'s page is drawn again only while it is the page on screen: a read that lands after it was left or covered draws nothing', async (t) => {
     let top = 'tools/files';  // the page Extensions shows on top, '' while another place is shown
@@ -1065,6 +1092,101 @@ test('Web search adopts a read, a return snapshot and a fallback through the sam
     assert.deepEqual(keyShown(), ['deepseek', true, false, 'api:deepseek@team', false], 'a failed own read keeps the adopted Key');
 });
 
+/** Every GET of the settings document waits on its own gate, in the order the reads were made: `answer(i, ok)` lets
+ *  the i-th through (or fails it). */
+function gatedReads(routes) {
+    const original = routes.get('/api/settings');
+    const gates = [];
+    routes.set('/api/settings', async (url, init = {}) => {
+        if (init.method) return original(url, init);
+        const gate = deferred();
+        gates.push(gate);
+        return (await gate.promise) ? original(url, init) : response({ error: 'offline' }, 500);
+    });
+    return { answer: async (i, ok = true) => { gates[i].resolve(ok); await settle(); }, count: () => gates.length };
+}
+
+test('Web search opened cold follows the first read that lands, whoever made it, and never rewrites a choice being typed', async (t) => {
+    forgetSettingRows();
+    const env = setup(t);
+    const server = fakeServer(env.routes, { OUROBOROS_WEBSEARCH_BACKEND: 'openai', OUROBOROS_WEBSEARCH_MODEL: 'gpt-5.2' });
+    const reads = gatedReads(env.routes);
+    const neighbour = readSettings().catch(() => null);  // another page's read, made first and still out
+    const container = new NodeStub();
+    const path = 'models/role/websearch';
+    const handle = settingsPageFor(path).mount(container, { path, row: '', ctx: { readSettings, openSettings() {}, state: { activePage: 'settings', settingsPath: path } } });
+    t.after(() => handle.unmount());
+    await settle();
+    const [source, model, save] = ['#s-websearch-source', '#s-websearch-model', '[data-editor-save]'].map((selector) => container.querySelector(selector));
+    const preview = container.querySelector('[data-websearch-preview]');
+    const facts = () => [source.value || '', model.value || '', source.disabled, model.disabled, save.disabled];
+    assert.equal(reads.count(), 2, 'the page made its own read after the neighbour\'s');
+    await reads.answer(1, false);
+    assert.deepEqual([...facts(), preview.textContent], ['', '', true, true, true, 'Could not be read'], 'its own read failed and nothing was read');
+    await reads.answer(0);
+    await neighbour;
+    await settle();
+    assert.deepEqual(facts(), ['openai', 'gpt-5.2', false, false, false], 'the open form takes the read that landed and unlocks');
+    // The person types; a later read with another stored model leaves the typed choice as it is.
+    model.value = 'gpt-6';
+    await model.fire('input', { target: model });
+    server.values.OUROBOROS_WEBSEARCH_MODEL = 'gpt-5.4';
+    const later = readSettings();
+    await settle();
+    await reads.answer(2);
+    await later;
+    await settle();
+    assert.deepEqual(facts(), ['openai', 'gpt-6', false, false, false], 'a read landing elsewhere does not rewrite the form being edited');
+});
+
+test('Web search ends on the document the reader accepted when its own read answers late with an older one', async (t) => {
+    forgetSettingRows();
+    const env = setup(t);
+    const server = fakeServer(env.routes, { OUROBOROS_WEBSEARCH_BACKEND: 'openai', OUROBOROS_WEBSEARCH_MODEL: 'gpt-5.4' });
+    const reads = gatedReads(env.routes);
+    const container = new NodeStub();
+    const path = 'models/role/websearch';
+    const handle = settingsPageFor(path).mount(container, { path, row: '', ctx: { readSettings, openSettings() {}, state: { activePage: 'settings', settingsPath: path } } });
+    t.after(() => handle.unmount());
+    await settle();
+    const [source, model] = ['#s-websearch-source', '#s-websearch-model'].map((selector) => container.querySelector(selector));
+    const neighbour = readSettings();  // made elsewhere after the page's own read, and answered first
+    await settle();
+    await reads.answer(1);
+    await neighbour;
+    assert.deepEqual([source.value, model.value], ['openai', 'gpt-5.4'], 'the open form takes the read that landed');
+    // The page's own read answers last with what the server held before: the reader keeps the newer document, and so does the form.
+    Object.assign(server.values, { OUROBOROS_WEBSEARCH_BACKEND: 'auto', OUROBOROS_WEBSEARCH_MODEL: 'older-model' });
+    await reads.answer(0);
+    assert.deepEqual([source.value, model.value], ['openai', 'gpt-5.4'], 'an overtaken answer puts no older document on the form');
+});
+
+test('Local model applies what a deployment fixes from the first read that lands, its own or another page\'s', async (t) => {
+    forgetSettingRows();
+    const env = setup(t);
+    const server = fakeServer(env.routes, LOCAL_MODEL);
+    const document = server.document;
+    server.document = () => { const read = document(); read._meta.policy_state = { deployment: { checker: { local: true } } }; return read; };
+    env.routes.set('/api/local-model/status', async () => response(state('offline', 'ok', { runtime_install: 'offered' })));
+    const reads = gatedReads(env.routes);
+    const neighbour = readSettings().catch(() => null);
+    const container = new NodeStub();
+    const handle = settingsPageFor('models/local').mount(container, { path: 'models/local', row: '', ctx: { readSettings, state: { activePage: 'settings', settingsPath: 'models/local' } } });
+    t.after(() => handle.unmount());
+    const find = container.querySelector.bind(container);  // the stub knows no `a b`: the fields the policy reads
+    container.querySelector = (selector) => selector.split(' ').reduce((node, part) => node && (node === container ? find(part) : inside(node, part)), container);
+    await settle();
+    const source = container.querySelectorAll('[data-setting-row]').find((node) => node.dataset.settingRow === 'LOCAL_MODEL_SOURCE');
+    const fixed = () => [inside(source, '[data-setting-control]').readOnly === true, container.querySelector('[data-local-model-fixed]').hidden];
+    await reads.answer(1, false);
+    assert.deepEqual(fixed(), [false, true], 'nothing read: nothing is said to be fixed');
+    await reads.answer(0);
+    await neighbour;
+    await settle();
+    assert.deepEqual([inside(source, '[data-setting-control]').value, ...fixed()], ['org/model-GGUF', true, false],
+        'the read that landed fills the rows and the page applies what the organization fixes');
+});
+
 test('the fallbacks keep their per-role entries through an order change, a removal and one fallback\'s own Save', () => {
     const list = fallbackEntries(VALUES);
     assert.deepEqual(list.map((entry) => [entry.value, entry.context]), [['anthropic::claude-a', 0], ['moonshotai/kimi', 128000], ['openai::gpt-b', 0]]);
@@ -1091,9 +1213,10 @@ test('the Models list shows each role\'s route in the picture\'s order, and the 
     assert.match(head(page.container, 'fallback/2').textContent, /2.*kimi.*OpenRouter · by API key/s);
     const value = (id) => inside(page.container.querySelector(`[data-setting-row="${id}"]`), '[data-row-value]')?.textContent;
     assert.deepEqual(['light', 'safety', 'vision', 'consciousness', 'websearch'].map((slot) => value(`models:${slot}`)),
-        ['gpt-light', 'gpt-light · as Light', 'Main model', 'Main model', 'Auto'], 'an empty Supervisor names the model it checks with');
+        ['gpt-light', 'gpt-light · 64K window · as Light', 'Main model', 'Main model · Flex', 'Auto'],
+        'empty roles surface inherited tier and window inline');
     assert.deepEqual(rowsOf('models', { fold: false }).map((row) => row.id), ['OUROBOROS_IMAGE_INPUT_MODE', 'models:context', 'models:local', 'models:catalogue']);
-    assert.deepEqual(rowsOf('models', { fold: true }).map((row) => row.id), ['OUROBOROS_PROCESSING_PREFERENCE', 'OUROBOROS_PROMPT_CACHE_TTL', 'OUROBOROS_MODEL_MAX_CONCURRENCY', 'OUROBOROS_STANDING_TOOLS']);
+    assert.deepEqual(rowsOf('models', { fold: true }).map((row) => row.id), ['OUROBOROS_PROMPT_CACHE_TTL', 'OUROBOROS_MODEL_MAX_CONCURRENCY', 'OUROBOROS_STANDING_TOOLS']);
     // A request over the limit waits in line and is never sent elsewhere for waiting: the queue names no clock of its own.
     const limit = page.container.querySelector('[data-setting-row="OUROBOROS_MODEL_MAX_CONCURRENCY"]').textContent;
     assert.match(limit, /waits in line until a slot frees.*never sent elsewhere for waiting/s);
@@ -1362,9 +1485,9 @@ test('the Models summary keeps provider marks and key warnings on flag-off chat 
     const visionRow = page.container.querySelector('[data-setting-row="models:vision"]');
     assert.equal(inside(visionRow, '[data-row-value]').textContent, 'Local model');
     assert.equal(inside(visionRow, '[data-setting-meta]').getAttribute('data-tone'), null);
-    // Safety follows Main's network route on its account: the label is part of that id, never a local lane.
+    // Safety follows Main's network route on its account and manual context window: the label is part of that id, never a local lane.
     assert.equal(inside(page.container.querySelector('[data-setting-row="models:safety"]'), '[data-row-value]').textContent,
-        'gpt-main (local) · account studio-01 · as Main, via Light');
+        'gpt-main (local) · account studio-01 · 64K window · as Main, via Light');
     const safety = await open(t, 'models/role/safety');
     assert.equal(safety.container.querySelector('.settings-page-lead').textContent,
         'Checks selected actions before they run. Empty uses the Light model.');
@@ -1722,6 +1845,47 @@ test("an install's own record outranks the last start's error, in its words, its
     assert.equal(page.container.querySelector('#local-model-diagnostics').hidden, true, 'no Details of the earlier start');
 });
 
+test('a first install asks nothing; an install over an installed runtime is an update the person confirms or cancels', async (t) => {
+    const page = await localModelPage(t);
+    const questions = [];
+    let answer = false;
+    page.ctx.ask = async (question) => { questions.push(question); return answer; };
+    // No runtime is installed: the server takes the verified version, and the press goes straight to it.
+    await page.status(state('offline', 'missing', { runtime_package_version: '', runtime_verified_version: '0.3.38' }));
+    await page.press(page.install);
+    assert.deepEqual([questions.length, page.asked.splice(0)], [0, [{ start_after_install: LAUNCH }]]);
+    // One is installed and could not read the file: the same press would take the newest release. Cancel sends nothing.
+    await page.status({ ...REFUSED, runtime_package_version: '0.3.19', runtime_verified_version: '0.3.38' });
+    await page.press(page.install);
+    assert.equal(questions.length, 1);
+    assert.deepEqual([questions[0].title, questions[0].confirmLabel, questions[0].bodyParams],
+        ['Update the local runtime?', 'Update', { installed: '0.3.19', verified: '0.3.38' }]);
+    // It says what pip takes and what follows if that is newer than the verified version; the newest may be the verified one.
+    assert.match(questions[0].body, /^This installs the newest llama-cpp-python release pip finds\. Installed now: \{installed\}\. Verified with Ouroboros: \{verified\}\. If it is newer than \{verified\}, Ouroboros has not checked it, and /);
+    assert.doesNotMatch(questions[0].body, /which Ouroboros has not checked/);
+    assert.deepEqual([page.asked, page.install.disabled, page.action()], [[], false, '']);
+    answer = true;
+    await page.press(page.install);
+    assert.deepEqual([questions.length, page.asked], [2, [{ start_after_install: LAUNCH }]]);
+    // The result names the version the install left, and the verified one when it is another.
+    for (const [version, text] of [['0.3.38', 'Offline · runtime 0.3.38 installed'],
+        ['0.3.40', 'Offline · runtime 0.3.40 installed · Ouroboros is verified with 0.3.38'], ['', 'Offline · runtime installed']]) {
+        const installed = state('offline', 'install_ok', { runtime_package_version: version, runtime_verified_version: '0.3.38' });
+        assert.equal(localModelStatusWords(installed).text, text);
+        assert.equal(localModelStatusWords(installed, { setup: true }).text, text, 'setup says the same');
+    }
+    // An install that went on to start the model says the version beside that model's state, while it loads and runs.
+    const started = (status, extra = {}) => state(status, 'ok', { started_after_install: true, runtime_package_version: '0.3.38',
+        runtime_verified_version: '0.3.38', context_length: 80000, gpu: { layers: -1, note: '' }, ...extra });
+    assert.equal(localModelStatusWords(started('ready')).text, 'Ready · context 80000 · on the GPU · runtime 0.3.38 installed');
+    assert.equal(localModelStatusWords(started('ready'), { setup: true }).text, 'Ready (ctx: 80000) · runtime 0.3.38 installed');
+    assert.equal(localModelStatusWords(started('loading', { runtime_package_version: '0.3.40' })).text,
+        'Loading · runtime 0.3.40 installed · Ouroboros is verified with 0.3.38');
+    assert.equal(localModelStatusWords(started('ready', { started_after_install: false })).text, 'Ready · context 80000 · on the GPU', 'a plain start says no install');
+    const missing = { error: 'Model file not found: /models/none.gguf', started_after_install: true };
+    assert.equal(localModelStatusWords(started('error', missing)).text, 'Error · Model file not found: /models/none.gguf · runtime 0.3.38 installed', 'a start the install asked for and that failed still names the engine');
+});
+
 test('a server that outlived its kill is still offered Stop, and a later Stop that ends it takes Stop away', async (t) => {
     const page = await localModelPage(t);
     const stop = page.container.querySelector('#btn-local-stop');
@@ -1821,15 +1985,33 @@ test('translation fills the pending file locally and keeps loader output out of 
     }
 });
 
-test('an empty Safety Supervisor shows what the runtime gives it along Safety → Light → Main: the model, the account, the tier', async (t) => {
+test('empty roles follow Main for ordinary tier and manual window (never Ultrafast or account pin); Safety breaks on local Light', async (t) => {
     const page = await open(t, 'models', { values: { OUROBOROS_MODEL_LIGHT: '',
+        [MODEL_CONTEXT_KEY]: { main: 64000 },
         [MODEL_PROCESSING_PREFERENCES_KEY]: { main: 'fast', consciousness: 'economy' } } });
     const value = (id) => inside(page.container.querySelector(`[data-setting-row="${id}"]`), '[data-row-value]')?.textContent;
-    assert.equal(value('models:safety'), 'gpt-main · account studio-01 · Fast · as Main, via Light');
+    assert.equal(value('models:safety'), 'gpt-main · account studio-01 · Fast · 64K window · as Main, via Light');
+    assert.equal(value('models:light'), 'Main model · Fast · 64K window');
+    assert.equal(value('models:vision'), 'Main model · Fast · 64K window');
+    assert.equal(value('models:consciousness'), 'Main model · Flex · 64K window');
+    // Ultrafast stays on Main and Safety only, never cascading to empty Light/Vision/Consciousness.
+    const ultra = await open(t, 'models', { values: { OUROBOROS_MODEL_LIGHT: '',
+        [MODEL_CONTEXT_KEY]: { main: 64000 },
+        [MODEL_PROCESSING_PREFERENCES_KEY]: { main: 'ultrafast' } } });
+    const uval = (id) => inside(ultra.container.querySelector(`[data-setting-row="${id}"]`), '[data-row-value]')?.textContent;
+    assert.equal(uval('models:safety'), 'gpt-main · account studio-01 · Ultrafast · 64K window · as Main, via Light');
+    assert.equal(uval('models:light'), 'Main model · 64K window');
+    assert.equal(uval('models:consciousness'), 'Main model · 64K window');
     // Light's own model ends the chain: Light's options, and none of Main's.
     const light = await open(t, 'models', { values: { [MODEL_PROCESSING_PREFERENCES_KEY]: { main: 'fast' } } });
     const lightValue = inside(light.container.querySelector('[data-setting-row="models:safety"]'), '[data-row-value]')?.textContent;
-    assert.equal(lightValue, 'gpt-light · as Light');
+    assert.equal(lightValue, 'gpt-light · 64K window · as Light');
+    // Local Light under a cloud Main breaks the follow chain: Safety must NOT inherit Main's cloud window or tier.
+    const localLight = await open(t, 'models', { values: { OUROBOROS_MODEL_LIGHT: '', USE_LOCAL_LIGHT: true,
+        USE_LOCAL_MAIN: false, [MODEL_PROCESSING_PREFERENCES_KEY]: { main: 'fast' },
+        [MODEL_CONTEXT_KEY]: { main: 1000000 } } });
+    const llVal = inside(localLight.container.querySelector('[data-setting-row="models:safety"]'), '[data-row-value]')?.textContent;
+    assert.doesNotMatch(llVal, /1M window|Fast|studio-01/);
 });
 
 /* Two windows on Main's page (or another role's, `path`): this one typed a new model; the other saved something meanwhile. */

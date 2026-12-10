@@ -12,6 +12,7 @@ import shutil
 import subprocess  # noqa: F401
 import tempfile  # noqa: F401
 import threading  # noqa: F401
+import time
 from contextlib import contextmanager, nullcontext
 from hashlib import sha256
 from typing import Any, BinaryIO, Dict, Iterable, List, Optional, Sequence, Tuple  # noqa: F401
@@ -35,13 +36,14 @@ from ouroboros.headless_status import (  # noqa: F401
 )
 from ouroboros.workspace_patch_capture import (  # noqa: F401
     SCRATCH_MANIFEST_NAME, _GIT_UNBORN_HEAD, _acting_constraint_from_task, _append_git_output, _empty_patch_manifest,
-    _git_bytes, _git_empty_tree_oid, _git_path_list, _git_stdout, _head_reflog_exists, _looks_like_git_oid,
+    _git_bytes, _git_empty_tree_oid, _git_path_list, _git_stdout, _looks_like_git_oid,
     _preflight_head_from_task, _preflight_head_present, _untracked_blob_exclude_reason, _workspace_patch_base,
     _write_patch_separator, build_workspace_patch, pem_private_key_reason, untracked_capture_veto_reason,
     write_workspace_patch_artifacts,
 )
 
 log = logging.getLogger(__name__)
+_ADOPT_PER_PASS_LIMIT = 50  # unadopted child results one prune pass adopts before holding the rest (30 s deadline too)
 
 
 class _RefPublicationChanged(Exception):
@@ -281,24 +283,7 @@ def _prune_drives(base: pathlib.Path, parent: pathlib.Path, *, drive_of: Any, no
                   retention_days: Optional[int], now: Optional[float], live: Any, guard: Any, stop: Any,
                   budget: Optional[int], after: str, extra_checks: Any, rested: Any = None,
                   only: Optional[Any] = None, progress: Any = None, rest: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-    """The prune both layouts share: cheap per-name facts select possible work;
-    fresh strict canonical status/date and existing checks still decide eligibility.
-    Settlement through ``task_custody.settle_child_drive`` runs in name order after ``after`` (wrapping), at
-    most ``budget`` attempts per call; ``cursor`` is the last attempted drive, ``deferred`` the unreached rest
-    (no verdict is read and no row decoded for it). ``rested`` is the caller's durable verdicts
-    (``task_custody.rested_verdict``), updated in place, or a callable that loads them: a pass that walks reads
-    them, one that looks at named drives only when one of them reaches a verdict (a running or young drive
-    never does), one at rest never. ``rest`` is the layout's durable rest, updated in place: the inputs
-    (``task_custody.layout_basis``) and the earliest retention instant of a drive it left young; while both
-    hold, the pass lists nothing (``rested`` in the report). When only inputs with an addressed reading moved
-    (``_moved_inputs``: the terminal-write counter, rows written terminal somewhere; the published arrivals,
-    with or without the directory's mtime they moved), the pass looks only at the drives whose own rows
-    those were (``_changed_drives``) and at the drives published (``task_custody.arrived_drives``; the
-    report's ``arrivals``, which the caller forgets in the transaction recording the pass): a completion
-    elsewhere or a new drive leaves the rest standing under the moved inputs, still without a listing. A
-    whole pass that attempted nothing and read no row busy (``store_busy``) records the rest; any other clears it.
-    ``only`` restricts the pass to those task ids (the free action's previewed folders; every other drive is
-    untouched, no rest is kept); ``progress`` is called with the report after each settlement attempt."""
+    """Shared drive prune: cheap per-name facts select candidates, strict canonical rows and custody decide."""
     from ouroboros.retention import age_cutoff
     from ouroboros.store import StoreBusy, StoreError
     from ouroboros.task_custody import (arrived_drives, forget_departed, layout_basis, record_rest, rested_verdict,
@@ -307,6 +292,7 @@ def _prune_drives(base: pathlib.Path, parent: pathlib.Path, *, drive_of: Any, no
 
     days = _resolve_retention_days(retention_days)
     cutoff = age_cutoff(days, now)
+    adopt_budget: Dict[str, Any] = {"attempts": 0, "limit": _ADOPT_PER_PASS_LIMIT, "deadline": time.monotonic() + 30.0}
     report: Dict[str, Any] = {"retention_days": days, "scanned": 0, "pruned": [], "skipped": [], "errors": [],
                               "deferred": [], "cursor": after, "rested": False, "arrivals": []}
     if not base.is_dir():
@@ -383,7 +369,7 @@ def _prune_drives(base: pathlib.Path, parent: pathlib.Path, *, drive_of: Any, no
             attempts += 1
             report["cursor"] = task_id
             if (outcome := settle_child_drive(parent, task_id, drive_of(task_dir), live=live, guard=guard, stop=stop,
-                                              report=report, owed=owed))["status"] == "removed":
+                                              report=report, owed=owed, adopt_budget=adopt_budget))["status"] == "removed":
                 report["pruned"].append({"task_id": task_id, "path": str(task_dir)})
             record_rest(verdicts(), base.name, parent, task_id, task_dir, drive_of(task_dir), outcome)
             if progress is not None:
@@ -530,35 +516,53 @@ def remove_subagent_task_drive(parent_drive_root: pathlib.Path, task_id: str, *,
 PUBLICATION_LOCK_SEC = 30.0
 
 
+def adopt_child_drive(
+    parent_drive_root: pathlib.Path, child_drive: pathlib.Path, task_id: str, *,
+    task: Optional[Dict[str, Any]] = None, stop: Any = None, timeout_sec: Optional[float] = None,
+) -> Optional[Dict[str, Any]]:
+    """Copy a child-drive task result back to ``parent_drive_root`` under the task's custody lock."""
+    from ouroboros.observability import child_ref_promotion_scope
+    from ouroboros.task_custody import CustodyBusy, publication_fence, task_custody_lock
+
+    with child_ref_promotion_scope(), publication_fence(stop):
+        if stop is not None and stop():
+            raise CustodyBusy(f"adoption of {task_id} stopped")
+        canonical_existing = load_task_result(parent_drive_root, task_id) or {}
+        if cancellation_blocks_child_result(canonical_existing):
+            return canonical_existing
+        wait = PUBLICATION_LOCK_SEC if timeout_sec is None else max(0.05, min(PUBLICATION_LOCK_SEC, float(timeout_sec)))
+        with task_custody_lock(parent_drive_root, task_id, timeout_sec=wait) as locked:
+            if not locked:
+                raise CustodyBusy(f"custody lock of {task_id} is held by another publisher")
+            if stop is not None and stop():
+                raise CustodyBusy(f"adoption of {task_id} stopped")
+            canonical_existing = load_task_result(parent_drive_root, task_id) or {}
+            if cancellation_blocks_child_result(canonical_existing):
+                return canonical_existing  # cancelled while this publisher waited: the child's authority is declined
+            effective_task = task if task is not None else {**(load_task_result(child_drive, task_id) or {}), **canonical_existing, "id": task_id}
+            return _copy_child_task_result_locked(parent_drive_root, effective_task, task_id, canonical_existing, child_drive, stop=stop)
+
+
 def copy_child_task_result(parent_drive_root: pathlib.Path, task: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     """Copy a child-drive task result back to the parent data root under the task's custody lock
     (``task_custody.task_custody_lock``) from the child read to the row write, so a settlement never moves
     the drive under a copy in flight; a settled (gone) drive publishes nothing; a busy lock is ``CustodyBusy``."""
-    from ouroboros.observability import child_ref_promotion_scope
-    from ouroboros.task_custody import CustodyBusy, task_custody_lock
-
-    with child_ref_promotion_scope():
-        task_id = str(task.get("id") or "")
-        if not task_id:
-            return None
-        canonical_existing = load_task_result(parent_drive_root, task_id) or {}
-        # Cancellation is authoritative before any child-root read or artifact copy.
-        if cancellation_blocks_child_result(canonical_existing):
-            return canonical_existing
-        child_drive = _child_drive_from_task(task)
-        if child_drive is None:
-            return None
-        with task_custody_lock(parent_drive_root, task_id, timeout_sec=PUBLICATION_LOCK_SEC) as locked:
-            if not locked:
-                raise CustodyBusy(f"custody lock of {task_id} is held by another publisher")
-            canonical_existing = load_task_result(parent_drive_root, task_id) or {}
-            if cancellation_blocks_child_result(canonical_existing):
-                return canonical_existing  # cancelled while this publisher waited: the child's authority is declined
-            return _copy_child_task_result_locked(parent_drive_root, task, task_id, canonical_existing, child_drive)
+    task_id = str(task.get("id") or "")
+    if not task_id:
+        return None
+    canonical_existing = load_task_result(parent_drive_root, task_id) or {}
+    # Cancellation is authoritative before any child-root read or artifact copy.
+    if cancellation_blocks_child_result(canonical_existing):
+        return canonical_existing
+    child_drive = _child_drive_from_task(task)
+    return None if child_drive is None else adopt_child_drive(parent_drive_root, child_drive, task_id, task=task)
 
 
 def _copy_child_task_result_locked(parent_drive_root: pathlib.Path, task: Dict[str, Any], task_id: str,
-                                   canonical_existing: Dict[str, Any], child_drive: pathlib.Path) -> Optional[Dict[str, Any]]:
+                                   canonical_existing: Dict[str, Any], child_drive: pathlib.Path, *, stop: Any = None) -> Optional[Dict[str, Any]]:
+    from ouroboros.task_custody import CustodyBusy
+    if stop is not None and stop():
+        raise CustodyBusy(f"adoption of {task_id} stopped")
     child_result = load_task_result(child_drive, task_id)
     if not isinstance(child_result, dict):
         return None
@@ -591,17 +595,13 @@ def _copy_child_task_result_locked(parent_drive_root: pathlib.Path, task: Dict[s
             if (native_capture_owner(parent_drive_root, task_id, _workspace_root_from_task(canonical_existing))
                     and any(row.get("kind") == "workspace_patch_manifest" for row in canonical_existing.get("artifacts", []))):
                 incoming = _capture_history(incoming)
-            child_result["artifacts"] = _merge_artifacts(
-                list(canonical_existing.get("artifacts") or []), incoming)
-            child_result.update({key: canonical_existing[key] for key in _ARTIFACT_LIFECYCLE_FIELDS
-                            if key in canonical_existing})
+            child_result["artifacts"] = _merge_artifacts(list(canonical_existing.get("artifacts") or []), incoming)
+            child_result.update({key: canonical_existing[key] for key in _ARTIFACT_LIFECYCLE_FIELDS if key in canonical_existing})
         else:
             child_result["artifact_status"] = ARTIFACT_STATUS_FINALIZING
         child_result["child_status"] = child_status
 
-    return _retry_child_task_refs_locked(parent_drive_root, child_drive, task_id,
-                                         replica={**child_result, "task_id": task_id, "status": child_status},
-                                         late_source=late_source)
+    return _retry_child_task_refs_locked(parent_drive_root, child_drive, task_id, replica={**child_result, "task_id": task_id, "status": child_status}, stop=stop, late_source=late_source)
 
 
 def _ended(row: Any) -> bool:
@@ -626,13 +626,14 @@ class LateResultRetentionFailed(Exception):
 
 
 def retry_child_task_refs(parent: pathlib.Path, child: pathlib.Path, task_id: str,
-                          *, replica: Optional[Dict[str, Any]] = None, stop: Any = None) -> Dict[str, Any]:
+                          *, replica: Optional[Dict[str, Any]] = None, stop: Any = None, timeout_sec: Optional[float] = None) -> Dict[str, Any]:
     """One optimistic publisher for pending CURRENT refs and prepared copyback, under the task's custody
     lock (``CustodyBusy`` when held). ``stop()`` fences every file it promotes (``publication_fence``) and is
     re-asked at the commit: a closed generation starts no further write and returns CURRENT."""
     from ouroboros.task_custody import CustodyBusy, publication_fence, task_custody_lock
 
-    with task_custody_lock(parent, task_id, timeout_sec=PUBLICATION_LOCK_SEC) as locked, publication_fence(stop):
+    wait = PUBLICATION_LOCK_SEC if timeout_sec is None else max(0.05, min(PUBLICATION_LOCK_SEC, float(timeout_sec)))
+    with task_custody_lock(parent, task_id, timeout_sec=wait) as locked, publication_fence(stop):
         if not locked:
             raise CustodyBusy(f"custody lock of {task_id} is held by another publisher")
         return _retry_child_task_refs_locked(parent, child, task_id, replica=replica, stop=stop)
@@ -857,12 +858,11 @@ def _copy_child_artifacts_to_parent(
     child_drive: pathlib.Path, artifacts: List[Dict[str, Any]],
     *, promotion: Dict[str, Any] | None = None,
 ) -> List[Dict[str, Any]]:
-    """Copy back at child-store relpaths (nested rows gain ``relpath``). Immutable
-    bytes stay exact; differing mutable copies are versioned first. A failure
-    keeps the original row and a pending reference."""
-    from ouroboros.artifacts import (
-        ArtifactIdentityError, _archive_previous_artifact_version, copy_artifact_file, stream_artifact_file,
-    )
+    """Copy back at child-store relpaths (nested rows gain ``relpath``). Immutable bytes stay exact; differing mutable
+    copies are versioned first; nothing at a helper's returned name or a name taken beside a file is written over
+    (``returned_file_home``, ``free_beside``). A failure keeps the row and a pending reference to the child's file."""
+    from ouroboros import artifacts as files
+    from ouroboros.delegate_folder_results import free_beside, returned_file_home
     from ouroboros.outcome_receipt_store import is_verification_receipts_path
     from ouroboros.payload_release_state import read_release_state, released_publication_row
 
@@ -877,8 +877,7 @@ def _copy_child_artifacts_to_parent(
         if not raw_path:
             rebased.append(item)
             continue
-        src = pathlib.Path(raw_path)
-        source = src = (src if src.is_absolute() else child_drive / raw_path).resolve(strict=False)
+        source = src = (child_drive / raw_path).resolve(strict=False)  # an absolute path stands as it is
         if is_verification_receipts_path(child_drive, task_id, src):
             # Receipt union has its own locked writer; never replace its rows.
             continue
@@ -887,25 +886,28 @@ def _copy_child_artifacts_to_parent(
                 parent_dir / (src.relative_to(child_base) if src.is_relative_to(child_base) else src.name))
         canonical_candidate = dest
         try:
+            if dest != src and (home := returned_file_home(parent_dir, dest, src, item, releases)):
+                dest, src = home  # src is dest where that name holds these very bytes: nothing to copy
+                item["name"] = dest.name
             if settled := released_publication_row(releases, src, dest, item):
                 rebased.append(settled)  # keep the canonical name/identity its accepted result already carries
                 continue
             if dest != src and expected is not None and dest.exists() and dest.resolve(strict=False) != src:
                 try:
-                    stream_artifact_file(dest, expected=item)
+                    files.stream_artifact_file(dest, expected=item)
                     src = dest  # Exact canonical bytes already survive this copy-back.
-                except OSError:
-                    dest = dest.with_name(f"{src.stem}_{sha256(str(src).encode('utf-8')).hexdigest()[:8]}{src.suffix}")
+                except OSError:  # beside it, never over another file there
+                    dest, src = free_beside(dest.with_name(f"{src.stem}_{sha256(str(src).encode('utf-8')).hexdigest()[:8]}{src.suffix}"), src, item)
             if (final_rel := releases.address(dest.resolve(strict=False).relative_to(parent_base).as_posix())) in releases.pending or final_rel in releases.released:
                 raise OSError("payload_release_pending" if final_rel in releases.pending else "released_path_conflict")
             if expected is None and dest != src and dest.is_file() and not dest.is_symlink():
-                _archive_previous_artifact_version(pathlib.Path(parent_drive_root), task_id, dest, src)
-            measured = copy_artifact_file(src, dest, expected=expected)
+                files._archive_previous_artifact_version(pathlib.Path(parent_drive_root), task_id, dest, src)
+            measured = files.copy_artifact_file(src, dest, expected=expected, exclusive=dest != canonical_candidate)
         except OSError as exc:
             item.update(copy_status="failed", copy_error=f"{type(exc).__name__}: {exc}")
             if promotion is not None:
-                pending = {"path": str(src), "kind": "task_artifact", "reason": item["copy_error"]}
-                if expected is not None and isinstance(exc, ArtifactIdentityError):
+                pending = {"path": str(source), "kind": "task_artifact", "reason": item["copy_error"]}
+                if expected is not None and isinstance(exc, files.ArtifactIdentityError):
                     pending.update(failure_kind="immutable_identity_mismatch", source_path=str(source),
                                    destination_path=str(dest), canonical_path=str(canonical_candidate),
                                    sha256=item.get("sha256"), size=item.get("size"),
@@ -916,8 +918,7 @@ def _copy_child_artifacts_to_parent(
         item.pop("copy_status", None)
         item.pop("copy_error", None)
         item.update(path=str(dest), name=str(item.get("name") or dest.name), **measured)
-        relpath = dest.resolve(strict=False).relative_to(parent_base).as_posix() \
-            if dest.resolve(strict=False).is_relative_to(parent_base) else ""
+        relpath = dest.resolve(strict=False).relative_to(parent_base).as_posix()
         item.update({"relpath": relpath} if "/" in relpath else {})
         rebased.append(item)
     return rebased

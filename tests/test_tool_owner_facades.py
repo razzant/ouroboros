@@ -98,6 +98,8 @@ def test_tool_descriptor_owner_facades_preserve_identity():
         ("_review_advisory", "factory:list"),
         ("_review_iteration_count", 0),
         ("_review_history", "factory:list"),
+        # Appended after every positional field (#4951): the work's serving options per exact route.
+        ("work_route_options", None),
     )
     assert {
         name: str(inspect.signature(getattr(tool_context.ToolContext, name)))

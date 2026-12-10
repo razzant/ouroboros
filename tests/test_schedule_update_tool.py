@@ -244,18 +244,52 @@ def test_a_naive_run_at_beside_a_timezone_is_refused_as_on_creation(registry):
     assert _stored(registry)["trigger"] == {"type": "once", "run_at": "2099-01-01T09:00:00+00:00"}
 
 
-def test_lifecycle_receipts_describe_the_row_as_stored(registry):
+@pytest.mark.parametrize("same_run", [True, False], ids=["observed", "stale-cache"])
+def test_lifecycle_receipts_describe_the_row_as_stored(registry, monkeypatch, same_run):
     from supervisor import queue_schedules as store
 
     root = registry._ctx.drive_root
     data = queue.load_schedule_store(root)
     data["tasks"][0].update(last_task_id="t1", last_outcome={
-        "task_id": "t1", "state": "completed", "quiet": False, "notice": False, "ended_at": None, "line": "Sent"})
+        "task_id": "t1" if same_run else "t0", "state": "completed", "quiet": False, "notice": False,
+        "ended_at": None, "report_only": False, "line": "The full run summary belongs in get."})
     store._write_scheduled_tasks(data, root)
-    result = _call(registry, "delete", reason="No longer needed")
+    mutate = queue.mutate_scheduled_task
+    load = queue.load_schedule_store
+    returned = False
+
+    def observe_mutation(*args, **kw):
+        nonlocal returned
+        outcome = mutate(*args, **kw)
+        returned = True
+        return outcome
+
+    def read_before_return(*args, **kw):
+        assert not returned, "a receipt must not reread the table after the mutation"
+        return load(*args, **kw)
+
+    with monkeypatch.context() as observation:
+        observation.setattr(queue, "mutate_scheduled_task", observe_mutation)
+        observation.setattr(queue, "load_schedule_store", read_before_return)
+        result = _call(registry, "delete", reason="No longer needed")
+    assert returned
     assert result.status == "ok", result.text
     row = json.loads(result.text)["schedule"]
-    # The audit row lacks these facts; the receipt reads the row as stored after the change.
-    assert row["outcome"]["state"] == "completed" and row["kind"] == "task"
+    assert row["kind"] == "task"
     assert row["destination"] == {"chat_id": 42, "project_id": "reports"}
-    assert row["withdrawal"]["work_in_flight"] is False and row["status"] == "delete_pending"
+    assert "task" not in row and "objective_preview" not in row
+    assert row["status"] == "delete_pending"
+    full = json.loads(_call(registry, "get").text)["schedule"]
+    assert full["task"]["context"] == "Keep these facts"
+    if same_run:
+        assert row["outcome"] == {"task_id": "t1", "state": "completed", "quiet": False,
+                                  "notice": False, "ended_at": None}
+        assert full["outcome"]["line"] == "The full run summary belongs in get."
+        assert row["withdrawal"]["work_in_flight"] is False
+    else:
+        assert "outcome" not in row and row["withdrawal"]["work_in_flight"] is None
+        assert full["outcome"] == {"state": "pending_observation", "task_id": "t1"}
+    audit = [json.loads(line) for line in (root / "logs/events.jsonl").read_text(encoding="utf-8").splitlines()]
+    [after] = [event["after"] for event in audit if event.get("operation_id") == json.loads(result.text)["operation_id"]
+               and event.get("phase") == "outcome"]
+    assert not {"last_outcome", "task", "kind", "destination"} & after.keys()

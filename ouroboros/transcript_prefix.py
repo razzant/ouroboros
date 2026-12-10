@@ -412,14 +412,15 @@ def _system_block_digests(message: Mapping[str, Any]) -> List[str]:
     return [_short(_sha(_content_identity([block]))) for block in (content if isinstance(content, list) else [content])]
 
 
-def _system_block_name(message: Mapping[str, Any], index: int) -> str:
+def _system_block_name(message: Mapping[str, Any], index: int, view: Any) -> str:
     """The changed block by the name the round facts already use for it (``context_view_facts.block_label``)."""
     content = message.get("content")
     blocks = content if isinstance(content, list) else [content]
     if not 0 <= index < len(blocks):
         return "removed block"
-    from ouroboros.context_view_facts import block_label
-    return block_label(message, index, blocks[index], None)
+    from ouroboros.context_view_facts import block_label, system_block_origins
+    origins = system_block_origins(message, getattr(view, "context_fit_plan", None), getattr(view, "active_context_mode", ""))
+    return block_label(origins, index)
 
 
 def route_key(model: Any, use_local: Any) -> str:
@@ -452,7 +453,11 @@ def note_prefix_answer(usage: Any, response_usage: Any, model: Any, use_local: A
         return
     import time
 
-    usage[ANSWER_KEY] = {"n": _answer(usage)[0] + 1, "route": route_key(model, use_local), "at": round(time.time(), 1)}
+    served_by = str(response_usage.get("response_provider") or "").strip()
+    usage[ANSWER_KEY] = {
+        "n": _answer(usage)[0] + 1, "route": route_key(model, use_local), "at": round(time.time(), 1),
+        **({"served_by": served_by} if served_by else {}),
+    }
 
 
 def _answer(usage: Any) -> tuple:
@@ -466,7 +471,13 @@ def _answer(usage: Any) -> tuple:
         return 0, "", None
 
 
-def _promote(slot: Any, route: str, record: Mapping[str, Any], at: Any, carried: Optional[int] = None) -> None:
+def _answer_served_by(usage: Any) -> str:
+    held = usage.get(ANSWER_KEY) if isinstance(usage, Mapping) else None
+    return str(held.get("served_by") or "").strip() if isinstance(held, Mapping) else ""
+
+
+def _promote(slot: Any, route: str, record: Mapping[str, Any], at: Any, carried: Optional[int] = None,
+             served_by: str = "") -> None:
     """``record`` becomes ``route``'s base; four full bases are kept, an older route keeps its name alone. The seams
     the answered request carried are consumed: all of them, or the first ``carried`` (a deferred promotion keeps the
     seams named after the candidate's measurement for the next request)."""
@@ -474,7 +485,7 @@ def _promote(slot: Any, route: str, record: Mapping[str, Any], at: Any, carried:
     routes = {key: value for key, value in (kept if isinstance(kept, Mapping) else {}).items() if key != route}
     routes[route] = {"tools": record.get("tools"), "blocks": list(record.get("blocks") or ()),
                      "messages": list(record.get("messages") or ()), "at": at, "sent_at": record.get("at"),
-                     "sender": record.get("sender")}
+                     "sender": record.get("sender"), **({"served_by": served_by} if served_by else {})}
     for stale in [name for name, held in routes.items() if "messages" in held][:-_ROUTES_KEPT]:
         routes[stale] = {"dropped": True}  # its name stays: a later request on it has no base, and says so
     setattr(slot, ROUTE_SENDS_ATTR, routes)
@@ -495,7 +506,8 @@ def _settle_pending(slot: Any, usage: Any) -> None:
         return
     setattr(slot, PENDING_ROUTE_ATTR, None)
     if route == pending.get("route"):
-        _promote(slot, route, pending, at if at is not None else pending.get("at"), int(pending.get("seams") or 0))
+        _promote(slot, route, pending, at if at is not None else pending.get("at"),
+                 int(pending.get("seams") or 0), served_by=_answer_served_by(usage))
 
 
 def _remember_route_send(slot: Any, messages: Sequence[Mapping[str, Any]], digests: List[str], tools_identity: str,
@@ -511,12 +523,15 @@ def _remember_route_send(slot: Any, messages: Sequence[Mapping[str, Any]], diges
         setattr(slot, ORIGINS_ATTR, [])  # a helper's answer on this slot: the candidate that waited was not answered
         return
     count, _route, at = _answer(usage)
+    answered_now = count > int(pending.get("seen") or 0)
     _promote(slot, str(pending["route"]), {**record, **{key: pending.get(key) for key in ("at", "lease", "sender")}},
-             at if count > int(pending.get("seen") or 0) and at is not None else pending.get("at"))
+             at if answered_now and at is not None else pending.get("at"),
+             served_by=_answer_served_by(usage) if answered_now else "")
 
 
 def attempt_prefix_fact(slot: Any, messages: Sequence[Mapping[str, Any]], tools: Any, route: str,
-                        now: Optional[float] = None, usage: Any = None, use_local: Optional[bool] = None) -> dict:
+                        now: Optional[float] = None, usage: Any = None, use_local: Optional[bool] = None,
+                        *, view: Any = None) -> dict:
     """What the candidate does to its route's cached start, read from the host's own answered sends on that route.
 
     ``departs`` names the first place it differs from the last answered request on the same route, in the wire
@@ -559,7 +574,7 @@ def attempt_prefix_fact(slot: Any, messages: Sequence[Mapping[str, Any]], tools:
         old = base.get("blocks") or []
         index = next((i for i, (a, b) in enumerate(zip(old, record["blocks"])) if a != b), min(len(old), len(record["blocks"])))
         fact.update(departs="system", index=index, of=len(record["blocks"]),
-                    block=_system_block_name(messages[0], index) if record["blocks"] else "removed block")
+                    block=_system_block_name(messages[0], index, view) if record["blocks"] else "removed block")
     else:
         old, new = base.get("messages") or [], record["messages"]
         index = next((i for i, (a, b) in enumerate(zip(old, new)) if a != b), None)
@@ -579,6 +594,8 @@ def attempt_prefix_fact(slot: Any, messages: Sequence[Mapping[str, Any]], tools:
         fact["from_route"] = str(last)
     if isinstance(base, Mapping) and isinstance(base.get("at"), (int, float)):
         fact["base_at"] = round(float(base["at"]), 1)
+    if isinstance(base, Mapping) and str(base.get("served_by") or "").strip():
+        fact["base_served_by"] = str(base["served_by"]).strip()
     # The answered request starts with this candidate (the send may add its own later rows, as its clock line);
     # ``seen`` tells a later answer from those before its measurement, ``seams`` how many seams it carries.
     setattr(slot, PENDING_ROUTE_ATTR, {"route": route, "at": now, "seen": _answer(usage)[0], "lease": lease,
@@ -590,12 +607,14 @@ def attempt_prefix_fact(slot: Any, messages: Sequence[Mapping[str, Any]], tools:
 _CACHE_LIFETIME_SEC = {"5m": 300.0, "1h": 3600.0}  # the provider's two published cache lifetimes (a tariff fact)
 
 
-def prefix_class(fact: Any, ttl: Any = "", dispatched_at: Any = None) -> tuple[str, str]:
+def prefix_class(fact: Any, ttl: Any = "", dispatched_at: Any = None, *,
+                 served_by: Any = None) -> tuple[str, str]:
     """What a request did to its route's cached start, named for a reader from the stored fact: ``(class, detail)``.
 
-    The order is the provider's own: a model keeps its own cache, then tools, system blocks, messages, and last the
-    entry's lifetime. ``paused`` is arithmetic over recorded facts: from the answer of this route's previous
-    request (``base_at``) to this attempt's own dispatch (``dispatched_at``, the row's) more than the lifetime
+    The order is the provider's own: a model keeps its own cache, then upstream serving host (another
+    upstream is another physical cache), then tools, system blocks, messages, and last the entry's lifetime.
+    ``paused`` is arithmetic over recorded facts: from the answer of this route's previous request
+    (``base_at``) to this attempt's own dispatch (``dispatched_at``, the row's) more than the lifetime
     ``ttl`` names, so that request's start was longer ago still; it says nothing of the provider's state, and
     without a named lifetime or a dispatch time it is never derived. A row without a comparison (written before
     the record, or sent outside Main's own loop) is ``not_recorded``."""
@@ -606,6 +625,10 @@ def prefix_class(fact: Any, ttl: Any = "", dispatched_at: Any = None) -> tuple[s
         return "first_request", ""
     if departs == "route":
         return "entered_model", str(fact.get("from_route") or "")
+    prev_upstream = str(fact.get("base_served_by") or "").strip()
+    cur_upstream = str(served_by or "").strip()
+    if prev_upstream and cur_upstream and prev_upstream != cur_upstream:
+        return "moved_upstream", f"{prev_upstream} -> {cur_upstream}"
     if departs == "tools":
         return "tools_changed", origins
     if departs == "system":
@@ -631,7 +654,7 @@ def remember_attempt_prefix(ctx: Any, messages: Any = None) -> None:
         route = route_key(getattr(ctx, "active_model", ""), local)
         usage[ATTEMPT_PREFIX_KEY] = attempt_prefix_fact(slot, ctx.messages if messages is None else messages,
                                                         getattr(ctx, "tool_schemas", None), route, usage=usage,
-                                                        use_local=local)
+                                                        use_local=local, view=ctx)
     except Exception:  # a record of the send, never a condition of it
         usage.pop(ATTEMPT_PREFIX_KEY, None)
         log.debug("attempt prefix fact unavailable", exc_info=True)
@@ -690,6 +713,7 @@ def retire_unbound_reasoning(slot: Any, messages: List[Dict[str, Any]], tools: A
     Cold continuations already carry messages and schemas in their context
     observation. Without either baseline nothing vouches for the signatures.
     Repeated preparation is idempotent and never advances the recorded baseline.
+    Nothing is reported here: only its record (``count_reasoning_retirement``).
     """
     found = departure(slot, messages, tools)
     if found is None:
@@ -699,12 +723,7 @@ def retire_unbound_reasoning(slot: Any, messages: List[Dict[str, Any]], tools: A
 
     counts = [retire_prefix_bound_reasoning(message) for message in messages[index:]]
     blocks, turns = sum(counts), sum(bool(count) for count in counts)
-    if not blocks:
-        return None
-    fact = {"index": index, "cause": cause, "turns": turns, "blocks": blocks}
-    log.warning("Earlier reasoning not replayed: conversation changed at message %s (%s); %s turns, %s blocks retired",
-                index, cause, turns, blocks)
-    return fact
+    return {"index": index, "cause": cause, "turns": turns, "blocks": blocks} if blocks else None
 
 
 def _break_identity(fact: Mapping[str, Any]) -> tuple:
@@ -761,7 +780,8 @@ def _previous_call_money(previous: Mapping[str, Any]) -> str:
 
 def previous_cache_fact(usage: Mapping[str, Any]) -> str:
     """The previous request's cache share as its provider reported it, the cache TTL its send stamped, its own
-    money, and a change of sent history before it."""
+    money, the effort it was asked and sent at when they differ, and a change of sent history before it."""
+    from ouroboros.effort_evidence import asked_and_sent_effort_words
     from ouroboros.event_usage import event_token_counts
     from ouroboros.llm_attempt import cache_ttl_seconds
 
@@ -775,12 +795,13 @@ def previous_cache_fact(usage: Mapping[str, Any]) -> str:
     ttl = str(usage.get("_last_prompt_cache_ttl") or "").strip()
     stamped = f", cache TTL {ttl}" if cache_ttl_seconds(ttl) is not None else ""
     if previous:
-        account, moved = previous.get("served_account"), previous.get("previous_served_account")
-        served = (f", served by account {account}" + (f" (moved from {moved})" if moved and moved != account else "")
-                  if account else "")
+        kind = "account" if previous.get("served_account") else "upstream"  # an engine's account, else an API upstream
+        name, moved = previous.get(f"served_{kind}"), previous.get(f"previous_served_{kind}")
+        served = f", served by {kind} {name}" + (f" (moved from {moved})" if moved and moved != name else "") if name else ""
         cache += f" [round {previous['round']}, {previous.get('provider') or 'provider unknown'}, {previous.get('model') or 'model unknown'}{served}{stamped}]"
         cache += f"; write {int(written):,} tokens" if written is not None else "; write unknown"
-        cache += _previous_call_money(previous) + history_change_text(usage.get("_recent_prefix_breaks"), previous["round"])
+        cache += _previous_call_money(previous) + asked_and_sent_effort_words(previous)
+        cache += history_change_text(usage.get("_recent_prefix_breaks"), previous["round"])
     elif stamped:
         cache += f"; last recorded request cache TTL {ttl}"
     return cache
@@ -813,15 +834,21 @@ _TALLY_KEY, _PENDING_KEY = "_rewrite_tally", "_rewrite_pending"
 
 
 def served_account_fields(usage: Mapping[str, Any], earlier: Mapping[str, Any], provider: str, model: str) -> dict:
-    """The account the engine reports serving an answered call and, on the same route, the one before it.
+    """The account or upstream provider reported serving an answered call and, on the same route, the one before it.
 
-    A move between them is a named local fact of the round facts (C2 S5); without an engine
-    report nothing is recorded, and the requested account stays ``call_account``'s."""
-    served = ((usage.get("claudexor") or {}).get("route") or {}).get("credentialProfileId")
-    if not served:
-        return {}
+    Keeps subscription accounts (Claudexor ``credentialProfileId``) distinct from API upstreams
+    (OpenRouter ``response_provider``). Quiet when neither is reported."""
     same = (earlier.get("provider"), earlier.get("model")) == (provider, model)
-    return {"served_account": str(served), "previous_served_account": earlier.get("served_account") if same else None}
+    out: Dict[str, Any] = {}
+    served_account = ((usage.get("claudexor") or {}).get("route") or {}).get("credentialProfileId")
+    if served_account:
+        out["served_account"] = str(served_account)
+        out["previous_served_account"] = earlier.get("served_account") if same else None
+    served_upstream = str(usage.get("response_provider") or "").strip()
+    if served_upstream:
+        out["served_upstream"] = served_upstream
+        out["previous_served_upstream"] = earlier.get("served_upstream") if same else None
+    return out
 
 
 def settle_rewrite_reread(usage: dict) -> None:
@@ -1026,41 +1053,49 @@ def reasoning_retirement_fact(usage: dict, round_idx: Any) -> str:
 
 def prepare_reasoning_for_send(slot: Any, messages: list, tools: Any, *, round_idx: Any,
                                usage: dict, context: Any = None) -> Optional[dict]:
-    """Retire and record one Logs checkpoint; only Main supplies a round context.
-
-    Reporting happens before dispatch, including on a later failed send. The
-    answered-send observer consumes the same break identity without emitting it twice.
-    A Main round context also supplies its callback for the one updating task row.
-    """
+    """Retire and record one Logs checkpoint; only Main supplies a round context. Reporting happens before dispatch,
+    including on a later failed send; a Max I asked back counts its own once it went (``loop_routes._went_max``), as
+    does a Low prepared in place of a sent Max, bound to its own dispatch (``loop_routes._FirstContactHint``)."""
     fact = retire_unbound_reasoning(slot, messages, tools)
-    if fact is None:
-        return None
-    from pathlib import Path
-    from ouroboros.loop_messages import _emit_checkpoint_event
+    if fact is not None:
+        count_reasoning_retirement(slot, fact, *reasoning_retirement(slot, fact, messages, round_idx=round_idx,
+                                                                     usage=usage), usage=usage, context=context)
+    return fact
 
-    for key, count in (("reasoning_retired", 1), ("reasoning_retired_turns", fact["turns"]),
-                       ("reasoning_retired_blocks", fact["blocks"])):
-        usage[key] = int(usage.get(key) or 0) + count
+
+def reasoning_retirement(slot: Any, fact: Mapping[str, Any], messages: list, *, round_idx: Any, usage: dict) -> tuple:
+    """``(the round's fact, its Logs checkpoint)`` for ``fact`` as the send's observer names it; nothing is recorded."""
     earlier = usage.get("_reasoning_retired_round") or {}
     previous, _ = _baseline(slot)
-    details = _break_details(fact["index"], fact["cause"], len(previous) if isinstance(previous, list) else 0,
-                             _stamps(slot))
+    sent = len(previous) if isinstance(previous, list) else None
+    details = _break_details(fact["index"], fact["cause"], sent or 0, _stamps(slot))
     current = {**fact, "round": round_idx, "sanctioned_by": details["sanctioned_by"]}
     if earlier.get("round") == round_idx:
         current.update(turns=earlier["turns"] + fact["turns"], blocks=earlier["blocks"] + fact["blocks"])
         if earlier["index"] < fact["index"]:
             current.update(index=earlier["index"], cause=earlier["cause"], sanctioned_by=earlier.get("sanctioned_by"))
+    return current, {"checkpoint_kind": CHECKPOINT_KIND, "round": round_idx, "index": fact["index"],
+                     "previous_messages": sent, "current_messages": len(messages), **details, "reasoning_retired": fact}
+
+
+def count_reasoning_retirement(slot: Any, fact: Mapping[str, Any], current: dict, checkpoint: dict, *, usage: dict,
+                               context: Any = None) -> None:
+    """Record and log a retirement whose request goes (``reasoning_retirement``) once: the answered-send observer
+    consumes the same break identity; a Main round context also supplies its callback for the one updating task row."""
+    from ouroboros.loop_messages import _emit_checkpoint_event
+    from ouroboros.preflight_receipts import canonical_data_root
+
+    log.warning("Earlier reasoning not replayed: conversation changed at message %s (%s); %s turns, %s blocks retired",
+                fact["index"], fact["cause"], fact["turns"], fact["blocks"])
+    for key, count in (("reasoning_retired", 1), ("reasoning_retired_turns", fact["turns"]),
+                       ("reasoning_retired_blocks", fact["blocks"])):
+        usage[key] = int(usage.get(key) or 0) + count
     usage["_reasoning_retired_round"] = current
-    checkpoint = {"checkpoint_kind": CHECKPOINT_KIND, "round": round_idx, "index": fact["index"],
-                  "previous_messages": len(previous) if isinstance(previous, list) else None,
-                  "current_messages": len(messages), **details, "reasoning_retired": fact}
     if slot is not None:
         slot._reasoning_retirement_break = _break_identity(checkpoint)
     main_context = context
     context = main_context if main_context is not None else slot
     task_id = str(getattr(context, "task_id", "") or "")
-    from ouroboros.preflight_receipts import canonical_data_root
-
     count_history_change(usage, checkpoint, drive_root=canonical_data_root(slot), task_id=task_id)
     progress = (getattr(main_context, "emit_progress", None) or getattr(slot, "_reasoning_retirement_progress", None)
                 if main_context is not None else None)
@@ -1076,7 +1111,6 @@ def prepare_reasoning_for_send(slot: Any, messages: list, tools: Any, *, round_i
     elif main_context is None or drive_logs is None:
         drive_logs = Path(slot.drive_root) / "logs" if getattr(slot, "drive_root", None) else None
     _emit_checkpoint_event(getattr(context, "event_queue", None), task_id, drive_logs, checkpoint)
-    return fact
 
 
 def retire_main_reasoning(ctx: Any, messages: Optional[list] = None) -> Optional[dict]:

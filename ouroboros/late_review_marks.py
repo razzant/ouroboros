@@ -38,13 +38,18 @@ beside the words: nothing is released, hidden or ranked by them.
 A result review its author finished before (``pending_review=finish``) whose late verdict is a PASS of exactly
 the delivered subject also resolves that task's missing-conclusion warning (``resolve_pending_result_review``).
 
-A publication that could not be placed (``failed``) and every duty only the end of its author's
-task can discharge stay owed as owner-held rows of the existing obligations table (``OWED_SET``,
-immutable facts): a record a running author may still read itself (``owe_late_review``), and a
-producer's own duty (``owe_after_end``: a change or commit wave its author left), which the
-producer turns into marks once the task's canonical terminal status is recorded. The off-loop
-maintenance pass replays those rows (``replay_owed_late_reviews``); a placed, unchanged or
-released mark discharges the row, so a replay can neither duplicate nor resurrect it. A plan
+A publication no mark holds (``KEPT_OWED``: a store that could not serve, a room not proven, memory
+not activated) and every duty only the end of its author's task can discharge stay owed as owner-held
+rows of the existing obligations table (``OWED_SET``, immutable facts): a record a running author may
+still read itself (``owe_late_review``), and a producer's own duty (``owe_after_end``: a change or
+commit wave its author left, or a paid wave its owner's death closed with an answer kept), which the producer turns
+into marks once the task's canonical terminal status is recorded (an owner-death duty: once its author can no
+longer collect it, ``_author_gone``). A paid wave review custody still holds that no row names and whose author can no
+longer collect it is that same producer duty, derived by the pass rather than written
+(``review_owner_custody.settle_uncollected_reviews``). The off-loop maintenance pass replays those
+rows (``replay_owed_late_reviews``); a placed, unchanged or released mark discharges the row, so a
+replay can neither duplicate nor resurrect it, and a mark id that names another kind of mark
+(``conflict``) discharges nothing. A plan
 reply needs no row of its own: its ask records which seats are still pending, so the maintenance child job
 collects ended tasks' pending seats at $0 (``_collect_ended_plan_asks``).
 """
@@ -70,7 +75,10 @@ SURFACE_NAMES = {"task_acceptance": "result review", "result": "result review", 
                  "skill": "skill review"}
 LINE_LIMIT = 800  # one line of the writer's words
 TEXT_LIMIT = 4000  # the whole mark: the view never degrades a mark, so the bound is set here
-OWED_SET = "late_review_marks"  # owner-held rows: id -> {record | left_review, after_end?}
+OWED_SET = "late_review_marks"  # owner-held rows: id -> {record, status? | left_review, after_end?}
+# A publication no mark holds yet stays owed as its frozen record, status beside it: a store that could not serve, an
+# owning room not proven (never guessed into another room) or memory not activated. A later replay places it.
+KEPT_OWED = frozenset({"failed", "not_activated", "memory_not_activated"})
 
 
 class LateReviewMark(NamedTuple):
@@ -334,11 +342,33 @@ def publish_late_review(drive_root: Any, record: Mapping[str, Any]) -> LateRevie
         outcome = _publish(pathlib.Path(drive_root), mark_id, facts)
     except Exception as exc:  # a store that cannot serve (StoreError, …): the publication stays owed
         outcome = LateReviewMark("failed", mark_id, "", f"{type(exc).__name__}: {exc}")
-    if outcome.status not in {"saved", "unchanged"}:
+    if outcome.status in KEPT_OWED:  # warned when its frozen row is written (or refused), not on unchanged passes
+        kept = _keep_owed(drive_root, mark_id, {"record": facts, "status": outcome.status})
+        if kept is None:
+            outcome = LateReviewMark("failed", mark_id, outcome.room_id, f"{outcome.detail}; its owed row was not kept")
+        if kept is not False:
+            log.warning("late review %s of task %s kept no mark in view: %s (%s)", facts["publication_id"],
+                        facts["task_id"], outcome.status, outcome.detail)
+    elif outcome.status not in {"saved", "unchanged"}:
         log.warning("late review %s of task %s kept no mark in view: %s (%s)", facts["publication_id"],
                     facts["task_id"], outcome.status, outcome.detail)
-    _owed(drive_root, mark_id, {"record": facts} if outcome.status == "failed" else None)
+    if outcome.status not in KEPT_OWED | {"conflict"}:  # a mark-id collision deletes nothing: the row keeps its facts
+        _owed(drive_root, mark_id, None)
     return outcome
+
+
+def _keep_owed(drive_root: Any, mark_id: str, row: Dict[str, Any]) -> Optional[bool]:
+    """Keep one publication owed as its frozen row: ``False`` when the very row is already there (nothing written),
+    ``True`` once written, ``None`` when the store refused."""
+    from ouroboros import store  # D15->D17 is lazy-only
+
+    try:
+        with store.open_store(drive_root, write=False) as txn:
+            if txn.get_row(OWED_SET, mark_id) == row:
+                return False
+    except Exception:
+        log.debug("owed late review %s unreadable before it is kept", mark_id, exc_info=True)
+    return True if _owed(drive_root, mark_id, row) else None
 
 
 # The objective keys ``outcomes._objective_axis`` derives from the review axis; any other key on the objective (its
@@ -428,12 +458,12 @@ def current_outcome(row: Mapping[str, Any], delivery: Optional[Mapping[str, Any]
     from ouroboros.outcomes import _merge_objective_warning
     from ouroboros.project_completion_facts import recorded_attempt
     from ouroboros.project_dialogue import outcome_phase  # D15->D17 is lazy-only
-    from ouroboros.task_finalization import quiet_finish
+    from ouroboros.task_finalization import quiet_finish, resource_refusal_cause
     from ouroboros.terminal_projection import provider_completion_fields
     from ouroboros.terminal_time import terminal_time_fact
 
     delivery = {key: value for key, value in (delivery or {}).items()
-                if key in ("state", "delivery_id", "chat_id", "preserved_path", "scope")}
+                if key in ("state", "delivery_id", "chat_id", "preserved_path", "scope", "registry")}
     if delivery.get("state") in ("exhausted", "unknown"):
         stored = dict(row.get("outcome_axes") or {}) if isinstance(row.get("outcome_axes"), dict) else {}
         objective = dict(stored.get("objective") or {}) if isinstance(stored.get("objective"), dict) else {}
@@ -450,6 +480,8 @@ def current_outcome(row: Mapping[str, Any], delivery: Optional[Mapping[str, Any]
     # source label beside an attempt that moved on, or a time no observer recorded, leaves it unknown.
     ended = terminal_time_fact(dict(row))
     return {**{key: row[key] for key in _CARD_FACTS if row.get(key) not in (None, "")},
+            **({"card_quota_refusal": True} if resource_refusal_cause(row, "resource_refusal_no_resend")
+               == "subscription_window_exhausted" else {}),
             **provider_completion_fields({**row, "terminal_delivery": delivery}),
             **({"task_attempt": attempt} if (attempt := recorded_attempt(row)) is not None else {}),
             **({"terminal_time": ended} if ended["source"] != "unknown" else {}),
@@ -460,28 +492,34 @@ def current_outcome(row: Mapping[str, Any], delivery: Optional[Mapping[str, Any]
             "outcome_phase": outcome_phase(dict(row), {}), "revision": str(row.get("updated_at") or "")}
 
 
-def late_current_outcome(drive_root: Any, row: Optional[Mapping[str, Any]]) -> Optional[Dict[str, Any]]:
+def late_current_outcome(drive_root: Any, row: Optional[Mapping[str, Any]], *, rooms=None) -> Optional[Dict[str, Any]]:
     """The current outcome of an ended task a late review revised (``late_verdict``), with its answer's delivery
     as it stands (``terminal_projection._delivery_disposition``), else ``None``: the card's and a reload's one
     reading (``announce_current_outcome``; history's task carriers and replay evidence)."""
     review = ((row or {}).get("outcome_axes") or {}).get("review") if isinstance((row or {}).get("outcome_axes"), dict) else None
     if not isinstance(review, dict) or not isinstance(review.get("late_verdict"), dict):
         return None
-    return current_card_outcome(drive_root, row)
+    return current_card_outcome(drive_root, row, rooms=rooms)
 
 
-def current_card_outcome(drive_root, row, recorded_delivery=None):
+def current_card_outcome(drive_root, row, recorded_delivery=None, *, rooms=None):
     """Read the current task's outbox disposition once when projecting its revised ending.
 
     A historical receipt may outlive the bounded registry. A failed read remains unknown,
-    and unbound exhaustion can only speak for the task.
+    and unbound exhaustion can only speak for the task. Beside an author's finish without sign-off, the sending its
+    card states (``project_completion_facts.with_stated_finish``) is merged as a history read merges it, unless an
+    exhausted or unknown delivery already speaks for that answer; ``rooms``: a history page's one strict resolver.
     """
+    from ouroboros.project_completion_facts import with_stated_finish
     from ouroboros.terminal_projection import current_answer_delivery  # D15->D17 is lazy-only
 
     try:
-        delivery = current_answer_delivery(drive_root, row, recorded_delivery or row.get("terminal_delivery"))
-    except Exception:  # an unreadable delivery registry is unknown, as the ending row reads it
+        delivery = current_answer_delivery(drive_root, row, recorded_delivery or row.get("terminal_delivery"),
+                                           rooms=rooms)
+    except Exception:  # the projection failed; only the registry reader can identify an unreadable registry
         delivery = {"state": "unknown"}
+    if (delivery or {}).get("state") not in ("exhausted", "unknown") and isinstance(row.get("outcome_axes"), dict):
+        row = with_stated_finish(drive_root, row, rooms=rooms)
     return current_outcome(row, delivery)
 
 
@@ -538,8 +576,7 @@ def replay_settled_late_review(drive_root: Any, mark_id: str) -> Optional[LateRe
 
     try:
         mark = ChronicleStore(drive_root).get(mark_id)  # includes released marks: a replay cannot resurrect one
-        if mark is not None:
-            _owed(drive_root, mark_id, None)
+        if mark is not None:  # the caller discharges an ``unchanged`` duty once its wave closed; a ``conflict`` keeps it
             return LateReviewMark("unchanged" if is_late_review_mark(mark) else "conflict", mark_id, mark.get("room_id", ""))
         with store.open_store(drive_root, write=False) as txn:
             owed = txn.get_row(OWED_SET, mark_id) or {}
@@ -572,8 +609,10 @@ def update_wait_cursors(drive_root: Any, duty_id: str, waiting: Mapping[str, Any
 
 def replay_owed_late_reviews(drive_root: Any, *, stop: Any = None) -> Dict[str, int]:
     """The maintenance pass over owed rows: each duty whose author ended is published or handed back to its
-    producer; a row that names nothing it can owe is retired. Ended plan asks belong to the
-    separate maintenance child job, which uses their pending seats as debt."""
+    producer; a row that names nothing it can owe is retired. Then the duty no row names: every paid wave review
+    custody still holds whose author can no longer collect it (``review_owner_custody.settle_uncollected_reviews``,
+    given the rows read here). Ended plan asks belong to the separate maintenance child job, which uses their pending
+    seats as debt."""
     from ouroboros import store  # D15->D17 is lazy-only
 
     report = {"settled": 0, "waiting": 0, "retired": 0, "failed": 0}
@@ -589,10 +628,15 @@ def replay_owed_late_reviews(drive_root: Any, *, stop: Any = None) -> Dict[str, 
         duty = next((row[key] for key in ("record", "left_review") if isinstance(row.get(key), dict)), None)
         if duty is None:
             report["retired"] += _owed(drive_root, duty_id, None)
-        elif row.get("after_end") and ended_task_row(drive_root, str(duty.get("task_id") or "")) is None:
+        elif row.get("after_end") and not _author_gone(drive_root, duty, row):
             report["waiting"] += 1
         else:
-            report[_settle_owed(drive_root, duty_id, row)] += 1
+            report[_settle_owed(drive_root, duty_id, row, stop)] += 1
+    if stop is None or not stop():
+        from ouroboros.review_owner_custody import settle_uncollected_reviews  # D15->D06 is lazy-only
+
+        for status, count in settle_uncollected_reviews(drive_root, rows, stop=stop).items():
+            report[status] += count
     return report
 
 
@@ -630,23 +674,24 @@ def _collect_ended_plan_asks(drive_root: Any, stop: Any, *, candidates=None, on_
     return settled
 
 
-def _settle_owed(drive_root: Any, duty_id: str, row: Mapping[str, Any]) -> str:
-    """One owed row whose author ended: ``settled``, ``waiting`` (its producer still owns it) or ``failed``."""
+def _settle_owed(drive_root: Any, duty_id: str, row: Mapping[str, Any], stop: Any = None) -> str:
+    """One owed row whose author ended: ``settled``, ``waiting`` (its producer still owns it, or Stop came between its
+    seats) or ``failed``."""
     try:
         if isinstance(row.get("record"), dict):
             status = publish_late_review(drive_root, row["record"]).status
         else:
             from ouroboros.review_pause import settle_left_review  # D15->D06 is lazy-only
 
-            status = settle_left_review(drive_root, row)
+            status = settle_left_review(drive_root, row, stop=stop)
     except Exception:
         log.warning("owed late review %s could not be settled; it stays owed", duty_id, exc_info=True)
         return "failed"
-    if status == "waiting":
-        return "waiting"
-    if status == "failed":
-        return "failed"
-    _owed(drive_root, duty_id, None)  # a placed, unchanged, released or unplaceable outcome discharges it
+    if status in {"waiting", "failed"}:
+        return status
+    if status in KEPT_OWED or status == "conflict":
+        return "waiting"  # its frozen publication, or a mark-id collision, keeps the row owed
+    _owed(drive_root, duty_id, None)  # a placed, unchanged, released or invalid outcome discharges it
     return "settled"
 
 
@@ -669,6 +714,21 @@ def _owed(drive_root: Any, mark_id: str, row: Optional[Dict[str, Any]], *, repla
         log.warning("late review %s: its owed row could not be %s", mark_id,
                     "kept; nothing durable owes it now" if row is not None else "discharged", exc_info=True)
         return False
+
+
+def _author_gone(drive_root: Any, duty: Dict[str, Any], row: Dict[str, Any]) -> bool:
+    """Whether the author an after-end duty waits for can no longer collect: its task's terminal row is recorded; for
+    a wave nobody collected (``left="uncollected"``, an owner's death wrote it), the derived pass's own rule and nothing
+    else, under the duty's controller (``review_owner_custody._uncollected_reason``: a terminal task row, the end of its
+    recorded Continue chain, a task with no row)."""
+    task_id = str(duty.get("task_id") or "")
+    if duty.get("left") != "uncollected":
+        return ended_task_row(drive_root, task_id) is not None
+    from types import SimpleNamespace
+
+    from ouroboros.review_owner_custody import _uncollected_reason  # D15->D06 is lazy-only
+
+    return bool(_uncollected_reason(drive_root, SimpleNamespace(task_id=task_id), row.get("controller")))
 
 
 def ended_task_row(drive_root: Any, task_id: str, *, strict: bool = False) -> Optional[Dict[str, Any]]:

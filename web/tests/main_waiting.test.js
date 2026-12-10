@@ -61,7 +61,10 @@ function mainPage(t, { fetchImpl, observedQuestion = () => null, ...options } = 
     globalThis.CSS = { escape: value => String(value) };
     const env = installDom(fetchImpl);
     document.body = env.mount;  // toasts from the task controls land here
-    t.after(() => { restoreDom(env.prior); globalThis.CSS = priorCss; });
+    let waiting;
+    t.after(() => {
+        try { waiting?.destroy(); } finally { restoreDom(env.prior); globalThis.CSS = priorCss; }
+    });
     const page = document.createElement('div');
     const header = document.createElement('div');
     header.className = 'chat-page-header';
@@ -101,7 +104,7 @@ function mainPage(t, { fetchImpl, observedQuestion = () => null, ...options } = 
         insert(bubble);
         return bubble;
     };
-    const calls = { sync: [], connect: [], inserted: [], stamps: [], mounted: [], authority: [], revealed: [], reading: 0 };
+    const calls = { sync: [], connect: [], inserted: [], stamps: [], mounted: [], authority: [], revealed: [], addressed: [], reading: 0 };
     // The reading owner's rest (chat_reading_position.js): its tasks run on `rest()`; a node is unseen outside 60..560.
     const rests = new Set();
     const reading = { claim: () => { calls.reading += 1; }, stick: true,
@@ -111,12 +114,11 @@ function mainPage(t, { fetchImpl, observedQuestion = () => null, ...options } = 
     // The question owner's surface the navigator uses (chat_decision.js), recorded.
     const owner = { syncCurrentQuestions: (...args) => calls.sync.push(args), setConnected: value => calls.connect.push(value),
         appendQuestionPointer: (row, authority) => { calls.mounted.push(row); calls.authority.push(authority); card(row); return true; },
-        observedQuestion };
-    const waiting = createMainWaiting({ page, messagesDiv: feed, toolbar,
+        addressQuestion: (taskId, quizId) => calls.addressed.push([taskId, quizId]), observedQuestion };
+    waiting = createMainWaiting({ page, messagesDiv: feed, toolbar,
         insertMessageNode: node => { calls.inserted.push(node); return insert(node); },
         stampNodeTimestamp: (node, raw, opts) => { calls.stamps.push(raw); return stampNodeTimestamp(node, raw, opts); },
         decision: () => owner, reading: () => reading, ...options });
-    t.after(() => waiting.destroy());
     const pill = toolbar.children.at(-1);
     const shown = () => pill.hidden ? null : {
         text: pill.querySelector('.chat-question-nav-count').textContent + pill.querySelector('.chat-question-nav-word').textContent,
@@ -1061,4 +1063,53 @@ test('an owner-action message says its task\'s state as the owner\'s move, besid
     assert.equal(stop.className, 'btn btn-sm btn-default ui-hit-area');
     main.waiting.setConnected(false);
     for (const id of ['limit', 'resumed', 'access']) assert.deepEqual(look(id), ['Activity unconfirmed', 'neutral', 'ring/ink'], id);
+});
+
+test('Main paints the selected wake name, never a stale stamp, and keeps the neighbouring Resume', async (t) => {
+    const { applyPayload, currentPayload } = await import('../modules/i18n.js');
+    const setDictionary = (payload) => {
+        const dom = globalThis.document;
+        try { globalThis.document = undefined; applyPayload(payload); } finally { globalThis.document = dom; }
+    };
+    const previous = currentPayload();
+    setDictionary({ language: 'ru', entries: { 'code:task.title.own_time': { text: 'Своё время' } } });
+    const main = mainPage(t);
+    t.after(() => setDictionary(previous));
+    const title = (id) => find(main.actionNode(id), node => node.tagName === 'STRONG');
+    const peer = action('literal', { task_name: 'Own time' });
+    const runTitle = { text: 'Own time', task_attempt: 1, own_time_title: true };
+    const paint = (patch = {}) => main.waiting.snapshot(census({ actions: [
+        action('wake', { task_name: 'Own time', task_attempt: 1, run_title: runTitle, ...patch }), peer,
+    ] }));
+
+    paint();
+    assert.equal(title('wake').textContent, 'Своё время');
+    assert.equal(title('literal').textContent, 'Own time');
+    assert.equal(title('literal').getAttribute('data-i18n-authored'), '');
+    const resume = find(main.actionNode('literal'), node => node.dataset.resumeRun === '1');
+    assert.equal(resume.disabled, false);
+    for (const patch of [{ task_attempt: 2 }, { task_attempt: undefined }, { activity_id: 'foreign' },
+        { run_title: { text: 'Own time', task_attempt: 1 } }, { title: 'Own time' }]) {
+        paint(patch);
+        assert.equal(title('wake').textContent, 'Own time');
+        assert.equal(find(main.actionNode('literal'), node => node.dataset.resumeRun === '1'), resume);
+        assert.equal(resume.disabled, false);
+    }
+});
+
+test('a question the pill lands on, mounted before or by the press, asks its owner for its row; an action does not', async t => {
+    // chat_decision.addressQuestion reads the detail only for a copy that names no row yet (web/tests/chat_decision.test.js).
+    const main = mainPage(t);
+    main.filler('2020-01-01T08:00:00Z');
+    main.card(question('loaded', { ts: '2020-01-01T09:00:00Z' }));
+    main.filler('2020-01-01T12:00:00Z');
+    main.feed.scrollTop = 2 * ROW;
+    const later = question('later', { ts: '2020-01-01T10:00:00Z' });
+    main.waiting.snapshot(census({ questions: [question('loaded', { ts: '2020-01-01T09:00:00Z' }), later],
+        actions: [action('paused')] }));
+    await main.press();
+    await main.press();
+    await main.press();
+    assert.deepEqual(main.calls.mounted, [later], 'the off-window copy mounts on its press');
+    assert.deepEqual(main.calls.addressed, [['task-1', 'loaded'], ['task-1', 'later']]);
 });

@@ -914,8 +914,8 @@ def _task_get_response(request: Request) -> JSONResponse:
     if "review_projection" in payload:  # a record the ledger settled after the task saved its card reads current
         from ouroboros.review_projection import current_ledger_panels
         payload["review_projection"] = current_ledger_panels(payload["review_projection"], drive_root, task_id)
-    from ouroboros.gateway.main_decisions import question_display_rooms
-    payload["question_rooms"] = question_display_rooms(drive_root, task_id, payload.get("owner_quiz"))
+    from ouroboros.gateway.main_decisions import addressed_question_rooms
+    payload["question_rooms"] = addressed_question_rooms(drive_root, task_id, payload.get("owner_quiz"))
     from ouroboros.owner_continue import continuation_offer  # Batch4: a Continue, or its accepted successor
     payload["continuation_offer"] = continuation_offer(data, task_id)
     from ouroboros.subagent_messages import place_origin, requested_executor_route
@@ -1067,7 +1067,7 @@ def _record_cascade_incident(task_id: str, kind: str, detail: str = "") -> None:
 def _cascade_waits_only_on_runs(task_id: str) -> bool:
     """Whether the cascade awaits delegated work in its tree or a witnessed inline Presence runner.
 
-    A lookup-only start awaits binding. A known run's cancel is in flight (an engine confirms a cancel asynchronously), refused (a containment fault,
+    A known run's cancel is in flight (an engine confirms a cancel asynchronously), refused (a containment fault,
     critical until a verified terminal) or not sent (the engine is unreachable: pending until it answers).
     A witnessed live inline Presence root waits the same way: its runner observes the open intent at its
     next stop check and writes the terminal itself (#2012). The Stop stays pending and the cancel-intent
@@ -1397,6 +1397,17 @@ async def api_task_cancel(request: Request) -> JSONResponse:
     return await asyncio.to_thread(functools.partial(_drive_stop, task_id, intent, cascade=cascade))
 
 
+# The supervisor's own structural refusals of this attempt (#3891): a store/authority it could not read or write
+# now. HTTP marks them 503 + resume_refused so a reader says the real reason (work_stop.resume_outcome), never
+# "no answer"; a record may already have been written, so this is not proof the disk is unchanged.
+RESUME_STRUCTURAL_REFUSALS = frozenset({
+    "snapshot_not_persisted", "grant_not_recorded", "sleep_retention_unwritable",
+    "pause_record_unreadable", "owner_pause_custody_unreadable", "owner_pause_fence_unwritable",
+    "accounting_unavailable", "root_accounting_unavailable",
+    "cancellation_authority_unavailable", "monetary_authority_unavailable", "selection_authority_unavailable",
+    "control_authority_unreadable"})
+
+
 async def api_task_resume(request: Request) -> JSONResponse:
     """Explicit owner Resume of a saved budget, owner or technical pause.
 
@@ -1432,6 +1443,8 @@ async def api_task_resume(request: Request) -> JSONResponse:
                                              or not isinstance(expected_panic, str) or not expected_panic.strip()):
         return json_error("A Panic selection requires only its current hold ID.", 400, task_id=task_id,
                           reason_code="invalid_panic_selection")
+    if isinstance(body, dict) and "reason" in body and not isinstance(body["reason"], str):
+        return json_error("Resume reason must be a string.", 400, task_id=task_id, reason_code="invalid_reason_type")
     if any(value.startswith("delegate_start:") for value in named) and not (
             isinstance(body.get("reason"), str) and body["reason"].strip()):
         return json_error("Give a reason for accepting the delegated start risk.", 400, task_id=task_id,
@@ -1451,7 +1464,7 @@ async def api_task_resume(request: Request) -> JSONResponse:
         return json_exception(exc, 503)
     if result.get("ok"):
         return JSONResponse(result)
-    error = str(result.get("error") or "resume_refused")
+    error = str(result.get("error") or "")
     if error == "billing_authority_unavailable":
         message = ("This task's billing lineage does not authorize a return; repair it or cancel the task."
                    if result.get("billing_authority") == "refused" else
@@ -1461,11 +1474,14 @@ async def api_task_resume(request: Request) -> JSONResponse:
                           **({"action": result["action"]} if result.get("action") else {}))
     # Only a task the queue does not hold is Not Found; every other answer is a typed refusal of a task that
     # exists (Panic's owner-only hold, an unresumable stop, a selection still to observe, money, custody...).
-    status = 404 if error in {"task_not_pending", "missing_task_id"} else 409
-    return JSONResponse({"error": error, "task_id": task_id, **{key: result[key] for key in (
-                             "action", "blockers", "message", "refusal_basis",
-                             "acceptable_unknown", "accepted_start_risks") if result.get(key)}},
-                        status_code=status)
+    payload = {"error": error or "resume_outcome_unknown", "task_id": task_id,
+               **{k: result[k] for k in ("action", "blockers", "message", "refusal_basis", "project_admission_hold",
+                                         "acceptable_unknown", "accepted_start_risks") if result.get(k)}}
+    if not error:  # an undefined outcome is unknown, never a confirmed refusal (#3891)
+        return JSONResponse({**payload, "reason_code": "resume_outcome_unknown"}, status_code=503)
+    if error in RESUME_STRUCTURAL_REFUSALS:  # the supervisor refused this attempt; say its own words, marked
+        return JSONResponse({**payload, "resume_refused": True}, status_code=503)
+    return JSONResponse(payload, status_code=404 if error in {"task_not_pending", "missing_task_id"} else 409)
 
 
 # The task-event SSE endpoint and its follower live in gateway/task_events.py

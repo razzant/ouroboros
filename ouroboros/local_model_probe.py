@@ -7,13 +7,23 @@ import time
 from typing import Any, Dict, Optional
 
 
+def _call_name(call: Any) -> str:
+    """The function name of a call the SDK returned (an object) or a reader read (a dict)."""
+    function = call.get("function") if isinstance(call, dict) else getattr(call, "function", None)
+    name = function.get("name") if isinstance(function, dict) else getattr(function, "name", None)
+    return name if isinstance(name, str) else ""
+
+
 def run_tool_calling_test(port: int) -> Dict[str, Any]:
     """Run basic chat and tool-call checks against the local server.
 
     Both probes are ordinary generations of the built-in model: each takes the server's own queue slot
     (``model_concurrency.built_in_route``) inside its physical sender, as the local lane's sends do, so a
     probe never opens beside a generation and the server's own count cannot enter while one is open. The
-    send time starts after that slot, so a queued probe reports its own generation, not its wait.
+    send time starts after that slot, so a queued probe reports its own generation, not its wait. The owner
+    pressed Test and waits for its answer, so its sends rank as a turn the owner awaits
+    (``model_concurrency.owner_action_calls``): in arrival order with their chat turns, a background
+    generation gives way to them, and a yield never cuts or fails the Test.
 
     The slot names THIS server's endpoint (the port read once at probe start, the one ``start_server``
     accepted) because the client below sends there: ``built_in_route`` otherwise names the lane's configured
@@ -23,7 +33,7 @@ def run_tool_calling_test(port: int) -> Dict[str, Any]:
     """
     from openai import OpenAI
     from ouroboros.local_model_server import LOCAL_WIRE_API_KEY
-    from ouroboros.model_concurrency import built_in_route, limit_physical_send
+    from ouroboros.model_concurrency import built_in_route, limit_physical_send, owner_action_calls
     from ouroboros.usage_accounting import (
         AttemptRequest,
         UsageAccountingError,
@@ -65,7 +75,8 @@ def run_tool_calling_test(port: int) -> Dict[str, Any]:
                 elapsed["send"] = time.monotonic() - started
 
         def _attempt() -> Any:
-            return execute_physical_attempt(request, limit_physical_send(route, _send))
+            with owner_action_calls():  # the owner's own action, awaited like a turn of theirs
+                return execute_physical_attempt(request, limit_physical_send(route, _send))
 
         if current_usage_scope() is not None:
             response = _attempt()
@@ -133,17 +144,20 @@ def run_tool_calling_test(port: int) -> Dict[str, Any]:
         tool_calls = list(getattr(msg, "tool_calls", None) or []) if msg else []
         if msg and not tool_calls and getattr(msg, "content", None):
             from ouroboros.llm import LLMClient
-            from ouroboros.llm_local import counted_gemma4_tail
+            from ouroboros.llm_local import counted_gemma4_tail, counted_think_opened
             from ouroboros.local_reply_grammar import read_gemma4_reply
 
             # The lane's two readers (``llm_local._chat_local``), with what this very request's exact count says of how
             # its prompt ended; without such a count the reply's first marker alone decides, as in the lane.
-            tail = counted_gemma4_tail({"provider": "local", "local_input_measurement": counted}, payload)
+            target = {"provider": "local", "local_input_measurement": counted}
+            tail = counted_gemma4_tail(target, payload)
             reply = {"content": msg.content, "tool_calls": []}
             parsed = (read_gemma4_reply(reply, tools, tail=tail, tool_choice=payload["tool_choice"])
-                      or LLMClient._parse_tool_calls_from_content(reply, {"get_time"}))
+                      or LLMClient._parse_tool_calls_from_content(
+                          reply, {"get_time"}, think_opened=counted_think_opened(target, payload)))
             tool_calls = parsed.get("tool_calls") or []
-        if tool_calls:
+        # A call, and every call of the one tool it offered, read or returned: another beside it is no proof.
+        if tool_calls and all(_call_name(call) == "get_time" for call in tool_calls):
             result["tool_call_ok"] = True
         else:
             result["details"] = "Model returned text instead of tool_call"

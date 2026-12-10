@@ -65,7 +65,7 @@ from ouroboros.tools.kept_service_outputs import (
     retire_kept_declarations,
 )
 from ouroboros.workspace_executor import executor_ref_from_ctx
-from ouroboros.workspace_executor import overlay_env, resolve_process_env, service_env, validate_process_env
+from ouroboros.workspace_executor import overlay_env, resolve_process_env, service_env
 from ouroboros.workspace_executor import kill_all_services as executor_kill_all_services
 from ouroboros.workspace_executor import _read_local_service_marker
 from ouroboros.workspace_executor import service_execution_facts as executor_service_execution_facts
@@ -604,17 +604,12 @@ def _start_service(
     if refusal := start_service_command_refusal(cmd):
         return _publish_tool_result(ctx, refusal)
     proposed_env = dict(env or {})
-    try:
-        refs = validate_process_env(env_from_settings)
-        if refs:
-            from ouroboros.tools.process_facts import settings_environment_allowed
+    from ouroboros.tools.process_facts import settings_reference_refusal
 
-            if not settings_environment_allowed(ctx):
-                return _publish_tool_result(ctx, ToolResult(
-                    status="blocked", code="ACCESS_BLOCKED",
-                    text="⚠️ SERVICE_ENV_REFERENCE_BLOCKED: this task cannot select settings-backed service environment. A root task can start the service; existing literal environment and configured MCP access remain available.",
-                    meta={"operation_outcome": "completed_no_effect"},
-                ))
+    if (refusal := settings_reference_refusal(ctx, "start_service", {"env_from_settings": env_from_settings})) is not None:
+        return _publish_tool_result(ctx, refusal)
+    refs = dict(env_from_settings or {})
+    try:
         env, secret_values = resolve_process_env(env, refs, settings=selection_settings(settings_reader=load_settings) if refs else None)
     except ValueError as exc:
         return _refused_before_start(ctx, f"⚠️ TOOL_ARG_ERROR (start_service): {exc}")
@@ -697,11 +692,11 @@ def _start_service(
             cause = ("processes of its previous start are not confirmed ended, so nothing new starts beside them; "
                      "stop_service retries their stop" if owed
                      else "another call still holds this name (a stop finishing its log and outputs, or a newer start)")
-            # Only that no new process started is claimed: the retire above may already have signalled processes,
-            # so no operation_outcome says the call changed nothing.
+            # No new start proves nothing about signals the retire already sent.
+            outcome = "unknown" if owed else "completed" if retired.outcome == STOP_CONFIRMED else "completed_no_effect"
             detail = json.dumps(retired.payload, ensure_ascii=False, indent=2) if retired.payload is not None else ""
             return _publish_tool_result(ctx, ToolResult(
-                status="blocked", code="LEGACY_BLOCKED", meta={"process_not_started": True},
+                status="blocked", code="LEGACY_BLOCKED", meta={"process_not_started": True, "operation_outcome": outcome},
                 text=f"⚠️ SERVICE_ALREADY_RUNNING: {service_name}: {cause}.\n\n{detail}"))
     from ouroboros import body_candidate
 

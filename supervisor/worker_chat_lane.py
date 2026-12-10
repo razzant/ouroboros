@@ -44,7 +44,7 @@ from typing import Any, Callable, Dict, Optional, Tuple, Union
 from supervisor.state import append_jsonl
 from ouroboros.host_notice import STEPS, fields, with_notice
 from ouroboros.consciousness_authority import wake_cause
-from ouroboros.task_carrier import EXECUTOR_INLINE_CALL
+from ouroboros.task_carrier import EXECUTOR_INLINE_CALL, admitted_opening
 from ouroboros.utils import utc_now_iso
 
 log = logging.getLogger(__name__)
@@ -120,29 +120,38 @@ def owner_conversation_admitted(chat_id: int, client_message_id: str = "") -> bo
     return owner_conversation_gate_open() or bool(_pool()._repo_writer_turn_allowed(chat_id, client_message_id))
 
 
+# The update whose readiness proof closed the window (#2988), by its process-local gate reason.
+_PROOF_HOLD = [""]
+
+
+def hold_marker_window() -> bool:
+    """Publish the proof under the worker lifecycle serializer, without reading the tx from disk.
+
+    Apply and boot rematerialization already own the Update lock and set the local writer gate before
+    proving the pool. Until it changes, the proof holds even if the durable marker cannot be read.
+    """
+    _PROOF_HOLD[0] = reason = _pool()._repo_writer_gate_reason
+    return bool(reason)
+
+
 def marker_window_closed() -> bool:
-    """The one closure that admits the conversation yet forbids a fresh carrier: a resolver-held
-    update (its conflict markers may be in the tree a spawned child would import). A physical fact
-    for the degraded executor (owner decision 2A), never a judgment about load."""
+    """A closure that forbids a fresh carrier: a resolver-held update (its conflict markers may be in
+    the tree a spawned child would import), which admits the conversation, or the readiness proof's
+    hold from just before it (``hold_marker_window``). A physical fact for the degraded executor (owner
+    decision 2A), never a judgment about load."""
+    held = _PROOF_HOLD[0]
+    if held and held == _pool()._repo_writer_gate_reason:
+        return True
     reason = _pool().repo_writer_admission_closed()
     return bool(reason) and conversation_admitted_during_update(reason)
 
 
-def preload_owner_control_path() -> list[str]:
-    """Import the server's owner-control path while the live tree is still clean.
-
-    The assisted merge is about to write conflict markers into the checkout this
-    process imports from. A module already in ``sys.modules`` keeps working; a
-    function-local import that first runs AFTER the markers land raises
-    SyntaxError on a conflicted file — the late receipt-wait import that broke
-    the update conversation (#283). Called right after the resolver readiness
-    proof and before a boot re-materialization. Best effort: a failure is logged
-    and returned, never a reason to refuse the update (it would degrade the
-    conversation, not the update). First-party packages are discovered so newly
-    added function-local imports do not escape a manually maintained list.
-    The tool catalog still loads through the chat agent's registry, preserving
-    its admission rules and module-failure diagnostics.
-    """
+def preload_first_party_code() -> list[str]:
+    """Import the first-party modules its walk discovers (``ouroboros``, ``supervisor`` and their regular
+    subpackages) from the tree this process imports from; return the names whose import failed (each logged, never
+    raised). An empty list does not prove every later import resident. Discovery keeps new function-local imports
+    from escaping a hand-kept list. The server runs it on a still-clean tree (``preload_owner_control_path``), as
+    does each child of an assisted update's own start (``worker_process._warm_own_code``, #2988)."""
     import importlib
     import pkgutil
 
@@ -161,8 +170,26 @@ def preload_owner_control_path() -> list[str]:
                     module.__path__, module.__name__ + ".",
                 ))
         except Exception:
-            log.warning("owner control path preload: %s failed", name, exc_info=True)
+            log.warning("first-party code preload: %s failed", name, exc_info=True)
             failed.append(name)
+    return failed
+
+
+def preload_owner_control_path() -> list[str]:
+    """Import the server's owner-control path while the live tree is still clean.
+
+    The assisted merge is about to write conflict markers into the checkout this
+    process imports from. A module already in ``sys.modules`` keeps working; a
+    function-local import that first runs AFTER the markers land raises
+    SyntaxError on a conflicted file — the late receipt-wait import that broke
+    the update conversation (#283). Called right after the resolver readiness
+    proof and before a boot re-materialization. Best effort: a failure is logged
+    and returned, never a reason to refuse the update (it would degrade the
+    conversation, not the update). The first-party code loads through
+    ``preload_first_party_code``; the tool catalog still loads through the chat
+    agent's registry, preserving its admission rules and module-failure diagnostics.
+    """
+    failed = preload_first_party_code()
     try:
         from ouroboros.tools.registry import ToolRegistry
 
@@ -186,11 +213,18 @@ def bind_worker_bus(out_q: Any) -> None:
     _WORKER_BUS = out_q
 
 
+def forward_worker_event(event: dict) -> bool:
+    """Hand a server-delivered event to this pooled worker's supervisor."""
+    if _WORKER_BUS is None:
+        return False
+    _WORKER_BUS.put(event)
+    return True
+
+
 def _broadcast_task_named(msg: dict) -> None:
     """Bridge broadcast callback for admission naming (kept tiny + fail-soft); in a worker, a frame."""
     try:
-        if _WORKER_BUS is not None:
-            _WORKER_BUS.put(dict(msg))
+        if forward_worker_event(dict(msg)):
             return
         from supervisor.message_bus import try_get_bridge
 
@@ -203,17 +237,33 @@ def _broadcast_task_named(msg: dict) -> None:
 
 def name_wake_on_admission(drive_root: Any, task: dict, broadcast: Optional[Callable[[dict], None]] = None) -> None:
     """Publish the wake's cause before its first frame, using the namer's enrichment seam."""
+    from ouroboros.consciousness_authority import WAKE_CAUSE_OWN_CLOCK, wake_cause
     from ouroboros.task_finalization import wake_cause_title
     from ouroboros.task_results import STATUS_RUNNING, load_task_result, write_task_result
 
-    name = wake_cause_title(task.get("metadata") or {})
+    metadata = task.get("metadata") or {}
+    name = wake_cause_title(metadata)
     if not name:
         return
     try:
         task_id = str(task["id"])
         current = load_task_result(drive_root, task_id) or {}
-        write_task_result(drive_root, task_id, current.get("status") or STATUS_RUNNING, suggested_name=name)
-        (broadcast or _broadcast_task_named)({"type": "task_named", "task_id": task_id, "suggested_name": name})
+        if wake_cause(metadata) == WAKE_CAUSE_OWN_CLOCK:
+            def mint_if_unnamed(row, fields):
+                # Re-admission does not prove the origin of an existing title, even "Own time".
+                return None if row.get("title") or row.get("suggested_name") else fields
+
+            stored = write_task_result(drive_root, task_id, current.get("status") or STATUS_RUNNING,
+                                       _field_projector=mint_if_unnamed, suggested_name=name, own_time_title=True)
+            current = stored or load_task_result(drive_root, task_id) or {}
+            name = current.get("title") or current.get("suggested_name")
+            if not name:
+                return
+            provenance = {"own_time_title": True} if current.get("own_time_title") is True and not current.get("title") else {}
+        else:
+            write_task_result(drive_root, task_id, current.get("status") or STATUS_RUNNING, suggested_name=name)
+            provenance = {}
+        (broadcast or _broadcast_task_named)({"type": "task_named", "task_id": task_id, "suggested_name": name, **provenance})
     except Exception:
         log.debug("wake admission title failed for %s", task.get("id"), exc_info=True)
 
@@ -378,7 +428,10 @@ def admit_owner_turn(
     from ouroboros.store import StoreBusy, StoreMigrating, acquisition_budget
     from supervisor import queue
     from supervisor.active_activity import reply_expected
-    from supervisor.conversation_lane import admit_turn, dispatch_admitted_turn, replenish_after_claim
+    from supervisor.conversation_lane import (
+        ConversationAdmissionUnconfirmed, admit_turn, dispatch_admitted_turn, replenish_after_claim,
+    )
+    from supervisor.inline_carrier import InlineExecutorUnavailable
 
     client_msg_id = _client_message_id(task_metadata)
     task = _seed_task(chat_id, text, image_data, task_constraint, task_metadata, admission_author)
@@ -417,11 +470,21 @@ def admit_owner_turn(
             _defer_chat_for_restart(task, chat_id, task_metadata)
             return None
         if meta is not None:
-            dispatch_admitted_turn(meta)  # the barrier outside Q, then the carrier (or the degraded executor)
+            try:
+                dispatch_admitted_turn(meta)  # publish the barrier, then try a carrier
+            except InlineExecutorUnavailable:
+                # The published row still belongs to the conversation lane, not a failed turn.
+                log.warning("Turn %s still awaits a carrier after inline start failed", task["id"], exc_info=True)
             replenish_after_claim()  # the spare the turn took is replaced now, or its own carrier started now (4A)
-        _announce_turn_start({"task": task, "chat_id": chat_id, "client_msg_id": client_msg_id, "kind": "direct_chat"})
+        if meta is not None:
+            _announce_turn_start({"task": task, "chat_id": chat_id, "client_msg_id": client_msg_id, "kind": "direct_chat"},
+                                 phase="preparing" if meta.get("worker_id") is None else "thinking")
         return meta
     except Exception as e:
+        if isinstance(e, ConversationAdmissionUnconfirmed):
+            meta = None  # the lane retired the row; its intake belongs to no carrier
+            if report_ref:
+                raise LateResultWaiting(str(e)) from e
         if report_ref:
             raise  # only failures proved before admission may be retried as an owed handoff
         _report_direct_chat_error({"task": task, "chat_id": chat_id, "client_msg_id": client_msg_id,
@@ -509,7 +572,9 @@ def handle_wake_direct(
     failure leaves the complete text as the wake's only input.
     """
     from supervisor import queue
-    from supervisor.conversation_lane import admit_turn, dispatch_admitted_turn, replenish_after_claim
+    from supervisor.conversation_lane import (
+        ConversationAdmissionUnconfirmed, admit_turn, dispatch_admitted_turn, replenish_after_claim,
+    )
 
     closed = wake_gate_refusal()
     if closed:
@@ -520,15 +585,17 @@ def handle_wake_direct(
     current = load_state()
     if panic_blocks_wake(_pool().DRIVE_ROOT) or not control_is(current, "bg_consciousness_enabled", True):
         return {"admitted": False, "task_id": "", "reason": "consciousness_disabled_or_unknown"}
+    from ouroboros.usage_admission import TARIFF_READING, global_limit_refuses
+
     try:
         remaining = budget_remaining(current, strict=True)
+        # Owner 2A's one question, on the supervisor loop: cached tariffs only, a cold one read in the background.
+        refused = remaining <= 0 and global_limit_refuses(
+            {"metadata": dict(task_metadata or {})}, root=_pool().DRIVE_ROOT, read="warm")
     except Exception:
         return {"admitted": False, "task_id": "", "reason": "cost_accounting_unavailable"}
-    from supervisor.worker_assignment import needs_paid_admission
-
-    # A reached global limit refuses paid admission only: a wake on a $0 subscription or local route runs.
-    if remaining <= 0 and needs_paid_admission({"metadata": dict(task_metadata or {})}):
-        return {"admitted": False, "task_id": "", "reason": "budget_exhausted"}
+    if refused is not False:  # refused, or its tariff is still being read (due again at the next tick)
+        return {"admitted": False, "task_id": "", "reason": "budget_exhausted" if refused else TARIFF_READING}
     task = _seed_task(int(chat_id), str(text or ""), None, None, dict(task_metadata or {}))
     task_id = str(task["id"])
     if bind_input is not None:
@@ -547,11 +614,14 @@ def handle_wake_direct(
         return {"admitted": False, "task_id": "", "reason": "admission_failed"}
     try:
         dispatch_admitted_turn(meta)  # the barrier outside Q, then the carrier (or the degraded executor)
+    except ConversationAdmissionUnconfirmed:
+        return {"admitted": False, "task_id": "", "reason": "admission_failed"}
     except Exception:
         log.warning("wake %s admitted; its carrier could not start now (the lane's next pass retries)", task_id,
                     exc_info=True)
     replenish_after_claim()  # the wake's own carrier starts now; a wake never takes the owner's spare (4A)
-    _announce_turn_start({"task": task, "chat_id": int(chat_id), "client_msg_id": "", "kind": "direct_chat"})
+    _announce_turn_start({"task": task, "chat_id": int(chat_id), "client_msg_id": "", "kind": "direct_chat"},
+                         phase="preparing" if meta.get("worker_id") is None else "thinking")
     return {"admitted": True, "task_id": task_id, "reason": ""}
 
 
@@ -792,14 +862,16 @@ def prepare_conversation_task(agent: Any, task: Dict[str, Any], drive_root: Any,
 
 
 def conversation_exception_terminal(agent: Any, task: Dict[str, Any], exc: BaseException, event_queue: Any,
-                                    pool_drive_root: Any, *, quiet: bool = False) -> None:
+                                    pool_drive_root: Any, *, quiet: bool = False) -> Optional[list]:
     """A conversation turn's exception is that turn's own terminal, recorded in its carrier before the
     exception unwinds (owner decision 1A): the stored result — typed for a before-start Stop or an
     exhausted budget (the closed class's words, the control's reason), the exception terminal otherwise —
     and the owner's keyed final as a ``send_message`` frame (``task_terminal_status``; a host operation's
     ``origin_message_ref``), as the old lane's ``_report_direct_chat_error`` wrote them. A saved exact pause of this attempt owns
     the id (``death_returns_to_pause``) and unreadable pause evidence is recovery's to judge: neither is
-    concluded over. ``quiet`` (a wake) records the terminal and sends no final. Never raises."""
+    concluded over. ``quiet`` (a wake) records the terminal and sends no final. Never raises. Returns the spent
+    budget's refusal before the body as the turn's own end (its ``task_done``, from the row it stored): the carrier
+    returns it like a refusal and stays alive; None when the exception unwinds (recovery's to settle)."""
     from ouroboros.budget_pause import budget_pause_row, death_returns_to_pause
 
     task_id = str(task.get("id") or "")
@@ -832,21 +904,39 @@ def conversation_exception_terminal(agent: Any, task: Dict[str, Any], exc: BaseE
             from ouroboros.subagents import effort_result_fields
             from ouroboros.task_results import STATUS_CANCELLED, STATUS_FAILED, _TRULY_TERMINAL_STATUSES, write_task_result
 
+            from ouroboros.owner_continue import TECHNICAL_CANCEL_SOURCES
+            from supervisor.queue_timeouts import REASON_ABSOLUTE_CEILING, REASON_DEADLINE
+            from supervisor.task_reaper import _stop_detail
+
+            # The selected control's origin as the probe read it, never read again here: an immediate Stop's intent
+            # (``cancel_intents.immediate_stop``) or a teardown's control (``owner_stop.host_stop_source``). A
+            # Restart's or shutdown's is the host's, never my human's (``task_finalization.ended_by``).
+            cancel = getattr(exc, "control_origin", None) if stopped else None
+            cancel = dict(cancel) if isinstance(cancel, dict) and cancel.get("source") else {}
+            technical = cancel.get("source") in TECHNICAL_CANCEL_SOURCES
             owner_stopped = stopped
             own_stop = exhausted and is_own_clock_wake(metadata)
             stopped = owner_stopped or own_stop
             notice = {} if owner_stopped else _budget_spent_notice()
-            text = "⏹ The owner stopped this chat turn before it started; no work was done." if owner_stopped else notice["text"]
-            axes = infra_failed_axes(control, lifecycle="cancelled" if stopped else "failed",
+            # A selected finalization's typed cause (``model_wait``): the host's ceiling or deadline is never my human's.
+            typed = getattr(exc, "control_cause", "") if control == "finalize_requested" else ""
+            typed = typed if typed in (REASON_ABSOLUTE_CEILING, REASON_DEADLINE) else ""
+            text = (_stop_detail(typed == REASON_ABSOLUTE_CEILING, typed == REASON_DEADLINE) if typed else
+                    "⏹ A restart or shutdown stopped this chat turn before it started; no work was done." if technical
+                    else "⏹ The owner stopped this chat turn before it started; no work was done." if owner_stopped
+                    else notice["text"])
+            axes = infra_failed_axes(typed or control, lifecycle="cancelled" if stopped else "failed",
                                      review_trigger="before_task_start")
             if own_stop:
                 axes = {**axes, "execution": {**axes["execution"], "status": "cancelled"}}
-            write_task_result(
+            stored = write_task_result(
                 agent.env.drive_root, task_id, STATUS_CANCELLED if stopped else STATUS_FAILED,
-                _field_projector=lambda current, incoming: (None if current.get("status") in _TRULY_TERMINAL_STATUSES
-                                                            else incoming),
+                _field_projector=lambda now, new: (
+                    None if now.get("status") in _TRULY_TERMINAL_STATUSES
+                    else admitted_opening(task, now, new) if exhausted or typed or technical else new),
                 _terminal_observed=True, result=notice.get("record") or text, reason_code=control, metadata=metadata,
                 outcome_axes=axes, **({"terminal_origin": TERMINAL_ORIGIN_HOST_NOTICE} if own_stop else {}),
+                **({"cancel_origin": cancel} if cancel else {}),
                 **({"admission_author": task["admission_author"]} if task.get("admission_author") else {}),
                 **origin, **effort_result_fields(task))
         else:
@@ -859,8 +949,12 @@ def conversation_exception_terminal(agent: Any, task: Dict[str, Any], exc: BaseE
     except Exception:
         log.warning("Terminal of turn %s was not recorded", task_id, exc_info=True)
         return
+    ended = [{"type": "task_done", "task_id": task_id, "task_type": str(task.get("type") or ""),
+              "chat_id": int(task.get("chat_id") or 0), "_is_direct_chat": bool(task.get("_is_direct_chat")),
+              "status": str(stored.get("status") or ""), "reason_code": str(stored.get("reason_code") or ""),
+              "outcome_axes": stored.get("outcome_axes") or {}}] if exhausted else None
     if quiet:  # a wake's failure is the clock's and the supervisor's to report, never a chat final
-        return
+        return ended
     progress_meta = {"task_terminal_status": "cancelled" if stopped else "failed"}
     if "origin_message_ref" in correlation:  # an explicit key: the outbound contract scan vouches for the set
         progress_meta["origin_message_ref"] = correlation["origin_message_ref"]
@@ -876,6 +970,7 @@ def conversation_exception_terminal(agent: Any, task: Dict[str, Any], exc: BaseE
                          "system_type": "task_not_started" if stopped or exhausted or held else "task_error"})
     except Exception:
         log.debug("keyed final of turn %s failed", task_id, exc_info=True)
+    return ended
 
 
 def refusal_terminal(agent: Any, task: Dict[str, Any], refusal: ConversationRefusal, event_queue: Any) -> list:
@@ -1073,17 +1168,14 @@ def _record_attachment_rejections(
         log.debug("attachments_rejected row failed", exc_info=True)
 
 
-def _announce_turn_start(admitted: Dict[str, Any]) -> None:
-    """Announce the authoritative start immediately (owner decision 2A): the client's `Sending...`
-    retires on this receipt (once the census read it triggers has answered), not on a socket echo;
-    the census row carries the same activity<->client_message_id link, and a turn the census never
-    lists is still settled by that read."""
+def _announce_turn_start(admitted: Dict[str, Any], *, phase: str = "thinking") -> None:
+    """Hand Sending to the addressed census (2A); an unassigned turn is preparing."""
     try:
         from supervisor.message_bus import get_bridge
 
         get_bridge().send_chat_action(
             int(admitted["chat_id"] or 0), "typing", activity_id=str(admitted["task"]["id"]),
-            client_message_id=admitted["client_msg_id"], phase="thinking", kind=admitted["kind"],
+            client_message_id=admitted["client_msg_id"], phase=phase, kind=admitted["kind"],
         )
     except Exception:
         log.debug("Direct-turn start typing announce failed", exc_info=True)
@@ -1108,7 +1200,8 @@ def _defer_chat_for_restart(task: dict, chat_id: int, metadata: Optional[dict]) 
     task["root_task_id"] = str(task["id"])
     admitted = queue.enqueue_with_admission_receipt(task, durable=True)
     blocked = (admitted or {}).get("_admission_blocked") or ""
-    if blocked:
+    unknown = str((admitted or {}).get("_admission_uncertain") or "")
+    if blocked and not unknown:
         _pool().send_with_budget(chat_id, "This turn was not accepted.", role="system", system_type="task_not_started",
                                  **with_notice(_host_operation_failure(metadata), "turn_not_accepted",
                                                step="send_after_restart", details=blocked))
@@ -1119,13 +1212,21 @@ def _defer_chat_for_restart(task: dict, chat_id: int, metadata: Optional[dict]) 
     ack = host_operation_reply_kwargs(meta.get("origin_message_ref") if meta.get("_host_operation") else None,
                                      client_message_id=str(meta.get("client_message_id") or ""),
                                      transport=meta.get("exact_reply_transport"))  # chat_references.TURN_ADDRESS
+    if unknown:  # neither saved nor refused as far as the host can tell: its id in words (Telegram has no Details)
+        said = "Could not confirm that this turn was saved for after Restart (task {task_id})."
+        values = {"task_id": task["id"]}
+        notice = with_notice(ack, "restart_turn_save_unconfirmed", details=unknown, template=said, values=values)
+        _pool().send_with_budget(chat_id, said.format(**values), task_id=str(task["id"]), role="system",
+                                 system_type="task_start_unconfirmed", **notice)
+        return
     _pool().send_with_budget(chat_id, "Saved for execution after Restart.",
                             **ack, role="system", system_type="restart_notice")
 
 
-def _report_direct_chat_error(admitted: Dict[str, Any], e: BaseException) -> None:
+def _report_direct_chat_error(admitted: Dict[str, Any], e: BaseException, *, inline_start_withdrawn: bool = False) -> None:
     """Record a direct-turn failure and conclude the turn in the chat."""
     import traceback
+    from supervisor.conversation_lane import ConversationAdmissionUnconfirmed
     task, chat_id = admitted["task"], admitted["chat_id"]
     client_msg_id, task_metadata = admitted["client_msg_id"], admitted.get("task_metadata")
     if admitted.get("realtime_turn") is not None:
@@ -1140,8 +1241,12 @@ def _report_direct_chat_error(admitted: Dict[str, Any], e: BaseException) -> Non
     exhausted = getattr(e, "before_task_start", False) and getattr(e, "control_reason", "") == "budget_exhausted"
     from ouroboros.task_finalization import exception_notice
 
-    notice = {} if stopped else _budget_spent_notice() if exhausted else exception_notice(e, "turn")
-    err_msg = "⏹ The owner stopped this chat turn before it started; no work was done." if stopped else notice["text"]
+    refused = isinstance(e, ConversationAdmissionUnconfirmed)
+    before_start_reply = refused or inline_start_withdrawn
+    notice = {} if stopped or before_start_reply else _budget_spent_notice() if exhausted else exception_notice(e, "turn")
+    err_msg = ("⏹ The owner stopped this chat turn before it started; no work was done." if stopped
+               else "The conversation executor could not start. Please try again." if inline_start_withdrawn
+               else str(e) if refused else notice["text"])
     append_jsonl(
         _pool().DRIVE_ROOT / "logs" / "supervisor.jsonl",
         {
@@ -1164,7 +1269,8 @@ def _report_direct_chat_error(admitted: Dict[str, Any], e: BaseException) -> Non
         # and the keyed final right after concludes the turn's census row.
         failed_task_id = str(task.get("id") or "") if isinstance(task, dict) else ""
         if failed_task_id and client_msg_id:
-            _announce_turn_start({**admitted, "kind": admitted.get("kind") or "direct_chat"})
+            _announce_turn_start({**admitted, "kind": admitted.get("kind") or "direct_chat"},
+                                 phase="preparing" if before_start_reply else "thinking")
         # The keyed final concludes its own turn and linked Sending; it keeps only the host-operation source.
         correlation = _host_operation_failure(task_metadata).get("progress_meta", {})
         progress_meta = {"task_terminal_status": "cancelled" if stopped else "failed"}
@@ -1182,7 +1288,8 @@ def _report_direct_chat_error(admitted: Dict[str, Any], e: BaseException) -> Non
             err_msg,
             task_id=failed_task_id,
             progress_meta=progress_meta,
-            role="system", system_type="task_not_started" if stopped or exhausted else "task_error")
+            role="system",
+            system_type="task_not_started" if stopped or exhausted or before_start_reply else "task_error")
     except Exception:
         log.debug("Suppressed exception", exc_info=True)
 
@@ -1215,15 +1322,35 @@ def _remote_after_panic(root) -> None:
     threading.Thread(target=run, name="remote-after-panic", daemon=True).start()
 
 
+def _unemptied_input(root, received: dict, *, receiving: bool = False):
+    """What the input's name holds when ``extinguish_input`` did not leave it empty of the received input
+    ``received`` (#5015): ``{}`` when it is still that very file (another link, no file identity, not writable: one
+    error names it to remove) or no input at all, so this start goes on; a different input, a new Panic, to hold by;
+    ``None`` when it cannot be read, so nothing resumes. ``receiving``: the start that took the receipt, which holds
+    its work whatever the name holds."""
+    from ouroboros.installation_stop import panic_input, panic_input_path
+
+    try:
+        named = panic_input(root)
+    except OSError:
+        log.error("Panic input unreadable after its receipt; it is kept and nothing resumes.", exc_info=True)
+        return None
+    if named == received:
+        log.error("Received Panic input %s cannot be emptied, so it stays: remove it.%s", panic_input_path(root),
+                  "" if receiving else " This start goes on.")
+    elif named:
+        log.error("Panic input %s changed after its receipt: a new Panic stands.", panic_input_path(root))
+    return {} if named == received else named
+
+
 def auto_resume_after_restart() -> None:
     """Consume boot doors only after their work stops and controls are durable."""
     try:
         from ouroboros.delegate_recovery import import_legacy_restart, pending_owner_restart, consume_owner_restart
-        from ouroboros.installation_stop import (PANIC_RECEIPT, panic_input, panic_received,
-                                                remove_received_panic)
+        from ouroboros.installation_stop import PANIC_RECEIPT, extinguish_input, held_input, panic_input, panic_received
         from supervisor.queue import publish_queue_snapshot
         root = _pool().DRIVE_ROOT
-        import_legacy_restart(root)
+        unread = import_legacy_restart(root)
         restart = pending_owner_restart(root)
         if restart:
             if publish_queue_snapshot(reason="owner_restart_holds") is not True:  # barrier (LB)
@@ -1233,10 +1360,22 @@ def auto_resume_after_restart() -> None:
             with restart_schedule_transaction(root):
                 record_restart(root)
                 consume_owner_restart(root, restart)
-        identity = panic_input(root)
+        try:
+            identity = panic_input(root)
+        except OSError:  # never a receipt, an emptying or an automatic resume over an input it cannot read (#5015)
+            log.error("Panic input unreadable at this start; it is kept and nothing resumes.", exc_info=True)
+            return
+        if identity and panic_received(root, identity):  # the start that took the receipt made its holds durable
+            # Received: this start goes on as with none, its restart and recovery steps included; an input that took
+            # the name since, or one it cannot read, still holds it (#5015).
+            identity = {} if extinguish_input(root, identity) else _unemptied_input(root, identity)
+            if identity is None:
+                return
         if identity:
-            if panic_received(root, identity):
-                remove_received_panic(root, identity)
+            from ouroboros.server_control import panic_termination_requested
+
+            if panic_termination_requested():  # this process's own Panic: its stop saves its controls (#5015)
+                log.warning("Panic arrived during this start; the next start receives it.")
                 return
             if publish_queue_snapshot(reason="panic_holds") is not True:  # barrier (LB)
                 log.error("Panic holds are not durable; its input is kept.")
@@ -1256,12 +1395,23 @@ def auto_resume_after_restart() -> None:
                 except Exception:
                     log.error("Panic's owed remote stops are not durable; its input is kept.", exc_info=True)
                     return
+            if (held := held_input(root)) != identity:
+                # The receipt names only the input this start's queue restore held work by. One written after
+                # that restore, or met by none that held work (it failed, its snapshot was unreadable, or work was
+                # already pending), waits for the next start's restore (#5015). Both identities: a network or FUSE
+                # mount that changes a file's times shows here.
+                log.warning("Panic input %s was not held by this start's restore (held: %s); the next start "
+                            "receives it.", identity, held)
+                return
             update_state(lambda state: state.update({PANIC_RECEIPT: identity}), confirm=(PANIC_RECEIPT,))
             if remote:
                 _remote_after_panic(root)
-            remove_received_panic(root, identity)
+            if not extinguish_input(root, identity):
+                _unemptied_input(root, identity, receiving=True)  # named once; a newer input holds the next start
             return
-        if restart:
+        if unread:  # it may hold an owner's restart without resuming (#5015)
+            log.error("An old %s input was unreadable at this start; nothing resumes.", unread)
+        if restart or unread:
             return
 
         from supervisor.state import control_value

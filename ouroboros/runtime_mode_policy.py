@@ -160,6 +160,13 @@ def protected_bible_history_delete_reason(
 SAFETY_CRITICAL_PATHS = frozenset({
     "BIBLE.md",
     "ouroboros/safety.py",
+    "ouroboros/safety_gates.py",
+    # Leaves carved out of the protected safety.py keep its label (label parity):
+    # the verdict parser and Safety records, and what the Supervisor reads about a
+    # call. safety_config.py stays editable: it came from the editable config.py.
+    "ouroboros/safety_records.py",
+    "ouroboros/safety_evidence.py",
+    "ouroboros/secret_masking.py",
     "ouroboros/runtime_mode_policy.py",
     "ouroboros/tools/extension_dispatch.py",
     "ouroboros/tools/registry.py",
@@ -239,6 +246,10 @@ RELEASE_INVARIANT_PATHS = frozenset({
     # the F2.4 lane disclosed. Closed additively here (label parity — same
     # rule as the two blocks above; additive-literal precedent D10/#419).
     "supervisor/update_candidate.py",
+    # The owner Restore body and the official update-source selection left the
+    # protected git_ops facade for these leaves (label parity, as above).
+    "supervisor/update_recovery.py",
+    "supervisor/update_source.py",
 })
 
 PROTECTED_RUNTIME_PATH_PREFIXES = FROZEN_CONTRACT_PATH_PREFIXES

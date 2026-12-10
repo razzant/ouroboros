@@ -1148,6 +1148,7 @@
                   "official": false,
                   "pitch": "",
                   "recommended": false,
+                  "source_view": "builtin|",
                   "title": ""
                 },
                 {
@@ -1162,6 +1163,7 @@
                   "official": false,
                   "pitch": "",
                   "recommended": false,
+                  "source_view": "builtin|",
                   "title": ""
                 }
               ],
@@ -1244,6 +1246,7 @@
                   "official": false,
                   "pitch": "",
                   "recommended": false,
+                  "source_view": "builtin|",
                   "title": ""
                 },
                 {
@@ -1258,6 +1261,7 @@
                   "official": false,
                   "pitch": "",
                   "recommended": false,
+                  "source_view": "builtin|",
                   "title": ""
                 }
               ],
@@ -3275,7 +3279,7 @@
             "summary_id": "task-terminal:gallery-share-card",
             "summary_kind": "terminal_root_projection",
             "token": "0000000000000000000000000000000e",
-            "written_at": "2026-11-20T12:00:29+00:00"
+            "written_at": "2026-11-20T12:00:30+00:00"
           },
           "canonical_terminal_projection_origin": "terminal_transition",
           "canonical_terminal_projection_ready": null,
@@ -3287,7 +3291,7 @@
             "delivery_receipt_coverage": "not_observed_by_tool_trace",
             "delivery_results": [],
             "delivery_results_omitted": 0,
-            "observed_at": "2026-11-20T12:00:14+00:00",
+            "observed_at": "2026-11-20T12:00:15+00:00",
             "skill_history_coverage": {
               "complete": true,
               "gap_reasons": [],
@@ -3436,7 +3440,7 @@
             "schema_version": 1
           },
           "owner_mailbox": {
-            "captured_at": "2026-11-20T12:00:18+00:00",
+            "captured_at": "2026-11-20T12:00:19+00:00",
             "read_complete": true,
             "rows": [],
             "schema": 1,
@@ -3543,7 +3547,7 @@
             "actor_intervals": [
               {
                 "basis": "host_task_lifetime",
-                "end": "2026-11-20T12:00:19+00:00",
+                "end": "2026-11-20T12:00:20+00:00",
                 "id": "task:gallery-share-card",
                 "kind": "supervisor",
                 "parent_task_id": null,
@@ -3588,7 +3592,7 @@
               "overlap_sec": 0.0,
               "peak_observed_actors": 0
             },
-            "published_at": "2026-11-20T12:00:20+00:00",
+            "published_at": "2026-11-20T12:00:21+00:00",
             "refused_starts": [],
             "revision": 2,
             "root_task_id": "gallery-share-card",
@@ -3652,7 +3656,7 @@
               "started_at": null,
               "task_attempt": null
             },
-            "occurred_at": "2026-11-20T12:00:19+00:00",
+            "occurred_at": "2026-11-20T12:00:20+00:00",
             "source": "executor_terminal",
             "v": 1
           },
@@ -3661,13 +3665,13 @@
           "total_rounds": 0,
           "trace_refs": {},
           "trace_summary": "## Tool trace (0 calls, 0 errors)\nNo tool calls.",
-          "ts": "2026-11-20T12:00:17+00:00",
+          "ts": "2026-11-20T12:00:18+00:00",
           "unknown_unmetered": 0,
           "unresolved_upper_bound_usd": 0.0,
-          "updated_at": "2026-11-20T12:00:33+00:00",
+          "updated_at": "2026-11-20T12:00:34+00:00",
           "use_local_model": null,
           "verification_ledger": {
-            "created_at": "2026-11-20T12:00:15+00:00",
+            "created_at": "2026-11-20T12:00:16+00:00",
             "entries": [
               {
                 "kind": "objective_outcome",
@@ -3769,14 +3773,14 @@
       "frames": [],
       "history": [
         {
-          "after_cursor": "eyJ2IjoxLCJjaGF0X2lkIjoxLCJ2aWV3IjoiN2NiMWIzOTBjMTZhNzFmYzljYmVlODUxMGUzYzVmNWIwNjQwZTA5ZjdjZTM2OGNmZTQxZjNmMmEzYjkzZTRhNiIsInVwcGVyIjp7ImNoYXQiOjI1NjgsInByb2dyZXNzIjoxMDAyfSwidW5maW5pc2hlZCI6W10sInF1b3RhcyI6eyJodW1hbiI6NTAsInByb2dyZXNzIjo2MH0sImtpbmQiOiJhZnRlciIsImJlZm9yZSI6eyJjaGF0IjoyNTY4LCJwcm9ncmVzcyI6MTAwMn0sInF1aWV0IjpmYWxzZSwibm90ZXMiOiIiLCJ0YXNrcyI6eyJnYWxsZXJ5LXNoYXJlLWNhcmQiOjh9LCJuZXdlc3QiOiIyMDI2LTExLTIwVDEyOjAwOjA5KzAwOjAwIiwibGlmZWN5Y2xlIjpmYWxzZX0",
+          "after_cursor": "eyJ2IjoxLCJjaGF0X2lkIjoxLCJ2aWV3IjoiN2NiMWIzOTBjMTZhNzFmYzljYmVlODUxMGUzYzVmNWIwNjQwZTA5ZjdjZTM2OGNmZTQxZjNmMmEzYjkzZTRhNiIsInVwcGVyIjp7ImNoYXQiOjI2NzIsInByb2dyZXNzIjoxMDAyfSwidW5maW5pc2hlZCI6W10sInF1b3RhcyI6eyJodW1hbiI6NTAsInByb2dyZXNzIjo2MH0sImtpbmQiOiJhZnRlciIsImJlZm9yZSI6eyJjaGF0IjoyNjcyLCJwcm9ncmVzcyI6MTAwMn0sInF1aWV0IjpmYWxzZSwibm90ZXMiOiIiLCJ0YXNrcyI6eyJnYWxsZXJ5LXNoYXJlLWNhcmQiOjh9LCJuZXdlc3QiOiIyMDI2LTExLTIwVDEyOjAwOjA5KzAwOjAwIiwibGlmZWN5Y2xlIjpmYWxzZX0",
           "coverage": {
             "spans": {
               "chat": {
                 "chain": "dialog",
                 "from": 0,
                 "gaps": [],
-                "to": 2568
+                "to": 2672
               },
               "progress": {
                 "chain": "dialog",
@@ -3786,7 +3790,7 @@
               }
             },
             "upper": {
-              "chat": 2568,
+              "chat": 2672,
               "progress": 1002
             },
             "v": 1,
@@ -3813,6 +3817,7 @@
               "task_id": "gallery-share-card",
               "task_terminal_status": "completed",
               "text": "💬 Reading both saved reports first: the summary, then the material it points to.",
+              "title": "Compare the project summary before and after moving its supporting material into the reader",
               "ts": "2026-11-20T12:00:05+00:00"
             },
             {
@@ -3825,6 +3830,7 @@
                 "eligible": false,
                 "refusal": "author_finished"
               },
+              "convertible_to_project": false,
               "cost_accounting_status": "available",
               "cost_custody": {
                 "closed_unrecorded_run_ids": [],
@@ -3904,11 +3910,12 @@
                   "started_at": null,
                   "task_attempt": null
                 },
-                "occurred_at": "2026-11-20T12:00:19+00:00",
+                "occurred_at": "2026-11-20T12:00:20+00:00",
                 "source": "executor_terminal",
                 "v": 1
               },
               "text": "💬 Comparing the two summaries at the working width and in a narrow room.",
+              "title": "Compare the project summary before and after moving its supporting material into the reader",
               "tool_evidence": {
                 "coverage": {
                   "archive_sources": [],
@@ -3947,6 +3954,7 @@
                 "eligible": false,
                 "refusal": "author_finished"
               },
+              "convertible_to_project": false,
               "cost_accounting_status": "available",
               "cost_custody": {
                 "closed_unrecorded_run_ids": [],
@@ -4017,6 +4025,7 @@
               "sender_label": "",
               "sender_session_id": "",
               "source": "",
+              "suggested_name": "Compare the project summary before and after moving its supporting material into the reader",
               "system_type": "",
               "task_id": "gallery-share-card",
               "task_terminal_status": "completed",
@@ -4028,17 +4037,20 @@
                   "started_at": null,
                   "task_attempt": null
                 },
-                "occurred_at": "2026-11-20T12:00:19+00:00",
+                "occurred_at": "2026-11-20T12:00:20+00:00",
                 "source": "executor_terminal",
                 "v": 1
               },
               "text": "Keep the summary first.\n\n## Why\n\n1. **The decision stays visible** at the working width.\n2. **The source opens** separately, whole.\n\nCheck it with `make check` before you send it.",
+              "title": "Compare the project summary before and after moving its supporting material into the reader",
               "ts": "2026-11-20T12:00:09+00:00",
               "unknown_unmetered": 0,
               "unresolved_upper_bound_usd": 0.0
             },
             {
+              "convertible_to_project": false,
               "historical_terminal": {
+                "convertible_to_project": false,
                 "phase": "done",
                 "provenance": "canonical_task_result_after_finalization",
                 "quiet_effective": false,
@@ -4052,11 +4064,12 @@
                     "started_at": null,
                     "task_attempt": null
                   },
-                  "occurred_at": "2026-11-20T12:00:19+00:00",
+                  "occurred_at": "2026-11-20T12:00:20+00:00",
                   "source": "executor_terminal",
                   "v": 1
                 },
-                "ts": "2026-11-20T12:00:29+00:00",
+                "title": "Compare the project summary before and after moving its supporting material into the reader",
+                "ts": "2026-11-20T12:00:30+00:00",
                 "wake_silent": false
               },
               "history_id": "chat:613",
@@ -4068,7 +4081,7 @@
               "quiet_effective": false,
               "reply_author_label": "System",
               "role": "system",
-              "row_address": "row:1@2026-11-20T12:00:29+00:00#524cc7d05f69",
+              "row_address": "row:1@2026-11-20T12:00:30+00:00#3d12e6600168",
               "suggested_name": "Compare the project summary before and after moving its supporting material into the reader",
               "summary_kind": "terminal_root_projection",
               "system_type": "task_summary",
@@ -4081,17 +4094,18 @@
                   "started_at": null,
                   "task_attempt": null
                 },
-                "occurred_at": "2026-11-20T12:00:19+00:00",
+                "occurred_at": "2026-11-20T12:00:20+00:00",
                 "source": "executor_terminal",
                 "v": 1
               },
               "text": "",
-              "ts": "2026-11-20T12:00:29+00:00",
+              "title": "Compare the project summary before and after moving its supporting material into the reader",
+              "ts": "2026-11-20T12:00:30+00:00",
               "wake_silent": false
             }
           ],
           "next_cursor": null,
-          "page_cursor": "eyJ2IjoxLCJjaGF0X2lkIjoxLCJ2aWV3IjoiN2NiMWIzOTBjMTZhNzFmYzljYmVlODUxMGUzYzVmNWIwNjQwZTA5ZjdjZTM2OGNmZTQxZjNmMmEzYjkzZTRhNiIsInVwcGVyIjp7ImNoYXQiOjI1NjgsInByb2dyZXNzIjoxMDAyfSwidW5maW5pc2hlZCI6W10sInF1b3RhcyI6eyJodW1hbiI6NTAsInByb2dyZXNzIjo2MH0sImtpbmQiOiJwYWdlIiwiYmVmb3JlIjp7ImNoYXQiOjI1NjgsInByb2dyZXNzIjoxMDAyfSwicXVpZXQiOmZhbHNlLCJsb3dlciI6eyJjaGF0IjowLCJwcm9ncmVzcyI6MH0sInJlY2VudCI6dHJ1ZX0",
+          "page_cursor": "eyJ2IjoxLCJjaGF0X2lkIjoxLCJ2aWV3IjoiN2NiMWIzOTBjMTZhNzFmYzljYmVlODUxMGUzYzVmNWIwNjQwZTA5ZjdjZTM2OGNmZTQxZjNmMmEzYjkzZTRhNiIsInVwcGVyIjp7ImNoYXQiOjI2NzIsInByb2dyZXNzIjoxMDAyfSwidW5maW5pc2hlZCI6W10sInF1b3RhcyI6eyJodW1hbiI6NTAsInByb2dyZXNzIjo2MH0sImtpbmQiOiJwYWdlIiwiYmVmb3JlIjp7ImNoYXQiOjI2NzIsInByb2dyZXNzIjoxMDAyfSwicXVpZXQiOmZhbHNlLCJsb3dlciI6eyJjaGF0IjowLCJwcm9ncmVzcyI6MH0sInJlY2VudCI6dHJ1ZX0",
           "window": {
             "complete": true,
             "latest_message": {
@@ -4156,7 +4170,7 @@
             "summary_id": "task-terminal:gallery-share-letter",
             "summary_kind": "terminal_root_projection",
             "token": "0000000000000000000000000000000e",
-            "written_at": "2026-11-20T12:00:29+00:00"
+            "written_at": "2026-11-20T12:00:30+00:00"
           },
           "canonical_terminal_projection_origin": "terminal_transition",
           "canonical_terminal_projection_ready": null,
@@ -4168,7 +4182,7 @@
             "delivery_receipt_coverage": "not_observed_by_tool_trace",
             "delivery_results": [],
             "delivery_results_omitted": 0,
-            "observed_at": "2026-11-20T12:00:14+00:00",
+            "observed_at": "2026-11-20T12:00:15+00:00",
             "skill_history_coverage": {
               "complete": true,
               "gap_reasons": [],
@@ -4317,7 +4331,7 @@
             "schema_version": 1
           },
           "owner_mailbox": {
-            "captured_at": "2026-11-20T12:00:18+00:00",
+            "captured_at": "2026-11-20T12:00:19+00:00",
             "read_complete": true,
             "rows": [],
             "schema": 1,
@@ -4424,7 +4438,7 @@
             "actor_intervals": [
               {
                 "basis": "host_task_lifetime",
-                "end": "2026-11-20T12:00:19+00:00",
+                "end": "2026-11-20T12:00:20+00:00",
                 "id": "task:gallery-share-letter",
                 "kind": "supervisor",
                 "parent_task_id": null,
@@ -4469,7 +4483,7 @@
               "overlap_sec": 0.0,
               "peak_observed_actors": 0
             },
-            "published_at": "2026-11-20T12:00:20+00:00",
+            "published_at": "2026-11-20T12:00:21+00:00",
             "refused_starts": [],
             "revision": 2,
             "root_task_id": "gallery-share-letter",
@@ -4533,7 +4547,7 @@
               "started_at": null,
               "task_attempt": null
             },
-            "occurred_at": "2026-11-20T12:00:19+00:00",
+            "occurred_at": "2026-11-20T12:00:20+00:00",
             "source": "executor_terminal",
             "v": 1
           },
@@ -4542,13 +4556,13 @@
           "total_rounds": 0,
           "trace_refs": {},
           "trace_summary": "## Tool trace (0 calls, 0 errors)\nNo tool calls.",
-          "ts": "2026-11-20T12:00:17+00:00",
+          "ts": "2026-11-20T12:00:18+00:00",
           "unknown_unmetered": 0,
           "unresolved_upper_bound_usd": 0.0,
-          "updated_at": "2026-11-20T12:00:33+00:00",
+          "updated_at": "2026-11-20T12:00:34+00:00",
           "use_local_model": null,
           "verification_ledger": {
-            "created_at": "2026-11-20T12:00:15+00:00",
+            "created_at": "2026-11-20T12:00:16+00:00",
             "entries": [
               {
                 "kind": "objective_outcome",
@@ -4650,14 +4664,14 @@
       "frames": [],
       "history": [
         {
-          "after_cursor": "eyJ2IjoxLCJjaGF0X2lkIjoxLCJ2aWV3IjoiN2NiMWIzOTBjMTZhNzFmYzljYmVlODUxMGUzYzVmNWIwNjQwZTA5ZjdjZTM2OGNmZTQxZjNmMmEzYjkzZTRhNiIsInVwcGVyIjp7ImNoYXQiOjI0MDMsInByb2dyZXNzIjoxMDEwfSwidW5maW5pc2hlZCI6W10sInF1b3RhcyI6eyJodW1hbiI6NTAsInByb2dyZXNzIjo2MH0sImtpbmQiOiJhZnRlciIsImJlZm9yZSI6eyJjaGF0IjoyNDAzLCJwcm9ncmVzcyI6MTAxMH0sInF1aWV0IjpmYWxzZSwibm90ZXMiOiIiLCJ0YXNrcyI6eyJnYWxsZXJ5LXNoYXJlLWxldHRlciI6OH0sIm5ld2VzdCI6IjIwMjYtMTEtMjBUMTI6MDA6MDkrMDA6MDAiLCJsaWZlY3ljbGUiOmZhbHNlfQ",
+          "after_cursor": "eyJ2IjoxLCJjaGF0X2lkIjoxLCJ2aWV3IjoiN2NiMWIzOTBjMTZhNzFmYzljYmVlODUxMGUzYzVmNWIwNjQwZTA5ZjdjZTM2OGNmZTQxZjNmMmEzYjkzZTRhNiIsInVwcGVyIjp7ImNoYXQiOjI1MDcsInByb2dyZXNzIjoxMDEwfSwidW5maW5pc2hlZCI6W10sInF1b3RhcyI6eyJodW1hbiI6NTAsInByb2dyZXNzIjo2MH0sImtpbmQiOiJhZnRlciIsImJlZm9yZSI6eyJjaGF0IjoyNTA3LCJwcm9ncmVzcyI6MTAxMH0sInF1aWV0IjpmYWxzZSwibm90ZXMiOiIiLCJ0YXNrcyI6eyJnYWxsZXJ5LXNoYXJlLWxldHRlciI6OH0sIm5ld2VzdCI6IjIwMjYtMTEtMjBUMTI6MDA6MDkrMDA6MDAiLCJsaWZlY3ljbGUiOmZhbHNlfQ",
           "coverage": {
             "spans": {
               "chat": {
                 "chain": "dialog",
                 "from": 0,
                 "gaps": [],
-                "to": 2403
+                "to": 2507
               },
               "progress": {
                 "chain": "dialog",
@@ -4667,7 +4681,7 @@
               }
             },
             "upper": {
-              "chat": 2403,
+              "chat": 2507,
               "progress": 1010
             },
             "v": 1,
@@ -4694,6 +4708,7 @@
               "task_id": "gallery-share-letter",
               "task_terminal_status": "completed",
               "text": "💬 Reading both saved reports first: the summary, then the material it points to.",
+              "title": "Compare the project summary before and after moving its supporting material into the reader",
               "ts": "2026-11-20T12:00:05+00:00"
             },
             {
@@ -4706,6 +4721,7 @@
                 "eligible": false,
                 "refusal": "author_finished"
               },
+              "convertible_to_project": false,
               "cost_accounting_status": "available",
               "cost_custody": {
                 "closed_unrecorded_run_ids": [],
@@ -4785,11 +4801,12 @@
                   "started_at": null,
                   "task_attempt": null
                 },
-                "occurred_at": "2026-11-20T12:00:19+00:00",
+                "occurred_at": "2026-11-20T12:00:20+00:00",
                 "source": "executor_terminal",
                 "v": 1
               },
               "text": "💬 Comparing the two summaries at the working width and in a narrow room.",
+              "title": "Compare the project summary before and after moving its supporting material into the reader",
               "tool_evidence": {
                 "coverage": {
                   "archive_sources": [],
@@ -4828,6 +4845,7 @@
                 "eligible": false,
                 "refusal": "author_finished"
               },
+              "convertible_to_project": false,
               "cost_accounting_status": "available",
               "cost_custody": {
                 "closed_unrecorded_run_ids": [],
@@ -4898,6 +4916,7 @@
               "sender_label": "",
               "sender_session_id": "",
               "source": "",
+              "suggested_name": "Compare the project summary before and after moving its supporting material into the reader",
               "system_type": "",
               "task_id": "gallery-share-letter",
               "task_terminal_status": "completed",
@@ -4909,17 +4928,20 @@
                   "started_at": null,
                   "task_attempt": null
                 },
-                "occurred_at": "2026-11-20T12:00:19+00:00",
+                "occurred_at": "2026-11-20T12:00:20+00:00",
                 "source": "executor_terminal",
                 "v": 1
               },
               "text": "Done.",
+              "title": "Compare the project summary before and after moving its supporting material into the reader",
               "ts": "2026-11-20T12:00:09+00:00",
               "unknown_unmetered": 0,
               "unresolved_upper_bound_usd": 0.0
             },
             {
+              "convertible_to_project": false,
               "historical_terminal": {
+                "convertible_to_project": false,
                 "phase": "done",
                 "provenance": "canonical_task_result_after_finalization",
                 "quiet_effective": false,
@@ -4933,11 +4955,12 @@
                     "started_at": null,
                     "task_attempt": null
                   },
-                  "occurred_at": "2026-11-20T12:00:19+00:00",
+                  "occurred_at": "2026-11-20T12:00:20+00:00",
                   "source": "executor_terminal",
                   "v": 1
                 },
-                "ts": "2026-11-20T12:00:29+00:00",
+                "title": "Compare the project summary before and after moving its supporting material into the reader",
+                "ts": "2026-11-20T12:00:30+00:00",
                 "wake_silent": false
               },
               "history_id": "chat:438",
@@ -4949,7 +4972,7 @@
               "quiet_effective": false,
               "reply_author_label": "System",
               "role": "system",
-              "row_address": "row:1@2026-11-20T12:00:29+00:00#8e12a3d0a176",
+              "row_address": "row:1@2026-11-20T12:00:30+00:00#b329b89d9bdf",
               "suggested_name": "Compare the project summary before and after moving its supporting material into the reader",
               "summary_kind": "terminal_root_projection",
               "system_type": "task_summary",
@@ -4962,12 +4985,13 @@
                   "started_at": null,
                   "task_attempt": null
                 },
-                "occurred_at": "2026-11-20T12:00:19+00:00",
+                "occurred_at": "2026-11-20T12:00:20+00:00",
                 "source": "executor_terminal",
                 "v": 1
               },
               "text": "",
-              "ts": "2026-11-20T12:00:29+00:00",
+              "title": "Compare the project summary before and after moving its supporting material into the reader",
+              "ts": "2026-11-20T12:00:30+00:00",
               "wake_silent": false
             },
             {
@@ -5146,7 +5170,7 @@
             }
           ],
           "next_cursor": null,
-          "page_cursor": "eyJ2IjoxLCJjaGF0X2lkIjoxLCJ2aWV3IjoiN2NiMWIzOTBjMTZhNzFmYzljYmVlODUxMGUzYzVmNWIwNjQwZTA5ZjdjZTM2OGNmZTQxZjNmMmEzYjkzZTRhNiIsInVwcGVyIjp7ImNoYXQiOjI0MDMsInByb2dyZXNzIjoxMDEwfSwidW5maW5pc2hlZCI6W10sInF1b3RhcyI6eyJodW1hbiI6NTAsInByb2dyZXNzIjo2MH0sImtpbmQiOiJwYWdlIiwiYmVmb3JlIjp7ImNoYXQiOjI0MDMsInByb2dyZXNzIjoxMDEwfSwicXVpZXQiOmZhbHNlLCJsb3dlciI6eyJjaGF0IjowLCJwcm9ncmVzcyI6MH0sInJlY2VudCI6dHJ1ZX0",
+          "page_cursor": "eyJ2IjoxLCJjaGF0X2lkIjoxLCJ2aWV3IjoiN2NiMWIzOTBjMTZhNzFmYzljYmVlODUxMGUzYzVmNWIwNjQwZTA5ZjdjZTM2OGNmZTQxZjNmMmEzYjkzZTRhNiIsInVwcGVyIjp7ImNoYXQiOjI1MDcsInByb2dyZXNzIjoxMDEwfSwidW5maW5pc2hlZCI6W10sInF1b3RhcyI6eyJodW1hbiI6NTAsInByb2dyZXNzIjo2MH0sImtpbmQiOiJwYWdlIiwiYmVmb3JlIjp7ImNoYXQiOjI1MDcsInByb2dyZXNzIjoxMDEwfSwicXVpZXQiOmZhbHNlLCJsb3dlciI6eyJjaGF0IjowLCJwcm9ncmVzcyI6MH0sInJlY2VudCI6dHJ1ZX0",
           "window": {
             "complete": true,
             "latest_message": {
@@ -5214,7 +5238,7 @@
             "summary_id": "task-terminal:gallery-share-table",
             "summary_kind": "terminal_root_projection",
             "token": "0000000000000000000000000000000e",
-            "written_at": "2026-11-20T12:00:29+00:00"
+            "written_at": "2026-11-20T12:00:30+00:00"
           },
           "canonical_terminal_projection_origin": "terminal_transition",
           "canonical_terminal_projection_ready": null,
@@ -5226,7 +5250,7 @@
             "delivery_receipt_coverage": "not_observed_by_tool_trace",
             "delivery_results": [],
             "delivery_results_omitted": 0,
-            "observed_at": "2026-11-20T12:00:14+00:00",
+            "observed_at": "2026-11-20T12:00:15+00:00",
             "skill_history_coverage": {
               "complete": true,
               "gap_reasons": [],
@@ -5375,7 +5399,7 @@
             "schema_version": 1
           },
           "owner_mailbox": {
-            "captured_at": "2026-11-20T12:00:18+00:00",
+            "captured_at": "2026-11-20T12:00:19+00:00",
             "read_complete": true,
             "rows": [],
             "schema": 1,
@@ -5482,7 +5506,7 @@
             "actor_intervals": [
               {
                 "basis": "host_task_lifetime",
-                "end": "2026-11-20T12:00:19+00:00",
+                "end": "2026-11-20T12:00:20+00:00",
                 "id": "task:gallery-share-table",
                 "kind": "supervisor",
                 "parent_task_id": null,
@@ -5527,7 +5551,7 @@
               "overlap_sec": 0.0,
               "peak_observed_actors": 0
             },
-            "published_at": "2026-11-20T12:00:20+00:00",
+            "published_at": "2026-11-20T12:00:21+00:00",
             "refused_starts": [],
             "revision": 2,
             "root_task_id": "gallery-share-table",
@@ -5591,7 +5615,7 @@
               "started_at": null,
               "task_attempt": null
             },
-            "occurred_at": "2026-11-20T12:00:19+00:00",
+            "occurred_at": "2026-11-20T12:00:20+00:00",
             "source": "executor_terminal",
             "v": 1
           },
@@ -5600,13 +5624,13 @@
           "total_rounds": 0,
           "trace_refs": {},
           "trace_summary": "## Tool trace (0 calls, 0 errors)\nNo tool calls.",
-          "ts": "2026-11-20T12:00:17+00:00",
+          "ts": "2026-11-20T12:00:18+00:00",
           "unknown_unmetered": 0,
           "unresolved_upper_bound_usd": 0.0,
-          "updated_at": "2026-11-20T12:00:33+00:00",
+          "updated_at": "2026-11-20T12:00:34+00:00",
           "use_local_model": null,
           "verification_ledger": {
-            "created_at": "2026-11-20T12:00:15+00:00",
+            "created_at": "2026-11-20T12:00:16+00:00",
             "entries": [
               {
                 "kind": "objective_outcome",
@@ -5708,14 +5732,14 @@
       "frames": [],
       "history": [
         {
-          "after_cursor": "eyJ2IjoxLCJjaGF0X2lkIjoxLCJ2aWV3IjoiN2NiMWIzOTBjMTZhNzFmYzljYmVlODUxMGUzYzVmNWIwNjQwZTA5ZjdjZTM2OGNmZTQxZjNmMmEzYjkzZTRhNiIsInVwcGVyIjp7ImNoYXQiOjI1NDEsInByb2dyZXNzIjoxMDA2fSwidW5maW5pc2hlZCI6W10sInF1b3RhcyI6eyJodW1hbiI6NTAsInByb2dyZXNzIjo2MH0sImtpbmQiOiJhZnRlciIsImJlZm9yZSI6eyJjaGF0IjoyNTQxLCJwcm9ncmVzcyI6MTAwNn0sInF1aWV0IjpmYWxzZSwibm90ZXMiOiIiLCJ0YXNrcyI6eyJnYWxsZXJ5LXNoYXJlLXRhYmxlIjo4fSwibmV3ZXN0IjoiMjAyNi0xMS0yMFQxMjowMDowOSswMDowMCIsImxpZmVjeWNsZSI6ZmFsc2V9",
+          "after_cursor": "eyJ2IjoxLCJjaGF0X2lkIjoxLCJ2aWV3IjoiN2NiMWIzOTBjMTZhNzFmYzljYmVlODUxMGUzYzVmNWIwNjQwZTA5ZjdjZTM2OGNmZTQxZjNmMmEzYjkzZTRhNiIsInVwcGVyIjp7ImNoYXQiOjI2NDUsInByb2dyZXNzIjoxMDA2fSwidW5maW5pc2hlZCI6W10sInF1b3RhcyI6eyJodW1hbiI6NTAsInByb2dyZXNzIjo2MH0sImtpbmQiOiJhZnRlciIsImJlZm9yZSI6eyJjaGF0IjoyNjQ1LCJwcm9ncmVzcyI6MTAwNn0sInF1aWV0IjpmYWxzZSwibm90ZXMiOiIiLCJ0YXNrcyI6eyJnYWxsZXJ5LXNoYXJlLXRhYmxlIjo4fSwibmV3ZXN0IjoiMjAyNi0xMS0yMFQxMjowMDowOSswMDowMCIsImxpZmVjeWNsZSI6ZmFsc2V9",
           "coverage": {
             "spans": {
               "chat": {
                 "chain": "dialog",
                 "from": 0,
                 "gaps": [],
-                "to": 2541
+                "to": 2645
               },
               "progress": {
                 "chain": "dialog",
@@ -5725,7 +5749,7 @@
               }
             },
             "upper": {
-              "chat": 2541,
+              "chat": 2645,
               "progress": 1006
             },
             "v": 1,
@@ -5752,6 +5776,7 @@
               "task_id": "gallery-share-table",
               "task_terminal_status": "completed",
               "text": "💬 Reading both saved reports first: the summary, then the material it points to.",
+              "title": "Compare the project summary before and after moving its supporting material into the reader",
               "ts": "2026-11-20T12:00:05+00:00"
             },
             {
@@ -5764,6 +5789,7 @@
                 "eligible": false,
                 "refusal": "author_finished"
               },
+              "convertible_to_project": false,
               "cost_accounting_status": "available",
               "cost_custody": {
                 "closed_unrecorded_run_ids": [],
@@ -5843,11 +5869,12 @@
                   "started_at": null,
                   "task_attempt": null
                 },
-                "occurred_at": "2026-11-20T12:00:19+00:00",
+                "occurred_at": "2026-11-20T12:00:20+00:00",
                 "source": "executor_terminal",
                 "v": 1
               },
               "text": "💬 Comparing the two summaries at the working width and in a narrow room.",
+              "title": "Compare the project summary before and after moving its supporting material into the reader",
               "tool_evidence": {
                 "coverage": {
                   "archive_sources": [],
@@ -5886,6 +5913,7 @@
                 "eligible": false,
                 "refusal": "author_finished"
               },
+              "convertible_to_project": false,
               "cost_accounting_status": "available",
               "cost_custody": {
                 "closed_unrecorded_run_ids": [],
@@ -5956,6 +5984,7 @@
               "sender_label": "",
               "sender_session_id": "",
               "source": "",
+              "suggested_name": "Compare the project summary before and after moving its supporting material into the reader",
               "system_type": "",
               "task_id": "gallery-share-table",
               "task_terminal_status": "completed",
@@ -5967,17 +5996,20 @@
                   "started_at": null,
                   "task_attempt": null
                 },
-                "occurred_at": "2026-11-20T12:00:19+00:00",
+                "occurred_at": "2026-11-20T12:00:20+00:00",
                 "source": "executor_terminal",
                 "v": 1
               },
               "text": "Both reports, side by side:\n\n| Report | Pages | Opens with |\n| --- | ---: | --- |\n| Summary | 2 | the decision |\n| Full report | 14 | the source |",
+              "title": "Compare the project summary before and after moving its supporting material into the reader",
               "ts": "2026-11-20T12:00:09+00:00",
               "unknown_unmetered": 0,
               "unresolved_upper_bound_usd": 0.0
             },
             {
+              "convertible_to_project": false,
               "historical_terminal": {
+                "convertible_to_project": false,
                 "phase": "done",
                 "provenance": "canonical_task_result_after_finalization",
                 "quiet_effective": false,
@@ -5991,11 +6023,12 @@
                     "started_at": null,
                     "task_attempt": null
                   },
-                  "occurred_at": "2026-11-20T12:00:19+00:00",
+                  "occurred_at": "2026-11-20T12:00:20+00:00",
                   "source": "executor_terminal",
                   "v": 1
                 },
-                "ts": "2026-11-20T12:00:29+00:00",
+                "title": "Compare the project summary before and after moving its supporting material into the reader",
+                "ts": "2026-11-20T12:00:30+00:00",
                 "wake_silent": false
               },
               "history_id": "chat:581",
@@ -6007,7 +6040,7 @@
               "quiet_effective": false,
               "reply_author_label": "System",
               "role": "system",
-              "row_address": "row:1@2026-11-20T12:00:29+00:00#24c219a5ca73",
+              "row_address": "row:1@2026-11-20T12:00:30+00:00#3ae8a596cbc9",
               "suggested_name": "Compare the project summary before and after moving its supporting material into the reader",
               "summary_kind": "terminal_root_projection",
               "system_type": "task_summary",
@@ -6020,17 +6053,18 @@
                   "started_at": null,
                   "task_attempt": null
                 },
-                "occurred_at": "2026-11-20T12:00:19+00:00",
+                "occurred_at": "2026-11-20T12:00:20+00:00",
                 "source": "executor_terminal",
                 "v": 1
               },
               "text": "",
-              "ts": "2026-11-20T12:00:29+00:00",
+              "title": "Compare the project summary before and after moving its supporting material into the reader",
+              "ts": "2026-11-20T12:00:30+00:00",
               "wake_silent": false
             }
           ],
           "next_cursor": null,
-          "page_cursor": "eyJ2IjoxLCJjaGF0X2lkIjoxLCJ2aWV3IjoiN2NiMWIzOTBjMTZhNzFmYzljYmVlODUxMGUzYzVmNWIwNjQwZTA5ZjdjZTM2OGNmZTQxZjNmMmEzYjkzZTRhNiIsInVwcGVyIjp7ImNoYXQiOjI1NDEsInByb2dyZXNzIjoxMDA2fSwidW5maW5pc2hlZCI6W10sInF1b3RhcyI6eyJodW1hbiI6NTAsInByb2dyZXNzIjo2MH0sImtpbmQiOiJwYWdlIiwiYmVmb3JlIjp7ImNoYXQiOjI1NDEsInByb2dyZXNzIjoxMDA2fSwicXVpZXQiOmZhbHNlLCJsb3dlciI6eyJjaGF0IjowLCJwcm9ncmVzcyI6MH0sInJlY2VudCI6dHJ1ZX0",
+          "page_cursor": "eyJ2IjoxLCJjaGF0X2lkIjoxLCJ2aWV3IjoiN2NiMWIzOTBjMTZhNzFmYzljYmVlODUxMGUzYzVmNWIwNjQwZTA5ZjdjZTM2OGNmZTQxZjNmMmEzYjkzZTRhNiIsInVwcGVyIjp7ImNoYXQiOjI2NDUsInByb2dyZXNzIjoxMDA2fSwidW5maW5pc2hlZCI6W10sInF1b3RhcyI6eyJodW1hbiI6NTAsInByb2dyZXNzIjo2MH0sImtpbmQiOiJwYWdlIiwiYmVmb3JlIjp7ImNoYXQiOjI2NDUsInByb2dyZXNzIjoxMDA2fSwicXVpZXQiOmZhbHNlLCJsb3dlciI6eyJjaGF0IjowLCJwcm9ncmVzcyI6MH0sInJlY2VudCI6dHJ1ZX0",
           "window": {
             "complete": true,
             "latest_message": {
@@ -6829,14 +6863,14 @@
       "frames": [],
       "history": [
         {
-          "after_cursor": "eyJ2IjoxLCJjaGF0X2lkIjoxLCJ2aWV3IjoiN2NiMWIzOTBjMTZhNzFmYzljYmVlODUxMGUzYzVmNWIwNjQwZTA5ZjdjZTM2OGNmZTQxZjNmMmEzYjkzZTRhNiIsInVwcGVyIjp7ImNoYXQiOjMwNTYsInByb2dyZXNzIjo5OTh9LCJ1bmZpbmlzaGVkIjpbXSwicXVvdGFzIjp7Imh1bWFuIjo1MCwicHJvZ3Jlc3MiOjYwfSwia2luZCI6ImFmdGVyIiwiYmVmb3JlIjp7ImNoYXQiOjMwNTYsInByb2dyZXNzIjo5OTh9LCJxdWlldCI6ZmFsc2UsIm5vdGVzIjoiIiwidGFza3MiOnsiZ2FsbGVyeS10YXNrLWRvbmUiOjh9LCJuZXdlc3QiOiIyMDI2LTExLTIwVDEyOjAwOjA5KzAwOjAwIiwibGlmZWN5Y2xlIjpmYWxzZX0",
+          "after_cursor": "eyJ2IjoxLCJjaGF0X2lkIjoxLCJ2aWV3IjoiN2NiMWIzOTBjMTZhNzFmYzljYmVlODUxMGUzYzVmNWIwNjQwZTA5ZjdjZTM2OGNmZTQxZjNmMmEzYjkzZTRhNiIsInVwcGVyIjp7ImNoYXQiOjMxNjAsInByb2dyZXNzIjo5OTh9LCJ1bmZpbmlzaGVkIjpbXSwicXVvdGFzIjp7Imh1bWFuIjo1MCwicHJvZ3Jlc3MiOjYwfSwia2luZCI6ImFmdGVyIiwiYmVmb3JlIjp7ImNoYXQiOjMxNjAsInByb2dyZXNzIjo5OTh9LCJxdWlldCI6ZmFsc2UsIm5vdGVzIjoiIiwidGFza3MiOnsiZ2FsbGVyeS10YXNrLWRvbmUiOjh9LCJuZXdlc3QiOiIyMDI2LTExLTIwVDEyOjAwOjA5KzAwOjAwIiwibGlmZWN5Y2xlIjpmYWxzZX0",
           "coverage": {
             "spans": {
               "chat": {
                 "chain": "dialog",
                 "from": 0,
                 "gaps": [],
-                "to": 3056
+                "to": 3160
               },
               "progress": {
                 "chain": "dialog",
@@ -6846,7 +6880,7 @@
               }
             },
             "upper": {
-              "chat": 3056,
+              "chat": 3160,
               "progress": 998
             },
             "v": 1,
@@ -6873,6 +6907,7 @@
               "task_id": "gallery-task-done",
               "task_terminal_status": "completed",
               "text": "💬 Reading both saved reports first: the summary, then the material it points to.",
+              "title": "Compare the project summary before and after moving its supporting material into the reader",
               "ts": "2026-11-20T12:00:05+00:00"
             },
             {
@@ -6885,6 +6920,7 @@
                 "eligible": false,
                 "refusal": "author_finished"
               },
+              "convertible_to_project": false,
               "cost_accounting_status": "available",
               "cost_custody": {
                 "closed_unrecorded_run_ids": [],
@@ -6969,6 +7005,7 @@
                 "v": 1
               },
               "text": "💬 Comparing the two summaries at the working width and in a narrow room.",
+              "title": "Compare the project summary before and after moving its supporting material into the reader",
               "tool_evidence": {
                 "coverage": {
                   "archive_sources": [],
@@ -7007,6 +7044,7 @@
                 "eligible": false,
                 "refusal": "author_finished"
               },
+              "convertible_to_project": false,
               "cost_accounting_status": "available",
               "cost_custody": {
                 "closed_unrecorded_run_ids": [],
@@ -7077,6 +7115,7 @@
               "sender_label": "",
               "sender_session_id": "",
               "source": "",
+              "suggested_name": "Compare the project summary before and after moving its supporting material into the reader",
               "system_type": "",
               "task_id": "gallery-task-done",
               "task_terminal_status": "completed",
@@ -7093,12 +7132,15 @@
                 "v": 1
               },
               "text": "## What should stay visible?\n\nThe summary is meant to tell a returning reader what changed, what they need to do next, and which decisions remain open.\n\n## What moves into details?\n\nKeep the exact source, the entire response, and the observations that explain its limitations. The technical explanation can open separately without shortening the original.\n\n- Leave the decision visible at the working width.\n- Keep the original wording selectable.\n- Show the same explanation when this message is read again.\n\n## Next step\n\nBefore accepting the change, compare this result on a wide display and in a narrow room. Repeat with a reader who has not seen the earlier work.",
+              "title": "Compare the project summary before and after moving its supporting material into the reader",
               "ts": "2026-11-20T12:00:09+00:00",
               "unknown_unmetered": 0,
               "unresolved_upper_bound_usd": 0.0
             },
             {
+              "convertible_to_project": false,
               "historical_terminal": {
+                "convertible_to_project": false,
                 "phase": "done",
                 "provenance": "canonical_task_result_after_finalization",
                 "quiet_effective": false,
@@ -7116,6 +7158,7 @@
                   "source": "executor_terminal",
                   "v": 1
                 },
+                "title": "Compare the project summary before and after moving its supporting material into the reader",
                 "ts": "2026-11-20T12:00:30+00:00",
                 "wake_silent": false
               },
@@ -7128,7 +7171,7 @@
               "quiet_effective": false,
               "reply_author_label": "System",
               "role": "system",
-              "row_address": "row:1@2026-11-20T12:00:30+00:00#dea04555914c",
+              "row_address": "row:1@2026-11-20T12:00:30+00:00#c0b0a847a60b",
               "suggested_name": "Compare the project summary before and after moving its supporting material into the reader",
               "summary_kind": "terminal_root_projection",
               "system_type": "task_summary",
@@ -7146,12 +7189,13 @@
                 "v": 1
               },
               "text": "",
+              "title": "Compare the project summary before and after moving its supporting material into the reader",
               "ts": "2026-11-20T12:00:30+00:00",
               "wake_silent": false
             }
           ],
           "next_cursor": null,
-          "page_cursor": "eyJ2IjoxLCJjaGF0X2lkIjoxLCJ2aWV3IjoiN2NiMWIzOTBjMTZhNzFmYzljYmVlODUxMGUzYzVmNWIwNjQwZTA5ZjdjZTM2OGNmZTQxZjNmMmEzYjkzZTRhNiIsInVwcGVyIjp7ImNoYXQiOjMwNTYsInByb2dyZXNzIjo5OTh9LCJ1bmZpbmlzaGVkIjpbXSwicXVvdGFzIjp7Imh1bWFuIjo1MCwicHJvZ3Jlc3MiOjYwfSwia2luZCI6InBhZ2UiLCJiZWZvcmUiOnsiY2hhdCI6MzA1NiwicHJvZ3Jlc3MiOjk5OH0sInF1aWV0IjpmYWxzZSwibG93ZXIiOnsiY2hhdCI6MCwicHJvZ3Jlc3MiOjB9LCJyZWNlbnQiOnRydWV9",
+          "page_cursor": "eyJ2IjoxLCJjaGF0X2lkIjoxLCJ2aWV3IjoiN2NiMWIzOTBjMTZhNzFmYzljYmVlODUxMGUzYzVmNWIwNjQwZTA5ZjdjZTM2OGNmZTQxZjNmMmEzYjkzZTRhNiIsInVwcGVyIjp7ImNoYXQiOjMxNjAsInByb2dyZXNzIjo5OTh9LCJ1bmZpbmlzaGVkIjpbXSwicXVvdGFzIjp7Imh1bWFuIjo1MCwicHJvZ3Jlc3MiOjYwfSwia2luZCI6InBhZ2UiLCJiZWZvcmUiOnsiY2hhdCI6MzE2MCwicHJvZ3Jlc3MiOjk5OH0sInF1aWV0IjpmYWxzZSwibG93ZXIiOnsiY2hhdCI6MCwicHJvZ3Jlc3MiOjB9LCJyZWNlbnQiOnRydWV9",
           "window": {
             "complete": true,
             "latest_message": {
@@ -7216,7 +7260,7 @@
             "summary_id": "task-terminal:gallery-task-failed",
             "summary_kind": "terminal_root_projection",
             "token": "0000000000000000000000000000000e",
-            "written_at": "2026-11-20T12:00:29+00:00"
+            "written_at": "2026-11-20T12:00:30+00:00"
           },
           "canonical_terminal_projection_origin": "terminal_transition",
           "canonical_terminal_projection_ready": null,
@@ -7228,7 +7272,7 @@
             "delivery_receipt_coverage": "not_observed_by_tool_trace",
             "delivery_results": [],
             "delivery_results_omitted": 0,
-            "observed_at": "2026-11-20T12:00:14+00:00",
+            "observed_at": "2026-11-20T12:00:15+00:00",
             "skill_history_coverage": {
               "complete": true,
               "gap_reasons": [],
@@ -7388,7 +7432,7 @@
             "schema_version": 1
           },
           "owner_mailbox": {
-            "captured_at": "2026-11-20T12:00:18+00:00",
+            "captured_at": "2026-11-20T12:00:19+00:00",
             "read_complete": true,
             "rows": [],
             "schema": 1,
@@ -7496,7 +7540,7 @@
             "actor_intervals": [
               {
                 "basis": "host_task_lifetime",
-                "end": "2026-11-20T12:00:19+00:00",
+                "end": "2026-11-20T12:00:20+00:00",
                 "id": "task:gallery-task-failed",
                 "kind": "supervisor",
                 "parent_task_id": null,
@@ -7541,7 +7585,7 @@
               "overlap_sec": 0.0,
               "peak_observed_actors": 0
             },
-            "published_at": "2026-11-20T12:00:20+00:00",
+            "published_at": "2026-11-20T12:00:21+00:00",
             "refused_starts": [],
             "revision": 2,
             "root_task_id": "gallery-task-failed",
@@ -7605,7 +7649,7 @@
               "started_at": null,
               "task_attempt": null
             },
-            "occurred_at": "2026-11-20T12:00:19+00:00",
+            "occurred_at": "2026-11-20T12:00:20+00:00",
             "source": "executor_terminal",
             "v": 1
           },
@@ -7614,13 +7658,13 @@
           "total_rounds": 0,
           "trace_refs": {},
           "trace_summary": "## Tool trace (0 calls, 0 errors)\nNo tool calls.",
-          "ts": "2026-11-20T12:00:17+00:00",
+          "ts": "2026-11-20T12:00:18+00:00",
           "unknown_unmetered": 0,
           "unresolved_upper_bound_usd": 0.0,
-          "updated_at": "2026-11-20T12:00:33+00:00",
+          "updated_at": "2026-11-20T12:00:34+00:00",
           "use_local_model": null,
           "verification_ledger": {
-            "created_at": "2026-11-20T12:00:15+00:00",
+            "created_at": "2026-11-20T12:00:16+00:00",
             "entries": [
               {
                 "kind": "loop_outcome",
@@ -7731,14 +7775,14 @@
       "frames": [],
       "history": [
         {
-          "after_cursor": "eyJ2IjoxLCJjaGF0X2lkIjoxLCJ2aWV3IjoiN2NiMWIzOTBjMTZhNzFmYzljYmVlODUxMGUzYzVmNWIwNjQwZTA5ZjdjZTM2OGNmZTQxZjNmMmEzYjkzZTRhNiIsInVwcGVyIjp7ImNoYXQiOjI3OTIsInByb2dyZXNzIjoxMDA2fSwidW5maW5pc2hlZCI6W10sInF1b3RhcyI6eyJodW1hbiI6NTAsInByb2dyZXNzIjo2MH0sImtpbmQiOiJhZnRlciIsImJlZm9yZSI6eyJjaGF0IjoyNzkyLCJwcm9ncmVzcyI6MTAwNn0sInF1aWV0IjpmYWxzZSwibm90ZXMiOiIiLCJ0YXNrcyI6eyJnYWxsZXJ5LXRhc2stZmFpbGVkIjo4fSwibmV3ZXN0IjoiMjAyNi0xMS0yMFQxMjowMDowOSswMDowMCIsImxpZmVjeWNsZSI6ZmFsc2V9",
+          "after_cursor": "eyJ2IjoxLCJjaGF0X2lkIjoxLCJ2aWV3IjoiN2NiMWIzOTBjMTZhNzFmYzljYmVlODUxMGUzYzVmNWIwNjQwZTA5ZjdjZTM2OGNmZTQxZjNmMmEzYjkzZTRhNiIsInVwcGVyIjp7ImNoYXQiOjI4OTYsInByb2dyZXNzIjoxMDA2fSwidW5maW5pc2hlZCI6W10sInF1b3RhcyI6eyJodW1hbiI6NTAsInByb2dyZXNzIjo2MH0sImtpbmQiOiJhZnRlciIsImJlZm9yZSI6eyJjaGF0IjoyODk2LCJwcm9ncmVzcyI6MTAwNn0sInF1aWV0IjpmYWxzZSwibm90ZXMiOiIiLCJ0YXNrcyI6eyJnYWxsZXJ5LXRhc2stZmFpbGVkIjo4fSwibmV3ZXN0IjoiMjAyNi0xMS0yMFQxMjowMDowOSswMDowMCIsImxpZmVjeWNsZSI6ZmFsc2V9",
           "coverage": {
             "spans": {
               "chat": {
                 "chain": "dialog",
                 "from": 0,
                 "gaps": [],
-                "to": 2792
+                "to": 2896
               },
               "progress": {
                 "chain": "dialog",
@@ -7748,7 +7792,7 @@
               }
             },
             "upper": {
-              "chat": 2792,
+              "chat": 2896,
               "progress": 1006
             },
             "v": 1,
@@ -7775,6 +7819,7 @@
               "task_id": "gallery-task-failed",
               "task_terminal_status": "failed",
               "text": "💬 Reading both saved reports first: the summary, then the material it points to.",
+              "title": "Compare the project summary before and after moving its supporting material into the reader",
               "ts": "2026-11-20T12:00:05+00:00"
             },
             {
@@ -7787,6 +7832,7 @@
                 "eligible": true,
                 "refusal": ""
               },
+              "convertible_to_project": false,
               "cost_accounting_status": "available",
               "cost_custody": {
                 "closed_unrecorded_run_ids": [],
@@ -7870,11 +7916,12 @@
                   "started_at": null,
                   "task_attempt": null
                 },
-                "occurred_at": "2026-11-20T12:00:19+00:00",
+                "occurred_at": "2026-11-20T12:00:20+00:00",
                 "source": "executor_terminal",
                 "v": 1
               },
               "text": "💬 Comparing the two summaries at the working width and in a narrow room.",
+              "title": "Compare the project summary before and after moving its supporting material into the reader",
               "tool_evidence": {
                 "coverage": {
                   "archive_sources": [],
@@ -7913,6 +7960,7 @@
                 "eligible": true,
                 "refusal": ""
               },
+              "convertible_to_project": false,
               "cost_accounting_status": "available",
               "cost_custody": {
                 "closed_unrecorded_run_ids": [],
@@ -7987,6 +8035,7 @@
               "sender_label": "",
               "sender_session_id": "",
               "source": "",
+              "suggested_name": "Compare the project summary before and after moving its supporting material into the reader",
               "system_type": "",
               "task_id": "gallery-task-failed",
               "task_terminal_status": "failed",
@@ -7998,17 +8047,21 @@
                   "started_at": null,
                   "task_attempt": null
                 },
-                "occurred_at": "2026-11-20T12:00:19+00:00",
+                "occurred_at": "2026-11-20T12:00:20+00:00",
                 "source": "executor_terminal",
                 "v": 1
               },
               "text": "Kept the comparison made so far; the model provider did not answer.",
+              "title": "Compare the project summary before and after moving its supporting material into the reader",
               "ts": "2026-11-20T12:00:09+00:00",
               "unknown_unmetered": 0,
               "unresolved_upper_bound_usd": 0.0
             },
             {
+              "_result_text_present": true,
+              "convertible_to_project": false,
               "historical_terminal": {
+                "convertible_to_project": false,
                 "phase": "error",
                 "provenance": "canonical_task_result_after_finalization",
                 "quiet_effective": false,
@@ -8022,11 +8075,12 @@
                     "started_at": null,
                     "task_attempt": null
                   },
-                  "occurred_at": "2026-11-20T12:00:19+00:00",
+                  "occurred_at": "2026-11-20T12:00:20+00:00",
                   "source": "executor_terminal",
                   "v": 1
                 },
-                "ts": "2026-11-20T12:00:29+00:00",
+                "title": "Compare the project summary before and after moving its supporting material into the reader",
+                "ts": "2026-11-20T12:00:30+00:00",
                 "wake_silent": false
               },
               "history_id": "chat:494",
@@ -8035,14 +8089,50 @@
                 "source": "chat"
               },
               "is_progress": false,
+              "outcome_axes": {
+                "artifacts": {
+                  "status": "not_applicable"
+                },
+                "execution": {
+                  "cosmetic_tool_errors": [],
+                  "failure": {
+                    "kind": "provider",
+                    "reason_code": "provider_unavailable"
+                  },
+                  "ignored_tool_errors": [],
+                  "policy_denials": [],
+                  "reason_code": "provider_unavailable",
+                  "recoveries": [],
+                  "status": "infra_failed",
+                  "unresolved_tool_errors": []
+                },
+                "lifecycle": {
+                  "status": "failed"
+                },
+                "objective": {
+                  "review_status": "skipped",
+                  "source": "none",
+                  "status": "not_evaluated"
+                },
+                "review": {
+                  "eligibility": "not_eligible",
+                  "rail": "provider_unavailable",
+                  "run_count": 0,
+                  "status": "skipped",
+                  "trigger": "forced_rail"
+                },
+                "schema_version": 1
+              },
               "quiet_effective": false,
+              "reason_code": "provider_unavailable",
               "reply_author_label": "System",
               "role": "system",
-              "row_address": "row:1@2026-11-20T12:00:29+00:00#9a9313b21cdb",
+              "row_address": "row:1@2026-11-20T12:00:30+00:00#f1d69107c587",
               "suggested_name": "Compare the project summary before and after moving its supporting material into the reader",
               "summary_kind": "terminal_root_projection",
               "system_type": "task_summary",
               "task_id": "gallery-task-failed",
+              "terminal_origin": "",
               "terminal_time": {
                 "attempt": {
                   "_attempt": null,
@@ -8051,17 +8141,18 @@
                   "started_at": null,
                   "task_attempt": null
                 },
-                "occurred_at": "2026-11-20T12:00:19+00:00",
+                "occurred_at": "2026-11-20T12:00:20+00:00",
                 "source": "executor_terminal",
                 "v": 1
               },
               "text": "",
-              "ts": "2026-11-20T12:00:29+00:00",
+              "title": "Compare the project summary before and after moving its supporting material into the reader",
+              "ts": "2026-11-20T12:00:30+00:00",
               "wake_silent": false
             }
           ],
           "next_cursor": null,
-          "page_cursor": "eyJ2IjoxLCJjaGF0X2lkIjoxLCJ2aWV3IjoiN2NiMWIzOTBjMTZhNzFmYzljYmVlODUxMGUzYzVmNWIwNjQwZTA5ZjdjZTM2OGNmZTQxZjNmMmEzYjkzZTRhNiIsInVwcGVyIjp7ImNoYXQiOjI3OTIsInByb2dyZXNzIjoxMDA2fSwidW5maW5pc2hlZCI6W10sInF1b3RhcyI6eyJodW1hbiI6NTAsInByb2dyZXNzIjo2MH0sImtpbmQiOiJwYWdlIiwiYmVmb3JlIjp7ImNoYXQiOjI3OTIsInByb2dyZXNzIjoxMDA2fSwicXVpZXQiOmZhbHNlLCJsb3dlciI6eyJjaGF0IjowLCJwcm9ncmVzcyI6MH0sInJlY2VudCI6dHJ1ZX0",
+          "page_cursor": "eyJ2IjoxLCJjaGF0X2lkIjoxLCJ2aWV3IjoiN2NiMWIzOTBjMTZhNzFmYzljYmVlODUxMGUzYzVmNWIwNjQwZTA5ZjdjZTM2OGNmZTQxZjNmMmEzYjkzZTRhNiIsInVwcGVyIjp7ImNoYXQiOjI4OTYsInByb2dyZXNzIjoxMDA2fSwidW5maW5pc2hlZCI6W10sInF1b3RhcyI6eyJodW1hbiI6NTAsInByb2dyZXNzIjo2MH0sImtpbmQiOiJwYWdlIiwiYmVmb3JlIjp7ImNoYXQiOjI4OTYsInByb2dyZXNzIjoxMDA2fSwicXVpZXQiOmZhbHNlLCJsb3dlciI6eyJjaGF0IjowLCJwcm9ncmVzcyI6MH0sInJlY2VudCI6dHJ1ZX0",
           "window": {
             "complete": true,
             "latest_message": {
@@ -8211,6 +8302,7 @@
               "_is_direct_chat": false,
               "cancelable": true,
               "continuation_offer": null,
+              "convertible_to_project": false,
               "history_id": "progress:511",
               "history_position": {
                 "offset": 511,
@@ -8398,6 +8490,7 @@
                   "target": "gallery-task-paused"
                 }
               ],
+              "convertible_to_project": false,
               "episode": {
                 "live": true,
                 "task_id": "gallery-task-paused"
@@ -8602,6 +8695,7 @@
               "_is_direct_chat": false,
               "cancelable": true,
               "continuation_offer": null,
+              "convertible_to_project": false,
               "history_id": "progress:513",
               "history_position": {
                 "offset": 513,
@@ -8776,6 +8870,7 @@
                   "target": "gallery-task-running"
                 }
               ],
+              "convertible_to_project": false,
               "episode": {
                 "live": true,
                 "task_id": "gallery-task-running"

@@ -337,7 +337,11 @@ def test_what_a_chain_proved_is_carried_by_value_so_later_generations_read_no_fu
     with _record_reads(q) as reads:
         q.queue.check_scheduled_tasks()
         q.queue.check_scheduled_tasks()
-    [next_task] = q.pending
+    # Its own occurrence, beside the old-template one republished from its receipt: its folder was recorded when it
+    # was written, so it starts rather than waiting on an unknown folder.
+    assert not _rows(q)[row["id"]].get("hold"), _rows(q)[row["id"]]["hold"]
+    [next_task] = [item for item in q.pending
+                   if (item["metadata"].get("schedule_occurrence") or {}).get("schedule_id") == row["id"]]
     _assert_carrier(next_task, True)
     assert reads == []
 
@@ -401,20 +405,32 @@ def test_a_generation_with_no_record_stops_the_proof_there(q):
     _assert_one_walk_each(reads, [chain[3], chain[2], "never-written"])
 
 
-def test_an_unreadable_generation_proves_nothing_and_the_next_pass_reads_it_again(q):
-    """Contention on one intermediate is no verdict: the queued occurrence keeps its carrier and converges when it reads."""
+def test_an_unreadable_generation_admits_nothing_and_the_same_claim_converts_once_it_reads(q):
+    """Contention on one intermediate is no verdict and admits no row: the claim waits a pass, unheld, and the same
+    occurrence (its token and task id) is admitted converted once its chain reads, each record read once a pass."""
+    from tests.test_schedule_occurrence import _rows
+
+    _owner_row(q)  # the owner's own row that a converted worker sees (_assert_consumers)
     chain = _generations(q, 4)
+    _old_followup_row(q, chain[-1], "s2")
 
     with _record_reads(q, busy=chain[1]) as reads:
-        task = _occurrence_of_a_follow_up_of(q, chain[-1])
-
-    _assert_carrier(task, False)
+        q.queue.check_scheduled_tasks()
+        q.queue.check_scheduled_tasks()
+    claimed = _rows(q)["s2"]
+    assert q.pending == [] and not claimed.get("hold"), claimed
     _assert_one_walk_each(reads, [chain[3], chain[2], chain[1]])
-    before = load_task_result(q.root, task["id"])["schedule_admission"]
+
     with _record_reads(q) as reads:
         q.queue.check_scheduled_tasks()
+    [task] = q.pending
     _assert_one_walk_each(reads, [*reversed(chain), "old-root"])
-    _read_back(q, task["id"], before, converted=True)
+    assert task["id"] == claimed["occurrence"]["task_id"]
+    _assert_carrier(task, True)
+    _assert_consumers(q, task, True)
+    receipt = load_task_result(q.root, task["id"])["schedule_admission"]
+    assert receipt["token"] == claimed["occurrence"]["token"]
+    _read_back(q, task["id"], receipt, converted=True)
 
 
 @pytest.mark.parametrize("names", [0, 1, 2], ids=["self", "two-records", "whole-chain"])

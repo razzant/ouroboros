@@ -267,6 +267,7 @@ def review_wave_budget_gate(
     processing_preferences: str | list = "",
     use_local: bool | list | None = None,
     session_slots: int = 0,
+    fetch_tariffs: bool = False,
 ) -> Optional[dict]:
     """Shared review-wave budget admission (v6.69.0).
 
@@ -286,7 +287,9 @@ def review_wave_budget_gate(
     below every limit (#1487): its summed seat bounds are disclosed, never an
     earlier refusal. A limit reached mid-wave refuses the remaining seats at
     their own reservation and dispatch fences, with custody of what was sent.
-    A wave declined here spent nothing. Fail-open on any error/unknown."""
+    A wave declined here spent nothing. Fail-open on any error/unknown. ``fetch_tariffs``: a binding wave (the commit
+    gate's, a plan ask's), which the reached global limit would refuse on an unknown seat price, reads that seat's
+    tariff once on this thread first (``usage_admission.review_wave_admission``)."""
     try:
         from ouroboros.usage_accounting import current_usage_scope
         from ouroboros.usage_admission import review_wave_admission
@@ -309,6 +312,7 @@ def review_wave_budget_gate(
             processing_preferences=processing_preferences,
             use_local=use_local,
             session_slots=session_slots,
+            fetch_tariffs=fetch_tariffs,
         )
         unpriced = int(admission.get("unpriced_slots") or 0)
         base = {
@@ -632,6 +636,27 @@ def build_goal_section(
         )
 
     return "\n".join(sections)
+
+
+class GoalForms:
+    """A packet's goal section in its two forms: whole, and with the tests exhibit compact
+    (``preflight_receipts.execution_section``). ``text`` is the form in use; ``shorten`` is the fit ladder's first
+    step (``compact_tests_exhibit``) and is ``None`` when the compact form is not the shorter one. The exhibit
+    frozen in the wave's record stays whole."""
+
+    def __init__(self, whole: str, compact: str) -> None:
+        self.whole = self.text = whole
+        self.shorten = (lambda: setattr(self, "text", compact)) if len(compact) < len(whole) else None
+
+
+def goal_forms(goal: str, scope: str, commit_message: str, owner_words: str, exhibit: Any,
+               diff_pulse: str) -> GoalForms:
+    """``build_goal_section`` with the tests exhibit's full text and with its compact form."""
+    from ouroboros.preflight_receipts import execution_section
+
+    return GoalForms(*(build_goal_section(goal, scope, commit_message, owner_words,
+                                          execution_section(exhibit, compact=compact), diff_pulse)
+                       for compact in (False, True)))
 
 
 def review_subject_pulse(review_root: Any, layer: str, managed: Any = None, frozen: Any = None) -> str:

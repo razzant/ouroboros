@@ -1,13 +1,14 @@
-"""Model-free source-address reconstruction during context-size recovery.
+"""Model-free source views and proof recovery at context boundaries.
 
-The compactor owns exact checkpoints, units and capsules. This leaf owns only
-which complete sources an emergency view represents and the facts it shows.
-It never writes a summary or claims that the mind understood an omitted body.
+The compactor owns exact checkpoints, units and capsules. This leaf projects
+their retained addresses and restores exposure evidence for its saved choices.
+It never retells a source or claims the mind understood it.
 """
 from __future__ import annotations
 
 import hashlib
 import logging
+import math
 import pathlib
 import json
 from collections import Counter, defaultdict, deque
@@ -15,9 +16,9 @@ from dataclasses import replace
 from typing import Any, Callable, Dict, List, Literal, Mapping, Optional, Sequence, Tuple
 
 from ouroboros import context_compaction as compaction
-from ouroboros.context_budget import (HOST_CONTEXT_KIND_KEY, ContextReclaimRequest, ContextReclaimReceipt, _AtomicUnit,
-                                      _Selection, bound_host_row, host_row_intact)
-from ouroboros.tool_result_record import read_tool_result_record
+from ouroboros.context_budget import (HOST_CONTEXT_KIND_KEY, NATIVE_TOOL_FOLD_HOLD_KEY, ContextReclaimRequest,
+                                      ContextReclaimReceipt, _AtomicUnit, _Selection, bound_host_row, host_row_intact)
+from ouroboros.tool_result_record import logical_tool_result_text, read_tool_result_record
 
 log = logging.getLogger(__name__)
 # The one record of superseded host state retired at a departure; a later record supersedes it.
@@ -46,11 +47,12 @@ def _obsolete_host_rows(messages: Sequence[Mapping[str, Any]]) -> set[int]:
     A facts, clock or roster row counts only while it is still exactly what its
     producer wrote (``context_budget.host_row_intact``): a row written before that
     binding, or changed since, stays whole for the mind to fold. Review copies,
-    skill snapshots and mark changes follow their producers' own supersession (typed
+    skill snapshots, mark changes and held note head changes follow their producers' own supersession (typed
     from birth, never merged into). Legacy/unlabelled prose stays raw, and neither an old
     warning nor a peer message is obsolete merely because the mind has already
     seen it. Provenance is typed; no text is matched.
     """
+    from ouroboros.held_note_relay import superseded_head_rows
     from ouroboros.loop_messages import CONTEXT_FACTS_NAME
     from ouroboros.mark_anchors import superseded_change_rows
     from ouroboros.peer_roster import ROSTER_SNAPSHOT_NAME, ROSTER_UPDATE_NAME
@@ -71,7 +73,7 @@ def _obsolete_host_rows(messages: Sequence[Mapping[str, Any]]) -> set[int]:
                         if row.get("role") == "user" and row.get(HOST_CONTEXT_KIND_KEY) in names
                         and host_row_intact(row))
     return (obsolete | set(obsolete_review_index_positions(messages)) | obsolete_snapshot_positions(messages)
-            | superseded_change_rows(messages))
+            | superseded_change_rows(messages) | superseded_head_rows(messages))
 
 
 
@@ -217,6 +219,270 @@ def retire_host_rows_after_fold(messages: list, receipt: dict, *, observed_messa
     return [row for i, row in enumerate(messages) if i not in obsolete]
 
 
+def _saved_compact_arguments(pending, rows, messages):
+    """Recognize only a unique queued invocation after the same observed source."""
+    # Match the prefix exactly as the pending fold will: a reseal can move its cache marker.
+    if compaction._view_source_messages(messages[:len(rows)]) != compaction._view_source_messages(rows):
+        return None
+    tail = messages[len(rows):]
+    queued = ("Working view requested. The next complete tool boundary preserves exact sources and checks "
+              "the full candidate before applying it; the resulting receipt reports actual changes.")
+    matches = []
+    for index, row in enumerate(tail):
+        if row.get("role") != "assistant":
+            continue
+        for call in row.get("tool_calls") or ():
+            fn, ident = call.get("function") or {}, call.get("id")
+            if fn.get("name") != "compact_context" or not ident:
+                continue
+            try:
+                args = json.loads(fn["arguments"])
+            except (KeyError, TypeError, ValueError, RecursionError):
+                continue
+            if (not isinstance(args, dict) or args.get("inspect")
+                    or args.get("working_note") != pending.get("working_note")
+                    or args.get("expected_view_revision") not in (None, "", pending.get("expected_view_revision"))):
+                continue
+            if args.get("keep_unit_ids") and list(pending.get("keep_unit_ids") or ()) != args["keep_unit_ids"]:
+                continue
+            # Match within this tool batch: a later reuse of the id is not this call's acknowledgment.
+            replies = []
+            for pos in range(index + 1, len(tail)):
+                result = tail[pos]
+                if result.get("role") != "tool":
+                    break
+                if result.get("tool_call_id") == ident:
+                    replies.append(result)
+            if len(replies) == 1 and logical_tool_result_text(replies[0].get("content")) == queued:
+                outcome = read_tool_result_record(replies[0])
+                # A legacy receipt may have no typed facts; a recorded failure still is not an acknowledgement.
+                if outcome["state"] != "not_started" and outcome["facts"]["is_error"] is not True:
+                    matches.append(args)
+    return matches[0] if len(matches) == 1 else None
+
+
+def _legacy_fold_requirements(pending, keep, messages):
+    """Require complete delivery if the old keep list could also name a tail fold.
+
+    The old producer discarded the selector after building the keep list. A
+    prefix plus standing rows cannot by itself distinguish a tail fold from an
+    equivalent keep choice. Enforce their common outcome when the origin is
+    lost: a fully shown selection still applies, a partial tail cannot apply.
+    """
+    from ouroboros.tools.compact_context import _standing_unit_ids, standing_rows
+
+    rows = (pending.get("observed") or {}).get("messages")
+    if not isinstance(rows, list) or not str(pending.get("working_note") or "").strip():
+        return ()
+    named, kept = set(pending.get("replace_note_ids") or ()), set(keep)
+    units = compaction.context_units(rows, scope="dialogue")
+    tools = [unit for unit in units if unit.unit_id not in kept and compaction.unit_kind(rows, unit) == "tool"]
+    if not tools:
+        return ()
+    named_at = {unit.start for unit in units if unit.unit_id in named}
+    standing = {index: owner for index, owner in standing_rows(rows).items() if owner not in named_at}
+    stand = _standing_unit_ids(units, standing, named)
+    prefix = [unit.unit_id for unit in units if unit.start < tools[0].start and unit.unit_id not in named]
+    expected = (*prefix, *(unit_id for unit_id in stand if unit_id not in prefix))
+    if tuple(keep) != expected:
+        return ()
+    args = _saved_compact_arguments(pending, rows, messages)
+    if args is not None and args.get("fold_last_n") is None:
+        explicit = args.get("keep_unit_ids")
+        if explicit is None or (explicit or stand) == list(keep):
+            return ()  # an acknowledged ordinary choice keeps its existing best-effort semantics
+    return tuple(unit.unit_id for unit in tools)
+
+
+# The same short identities on the physical and canonical sides; an entire exchange participates once.
+# Older manifests can derive these from their own retained ordinary projection, never from a bag of atoms.
+_ORDERED_TOOL_KEY = "exposure_ordered_exchanges_v1"
+
+
+def exchange_digest(rows, *, canonical=False, named=False):
+    """Identity of one bounded assistant span: its shown parts in order, beside the bindings of its calls and results.
+    The serial function lane binds a result by its call's name, every other lane by the call's ID."""
+    first, *results = rows
+    calls = [(call.get("function") or {}).get("name") if named else call.get("id") for call in first.get("tool_calls") or ()]
+    answers = [row.get("name" if named else "tool_call_id") for row in results]
+    if (len(calls) != len(answers) or not all(isinstance(key, str) and key for key in calls + answers)
+            or len(set(calls)) != len(calls) or set(calls) != set(answers)):
+        return None
+    sequence = []
+    atoms = compaction._source_atoms(rows, canonical=canonical, fields=Counter(), ordered=sequence)
+    if sequence and compaction.UNENCODABLE_SOURCE_ATOM not in atoms:
+        return compaction._sha256(compaction._canonical_bytes(("exchange", named, calls, answers, sequence)))
+    return None
+
+
+def native_exchange_digest(key, receipt):
+    """An exact native replay is that same visible span with an independently bound receipt."""
+    return compaction._sha256(compaction._canonical_bytes((key, receipt)))
+
+
+def _chat_exchange_digests(rows):
+    i = 0
+    while i < len(rows):
+        first = rows[i]
+        i += 1
+        if not isinstance(first, dict) or first.get("role") != "assistant":
+            continue
+        j = i
+        while j < len(rows) and isinstance(rows[j], dict) and rows[j].get("role") in {"tool", "function"}:
+            j += 1
+        results, i = rows[i:j], j
+        if i < len(rows) and rows[i] is None:
+            continue  # a masked next row may have been part of this exchange
+        named = bool(first.get("function_call")) and not first.get("tool_calls")
+        if named:
+            first = {**first, "tool_calls": [{"function": first["function_call"]}], "function_call": None}
+        if all(r.get("role") == ("function" if named else "tool") for r in results):
+            yield exchange_digest([first, *results], named=named)
+
+
+def exchange_form(payload):
+    """The one form a wire gives its exchanges: Responses items, the serial function lane's names, or Chat call IDs."""
+    rows = payload.get("messages")
+    if not isinstance(rows, list):
+        return "responses"
+    return "named" if any(isinstance(row, dict) and row.get("role") == "function" for row in rows) else "chat"
+
+
+def ordered_wire_exchanges(payload, *, responses_spans=None):
+    """Hashes only; run at the existing physical seam, not by reloading each healthy payload."""
+    try:
+        if isinstance(payload.get("messages"), list):
+            digests = _chat_exchange_digests(payload["messages"])
+        else:
+            from ouroboros.openai_responses_custody import response_exchange_digests
+
+            digests = response_exchange_digests(payload.get("input") or (), responses_spans)
+        return dict(Counter(key for key in digests if key is not None))
+    except (TypeError, KeyError, ValueError, AttributeError, RecursionError):
+        return {}  # unsupported evidence changes no send and never supplies a digest
+
+
+# What a canonical row holds of a native reply: its part kinds, each with the fields the row says or only a protocol reads.
+_HELD_BLOCKS = {"text": {"text"}, "tool_use": {"id", "name", "input", "caller"}}
+_HELD_ITEMS = {"message": {"id", "role", "status", "phase", "content"},
+               "function_call": {"id", "status", "call_id", "name", "arguments"}}
+_HELD_TEXT = {"output_text": {"text"}}
+
+
+def native_exposure(row):
+    """What a row's native receipt says of its visible source: ``(whole, blocks, replay)``.
+
+    ``whole``: the row's own text and calls hold everything the reply showed, in its order, so a wire without its replay
+    can show it. Reasoning aside, a server block, a citation or any other filled field exists only in the exact replay,
+    a canonical row puts its text before its calls, so shown text after a call is order only the replay keeps, and a
+    receipt no longer bound to its row cannot say what was shown. ``blocks``: the exact direct-Anthropic content.
+    ``replay``: the digest of a Responses reply's items, ``""`` for a reply that never replays. A row without a receipt is whole unless
+    the route change that discarded it left its mark (``NATIVE_TOOL_FOLD_HOLD_KEY``)."""
+    from ouroboros.anthropic_native_custody import ANTHROPIC_NATIVE_RECEIPT_KEY, native_content_for_exposure
+    from ouroboros.llm_messages import route_only_block
+    from ouroboros.openai_responses_custody import RESPONSES_RECEIPT_KEY, items_for_exposure
+
+    def held(parts, kinds):
+        for part in parts if isinstance(parts, list) else [parts]:
+            fields = kinds.get(str(part.get("type"))) if isinstance(part, dict) else None
+            if not route_only_block(part) and (fields is None or {
+                    key for key, value in part.items() if value not in (None, "", [], {})} - fields - {"type", "cache_control"}):
+                return False
+        return True
+
+    def in_order(parts, call, said):  # no shown text after the first call: the canonical row's text-then-calls order
+        called = False
+        for part in parts:
+            if route_only_block(part):
+                continue
+            called = called or part.get("type") == call
+            if called and said(part):
+                return False
+        return True
+
+    if ANTHROPIC_NATIVE_RECEIPT_KEY in row:
+        blocks = native_content_for_exposure(row)
+        text = "".join(str(block.get("text") or "") for block in blocks or () if block.get("type") == "text")
+        if blocks is None or text != (row.get("content") or ""):
+            return False, None, None
+        return held(blocks, _HELD_BLOCKS) and in_order(blocks, "tool_use", lambda block: block.get(
+            "type") == "text" and bool(block.get("text"))), blocks, None
+    if RESPONSES_RECEIPT_KEY in row:
+        from ouroboros.openai_responses_custody import message_text
+
+        replay, items = items_for_exposure(row) or (None, ())
+        # The call fragment of an incomplete reply is no canonical call (``_bound_items``).
+        items = [item for item in items if replay or item.get("type") != "function_call"]
+        return replay is not None and held(items, _HELD_ITEMS) and all(
+            held(item.get("content") or [], _HELD_TEXT) for item in items if item.get("type") == "message") and in_order(
+            items, "function_call", lambda item: item.get("type") == "message" and bool(message_text(item))), None, replay
+    return not row.get(NATIVE_TOOL_FOLD_HOLD_KEY), None, None
+
+
+def ordered_source_exchanges(rows, *, form="chat", native=None):
+    """This source in one wire's form (``exchange_form``). An inline display is a complete text, or the exact container
+    carrying it."""
+    from ouroboros.llm_messages import DISPLAY_KEY, shown_content, text_part
+
+    first, *results = rows
+    display = first.get(DISPLAY_KEY)
+    faces = [first]
+    if isinstance(display, dict) and isinstance(display.get("text"), str):
+        # The local tool producer stamps an unchanged string; the unfinished-list producer's
+        # projection must match directly (do not treat a flattened mixed list as the full container).
+        faces = ([first] if isinstance(first.get("content"), str) else []) + [{**first, "content": shown_content(first)}]
+    keys, named = [], form == "named" and bool(results)
+    if form == "responses":
+        from ouroboros.openai_responses import _call_id
+
+        faces = [{**row, "tool_calls": [{**call, "id": _call_id(call["id"])} for call in row.get("tool_calls") or ()]}
+                 for row in faces]
+        results = [{**row, "tool_call_id": _call_id(row["tool_call_id"])} for row in results]
+    elif named:
+        from ouroboros.llm import LLMClient
+
+        def document(body):  # the lane's own encoder: a JSON document of a result's text; an image it only names
+            return body if isinstance(body, list) and not all(map(text_part, body)) else LLMClient._gigachat_function_result(body)
+
+        names = {call.get("id"): (call.get("function") or {}).get("name") for call in first["tool_calls"]}
+        results = [{"role": "function", "name": names.get(row.get("tool_call_id")), "content": document(row.get("content"))}
+                   for row in results]
+    for face in faces:
+        key = exchange_digest([face, *results], canonical=True, named=named)
+        if key is not None:
+            if form == "responses" and native:
+                keys.append((native_exchange_digest(key, native), True))
+            keys.append((key, False))
+    return keys
+
+
+def restore_context_exposure(ctx, messages, *, source_task_id=None):
+    """Recheck only older physical proofs; preserve independent delivery evidence."""
+    from ouroboros.model_send_seal import PHYSICAL_EXPOSURE_VERSION, read_context_observation_exposure
+
+    pending = getattr(ctx, "_pending_compaction", None)
+    if not isinstance(pending, dict):
+        pending = {}  # The next round still owns discarding and disclosing a saved count-only request.
+    views = (getattr(ctx, "_last_context_observation", None),
+             getattr(ctx, "_inspected_context_view", None), pending.get("observed"))
+    proofs = {}
+    for view in views:
+        if (not isinstance(view, dict) or view.get("exposure_version") == PHYSICAL_EXPOSURE_VERSION
+                or view.get("exposure_basis") == "live_delivered_rows"):
+            continue
+        ref = view.get("physical_source_ref")
+        if not isinstance(ref, dict):
+            continue
+        key = (view["revision"], ref.get("sha256"))
+        if key not in proofs:
+            proofs[key] = read_context_observation_exposure(ctx, view["messages"], ref, source_task_id=source_task_id)
+        basis, exposed, carriers = proofs[key] or ("unavailable", (), [])
+        view.update(exposure_version=PHYSICAL_EXPOSURE_VERSION, exposure_basis=basis, exposed_units=list(exposed), physical_carriers=carriers,
+                    physical_source_status="observed_projection" if proofs[key] else "unavailable")
+    if "required_exposed_unit_ids" not in pending and isinstance(keep := pending.get("keep_unit_ids"), (list, tuple)):
+        pending["required_exposed_unit_ids"] = _legacy_fold_requirements(pending, keep, messages)
+
+
 def _exposed_units(messages: list, units: Sequence[_AtomicUnit], observation: Mapping[str, Any]) -> set[str]:
     """Match an observed original unit, never its current position or a reused call ID.
 
@@ -253,8 +519,13 @@ def _unit_facts(messages: Sequence[Mapping[str, Any]], unit: _AtomicUnit, *, err
     A recorded outcome other than ``ok`` keeps its result text verbatim (``error_text``) when that text is no longer
     than the record naming it: the error a work must act on is not reduced to a size, while a long log leaves its
     exact reader (and a record that would not save room leaves the body in place, ``emergency_address_view``)."""
+    from ouroboros.llm_messages import shown_content
+
     rows = compaction._view_source_messages(messages[unit.start:unit.end + 1])
     lines, texts = [f"Unit {unit.unit_id}: tool, {unit.context_size_tokens} tokens estimated"], []
+    prose = compaction._plain_text(shown_content(rows[0])) if rows else None
+    if prose and prose.strip():
+        lines.append(f"  assistant: {prose.strip()}")
     results = {str(row.get("tool_call_id") or ""): row for row in rows if str(row.get("role") or "") == "tool"}
     from ouroboros.tools.tool_discovery import unwrap_tool_call_function
 
@@ -274,7 +545,10 @@ def _unit_facts(messages: Sequence[Mapping[str, Any]], unit: _AtomicUnit, *, err
         result = result_row.get("content")
         result_text = compaction._plain_text(result)
         result_chars = len(result_text) if result_text is not None else len(compaction._canonical_json(result))
-        detail = f"; outcome {compaction._canonical_json(record['facts'])}"
+        raw_facts = record["facts"]
+        clean_facts = {k: v for k, v in raw_facts.items()
+                       if not (k == "runtime_provenance" and (not v or (isinstance(v, Mapping) and not any(v.values()))))}
+        detail = f"; outcome {compaction._canonical_json(clean_facts)}"
         if record["state"] == "unknown":
             detail += f"; outcome binding unknown ({record['reason']})"
         elif record["state"] == "not_started":
@@ -553,48 +827,134 @@ def emergency_address_view(
     if checkpoint_ref is None:
         return messages, compaction._receipt("checkpoint_failed", before_sha=before_sha, selection=selection)
     before_tokens = measure(messages)
-    # Rebuild each cumulative prefix with the real checkpoint address. A complete unit
-    # may overshoot the goal; later units remain raw once the final request has reclaimed it.
-    groups: List[List[_AtomicUnit]] = []
-    replacements: Dict[int, tuple] = {}
+    # Precompute each unit's fact text and marginal raw saving once (O(N), never O(N^2)
+    # full-transcript re-measurements). Contiguous selected units merge into one capsule
+    # and the assembled candidate is verified by ``measure`` once per batch until the goal
+    # is reached (or eligible units run out).
+    goal = int(request.reclaim_goal_tokens)
+    # Price any fixed per-candidate overhead once (e.g. a fresh [CONTEXT_FACTS] row carried by every
+    # candidate copy, #4207) so adjacent units can amortize it together while staying O(N).
+    base_delta = min(0, before_tokens - measure(list(messages))) if measure_candidate is not None else 0
+    facts_by_id = {u.unit_id: _unit_facts(messages, u) for u in eligible}
+
+    def _build_candidate(chosen: Sequence[_AtomicUnit]):
+        grouped: List[List[_AtomicUnit]] = []
+        for u in chosen:
+            if grouped and grouped[-1][-1].end + 1 == u.start:
+                grouped[-1].append(u)
+            else:
+                grouped.append([u])
+        proposal: Dict[int, tuple] = {}
+        refs_out: List[Dict[str, Any]] = []
+        for group in grouped:
+            start, end = group[0].start, group[-1].end
+            combined = compaction._unit_from_slice(messages, start, end, trace_refs_by_tool_call_id=trace_refs,
+                                                   measurement_density=density)
+            if combined is None:
+                continue
+            members = [{"unit_id": u.unit_id, "raw_sha256": u.raw_sha256} for u in group]
+            member_refs = [{"checkpoint_ref": checkpoint_ref, **member} for member in members]
+            combined = replace(
+                combined,
+                lineage_hashes=compaction._unique_strings([*combined.lineage_hashes, *(h for u in group for h in u.lineage_hashes)]),
+                source_refs=compaction._unique_refs([*combined.source_refs, *(r for u in group for r in u.source_refs), *member_refs]))
+            record, ref = compaction._capsule_message(
+                combined, "\n".join(facts_by_id[u.unit_id] for u in group),
+                [compaction._part(combined.unit_id, combined.source_text)], checkpoint_ref, request, retention="source_view",
+                label=label + ("; chosen_body_exceeds_usable_input" if any(u.unit_id in oversized for u in group) else ""),
+                address={"checkpoint_ref": dict(checkpoint_ref), "units": members})
+            proposal[start] = (end, [record], [ref])
+            refs_out.extend(member_refs)
+        candidate, c_refs = compaction._materialize_replacements(messages, proposal)
+        return candidate, c_refs, refs_out
+
+    from ouroboros.context_measurement import estimate_context_prompt_tokens
+    empty_chars = estimate_context_prompt_tokens([], chars=True)
+    base_addr = compaction._canonical_json({"checkpoint_ref": dict(checkpoint_ref), "units": []})
+
+    def _hdr_chars(lbl: str) -> int:
+        row = {"role": "user", "content": [{"type": "text", "text": f"[{lbl}]\nSource reference: {base_addr}\n"}]}
+        return estimate_context_prompt_tokens([row], chars=True) - empty_chars - 2  # +1 array comma, -3 first-member sep
+
+    base_hdr, over_hdr = _hdr_chars(label), _hdr_chars(label + "; chosen_body_exceeds_usable_input")
+
+    def _unit_net_chars(u: _AtomicUnit) -> int:
+        member = compaction._canonical_json({"unit_id": u.unit_id, "raw_sha256": u.raw_sha256})
+        removed = estimate_context_prompt_tokens(messages[u.start:u.end + 1], chars=True) - empty_chars + 1
+        return removed - (len(compaction._canonical_json(facts_by_id[u.unit_id] + "\n," + member)) - 2)
+
+    def _optimal_subruns(block: Sequence[tuple[_AtomicUnit, int]]) -> List[List[tuple[_AtomicUnit, int]]]:
+        """Exact 2-state DP maximizing sum(net_chars) - (#capsules)*H over one contiguous block."""
+        hdr = over_hdr if any(u.unit_id in oversized for u, _ in block) else base_hdr
+        out_v, in_v, out_prev, in_ext = 0, -10**12, [], []
+        for _u, g in block:
+            close = in_v > out_v
+            ext = (in_v + g) >= (out_v - hdr + g)
+            out_prev.append(close)
+            in_ext.append(ext)
+            out_v, in_v = (in_v if close else out_v), ((in_v if ext else out_v - hdr) + g)
+        if max(out_v, in_v) <= 0:
+            return []
+        state_in, runs_rev, cur = in_v > out_v, [], []
+        for idx in range(len(block) - 1, -1, -1):
+            if state_in:
+                cur.append(block[idx])
+                if not in_ext[idx]:
+                    runs_rev.append(cur[::-1])
+                    cur, state_in = [], False
+            else:
+                state_in = out_prev[idx]
+        if cur:
+            runs_rev.append(cur[::-1])
+        return [r for r in reversed(runs_rev) if sum(g for _, g in r) > (
+            over_hdr if any(u.unit_id in oversized for u, _ in r) else base_hdr)]
+
+    blocks: List[List[tuple[_AtomicUnit, int]]] = []
+    for u in eligible:
+        nc = _unit_net_chars(u)
+        if blocks and blocks[-1][-1][0].end + 1 == u.start:
+            blocks[-1].append((u, nc))
+        else:
+            blocks.append([(u, nc)])
+    profitable: List[tuple[_AtomicUnit, int, int, int]] = []
+    run_id = 0
+    for block in blocks:
+        for sub in _optimal_subruns(block):
+            hdr = over_hdr if any(u.unit_id in oversized for u, _ in sub) else base_hdr
+            profitable.extend((u, run_id, nc, hdr) for u, nc in sub)
+            run_id += 1
+
+    rebuilt, capsule_refs, reclaimed = messages, [], base_delta
     selected: List[_AtomicUnit] = []
     source_refs: List[Dict[str, Any]] = []
-    # The gate starts at the unchanged view priced as a candidate: a row every candidate adds (its fresh facts) is
-    # paid once by the units together, never refused unit by unit (#4207); the receipt still counts from before_tokens.
-    rebuilt, capsule_refs, reclaimed = messages, [], min(0, before_tokens - measure(list(messages)))
-    for unit in eligible:
-        if groups and groups[-1] and groups[-1][-1].end + 1 == unit.start:
-            groups[-1].append(unit)
-        else:
-            groups.append([unit])
-        group = groups[-1]
-        start, end = group[0].start, group[-1].end
-        combined = compaction._unit_from_slice(messages, start, end, trace_refs_by_tool_call_id=trace_refs,
-                                    measurement_density=density)
-        if combined is None:
-            continue
-        members = [{"unit_id": u.unit_id, "raw_sha256": u.raw_sha256} for u in group]
-        member_refs = [{"checkpoint_ref": checkpoint_ref, **member} for member in members]
-        combined = replace(
-            combined,
-            lineage_hashes=compaction._unique_strings([*combined.lineage_hashes, *(h for u in group for h in u.lineage_hashes)]),
-            source_refs=compaction._unique_refs([*combined.source_refs, *(r for u in group for r in u.source_refs), *member_refs]))
-        record, ref = compaction._capsule_message(
-            combined, "\n".join(_unit_facts(messages, u) for u in group),
-            [compaction._part(combined.unit_id, combined.source_text)], checkpoint_ref, request, retention="source_view",
-            label=label + ("; chosen_body_exceeds_usable_input" if any(u.unit_id in oversized for u in group) else ""),
-            address={"checkpoint_ref": dict(checkpoint_ref), "units": members})
-        proposal = {**replacements, start: (end, [record], [ref])}
-        candidate, refs = compaction._materialize_replacements(messages, proposal)
-        delta = before_tokens - measure(candidate)
-        if delta <= reclaimed:
-            group.pop()  # a non-economic unit stays raw and breaks adjacency
-            continue
-        replacements, rebuilt, capsule_refs, reclaimed = proposal, candidate, refs, delta
-        selected.append(unit)
-        source_refs.append(member_refs[-1])
-        if reclaimed >= request.reclaim_goal_tokens:
+    cursor = 0
+    while cursor < len(profitable) and reclaimed < goal:
+        needed = max(1, goal - reclaimed)
+        batch, est_chars, cur_rid, cur_rchars, last_nc = [], 0, -1, 0, 0
+        while cursor < len(profitable):
+            u, rid, nc, hdr = profitable[cursor]
+            if batch and cur_rchars > 0 and last_nc > 0 and math.floor((est_chars / 4) * density) >= needed:
+                break
+            cursor += 1
+            batch.append(u)
+            step = nc - hdr if rid != cur_rid else nc
+            cur_rid, cur_rchars, est_chars, last_nc = rid, (step if rid != cur_rid else cur_rchars + nc), est_chars + step, nc
+        if not batch:
             break
+        trial_selected = [*selected, *batch]
+        candidate, refs, s_refs = _build_candidate(trial_selected)
+        delta = before_tokens - measure(candidate)
+        if delta > reclaimed:
+            selected, rebuilt, capsule_refs, source_refs, reclaimed = trial_selected, candidate, refs, s_refs, delta
+        elif measure_candidate is not None and len(batch) > 1:
+            for u in batch:
+                one_selected = [*selected, u]
+                c_one, r_one, sr_one = _build_candidate(one_selected)
+                d_one = before_tokens - measure(c_one)
+                if d_one > reclaimed:
+                    selected, rebuilt, capsule_refs, source_refs, reclaimed = one_selected, c_one, r_one, sr_one, d_one
+                    if reclaimed >= goal:
+                        break
     if reclaimed <= 0:  # no measurable shrink: the receipt names no unit, as none left the view
         return messages, compaction._receipt("no_measurable_shrink", before_sha=before_sha, selection=selection,
                                   checkpoint_ref=checkpoint_ref, fit=_dominant_host_section_fit(messages))

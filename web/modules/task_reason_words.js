@@ -8,8 +8,13 @@ export const TASK_CAUSE_PHRASES = {
     admission_close_unconfirmed: "Reviewers approved this answer; the supervisor did not confirm that task admission was closed.",
     author_stop: "Ouroboros stopped with unfinished work.",
     review_outcome_received: "Ouroboros received the reviewers' outcome and finished on that.",
-    author_finish: "Ouroboros delivered this answer without the reviewers' sign-off.",
-    author_finish_pending: "Ouroboros delivered this answer before the reviewers answered; their verdict is kept when it arrives.",
+    // The author's own decision, never its delivery; finishCause names what it went over when the record says.
+    author_finish: "Ouroboros chose to finish with this answer without the reviewers' sign-off.",
+    author_finish_pending: "Ouroboros chose to finish before the reviewers' verdict; it is kept when it arrives.",
+    author_finish_over_fail: "Ouroboros received the reviewers' FAIL of this answer and chose to finish with it unchanged.",
+    author_finish_revised: "The reviewers judged an earlier version of this answer; Ouroboros chose to finish with a revised one they did not review.",
+    author_finish_revised_unjudged: "No verdict formed on the review of an earlier version of this answer; Ouroboros chose to finish with a revised one nobody reviewed.",
+    author_finish_revised_unsent: "The review of an earlier version of this answer was never sent; Ouroboros chose to finish with a revised one nobody reviewed.",
     review_degraded: "The reviewers did not reach a verdict on this answer.",
     infra_failure: "The review could not run because of an infrastructure failure, so there is no verdict.",
     acceptance_preparation_failed: "Ouroboros could not assemble the evidence for this answer's review, so this preparation attempt dispatched no new reviewers; the work itself is kept.",
@@ -24,6 +29,7 @@ export const TASK_CAUSE_PHRASES = {
     no_actionable_changes: "The re-review was not clean and suggested nothing to change.",
     identical_acceptance_refused: "Nothing had changed since the last review, so the recorded verdict stands.",
     review_skipped_deadline_reserve: "There was not enough time left to review the answer.",
+    result_review_not_dispatched: "The required review of this answer was not sent.",
     delivery_binding_superseded: "The answer or its evidence changed, so the earlier review no longer covered it.",
     owner_followup: "A new message from you arrived, so the review was set aside for it.",
     evidence_refresh: "The work changed after the review was frozen, so it no longer covered the answer.",
@@ -77,6 +83,8 @@ export const TASK_CAUSE_PHRASES = {
     delegate_visibility_unverified: "This subagent could not start because its tools could not be checked; it spent nothing",
     // #869: the provider-death rail's terminal words (twin of project_dialogue.TASK_CAUSE_PHRASES).
     provider_unavailable: "The task could not get a usable model answer, so it could not finish",
+    resource_refusal_no_resend: "Model access did not become available, so the task could not finish.",
+    subscription_window_exhausted: "Model subscription quota ran out before the task could finish.",
     accounting_wait_expired: "Accounting access did not recover within this turn’s wait window",
     delivery_control_degraded: "Ouroboros's final delivery instruction could not be applied, so the answer stands as delivered.",
     authoring_handover_incomplete: "The saved result records an incomplete model handover.",
@@ -121,7 +129,10 @@ export const TASK_CAUSE_PHRASES = {
     finalization_incomplete: "The answer was authored, but the task's finalization did not complete, so its review evidence, artifacts and cost accounting are incomplete.",
     finalization_incomplete_delivered: "The answer was delivered. The task stopped before its review evidence, artifacts and cost accounting were stored.",
     terminal_delivery_exhausted: "Sending the final answer was not confirmed after the delivery attempts ran out",
-    terminal_delivery_unknown: "Delivery of the final answer could not be confirmed because the delivery registry could not be read; the result is in task details.",
+    terminal_delivery_unknown: "Delivery of this final answer is unconfirmed. The result is in task details.",
+    // Beside an author's finish, a card's row fact: the sender's receipt of that exact answer, else its sending unconfirmed.
+    answer_sent: "Ouroboros sent this exact answer to the task's room.",
+    answer_delivery_unconfirmed: "Sending this exact answer to the task's room is not confirmed.",
     // Presentation only; no producer stamps this as a reason code.
     reason_undescribed: "The recorded reason has no description yet.",
 };
@@ -134,11 +145,19 @@ export const DETAIL_ONLY_WARNINGS = ['receipt_absent', 'verification_red_unrecon
 export const UNSTARTED_REASONS = new Set(['subagent_executor_unavailable', 'subagent_workspace_unprepared',
     'subagent_inputs_unprepared', 'delegate_tools_invisible', 'delegate_visibility_unverified']);
 
-// Twin of working_checkpoint.delivered_answer_cause: the model's own final answer, proven delivered before its
-// task's finalization was cut, reads Done with this cause; '' for every other record.
+// Twin of working_checkpoint.delivered_answer_cause; a missing binding preserves old cards, not authority.
 export function deliveredAnswerCause(record, reason = 'finalization_incomplete') {
+    const recovery = record?.finalization_recovery;
     return reason === 'finalization_incomplete' && record?.reason_code === reason && record.terminal_origin === 'model_final'
-        && record.finalization_recovery?.answer === 'delivered' ? 'finalization_incomplete_delivered' : '';
+        && (recovery?.delivery_bound === true || (recovery?.delivery_bound === undefined && recovery?.answer === 'delivered'))
+        ? 'finalization_incomplete_delivered' : '';
+}
+
+// Diagnosis only (twin: task_finalization.resource_refusal_cause); the server separately decides Continue.
+export function resourceRefusalCause(record, reason) {
+    return reason === 'resource_refusal_no_resend' && (record?.card_quota_refusal === true
+        || record?.model_execution?.resource_refusal?.transport_reason === 'quota')
+        ? 'subscription_window_exhausted' : reason;
 }
 
 // Twin of tool_error_words.first_attempt_cause_key: the sentence key the stored actor_first_terminal PROVES about the
@@ -187,6 +206,7 @@ export function firstAttemptClauseKey(reason, execution) {
 
 export function taskReasonPhrase(code) {
     const raw = String(code || '');
+    if (raw === 'terminal_delivery_unknown') return tr('task.delivery.unconfirmed', TASK_CAUSE_PHRASES[raw]);
     // English is the source; an install language reads the sentence by its stable code (i18n.js).
     return TASK_CAUSE_PHRASES[raw] ? tr(`task.cause.${raw}`, TASK_CAUSE_PHRASES[raw]) : raw;
 }

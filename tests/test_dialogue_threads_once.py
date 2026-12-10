@@ -382,7 +382,11 @@ _WHOLE_ROW_READERS = ("ouroboros/dialogue_store.py::append", "ouroboros/dialogue
 
 
 def _functions():
-    """``{"<path>::<qualified name>": (source, node)}`` of every runtime function, nested ones by their path."""
+    """Map <path>::<qualified name> to (file text, node).
+
+    Visit definitions directly in modules, classes and functions, not control-flow blocks.
+    Before Python 3.12 each source cut re-splits the whole file (Windows post-merge runs 3.10).
+    Keep file text until an expander check needs one function's source."""
     import ast
     import pathlib
     from tests._source_scan import parse
@@ -397,7 +401,7 @@ def _functions():
                 if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
                     name = ".".join(scope + [child.name])
                     if not isinstance(child, ast.ClassDef):
-                        found[f"{path.relative_to(root).as_posix()}::{name}"] = (ast.get_source_segment(text, child), child)
+                        found[f"{path.relative_to(root).as_posix()}::{name}"] = (text, child)
                     visit(child, scope + [child.name])
         visit(parse(text), [])
     return found
@@ -439,9 +443,11 @@ def test_every_reader_of_a_thread_expands_it_or_never_hands_it_on():
     assert sorted(name for name, (_text, node) in functions.items() if decodes_a_body(name, node)) == sorted(_BODY_DECODERS)
     for name, how in {**_CONVERSATION_READERS, **_BODY_DECODERS}.items():
         if how.startswith("expands"):
-            assert any(call in functions[name][0] for call in _EXPANDERS), name
+            source = ast.get_source_segment(*functions[name])
+            assert any(call in source for call in _EXPANDERS), name
     for name in _WHOLE_ROW_READERS:
-        assert any(call in functions[name][0] for call in _EXPANDERS), name
+        source = ast.get_source_segment(*functions[name])
+        assert any(call in source for call in _EXPANDERS), name
 
 
 def test_rows_read_as_written_keep_a_readers_projection_and_their_identity(tmp_path):

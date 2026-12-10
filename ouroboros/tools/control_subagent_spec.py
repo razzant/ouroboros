@@ -57,63 +57,71 @@ def schedule_subagent_properties() -> Dict[str, Any]:
             ),
         },
         "access": {"type": "string", "enum": ["inherit", *SESSION_ACCESS_LOWERING], "default": "inherit", "description":
-            "inherit (default/omitted) preserves owner-selected Agent-session access; readonly or "
-            "workspace_write may only lower it. API-model rows ignore it with disclosure. It grants "
-            "no task or product-write authority: a non-acting session's evidence-only private checking copy owes no apply, "
-            "so do not call integrate_delegated_patch to apply or reject its changes. "
-            "Select readonly for read-only session execution; write_surface controls native child/nanny authority."},
+            (
+                'inherit (default) keeps owner-selected session access; readonly/workspace_write may only lower it. '
+                'API rows ignore it with disclosure. Select readonly for read-only session execution. write_surface '
+                'controls native child/nanny authority. With no task or product-write authority, an evidence-only '
+                'private checking copy owes no apply: do not call integrate_delegated_patch to apply or reject its '
+                'changes.'
+            )},
         "objective": {"type": "string", "description": "Focused OUTCOME and scope, not a step-by-step script. A harness-dispatched child forwards work to its delegated run; a scripted objective can read as orders to execute natively."},
-        "expected_output": {"type": "string", "description": "Concrete handoff expected from the child."},
+        "expected_output": {"type": "string", "description": "Child's concrete handoff."},
         "role": {"type": "string", "description": "Optional freeform lineage/UI role, e.g. architecture-reviewer; omission assigns no role."},
-        "context": {"type": "string", "description": "Optional reference context, not instructions: give the purpose, prior decisions and material paths. The child does not see this conversation; input_sources describes its starting context. For a harness-dispatched child, this goes in the work order. The first session start gets my human's words, marks, the knowledge outline and its selected knowledge_notes. Only shared input adds room-claiming note heads and their linked heads; none of my other memory goes along. Put recipes and details here, not in objective."},
+        "context": {"type": "string", "description": "Optional reference context, not instructions: give the purpose, prior decisions and material paths. For a harness-dispatched child this goes in the work order. See input_sources for what the host adds; it does not attach the whole conversation. Put recipes and details here, not in objective."},
         "input_sources": {
             "type": "string", "enum": ["shared", "declared"],
             "description": (
-                "Every child starts with my human's words for the work verbatim and dated, the marks in force "
-                "and the knowledge outline, plus task authority (a native child or nanny also keeps full governance "
-                "SYSTEM/BIBLE and the body map). Omit or shared: "
-                "the default for research, implementation and ordinary review; a native child or nanny adds "
-                "room-claiming and linked note heads, my identity, life's top-level account (nannies "
-                "excepted), its room page, full assignment and attachments; a session leaf gets "
-                "its work order and those heads, not the whole room. declared: only for an independent first "
-                "position or judge kept deliberately blind; it adds the authored objective/context/constraints, "
-                "without automatically loaded note heads or other shared memory (identity, life account, room page), "
-                "dialogue, inherited parent context or attachments; put the question and common raw material in "
-                "context, not my answer or peers' conclusions. Either choice can select knowledge_notes: "
-                "whole notes for the first session start, addresses only for API children. Other knowledge stays one read away. "
-                "Under a declared parent, omission stays declared and shared is refused. "
-                "Selection lasts for the task; the assignment defines retention/collaboration, "
-                "and tool results/messages can broaden input. It prescribes no exchange sequence or "
-                "transport, provides no access isolation and makes no claim about provider context or priors."
+                (
+                    "Every child starts with my human's words for the work verbatim and dated, the marks in force and "
+                    'the knowledge outline, plus task authority. Native children/nannies also receive full SYSTEM/BIBLE '
+                    'and the body map. Omit or shared: normal research, implementation and review. Native adds '
+                    "room-claiming and linked note heads, my identity, life's top-level account (except nannies), room "
+                    'page, full assignment and attachments. Session leaves get the work order and those heads. Each '
+                    "fresh start or Continue may repeat eligible linked sources' complete rows from recorded link "
+                    "positions, including other people's words. See delegate_start for fit/refusals. declared: only for "
+                    'an independent first position or judge kept deliberately blind. Supply '
+                    'objective/context/constraints without automatically loaded note heads or other shared memory '
+                    '(identity, life account, room page), dialogue, inherited parent context or attachments. Give the '
+                    "question and common raw material without my answer or peers' conclusions. Either choice can select "
+                    'knowledge_notes: whole notes for the first session start, addresses only for API children. Other '
+                    'knowledge stays one read away. A declared parent passes declared by omission and refuses shared. '
+                    'Selection lasts this task. The assignment defines retention/collaboration; results/messages may '
+                    'broaden input. It prescribes no exchange sequence or transport, provides no access isolation and '
+                    'implies nothing about provider context or priors.'
+                )
             ),
         },
         "constraints": {"type": "string", "description": (
-            "Optional constraints/non-goals for the child. Limit effects (writes, running reviewed code, services, "
-            "publication). For a harness such as Codex that reads files and diffs by shell, I may leave read-only "
-            "commands available within the assignment and granted access.")},
+            (
+                'Optional constraints/non-goals limit effects (writes, running reviewed code, services, '
+                'publication). Shell-reading harnesses such as Codex may retain scoped, granted read-only commands '
+                'for files and diffs.'
+            ))},
         "memory_view": {
             "type": "object",
             "description": (
                 "Optional widening of the child's memory view by field, e.g. {\"knowledge\": true} starts it with the whole "
                 "knowledge base instead of the outline. Fields: story, room_page, room_lanes, origin_words, "
-                "other_conversations, marks (all|room_and_global), knowledge, owner_words. It only widens but for the story, "
-                "which the assignment may leave out: my human's words and the marks in force can be turned on, never off "
-                "(owner_words false and marks none are refused), and any other field is refused here. Omitted: the role's "
-                "default view. A value the view does not know is refused "
+                "other_conversations, marks (all|room_and_global), knowledge, owner_words. An API child starts with my "
+                "story at the level my memory fits at now, whole where I hold none, each shortened record by its address: "
+                "story true starts it whole, false leaves it out. Otherwise it only widens: my human's words and the marks "
+                "in force can be turned on, never off (owner_words false and marks none are refused), and any other "
+                "field is refused here. Omitted: the role's default view. A value the view does not know is refused "
                 "at the child's start with the role default and one event."),
         },
         "memory_mode": {
             "type": "string",
             "enum": sorted(VALID_SUBTASK_MEMORY_MODES),
             "description": (
-                "Child execution-drive seed: forked (default) copies stable identity/WORLD/registry/knowledge "
-                "files, and no knowledge file for a Project child; empty seeds that drive with nothing. "
-                "Ordinary context still uses canonical governance (BIBLE/SYSTEM/reference books) and the "
-                "canonical data root's shared memory: empty means a blank drive, not a blank context. "
-                "shared is disabled for live local subagents. input_sources=declared "
-                "selects automatic inputs independently."),
+                (
+                    'Execution-drive seed. forked (default) copies stable identity/WORLD/registry/knowledge, except '
+                    'knowledge for Project children. empty seeds that drive with nothing, not a blank context: ordinary '
+                    'context retains canonical governance (BIBLE/SYSTEM/reference books) and shared data-root memory. '
+                    'shared is disabled for live local subagents. input_sources=declared selects automatic inputs '
+                    'independently.'
+                )),
         },
-        "workspace_root": {"type": "string", "description": "Existing starting folder (default: parent's). Native readers start here, including Git subdirectories; self_worktree copies it and needs a Git worktree root; with external_workspace, omit one of workspace_root/write_root or pass the same folder; with genesis, omit workspace_root. Must already be parent-readable; grants no read/write authority."},
+        "workspace_root": {"type": "string", "description": "Parent-readable existing start folder (default parent's), including Git subdirectories for native readers. self_worktree copies a Git worktree root. external_workspace accepts either root or both equal. For genesis, omit workspace_root. No access grant."},
         "write_surface": {
             "type": "string",
             # No empty-string member: Google Gemini's function-calling validator
@@ -174,7 +182,7 @@ def schedule_subagent_properties() -> Dict[str, Any]:
             "type": "string", "enum": ["auto", *EFFORT_SCALE], "default": "auto",
             # `auto` is the provider-safe spelling of omission (a strict schema may fill it).
             "description": (
-                "This child's reasoning effort: auto/omitted = this room's primary clamped into its "
+                "This child's reasoning effort: auto/omitted = the level I work at, clamped into its "
                 "helper bounds. A level in the model name always holds; otherwise in Cyber Pro my request is applied "
                 "as asked; otherwise a row my human pinned keeps its level; otherwise a request beyond the bounds "
                 "runs at the nearest bound. The result says so. For a session row this is the delegated run's level."
@@ -192,6 +200,16 @@ def schedule_subagent_properties() -> Dict[str, Any]:
                 "acceptance_claims, ids claim_1..N in list order; verify_and_record links receipts by "
                 "criterion_id for per-claim support at absorption. Parent claims are NEVER inherited. "
                 "Omit unless you can state real checks; omitted/empty/blank means no claims."
+            ),
+        },
+        "route_options": {
+            "type": "object",
+            "description": (
+                "OpenRouter serving preferences for this child alone from its first send (only, ignore, order, sort, "
+                "quantizations, allow_fallbacks, max_price...; inspect_route first). Omit to inherit my standing "
+                "choice for its exact route; {} drops only that standing choice (Settings, my human's words and host "
+                "pins still bind), and the result says so. On another lane {} changes nothing and other options are "
+                "refused before any start. Its descendants never inherit them."
             ),
         },
     }
@@ -299,6 +317,11 @@ def _shape_problems(params: Dict[str, Any], unsupported: Any) -> tuple[list[str]
             problems.append("allowed_origins must contain exact HTTP(S) origins without paths, credentials or wildcards.")
         else:
             selections["allowed_origins"] = list(dict.fromkeys(origins))
+    if params.get("route_options") is not None:
+        if not isinstance(params["route_options"], (dict, str)):
+            problems.append("route_options must be a JSON object of OpenRouter serving preferences.")
+        else:
+            selections["route_options"] = params["route_options"]
     return problems, selections
 
 
@@ -438,6 +461,7 @@ def _validated_schedule_fields(params: Dict[str, Any], *, ctx: Any = None,
         "resource_policy": resource_policy,
         "parent_contract": parent,
         **({"named_note_selection": selections["named_note_selection"]} if "named_note_selection" in selections else {}),
+        **({"route_options": selections["route_options"]} if "route_options" in selections else {}),
         **input_source_fields,
         **directory_options,
     }, ""

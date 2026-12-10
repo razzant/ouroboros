@@ -1248,6 +1248,41 @@ test('the completion row carries the root\'s closing sentence to its portal; wit
     } finally { f.close(); }
 });
 
+// The start row names the work as it was then. What it is called since, a live `task_named` says once; after a reload only
+// the completion row's own `task_name` does. The portal is headed alike both ways, and its closing words are said once.
+for (const reloaded of [false, true]) for (const [words, named, head, beside] of [
+    [{ task_name: 'Проверка завершена.', wake_summary: 'Проверка завершена.', named_by_summary: true }, 'Проверка завершена.',
+        'Проверка завершена.', ''],
+    [{ task_name: `${'a'.repeat(79)}…`, wake_summary: `${'a'.repeat(90)}.`, named_by_summary: true }, `${'a'.repeat(90)}.`,
+        `${'a'.repeat(90)}.`, ''],
+    [{ task_name: 'Проверил оба формата, в т.', wake_summary: 'Проверил оба формата, в т.', named_by_summary: true,
+        wake_line: 'Проверил оба формата, в т. ч. таблицы.' }, 'Проверил оба формата, в т.', 'Проверил оба формата, в т. ч. таблицы.', ''],
+    [{ task_name: 'Weekly report', wake_summary: 'Проверил оба формата, в т.', wake_line: 'Проверил оба формата, в т. ч. таблицы.' },
+        'Weekly report', 'Weekly report', 'Проверил оба формата, в т. ч. таблицы.'],
+]) test(`a portal's completion row names it and its words are said once (${reloaded ? 'after a reload' : 'live'}: ${head.slice(0, 24)})`, async () => {
+    const row = (system_type, ts, extra) => ({ role: 'system', system_type, chat_id: 1, task_id: 'w-8', project_id: 'p-1',
+        project_name: 'Audit', ts, history_id: `h-${ts}`, ...extra });
+    const started = row('project_started', '2026-10-10T12:00:00Z', { task_name: 'Таблицы', text: 'Audit › Таблицы · Started' });
+    const completed = row('project_completion_summary', '2026-10-10T13:00:00Z', { ...words, text: 'Audit › Export · Done', status: 'completed',
+        outcome_axes: { lifecycle: { status: 'completed' }, execution: { status: 'ok' } } });
+    const f = fixture({ history: reloaded ? [started, completed] : [] });
+    try {
+        if (reloaded) await f.instance.refreshHistory({ revision: 1 });
+        else {
+            f.frame({ ...started, content: started.text });
+            assert.equal(f.part('w-8', 'live-title').textContent, 'Таблицы', 'as the work was named at its start');
+            f.emit('task_named', { task_id: 'w-8', suggested_name: named });
+            f.frame({ ...completed, content: completed.text });
+        }
+        await settle();
+        assert.equal(f.card('w-8').dataset.portal, '1');
+        assert.equal(f.part('w-8', 'live-phase').textContent, 'Done');
+        assert.deepEqual([f.part('w-8', 'live-title').textContent, f.part('w-8', 'live-activity').textContent], [head, beside]);
+        assert.equal(shownName(f.card('w-8')), 'Audit', 'its Project reference follows the head');
+        assert.ok(!f.reads.includes('w-8'), 'the row says it: no record read');
+    } finally { f.close(); }
+});
+
 test('Main only: a Project room\'s portals bind nothing and read nothing', () => {
     const records = new Map([['w-1', { groupId: 'w-1', root: { dataset: {}, isConnected: true } }]]);
     const calls = [];
@@ -1258,6 +1293,43 @@ test('Main only: a Project room\'s portals bind nothing and read nothing', () =>
     assert.equal(portals.bindRow({ task_id: 'w-1', project_id: 'p-1' }), false);
     assert.deepEqual(calls, [], 'the room shows the full card');
     assert.equal(records.get('w-1').root.dataset.portal, undefined);
+});
+
+// #5096: whether the first frame beats paging or not, the admitted successor still takes its worker's start.
+for (const order of ['frame first', 'empty census first', 'worker census first']) test(`a room's successor takes its worker's start after paging (${order})`, () => {
+    const at40 = Date.parse('2026-10-10T12:00:40Z') / 1000;
+    const first = { groupId: 'w-1', isSubagent: false, finished: true, root: { dataset: {}, isConnected: true } };
+    const next = { groupId: 'w-1-c1', isSubagent: false, finished: false,
+        root: { dataset: { ts: String(Date.parse('2026-10-10T12:00:50Z')) }, isConnected: true } };
+    const records = new Map([[first.groupId, first]]);
+    const starts = [];
+    const observe = (record) => {
+        const started = portals.observedRoomAttempt(record)?.started;
+        if (started) starts.push(started);
+    };
+    const portals = createWorkPortals({ isMain: false, chatId: 7, feed: null, records, onDomWrite: (write) => write(),
+        predecessorOf: id => id === next.groupId ? first.groupId : undefined,
+        card: { get: (id) => assert.fail(`census minted unexpected card ${id}`), show: observe } });
+    const census = (...rows) => portals.sync({ supervisor_ready: true, active_chat_activities_complete: true,
+        active_chat_activities: rows });
+    const worker = (activity_id) => room({ activity_id, carrier: 'worker', started_at: at40 });
+    if (order === 'frame first') records.set(next.groupId, next);
+    portals.follow('w-1-c1', first);
+    assert.deepEqual(starts, [], 'no start known yet');
+    records.delete('w-1');  // the earlier episode's page left
+    if (order !== 'frame first') {
+        census();  // neither episode's card is loaded
+        if (order === 'worker census first') census(worker(next.groupId));
+        assert.equal(records.size, 0, 'paging does not remount either card');
+        records.set(next.groupId, next);  // the late first frame draws the successor
+    }
+    census(room({ activity_id: next.groupId, carrier: 'queue', started_at: at40 - 30 }), worker('unrelated'));
+    assert.deepEqual(starts, [], 'a queued row\'s time is not its start');
+    if (order === 'worker census first') observe(next);
+    else census(worker(next.groupId));
+    assert.deepEqual(starts, ['2026-10-10T12:00:40.000000Z'], 'use only the addressed worker start');
+    assert.deepEqual(portals.observedRoomAttempt(next), { attempt: 1, started: starts[0] },
+        'reading does not consume the observed start or separate it from its attempt');
 });
 
 // A Continue made in the Project room (owner QB = A, 16.10 Q1 = A): Main sees none of the successor's frames, so the
@@ -1416,6 +1488,32 @@ test('after a Main reload the start row binds the work and its record names the 
         assertFollowed(f, f.card('w-1'));
         assert.equal(f.messages.children.filter((child) => child.dataset?.systemType === 'project_started').length, 0);
     } finally { f.close(); }
+});
+
+test('after a Main reload the followed card keeps the request\'s place inside one millisecond or one recorded time', async () => {
+    for (const [label, times] of [['tails', ['.123400', '.123800', '.123900']], ['one time', ['.123', '.123', '.123']]]) {
+        const at = (tail) => `2026-10-10T12:00:00${tail}Z`;
+        const history = [
+            { role: 'user', text: 'audit the projects in their own room', ts: at(times[0]), chat_id: 1, source: 'web',
+                history_id: 'h-1', row_address: 'row:1@h#1', history_position: { source: 'chat', offset: 10 } },
+            { role: 'system', system_type: 'project_started', chat_id: 1, task_id: 'w-1', project_id: 'p-1', project_name: 'Audit',
+                task_name: 'Audit the projects', text: 'Audit › Audit the projects · Started', ts: at(times[1]),
+                history_id: 'h-2', history_position: { source: 'chat', offset: 11 } },
+            { role: 'assistant', text: 'Moved it into its own room.', ts: at(times[2]), chat_id: 1, history_id: 'h-3',
+                row_address: 'row:1@h#3', history_position: { source: 'chat', offset: 12 } },
+        ];
+        const f = fixture({ history, details: { 'w-1': failedDetail(continuedBy()) } });
+        try {
+            await f.instance.refreshHistory({ revision: 1 });
+            await settle();
+            f.state({ task_bindings: bindings, projects: [{ id: 'p-1', name: 'Audit' }], active_chat_activities: [successorRow()] });
+            await settle();
+            assertFollowed(f, f.card('w-1'));
+            const feed = f.messages.children.filter((row) => !row.hidden && row.dataset?.ts);
+            const order = feed.map((row) => row.dataset.taskId || row.dataset.historyId || row.textContent);
+            assert.equal(feed.indexOf(f.card('w-1-c1')), 1, `${label}: one link, right after the request, before the reply: ${order}`);
+        } finally { f.close(); }
+    }
 });
 
 test('after a Main reload whose census arrives before the history draws the card, that census still decides it', async () => {
@@ -1682,16 +1780,35 @@ function quietToasts() {
     return () => { globalThis.setTimeout = real; };
 }
 
+// An ordinary message of the owner's between the ended episode and the Continue (the summary is at :20, the successor at :40).
+const meanwhile = (f) => f.frame({ role: 'user', content: 'Meanwhile: check the release notes', source: 'web',
+    client_message_id: 'cm-meanwhile', ts: '2026-10-10T12:00:30Z' });
+const meanwhileRow = (f) => f.messages.children.find((row) => row.dataset?.clientMessageId === 'cm-meanwhile');
+
 const pressContinue = (f, id) => f.card(id).querySelector('[data-continue-task]').onclick({ stopPropagation() {} });
 const successorFrame = (f) => f.narrate('w-1-c1', 'Continuing the audit.', 40, { cancelable: true });
 
-function assertRoomFollowed(f, node) {
+// Where the work's one card stands: in Main at the request, where the work began; in a room where its
+// current episode began, below every row said meanwhile, and never above a row of its own episode's time.
+function assertPlace(f, next, node, chatId, startedAt) {
+    const feed = f.messages.children;
+    if (chatId === 1) {  // only folded episodes of the same work lie between
+        const between = feed.slice(feed.indexOf(node) + 1, feed.indexOf(next));
+        return assert.ok(feed.indexOf(next) > feed.indexOf(node) && between.every((row) => row.hidden), 'Main: it stands where the work began');
+    }
+    assert.equal(next.dataset.ts, String(Date.parse(startedAt)), 'room: it stands where its current episode began');
+    const at = feed.indexOf(next);
+    assert.ok(feed.every((row, index) => !row.dataset?.ts || (index < at) === (Number(row.dataset.ts) < Number(next.dataset.ts))
+        || row === next), 'room: everything said before its episode began stays above it, nothing after it climbs over');
+    assert.ok(feed.indexOf(node) < at, 'room: the ended episode keeps its own place above, folded');
+}
+
+function assertRoomFollowed(f, node, chatId = 7, startedAt = '2026-10-10T12:00:40Z') {
     const next = f.card('w-1-c1');
     assert.ok(next, 'the successor\'s card is in the room');
     assert.equal(node.hidden, true, 'the ended episode folds into it: never a second card');
     assert.equal(next.hidden, false);
-    const feed = f.messages.children;
-    assert.equal(feed.indexOf(next), feed.indexOf(node) + 1, 'it stands where the work began');
+    assertPlace(f, next, node, chatId, startedAt);
     assert.equal(f.part('w-1-c1', 'live-title').textContent, 'Audit the projects', 'the work keeps its first name');
     assert.equal(f.part('w-1-c1', 'live-phase').textContent, 'Working', 'the current episode owns the chip');
     assert.equal(f.part('w-1-c1', 'live-activity').textContent, 'Continuing the audit.', 'and its own latest line');
@@ -1713,6 +1830,7 @@ test('a Continue pressed on the work\'s own card is the same card there, live, w
         const restore = quietToasts();
         try {
             const node = await failedInRoom(f, details, here);
+            meanwhile(f);
             details['w-1'] = failedDetail(continuedBy());  // the record the host has written once the press is admitted
             const pressed = pressContinue(f, 'w-1');
             if (successorFirst) successorFrame(f);
@@ -1724,9 +1842,85 @@ test('a Continue pressed on the work\'s own card is the same card there, live, w
                 successorFrame(f);
             }
             await settle();
-            assertRoomFollowed(f, node);
+            assertRoomFollowed(f, node, chatId);
+            assert.ok(meanwhileRow(f), 'the owner\'s message stands in the feed');
+            assert.ok(f.messages.children.indexOf(f.card('w-1-c1')) < f.messages.children.indexOf(meanwhileRow(f)) === (chatId === 1),
+                'the owner\'s words said meanwhile stay where they were said, the card above them only in Main');
         } finally { restore(); f.close(); }
     }
+});
+
+test('a second Continue moves the room\'s one card to its newest episode; Main keeps it at the request', async () => {
+    for (const [chatId, here] of chats) {
+        const details = {};
+        const continues = { 'w-1': { ok: true, successor_task_id: 'w-1-c1' }, 'w-1-c1': { ok: true, successor_task_id: 'w-1-c2' } };
+        const f = fixture({ details, chatId, continues });
+        const restore = quietToasts();
+        try {
+            const node = await failedInRoom(f, details, here);
+            meanwhile(f);
+            details['w-1'] = failedDetail(continuedBy());
+            await pressContinue(f, 'w-1');
+            successorFrame(f);
+            await settle();
+            assertRoomFollowed(f, node, chatId);
+            const second = f.card('w-1-c1');
+            // The second episode ends too; the owner speaks again, then presses Continue on the same card.
+            details['w-1-c1'] = failedDetail({ task_id: 'w-1-c1', continuation_offer: { eligible: true, cause: 'model_provider_failed' },
+                terminal_time: endedAt('2026-10-10T12:00:45Z', '2026-10-10T12:00:40Z') });
+            f.frame({ role: 'system', system_type: 'task_summary', task_id: 'w-1-c1', status: 'failed', reason_code: 'model_provider_failed',
+                outcome_axes: { lifecycle: { status: 'failed' } }, content: 'The model provider failed.', ts: '2026-10-10T12:00:45Z' });
+            f.state({ active_chat_activities: [] });
+            await settle();
+            assert.ok(controls(f, 'w-1-c1').includes('Continue'), 'the current episode offers Continue on the one card');
+            f.frame({ role: 'user', content: 'And the changelog too', source: 'web', client_message_id: 'cm-again',
+                ts: '2026-10-10T12:00:50Z' });
+            details['w-1-c1'] = { ...details['w-1-c1'],
+                continued_by: { state: 'admitted', successor_task_id: 'w-1-c2', action_nonce: 'n-2' },
+                continuation_offer: { eligible: false, refusal: 'already_continued', state: 'admitted', successor_task_id: 'w-1-c2' } };
+            await pressContinue(f, 'w-1-c1');
+            f.narrate('w-1-c2', 'Continuing the audit once more.', 55, { cancelable: true });
+            await settle();
+            const third = f.card('w-1-c2');
+            assert.ok(third, 'the newest episode has the work\'s card');
+            assert.deepEqual([node.hidden, second.hidden, third.hidden], [true, true, false], 'one visible card for the work');
+            assert.equal(f.messages.children.filter((row) => row.classList?.contains('chat-live-card') && !row.hidden).length, 1);
+            assertPlace(f, third, node, chatId, '2026-10-10T12:00:55Z');
+            const again = f.messages.children.find((row) => row.dataset?.clientMessageId === 'cm-again');
+            assert.ok(again && (f.messages.children.indexOf(third) < f.messages.children.indexOf(again)) === (chatId === 1),
+                'the owner\'s words before the newest episode stay above its card in the room');
+            assert.equal(f.part('w-1-c2', 'live-title').textContent, 'Audit the projects', 'the work keeps its first name');
+            const lines = f.part('w-1-c2', 'live-episodes').innerHTML;
+            assert.equal((lines.match(/data-episode="/g) || []).length, 3, 'three episodes, one meta line each');
+            assert.match(lines, /data-episode="3" data-current="1"/);
+            const history = f.part('w-1-c2', 'live-episode-history');
+            assert.deepEqual([...history.children].map(row => row.dataset.episodeTask), ['w-1', 'w-1-c1']);
+        } finally { restore(); f.close(); }
+    }
+});
+
+test('a room\'s card stays below what was said meanwhile when an earlier row of either episode lands late', async () => {
+    const details = {};
+    const f = fixture({ details, chatId: 7, continues: { 'w-1': { ok: true, successor_task_id: 'w-1-c1' } } });
+    const restore = quietToasts();
+    try {
+        const node = await failedInRoom(f, details, room);
+        meanwhile(f);
+        details['w-1'] = failedDetail(continuedBy());
+        await pressContinue(f, 'w-1');
+        successorFrame(f);
+        await settle();
+        assertRoomFollowed(f, node, 7);
+        // Its own earlier line arrives after the later one: the card goes to its episode's real start, still below.
+        f.narrate('w-1-c1', 'Reopening the audit notes.', 35, { cancelable: true });
+        await settle();
+        assertRoomFollowed(f, node, 7, '2026-10-10T12:00:35Z');
+        // A late line of the ended episode moves only that episode's folded place, never the work's card.
+        f.narrate('w-1', 'Reading the logs before the audit.', 5);
+        await settle();
+        assertRoomFollowed(f, node, 7, '2026-10-10T12:00:35Z');
+        assert.equal(f.messages.children.filter((row) => row.classList?.contains('chat-live-card') && !row.hidden).length, 1);
+    } finally { restore(); f.close(); }
 });
 
 test('a Continue made elsewhere (another chat or tab, the mind): the card\'s chat reads its record when the census lists the new root', async () => {
@@ -1751,11 +1945,194 @@ test('a Continue made elsewhere (another chat or tab, the mind): the card\'s cha
         successorFrame(f);
         await settle();
         assert.equal(node.hidden, false, 'no census, no read: two cards stay as they are');
-        f.state({ active_chat_activities: [here({ activity_id: 'w-9' }), here({ activity_id: 'w-1-c1', cancelable: true })] });
+        f.state({ active_chat_activities: [here({ activity_id: 'w-9' }), here({ activity_id: 'w-1-c1', cancelable: true,
+            carrier: 'worker', started_at: Date.parse('2026-10-10T12:00:40Z') / 1000 })] });
         await settle();
-        assertRoomFollowed(f, node);
+        assertRoomFollowed(f, node, chatId);
         assert.equal(f.card('w-9').hidden, false, 'the unrelated work keeps its own card');
     } finally { f.close(); }
+    }
+});
+
+// A room's admitted successor whose census row of this room confirms its start before its first line: its card stands at
+// that start, above what was said after it, whether the link or the row arrives first. A bound claim or a row not yet
+// started mints nothing: no start is guessed.
+test('a room\'s admitted successor stands at its census start before its first line, link or row first', async () => {
+    const at40 = Date.parse('2026-10-10T12:00:40Z') / 1000;
+    for (const rowFirst of [false, true]) {
+        const details = {};
+        const f = fixture({ details, chatId: 7, continues: { 'w-1': { ok: true, successor_task_id: 'w-1-c1' } } });
+        const restore = quietToasts();
+        try {
+            const node = await failedInRoom(f, details, room);
+            meanwhile(f);
+            const running = room({ activity_id: 'w-1-c1', cancelable: true, carrier: 'worker', started_at: at40 });
+            if (rowFirst) {
+                details['w-1'] = failedDetail(continuedBy('bound'));
+                f.state({ active_chat_activities: [running] });
+                await settle();
+                assert.ok(!f.card('w-1-c1') && !node.hidden, 'a census row alone names no link: nothing is minted');
+            }
+            details['w-1'] = failedDetail(continuedBy());
+            await pressContinue(f, 'w-1');
+            await settle();
+            if (!rowFirst) {
+                assert.ok(!f.card('w-1-c1') && !node.hidden, 'no census row, no start: nothing is minted');
+                f.state({ active_chat_activities: [running] });
+                await settle();
+            }
+            const next = f.card('w-1-c1');
+            assert.ok(next && !next.hidden && node.hidden, `the census start draws the work's one card (${rowFirst ? 'row' : 'link'} first)`);
+            assert.equal(next.dataset.ts, String(at40 * 1000));
+            f.frame({ role: 'user', content: 'While it runs', source: 'web', client_message_id: 'cm-later', ts: '2026-10-10T12:00:45Z' });
+            f.narrate('w-1-c1', 'Continuing the audit.', 50, { cancelable: true });
+            await settle();
+            assertRoomFollowed(f, node, 7);
+            const later = f.messages.children.find((row) => row.dataset?.clientMessageId === 'cm-later');
+            assert.ok(f.messages.children.indexOf(f.card('w-1-c1')) < f.messages.children.indexOf(later),
+                'what was said after the episode began stays below its card');
+        } finally { restore(); f.close(); }
+    }
+});
+
+test('a frame already drawn at :50 is reanchored to the successor start at :40 in either link/census order', async () => {
+    for (const censusFirst of [false, true]) {
+        const details = {};
+        const f = fixture({ details, chatId: 7, continues: { 'w-1': { ok: true, successor_task_id: 'w-1-c1' } } });
+        const restore = quietToasts();
+        try {
+            const prior = await failedInRoom(f, details, room);
+            meanwhile(f);
+            f.frame({ role: 'user', content: 'While it runs', source: 'web', client_message_id: 'cm-later',
+                ts: '2026-10-10T12:00:45Z' });
+            f.narrate('w-1-c1', 'Continuing the audit.', 50, { cancelable: true });
+            await settle();
+            const next = f.card('w-1-c1');
+            assert.equal(next.dataset.ts, String(Date.parse('2026-10-10T12:00:50Z')));
+            details['w-1'] = failedDetail(continuedBy());
+            const activity = room({ activity_id: 'w-1-c1', carrier: 'worker', started_at: Date.parse('2026-10-10T12:00:40Z') / 1000 });
+            if (!censusFirst) {
+                await pressContinue(f, 'w-1');
+                await settle();
+                assert.ok(prior.hidden, 'the link is known before the census');
+            }
+            f.state({ active_chat_activities: [activity] });
+            await settle();
+            assert.equal(f.card('w-1-c1'), next, 'reorder the live node, never replace it');
+            assertRoomFollowed(f, prior, 7);
+        } finally { restore(); f.close(); }
+    }
+});
+
+test('a Continue in another tab draws the running successor from census even with no frame yet', async () => {
+    const details = {};
+    const f = fixture({ details, chatId: 7 });
+    try {
+        const prior = await failedInRoom(f, details, room);
+        meanwhile(f);
+        details['w-1'] = failedDetail(continuedBy());
+        f.state({ active_chat_activities: [room({ chat_id: 8, activity_id: 'w-1-c1', carrier: 'worker', started_at: 1 })] });
+        await settle();
+        assert.ok(!prior.hidden && !f.card('w-1-c1'), 'foreign room cannot place the card');
+        const started = '2026-10-10T12:00:40Z';
+        f.state({ active_chat_activities: [room({ activity_id: 'w-1-c1', carrier: 'worker', started_at: Date.parse(started) / 1000 })] });
+        await settle();
+        const next = f.card('w-1-c1');
+        assert.ok(prior.hidden && next && !next.hidden);
+        assert.equal(prior.dataset.episodeOf, 'w-1-c1', 'landing on the predecessor can resolve its visible successor');
+        assertPlace(f, next, prior, 7, started);
+    } finally { f.close(); }
+});
+
+test('a bound Continue claim or a census row not yet started mints no successor card in a room', async () => {
+    for (const [state, phase] of [['bound', 'working'], ['admitted', 'queued']]) {
+        const details = {};
+        const f = fixture({ details, chatId: 7 });
+        try {
+            const node = await failedInRoom(f, details, room);
+            details['w-1'] = failedDetail(continuedBy(state));
+            f.state({ active_chat_activities: [room({ activity_id: 'w-1-c1', phase,
+                started_at: Date.parse('2026-10-10T12:00:40Z') / 1000 })] });
+            await settle();
+            f.state({ active_chat_activities: [room({ activity_id: 'w-1-c1', phase,
+                started_at: Date.parse('2026-10-10T12:00:40Z') / 1000 })] });
+            await settle();
+            assert.ok(!f.card('w-1-c1'), `${state}/${phase}: no card is guessed`);
+            assert.equal(node.hidden, false, `${state}/${phase}: the ended episode keeps its own card`);
+        } finally { f.close(); }
+    }
+});
+
+// A successor that ended quietly with only its summary (no line, no census row) still is the work's one card: the earlier
+// episode folds into it and stays readable there, whichever of the link and the summary lands first. A failed one is
+// drawn before its link is known; when it becomes the work's card, it takes Reply and its address at once.
+test('a summary-only successor in a room is the work\'s visible card, carrying the earlier episode', async () => {
+    for (const [linkFirst, status] of [[false, 'completed'], [true, 'completed'], [false, 'failed']]) {
+        const details = {};
+        const f = fixture({ details, chatId: 7, continues: { 'w-1': { ok: true, successor_task_id: 'w-1-c1' } } });
+        const restore = quietToasts();
+        try {
+            const node = await failedInRoom(f, details, room);
+            const own = f.part('w-1', 'live-timeline');
+            meanwhile(f);
+            details['w-1'] = failedDetail({ ...continuedBy(), terminal_time: endedAt('2026-10-10T12:00:20Z', '2026-10-10T12:00:00Z') });
+            await pressContinue(f, 'w-1');
+            if (linkFirst) await settle();
+            const done = status === 'completed';
+            f.frame({ system_type: 'task_summary', role: 'system', task_id: 'w-1-c1', status,
+                task_terminal_status: status, outcome_final: true,
+                outcome_axes: { lifecycle: { status }, execution: { status: done ? 'ok' : 'error' } },
+                ...(done ? { terminal_time: endedAt('2026-10-10T12:00:55Z', '2026-10-10T12:00:40Z') } : {}),
+                ts: '2026-10-10T12:00:55Z' });
+            await settle();
+            const next = f.card('w-1-c1');
+            assert.ok(next && !next.hidden, `the ${status} successor's card is shown (${linkFirst ? 'link' : 'summary'} first)`);
+            // The shown card is the work's card everywhere: Reply, its address and a quote of it land here (neon R5).
+            assert.equal(next.dataset.rowAddress, 'task:w-1-c1', 'the work\'s one card offers Reply to its current episode');
+            assert.ok(f.instance.drawsSource('task:w-1-c1') && f.instance.drawsSource('task:w-1'), 'quotes of either episode land on it');
+            assert.equal(node.hidden, true, 'the ended episode folds into it: never a lost card');
+            assert.equal(f.messages.children.filter((row) => row.classList?.contains('chat-live-card') && !row.hidden).length, 1);
+            const history = f.part('w-1-c1', 'live-episode-history');
+            assert.deepEqual([...history.children].map((row) => row.dataset.episodeTask), ['w-1']);
+            assert.ok(own && history.children[0].contains(own), 'its own original timeline is readable in the Details');
+            assert.ok(f.messages.children.indexOf(meanwhileRow(f)) < f.messages.children.indexOf(next));
+        } finally { restore(); f.close(); }
+    }
+});
+
+// Main keeps a moved work's portal where its first episode stood, to the exact row: an answer of the same time stays
+// after it (astra F1), whether a project_started row or one final frame drew the card.
+test('Main\'s portal keeps the first episode\'s exact slot among rows of its time when the work continues', async () => {
+    const binding = { 'w-1': { project_id: 'p-1', chat_id: 7 } };
+    const same = '2026-10-10T12:00:00.123456Z';
+    for (const drawn of ['project_started', 'final frame']) {
+        const details = {};
+        const f = fixture({ details });
+        const order = () => f.messages.children.filter((node) => !node.hidden && node.dataset?.ts)
+            .map((node) => (node.classList.contains('chat-live-card') ? node.dataset.taskId : node.dataset.clientMessageId || 'reply'));
+        try {
+            await f.instance.refreshHistory({ revision: 1 });
+            await settle();
+            f.frame({ role: 'user', source: 'web', content: 'Start Alpha', ts: '2026-10-10T11:59:00Z', client_message_id: 'request' });
+            if (drawn === 'project_started') {
+                f.frame({ role: 'system', system_type: 'project_started', task_id: 'w-1', project_id: 'p-1', task_name: 'Audit',
+                    ts: same, content: 'Alpha · Started' });
+                f.frame({ role: 'assistant', content: 'Moved it to the room.', ts: same });
+                f.state({ task_bindings: binding, active_chat_activities: [room({ project_id: 'p-1' })] });
+            } else {
+                f.frame({ role: 'assistant', task_id: 'w-1', task_terminal_status: 'failed', outcome_final: true,
+                    reason_code: 'model_provider_failed', outcome_axes: { lifecycle: { status: 'failed' } },
+                    tool_calls: 2, rounds: 2, ts: same, content: 'I saved the partial audit.' });
+                details['w-1'] = failedDetail({ continuation_offer: { eligible: true, cause: 'model_provider_failed' } });
+                f.state({ task_bindings: binding, active_chat_activities: [] });
+            }
+            await settle();
+            assert.deepEqual(order(), ['request', 'w-1', 'reply'], `${drawn}: the card, then the answer of its time`);
+            details['w-1'] = failedDetail(continuedBy());
+            f.state({ task_bindings: binding, active_chat_activities: [successorRow()] });
+            await settle();
+            assert.deepEqual(order(), ['request', 'w-1-c1', 'reply'], `${drawn}: the continued card takes that same slot`);
+        } finally { f.close(); }
     }
 });
 
@@ -1768,16 +2145,25 @@ test('after a room reload its history folds the same chain: one card for the wor
             ts: '2026-10-10T12:00:00Z', history_id: 'h-2', suggested_name: 'Audit the projects', task_terminal_status: 'failed',
             reason_code: 'model_provider_failed', outcome_axes: { lifecycle: { status: 'failed' } }, outcome_final: true,
             continuation_offer: offer },
+        { role: 'user', text: 'Meanwhile: check the release notes', chat_id: 7, source: 'web', ts: '2026-10-10T12:00:30Z',
+            history_id: 'h-m', row_address: 'row:7@h#m', client_message_id: 'cm-meanwhile' },
         { role: 'assistant', is_progress: true, narration: true, chat_id: 7, task_id: 'w-1-c1', text: 'Continuing the audit.',
             ts: '2026-10-10T12:00:40Z', history_id: 'h-3', cancelable: true },
+        // An earlier line of the same episode, read after the later one: the card takes its episode's real start.
+        { role: 'assistant', is_progress: true, narration: true, chat_id: 7, task_id: 'w-1-c1', text: 'Reopening the audit notes.',
+            ts: '2026-10-10T12:00:35Z', history_id: 'h-4' },
     ];
     const f = fixture({ history, chatId: 7, details: { 'w-1': failedDetail(continuedBy()) } });
     try {
         await f.instance.refreshHistory({ revision: 1 });
         await settle();
-        f.state({ active_chat_activities: [room({ activity_id: 'w-1-c1', cancelable: true })] });
+        // No census start is known in this replay: its earliest recorded successor row sets the place.
+        f.state({ active_chat_activities: [room({ activity_id: 'w-1-c1', cancelable: true, started_at: null })] });
         await settle();
-        assertRoomFollowed(f, f.card('w-1'));
+        assertRoomFollowed(f, f.card('w-1'), 7, '2026-10-10T12:00:35Z');
+        const feed = f.messages.children;
+        assert.ok(feed.indexOf(meanwhileRow(f)) > -1 && feed.indexOf(meanwhileRow(f)) < feed.indexOf(f.card('w-1-c1')),
+            'after a reload too, the owner\'s words said meanwhile stand above the work\'s card');
     } finally { f.close(); }
 });
 
@@ -1888,6 +2274,318 @@ async function failedWithContinue(f, details) {
 const lateFinal = (id = 'w-1-c1') => ({ role: 'system', system_type: 'project_completion_summary', task_id: id, project_id: 'p-1',
     project_name: 'Audit', content: 'The audit is complete.', ts: '2026-10-10T12:42:30Z' });
 
+test('a Project receipt revises only its existing Main portal and only at its stored attempt and revision', async () => {
+    const f = fixture();
+    const older = '2026-10-10T12:00:21.000001Z';
+    const failedAt = '2026-10-10T12:00:21.000002Z';
+    const updatedAt = '2026-10-10T12:00:21.000003Z';
+    const failed = { type: 'task_done', task_id: 'w-1', chat_id: 1, ts: failedAt, revision: failedAt,
+        status: 'failed', task_attempt: 2, reason_code: 'finalization_incomplete', outcome_final: true };
+    const unrelated = 'Project-only evidence that must never be painted in Main';
+    const receipt = { type: 'task_outcome_updated', task_id: 'w-1', chat_id: 7, task_attempt: 2,
+        ts: '2026-10-10T12:42:30Z', current_outcome: { task_id: 'w-1', task_attempt: 2, revision: updatedAt,
+            status: 'failed', outcome_phase: 'done', reason_code: 'finalization_incomplete',
+            terminal_origin: 'model_final', reason_detail: unrelated,
+            finalization_recovery: { attempt: 2, delivery_bound: true, chat_id: 7 } } };
+    const emit = (data, room = data.chat_id, projectThread = room > 1) =>
+        f.emit('log', { type: 'log', chat_id: room, project_thread: projectThread, data });
+    const outcome = () => f.part('w-1', 'live-phase').textContent;
+    try {
+        await f.instance.refreshHistory();  // Settle Main's initial history before counting feed nodes.
+        f.frame(startedAudit);
+        f.state(partial([], [audit]));
+        emit(failed);
+        await settle();
+        const node = f.card('w-1'), link = reference(node), rows = f.messages.children.length;
+        assert.equal(node.dataset.portal, '1');
+        assert.equal(outcome(), 'Failed');
+        const readsBefore = f.reads.slice();
+        for (const [bad, room] of [
+            [{ ...receipt, task_id: 'unshown', current_outcome: { ...receipt.current_outcome, task_id: 'unshown' } }],
+            [{ ...receipt, current_outcome: { ...receipt.current_outcome, task_id: 'another-task' } }],
+            [{ ...receipt, chat_id: 8 }],
+            [receipt, 8],
+            [{ ...receipt, chat_id: 0 }],
+            [{ ...receipt, chat_id: 1 }],
+            [{ ...receipt, task_attempt: 3, current_outcome: { ...receipt.current_outcome, task_attempt: 3,
+                finalization_recovery: { attempt: 3, delivery_bound: true, chat_id: 7 } } }],
+            [{ ...receipt, current_outcome: { ...receipt.current_outcome, revision: older } }],
+            [{ ...receipt, current_outcome: { ...receipt.current_outcome,
+                finalization_recovery: { attempt: 2, answer: 'delivered', chat_id: 7 } } }],
+        ]) {
+            emit(bad, room);
+            assert.equal(outcome(), 'Failed');
+        }
+        assert.ok(!f.card('unshown'));
+        emit(receipt);
+        assert.equal(outcome(), 'Done');
+        assert.match(f.part('w-1', 'live-activity').textContent, /The answer was delivered/);
+        // An older publication arrives later at the same address as the original Main card.
+        emit({ ...failed, ts: receipt.ts });
+        emit(receipt);
+        await settle();
+        assert.equal(outcome(), 'Done');
+        assert.equal(f.card('w-1'), node);
+        assert.equal(reference(node), link);
+        assert.equal(f.messages.children.length, rows);
+        assert.ok(!f.part('w-1', 'live-activity').textContent.includes(unrelated));
+        assert.deepEqual(f.reads, readsBefore);
+        assert.deepEqual(f.posts, []);
+    } finally { f.close(); }
+});
+
+// The receipt can reach a portal Main still shows open: its census or its record read may not have met the ending yet.
+const failedAt = '2026-10-10T12:00:21.000002Z';
+const deliveredAt = '2026-10-10T12:00:21.000003Z';
+const storedFailure = { task_id: 'w-1', task_attempt: 2, status: 'failed', reason_code: 'finalization_incomplete', ts: failedAt,
+    terminal_origin: 'model_final', outcome_axes: { lifecycle: { status: 'failed' } },
+    finalization_recovery: { attempt: 2, answer: 'exhausted', delivery_bound: false },
+    continuation_offer: { eligible: false, cause: 'finalization_incomplete', refusal: 'finalization_delivery_unconfirmed' } };
+const deliveredReceipt = (attempt = 2) => ({ type: 'task_outcome_updated', task_id: 'w-1', chat_id: 7, task_attempt: attempt,
+    ts: '2026-10-10T12:42:30Z', current_outcome: { task_id: 'w-1', task_attempt: attempt, revision: deliveredAt,
+        status: 'failed', outcome_phase: 'done', reason_code: 'finalization_incomplete', terminal_origin: 'model_final',
+        finalization_recovery: { attempt, delivery_bound: true, chat_id: 7 } } });
+// The record after the binding, and the attempt's own Failed publication and Main summary from before it.
+const deliveredRecord = { ...storedFailure, finalization_recovery: { attempt: 2, answer: 'exhausted', delivery_bound: true, chat_id: 7 },
+    continuation_offer: { eligible: false, cause: 'finalization_incomplete_delivered', refusal: 'final_answer_delivered' } };
+const lateFailedDone = { type: 'task_done', task_id: 'w-1', chat_id: 1, ts: failedAt, revision: failedAt, status: 'failed',
+    task_attempt: 2, reason_code: 'finalization_incomplete', outcome_final: true };
+const lateFailedSummary = { role: 'system', system_type: 'project_completion_summary', task_id: 'w-1', project_id: 'p-1',
+    project_name: 'Audit', content: 'The audit stopped.', ts: failedAt, task_attempt: 2, status: 'failed',
+    reason_code: 'finalization_incomplete', outcome_axes: { lifecycle: { status: 'failed' } } };
+const logFrame = (f, data) => f.emit('log', { type: 'log', chat_id: data.chat_id, project_thread: data.chat_id > 1, data });
+
+test('a delivered-answer receipt ends a still-open Main portal at its census attempt; a late Failed summary, publication, census or earlier read cannot undo it', async () => {
+    let release;
+    const f = fixture({ hold: { 'w-1': new Promise((resolve) => { release = resolve; }) }, details: { 'w-1': storedFailure } });
+    const outcome = () => f.part('w-1', 'live-phase').textContent;
+    const running = { ...audit, task_attempt: 2 };
+    try {
+        await f.instance.refreshHistory();  // Main's initial history replay ends before reads are counted
+        f.frame(startedAudit);
+        f.state(partial([], [running]));
+        await settle();
+        const node = f.card('w-1');
+        assert.equal(node.dataset.portal, '1');
+        f.state({ active_chat_activities: [] });  // the work left the census: its record read is sent and held
+        assert.deepEqual(f.reads, ['w-1']);
+        logFrame(f, deliveredReceipt(1));
+        assert.equal(node.dataset.finished, '0', 'the portal shows attempt 2: an older attempt\'s receipt ends nothing');
+        const rows = f.messages.children.length;
+        logFrame(f, deliveredReceipt());
+        assert.equal(node.dataset.finished, '1');
+        assert.equal(outcome(), 'Done');
+        assert.match(f.part('w-1', 'live-activity').textContent, /The answer was delivered/);
+        assert.equal(f.messages.children.length, rows, 'the receipt draws no row');
+        release();  // the read sent before the receipt answers with the stored Failed
+        await settle();
+        logFrame(f, lateFailedDone);
+        f.frame(lateFailedSummary);
+        f.state(partial([], [running]));  // a lagging census still lists the run
+        logFrame(f, deliveredReceipt());
+        await settle();
+        assert.ok(f.card('w-1') === node && node.isConnected);
+        assert.equal(outcome(), 'Done');
+        assert.match(f.part('w-1', 'live-activity').textContent, /The answer was delivered/);
+        assert.deepEqual(f.reads, ['w-1'], 'no read follows the receipt');
+        assert.deepEqual(f.posts, []);
+    } finally { release(); f.close(); }
+});
+
+// Without a numbered census row the portal cannot tell the receipt's attempt from another: the record it reads after the
+// receipt names the attempt it holds, and the read sent before the receipt no longer answers.
+for (const [holds, record, ended] of [
+    ['the delivered attempt', deliveredRecord, true],
+    ['a newer running attempt', { task_id: 'w-1', task_attempt: 3, status: 'running' }, false],
+]) test(`a delivered-answer receipt makes a Main portal without an attempt read its record again: ${holds}`, async () => {
+    let release;
+    const held = new Promise((resolve) => { release = resolve; });
+    const answer = (body) => ({ ok: true, json: async () => body });
+    const f = fixture({ detailReply: (_id, n) => (n === 1 ? held.then(() => answer(storedFailure)) : answer(record)) });
+    const outcome = () => f.part('w-1', 'live-phase').textContent;
+    try {
+        await f.instance.refreshHistory();  // Main's initial history replay ends before reads are counted
+        f.frame(startedAudit);
+        f.state(partial([], [audit]));
+        await settle();
+        const node = f.card('w-1');
+        f.state({ active_chat_activities: [] });
+        assert.deepEqual(f.reads, ['w-1']);
+        logFrame(f, deliveredReceipt());
+        assert.equal(node.dataset.finished, '0', 'the receipt alone does not name this portal\'s attempt');
+        await settle();
+        assert.deepEqual(f.reads, ['w-1', 'w-1'], 'its record is read again');
+        release();  // the read sent before the receipt answers with the stored Failed
+        await settle();
+        assert.equal(node.dataset.finished, ended ? '1' : '0');
+        assert.notEqual(outcome(), 'Failed');
+        if (ended) {  // proven Done: the attempt's late Failed publication and summary, and a lagging census, undo nothing
+            assert.equal(outcome(), 'Done');
+            logFrame(f, lateFailedDone);
+            f.frame(lateFailedSummary);
+            f.state(partial([], [audit]));
+            await settle();
+            assert.equal(outcome(), 'Done');
+            assert.match(f.part('w-1', 'live-activity').textContent, /The answer was delivered/);
+        }
+        assert.deepEqual(f.posts, []);
+    } finally { release(); f.close(); }
+});
+
+// The opposite order: the attempt's own Failed publication lands between the receipt and the answer of the record read
+// after it, and the Continue control's read of the now Failed card can answer first. Only a record that holds the
+// receipt's delivery ends the portal Done; one that does not keeps its Failed.
+for (const [holds, record, shown] of [['the delivered answer', deliveredRecord, 'Done'], ['no delivery', storedFailure, 'Failed']]) {
+    test(`a late Failed publication before an unnumbered Main portal's record answers: the record holds ${holds}`, async () => {
+        const gates = [];
+        const held = [0, 1].map(() => new Promise((resolve) => { gates.push(resolve); }));
+        const answer = (body) => ({ ok: true, json: async () => body });
+        const f = fixture({ detailReply: (_id, n) => (held[n - 1] || Promise.resolve())
+            .then(() => answer(n === 1 ? storedFailure : record)) });
+        const outcome = () => f.part('w-1', 'live-phase').textContent;
+        try {
+            await f.instance.refreshHistory();  // Main's initial history replay ends before reads are counted
+            f.frame(startedAudit);
+            f.state(partial([], [audit]));
+            await settle();
+            f.state({ active_chat_activities: [] });
+            logFrame(f, deliveredReceipt());
+            await settle();
+            assert.deepEqual(f.reads, ['w-1', 'w-1']);
+            logFrame(f, lateFailedDone);
+            f.frame(lateFailedSummary);
+            await settle();
+            gates[1]();  // the record read after the receipt answers
+            await settle();
+            assert.equal(outcome(), shown);
+            const reads = f.reads.length;
+            gates[0]();  // the read sent before the receipt answers last, beside a lagging census
+            f.state(partial([], [audit]));
+            await settle();
+            assert.equal(outcome(), shown);
+            assert.equal(f.reads.length, reads, 'neither the earlier read nor the census reads again');
+            assert.deepEqual(f.posts, []);
+        } finally { gates.forEach((open) => open()); f.close(); }
+    });
+}
+
+// The card's physical attempt (its own start) and Main's census number (a control ordinal) can differ: the census can
+// count the next attempt while the card still shows the older start. Only the attempt the card shows takes the receipt at
+// once; a card that started an older one reads its record once, and the record names the attempt it holds.
+const startedAttempt = (attempt) => ({ type: 'task_started', task_id: 'w-1', chat_id: 1, task_attempt: attempt,
+    cancelable: true, ts: '2026-10-10T12:00:01Z' });
+const countedPortal = async (f, started, counted) => {
+    await f.instance.refreshHistory();  // Main's initial history replay ends before reads are counted
+    f.frame(startedAudit);
+    logFrame(f, startedAttempt(started));
+    f.state(partial([], [{ ...audit, task_attempt: counted }]));
+    await settle();
+    const node = f.card('w-1');
+    assert.equal(node.dataset.portal, '1');
+    assert.equal(node.dataset.finished, '0');
+    return node;
+};
+for (const [started, reads] of [[2, 0], [1, 1]]) {
+    test(`a delivered-answer receipt of the attempt Main's census counts ends a portal whose card started attempt ${started}`, async () => {
+        const f = fixture({ details: { 'w-1': deliveredRecord } });
+        const outcome = () => f.part('w-1', 'live-phase').textContent;
+        try {
+            await countedPortal(f, started, 2);
+            const before = f.reads.length;
+            logFrame(f, deliveredReceipt());
+            await settle();
+            assert.equal(outcome(), 'Done');
+            assert.equal(f.reads.length - before, reads, 'a card that started an older attempt reads its record once');
+            logFrame(f, lateFailedDone);  // the attempt's own Failed publication and summary, and a lagging census
+            f.frame(lateFailedSummary);
+            f.state(partial([], [{ ...audit, task_attempt: 2 }]));
+            await settle();
+            assert.equal(outcome(), 'Done');
+            assert.match(f.part('w-1', 'live-activity').textContent, /The answer was delivered/);
+            assert.equal(f.reads.length - before, reads, 'never a poll');
+            assert.deepEqual(f.posts, []);
+        } finally { f.close(); }
+    });
+}
+
+test('a Main portal whose card started an older attempt refuses, unread, a receipt its census already counts past', async () => {
+    const f = fixture({ details: { 'w-1': deliveredRecord } });
+    try {
+        const node = await countedPortal(f, 1, 3);
+        const reads = f.reads.length;
+        for (const attempt of [2, 1]) {
+            logFrame(f, deliveredReceipt(attempt));
+            await settle();
+            assert.equal(node.dataset.finished, '0', `attempt ${attempt} is older than the counted attempt 3`);
+        }
+        assert.equal(f.reads.length, reads);
+        assert.deepEqual(f.posts, []);
+    } finally { f.close(); }
+});
+
+for (const [intervening, shown] of [
+    ['same attempt', 'Done'], ['newer attempt', 'Working'], ['different room', 'Working'],
+    ['different delivery', 'Working'],
+]) test(`Main portal receipt read in flight: ${intervening}`, async () => {
+    let release;
+    const held = new Promise(resolve => { release = resolve; });
+    const delivery = { ...deliveredRecord.finalization_recovery, delivery_id: 'final:synthetic-answer' };
+    const receipt = deliveredReceipt();
+    receipt.current_outcome.finalization_recovery.delivery_id = intervening === 'different delivery'
+        ? 'final:another-answer' : delivery.delivery_id;
+    const f = fixture({ hold: { 'w-1': held }, details: { 'w-1': { ...deliveredRecord, finalization_recovery: delivery } } });
+    const outcome = () => f.part('w-1', 'live-phase').textContent;
+    try {
+        const node = await countedPortal(f, 1, 2);
+        const reads = f.reads.length;
+        logFrame(f, receipt);
+        await settle();
+        assert.equal(f.reads.length, reads + 1, 'the addressed GET is in flight');
+        const row = { ...audit, task_attempt: intervening === 'newer attempt' ? 3 : 2, last_line: 'More progress.' };
+        if (intervening === 'different room') {
+            f.frame({ ...startedAudit, history_id: 'moved-audit', project_id: 'p-2', project_name: 'Release' });
+            assert.equal(node.dataset.projectId, 'p-2');
+            f.state(partial([], [{ ...row, chat_id: 8, project_id: 'p-2', project_name: 'Release' }]));
+        } else f.state(partial([], [row]));
+        await settle();
+        const rows = f.messages.children.length;
+        release();
+        await settle();
+        assert.equal(outcome(), shown);
+        assert.equal(node.dataset.finished, shown === 'Done' ? '1' : '0');
+        assert.equal(f.card('w-1'), node);
+        assert.equal(f.messages.children.length, rows, 'the receipt adds no message');
+        if (shown === 'Done') {
+            logFrame(f, lateFailedDone);
+            f.frame(lateFailedSummary);
+            await settle();
+            assert.equal(outcome(), 'Done');
+            assert.match(f.part('w-1', 'live-activity').textContent, /The answer was delivered/);
+        }
+        assert.equal(f.reads.length, reads + 1, 'no second GET to handle the census repaint');
+        assert.deepEqual(f.posts, []);
+    } finally { release(); f.close(); }
+});
+
+// The record read for the receipt speaks for the attempt it holds: a newer attempt keeps the portal open, and the counted
+// attempt without the receipt's delivery keeps its own Failed.
+for (const [holds, record, finished, phase] of [
+    ['a newer running attempt', { task_id: 'w-1', task_attempt: 3, status: 'running' }, '0', 'Working'],
+    ['no delivery', storedFailure, '1', 'Failed'],
+]) test(`a receipt reaching a portal whose card started an older attempt: its record holds ${holds}`, async () => {
+    const f = fixture({ details: { 'w-1': record } });
+    try {
+        const node = await countedPortal(f, 1, 2);
+        const reads = f.reads.length;
+        logFrame(f, deliveredReceipt());
+        await settle();
+        assert.equal(f.reads.length - reads, 1);
+        assert.equal(node.dataset.finished, finished);
+        assert.equal(f.part('w-1', 'live-phase').textContent, phase);
+        assert.deepEqual(f.posts, []);
+    } finally { f.close(); }
+});
+
 test('W3: a portal already showing Failed follows a later Continue that finished between censuses', async () => {
     for (const via of ['binding and final', 'binding', 'final']) {
         const details = {};
@@ -1948,3 +2646,503 @@ for (const [words, expected] of [
         assert.equal(activityEl.textContent, expected);
     } finally { restoreDom(prior); }
 });
+
+test('a works snapshot promoting convertible_to_project from false to true mounts Turn into project on a mounted card', () => {
+    const { prior, mount } = installDom();
+    try {
+        const root = document.createElement('div');
+        const actions = document.createElement('div');
+        root.appendChild(actions);
+        mount.appendChild(root);
+        const record = { root, groupId: 'w-promote', isSubagent: false, finished: false, convertibleToProject: false, turnProjectBtn: null };
+        const portals = createWorkPortals({
+            isMain: true,
+            feed: mount,
+            records: new Map([['w-promote', record]]),
+            onDomWrite: (write) => write(),
+            actionsOf: () => actions,
+            card: new Proxy({ hasWork: () => true }, { get: (target, prop) => (prop in target ? target[prop] : () => false) }),
+        });
+        // Initial card started convertibleToProject: false -> no button.
+        portals.syncConvert(record, true);
+        assert.equal(record.turnProjectBtn, null);
+        // Later /api/state.works promotes convertible_to_project: true -> button is mounted and stays true.
+        const work = { work_id: 'w-promote', episode: { task_id: 'w-promote', live: true }, room: 1, convertible_to_project: true, members: { ids: ['w-promote'] } };
+        portals.sync({
+            supervisor_ready: true,
+            active_chat_activities_complete: true,
+            active_chat_activities: [],
+            works: [work],
+        }, new Map([['w-promote', work]]));
+        assert.ok(record.turnProjectBtn, 'Turn into project must be mounted when /api/state promotes convertible_to_project to true');
+        assert.equal(record.convertibleToProject, true);
+    } finally { restoreDom(prior); }
+});
+
+// #5096 second review: one start fact, one placement order, one read per census.
+const at = (time) => Date.parse(`2026-10-10T${time}Z`) / 1000;
+const finished = (id, ended, started) => ({ system_type: 'task_summary', role: 'system', task_id: id, status: 'completed',
+    task_terminal_status: 'completed', outcome_final: true, outcome_axes: { lifecycle: { status: 'completed' }, execution: { status: 'ok' } },
+    terminal_time: endedAt(`2026-10-10T${ended}Z`, `2026-10-10T${started}Z`), ts: `2026-10-10T${ended}Z` });
+
+// An off-worker finalizer's census row dates its queue entry (gateway/state.py), not its run: a successor queued at :25
+// and started at :40 never climbs above the owner's words at :30, and its own record then gives the start.
+test('a successor\'s queue time on an off-worker finalizing row places nothing; its record\'s start does', async () => {
+    const details = {};
+    const f = fixture({ details, chatId: 7, continues: { 'w-1': { ok: true, successor_task_id: 'w-1-c1' } } });
+    const restore = quietToasts();
+    try {
+        const node = await failedInRoom(f, details, room);
+        meanwhile(f);
+        details['w-1'] = failedDetail(continuedBy());
+        await pressContinue(f, 'w-1');
+        await settle();
+        f.state({ active_chat_activities: [room({ activity_id: 'w-1-c1', phase: 'finalizing', started_at: at('12:00:25') })] });
+        await settle();
+        assert.ok(!f.card('w-1-c1'), 'a queue time mints no card');
+        f.frame(finished('w-1-c1', '12:00:55', '12:00:40'));
+        await settle();
+        const next = f.card('w-1-c1');
+        assert.ok(next && !next.hidden && node.hidden, 'the work\'s one card');
+        assertPlace(f, next, node, 7, '2026-10-10T12:00:40Z');
+    } finally { restore(); f.close(); }
+});
+
+// A worker's start in epoch seconds keeps its microseconds (`epochIso`), as a row stamped with them does: started at
+// :40.123456, the successor stands above the owner's words at :40.123789 of the same millisecond.
+test('a worker\'s start keeps its microseconds against a row of the same millisecond', async () => {
+    const details = {};
+    const f = fixture({ details, chatId: 7, continues: { 'w-1': { ok: true, successor_task_id: 'w-1-c1' } } });
+    const restore = quietToasts();
+    try {
+        const node = await failedInRoom(f, details, room);
+        f.frame({ role: 'user', content: 'And the changelog.', source: 'web', client_message_id: 'cm-later', ts: '2026-10-10T12:00:40.123789Z' });
+        details['w-1'] = failedDetail(continuedBy());
+        await pressContinue(f, 'w-1');
+        await settle();
+        f.state({ active_chat_activities: [room({ activity_id: 'w-1-c1', cancelable: true, carrier: 'worker', started_at: at('12:00:40') + 0.123456 })] });
+        await settle();
+        const next = f.card('w-1-c1'), feed = f.messages.children;
+        assert.ok(next && !next.hidden && node.hidden, 'the work\'s one card');
+        assert.ok(feed.indexOf(next) < feed.findIndex((row) => row.dataset?.clientMessageId === 'cm-later'),
+            'it began before those words: it stands above them');
+    } finally { restore(); f.close(); }
+});
+
+// Main places a folded episode before its work's card (`episodes.sync`): when a history read brings the first episode's
+// earlier start row, both stand above what was said meanwhile, and the reply of that start's time stays after them.
+test('Main moves a continued work\'s portal with its first episode when a history read brings an earlier start row', async () => {
+    const history = [
+        { role: 'user', text: 'audit the projects in their own room', ts: '2026-10-10T11:59:00Z', chat_id: 1, source: 'web',
+            history_id: 'h-1', row_address: 'row:1@h#1' },
+        { role: 'user', text: 'Meanwhile: check the release notes', ts: '2026-10-10T12:00:30Z', chat_id: 1, source: 'web',
+            history_id: 'h-m', row_address: 'row:1@h#m', client_message_id: 'cm-meanwhile' },
+        { role: 'assistant', is_progress: true, narration: true, chat_id: 1, task_id: 'w-1', text: 'Reading the logs before the audit.',
+            ts: '2026-10-10T12:00:50Z', history_id: 'h-p' },
+    ];
+    const f = fixture({ history, details: { 'w-1': failedDetail(continuedBy()) } });
+    const order = () => f.messages.children.filter((node) => !node.hidden && node.dataset?.ts)
+        .map((node) => (node.classList.contains('chat-live-card') ? node.dataset.taskId : node.dataset.clientMessageId || node.dataset.historyId));
+    try {
+        await f.instance.refreshHistory({ revision: 1 });
+        await settle();
+        f.state({ task_bindings: bindings, projects: [{ id: 'p-1', name: 'Audit' }], active_chat_activities: [successorRow()] });
+        await settle();
+        assert.deepEqual(order(), ['h-1', 'cm-meanwhile', 'w-1-c1'], 'the continued work stands where its first episode does');
+        history.splice(1, 0, { role: 'system', system_type: 'project_started', chat_id: 1, task_id: 'w-1', project_id: 'p-1',
+            project_name: 'Audit', task_name: 'Audit the projects', text: 'Audit › Audit the projects · Started',
+            ts: '2026-10-10T12:00:00Z', history_id: 'h-s' },
+        { role: 'assistant', text: 'Moved it to the room.', ts: '2026-10-10T12:00:00Z', chat_id: 1, history_id: 'h-r' });
+        await f.instance.refreshHistory({ revision: 2 });
+        await settle();
+        assert.deepEqual(order(), ['h-1', 'w-1-c1', 'h-r', 'cm-meanwhile'],
+            'both move to the earlier start, the card before the reply of its time');
+    } finally { f.close(); }
+});
+
+// A reload's failed predecessor whose only row is its summary is drawn after its admitted link is read: the room keeps
+// following that successor until a worker's census row dates it, whichever lands first, with no second read.
+test('a room reload whose failed predecessor has only its summary follows its successor to its start', async () => {
+    const offer = { eligible: false, refusal: 'already_continued', state: 'admitted', successor_task_id: 'w-1-c1' };
+    for (const stateFirst of [false, true]) for (const narrated of [false, true]) {
+        const label = `${stateFirst ? 'state' : 'history'} first, ${narrated ? 'with' : 'without'} its own line`;
+        const history = [
+            { role: 'user', text: 'audit the projects', chat_id: 7, source: 'web', ts: '2026-10-10T11:59:00Z', history_id: 'h-1',
+                row_address: 'row:7@h#1' },
+            { role: 'system', system_type: 'task_summary', chat_id: 7, task_id: 'w-1', status: 'failed', reason_code: 'model_provider_failed',
+                task_terminal_status: 'failed', outcome_final: true, outcome_axes: { lifecycle: { status: 'failed' } },
+                text: 'The model provider failed.', ts: '2026-10-10T12:00:20Z', history_id: 'h-2', continuation_offer: offer },
+            { role: 'user', text: 'Meanwhile: check the release notes', chat_id: 7, source: 'web', ts: '2026-10-10T12:00:45Z',
+                history_id: 'h-m', row_address: 'row:7@h#m', client_message_id: 'cm-meanwhile' },
+            ...(narrated ? [{ role: 'assistant', is_progress: true, narration: true, chat_id: 7, task_id: 'w-1-c1',
+                text: 'Continuing the audit.', ts: '2026-10-10T12:00:50Z', history_id: 'h-3', cancelable: true }] : []),
+        ];
+        let open;
+        const historyGate = new Promise((resolve) => { open = resolve; });
+        const f = fixture({ history, historyGate, chatId: 7, details: { 'w-1': failedDetail(continuedBy()) } });
+        const census = { active_chat_activities: [room({ activity_id: 'w-1-c1', cancelable: true, carrier: 'worker',
+            started_at: at('12:00:40'), last_line: 'Continuing the audit.' })] };
+        const reads = () => f.reads.filter((id) => id === 'w-1').length;
+        const placed = () => {
+            const next = f.card('w-1-c1');
+            assert.ok(next && !next.hidden, `${label}: the successor's card is drawn`);
+            assertPlace(f, next, f.card('w-1'), 7, '2026-10-10T12:00:40Z');
+            assert.ok(f.messages.children.indexOf(next) < f.messages.children.indexOf(meanwhileRow(f)), `${label}: above the later words`);
+        };
+        try {
+            if (stateFirst) { f.state(census); await settle(); }
+            const read = f.instance.refreshHistory({ revision: 1 });
+            open();
+            await read;
+            await settle();
+            if (stateFirst) placed();  // on open, not at a later poll
+            const asked = reads();
+            f.state(census);
+            await settle();
+            placed();
+            assert.equal(reads(), asked, `${label}: the census reads the predecessor's record no second time`);
+        } finally { open(); f.close(); }
+    }
+});
+
+// One census naming many new roots reads a settled card's record once; its answer is compared with all of them.
+test('a census naming many new roots reads a settled card\'s record once', async () => {
+    const details = {};
+    const f = fixture({ details, chatId: 7 });
+    const reads = () => f.reads.filter((id) => id === 'w-1').length;
+    try {
+        await failedInRoom(f, details, room);
+        const read = reads();
+        const census = { active_chat_activities: Array.from({ length: 8 }, (_, index) => room({ activity_id: `w-${index + 10}`,
+            carrier: 'worker', started_at: at('12:00:50') })) };
+        f.state(census);
+        await settle();
+        assert.equal(reads(), read + 1, 'one read for eight roots');
+        f.state(census);
+        await settle();
+        assert.equal(reads(), read + 1, 'none again for the same roots');
+    } finally { f.close(); }
+});
+
+// #5096 third review (5): Continue pressed in another tab or by the mind, its successor running and ending between two
+// census reads, never in one. The host's `owner_continue_admitted` (every socket hears it) names the predecessor: that
+// card alone reads its record once, and its admitted link folds the two. An admission naming no card here reads nothing.
+test('a Continue admitted elsewhere joins the cards by its link alone, however soon the successor ended', async () => {
+    const details = {};
+    const f = fixture({ details, chatId: 7 });
+    const reads = (id) => f.reads.filter((read) => read === id).length;
+    try {
+        const node = await failedInRoom(f, details, room);
+        details['w-1'] = failedDetail(continuedBy());
+        successorFrame(f);
+        f.frame(finished('w-1-c1', '12:00:55', '12:00:40'));
+        f.state({ active_chat_activities: [] });
+        await settle();
+        assert.equal(node.hidden, false, 'before the admission is heard, two cards');
+        const before = reads('w-1');
+        f.emit('log', { data: { type: 'owner_continue_admitted', task_id: 'w-9-c1', predecessor_task_id: 'w-9' } });
+        await settle();
+        assert.equal(reads('w-9'), 0, 'an unrelated admission reads nothing');
+        f.emit('log', { data: { type: 'owner_continue_admitted', task_id: 'w-1-c1', predecessor_task_id: 'w-1' } });
+        await settle();
+        assert.equal(reads('w-1'), before + 1, 'one read of the named predecessor');
+        const next = f.card('w-1-c1');
+        assert.ok(next && !next.hidden && node.hidden, 'the work\'s one card');
+        assert.equal(node.dataset.episodeOf, 'w-1-c1');
+        f.emit('log', { data: { type: 'owner_continue_admitted', task_id: 'w-1-c1', predecessor_task_id: 'w-1' } });
+        await settle();
+        assert.equal(reads('w-1'), before + 1, 'a repeated admission reads nothing again');
+    } finally { f.close(); }
+});
+
+// #5096 Astra: the host writes `owner_continue_admitted` only once the successor is durably admitted, even when the
+// predecessor's own record still says `bound` (its claim mark failed) or the read in flight predates it. That typed event
+// is the episode edge; the record read stays for the card's ordinary facts. A failed read or a stale `bound` answer, with
+// the next census empty, leaves one card.
+test('a heard admission joins the cards even when the predecessor\'s read fails or still says bound', async () => {
+    for (const answer of ['failed read', 'bound record']) {
+        const details = {}, fail = {};
+        const f = fixture({ details, fail, chatId: 7 });
+        try {
+            const node = await failedInRoom(f, details, room);
+            successorFrame(f);
+            f.frame(finished('w-1-c1', '12:00:55', '12:00:40'));
+            f.state({ active_chat_activities: [] });
+            await settle();
+            assert.equal(node.hidden, false, `${answer}: before the admission is heard, two cards`);
+            if (answer === 'failed read') fail['w-1'] = true;
+            else details['w-1'] = failedDetail(continuedBy('bound'));
+            f.emit('log', { data: { type: 'owner_continue_admitted', task_id: 'w-1-c1', predecessor_task_id: 'w-1' } });
+            await settle();
+            f.state({ active_chat_activities: [] });
+            await settle();
+            const next = f.card('w-1-c1');
+            assert.ok(next && !next.hidden && node.hidden, `${answer}: the work's one card`);
+            assert.equal(node.dataset.episodeOf, 'w-1-c1');
+            assert.equal(f.messages.children.filter((row) => row.classList?.contains('chat-live-card') && !row.hidden).length, 1,
+                `${answer}: one visible card`);
+            assert.equal(f.part('w-1-c1', 'live-title').textContent, 'Audit the projects', `${answer}: the work keeps its name`);
+            f.emit('log', { data: { type: 'owner_continue_admitted', task_id: 'w-9-c1', predecessor_task_id: 'w-9' } });
+            await settle();
+            assert.ok(!f.card('w-9-c1') && !f.card('w-9'), `${answer}: an admission naming no card here draws nothing`);
+        } finally { f.close(); }
+    }
+});
+
+// #5096 third review: in a room the worker's start, arriving after the successor's narration drew its card, is one fact:
+// the card's place and the time its episode line names, and the record's later start does not split them.
+test('a worker\'s start after the narration places the room\'s card and names its episode\'s time alike', async () => {
+    const details = {};
+    const f = fixture({ details, chatId: 7, continues: { 'w-1': { ok: true, successor_task_id: 'w-1-c1' } } });
+    const restore = quietToasts();
+    const clock = (iso) => { const d = new Date(iso); return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`; };
+    try {
+        const node = await failedInRoom(f, details, room);
+        meanwhile(f);
+        details['w-1'] = failedDetail(continuedBy());
+        await pressContinue(f, 'w-1');
+        await settle();
+        f.frame({ role: 'assistant', is_progress: true, narration: true, task_id: 'w-1-c1', content: 'Continuing the audit.',
+            ts: '2026-10-10T12:07:00Z' });
+        await settle();
+        f.state({ active_chat_activities: [room({ activity_id: 'w-1-c1', carrier: 'worker', started_at: at('12:03:00') })] });
+        await settle();
+        const next = f.card('w-1-c1');
+        assert.ok(next && !next.hidden && node.hidden, 'the work\'s one card');
+        const current = () => next.querySelector('[data-live-episodes]').innerHTML.split('data-current="1"')[1] || '';
+        assert.equal(next.dataset.ts, String(Date.parse('2026-10-10T12:03:00Z')), 'placed at the worker\'s start');
+        assert.match(current(), new RegExp(`since ${clock('2026-10-10T12:03:00Z')}`), 'its line names the same start');
+        f.frame({ role: 'user', content: 'Another request.', source: 'web', client_message_id: 'cm-correction', ts: '2026-10-10T12:04:00Z' });
+        const between = f.messages.children.find(row => row.dataset.clientMessageId === 'cm-correction');
+        assert.ok(f.messages.children.indexOf(next) < f.messages.children.indexOf(between));
+        f.state({ active_chat_activities: [] });
+        f.frame(finished('w-1-c1', '12:09:00', '12:05:00'));
+        await settle();
+        assert.equal(next.dataset.ts, String(Date.parse('2026-10-10T12:05:00Z')), 'the durable start corrects the actual place');
+        assert.match(current(), new RegExp(clock('2026-10-10T12:05:00Z')), 'the record\'s start also corrects the label');
+        assert.ok(f.messages.children.indexOf(next) > f.messages.children.indexOf(between));
+    } finally { restore(); f.close(); }
+});
+
+// #5096: the first row can already be terminal, after the predecessor's page left.
+for (const order of ['worker before eviction', 'worker after eviction', 'terminal before worker',
+    'durable terminal', 'no start', 'different attempt']) test(`first terminal row of a continued Project card (${order})`, async () => {
+    const id = 'episode-b', a = 'episode-a', attempt = order === 'different attempt' ? 2 : 1;
+    const terminal = { ...finished(id, '11:28:00', '11:05:00'), status: 'failed', task_terminal_status: 'failed',
+        outcome_axes: { lifecycle: { status: 'failed' }, execution: { status: 'failed' } },
+        terminal_time: { v: 1, source: 'unknown', occurred_at: null, attempt: { task_attempt: attempt, started_at: null } } };
+    const middle = { role: 'user', source: 'web', text: 'Another request.', history_id: 'middle', ts: '2026-10-10T11:15:00Z' };
+    const history = [{ ...terminal, task_id: a, chat_id: 7, ts: '2026-10-10T11:01:00Z', history_id: 'first-ending' },
+        { ...middle, chat_id: 7 }];
+    const f = fixture({ chatId: 7, history });
+    const worker = room({ activity_id: id, carrier: 'worker', started_at: at('11:05:00'), task_attempt: attempt });
+    const snapshot = (...rows) => f.state({ active_chat_activities: rows });
+    const expectOrder = (time) => {
+        const card = f.card(id), other = f.messages.children.find((row) => row.dataset.historyId === 'middle');
+        assert.ok(card && !card.hidden && other, 'the actual card and intervening owner row are visible');
+        assert.equal(f.part(id, 'live-phase').textContent, 'Failed');
+        assert.equal(card.dataset.ts, String(at(time) * 1000));
+        assert.equal(f.messages.children.indexOf(card) < f.messages.children.indexOf(other), time < '11:15:00', 'feed order');
+    };
+    try {
+        await f.instance.refreshHistory({ revision: 1 });
+        const predecessor = f.card(a);
+        assert.ok(predecessor);
+        f.emit('log', { data: { type: 'owner_continue_admitted', task_id: id, predecessor_task_id: a } });
+        await settle();
+        if (order === 'worker before eviction') snapshot(worker);
+        const offscreen = (node) => {
+            node.getBoundingClientRect = () => ({ top: -40, bottom: -20, left: 0, right: 100, width: 100, height: 20 });
+            for (const child of node.children) offscreen(child);
+        };
+        offscreen(predecessor);
+        if (f.card(id)) offscreen(f.card(id));
+        history.shift();
+        await f.instance.refreshHistory({ revision: 2 });
+        assert.ok(!f.card(a), 'the predecessor is released by the real history path');
+        if (['worker after eviction', 'durable terminal', 'different attempt'].includes(order)) {
+            snapshot(order === 'different attempt' ? { ...worker, task_attempt: 1 } : worker);
+            assert.ok(!f.card(id), 'a worker alone cannot draw an absent successor after eviction');
+        }
+        snapshot({ ...worker, carrier: 'queue', phase: 'queued', started_at: at('11:02:00') });
+        snapshot({ ...worker, chat_id: 8, started_at: at('11:03:00') });
+        snapshot({ ...worker, carrier: undefined, phase: 'finalizing', started_at: at('11:04:00') });
+        snapshot();  // no subsequent worker observation in the early-worker cases
+        const stored = endedAt(terminal.ts, '2026-10-10T11:18:00Z');
+        f.frame(order === 'durable terminal' ? { ...terminal,
+            terminal_time: { ...stored, attempt: { ...stored.attempt, task_attempt: attempt } } } : terminal);
+        await settle();
+        if (order === 'terminal before worker' || order === 'durable terminal') {
+            expectOrder(order === 'durable terminal' ? '11:18:00' : '11:28:00');
+            snapshot(worker);
+        }
+        if (order === 'worker before eviction' || order === 'worker after eviction' || order === 'terminal before worker') expectOrder('11:05:00');
+        else expectOrder(order === 'durable terminal' ? '11:18:00' : '11:28:00');
+        assert.ok(!f.card(a), 'settlement never resurrects an evicted predecessor');
+    } finally { f.close(); }
+});
+
+for (const order of ['both shells leave', 'retry worker first', 'retry terminal first']) {
+    test(`a continued Project start belongs to the attempt, not the shell (${order})`, async () => {
+        const a = 'episode-a', b = 'episode-b';
+        const terminal = (id, time, task_attempt) => ({ ...finished(id, time, '11:00:00'),
+            status: 'failed', task_terminal_status: 'failed', task_attempt,
+            outcome_axes: { lifecycle: { status: 'failed' }, execution: { status: 'failed' } },
+            terminal_time: { v: 1, source: 'unknown', occurred_at: null, attempt: { task_attempt, started_at: null } } });
+        const first = { ...terminal(a, '11:01:00', 1), chat_id: 7, history_id: 'first-ending' };
+        const marker = { role: 'user', chat_id: 7, source: 'web', text: 'Another request.',
+            history_id: 'middle', ts: '2026-10-10T11:15:00Z' };
+        const evidence = { role: 'system', chat_id: 7, system_type: 'task_evidence', task_id: b, task_attempt: 1,
+            history_id: 'b-evidence', ts: '2026-10-10T11:08:00Z' };
+        const history = [first, marker];
+        // While B has no terminal summary, its ordinary detail read can fail; this must not hold a page open.
+        const f = fixture({ chatId: 7, history, fail: { [b]: true } });
+        const worker = (task_attempt, time) => room({ activity_id: b, carrier: 'worker', task_attempt, started_at: at(time) });
+        const snapshot = (...rows) => f.state({ active_chat_activities: rows });
+        const placedAt = (time) => {
+            const card = f.card(b), middle = f.messages.children.find(row => row.dataset.historyId === 'middle');
+            assert.ok(card && !card.hidden && middle, 'the card and intervening words are in the feed');
+            assert.equal(card.dataset.ts, String(at(time) * 1000), 'the card coordinate');
+            assert.equal(f.messages.children.indexOf(card) < f.messages.children.indexOf(middle), time < '11:15:00', 'the DOM order');
+        };
+        const offscreen = (node) => {
+            node.getBoundingClientRect = () => ({ top: -40, bottom: -20, left: 0, right: 100, width: 100, height: 20 });
+            for (const child of node.children) offscreen(child);
+        };
+        try {
+            await f.instance.refreshHistory({ revision: 1 });
+            f.emit('log', { data: { type: 'owner_continue_admitted', task_id: b, predecessor_task_id: a } });
+            await settle();
+            snapshot(worker(1, '11:05:00'));
+            placedAt('11:05:00');
+            const shell = f.card(b);
+            snapshot();
+            history.splice(1, 0, evidence);
+            await f.instance.refreshHistory({ revision: 2 });
+            assert.equal(f.card(b), shell, 'saved evidence held the temporary shell');
+            offscreen(f.card(a));
+            offscreen(shell);
+            history.splice(0, order === 'both shells leave' ? 2 : 1);
+            await f.instance.refreshHistory({ revision: 3 });
+            assert.ok(!f.card(a), 'the real history path released A');
+            if (order === 'both shells leave') assert.ok(!f.card(b), 'B also left before its first terminal row');
+            else assert.equal(f.card(b), shell, 'B remained mounted');
+
+            const retry = order !== 'both shells leave';
+            if (order === 'retry worker first') {
+                snapshot(worker(2, '11:19:00'));
+                snapshot();
+            }
+            f.frame(terminal(b, '11:28:00', retry ? 2 : 1));
+            await settle();
+            if (order === 'retry terminal first') {
+                placedAt('11:28:00'); // the first receipt is honest until that attempt's start is known
+                snapshot(worker(2, '11:19:00'));
+            }
+            if (retry) snapshot(worker(1, '11:04:00')); // a late old attempt cannot take the card back
+            const time = retry ? '11:19:00' : '11:05:00';
+            placedAt(time);
+            assert.equal(f.part(b, 'live-phase').textContent, 'Failed');
+            assert.ok(!f.card(a), 'neither a census nor settlement resurrects A');
+
+            // Re-open A's page to make the episode line visible again. Its date and placement must agree.
+            history.unshift(first);
+            await f.instance.refreshHistory({ revision: 4 });
+            const current = f.part(b, 'live-episodes').innerHTML.split('data-current="1"')[1] || '';
+            const label = formatMsgTime(`2026-10-10T${time}Z`).short;
+            assert.ok(current.includes(`Started ${label}`), current);
+            placedAt(time);
+            assert.ok(f.card(a)?.hidden, 'the earlier episode folds into the one visible card');
+        } finally { f.close(); }
+    });
+}
+
+for (const scenario of ['worker mints retry', 'older history after retry ends', 'older progress with current outcome']) {
+    test(`Project Continue chronology: ${scenario}`, async () => {
+        const a = 'episode-a', b = 'episode-b';
+        const terminal = (id, time, task_attempt) => ({ ...finished(id, time, '11:00:00'),
+            status: 'failed', task_terminal_status: 'failed', task_attempt,
+            outcome_axes: { lifecycle: { status: 'failed' }, execution: { status: 'failed' } },
+            terminal_time: { v: 1, source: 'unknown', occurred_at: null, attempt: { task_attempt, started_at: null } } });
+        const messageAt = scenario === 'worker mints retry' ? '11:21:00' : '11:15:00';
+        const history = [{ ...terminal(a, '11:01:00', 1), chat_id: 7, history_id: 'first-ending' },
+            { role: 'user', chat_id: 7, source: 'web', text: 'Another request.', history_id: 'middle',
+                ts: `2026-10-10T${messageAt}Z` }];
+        const f = fixture({ chatId: 7, history, fail: { [b]: true } });
+        const worker = (task_attempt, time) => room({ activity_id: b, carrier: 'worker', task_attempt, started_at: at(time) });
+        const snapshot = (...rows) => f.state({ active_chat_activities: rows });
+        const cardView = () => {
+            const card = f.card(b), middle = f.messages.children.find(row => row.dataset.historyId === 'middle');
+            assert.ok(card?.isConnected && !card.hidden && middle && f.card(a)?.hidden, 'one visible work card, with A folded');
+            const current = f.part(b, 'live-episodes').innerHTML.split('data-current="1"')[1] || '';
+            return { at: Number(card.dataset.ts), before: f.messages.children.indexOf(card) < f.messages.children.indexOf(middle),
+                time: current.match(/class="chat-live-episode-span">([^<]*)/)?.[1] || '',
+                phase: f.part(b, 'live-phase').textContent };
+        };
+        const label = (time) => formatMsgTime(`2026-10-10T${time}Z`).short;
+        const clockAt = (time) => new Intl.DateTimeFormat('en-GB', { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' })
+            .format(new Date(at(time) * 1000));
+        const ended = terminal(b, '11:28:00', 2);
+        try {
+            await f.instance.refreshHistory({ revision: 1 });
+            f.emit('log', { data: { type: 'owner_continue_admitted', task_id: b, predecessor_task_id: a } });
+            await settle();
+            if (scenario === 'worker mints retry') {
+                assert.ok(!f.card(b));
+                snapshot(worker(2, '11:19:00'));
+                const working = { at: at('11:19:00') * 1000, before: true, time: `since ${clockAt('11:19:00')}`, phase: 'Working' };
+                assert.deepEqual(cardView(), working);
+                snapshot(worker(1, '11:05:00'));
+                assert.deepEqual(cardView(), working);
+                return;
+            }
+            f.frame(ended);
+            await settle();
+            const initial = cardView();
+            assert.equal(initial.at, at('11:28:00') * 1000);
+            assert.equal(initial.before, false);
+            assert.equal(initial.phase, 'Failed');
+            assert.match(initial.time, new RegExp(`^End time not recorded · added .*${clockAt('11:28:00')}$`));
+
+            const oldTime = '2026-10-10T11:08:00Z';
+            const old = { chat_id: 7, task_id: b, task_attempt: 1, ts: oldTime, history_id: 'old-progress' };
+            const carrier = scenario === 'older progress with current outcome'
+                // attach_current_outcomes adds the new attempt's result to the old progress row. Its revision
+                // orders outcome updates; the result carries no publication ts or unobserved terminal_time.
+                ? { ...old, role: 'assistant', text: 'Reading the logs.', is_progress: true, narration: true,
+                    current_outcome: { task_id: b, task_attempt: 2, status: 'failed', task_terminal_status: 'failed',
+                        outcome_phase: 'error', outcome_axes: ended.outcome_axes, _result_text_present: false,
+                        quiet_effective: false, continuation_offer: null, revision: '2026-10-10T11:29:00Z' } }
+                : { ...old, role: 'system', system_type: 'task_evidence', text: '', is_progress: false, narration: false,
+                    tool_evidence: { observations: [{ key: 'older-call', tool: 'read_file', fact: 'settled', status: 'ok', ts: oldTime }] } };
+            history.splice(1, 0, carrier);
+            await f.instance.refreshHistory({ revision: 2 });
+            const firstRead = cardView();
+            f.frame(ended);
+            await settle();
+            await f.instance.refreshHistory({ revision: 3 });
+            const secondRead = cardView();
+            f.frame(ended);
+            await settle();
+            assert.deepEqual({ firstRead, secondRead, repeatedEnding: cardView() },
+                { firstRead: initial, secondRead: initial, repeatedEnding: initial });
+
+            snapshot(worker(2, '11:11:00'));
+            assert.equal(cardView().at, at('11:11:00') * 1000);
+            assert.equal(cardView().before, true);
+            assert.ok(cardView().time.includes(`Started ${label('11:11:00')}`));
+            const stored = endedAt(ended.ts, '2026-10-10T11:18:00Z');
+            const terminal_time = { ...stored, attempt: { ...stored.attempt, task_attempt: 2 } };
+            if (carrier.current_outcome) {
+                history[1] = { ...carrier, current_outcome: { ...carrier.current_outcome, terminal_time,
+                    revision: '2026-10-10T11:30:00Z' } };
+                await f.instance.refreshHistory({ revision: 4 });
+            } else {
+                f.frame({ ...ended, terminal_time });
+                await settle();
+            }
+            assert.deepEqual(cardView(), { at: at('11:18:00') * 1000, before: false,
+                time: `${clockAt('11:18:00')}–${clockAt('11:28:00')}`, phase: 'Failed' });
+        } finally { f.close(); }
+    });
+}

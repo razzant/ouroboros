@@ -164,6 +164,15 @@ def make_cost_breakdown_endpoint(data_dir: pathlib.Path):
             log.exception("Project day costs unavailable")
             return {"available": False, "selector": selector, "error_code": "ledger_unavailable"}
 
+    def _route_preferences_view() -> List[Dict[str, Any]]:
+        try:
+            from ouroboros.serving_preferences import list_serving_preferences_view
+
+            return list_serving_preferences_view(drive_root=data_dir)
+        except Exception:
+            log.debug("Serving preferences unreadable for cost breakdown", exc_info=True)
+            return []
+
     def _cost_breakdown_response(period: str = "", selector: Optional[str] = None, days: str = "7",
                                  view: str = "") -> JSONResponse:
         if view == "project_days":  # the room card's own read: its view alone, never the page's totals again
@@ -177,15 +186,9 @@ def make_cost_breakdown_endpoint(data_dir: pathlib.Path):
             breakdown = usage_breakdown(data_dir, allow_stale=True)
             unattributed = dict(breakdown.get("unattributed") or {})
             by_model_raw = dict(breakdown.get("by_model") or {})
-            try:
-                from supervisor.state import TOTAL_BUDGET_LIMIT
-
-                live_limit = float(TOTAL_BUDGET_LIMIT or 0.0)
-            except (ImportError, TypeError, ValueError):
-                live_limit = 0.0
             from ouroboros.settings_setup_contract import resolve_total_budget_usd
-            resolved_limit = resolve_total_budget_usd()
-            limit = live_limit if 0 < live_limit < float("inf") else float(resolved_limit or 0.0)
+
+            limit = float(resolve_total_budget_usd() or 0.0)  # no limit (None) goes out as the wire's unbounded 0
             accounting = {field: breakdown.get(field) for field in _ACCOUNTING_SUMMARY_FIELDS}
             accounting.update({
                 "available": True,
@@ -224,11 +227,13 @@ def make_cost_breakdown_endpoint(data_dir: pathlib.Path):
                 ),
                 "accounting": accounting,
                 "unattributed": unattributed,
+                "route_preferences": _route_preferences_view(),
                 **({"period": _period_view(period)} if period else {}),
                 **({"project_days": _project_days_view(selector, days)} if selector is not None else {}),
             })
         except Exception:
             log.exception("Physical-attempt accounting unavailable")
+            prefs = _route_preferences_view()
             return JSONResponse({
                 "error": "Physical-attempt accounting unavailable",
                 "accounting": {
@@ -237,6 +242,7 @@ def make_cost_breakdown_endpoint(data_dir: pathlib.Path):
                     "cost_final": False,
                     "error_code": "ledger_unavailable",
                 },
+                **({"route_preferences": prefs} if prefs else {}),
                 **({"project_days": {"available": False, "selector": selector, "error_code": "ledger_unavailable"}}
                    if selector is not None else {}),
             }, status_code=503)

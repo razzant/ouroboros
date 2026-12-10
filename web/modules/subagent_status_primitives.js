@@ -8,7 +8,7 @@
 import { accountRows, familyLabel, nextUpAccount } from './claudexor_status_store.js';
 import { sourcePresentation } from './harness_presentation.js';
 import { translateString } from './i18n.js';
-import { agentEngineKey, agentShowsEngine, sameAgentEngineAs } from './agent_computer_field.js';
+import { agentEngineKey, agentShowsEngine, awayEngine, sameAgentEngineAs } from './agent_computer_field.js';
 import {
     ROUTE_KIND_AGENT_SESSION,
     catalogEntryIdentity,
@@ -21,6 +21,10 @@ import {
     splitSessionTarget,
     accountScopedModelCatalog,
     sessionModelMatches,
+    sessionModelFamilies,
+    familyLevelsText,
+    isModelFamilySelector,
+    FAMILY_NOT_OFFERED,
     CLAUDE_BASE_QUALIFIER,
     PRICE_UNKNOWN,
     modelPriceWords,
@@ -160,6 +164,10 @@ const UNAVAILABLE = ['Unavailable', 'warn'];
 const NO_ACCOUNT = ['No account', 'warn'];
 const LIMIT = ['Limit reached', 'warn'];
 
+// A family's Not checked names what ends it: opening the page reads every catalog again (agent_model_catalog refresh).
+const REREAD = 'reopen this page to read again';
+const SOME_UNREAD = `some accounts' lists are not read yet · ${REREAD}`;
+
 function verdict([label, tone], text, { specific = false } = {}) {
     return { label, tone, text, reason: specific ? text : '' };
 }
@@ -169,6 +177,12 @@ function verdict([label, tone], text, { specific = false } = {}) {
 // judged as an unpinned one.
 function routePin(route) {
     return String(route?.credential_profile_id || route?.profile_id || '');
+}
+
+// Auto's rotation: the harness's accounts the owner left enabled and the engine verified.
+function usableAccounts(snapshot, harness) {
+    return accountRows(snapshot).filter((account) => account.harness === harness && account.enabled !== false
+        && String(account?.status?.verification || '') === 'passed');
 }
 
 function sessionRouteAvailability(row, state, nowMs) {
@@ -186,10 +200,25 @@ function sessionRouteAvailability(row, state, nowMs) {
             return verdict(UNAVAILABLE, `${harness} · pinned account ${pin} currently unavailable`, { specific: true });
         }
     }
-    if (!harnessModelsKnown(harnessEntry, state.catalogKnown)) {
+    // A family is judged by the accounts in scope (the pin, Auto's usable ones) below: another account's unread
+    // list, or a failed read of an engine that declares no families, never stands in for that evidence.
+    if (!isModelFamilySelector(model) && !harnessModelsKnown(harnessEntry, state.catalogKnown)) {
         return verdict(NOT_CHECKED, `${harness} · model availability not checked`);
     }
-    const matches = sessionModelMatches(harnessEntry, model);
+    const matches = sessionModelMatches(harnessEntry, model, { pin });
+    if (model && !matches.length && isModelFamilySelector(model)) {
+        // A family the engine does not offer here is refused before any session starts: say where it falls short.
+        // Unread catalogs say nothing about it, and an account that answered without families leaves it open:
+        // not checked, never "absent everywhere". Auto answers for the usable accounts it would rotate through,
+        // each by its own row, as below; with none usable the whole catalog speaks, as before.
+        const scope = pin ? [] : usableAccounts(state.snapshot, harness).map((account) => String(account.profile_id || ''));
+        const { state: offer, complete } = sessionModelFamilies(harnessEntry, pin, scope.length ? { profiles: scope } : {});
+        if (offer === 'unread') return verdict(NOT_CHECKED, `${harness} · ${model}: model list not read · ${REREAD}`);
+        if (offer === 'offered' && !complete) return verdict(NOT_CHECKED, `${harness} · ${model}: ${SOME_UNREAD}`);
+        return verdict(UNAVAILABLE, offer === 'unsupported' ? `${harness} · ${model}: ${FAMILY_NOT_OFFERED}`
+            : `${harness} · ${model} is not listed by ${pin ? `pinned account ${pin}`
+                : scope.length ? 'any usable account' : 'any account'} now`, { specific: true });
+    }
     if (model && !matches.length) {
         return verdict(UNAVAILABLE, `${harness} · selected model ${model} currently unavailable`, { specific: true });
     }
@@ -206,8 +235,7 @@ function sessionRouteAvailability(row, state, nowMs) {
     // `status` describes only the default credential store and dispatch ignores it
     // (`subagent_route_health.route_health`), so it never paints a card Unavailable.
     if (harnessEntry.enabled === false) return verdict(UNAVAILABLE, `${harness} · currently unavailable`);
-    const usable = rows.filter((account) => account.enabled !== false
-        && String(account?.status?.verification || '') === 'passed');
+    const usable = usableAccounts(state.snapshot, harness);
     if (!usable.length) return verdict(NO_ACCOUNT, `${harness} · no usable account currently`);
     // "Some account carries this model" and "some account is usable" are two
     // questions, and `gpt-5.4` — listed only by an unverified account — used to
@@ -217,6 +245,11 @@ function sessionRouteAvailability(row, state, nowMs) {
     // provenance (empty `carriers`) and keeps the older, weaker rule.
     const applicable = sessionModelMatches(harnessEntry, model, { snapshot: state.snapshot });
     if (matches.length && !applicable.length) {
+        // A family listed only off the usable accounts is absent from them only where each usable one answered.
+        if (isModelFamilySelector(model) && !sessionModelFamilies(harnessEntry, '',
+            { profiles: usable.map((account) => String(account.profile_id || '')) }).complete) {
+            return verdict(NOT_CHECKED, `${harness} · ${model}: ${SOME_UNREAD}`);
+        }
         return verdict(NO_ACCOUNT, `${harness} · no usable account currently carries ${model}`, { specific: true });
     }
     if (!state.quotaKnown) return verdict(NOT_CHECKED, `${harness} · account ready; quota not checked`);
@@ -243,7 +276,13 @@ function sessionCatalogQualifier(row, state) {
     const { harness, model } = splitSessionTarget(row?.route?.target_id);
     const pin = routePin(row?.route);
     const catalog = accountScopedModelCatalog(state.sessionCatalog ? state.sessionCatalog(row) : harnessMap(state.snapshot)[harness], pin);
-    if (!catalog || !harnessModelsKnown(catalog, state.catalogKnown)) return '';
+    if (!catalog) return '';
+    if (isModelFamilySelector(model)) {
+        const profiles = pin ? null : usableAccounts(state.snapshot, harness).map((account) => String(account.profile_id || ''));
+        const family = sessionModelFamilies(catalog, pin, { profiles }).families.find((entry) => entry.selector === model);
+        return family ? familyLevelsText(family) : '';
+    }
+    if (!harnessModelsKnown(catalog, state.catalogKnown)) return '';
     const matches = sessionModelMatches(catalog, model, { snapshot: state.snapshot, pin });
     return matches.length && matches.every((match) => match.basis === 'claude_1m_base') ? CLAUDE_BASE_QUALIFIER : '';
 }
@@ -251,7 +290,7 @@ function sessionCatalogQualifier(row, state) {
 export function sessionRouteVerdict(row, state, nowMs = Date.now()) {
     const live = sessionRouteAvailability(row, state, nowMs);
     const qualifier = sessionCatalogQualifier(row, state);
-    return qualifier ? { ...live, text: `${live.text} · ${qualifier}`, qualifier } : live;
+    return qualifier ? { ...live, text: `${live.text} · ${qualifier}`, qualifier, availability: live.text } : live;
 }
 
 // The card head carries the AVAILABILITY axis alone: one short word and its
@@ -262,14 +301,15 @@ export function sessionRouteVerdict(row, state, nowMs = Date.now()) {
 export function rowStatus(row, state) {
     // Its own Computer, else Settings' default, names another computer (a request in chat may still move it): this
     // computer's accounts and quotas say nothing about that engine's, which its session uses there.
-    const own = state.computers ? String(state.computers.agents?.[row.subagent_id] || row.route?.engine || '') : '';  // a PR-era row's own engine places it too
-    const placed = own || String(state.computers?.new_sessions || '');
+    // Where a start goes, as the chooser reads it: the drafted Computer, its saved one (a PR-era row's own engine too),
+    // else Settings' default; '' is this Mac.
+    const placed = awayEngine(row, state.computers);
     const session = row.route.kind === ROUTE_KIND_AGENT_SESSION;
     // The sentence names the lane or source the owner picked, not a bare API channel (owner decision 4A).
     const fields = routeModelFields(row.route, state.modelSources, {
         providerProfiles: state.providerProfiles, connections: state.connections,
     });
-    if (placed && placed !== 'local' && agentShowsEngine(row.route, fields)) {
+    if (placed && agentShowsEngine(row.route, fields)) {
         const where = (state.computers?.engines || []).find((entry) => entry.name === placed)?.label || placed;
         return { label: 'Checked at start', tone: 'neutral', reason: '', text: `Starts on ${where} · `
             + 'its accounts there are checked when a session starts; a request in chat may place it elsewhere' };
@@ -283,7 +323,10 @@ export function rowStatus(row, state) {
     const live = sessionRouteVerdict(row, state);
     const { harness } = splitSessionTarget(row.route.target_id);
     const gap = modelsGapNote(accountScopedModelCatalog(harnessMap(state.snapshot)[harness], routePin(row.route)), state.catalogKnown);
-    return { ...live, text: [live.text, gap].filter(Boolean).join(' · ') };
+    // `pageText`: an agent's page shows the catalog qualifier beside its effort (`rowMeta`), so its status says
+    // availability alone; the collapsed card's title keeps the whole sentence.
+    return { ...live, text: [live.text, gap].filter(Boolean).join(' · '),
+        pageText: [live.availability ?? live.text, gap].filter(Boolean).join(' · ') };
 }
 
 // A row that will not run says WHY in a visible line under its head when the
@@ -364,7 +407,10 @@ export function rowMeta(row, state, errors) {
     const twin = sameAgentEngineAs(items, items.indexOf(row), state.processingPreference, state.computers);
     if (twin >= 0 && !reviewTwinAllowed(items[twin], row)) return { text: `Runs the same engine as Subagent ${twin + 1} — change one of them to tell them apart.`, tone: '' };
     // The independent catalog qualifier stays readable where no hover exists.
-    const qualifier = session ? sessionCatalogQualifier(row, state) : '';
+    // This Mac's catalog says nothing about a session that starts on another computer (saved, drafted or default).
+    const away = session && agentShowsEngine(row.route, routeModelFields(row.route, state.modelSources))
+        && awayEngine(row, state.computers);
+    const qualifier = session && !away ? sessionCatalogQualifier(row, state) : '';
     return qualifier ? { text: qualifier, tone: '', qualifier: true } : { text: '', tone: '' };
 }
 
@@ -430,7 +476,7 @@ export function modelTariffText(row, catalog = {}, processingPreference = '', { 
  * for a row not saved yet that its price is. */
 export function reviewMoneyLine(row, cost, tariff) {
     const measured = reviewCostText(row, cost);
-    if (cost && cost.basis !== 'unknown') return measured;
+    if (cost && (cost.basis !== 'unknown' || cost.skill_review)) return measured;
     return tariff && tariff !== translateString(PRICE_UNKNOWN) ? tariff : measured || tariff;
 }
 
@@ -441,16 +487,25 @@ export function reviewCostText(row, cost = null) {
     if (agentShowsEngine(row?.route)) return 'uses a session seat and time';
     if (!cost) return '';
     if (cost.basis === 'local_route') return 'no API cost per review';
+    if (cost.skill_review) {
+        return measuredReviewCost(cost, 'commit review') + ' · ' + measuredReviewCost(cost.skill_review, 'skill review');
+    }
+    return measuredReviewCost(cost, 'review');
+}
+
+function measuredReviewCost(cost, unit) {
     const usd = cost.usd_per_review;
-    if (cost.basis !== 'observed_reviews' || typeof usd !== 'number' || !Number.isFinite(usd)) return 'cost unknown';
+    if (cost.basis !== 'observed_reviews' || typeof usd !== 'number' || !Number.isFinite(usd)) {
+        return unit === 'review' ? 'cost unknown' : `${unit} cost unknown`;
+    }
     const high = Number(cost.high);
-    if (usd === 0 && !(high > 0)) return 'no API cost per review';
+    if (usd === 0 && !(high > 0)) return `no API cost per ${unit}`;
     // A charge below the printed precision is never a proven zero.
     const money = (value) => (value > 0 && value < 0.00005 ? '<$0.0001' : `$${value < 0.01 ? value.toFixed(4) : value.toFixed(2)}`);
     const about = usd > 0 && usd < 0.00005 ? '' : '≈';
     const reviews = Number(cost.reviews) || 0;
-    return reviews < 2 ? `${about}${money(usd)} per review (1 measured)`
-        : `${about}${money(usd)} per review (median of ${reviews} measured, ${money(Number(cost.low))}–${money(high)})`;
+    return reviews < 2 ? `${about}${money(usd)} per ${unit} (1 measured)`
+        : `${about}${money(usd)} per ${unit} (median of ${reviews} measured, ${money(Number(cost.low))}–${money(high)})`;
 }
 
 /** What actually ran the last time this row reviewed, with its review record (the card's "Last review"). */

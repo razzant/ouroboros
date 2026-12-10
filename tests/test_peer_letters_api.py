@@ -49,6 +49,7 @@ def test_a_letter_becomes_an_agent_authored_root_in_the_link_room(tmp_path, monk
 
 
 def test_a_letter_runs_while_consciousness_is_off_and_outside_its_allowance(tmp_path, monkeypatch):
+    from ouroboros.presence_admission import focus_enabled
     from supervisor import consciousness_carriers, queue
 
     pair = introduce(tmp_path, monkeypatch)
@@ -56,14 +57,91 @@ def test_a_letter_runs_while_consciousness_is_off_and_outside_its_allowance(tmp_
     with receiver_client(pair, monkeypatch) as client:
         assert _post(client, pair, body).status_code == 200
         task = next(row for row in queue.PENDING if row["id"] == pair.task_id(body["letter_id"]))
-    monkeypatch.setattr("supervisor.state.control_is", lambda _state, key, default=None: False
-                        if key == "bg_consciousness_enabled" else default)
-    monkeypatch.setattr("supervisor.state.load_state", lambda *args, **kwargs: {})
-    monkeypatch.setattr("ouroboros.consciousness.panic_blocks_wake", lambda _root: False)
+    monkeypatch.setattr("ouroboros.consciousness.panic_blocks_wake", lambda _root, **_kw: False)
+    assert not focus_enabled(pair.root_b), "the receiver's saved Off also holds place attention"
     own = {"metadata": {"work_kind": "consciousness", "initiator": "consciousness"}}
     assert consciousness_carriers.autonomous_work_enabled(own, pair.root_b) is False, "the switch is off"
     assert consciousness_carriers.autonomous_work_enabled(task, pair.root_b) is True, "the letter still starts"
     assert queue.counts_as_consciousness_root(task) is False, "no consciousness slot or daily allowance"
+
+
+def test_new_work_uses_the_panic_decision_but_answers_do_not(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from ouroboros.gateway import peer_letters_api as api
+    from ouroboros.peer_links import DOOR_REFUSALS
+
+    place = SimpleNamespace(state="active")
+    records = SimpleNamespace(places={"fixture": place}, peer=lambda _: {"mine": True, "may_start": True})
+    monkeypatch.setattr(api, "_places", lambda _: records)
+    caller = {"place_id": "fixture", "code_confirmed": True}
+    checks = []
+    pending = False
+    saved = {"bg_consciousness_enabled": False, "bg_consciousness_stop_source": "owner"}
+    monkeypatch.setattr("ouroboros.consciousness.panic_blocks_wake", lambda root, *, strict: checks.append(root) or pending)
+    monkeypatch.setattr("supervisor.state.read_state", lambda _: SimpleNamespace(projection=lambda: dict(saved)))
+    assert api._admission(tmp_path, caller, new_work=True) == (None, place)
+    saved["bg_consciousness_stop_source"] = "panic"
+    assert api._admission(tmp_path, caller, new_work=True) == (DOOR_REFUSALS["panic"], place)
+    saved["bg_consciousness_stop_source"] = "owner"
+    pending = True
+    assert api._admission(tmp_path, caller, new_work=True) == (DOOR_REFUSALS["panic"], place)
+    assert api._admission(tmp_path, caller, new_work=False) == (None, place)
+    assert checks == [tmp_path] * 3
+
+
+def test_new_work_card_and_switch_preview_share_the_door_veto(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from ouroboros import peer_links, place_projection
+    from ouroboros.consciousness_view import switch_preview
+    from ouroboros.gateway import peer_letters_api as api
+
+    place = SimpleNamespace(place_id="fixture", connector="ouroboros", state="active")
+    peer = {"mine": True, "may_start": True}
+    records = SimpleNamespace(places={place.place_id: place}, peer=lambda _: peer)
+    caller = {"place_id": place.place_id, "code_confirmed": True}
+    monkeypatch.setattr(api, "_places", lambda _: records)
+    monkeypatch.setattr(peer_links, "link_of_place", lambda *_: ("fixture-link", {"code_confirmed_at": "checked"}))
+    monkeypatch.setattr(place_projection, "switch_state", lambda *_: "unknown")
+    controls = {}
+    monkeypatch.setattr("supervisor.state.read_state", lambda _: SimpleNamespace(projection=lambda: controls))
+
+    def observed_panic(_root, *, strict):
+        assert strict  # the conservative veto must not be mistaken for evidence of Panic
+        if isinstance(observed, Exception):
+            raise observed
+        return observed
+
+    monkeypatch.setattr("ouroboros.consciousness.panic_blocks_wake", observed_panic)
+    for enabled, source, observed, hold in (
+        (True, "unknown", False, ""),
+        (False, "owner", False, ""),
+        (False, "unknown", False, ""),
+        (False, "panic", False, "panic"),
+        (True, "unknown", True, "panic"),
+        (True, "unknown", OSError("unreadable input"), "panic_input_unreadable"),
+        (True, "unknown", ValueError("invalid receipt"), "panic_input_unreadable"),
+    ):
+        controls.update(bg_consciousness_enabled=enabled, bg_consciousness_stop_source=source)
+        effect = peer_links.place_permissions(tmp_path, place, peer)
+        letters = place_projection.letters_can_start_work(tmp_path, records=records)
+        line = switch_preview("off", [], letters=letters)["lines"][0]
+        facts = peer_links.peer_facts_line(peer, effect)
+        assert letters is (not hold)
+        assert effect == {"messages": True, "assignments": letters, "reason": hold}
+        assert ("your Ouroboroses ask for work" in line) is letters
+        assert ("starts ordinary work" in facts) is letters
+        assert api._admission(tmp_path, caller, new_work=True) == (peer_links.DOOR_REFUSALS.get(hold), place)
+        assert api._admission(tmp_path, caller, new_work=False) == (None, place)
+        if hold == "panic_input_unreadable":
+            assert "Panic input or its receipt could not be read" in facts and "a Panic stopped" not in facts
+
+    def unreadable_link(*_):
+        raise peer_links.PeerLinkError("unknown", "fixture registry unavailable")
+
+    monkeypatch.setattr(peer_links, "link_of_place", unreadable_link)
+    assert place_projection.letters_can_start_work(tmp_path, records=records) is None
 
 
 def test_the_letter_ceiling_binds_its_root_and_its_helpers(tmp_path, monkeypatch):
@@ -133,9 +211,10 @@ def _refusal_cases(pair, client, monkeypatch):
     reply = letter(in_reply_to={"letter_id": accepted["letter_id"], "question_id": question["question_id"]})
     assert _post(client, pair, reply).status_code == 200
     yield "question_closed", _post(client, pair, {**reply, "letter_id": "again-" + reply["letter_id"]})
-    monkeypatch.setattr("supervisor.state.budget_remaining", lambda *args, **kwargs: 0.0)
+    monkeypatch.setenv("OUROBOROS_MODEL", "openai::gpt-5.2")  # new work opens on Main: an API route no catalog prices
+    monkeypatch.setattr("ouroboros.settings_setup_contract.resolve_total_budget_usd", lambda: 0.0)  # spent
     yield "no_budget", _post(client, pair, letter())
-    monkeypatch.setattr("supervisor.state.budget_remaining", lambda *args, **kwargs: float("inf"))
+    monkeypatch.setattr("ouroboros.settings_setup_contract.resolve_total_budget_usd", lambda: None)  # no limit
     with acting_as(pair.root_b):
         edit_place(pair.root_b, pair.place_b, "set_peer", author=AUTHOR_OWNER, mine=True, may_start=False)
     yield "peer_may_not_start", _post(client, pair, letter())
@@ -145,6 +224,10 @@ def _refusal_cases(pair, client, monkeypatch):
 
 
 def test_every_refusal_comes_before_any_work_and_leaves_an_audit_row(tmp_path, monkeypatch):
+    from tests._usage_store_testing import fresh_tariff_reads
+
+    fresh_tariff_reads(monkeypatch)  # #5062: a door at the spent limit reads this test's own empty catalog
+
     import supervisor.queue as queue
 
     pair = introduce(tmp_path, monkeypatch)
@@ -162,6 +245,33 @@ def test_every_refusal_comes_before_any_work_and_leaves_an_audit_row(tmp_path, m
                     "question_closed", "no_budget", "peer_may_not_start", "link_paused"}
     for row in events(pair.root_b):
         assert pair.secret_a() not in str(row), "an audit row never carries a key"
+
+
+def test_a_spent_budget_refuses_only_a_work_letter_that_needs_paid_admission(tmp_path, monkeypatch):
+    """Owner 2A at the letter door: with the total budget spent, a work letter whose new work's first call needs paid
+    admission is 409 ``no_budget`` before any work; one that can still run free (a subscription or local route, a $0
+    tariff the door reads on its own thread) is accepted and queued as at room."""
+    import supervisor.queue as queue
+    from tests._usage_store_testing import FREE_TARIFFS, fresh_tariff_reads
+
+    monkeypatch.setattr("ouroboros.settings_setup_contract.resolve_total_budget_usd", lambda: 0.0)  # spent
+    tariffs = fresh_tariff_reads(monkeypatch, FREE_TARIFFS)
+    pair = introduce(tmp_path, monkeypatch)
+    with receiver_client(pair, monkeypatch) as client:
+        for main, local, accepted in (("claudexor::codex=gpt-6-astra", "", True), ("local-model", "true", True),
+                                      ("vendor/free-model", "", True), ("vendor/paid-model", "", False),
+                                      ("openai::gpt-5.2", "", False)):
+            monkeypatch.setenv("OUROBOROS_MODEL", main)
+            monkeypatch.setenv("USE_LOCAL_MAIN", local)
+            body = letter()
+            response = _post(client, pair, body)
+            queued = pair.task_id(body["letter_id"]) in [row["id"] for row in queue.PENDING]
+            if accepted:
+                assert response.status_code == 200 and response.json()["state"] == "accepted_running", response.text
+            else:
+                assert response.status_code == 409 and response.json()["refusal_code"] == "no_budget", response.text
+            assert queued is accepted, main
+    assert [read[0] for read in tariffs.reads] == ["vendor/free-model", "vendor/paid-model"]
 
 
 def test_a_repeated_letter_is_one_record(tmp_path, monkeypatch):

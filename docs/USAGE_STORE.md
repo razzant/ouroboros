@@ -104,8 +104,9 @@ network-bound runs inside it.
   dispatch does not widen an older row's ambiguous recorded root maximum.
   A reached global limit refuses only paid
   admission (`usage_accounting.paid_admission`): the evidence that a
-  subscription route bills is its own `model` summary's settled cash, read in
-  that transaction only when it could decide.
+  subscription route or a known $0 tariff bills is its own `model` summary's
+  settled cash, read in that transaction only when it could decide (a door
+  reads the same evidence, ARCHITECTURE §6.2).
 - Recovery that raced a settlement passes `expected_revision`; the UPDATE
   matches it in its WHERE, and zero rows updated leaves the settlement
   authoritative.
@@ -142,7 +143,9 @@ network-bound runs inside it.
   evidence under a revision check. These additive `extra` fields require no
   column/index migration on an existing database. The original physical failure,
   HTTP-200 body errors included, is retained in private CAS before retry. Failure, administrative
-  closure, answer completeness and monetary finality remain independent.
+  closure, answer completeness and monetary finality remain independent. A row's `duration_ms`/`ttft_ms` are
+  only its own attempt's host measurement (`physical_timing_fields`: the receipt or raised error bound to that
+  `attempt_id`), never a usage or provider field; a late receipt keeps the measured time.
 - One-shot kinds compare identity, not payload (`extra.run_id` names new subscription sessions): a later
   observation replays the stored row. New partial session receipts retain known
   cash and `cost_partial`, with no reservation bound; an exact subtotal remains
@@ -236,11 +239,14 @@ From money to the round and its cause: a task result's `[SUBTASK_OUTCOME]`
 carries its `swarm_receipt`, whose `cost.attempts[]` names every physical
 attempt of the tree by `attempt_id` (one released before dispatch has no
 `accounted_upper_bound_usd`) and whose `supervisor_context_pressure[]` gives
-the task's own attempts their `physical_context.round_id`. The `attempts` row
-(`query_data(op="sql", db="money")`) is the authority: its state, and in
-`extra` the release `reason`, `physical_context.round_id`, the sent request's
-`candidate_manifest_ref` and `physical_failure.evidence_ref`, the complete
-failure source in the observability CAS (`query_data(op="blob", sha256=...)`).
+the task's own attempts their `physical_context.round_id`. The `attempts` row (`query_data(op="sql", db="money")`) is the authority: its state, and in
+`extra` the release `reason`, explicit API `connection` (`"default"` or named),
+`physical_context.round_id`, the sent request's `candidate_manifest_ref`, and
+`physical_failure` (`evidence_ref` pointing to the complete failure source in the
+observability CAS via `query_data(op="blob", sha256=...)`, plus bounded redacted
+`words` and OpenRouter `upstream` attempt pairs). OpenRouter HTTP 404 router-side
+guardrail/no-endpoint rejections with zero upstream attempts settle cleanly at
+`$0.00` final (`settle_reason="pre_routing_rejection"`).
 The worker's `llm_api_error` row names the same attempts
 (`physical_attempt_id`, `ledger_attempt_ids`) with the classification the loop
 acted on; a task with its own drive writes it there and in the installation's
@@ -559,7 +565,9 @@ endpoints or credential grammar.
 `usage_accounting.apply_provider_price_receipt` owns the revision-checked
 price-only transition and returns `applied`, `duplicate`, `stale`, `conflict`
 or `ineligible`. It preserves token, cache, processing, attribution and failure
-facts. A different final price is a conflict, never last-write-wins. Receipt
+facts, and names the row it priced in `provider_price_receipt.prior` (its state and
+settle reason): money settles, while an answer the send never recorded stays unrecorded.
+A different final price is a conflict, never last-write-wins. Receipt
 retention precedes application; repeating `--apply` recovers an interrupted run.
 Existing dirty-owner maintenance refreshes terminal task/root projections after
 the ledger write, including after restart. Completed review attribution permits
@@ -610,6 +618,10 @@ operator's separate authorization; installation alone changes no old money.
   the uncached rest), so token sums spanning the change mix the two. A sum no
   row reported stays null in the ledger, task totals, `/status` and Logs; the
   `/api/cost-breakdown` compatibility token fields, typed as integers, show 0.
+- Boot index `attempts_provider_model_time` on `(provider, model, julianday(ts_reserved), attempt_id)`
+  serves bounded single-route `inspect_route` reads (querying the exact qualified `provider@conn::model`
+  key alone on named connections); `period_settled_calls` includes settled zero-write implicit-cache rows
+  with `response_provider` and `physical_context.prefix`.
 
 - Durability on a name-tier mount is best effort, as it was for the journal:
   the store relies on the mount's own write and rename semantics.

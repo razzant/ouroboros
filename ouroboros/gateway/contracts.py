@@ -35,7 +35,7 @@ from ouroboros.gateway.work_contracts import (  # noqa: F401 -- public re-export
     WorkStateFields,
 )
 from ouroboros.gateway.project_folder_contracts import FsDirsEntry, FsDirsResponse  # noqa: F401 -- public re-exports
-from ouroboros.gateway.history_contracts import AgentNoteFields, ChatHistoryResponse, PeerLetterCardFact, PresenceContact, RequestedExecutorRoute  # noqa: F401 -- public re-exports
+from ouroboros.gateway.history_contracts import ActivityRunTitle, AgentNoteFields, ChatHistoryResponse, CompletionLineFields, PeerLetterCardFact, PresenceContact, RequestedExecutorRoute, WorkTitleField  # noqa: F401 -- public re-exports
 from ouroboros.gateway.health_contracts import BootDocument, BootJob, BootStep, HealthResponse  # noqa: F401 -- public re-exports
 from ouroboros.gateway.attachment_contracts import (  # noqa: F401 -- public re-exports
     AttachmentManifestEntry, ChatAttachmentInbound, ChatAttachmentView, QuizAnswerFile,
@@ -103,9 +103,10 @@ class CommandInbound(TypedDict):
 
 
 class PanicAcceptedOutbound(TypedDict):
-    """The emergency owner accepted this connection's request; exit is unproved."""
+    """Accepted and its stop saved for the next start; exit is unproved. Without ``persisted`` no save is confirmed."""
 
     type: Literal["panic_accepted"]
+    persisted: Literal[True]  # #5015: a core before it sent this frame before saving
 
 
 class ExtensionInbound(TypedDict, total=False):
@@ -127,7 +128,7 @@ class TransportMetadata(TypedDict, total=False):
     sender_label: str
 
 
-class ChatOutbound(ChatReferenceFields, SharedRowFrame, HostNoticeField, AgentNoteFields):
+class ChatOutbound(ChatReferenceFields, SharedRowFrame, HostNoticeField, AgentNoteFields, CompletionLineFields):
     """Outbound WS chat frame."""
 
     presence_contact: NotRequired[PresenceContact]
@@ -259,11 +260,14 @@ class ChatOutbound(ChatReferenceFields, SharedRowFrame, HostNoticeField, AgentNo
     narration: NotRequired[bool]  # progress VOICE: the model's own round narration (true) vs a host note (false); absent = legacy
     reasoning: NotRequired[bool]  # true only on narration that is the model's display reasoning: details, never title/line; absent on visible speech or legacy rows
     spoken: NotRequired[Dict[str, Any]]  # call_id, item_id, played_ms (milliseconds), status: played/generated/interrupted; kept on history replay
+    version_of: NotRequired[Dict[str, Any]]  # address (row:…) and number of the call row whose words this row's are a later version of
     initiator: NotRequired[str]  # origin label: "consciousness" on a wake-up's frames/rows (and its roots); absent on an owner's turn
     continue_requester: NotRequired[str]  # who asked for this Continue, read from its admission: owner|ouroboros|unknown (undeclared); absent elsewhere
     # A place's work (and what it starts): {place_id, place_label?, provider?, actor?: {id?, label?, owner?, bot?}, wakes,
     # labels?, routed?}, by value from its admission's focus (``subagent_messages.place_origin``); absent on other work.
     place_origin: NotRequired[Dict[str, Any]]
+    convertible_to_project: NotRequired[bool]  # server truth for Main's 1-click Turn into project & row menu
+    main_message_sent: NotRequired[bool]  # True when this turn delivered an owner-visible message/card to Main
     # Monetary projections are nullable when the physical-attempt ledger cannot be read: ``None`` is distinct from a
     # confirmed $0. The honest names (accounted upper bounds, not settled receipts), the only outbound spellings since
     # ABI 7.0 dropped the ``cost_usd[_with_children]`` aliases; cost_projection.py is the one author.
@@ -337,8 +341,8 @@ class ChatOutbound(ChatReferenceFields, SharedRowFrame, HostNoticeField, AgentNo
     handoff_id: NotRequired[str]  # immutable origin/destination receipt identity
     terminal_time: NotRequired[Dict[str, Any]]  # host-owned occurrence, separate from publication ts
     completion_answer: NotRequired[str]  # a Project root's model-authored final answer, mirrored into Main (DESIGN)
+    project_row_address: NotRequired[str]  # that mirror's answer row in its Project, by delivery identity (DESIGN)
     completion_reason: NotRequired[str]  # one recorded nonclean-outcome fact beside the answer
-    wake_summary: NotRequired[str]  # a Project root's own closing sentence, for its Main portal
     completion_notice: NotRequired[Dict[str, Any]]  # terminal view incl. typed provider_incident; Main adds cause and undescribed codes
     delivery_id: NotRequired[str]  # stable logical publication identity across transport retries
     set_at: NotRequired[str]  # a `reminder` row's provenance, live frame only (its text carries the signature): when written
@@ -659,23 +663,27 @@ class ProjectDeleteResponse(TypedDict):
     folder_untouched: bool
 
 
-class TaskNamedOutbound(TypedDict):
-    """Outbound notice that a project name was coined for a task's card (inline naming of
-    a turn-into-project conversion; direct turns are not named in the background). The
-    client sets the live card's title to ``suggested_name``. Not chat-scoped — carries
-    only ``task_id`` and is a no-op unless a thread already holds that card."""
+class TaskNamedOutbound(WorkTitleField):
+    """A card's name by ``task_id``, even before it mounts; ``title`` carries a Continue's adoption."""
 
     type: Literal["task_named"]
     task_id: str
     suggested_name: str
+    model_coined: NotRequired[Literal[True]]  # its namer saved this very name, independently of the closing sentence
+    own_time_title: NotRequired[Literal[True]]  # stamped only on the host's default, never inferred from the words
 
 
 class ErrorResponse(TypedDict):
-    """A refusal: ``error`` is a sentence; ``code`` or ``reason_code`` types it when present."""
+    """A refusal: ``error`` is a code or sentence; ``code`` or ``reason_code`` types it when present.
+    A Resume ``503`` marked ``resume_refused: true`` is the supervisor's own refusal of that attempt
+    (including ``root_accounting_unavailable``; ``message`` says why; a record may already be written).
+    An unmarked Resume ``503`` is unknown."""
 
     error: str
     code: NotRequired[str]
     reason_code: NotRequired[str]
+    message: NotRequired[str]
+    resume_refused: NotRequired[Literal[True]]
 
 
 class StatusResponse(TypedDict):
@@ -734,6 +742,7 @@ class ActiveDirectTurn(WorkLeadFields):
 
 
 class ActiveChatActivity(ActiveDirectTurn):  # global root census (kind also presence); phase and control facts keep their own authority
+    run_title: NotRequired[ActivityRunTitle]
     last_line: NotRequired[str]  # visible model narration, never host notes or display reasoning; empty when not recorded
     last_line_at: NotRequired[str]
     tool_calls: NotRequired[int]
@@ -1163,9 +1172,10 @@ class QuestionRoom(TypedDict, total=False):
     chat_id: int
     project_id: str
     also_project_ids: List[str]  # a private Main question: the Project that shows the same row
+    row_address: str  # its card's one row where it was published (a Reply's address); absent unless exactly one
 
 
-class TaskDetailResponse(TypedDict, total=False):
+class TaskDetailResponse(CompletionLineFields, total=False):
     """Open ``GET /api/tasks/{task_id}`` result: stored keys pass through beside typed projections."""
 
     artifacts: List[Dict[str, Any]]  # Open result rows; a nested file carries additive ``relpath``. measured: false identifies a stat-only listing, not a verified capture; size is bytes.
@@ -1402,6 +1412,7 @@ class OnboardingCompleteRequest(TypedDict, total=False):  # POST /api/onboarding
     OUROBOROS_SUBAGENTS: Dict[str, Any]
     allow_empty_review_pool: bool  # confirms saving agents that leave no review row
     starter_skills: List[str]  # catalog ids installed once after completion; absent: the default starter list
+    starter_sources: Dict[str, str]  # {ticked id: its item's source_view as shown}; changed: 409, nothing saved
     skill_source_trust: Dict[str, str]  # {hub row id: trusted|review}; marks those rows confirmed
     attempt_id: str  # client-made per save (16-128 of A-Z a-z 0-9 _ -); read back by GET with ?attempt=
     assignments_if_unchanged: Dict[str, str]  # a preview's read of saved agents and engines; moved: 409, nothing saved
@@ -1480,8 +1491,7 @@ from ouroboros.gateway.client_contracts import (  # noqa: E402,F401
 
 WS_MESSAGE_TYPES: tuple[str, ...] = (
     "conversation_finished", "connection_profile", "chat", "command",
-    "panic_accepted",  # immediate acceptance only, not proof of process exit
-    "photo", "video", "document", "links",
+    "panic_accepted", "photo", "video", "document", "links",  # panic_accepted: a saved stop, not process exit
     "quiz", "quiz_state",
     "card", "card_state",  # gateway/card_contracts.py frames
     "typing",
@@ -1523,7 +1533,7 @@ __all__ = [
     "TaskNamedOutbound",
     "ErrorResponse", "StatusResponse", "HealthResponse", "StateResponse",
     "BootStep", "BootJob", "BootDocument",
-    "ActiveDirectTurn", "ActiveChatActivity",
+    "ActiveDirectTurn", "ActivityRunTitle", "ActiveChatActivity",
     "EvolutionStateSnapshot",
     "SettingsNetworkMeta",
     "AvailableSubagentsSettingsMeta",

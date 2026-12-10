@@ -155,12 +155,44 @@ sources). A Git-subdirectory starting folder copies the enclosing worktree and
 starts in the matching folder;
 a folderless Project's engine copy (a second, engine-made one) is made from this invocation's staged
 inputs (`delegate_readonly_inputs`, `resource_ref.source_root`), never from the
-live scratch. Folderless readonly and investigation starts stage every permitted lineage file unless a nonempty
+live scratch; a scope narrower than that folder still takes its explicit selection (`inputs.json`, `inputs/selected`)
+and leaves out, saying so, the automatic copies. Nothing applies such a copy: each file it creates or changes, on this
+computer's engine or a remote one, becomes a task file before the engine's copy is discarded, under a name bound to its
+bytes (`<stem>-<12 hex>` and its suffix, longer where a file has it there) that no write to the task's files
+(`artifact_store`, in any mode) or copy-back changes (`returned_file_block`: a changed version takes a name of its own;
+another writer's file is never taken for the result, whatever its bytes), its row's `read` naming those exact bytes for
+any reader (`delegate_folder_results.publish_results`; a clone where the volume makes one, else a second copy of the
+captured bytes: a remote copy's within this Mac's free-space floor, a local one's where they fit; where the task's
+files' volume makes neither a hard link nor an exclusive rename, no name is taken over one found free: each result
+stays in the capture, not published, its row naming why and its `capture` address). Its one home is the task's
+canonical store: a forked run's store gets no copy, that run's result review and stored row read it there (an unread
+list a named gap: `result_material`, `returned_files`), and a file of the run's own at that name comes home beside it
+where the bytes differ, even once the owner freed it, never over another file (`returned_file_home`).
+A hidden path stays in the capture only; an env, cache or junk path and, where the mode keeps that rule (not Cyber Pro), a dotenv name are no result: a local
+capture keeps them, a remote host keeps them only with its copy. On a remote engine without a declared
+workspace what of that prepared folder its scope selects travels as plain files (`remote_directory`, no Git made of
+it; the host marks the copy staged last, once its files, links, folders and executable bits are those sent) and the
+engine copies it there; only the files the run created or whose content it changed come home (the kept
+engine listing names the rest by digest). One that did not come home only for a reason that may pass (over the
+session's allowance, refused) holds that copy, named, until the owner lets it go, and is then never asked for or placed
+again; a withheld (this installation's
+settings), unavailable (gone from the engine) or rule-named one is a final gap: it ends any debt an earlier try named
+of it (a listing gone from the engine ends them all) and goes with the copy. A return whose listing came home gives
+the session's card its receipt (`returned.json`), beside what still waits, before any debt it settles ends. A
+listing that did not come home (refused, or holding this installation's settings) names none of its files (a local
+copy's capture stays partial): its one debt is that copy's whole unnamed rest, and Let them go lets all of them go,
+not one excluded file; then, as when the listing is gone from the engine or the run ended without success and made
+none (`ended`), the card's last receipt (`unlisted`) says how its return ended, with no file count or delivery time. Any other folder run, a writer or an ordinary folder's investigation (which has no Apply),
+still refuses remotely (`remote_directory_unsupported`). Folderless readonly and
+investigation starts stage every permitted lineage file unless a nonempty
 `input_files` selection replaces them (3b), a scheduled origin's whole `task_drive`/`artifact_store` included
 (`tool_access_reads.scheduled_origin`), bytes only (`artifacts.copy_artifact_file`): an APFS or reflink clone
 taken at one instant, else a bounded stream. An uncompressed record in `record_compression.in_scope` where compression is supported,
 a store file and an immutable or append-only source always stream. Thus non-clone paths still write full copies. One
-unreadable or nonregular file refuses the start before opening it (`readonly_inputs_unavailable`).
+unreadable, unavailable (bytes the owner did not release, an address a Free moved but has not settled included, though
+no entry names it now) or nonregular file refuses the start before opening it (`readonly_inputs_unavailable`, naming
+that selection as the way out), as do a Free moving a slot during the walk and a schedule receipt unreadable now. A
+denied or released one is left out.
 A folder no private copy serves (a data-drive subfolder, an
 ignored starting folder) refuses typed, naming `access='readonly'`. A read-only child
 (an explicit `readonly` lowering, Observe, or a Presence ceiling without a
@@ -390,7 +422,15 @@ Engine documents use `attachment_paths` (§3a).
   Retained bytes survive ref movement; a fresh Git rendering can differ.
 
 `delegate_readonly_inputs` resolves each reader's own dispatch address; a shared
-physical source does not carry the caller's logical grant into the receiver.
+physical source does not carry the caller's logical grant into the receiver. Root
+names are each reader's own: a receiver whose `system_repo` or `active_workspace` does
+not hold the selected source is asked under its other repository root that does (a
+body candidate is its author's `system_repo`, and the folder of a child started in it
+or inheriting it). Receipts keep the selector's words; a scheduled receiver is shown its
+own root and the exact address its own admission accepted (`read_as`, with `read_path`
+where that address is an alias of the stored source) and, where they differ, the
+selector's words beside it, in its first input, its work order and the retained
+`inputs.json`: its root names can stand over other bases.
 Both must admit read, copy and hash, including the receiver's project-journal scope
 and the retained focus-source catalogue's role restriction. `delegate_git_range` also checks fixed VCS
 scopes and introspection of exact historical entries. A receiver-relative protected
@@ -433,8 +473,17 @@ the harness determines native read reach. A plan-thread turn keeps its recorded
 folderless thread root. Continuations use only their own selection; their prompt
 restates the map, even on an otherwise empty turn. A selection, unseen owner words
 or promotion also restates typed access. `START_REQUESTED` and the started result
-carry the same receipt. `retry_of` accepts no new selection and replays the recorded
-request, paths and receipt.
+carry the same receipt. `retry_of` accepts no new selection: its body, paths and
+receipt stay immutable. A non-creating lookup may recover an already admitted run
+even if the linked inputs were since withdrawn. Before a replay can submit work,
+the starter must still be entitled to the recorded note revisions and exact linked
+sources; otherwise the invocation stays pending and lookup remains available. A fresh
+remote START or Continue that quotes linked rows asks the same once its last file is
+transferred, before its posting marker; if it cannot confirm them, no run request is
+submitted and no linked words are sent (`linked_inputs_withdrawn`; the folder may have
+transferred). Its unsent cleanup retires the copy and closes the permission, and the start counts
+as definitely unrun only where that closure is confirmed; otherwise it stays pending.
+The automatic sweep has no starter selection and only looks up such starts.
 
 `prepared_input_files` crosses admission, snapshot and worker payload; native
 first input names each copy. The parent's store is lineage; under Presence,
@@ -496,6 +545,16 @@ one question left that a floor cannot answer:
 - `attempt_containment` — the applied-evidence reader. Its boundary evidence
   feeds disclosure, never a boundary-required admission gate. Its HOME facts
   also feed the separate breach check in §8.
+- `family_admission` — a `family/<key>` agent-session model, which only the engine resolves, needs
+  the serving catalog's `includeModelFamilies` declaration on its ONE models operation
+  (`claudexor_metadata.model_families_declaration`; two rows never combine): an older engine would
+  run it as a native id. Every send asks first (`route_health`, a continued review turn, a seat's
+  recovery resend, the sweep's same-key replay) and refuses typed before the POST:
+  `model_family_unsupported`, or `model_family_capability_unread` for a catalog unread, empty, or
+  whose models operation is duplicated or malformed (an unreadable answer is not kept, so the next
+  read asks the same engine again). A lookup that finds the accepted run (a retry's, the sweep's, a
+  seat's) sends nothing and asks nothing; a native model is never read or restricted. A raw
+  `claudexor::agy|cursor=…` API model is outside this contract and keeps its native reading.
 
 An engine between the two floors serves read-only delegation and refuses mutating delegation.
 Keeping the marker floor separate preserves that serving read-only lane.

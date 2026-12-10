@@ -303,16 +303,9 @@ def _scheduled_tasks_digest(env: Any, task: Optional[Dict[str, Any]] = None, *, 
 
 
 _OWNER_CLIENT_NOTE = (
-    "owner_client is the client surface that SENT the message that started/steered "
-    "this work. Provenance: browser observables are CLIENT-REPORTED (the owner's own "
-    "SPA measured them; not host-attested); received_at is a HOST stamp; {channel: ...} "
-    "is a host stamp for bridge/command ingress but CALLER-DECLARED for external "
-    "/api/tasks admissions (default api_task); captured_at is the client clock at "
-    "SEND time (delivery can lag it — received_at is the honest arrival mark). "
-    "runtime_env.presentation is the server process's own shell, NOT the sender. "
-    "When owner_client is absent, the surface is unknown: ask or hedge rather than "
-    "assuming a browser. interface_size is the owner's size in percent where that window sets it (Settings → "
-    "Appearance; ⌘/Ctrl + − 0 in the desktop app): you can say where to change it, never change it yourself."
+    "Client surface that SENT this message (distinct from server runtime_env.presentation): "
+    "browser fields and captured_at are client-reported (channel is caller-declared on /api/tasks); "
+    "received_at is host-stamped; interface_size is read-only."
 )
 
 
@@ -506,7 +499,7 @@ def build_runtime_section(env: Any, task: Dict[str, Any], *, ctx: Any = None, sc
         from ouroboros.review_history_view import capture_review_history_messages
 
         runtime_data, supplemental = capture_review_history_messages(runtime_data, task_id=str(task.get("id") or ""),
-                                                                     drive_root=canonical_root)
+                                                                     drive_root=canonical_root, actor=ctx)
         # The predecessor mind's notes are the first row after the assignment, then a late answer's
         # asker's, as information only (neither is a declared input).
         notes = [] if declared else [row for row in (predecessor_notes_message(task, drive_root=canonical_root),
@@ -526,11 +519,9 @@ def build_runtime_section(env: Any, task: Dict[str, Any], *, ctx: Any = None, sc
     if declared:
         runtime_data["task_constraint"] = task.get("task_constraint") or getattr(ctx, "task_constraint", {})
     runtime_data["operational_reality_rule"] = (
-        "This captured runtime context is authoritative over stale paths, tool lists, "
-        "or capability assumptions embedded in the task text. Use the visible "
-        "task_contract, [ATTACHMENTS], disabled_tools, filesystem roots, and queue "
-        "observations here when they conflict with older prompt wording. Queue load and official_update are "
-        "dated evidence as of their stamps, not live readings: claiming nothing new upstream needs a fresh check."
+        "Authoritative over stale paths, tools or capability assumptions in task text "
+        "(use task_contract, [ATTACHMENTS], disabled_tools, filesystem roots and queue here). "
+        "queue and official_update are stamped snapshots, not live checks."
     )
     if str(task.get("workspace_root") or "").strip():
         runtime_data["active_workspace"] = {
@@ -538,19 +529,16 @@ def build_runtime_section(env: Any, task: Dict[str, Any], *, ctx: Any = None, sc
             "workspace_mode": str(task.get("workspace_mode") or ""),
             "memory_mode": str(task.get("memory_mode") or ""),
             "rule": (
-                "File and process tools default to the active workspace; explicit typed root/cwd "
-                "selectors target other authorized resources per call. Project focus does not remove "
-                "the ordinary top-level toolset: Ouroboros self-review/commit tools remain available "
-                "for system_repo changes, while external-project changes are exported as artifacts."
+                "File/process tools default to the active workspace; explicit typed root/cwd "
+                "targets other roots. Project focus keeps top-level tools: self-review/commit "
+                "tools remain available for system_repo; export external-project changes as artifacts."
             ),
         }
     if str(runtime_mode).lower() == "light":
         runtime_data["runtime_mode_rule"] = (
-            "light mode forbids Ouroboros repo mutation and control-plane mutation, not user-file work; "
-            "use user_files for visible files, artifact_store for canonical deliverables, "
-            "task_drive for scratch, process outputs=[...] for generated artifacts, and "
-            "skill_payload only for explicit scoped skill-payload work/repair, not generic "
-            "artifact transport; do not use runtime_data/uploads as artifact transport"
+            "light forbids Ouroboros repo mutation and control-plane edits, not user files: "
+            "use user_files, artifact_store, task_drive, process outputs=[...], and "
+            "skill_payload only for explicit scoped skill-payload work/repair (never runtime_data/uploads)."
         )
     try:
         from ouroboros.search_routes import resolve_web_search_route
@@ -573,14 +561,9 @@ def build_runtime_section(env: Any, task: Dict[str, Any], *, ctx: Any = None, sc
                 "engine": runtime_setting("OUROBOROS_MAIN_WEB_SEARCH_ENGINE", "auto"),
             },
             "note": (
-                "allow_mutative_subagents is the MASTER gate (an explicit owner toggle "
-                "applies to every surface; when it is empty the runtime mode decides, "
-                "SURFACE-AWARE: advanced/pro/cyber_pro allow every surface, light allows "
-                "external_workspace/genesis — they build outside the Ouroboros runtime — "
-                "including isolated project copies; own-body self_worktree stays off). "
-                "mutative_subagent_surfaces lists what is "
-                "actually schedulable RIGHT NOW. Read THIS before declaring you cannot "
-                "spawn acting subagents."
+                "mutative_subagent_surfaces lists acting write_surface values schedulable now "
+                "(resolved from allow_mutative_subagents and runtime_mode); check it before "
+                "declining acting subagents."
             ),
         }
         # B4-lite: honestly-labeled HISTORY, never live health. Own nested
@@ -634,10 +617,8 @@ def build_runtime_section(env: Any, task: Dict[str, Any], *, ctx: Any = None, sc
     if not declared and _current_chat and (_current_chat.get("running_tasks") or _current_chat.get("addressable_root_tasks")):
         runtime_data["current_chat"] = _current_chat
         runtime_data["current_chat_rule"] = (
-            "addressable_root_tasks are RUNNING/PENDING roots in THIS chat. If a new message continues or "
-            "redirects one of them, tell_task(task_id, note, quote) can carry your note and held owner words; "
-            "your judgment picks the target; otherwise do this request here. start_task begins separate work. A "
-            "message in a project room defaults to that project unless it clearly says otherwise."
+            "addressable_root_tasks are live/pending roots in this chat (steer via tell_task, "
+            "or handle here / start_task; a project room defaults to itself)."
         )
     # Host facts identify live work and recorded results independently of the spawn tool.
     for _routing_key in (
@@ -673,18 +654,11 @@ def build_runtime_section(env: Any, task: Dict[str, Any], *, ctx: Any = None, sc
             runtime_data["answer_protocol"] = {
                 "protocol": "final_answer_line",
                 "rule": (
-                    "This task's deliverable is machine-extracted. End your FINAL message "
-                    "with a line `FINAL ANSWER: <answer>` matching the requested format "
-                    "exactly (no extra units, punctuation, or restated context unless asked). "
-                    "If the task is genuinely AMBIGUOUS (several defensible readings/formats "
-                    "survive your research), you may add an optional block before that line: "
-                    "`CANDIDATES:` on its own line, then one `- <candidate> — <why/when it holds>` "
-                    "per line, then the `FINAL ANSWER:` line with your chosen one — a "
-                    "review of your result reads the candidates beside your choice. "
-                    "The internal review-ledger identifiers `best_effort` and "
-                    "`blocked_with_evidence` are metadata, never the answer: even when "
-                    "blocked, the FINAL ANSWER line must carry your best-supported actual "
-                    "answer to the question itself."
+                    "Machine-extracted deliverable: end your FINAL message with `FINAL ANSWER: <answer>` "
+                    "in the exact requested format (no extra units/prose unless asked). If genuinely "
+                    "ambiguous, you may precede it with `CANDIDATES:` and `- <candidate> — <why/when>` "
+                    "lines for review. `best_effort` and `blocked_with_evidence` are ledger metadata, "
+                    "never the answer: even if blocked, put your best-supported actual answer on the FINAL ANSWER line."
                 ),
             }
     except Exception:
@@ -1133,8 +1107,12 @@ def _capture_context_core(
     from ouroboros.contracts.task_constraint import normalize_task_constraint
 
     bound = normalize_task_constraint(task.get("task_constraint") or getattr(ctx, "task_constraint", None))
+    avail_fn = getattr(tool_registry, "available_tools", None)
+    can_search_skills = bool(callable(avail_fn) and "skill_search" in set(avail_fn()))
     installed_skills = "" if declared else _build_installed_skills_section(
-        context_env, skills=skills, first_view=ctx, selected_skill=bound.skill_name if bound and bound.has_selected_skill else "")
+        context_env, skills=skills, first_view=ctx,
+        selected_skill=bound.skill_name if bound and bound.has_selected_skill else "",
+        include_available_sources=can_search_skills)
     if installed_skills:
         dynamic_parts.append(installed_skills)
     dynamic_parts.extend([
@@ -1142,12 +1120,6 @@ def _capture_context_core(
                                                 lambda text: snapshot_labelled(text, captured_at))]),
         build_runtime_section(env, task, ctx=ctx, captured_at=captured_at, supplementary_messages_out=supplementary_messages,
                               canonical_readers=shown_readers, owner_rows=owner_rows),
-        (
-            "## Task Contract Discipline\n\n"
-            "For non-trivial work, state your success criteria early in your plan or reasoning, "
-            "then keep tool use, artifact production, and the final claim aligned with the "
-            "visible task_contract."
-        ),
     ])
 
     if str(task.get("type") or "") == "evolution":
@@ -1292,13 +1264,19 @@ def _capture_memory_view(task: Dict[str, Any], canonical_root: pathlib.Path, ctx
     """``(ViewSpec, MemoryViewSnapshot, its canonical JSON)``, captured once from the canonical root.
 
     A declared request's spec is the role's with its omissions (``_declared_omissions``). ``rendered`` receives the
-    rows of my human's words the view printed (``capture_memory_view``)."""
+    rows of my human's words the view printed (``capture_memory_view``). A default child's view holds the story level
+    its parent carried (``story_floor``), which every start walk of this capture reads
+    (``memory_floor.inherited_pairs``)."""
+    from dataclasses import replace
+    from ouroboros.memory_floor import carried_story_floor
     from ouroboros.memory_view import capture_memory_view, snapshot_json
 
     spec = _view_spec(task, canonical_root, ctx)
     if declared:
         spec = _declared_omissions(task, spec)
     snapshot = capture_memory_view(canonical_root, task, spec, rendered=rendered)
+    if spec.role == "child" and spec.story and task.get("story_floor"):  # an integrating focus holds the whole (P1)
+        snapshot = replace(snapshot, story_floor=carried_story_floor(task["story_floor"]))
     return spec, snapshot, snapshot_json(snapshot)
 
 

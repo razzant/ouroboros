@@ -368,7 +368,7 @@ def _staged_diff(repo_dir: pathlib.Path, brief: BriefInputs) -> Tuple[str, str, 
 
 
 def _store_review_source(
-    repo_dir: pathlib.Path, brief: BriefInputs, raw: bytes, source_id: str,
+    repo_dir: pathlib.Path, brief: BriefInputs, raw: bytes, source_id: str, *, private: bool = False,
 ) -> Dict[str, Any]:
     """Store exact subject bytes at an address the seat's own reader reaches.
 
@@ -377,8 +377,9 @@ def _store_review_source(
     ``read_file(root="artifact_store", …)`` resolves under its data root. A
     delegated harness has no artifact store, only the project, so its brief
     additionally materializes the byte-exact copy inside the review's
-    ``.review-drive`` view, a tree that ignores itself whatever the project's own
-    rules (its own ``.gitignore``: the copies and their holder marks included).
+    ``.review-drive`` view. In a project, its own ``.gitignore`` ignores the
+    copies and holder marks. A seat's ``private`` copy writes no ignore rule:
+    its capture excludes the view.
     A store the host cannot write is not a
     refusal: the caller keeps the inline diff or the unavailable-preimage
     diagnostic, with the reason stated in either case.
@@ -399,24 +400,13 @@ def _store_review_source(
     source: Dict[str, Any] = {**ref, "data_root": root}
     if brief.delegated:
         from ouroboros.review_evidence import materialize_commit_review_session_view
-        from ouroboros.utils import write_bytes_atomic
 
-        try:  # nothing of ours can enter a contributor's index, whatever the project ignores (Astra RA6D D5)
-            if not (ignore := repo_dir / ".review-drive" / ".gitignore").is_file():
-                write_bytes_atomic(ignore, b"# Ouroboros review copies: disposable, never part of the project\n*\n")
-        except OSError as exc:
-            return {"error": f"{type(exc).__name__}: {exc}"}
+        # A project gets the view's own ignore file first, and an ordinary non-Git workspace the copy directly
+        # (``review_evidence.place_view_copy``, the one writer the author's frames share), there from the bytes
+        # this caller holds when the source it has just stored cannot be read back (``held``).
         view = materialize_commit_review_session_view(
-            {"source_ref": ref, "task_id": task_id, "data_root": root}, repo_dir)
-        if view.get("session_source_status") != "ready" and not (repo_dir / ".git").exists():
-            # Project-scoped review also supports ordinary non-Git workspaces;
-            # no Git ignore check is meaningful there.
-            relative = pathlib.Path(".review-drive") / task_id / (ref["sha256"] + ".txt")
-            try:
-                write_bytes_atomic(repo_dir / relative, raw)
-                view.update(session_source_status="ready", session_relative_path=relative.as_posix())
-            except OSError as exc:
-                return {"error": f"{type(exc).__name__}: {exc}"}
+            {"source_ref": ref, "task_id": task_id, "data_root": root}, repo_dir, private=private, project=not private,
+            held=raw)
         if view.get("session_source_status") != "ready":
             return {"error": str(view.get("session_source_error") or "session_view_unavailable")}
         source["session_relative_path"] = view["session_relative_path"]
@@ -754,8 +744,8 @@ def _retrieving_brief(
                      if brief.required_sources is not None else None)
     preimage_sources = []
     for row in required_rows or ():
-        if row.get("coverage_basis") != "preimage_unavailable":
-            continue
+        if row.get("coverage_basis") != "preimage_unavailable" or not row.get("preimage"):
+            continue  # a row with no preimage address already says why none is read (``scope_required_sources``)
         try:
             raw = subprocess.run(
                 ["git", "show", str(row["preimage"])], cwd=repo_dir, check=True,

@@ -236,7 +236,7 @@ def exact_recovery_join(executor: Any, custody_root: Any, retry_state: Optional[
 
 
 def validate_producer_invocation(root: Any, token: str, expected: dict, payload: dict,
-                                outcome: dict, *, error_source: bool) -> None:
+                                outcome: dict, *, error_source: bool, retry_unavailable: bool = False) -> None:
     """Session-specific proof behind a complete, already-bound producer outcome.
 
     Only positive preparation provenance needs no START_REQUESTED row. An absent
@@ -260,12 +260,12 @@ def validate_producer_invocation(root: Any, token: str, expected: dict, payload:
         raise ValueError("completed producer has no exact delegated invocation")
     run_id = str(usage.get("delegated_run_id") or "")
     if run_id and run_id != str(invocation.get("run_id") or ""):
-        if not review_continuation_descends_from(root, run_id, invocation):
+        if not review_continuation_descends_from(root, run_id, invocation, retry_unavailable=retry_unavailable):
             raise ValueError("completed producer delegated run mismatch")
 
 
-def review_continuation_descends_from(root: Any, run_id: str, anchor: dict) -> bool:
-    """Prove that a collected successor belongs to the slot's original invocation."""
+def review_continuation_descends_from(root: Any, run_id: str, anchor: dict, *, retry_unavailable: bool = False) -> bool:
+    """Prove the successor's lineage; a retention caller retries an otherwise exact but unreadable request."""
     from ouroboros import delegate_custody as custody
 
     seen = set()
@@ -280,6 +280,8 @@ def review_continuation_descends_from(root: Any, run_id: str, anchor: dict) -> b
         if not record or any(record.get(k) != anchor.get(k)
                              for k in ("task_id", "root_task_id", "surface", "slot_id", "operation_id")):
             return False
+        if retry_unavailable and record.get("request") is None:
+            raise OSError("retained review continuation request unavailable")
         if record.get("request") != {"continueFrom": entry.continuation_of}:
             return False
         run_id = entry.continuation_of
@@ -581,8 +583,9 @@ def continuation_send_admitted(invocation: Any, end: Optional[float], request: D
                                root: Any = None) -> None:
     """Admit the POST of an explicit continuation's start (``continuation_send``) in the send callback itself, after
     its gateway, START, checkpoint and launch steps, since any POST of a start with no run bound may begin new paid
-    work: known spend is below every budget fence, as every review wave is admitted (``review_wave_budget_gate``:
-    the global, root and original-group fences, fail-open on an unknown), and its window (``end``,
+    work: known spend is below every fence a session seat meets, as every review wave is admitted
+    (``review_wave_budget_gate``: the root and original-group fences, fail-open on an unknown; a reached global limit
+    refuses only paid admission), and its window (``end``,
     ``continuation_generation_end``) has not closed. A refusal keeps its key and bytes: its outcome stays UNKNOWN,
     never a definite absence, and its other refusals precede the deciding task's own Pause or budget pause, which holds
     only a START never handed off. An admitted send marks its START handed off (``START_HANDOFF``, one way) before the
@@ -635,7 +638,6 @@ def _continuation_ended(invocation: Any, end: Optional[float], request: Dict[str
     from ouroboros.review_custody import review_retry_cancelled
     from ouroboros.review_execution import ReviewRouteUnavailable
     from ouroboros.review_operation import current_review_operation
-    from ouroboros.review_substrate import review_usage_category
     from ouroboros.tools.review_helpers import review_wave_binding_fence, review_wave_budget_gate
 
     operation = current_review_operation()
@@ -644,10 +646,9 @@ def _continuation_ended(invocation: Any, end: Optional[float], request: Dict[str
                                or review_retry_cancelled(author)):
         raise ReviewRouteUnavailable("The deciding task no longer admits this continuation's send.",
                                      code="review_continuation_author_fenced")
-    admission = review_wave_budget_gate(
-        SimpleNamespace(task_id=invocation.task_id), surface=invocation.surface, models=[model],
-        prompt_chars=[len(str(request.get("prompt") or ""))], categories=[review_usage_category(invocation.surface)],
-        slot_ids=[invocation.slot_id], extra={"continuation": True, "at_send": True})
+    admission = review_wave_budget_gate(  # a continuation's seat is a session seat: counted as one, never priced
+        SimpleNamespace(task_id=invocation.task_id), surface=invocation.surface, models=[], prompt_chars=[],
+        session_slots=1, extra={"continuation": True, "at_send": True, "seats": [invocation.slot_id]})
     if admission is not None:
         fence, remedy = review_wave_binding_fence(admission)
         if admission.get("reason") == "billing_authority_unavailable":

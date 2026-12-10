@@ -17,6 +17,7 @@ from ouroboros.preflight_runner import _preflight_env
 from ouroboros.settings_defaults import settings_env_keys
 from ouroboros.test_environment import isolated_environment, settings_keys
 from tests._private_scratch import qualifying_home
+from tests._shared import suite_python
 from tests.group_run import kill_survivors, run_in_group
 from concurrent.futures import ThreadPoolExecutor
 
@@ -40,6 +41,36 @@ def test_isolation_keeps_the_platform_default_text_encoding(tmp_path):
     assert "PYTHONUTF8" not in env and "PYTHONIOENCODING" not in env
     gate = _preflight_env(tmp_path / "data", tmp_path / "repo")
     assert "PYTHONUTF8" not in gate and "PYTHONIOENCODING" not in gate
+
+
+def test_gate_runs_share_the_hosts_package_cache_and_browser_folder_while_isolation_stays_private(tmp_path, monkeypatch):
+    """A gate reuses one uv cache and one browser folder (the host's settings, else the data root's own
+    ``package-downloads/uv`` and ``playwright-browsers``); plain ``isolated_environment`` stays disposable."""
+    from ouroboros.workspace_preflight import package_downloads_root
+
+    data = tmp_path / "live-data"
+    monkeypatch.setenv("OUROBOROS_DATA_DIR", str(data))
+    monkeypatch.delenv("UV_CACHE_DIR", raising=False)
+    monkeypatch.delenv("PLAYWRIGHT_BROWSERS_PATH", raising=False)
+    plain = isolated_environment(tmp_path / "plain", REPO, source={"UV_CACHE_DIR": "/host/uv"})
+    assert plain["UV_CACHE_DIR"] == str((tmp_path / "plain").resolve() / "cache" / "uv")
+    assert "PLAYWRIGHT_BROWSERS_PATH" not in plain
+    first, second = (_preflight_env(tmp_path / name, tmp_path / "repo", create=False) for name in ("run-1", "run-2"))
+    for gate in (first, second):
+        assert gate["UV_CACHE_DIR"] == str(package_downloads_root(data) / "uv")
+        assert gate["PLAYWRIGHT_BROWSERS_PATH"] == str(data / "playwright-browsers")
+    assert first["PIP_CACHE_DIR"] != second["PIP_CACHE_DIR"], "every other writable path stays per run"
+    assert not (data / "package-downloads").exists() and not (data / "playwright-browsers").exists()
+    monkeypatch.setenv("UV_CACHE_DIR", str(tmp_path / "host-uv"))  # not a directory yet: no valid host cache
+    monkeypatch.setenv("PLAYWRIGHT_BROWSERS_PATH", "0")  # Playwright's bundled-browsers convention passes through
+    gate = _preflight_env(tmp_path / "run-3", tmp_path / "repo", create=False)
+    assert (gate["UV_CACHE_DIR"], gate["PLAYWRIGHT_BROWSERS_PATH"]) == (str(package_downloads_root(data) / "uv"), "0")
+    (tmp_path / "host-uv").mkdir()
+    (tmp_path / "host-browsers").mkdir()
+    monkeypatch.setenv("PLAYWRIGHT_BROWSERS_PATH", str(tmp_path / "host-browsers"))
+    gate = _preflight_env(tmp_path / "run-4", tmp_path / "repo", create=False)
+    assert (gate["UV_CACHE_DIR"], gate["PLAYWRIGHT_BROWSERS_PATH"]) == (str(tmp_path / "host-uv"),
+                                                                        str(tmp_path / "host-browsers"))
 
 
 def test_chromium_download_staging_uses_disposable_temp(tmp_path):
@@ -270,6 +301,7 @@ print(json.dumps([str(root) for root in roots]))
 
 
 def test_preflight_children_and_concurrent_runs_leave_owner_sentinels_untouched(tmp_path, monkeypatch):
+    monkeypatch.setattr("site.ENABLE_USER_SITE", False)  # a gate's copy this session may read: not this test's to write
     owner = tmp_path / "owner"
     sentinels = []
     for name in ("data", "projects", "worktrees", "Deliverables", "home", "app", "userbase"):
@@ -449,7 +481,7 @@ def test_an_isolated_shell_keeps_the_bundled_gits_helper_paths_and_no_other_git_
 def test_boundary_is_established_before_runtime_imports_in_nested_collection(tmp_path):
     root = tmp_path / "boundary"
     env = isolated_environment(root, REPO)
-    result = subprocess.run([sys.executable, "-c", "import tests.conftest\n" + _WRITE_ROOTS],
+    result = subprocess.run([suite_python(), "-c", "import tests.conftest\n" + _WRITE_ROOTS],
                             cwd=REPO, env=env, text=True, capture_output=True, timeout=120)
     assert result.returncode == 0, result.stderr
     paths = json.loads(result.stdout.splitlines()[-1])
@@ -523,11 +555,11 @@ def test_a_session_under_an_owner_keeps_the_runs_prefix_and_collects_with_gc_pau
     owner = tmp_path / "owner"
     env = isolated_environment(owner, REPO)
     script = "import json, os, sys, tests.conftest; print(json.dumps([sys.pycache_prefix, os.environ['PYTHONPYCACHEPREFIX']]))"
-    owned = subprocess.run([sys.executable, "-c", script], cwd=REPO, env={**env, "OUROBOROS_TEST_TEMP_ROOT": str(owner)},
+    owned = subprocess.run([suite_python(), "-c", script], cwd=REPO, env={**env, "OUROBOROS_TEST_TEMP_ROOT": str(owner)},
                            text=True, capture_output=True, timeout=120)
     assert owned.returncode == 0, owned.stderr
     assert json.loads(owned.stdout.splitlines()[-1]) == [env["PYTHONPYCACHEPREFIX"]] * 2
-    bare = subprocess.run([sys.executable, "-c", script], cwd=REPO, env=env, text=True, capture_output=True, timeout=120)
+    bare = subprocess.run([suite_python(), "-c", script], cwd=REPO, env=env, text=True, capture_output=True, timeout=120)
     assert bare.returncode == 0, bare.stderr
     prefix, handed = json.loads(bare.stdout.splitlines()[-1])
     assert prefix == handed and prefix != env["PYTHONPYCACHEPREFIX"] and prefix.endswith("pycache.noindex")
@@ -536,7 +568,7 @@ def test_a_session_under_an_owner_keeps_the_runs_prefix_and_collects_with_gc_pau
     (suite / "tests" / "test_gc.py").write_text(
         f"import gc, pathlib\npathlib.Path({str(witness)!r}).write_text(str(gc.isenabled()))\n"
         "def test_after_collection():\n    assert gc.isenabled() and gc.get_freeze_count() > 0\n", encoding="utf-8")
-    run = subprocess.run([sys.executable, "-m", "pytest", "-p", "tests.conftest", "--rootdir", str(suite), "--confcutdir",
+    run = subprocess.run([suite_python(), "-m", "pytest", "-p", "tests.conftest", "--rootdir", str(suite), "--confcutdir",
                           str(suite), "-o", "addopts=", "-q", "-p", "no:cacheprovider", str(suite / "tests")],
                          cwd=REPO, env={**env, "OUROBOROS_TEST_TEMP_ROOT": str(owner)}, text=True, capture_output=True,
                          timeout=180)
@@ -926,7 +958,7 @@ def test_a_passed_tests_folder_goes_with_its_processes_and_all_others_wait_for_t
     probe.mkdir()
     (probe / "test_release_probe.py").write_text(_RELEASE_PROBE, encoding="utf-8")
     env = {**os.environ, "RELEASE_PROBE_OUT": str(out)}
-    result = run_in_group(_LAUNCHER + ["--temp-parent", str(tmp_path), "--", sys.executable, "-m", "pytest",
+    result = run_in_group(_LAUNCHER + ["--temp-parent", str(tmp_path), "--", suite_python(), "-m", "pytest",
                                        "-p", "tests.conftest", "--rootdir", str(probe), "--confcutdir", str(probe),
                                        "-o", "addopts=", "-q", str(probe)], cwd=REPO, env=env, timeout=120)
     pids = out.with_suffix(".pids")

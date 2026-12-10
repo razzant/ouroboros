@@ -96,21 +96,30 @@ def active_tool_profile(ctx: Any) -> ToolProfile:
     return "self_modification"
 
 
+def task_tool_profile(task: dict) -> str:
+    """The preset a queue row's tools resolve to, read from the row alone and changing nothing: its frozen
+    ``tool_profile`` where admission bound one, else what execution resolves (``active_tool_profile``: a delegated
+    row without a valid constraint is read-only). Pure, so the folder lanes read it under the queue lock
+    (``project_lease``)."""
+    from types import SimpleNamespace
+
+    metadata = task.get("metadata") if isinstance(task.get("metadata"), dict) else {}
+    ctx = SimpleNamespace(
+        task_constraint=task.get("task_constraint"), task_contract=task.get("task_contract"),
+        task_metadata={**{key: value for key, value in metadata.items() if key != "tool_profile"},
+                       **{key: task[key] for key in ("tool_profile", "delegation_role") if key in task}},
+        is_workspace_mode=lambda: bool(task.get("workspace_root") and str(task.get("workspace_mode") or "").strip()),
+        workspace_mode=task.get("workspace_mode"), is_direct_chat=bool(task.get("_is_direct_chat")))
+    return active_tool_profile(ctx)
+
+
 def freeze_tool_profile(task: dict) -> str:
-    """Bind admission authority once; moving execution never selects a new preset.
+    """Bind admission authority once (``task_tool_profile``); moving execution never selects a new preset.
 
     Delegated constraints still take precedence in active_tool_profile. Presence
     and consciousness keep their separate binding/disabled-tool ceilings.
     """
-    from types import SimpleNamespace
-
-    ctx = SimpleNamespace(
-        task_constraint=task.get("task_constraint"), task_contract=task.get("task_contract"),
-        task_metadata={**{key: value for key, value in (task.get("metadata") or {}).items() if key != "tool_profile"},
-                       **{key: task[key] for key in ("tool_profile", "delegation_role") if key in task}},
-        is_workspace_mode=lambda: bool(task.get("workspace_root") and str(task.get("workspace_mode") or "").strip()),
-        workspace_mode=task.get("workspace_mode"), is_direct_chat=bool(task.get("_is_direct_chat")))
-    task["tool_profile"] = active_tool_profile(ctx)
+    task["tool_profile"] = task_tool_profile(task)
     return task["tool_profile"]
 
 
@@ -240,6 +249,7 @@ def _skill_payload_base(
     location: str,
     skill_name: str,
     allow_missing: bool = False,
+    review_reference_only: bool = False,
 ) -> tuple[pathlib.Path, str, str]:
     """Select one physical package and project its effective source."""
     from ouroboros.skill_payload_binding import resolve_skill_payload_base
@@ -253,6 +263,7 @@ def _skill_payload_base(
         location=location,
         skill_name=skill_name,
         allow_missing=allow_missing,
+        review_reference_only=review_reference_only,
     )
 
 

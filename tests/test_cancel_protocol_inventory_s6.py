@@ -150,6 +150,8 @@ TERMINAL_WRITERS = {
     # primitive's required placeholder.
     ('ouroboros/terminal_projection.py::_prepare', 'stored["status"]'): 'dynamic',
     ('ouroboros/terminal_projection.py::_append_project', 'stored["status"]'): 'dynamic',
+    # A late ordinary ACK joins the current card's marker (#3418): a CAS rewrite that keeps the stored status.
+    ('ouroboros/terminal_projection.py::_confirm_published', 'row["status"]'): 'dynamic',
     # Main publication retention, retry claims and durable-chat acknowledgement
     # update readiness/receipt fields under the result lock. Each projector
     # returns CURRENT status unchanged; none originates a lifecycle transition.
@@ -194,12 +196,17 @@ TERMINAL_WRITERS = {
     ('supervisor/task_lifecycle.py::_finish_captured_running', 'STATUS_CANCELLED'): 'terminal',
     ('supervisor/task_reaper.py::reap_timed_out_task', 'STATUS_FAILED'): 'terminal',
     ('supervisor/worker_assignment.py::_cancel_unauthorized_evolution', 'STATUS_CANCELLED'): 'terminal',
-    ('supervisor/worker_assignment.py::assign_tasks', 'STATUS_CANCELLED'): 'terminal',
-    ('supervisor/worker_assignment.py::assign_tasks', 'STATUS_FAILED'): 'terminal',
+    ('supervisor/worker_assignment.py::_assign_before_capacity', 'STATUS_CANCELLED'): 'terminal',
+    ('supervisor/worker_assignment.py::_assign_before_capacity', 'STATUS_FAILED'): 'terminal',
     # Runtime707: identical terminal writers now run on the existing reaper,
     # after source/CURRENT readiness checks; detection no longer writes results.
     ('supervisor/worker_health.py::_recover_crashed_task_without_terminal', 'STATUS_CANCELLED'): 'terminal',
     ('supervisor/worker_health.py::_recover_crashed_task_without_terminal', 'STATUS_FAILED'): 'terminal',
+    # #4975: the crash policy's terminal of an attempt nothing may retry is one shared writer. The reaper above calls it
+    # at the death; the archive recovery pass calls it later for the pause such a death left settling, once that working
+    # state is proven lost (restart_retention._end_lost_pause, which writes no result of its own). Its ``still`` check
+    # runs inside the result transaction, so the later caller yields to a terminal, a Stop, a saved wait or an answer.
+    ('supervisor/worker_health.py::crash_terminal', 'STATUS_FAILED'): 'terminal',
     ('supervisor/worker_pool_lifecycle.py::_write_failure_result', 'final_status'): 'dynamic',
     ('supervisor/workers.py::_settle_cancelled_pending_row', 'status_cancelled'): 'dynamic',
     ('supervisor/workers.py::_terminalize_invalid_pending_depth', 'STATUS_FAILED'): 'terminal',

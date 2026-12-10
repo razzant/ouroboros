@@ -361,6 +361,9 @@ test('the editor shows a numbered row and only one owner-authored prose field', 
     assert.match(html, /class="available-subagent-heading"[^>]*>Subagent 3</);
     assert.match(html, />Description\s*<textarea\b[^>]*data-subagent-field="recommended_use"/);
     assert.equal((html.match(/<textarea\b/g) || []).length, 1);
+    // Setup asks its question under the field, where it stays readable while the person writes; the field holds no example.
+    assert.doesNotMatch(html.match(/<textarea\b[^>]*>/)[0], /placeholder=/);
+    assert.match(html, /<span class="ui-field-help" id="actor-api_scout-recommended_use-help">When should Ouroboros choose this subagent\?<\/span><\/label>/);
     assert.doesNotMatch(html, /data-subagent-field="(?:id|name)"/);
     assert.doesNotMatch(html, />Stable ID<|<label>Name/);
     assert.match(html, /data-subagent-field="model"/);
@@ -991,6 +994,8 @@ test('access edit saves and clones the lower choice, resets for API and restores
     assert.equal(editor.setting.items[0].access, 'workspace_write');
     assert.equal(changes.at(-1).items[0].route.access, undefined);
     assert.match(control('access').attributes['aria-describedby'], /-access-help/);
+    assert.match(control('recommended_use').attributes['aria-describedby'], /^actor-\S+-meta actor-\S+-recommended_use-help$/);
+    assert.match(control('model').attributes['aria-describedby'], /^actor-\S+-meta$/, 'a field without words of its own is described by the row alone');
     dom.row().querySelector('[data-subagent-duplicate]').emit('click');
     assert.equal(editor.setting.items.length, 3);
     assert.equal(editor.setting.items[1].access, 'workspace_write');
@@ -1293,7 +1298,7 @@ test('every card carries the Reviewer box and its Review cost; a marked API row 
     assert.match(availableSubagentRowMarkup(apiRow({ review_eligible: true, effort: '' }), QUIET_STATE, 0),
         /<option value="" selected>Auto \(reviews at the top of the chat range\)<\/option>/);
     assert.match(availableSubagentRowMarkup(apiRow({ effort: '' }), QUIET_STATE, 0),
-        /<option value="" selected>Auto \(chat range\)<\/option>/);
+        /<option value="" selected>Auto \(work’s effort\)<\/option>/);
     // A session is spoken as a seat and time, and has no packet delivery.
     const session = availableSubagentRowMarkup(sessionRow({ review_eligible: true }), QUIET_STATE, 0);
     assert.match(session, /data-subagent-review-facts>uses a session seat and time</);

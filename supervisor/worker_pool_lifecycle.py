@@ -221,6 +221,7 @@ def _write_failure_result(
     reason: str = "Worker process was stopped before this task finished. Task was not completed.",
     status: str = "",
     stop_source: str = "",
+    task: Optional[Dict[str, Any]] = None,
 ) -> str:
     """Write failure result for a crashed/orphaned task.
 
@@ -235,7 +236,8 @@ def _write_failure_result(
     and never outranks an earlier stop: an active intent for the task is the cause as recorded (an
     owner Stop stays a Stop), only a task no intent names takes the door's own cause, and an
     unreadable intent store records none. A cancelled result without a door source still retains its
-    recorded intent (including Panic).
+    recorded intent (including Panic). ``task``, the admitted task its caller holds, lets my human's direct
+    turn its worker never placed keep its admitting row's ref (``task_carrier.admitted_opening``).
     """
     if not task_id:
         return ""
@@ -261,6 +263,10 @@ def _write_failure_result(
             # author, stop origin). A live row's leftover code is no cause here: the cancel states its own.
             if current.get("status") in _FINAL_STATUSES:
                 return None
+            if task:
+                from ouroboros.task_carrier import admitted_opening
+
+                fields = admitted_opening(task, current, fields)
             pause = current.get("resource_limit")
             pause = pause if isinstance(pause, dict) else {}
             standing = current.get("reason_code") == "budget_exhausted" and pause.get("status") == "paused_before_dispatch"
@@ -1275,13 +1281,18 @@ def _spawn_worker_slot(wid: int, old: Any = None, *, ready_attempt: int = 1, lan
     if marker_window_closed():  # respawn, replacement and growth alike: the window forbids every child
         raise SpawnRefusedInMarkerWindow(
             f"worker {wid} not started: a child started now would import the tree's conflict markers")
+    # #2988: the replacement of a child of an update-owned start that never reported ready keeps that start's
+    # request (each child still checks its base in Git); a slot once ready, growth and a new generation start untold.
+    told = ({"preload_base": old.preload_base} if old is not None and getattr(old, "preload_base", "")
+            and getattr(old, "ready_identity", None) is None else {})
     ctx = _pool()._get_ctx()
     in_q = ctx.Queue()
     events_cursor, spawned_at = events_log_cursor(), time.time()
     from supervisor.worker_process import close_worker_stop_channel, spawn_worker_process
 
     try:
-        proc = spawn_worker_process(ctx, wid, in_q, _pool().get_event_q(), _pool().REPO_DIR, _pool().DRIVE_ROOT)
+        proc = spawn_worker_process(ctx, wid, in_q, _pool().get_event_q(), _pool().REPO_DIR, _pool().DRIVE_ROOT,
+                                    **told)
     except Exception:
         in_q.close()
         in_q.cancel_join_thread()
@@ -1293,7 +1304,7 @@ def _spawn_worker_slot(wid: int, old: Any = None, *, ready_attempt: int = 1, lan
         if (_pool().WORKERS.get(wid) is old
                 and not (_pool()._WORKER_POOL_DISABLED_REASON and lane == LANE_PROJECT)):
             fresh = _pool().Worker(wid=wid, proc=proc, in_q=in_q, busy_task_id=None, reaping=True, booting=True,
-                                   lane=lane)
+                                   lane=lane, **told)
             _pool().WORKERS[wid] = fresh
             installed = True
     if not installed:

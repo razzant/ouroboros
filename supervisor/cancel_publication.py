@@ -156,9 +156,14 @@ def _is_workspace_task_record(record: Optional[Dict[str, Any]]) -> bool:
     return bool(str(record.get("workspace_root") or "").strip() or str(metadata.get("workspace_root") or "").strip())
 
 def queued_address(task: Any, existing: Any) -> Dict[str, Any]:
-    """A never-started task's queue address for its first result row; a recorded one stays."""
+    """A never-started task's queue address for its first result row; a recorded one stays. My human's direct
+    turn its worker never placed keeps beside it its admitting row's ref, for the wake alone
+    (``task_carrier.admitted_opening``): every cancel and drop before a start writes through here."""
+    from ouroboros.task_carrier import admitted_opening
+
     chat = task.get("chat_id") if isinstance(task, dict) else None
-    return {"chat_id": chat} if chat is not None and (existing or {}).get("chat_id") is None else {}
+    address = {"chat_id": chat} if chat is not None and (existing or {}).get("chat_id") is None else {}
+    return admitted_opening(task if isinstance(task, dict) else {}, existing or {}, address)
 
 def _cancel_result_fields(
     task: Optional[Dict[str, Any]],
@@ -665,8 +670,8 @@ def _audit_delegated_runs_on_kill(
                     "the teardown audit itself failed; whether this task holds live "
                     "delegated runs is UNKNOWN until periodic reconciliation settles them"
                     if audit_failed else
-                    "cancellation custody could not settle these delegated runs "
-                    "(engine unreachable); they may keep mutating until the orphan sweep"
+                    "cancellation custody left these open: a run may keep working until the custody sweep settles it; an "
+                    "`invocation:` item is a start no run answered (outcome unknown), a `patch:` item a patch awaiting its decision"
                 ),
             },
         )

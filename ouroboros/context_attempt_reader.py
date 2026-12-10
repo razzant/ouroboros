@@ -32,7 +32,7 @@ _FACT_CHARS = 200  # a failure's fact is a type or code: a longer one is free te
 _CMD_PLAIN = re.compile(r"[A-Za-z0-9_.:\\/+-]+")  # what cmd.exe and the Windows argument parser pass on unquoted
 _FILE_WORD = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*")  # what may name the reader's sample file (the page's `word`)
 _FIT_WORDS = ("preferred_mode", "rendered_mode", "mode_cause", "measurement_basis")
-_FIT_COUNTS = ("target_total_tokens", "capacity_total_tokens", "response_reserve_tokens", "no_memory_tokens")
+_FIT_COUNTS = ("target_total_tokens", "target_input_tokens", "capacity_total_tokens", "response_reserve_tokens", "no_memory_tokens")
 _FIT_FLAGS = ("context_target_miss", "automatic_pass_used", "window_witness_bound")
 _USAGE_COUNTS = ("prompt_tokens", "cached_tokens", "cache_write_tokens", "completion_tokens")
 

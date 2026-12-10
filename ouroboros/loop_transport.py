@@ -68,6 +68,7 @@ from ouroboros.llm_stream import STREAM_403_WORDS, ProviderStreamError
 from ouroboros.primary_route_observation import recorded_stream_403
 from ouroboros.llm_probe import upstream_transport_reachable
 from ouroboros.model_concurrency import capacity_refusal
+from ouroboros.physical_attempt_context import LinkedRowsWithheld
 from ouroboros.model_slots import local_lane_label
 from ouroboros.owner_mailbox import OwnerMailboxPeek
 from ouroboros.utils import append_jsonl, utc_now_iso
@@ -353,6 +354,8 @@ def fallback_chain_allowed(
         return False
     if primary_refusal_wait(ctx, last_error_kind) or capacity_refusal(usage) or engine_unanswered(usage):
         return False  # a chosen wait on the primary; the install's own full queue or silent daemon is no model failure
+    if str(usage.get("_last_llm_provider_code") or "") == LinkedRowsWithheld.code:
+        return False  # the host withheld its own stale request after a queue wait: no model failed
     if getattr(ctx, "route_wait_on_primary", False) and (
             last_error_kind in ("transport_unavailable", "provider_outcome_unknown", "content_filter")
             or usage.get("_last_llm_resource_refusal")):
@@ -601,7 +604,8 @@ def transport_repeat_stop_requested(ctx: Any) -> bool:
     try:
         from ouroboros.owner_mailbox import KIND_FINALIZE_NOW, drain_owner_entries
         from ouroboros.outcomes import REASON_OWNER_REQUESTED_FINALIZATION
-        from supervisor.owner_stop import REASON_OWNER_STOPPED_DIRECT_TURN, _owner_stop_control_is_current
+        from supervisor.owner_stop import (REASON_OWNER_STOPPED_DIRECT_TURN, _owner_stop_control_is_current,
+                                           host_stop_source)
 
         root, seen, attempt = pathlib.Path(ctx.drive_root), set(getattr(ctx, "_loop_mailbox_seen_ids", ()) or ()), getattr(ctx, "task_attempt", None) or 1
         entries = drain_owner_entries(root, ctx.task_id, seen, attempt)
@@ -614,6 +618,7 @@ def transport_repeat_stop_requested(ctx: Any) -> bool:
             ):
                 if first_line.strip() == REASON_OWNER_STOPPED_DIRECT_TURN:
                     ctx._skip_post_task_synthesis = True
+                ctx._host_stop_source = host_stop_source(entry.get("text"))  # this accepted frame's, "" if none
                 ctx._transport_repeat_control_reason = first_line.strip()
                 return True
         return False
@@ -921,14 +926,19 @@ def _provider_terminal_text(
 
     saved_unknown_round = legacy_transport_round(accumulated_usage) is not None
     if control_reason in {REASON_OWNER_REQUESTED_FINALIZATION, REASON_OWNER_STOPPED_DIRECT_TURN}:
+        from ouroboros.owner_continue import TECHNICAL_CANCEL_SOURCES
+
         action = "Stop" if control_reason == REASON_OWNER_STOPPED_DIRECT_TURN else "Wrap up"
+        origin = accumulated_usage.get("cancel_origin")  # a host teardown's (``owner_stop.host_stop_origin``)
+        actor = ("A restart or shutdown stopped this turn" if isinstance(origin, dict)
+                 and origin.get("source") in TECHNICAL_CANCEL_SOURCES else f"The owner requested {action}")
         waited = f" The wait ended after {waited_sec / 60.0:.1f} min;" if waited_sec else ""
         subject = ("the primary provider was refusing requests" if wait_cause in PRIMARY_REFUSAL_KINDS
                    else "the local Claudexor engine was not answering" if engine_unanswered(accumulated_usage)
                    else "sending to its server engine was not confirmed or could not be checked" if consent_unconfirmed(accumulated_usage)
                    else "requests were not reaching the provider" if wait_cause == "transport_unavailable"
                    else "the provider had not returned a usable answer")
-        return (f"⚠️ The owner requested {action} while {subject}."
+        return (f"⚠️ {actor} while {subject}."
                 f"{waited} No new summary request was sent. Any files written so far are preserved."
                 + (provider_recovery_hint(accumulated_usage, kind="provider_outcome_unknown") if unknown else ""))
     if wait_cause in PRIMARY_REFUSAL_KINDS and not unknown and not _unsent_call(failure):
@@ -1561,7 +1571,18 @@ def provider_recovery_hint(accumulated_usage: Dict[str, Any], *, kind: str | Non
         "context_overflow": "The context overflowed the model window; retrying the same request will not help without reducing context or changing model capacity.",
         "model_substituted": "The route answered with a different model than the one requested, so the answer was not accepted. Another account may serve the requested model right away; the engine ranks this one lower for a while after this.",
     }.get(kind):
+        failure = deciding_failure(accumulated_usage)
+        if kind in ("quota_exhausted", "auth_error") and failure.get("model") and not failure.get("use_local"):
+            from ouroboros.route_health import api_connection_recovery_hint
+            return f" {guidance}{api_connection_recovery_hint(failure)}"
         return f" {guidance}"
+    failure = deciding_failure(accumulated_usage)
+    if failure.get("model") and not failure.get("use_local"):
+        from ouroboros.route_health import api_connection_recovery_hint, is_connection_refusal_episode
+        if is_connection_refusal_episode(status_code=failure.get("status_code"), error_kind=kind,
+                                         code=str(failure.get("provider_code") or "")):
+            if hint := api_connection_recovery_hint(failure):
+                return hint
     detail = str(accumulated_usage.get("_last_llm_error") or "").lower()
     if "prefill" in detail or "conversation must end with a user message" in detail:
         return (

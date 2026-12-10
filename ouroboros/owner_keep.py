@@ -34,6 +34,7 @@ import json
 import logging
 import os
 import pathlib
+import sqlite3
 from typing import Any, Dict, Iterator, List, Literal, Optional, Tuple
 
 try:  # Python 3.11+
@@ -100,6 +101,18 @@ def is_kept(root: Any, task_id: Any) -> bool:
         return isinstance((load_task_result(root, str(task_id), strict=True) or {}).get(OWNER_KEEP), dict)
     except Exception:
         return True
+
+
+def kept_at(root: Any, task_id: str) -> str:
+    """The period an already-held Keep pins. The rolling writer calls only while holding custody."""
+    from ouroboros.task_results import load_task_result
+
+    try:
+        fact = (load_task_result(root, task_id, strict=True) or {}).get(OWNER_KEEP)
+    except Exception:  # the gate already treats the unreadable task as kept
+        return ""
+    at = fact.get("at") if isinstance(fact, dict) else None
+    return at if isinstance(at, str) else ""
 
 
 @contextlib.contextmanager
@@ -208,22 +221,26 @@ def inventory(root: pathlib.Path, task_id: str, row: Dict[str, Any]) -> Tuple[Li
     try:  # the folders whose saved states for exact return ``saved_state_retirement.prune_worked_copies`` would retire
         places += sorted({SAVED_STATES_PLACE + str(path.parent)
                           for path, _kind, _info in worked_copies_in(root / "task_results" / "artifacts" / task_id)})
-    except OSError:
+    except (OSError, sqlite3.Error, ValueError):
         unknown.append("saved_states")
     from ouroboros.artifacts import iter_artifact_tree
     from ouroboros.payload_release_state import store_of
+    from ouroboros.task_source_store import SOURCE_CONTAINER_FILES, SOURCE_CONTAINER_NAME
 
     canonical = store_of(root, task_id)
+    sidecars = {f.casefold() for f in SOURCE_CONTAINER_FILES if f != SOURCE_CONTAINER_NAME}
     try:
         try:
             canonical.lstat()
         except FileNotFoundError:
             canonical = None
         if canonical is not None:
-            if canonical.resolve(strict=False) != canonical:
+            if canonical.resolve(strict=False) != root.resolve(strict=True) / canonical.relative_to(root):
                 raise OSError("canonical artifact store reached through a link")
             handles = canonical / "source_handles"  # a saved state is named by its folder, never per file
             for path in iter_artifact_tree(canonical):
+                if path.parent == handles and path.name.casefold() in sidecars:
+                    continue
                 if path.is_file() and not path.is_symlink():  # one that arrived after the first walk names its folder
                     saved = path.parent.parent == handles and worked_copy(path.parent.name, path.name)
                     places.append(SAVED_STATES_PLACE + str(path.parent) if saved else str(path))
@@ -321,6 +338,54 @@ def _child_scratch_places(root: pathlib.Path, task_id: str, places: List[str], u
             unknown.append("environments")
 
 
+def _saved_states_present(root: pathlib.Path, folder: pathlib.Path, *, keep_at: str = "",
+                          pin: bool = False) -> Optional[bool]:
+    """Probe an exact folder (and container checkpoints when loose files are absent)."""
+    from ouroboros import task_source_store as tss
+    from ouroboros.confined_files import confined_directory
+    from ouroboros.saved_state_retirement import first_kept_rolling_path, pin_rolling, worked_copy
+
+    try:
+        with confined_directory(root, folder.relative_to(root).parts) as directory:
+            names = {name for name, is_dir in directory.entries() if not is_dir and worked_copy(folder.name, name)}
+            if keep_at:
+                for name in names:
+                    if name.startswith("retired-"):
+                        continue
+                    rolling = folder / name
+                    if pin:
+                        try:
+                            pin_rolling(rolling, keep_at=keep_at)
+                        except (OSError, RuntimeError):
+                            return None  # a seen rolling file could not be kept; don't claim its bytes
+                    elif first_kept_rolling_path(rolling, keep_at).name not in names:
+                        return None  # a prior failed pin is still unknown; do not pin an intermediate on repeat
+            if names:
+                return True
+    except FileNotFoundError:
+        pass
+    except (OSError, RuntimeError):
+        return None
+    if folder.name != "context_checkpoints":
+        return False
+    try:
+        with confined_directory(root, folder.parent.relative_to(root).parts) as directory:
+            fh, _st = directory.open_for_read(tss.SOURCE_CONTAINER_NAME)
+            fh.close()
+    except FileNotFoundError:
+        return False
+    except (OSError, RuntimeError):
+        return None
+    try:
+        rows = tss.list_sources(
+            None, folder.parent.parent.name, category=tss.CHECKPOINT_CATEGORY,
+            include_retired=False, container_path=folder.parent / tss.SOURCE_CONTAINER_NAME,
+        )
+        return any(worked_copy("context_checkpoints", pathlib.PurePosixPath(r["path"]).name) for r in rows)
+    except (OSError, sqlite3.Error, ValueError):
+        return None
+
+
 def _present(root: pathlib.Path, task_id: str, place: str, pins: Dict[str, str]) -> Optional[bool]:
     """On disk now; a pin is there while its copy record, one file read under custody, still names it
     for this task. A session scratch stays owned while its record names it: in the drive, or a
@@ -328,16 +393,6 @@ def _present(root: pathlib.Path, task_id: str, place: str, pins: Dict[str, str])
     that record cannot be read: nothing is claimed about it."""
     from ouroboros.private_copy_read import record_at
 
-    if place.startswith(SAVED_STATES_PLACE):  # the folder stays with its sources: present while a saved state is left
-        from ouroboros.saved_state_retirement import worked_copy
-        folder = pathlib.Path(place[len(SAVED_STATES_PLACE):])
-        try:
-            with os.scandir(folder) as listing:
-                return any(worked_copy(folder.name, entry.name) for entry in listing)
-        except FileNotFoundError:
-            return False
-        except OSError:
-            return None
     if place not in pins:
         return os.path.lexists(place)
     if not place.startswith("pins:"):
@@ -360,15 +415,18 @@ def _present(root: pathlib.Path, task_id: str, place: str, pins: Dict[str, str])
 def set_owner_keep(root: Any, task_id: str, *, keep: bool, source: Dict[str, Any], note: str = "",
                    timeout_sec: float = 10.0) -> OwnerKeepResponse:
     """Save or clear the fact under the task's custody lock and answer what its materials are now.
-    Inventory is read before locking; under the lock each place and the current document are rechecked.
+    Inventory is read before locking; under the lock each place, the two saved-state folders (even if
+    the inventory saw neither), and the current document are rechecked.
     Moved material is retired except unaccepted child scratch handoffs, refreshed here and still owned.
     A retirer inside its effect holds that lock: then nothing is saved and the answer is ``inflight``. With a
     complete inventory where everything named is already gone nothing is saved (``already_retired``);
-    an unreadable class keeps the fact saved, since material may remain. A bound thread or
+    an unreadable class keeps the fact saved, since material may remain. If pinning an observed rolling
+    checkpoint fails, its folder is unknown, not reported retained. A bound thread or
     managed-import release saves Keep with ``release_unconfirmed``."""
     from ouroboros.task_custody import task_custody_lock
     from ouroboros.delegate_documents import managed_keep_places
     from ouroboros.payload_release_state import keep_places, store_of
+    from ouroboros.saved_state_retirement import WORKED_COPY_FOLDERS
     from ouroboros.task_results import load_task_result
     from ouroboros.task_store import patch_document
     from ouroboros.utils import utc_now_iso
@@ -423,7 +481,18 @@ def set_owner_keep(root: Any, task_id: str, *, keep: bool, source: Dict[str, Any
         releases.update({place: state for place, (state, _present_now) in payloads.items()})
         releasing = [place for place, state in releases.items() if state == RELEASE_UNCONFIRMED]
         present = {place: payloads[place][1] if place in payloads else _thread_present(releases[place]) if place in releases
-                   else _present(base, task_id, place, pins) for place in places if place not in releasing}
+                   else _present(base, task_id, place, pins) for place in places
+                   if place not in releasing and not place.startswith(SAVED_STATES_PLACE)}
+        handles = store_of(base, task_id) / "source_handles"
+        listed = set(places)
+        at = (row[OWNER_KEEP].get("at") if stands else utc_now_iso()) if keep else ""
+        for name in WORKED_COPY_FOLDERS:
+            folder = handles / name
+            place = SAVED_STATES_PLACE + str(folder)
+            rolling_at = at if name == "working" and isinstance(at, str) else ""
+            exists = _saved_states_present(base, folder, keep_at=rolling_at, pin=keep and not stands)
+            if exists is not False or place in listed:
+                present[place] = exists  # do not claim that a never-listed absent folder was retired
         retained = [place for place in present if present[place]]
         retired = [place for place in present if present[place] is False]
         for place in [place for place in present if present[place] is None]:
@@ -436,7 +505,7 @@ def set_owner_keep(root: Any, task_id: str, *, keep: bool, source: Dict[str, Any
         if keep and retired and not retained and not unknown and not releasing:  # a bound release is no proof of gone
             return answer("already_retired", stands, retired=retired, releases=releases)
         if keep and not stands:
-            fact = {"at": utc_now_iso(), "scope": SCOPE_TASK, "source": source,
+            fact = {"at": at, "scope": SCOPE_TASK, "source": source,
                     **({"note": note[:_NOTE_MAX]} if note else {})}
             patch_document(base, task_id, lambda current: {**current, OWNER_KEEP: fact})
         elif not keep and stands:

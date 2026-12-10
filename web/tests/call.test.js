@@ -85,15 +85,15 @@ test('jitter buffer counts rendered samples per item and flush preserves only he
     buffer.render(output);
     assert.deepEqual([...output], Array(10).fill(0.5));
     buffer.flush(1);
-    assert.deepEqual(reports, [{ type: 'played', item_id: 'one', played_ms: 10 }]);
+    assert.deepEqual(reports, [{ type: 'played', item_id: 'one', played_ms: 10, played_samples: 10 }]);
     buffer.render(output);
     assert.deepEqual([...output], Array(10).fill(0));
     assert.equal(buffer.push(frame('old', 100, 0)), false);
     buffer.push(frame('two', 40, 1));
     buffer.push(frame('three', 40, 1));
     buffer.render(new Float32Array(80));
-    assert.deepEqual(reports.slice(1), [{ type: 'played', item_id: 'two', played_ms: 40 },
-        { type: 'played', item_id: 'three', played_ms: 40 }]);
+    assert.deepEqual(reports.slice(1), [{ type: 'played', item_id: 'two', played_ms: 40, played_samples: 40 },
+        { type: 'played', item_id: 'three', played_ms: 40, played_samples: 40 }]);
     buffer.flush(0);
     assert.equal(buffer.epoch, 1);
 });
@@ -104,7 +104,7 @@ test('short final audio drains after bounded jitter wait, and physical overflow/
     const frame = { item_id: 'short', epoch: 0, rate: 1000, pcm: new Int16Array(5).fill(32767) };
     buffer.push(frame);
     for (let i = 0; i < 4; i++) buffer.render(new Float32Array(10));
-    assert.deepEqual(reports, [{ type: 'played', item_id: 'short', played_ms: 5 }]);
+    assert.deepEqual(reports, [{ type: 'played', item_id: 'short', played_ms: 5, played_samples: 5 }]);
     assert.throws(() => buffer.push({ ...frame, rate: 16000 }), /rate/);
     buffer.push({ ...frame, pcm: new Int16Array(1000 * MAX_BUFFER_SECONDS) });
     assert.throws(() => buffer.push(frame), /buffer is full/);
@@ -597,6 +597,25 @@ test('item binding, final captions, playback acknowledgements and stale epochs n
         assert.equal(f.nodes[0].messages.at(-1).item_id, 'three');
         assert.equal(f.captions[0].text, '<b>literal</b>');
         assert.equal(f.captions[0].call_id, 'c');  // captions carry their call for reconciliation
+    } finally { f.session.stop(); }
+});
+
+test('a page reports its exact rendered samples, and a last sample is news when floored milliseconds are not', async () => {
+    // A first whole 1,000 ms item at 24 -> 48 kHz is 47,999 samples: 999 ms, as is one sample short of it.
+    const reports = [];
+    const buffer = new PlaybackBuffer(48000, data => reports.push(data));
+    buffer.push({ item_id: 'said', epoch: 0, rate: 48000, pcm: new Int16Array(47999) });
+    for (let i = 0; i < 400; i++) buffer.render(new Float32Array(128));
+    assert.deepEqual(reports.at(-1), { type: 'played', item_id: 'said', played_ms: 999, played_samples: 47999 });
+    const f = fixture();
+    try {
+        await f.session.start(); f.sockets[0].connect();
+        const played = () => f.sockets[0].sent.filter(m => m.type === 'played');
+        f.session.onAudio({ type: 'played', item_id: 'said', played_ms: 999, played_samples: 47998 });
+        f.session.onAudio({ type: 'played', item_id: 'said', played_ms: 999, played_samples: 47999 });
+        f.session.onAudio({ type: 'played', item_id: 'said', played_ms: 999, played_samples: 47999 });
+        assert.deepEqual(played(), [{ type: 'played', item_id: 'said', played_ms: 999, played_samples: 47998 },
+            { type: 'played', item_id: 'said', played_ms: 999, played_samples: 47999 }]);
     } finally { f.session.stop(); }
 });
 

@@ -19,7 +19,7 @@ log = logging.getLogger(__name__)
 _ATTENTION_ACTIVITY_KEYS = frozenset({
     "activity_id", "chat_id", "project_id", "project_name", "client_message_id",
     "kind", "phase", "started_at", "task_attempt", "turn_phase", "executor", "carrier",
-    "task_name", "suggested_name", "title", "last_line", "last_line_at", "tool_calls",
+    "task_name", "suggested_name", "title", "run_title", "last_line", "last_line_at", "tool_calls",
     "detached", "place_origin", "status", "outcome_axes", "reason_code",
     "cancel_origin", "finalization_recovery", "terminal_origin",
     "delegated_runs_unreconciled", "root_phase_checkpoint",
@@ -40,6 +40,7 @@ def question_display_rooms(drive_root: Any, task_id: str, quizzes: Any, *, rooms
     A private Presence question's room is Main, its address; the Project its work lives in shows the
     same row (``room_membership.row_rooms``) and is named in ``also_project_ids`` when the room rule
     proves it. Unreadable authority leaves that Project unproven, never Main."""
+    from ouroboros.owner_quiz import proven_publication
     from ouroboros.projects_registry import RoomResolver, list_reserved_projects
     from ouroboros.presence_owner_contact import private_main_contact
 
@@ -81,15 +82,28 @@ def question_display_rooms(drive_root: Any, task_id: str, quizzes: Any, *, rooms
                 continue
             # Hidden authors have no display room until THIS quiz's recorded Main publication.
             if display == 0:
-                display = (1 if type(block.get("publication_chat_id")) is int
-                           and block["publication_chat_id"] == 1
-                           and block.get("publication_evidence") in {"pre_exposure", "history"} else None)
+                display = 1 if proven_publication(block) == 1 else None
             result[qid] = ({"state": "known", "chat_id": display, "project_id": project_ids.get(display, "")}
                            if type(display) is int else {"state": "unknown"})
         return result
     except Exception:
         log.debug("question display room unavailable for %s", task_id, exc_info=True)
         return unknown
+
+
+def addressed_question_rooms(drive_root: Any, task_id: str, quizzes: Any) -> dict:
+    """The task detail's ``question_rooms``: each known room also names its card's ``row_address``, the row a Reply
+    quotes (CLIENT_CONTRACT §5). This read, made by opening a copy or by the row menu's first gesture on one, is the
+    one that also seeks a current card published before cards were named (``published_question_addresses``)."""
+    from ouroboros.chat_references import published_question_addresses
+    from ouroboros.owner_quiz import proven_publication, quiz_needs_retention
+
+    rooms = question_display_rooms(drive_root, task_id, quizzes)
+    known = {qid: quizzes[qid] for qid, room in rooms.items() if room.get("state") == "known"}
+    found = published_question_addresses(drive_root, [(task_id, qid, proven_publication(b)) for qid, b in known.items()],
+                                         legacy={(task_id, qid) for qid, b in known.items() if quiz_needs_retention(b)})
+    return {qid: {**room, "row_address": found[(task_id, qid)]} if (task_id, qid) in found else room
+            for qid, room in rooms.items()}
 
 
 def _native_question(task_id: str, quiz_id: str, block: dict, owner_wait: Any) -> dict:
@@ -201,7 +215,7 @@ def main_decisions_snapshot(drive_root: Any, activities: list[dict], bindings: d
     """
     from ouroboros.contracts.chat_id_policy import WEB_UI_CHAT_ID
     from ouroboros.obligations import members
-    from ouroboros.owner_quiz import quiz_needs_retention
+    from ouroboros.owner_quiz import proven_publication, quiz_needs_retention
     from ouroboros.project_dialogue import project_question_pointer
     from ouroboros.projects_registry import RoomResolver, list_reserved_projects
 
@@ -242,6 +256,7 @@ def main_decisions_snapshot(drive_root: Any, activities: list[dict], bindings: d
         rooms = None
         log.debug("Main question rooms unavailable", exc_info=True)
     project_ids = {chat: row["id"] for chat, row in projects_by_chat.items()}
+    published_in = {}  # each current question's proven publication chat
     for task_id in candidates:
         try:
             result = sources[task_id]
@@ -255,12 +270,12 @@ def main_decisions_snapshot(drive_root: Any, activities: list[dict], bindings: d
             for quiz_id, block in quizzes.items():
                 if not quiz_needs_retention(block):
                     continue
-                published = block.get("publication_chat_id")
-                if (not isinstance(published, int) or isinstance(published, bool)
-                        or block.get("publication_evidence") not in {"pre_exposure", "history"}):
+                published = proven_publication(block)
+                if published is None:
                     questions_complete = False
                     gaps.append({"reason": "publication_address_unknown", "task_id": task_id, "quiz_id": quiz_id})
                     continue  # sending/migration binds an address BEFORE any exposure
+                published_in[(task_id, str(quiz_id))] = published
                 room = proof.get(quiz_id) or {}
                 if room.get("state") != "known":
                     raise ValueError("question room unavailable")
@@ -282,6 +297,15 @@ def main_decisions_snapshot(drive_root: Any, activities: list[dict], bindings: d
             questions_complete = False
             gaps.append({"reason": "question_source_unavailable", "task_id": task_id})
             log.debug("Main question source unavailable: %s", task_id, exc_info=True)
+    # Main's counter and a waiting work's ``required_question`` can show a Project question before any history page:
+    # each names its card's row as published, one lookup for both (chat_references.name_question_copies).
+    copies = [row for row in questions if row.get("system_type") == "project_question_pointer"]
+    copies += [row["required_question"] for row in activities if isinstance(row.get("required_question"), dict)]
+    if copies:
+        from ouroboros.chat_references import name_question_copies
+        name_question_copies(drive_root, [(row, published_in.get((str(row.get("task_id") or ""),
+                                                                   str(row.get("quiz_id") or "")))) for row in copies])
+
     def bound_chat(activity):
         nonlocal rooms
         if rooms is None:

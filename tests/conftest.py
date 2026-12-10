@@ -70,6 +70,11 @@ if os.environ.get("OUROBOROS_ALLOW_LIVE_DATA_TESTS") != "1":
     # beneath) each worker's own sibling root. Fence their common parent: the
     # launcher's root under safe_test, the invoking temp directory otherwise.
     _PYTEST_DEFAULTS["GIT_CEILING_DIRECTORIES"] = str(_PYTEST_ROOT.parent)
+    # A commit gate's process already reads that run's verified copy of the managed packages as its user site
+    # (ouroboros/preflight_packages.py): its children keep that one, whatever PYTHONPATH they set, and no other.
+    if _managed_base := _environment["active_managed_user_base"](sys.modules.get("site")):
+        _PYTEST_DEFAULTS["PYTHONUSERBASE"] = _managed_base
+        del _PYTEST_DEFAULTS["PYTHONNOUSERSITE"]
     os.environ.update(_PYTEST_DEFAULTS)
     # Run identities, never lane controls: launcher authority, the isolated review's run cap /
     # attach-only engine selection (no test reaches a host engine) and the host's chosen Git.
@@ -398,7 +403,7 @@ def _bind_pytest_runtime_roots() -> None:
 
     config.DATA_DIR = root
     config.SETTINGS_PATH = root / "settings.json"
-    state.init(root, state.TOTAL_BUDGET_LIMIT)
+    state.init(root)
     queue.init(root)
     # git_ops has no env fallback: keep every rescue/log writer on the disposable
     # data root without init(), which would also overwrite branch/remote authority.
@@ -892,12 +897,14 @@ def _launcher_no_real_network(request):
 def _isolate_restart_generation(monkeypatch):
     """Panic and parent observation belong to one process generation, not later tests;
     so do a returning stop's named queue, the launch/schedule process memory, the WAL checkpoint
-    looks' memory and a launcher's Quit."""
+    looks' memory, a launcher's Quit and the boot's one reading of its serving checkout (unread: not in place)."""
     from ouroboros import (
         delegate_recovery,
+        installation_stop,
         launcher_bootstrap,
         launcher_server_reaper,
         peer_ssh,
+        project_lease,
         server_control,
         store_checkpoint,
     )
@@ -905,12 +912,22 @@ def _isolate_restart_generation(monkeypatch):
 
     monkeypatch.setattr(server_control, "_restart_successors", [])
     monkeypatch.setattr(server_control, "_restart_stop_requested", False)
+    inputs = {}
+    monkeypatch.setattr(server_control, "_PANIC_INPUTS", inputs)  # a Panic input publication is one generation's
+    monkeypatch.setattr(server_control, "_PANIC_ROOTS", {})  # so are the data folders it resolved for it
+    monkeypatch.setattr(installation_stop, "_HELD", {})  # so is the input its boot restore held work by
     monkeypatch.setattr(peer_ssh, "_MODULE_PANIC_REQUESTED", False)
     monkeypatch.setattr(launcher_bootstrap, "source_handoff", launcher_bootstrap._SourceHandoff())
     if (launcher := sys.modules.get("launcher")) is not None:
         monkeypatch.setattr(launcher, "_quit", launcher_server_reaper.QuitEngineStop())
+        # A real _panic_exit latches its one-owner mark; with os._exit stubbed it would park a later test (#5015).
+        monkeypatch.setattr(launcher, "_panic_exiting", launcher_server_reaper.PanicExit())
+        monkeypatch.setattr(launcher, "_background", None)  # so is the Background a main() run published
     monkeypatch.setattr(delegate_recovery, "_restart_parent", None)
+    monkeypatch.setattr(project_lease, "_SERVING_BODY", [None])
     monkeypatch.setattr(queue, "RETURNS_NAMED", {})
+    monkeypatch.setattr(queue, "UNREAD_RECEIPTS", {})  # a host admission's unread receipts and withdrawals: this test's
+    monkeypatch.setattr(queue, "WITHDRAWING", {})
     monkeypatch.setattr(schedule_occurrence, "_DEFERRED", {})
     monkeypatch.setattr(worker_assignment, "_COMMITTED_UNSENT", {})
     monkeypatch.setattr(dispatch_choice, "_ADMITTED", {})
@@ -919,6 +936,15 @@ def _isolate_restart_generation(monkeypatch):
     monkeypatch.setattr(pool_admission, "_VM", {})  # the last macOS VM sample, the base of the next reading's rates
     monkeypatch.setattr(store_checkpoint, "_LOOKS", {"looks": 0, "max": {}})  # the WAL looks' window: this test's own
     monkeypatch.setattr(store_checkpoint, "_SEEN", {})  # the job row's baselines its looks read, per store path
+    shared = _PYTEST_DATA_DIR / "state" / "panic_stop.flag" if _PYTEST_DATA_DIR is not None else None
+    kept = shared is None or shared.exists()
+    yield
+    # An accepted Panic saves its input at once (#5015): one a stubbed stop's door saved at the
+    # worker-shared root stopped this test's generation, never a later test's.
+    for key, publication in list(inputs.items()):
+        if not kept and os.path.realpath(key) == os.path.realpath(_PYTEST_DATA_DIR):
+            publication.done.wait(5)
+            shared.unlink(missing_ok=True)
 
 
 @pytest.fixture(autouse=True)
@@ -965,6 +991,18 @@ def _reset_local_role_order_records_between_tests(monkeypatch):
     as above: a test that never imported it has nothing to reset."""
     if (order := sys.modules.get("ouroboros.local_role_order")) is not None:
         monkeypatch.setattr(order, "_records", {})
+
+
+@pytest.fixture(autouse=True)
+def _reset_local_request_pages_memory_between_tests(monkeypatch):
+    """A local server's paged candidates and the turns that sent their one notice (``local_request_pages``) belong
+    to the test whose sends recorded them: left behind, a turn id another test reuses (the helpers' ``x:round:1``)
+    takes no pages there. Read from ``sys.modules``, as above."""
+    from collections import deque
+
+    if (pages := sys.modules.get("ouroboros.local_request_pages")) is not None:
+        monkeypatch.setattr(pages, "_PAGED", deque(maxlen=64))
+        monkeypatch.setattr(pages, "_ONE_NOTICE_TURNS", deque(maxlen=64))
 
 
 @pytest.fixture(autouse=True)
@@ -1189,13 +1227,20 @@ def engine_left_at_the_shared_root(root: pathlib.Path | None) -> dict | None:
     or a port). A marker with no such row is a stale file: reported, no PID authority.
     After a confirmed stop (or with nothing live) the engine home is removed so the later
     tests of this worker see no provisioned daemon; an unconfirmed stop keeps everything
-    and is reported. Plain function so the contract is testable without pytest plumbing."""
+    and is reported. A record of the engine that served the root
+    (``claudexor_served_runtime``: a normal handshake writes it into an existing home) left
+    without a marker is reported and removed too: every later cold start would read it.
+    Plain function so the contract is testable without pytest plumbing."""
     if root is None:
         return None
     home = pathlib.Path(root) / "claudexor"
     marker_path = home / "ouroboros-owned.json"
     if not marker_path.exists():
-        return None
+        record = home / "ouroboros-served-engine.json"
+        if not record.exists():
+            return None
+        record.unlink()
+        return {"marker": {}, "stopped": [], "unconfirmed": [], "stale": True, "foreign": False, "record": True}
     try:
         marker = json.loads(marker_path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -1252,8 +1297,8 @@ def _no_engine_left_at_the_shared_root():
             "this test left an owned Claudexor engine home at the worker-shared pytest data root "
             f"({_PYTEST_DATA_DIR / 'claudexor'}): stopped pids {report['stopped']}, unconfirmed "
             f"{report['unconfirmed']}, stale marker only: {report['stale']}, foreign marker: "
-            f"{report['foreign']}; a release or terminal path must attach only (read_owned_gateway), "
-            "and a test that needs a real engine binds its own data root"
+            f"{report['foreign']}, served-engine record only: {report.get('record', False)}; a release or terminal "
+            "path must attach only (read_owned_gateway), and a test that needs a real engine binds its own data root"
         )
 
 
@@ -1570,19 +1615,20 @@ def _isolate_repo_writer_gate():
     the production contract that a restart clears it — but the pytest process
     never restarts, so the latch leaks into whatever test xdist schedules next
     (e.g. the emergency-cleanup shutdown test then sees ``preserve_pending``).
+    The readiness proof's marker-window hold names that latch's reason and goes with it.
     Snapshot → run → restore, same pattern as the service-registry isolation."""
     try:
-        from supervisor import workers
+        from supervisor import worker_chat_lane, workers
     except Exception:
         yield
         return
     with workers._repo_writer_gate_lock:
-        saved = workers._repo_writer_gate_reason
+        saved = workers._repo_writer_gate_reason, worker_chat_lane._PROOF_HOLD[0]
     try:
         yield
     finally:
         with workers._repo_writer_gate_lock:
-            workers._repo_writer_gate_reason = saved
+            workers._repo_writer_gate_reason, worker_chat_lane._PROOF_HOLD[0] = saved
 
 
 @pytest.hookimpl(hookwrapper=True)

@@ -5,6 +5,7 @@ not a second context-view store or cleanup loop. Unknown producers stay whole.
 """
 from __future__ import annotations
 
+import json
 import logging
 import math
 from dataclasses import dataclass, replace
@@ -181,7 +182,7 @@ def redrawn(plan: Any, mode: str, rows: Optional[list], request: int, excess: in
 
     def chars(view):
         told = (row["content"] for row in view.rows_of(rows or []) if START_BOUND_KEY in row)
-        return len(view.system_content_json) + sum(map(json_chars, (view.room_data, *told)))
+        return visible_json_chars(view.system_content_json) + sum(map(json_chars, (view.room_data, *told)))
 
     grown = math.ceil((chars(own.projection(mode)) - chars(plan.projection(mode))) / 4)
     return own, request + grown, excess + math.ceil(grown * density), deficit + math.ceil(grown * density)
@@ -256,7 +257,7 @@ def stable_roles(handbook: Iterable[Any]) -> Tuple[str, ...]:
 
 def _system_blocks(core: Any, governance: Tuple[Any, ...], story: str = "", room: str = "", mode: str = "",
                    addressed: Optional[Mapping[str, str]] = None, story_whole: bool = True,
-                   trace: Any = None) -> List[Dict[str, Any]]:
+                   trace: Any = None, pages: Optional[Mapping[str, Any]] = None) -> List[Dict[str, Any]]:
     # All stable items precede C; D exists only for a task's directly required handbook, in any mode, so every
     # other task spends no breakpoint on it. The mode picks the connections map's form in B. Never create an empty
     # cache boundary.
@@ -265,6 +266,8 @@ def _system_blocks(core: Any, governance: Tuple[Any, ...], story: str = "", room
     # that head's opening every work repeats (``COMMON_HEAD_KEY``). Installed skills and global marks stay out of it:
     # in a replay of saved starts skills changed too often to stand there, and marks are one section with the room's.
     # Every block keeps its role (``BLOCK_ROLE_KEY``), so a send that joins them can say which lies where.
+    # The head's declaration also carries where the room's closed pages of the record end (``pages``: the room rendered
+    # them, ``memory_view.render_room``), in the room's characters, which start right after the head and its blank line.
     from ouroboros.llm_messages import BLOCK_ROLE_KEY  # here, as its sibling keys are: no transport at import time
 
     addressed = addressed or {}
@@ -273,22 +276,28 @@ def _system_blocks(core: Any, governance: Tuple[Any, ...], story: str = "", room
     dynamic = render_sections(core.dynamic_sections, core.dynamic_text, addressed)
     connections = core.connections[mode == "nano"]
     shared = "\n\n".join(part for part in (semi, connections) if part)
-    stable = (common, *handbook, "\n\n".join(part for part in (shared, story) if part))
+    identity = any(part.section_id == "identity" for part in core.semi_stable_sections)
+    shared_origin = ("my story and identity" if identity and story else "my story and shared context" if story
+                     else "identity and shared context" if identity else "shared context")
+    stable = ((common, "core and body map"), *((text, "development book") for text in handbook),
+              ("\n\n".join(part for part in (shared, story) if part), shared_origin))
     head = render_sections(core.dynamic_head_sections, core.dynamic_head_text, addressed)
     blocks = [{"type": "text", "text": text, "cache_control": {"type": "ephemeral"}, BLOCK_ROLE_KEY: role}
-              for text, role in zip(stable, stable_roles(handbook)) if text.strip()]
+              for (text, _origin), role in zip(stable, stable_roles(handbook)) if text.strip()]
     if shared.strip() and story.strip():
         from ouroboros.llm_messages import SHARED_HEAD_KEY  # here, as its sibling key is: no transport at import time
 
         blocks[-1][SHARED_HEAD_KEY] = {"chars": len(shared) + 2, "story_whole": bool(story_whole)}
     changing = "\n\n".join(part for part in (head, room, dynamic) if part)
     if trace is not None:
-        trace((common, handbook, (semi, connections), story, head, room, dynamic, stable, changing))
+        # C holds only the parts this focus received (a declared input may have no room or other conversations).
+        trace((common, handbook, (semi, connections), story, head, room, dynamic, stable,
+               (changing, "changing system context")))
     tail = {"type": "text", "text": changing, BLOCK_ROLE_KEY: "C"}
     if head.strip() and len(changing) > len(head):
         from ouroboros.llm_messages import STABLE_HEAD_KEY
 
-        tail[STABLE_HEAD_KEY] = {"chars": len(head)}
+        tail[STABLE_HEAD_KEY] = {"chars": len(head), **({"pages": paged} if (paged := room_pages(room, pages)) else {})}
     # A work keeps the declaration it began with: one resumed from a view without it (a checkpoint of an earlier build)
     # stays without it, so its requests keep the order their entries were written in.
     at = next((i for i, part in enumerate(core.dynamic_head_sections) if part.section_id in GLOBAL_NAVIGATION), None)
@@ -299,6 +308,30 @@ def _system_blocks(core: Any, governance: Tuple[Any, ...], story: str = "", room
         if len(opening) < len(changing) and changing.startswith(opening):
             tail[COMMON_HEAD_KEY] = {"chars": len(opening)}
     return blocks + [tail]
+
+
+def room_pages(room: str, pages: Any) -> Optional[Dict[str, Any]]:
+    """``pages`` (``memory_view.render_room``'s) where they describe the beginning of ``room`` (a required handbook's
+    note may follow it): its length and digest match and it has a closed page; else None."""
+    import hashlib
+
+    chars = pages.get("room_chars") if isinstance(pages, Mapping) else None
+    if (not isinstance(chars, int) or isinstance(chars, bool) or not 0 < chars <= len(room) or not pages.get("ends")
+            or hashlib.sha256(room[:chars].encode("utf-8")).hexdigest() != pages.get("room_sha256")):
+        return None
+    return {key: pages[key] for key in ("room_chars", "room_sha256", "ends", "lane_end")}
+
+
+def visible_json_chars(system_json: str) -> int:
+    """A view's system JSON in characters without its head declaration's ``pages`` (``room_pages``): host facts no
+    send carries, priced as nothing (the declaration is written by ``json.dumps`` with sorted keys)."""
+    from ouroboros.llm_messages import STABLE_HEAD_KEY
+
+    try:
+        pages = (json.loads(system_json)[-1].get(STABLE_HEAD_KEY) or {}).get("pages")
+    except (TypeError, ValueError, IndexError, KeyError, AttributeError):
+        pages = None
+    return len(system_json) - (len(', "pages": ' + json.dumps(pages, ensure_ascii=False, sort_keys=True)) if pages else 0)
 
 
 def reheaded(block: Dict[str, Any], head: str, new_head: str) -> Dict[str, Any]:
@@ -357,7 +390,8 @@ def capture_system_projection(core, governance, story, room, mode, addressed, re
     from ouroboros.context_assembly_trace import observe_system_layout
 
     live = []
-    system = _system_blocks(core, governance, story, room, mode, addressed, whole, trace=live.append)
+    system = _system_blocks(core, governance, story, room, mode, addressed, whole, trace=live.append,
+                            pages=getattr(shown, "room_pages", None))
     report = observe_system_layout(core, governance, addressed, receipts, live, system, story_whole=whole, shown=shown)
     common, handbook, _, _, head, _, _, _, _ = live[0]
     if handbook and handbook[0].strip():

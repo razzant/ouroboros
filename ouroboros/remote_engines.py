@@ -956,7 +956,7 @@ class RemoteEngineGateway(FactMirror, ClaudexorGateway):
                               str(self.tunnel.get("principal") or ""), consent=getattr(self, "consent", ("", "")))
 
     def start_run(self, request: Dict[str, Any], *, idempotency_key: str = "",
-                  recovering: bool = False) -> Dict[str, Any]:
+                  recovering: bool = False, before_post=None) -> Dict[str, Any]:
         """Stage, then POST once. Retire this call's copy only on the same no-start proof callers consume."""
         from ouroboros import remote_deadline
         from ouroboros.remote_workspace import remove_unstarted_folder
@@ -972,6 +972,8 @@ class RemoteEngineGateway(FactMirror, ClaudexorGateway):
             staged = self._prepare_start(request, idempotency_key)
             if staged.get("access") == "full":
                 super().ensure_full_access(str((staged.get("scope") or {}).get("root") or ""))
+            if before_post is not None:
+                before_post()  # staging can outlive the replay's first authority check
             self._record_phase(idempotency_key, "posting", **({"expected_phase": "staging"} if indexed else {}))
             staged["deadline"] = remote_deadline.note_posting(self, idempotency_key)
             entering_post = True  # ``_``-prefixed facts belong to the host, never the engine
@@ -1074,10 +1076,12 @@ class RemoteEngineGateway(FactMirror, ClaudexorGateway):
         return super().decide_run(run_id, request, idempotency_key=idempotency_key)
 
     def _prepare_start(self, request: Dict[str, Any], idempotency_key: str) -> Dict[str, Any]:
-        """The request this engine can run (``remote_workspace.staged_request``), with ``taskGroupId`` when the
-        start is one-shot: the engine's task-group launch metadata refuses a thread turn, a delegated run and a
-        ``kind``ed start, so those never carry one."""
+        """The request this engine can run (``remote_workspace.staged_request``; an evidence-only folder copy's,
+        ``remote_directory.directory_request``), with ``taskGroupId`` when the start is one-shot: the engine's
+        task-group launch metadata refuses a thread turn, a delegated run and a ``kind``ed start, so those never
+        carry one."""
         from ouroboros.delegate_continuation import unreturned_predecessor
+        from ouroboros.remote_directory import directory_request
         from ouroboros.remote_stops import TASK_GROUPS_ROUTE, task_group_id
         from ouroboros.remote_workspace import staged_request
 
@@ -1085,13 +1089,17 @@ class RemoteEngineGateway(FactMirror, ClaudexorGateway):
             self.create_thread()  # refuses by name
         execution = request.get("execution") if isinstance(request.get("execution"), dict) else {}
         workspace = str((self.engine_ref or {}).get("workspace") or "")
-        if execution.get("workspaceKind") == "directory" and (not workspace or execution.get("isolation") != "live"):
+        folder = execution.get("workspaceKind") == "directory"
+        # An evidence-only folder copy (``_evidence_copy``) has no Apply: its files come home as results (``capture``).
+        evidence = folder and not workspace and request.get("_evidence_copy") is True and execution.get(
+            "isolation") == "envelope"
+        if folder and not evidence and (not workspace or execution.get("isolation") != "live"):
             # The engine's own folder workspace applies, discards or edits directly on ITS host: a staged copy's
             # result would never come back here, and in a declared workspace only direct work is what was chosen.
-            raise _unavailable("remote_directory_unsupported", "A folder run (not a Git project) cannot run on a "
-                               "remote engine from a copy: its edits and its Apply would stay in the copy on that "
-                               "host and never reach this computer. Choose a Git project, or one of the engine's "
-                               "declared remote workspaces to work there directly; nothing was sent.")
+            raise _unavailable("remote_directory_unsupported", "Only a No-folder room's investigation runs on a remote "
+                               "engine from a copy. This folder run (not a Git project) would leave its work, "
+                               "a writer's Apply included, in the copy on that host. Choose a Git project or, for a "
+                               "writer, one of the engine's declared remote workspaces; nothing was sent.")
         if unreturned := unreturned_predecessor(getattr(self, "custody_root", None), request):
             raise _unavailable("continuation_remote_result_unread", unreturned)
         one_shot = not any(key in request for key in ("threadId", "delegatedFromRunId", "kind", "_thread_id"))
@@ -1102,7 +1110,8 @@ class RemoteEngineGateway(FactMirror, ClaudexorGateway):
                                 "A thread turn or delegated start cannot carry the task group a lost answer is "
                                 "looked for by") + ", so a run in a remote workspace could not be stopped by "
                                "Emergency Stop if its answer were lost; nothing was started.")
-        staged = staged_request(self, request, idempotency_key=str(idempotency_key or ""))
+        stage = directory_request if evidence else staged_request  # a folder copy is staged as plain files
+        staged = stage(self, request, idempotency_key=str(idempotency_key or ""))
         if grouped:  # saved before the POST: an answer lost to Emergency Stop is looked for on this store, never re-sent
             staged["taskGroupId"] = task_group_id(str(idempotency_key))
         return staged

@@ -16,6 +16,7 @@ from types import SimpleNamespace
 import pytest
 
 from tests import _contributor_packet_shared as shared
+from tests._shared import suite_python
 
 REPO = Path(__file__).resolve().parents[1]
 _PREFLIGHT_ANSWER = json.dumps([{"item": "code_quality", "verdict": "PASS", "severity": "advisory",
@@ -222,6 +223,46 @@ def test_operator_lane_is_the_commit_gate_dry_run_in_an_isolated_checkout(tmp_pa
     drift = (output / "reviewed-tree-drift.diff").read_text(encoding="utf-8")
     assert "+++ b/.gitignore" in drift and "+staged edit" in drift
     assert not (repo / ".gitignore").exists()
+
+
+def test_operator_lane_freezes_the_authors_frames_before_its_checkout_and_every_seat_gets_them(tmp_path, monkeypatch):
+    """``--frames-manifest`` resolves against the caller's folder before the isolated checkout is entered; the images
+    are frozen once into the review drive, each seat's request carries the exhibit and its brief names the frames (the
+    session's as project copies, in a checkout that ignores nothing of ours), and the settled custody leaves no
+    project copy behind. Without it, no seat's request carries frames."""
+    import hashlib
+
+    import ouroboros.review_substrate as substrate
+    import scripts.run_external_review as module
+    from ouroboros.artifacts import read_actor_source_bytes
+    from ouroboros.review_frames import FRAMES_KEY
+    from tests.test_commit_review_task_evidence import _frames_manifest, _png
+
+    _operator_fixture(tmp_path, monkeypatch)
+    golden, requests = substrate.run_review_request, []
+    monkeypatch.setattr(substrate, "run_review_request", lambda request, **kw: requests.append(request) or golden(request, **kw))
+    exit_code, _output = _run_operator_lane(module, monkeypatch, tmp_path)
+    assert exit_code == 0 and requests and not any(FRAMES_KEY in request.evidence for request in requests)
+    requests.clear()
+    raw = _png("red")
+    _frames_manifest(tmp_path / "shots", {"after.png": raw})
+    monkeypatch.chdir(tmp_path)
+    exit_code, output = _run_operator_lane(module, monkeypatch, tmp_path, "--frames-manifest=shots/frames.json")
+    assert exit_code == 0, (output / "outcome.json").read_text(encoding="utf-8")
+    frames = requests[0].evidence[FRAMES_KEY]
+    frame = frames["frames"][0]
+    assert frame["sha256"] == hashlib.sha256(raw).hexdigest() and Path(frames["data_root"]) == tmp_path / "drive"
+    assert read_actor_source_bytes(frames["data_root"], frames["task_id"], frame["ref"]) == raw
+    assert all(request.evidence[FRAMES_KEY]["manifest_sha256"] == frames["manifest_sha256"] for request in requests)
+    for request in requests:
+        given = request.session_task or json.dumps(request.messages, ensure_ascii=False)
+        assert frame["sha256"] in given and "no WebKit engine on this install" in given
+    copy = f"project file .review-drive/{frames['task_id']}/frames/{frame['sha256']}.png"
+    assert any(copy in (request.session_task or "") for request in requests), "the session seat reads its project copy"
+    # The review's own checkout keeps no copy or holder mark; the snapshot a seat's retained view took at its
+    # freeze (``state/review_checkouts/views``) goes with the views' own pruning.
+    views = tmp_path / "drive" / "state" / "review_checkouts" / "views"
+    assert not [mark for mark in (tmp_path / "drive").rglob("*.holders") if views not in mark.parents]
 
 
 def test_operator_lane_runs_the_named_preflight_through_review_change(tmp_path, monkeypatch, capsys):
@@ -456,6 +497,7 @@ def _fresh_operator_lane(root: str) -> None:
         readme.write_text(staged, encoding="utf-8")  # only the index differs from the tested candidate
         facts["index"] = _review_tests_facts(ctx, True)
         shared.git(repo, "add", "README.md")
+        (tmp / "other-browsers").mkdir()  # the gate keeps a host browser folder only when it exists (#5160)
         monkeypatch.setenv("PLAYWRIGHT_BROWSERS_PATH", str(tmp / "other-browsers"))
         facts["other_browsers_path"] = _review_tests_facts(ctx, True)
         if browsers_path is None:  # the stub armed nothing; the parent reports that fact first
@@ -490,13 +532,14 @@ def test_a_fresh_operator_lane_binds_its_test_proof_after_the_tool_catalog(tmp_p
     env["PYTHONPATH"] = os.pathsep.join([str(site), str(REPO)])
     owner_path = str(tmp_path / "owner-browsers")
     if browsers_path == "explicit":
+        os.mkdir(owner_path)  # an owner folder that exists, which the gate keeps as given
         env["PLAYWRIGHT_BROWSERS_PATH"] = owner_path
     child = ("import sys\nfrom tests.test_external_review_operator_lane import _fresh_operator_lane\n"
              "_fresh_operator_lane(sys.argv[1])\n")
     container = ProcessContainer(lifeline=True, overload=True)
     proc = None
     try:
-        proc = container.spawn([sys.executable, "-c", child, str(tmp_path / "lane")], cwd=REPO, env=env,
+        proc = container.spawn([suite_python(), "-c", child, str(tmp_path / "lane")], cwd=REPO, env=env,
                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         output, _ = proc.communicate(timeout=240)
     finally:

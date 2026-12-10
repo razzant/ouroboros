@@ -2,6 +2,7 @@
 import json
 import queue
 import time
+from contextlib import contextmanager
 from types import SimpleNamespace
 
 import pytest
@@ -516,3 +517,111 @@ def test_initial_missing_caption_route_is_not_a_timeout_repeat(wire_env, sleeps,
     projected = json.dumps(llm.sent[0]["messages"])
     assert "no caption route is available" in projected and "timeout repeat" not in projected
     assert TIMEOUT_REPEAT_KEY not in usage
+
+
+# ---------------------------------------------------------------- a repeat granted over my Max ask resends only itself
+
+
+def max_call(llm, root, usage, messages, model=MODEL, rendered="max"):
+    """A configured API child's round request with its own physical context (rendered in Max unless told), as sent."""
+    from ouroboros.physical_attempt_context import PhysicalAttemptContext
+
+    return call_llm_with_retry(llm, messages, model, None, "low", 3, root / "logs", CHILD, 1, None, usage, "task",
+                               configured_api_child=True, physical_context=PhysicalAttemptContext(
+                                   f"owner_{rendered}", rendered, "cold_estimate", "", "", None, None, False, False))
+
+
+@contextmanager
+def my_max_ask(usage):
+    """``loop_routes._FirstContactHint.heard`` where its seam admitted the candidate for my Max ask (``max_heard``):
+    each dispatch is named in this call's Max-ask attempts, which a timeout repeat granted over it reads."""
+    from ouroboros.loop_llm_call import MAX_ASK_ATTEMPTS_KEY
+    from ouroboros.physical_attempt_context import OBSERVED, observe_dispatch
+
+    def heard(capture):
+        if capture.state in OBSERVED:
+            usage.setdefault(MAX_ASK_ATTEMPTS_KEY, {})[capture.attempt_id] = capture.candidate_raw_sha256
+
+    with observe_dispatch(heard):
+        yield
+
+
+def test_a_repeat_over_my_max_ask_resends_its_exact_request_in_its_own_call(wire_env, sleeps, monkeypatch):
+    """The call that timed out repeats, in its own invocation, the very candidate my Max ask sent, rendered in Max and
+    bound for the recipient it went to: the send seam lets that identical request go."""
+    from copy import deepcopy
+
+    usage, saved = {}, []
+    monkeypatch.setattr(wc, "save_model_call", lambda *_a, **_k: saved.append(deepcopy(usage.get(TIMEOUT_REPEAT_KEY))))
+    llm = WireLLM(timeout_wire(gen="max-first"), ok_wire("Recovered in Max."))
+    with my_max_ask(usage):
+        msg, _cost = max_call(llm, wire_env, usage, [{"role": "user", "content": "research"}])
+    assert len(llm.sent) == 2 and msg["content"] == "Recovered in Max." and TIMEOUT_REPEAT_KEY not in usage
+    assert next(row for row in saved if row and row["state"] == "granted")["max_ask"]  # granted over my Max ask
+    assert {k: v for k, v in llm.sent[0].items() if k != "timeout"} == {k: v for k, v in llm.sent[1].items() if k != "timeout"}
+
+
+@pytest.mark.parametrize("change", ["unchanged", "resume_disclosure", "rendered_low", "other_model", "rotated_key"])
+def test_a_max_repeat_after_an_ordinary_pause_goes_only_unchanged_to_its_recipient(wire_env, monkeypatch, change):
+    """The owner's Pause arrives while the repeat granted over my Max ask waits its backoff. Its ordinary continuation
+    serializes the loop's state and restores it (``owner_wait``): the grant stands as granted, never marked recovered,
+    and the next call prepares its request anew. That paid repeat goes only as the candidate my Max ask sent, rendered
+    in Max and bound for the recipient it went to. The Resume's own disclosure in its input, a Low rendering of the same
+    bytes, another model or a rotated credential is refused before any send, and the parent gets the timeout."""
+    from ouroboros import owner_wait, physical_attempt_context
+    from ouroboros.budget_pause import _resume_disclosure
+    from ouroboros.loop_forced_finalization import _timeout_repeat_notice
+    from ouroboros.loop_llm_call import provider_no_call_source
+    from ouroboros.model_wait import ModelWaitInterrupted
+    from ouroboros.owner_pause import RAIL_OWNER_PAUSE, REASON_OWNER
+    from ouroboros.tools.registry import ToolRegistry
+
+    admitted, seam = [], physical_attempt_context.check_wire_admission
+
+    def seen(request, candidate, reservation):  # each final wire copy the send seam admits or refuses
+        admitted.append((request.candidate_raw_sha256, request.physical_context.rendered_mode))
+        return seam(request, candidate, reservation)
+
+    monkeypatch.setattr(physical_attempt_context, "check_wire_admission", seen)
+    paused, resumed = (ToolRegistry(repo_dir=wire_env, drive_root=wire_env) for _ in range(2))
+    messages, usage = [{"role": "user", "content": "research"}], {}
+    paused._ctx._accumulated_usage, paused._ctx._execution_trace = usage, {}
+    llm = WireLLM(timeout_wire(gen="max-first"), ok_wire("Recovered in Max."))
+
+    def pause(*_args, **_kwargs):  # the Pause reaches the granted repeat in its backoff, before any second send
+        raise ModelWaitInterrupted("owner_pause")
+
+    with monkeypatch.context() as backoff, my_max_ask(usage):
+        backoff.setattr("ouroboros.loop_llm_call._sleep_within_deadline", pause)
+        with pytest.raises(ModelWaitInterrupted):
+            max_call(llm, wire_env, usage, messages)
+    assert len(llm.sent) == 1 and usage[TIMEOUT_REPEAT_KEY]["state"] == "granted"
+    state = json.loads(json.dumps(owner_wait.continuation_state(paused._ctx, messages, {}, usage, 1, [], set())))
+    resumed_messages, resumed_usage = [], {}
+    resumed._ctx._accumulated_usage, resumed._ctx._execution_trace = resumed_usage, {}
+    owner_wait.restore_continuation_state(resumed, state, resumed_messages, {}, resumed_usage, set())
+    grant = resumed_usage[TIMEOUT_REPEAT_KEY]
+    assert grant["state"] == "granted" and grant["max_ask"] == admitted[0][0] and "recovered" not in grant
+    if change == "resume_disclosure":  # the Resume tells the model of its Pause, as ``resume_paused_loop`` restores it
+        resumed._ctx._budget_paused_sec = 42.0  # the paused interval it folds before that disclosure
+        _resume_disclosure(resumed._ctx, {"reason": REASON_OWNER, "rail": RAIL_OWNER_PAUSE}, state,
+                           {"by": {"actor": "owner"}}, {"refreshed": False, "reason": "hard_rail"}, resumed_messages)
+        assert "This task continued from its Pause" in resumed_messages[-1]["content"]
+    if change == "rotated_key":  # the resolver now returns the same endpoint and model under another credential
+        llm._api_key_override = "rotated-key"
+    result = max_call(llm, wire_env, resumed_usage, resumed_messages, model="vendor/fixture-other"
+                      if change == "other_model" else MODEL, rendered="low" if change == "rendered_low" else "max")
+    if change == "unchanged":  # the identical request, rendered in Max, to the same recipient: its one paid repeat goes
+        assert len(llm.sent) == 2 and result[0]["content"] == "Recovered in Max."
+        assert admitted[-1] == admitted[0] and TIMEOUT_REPEAT_KEY not in resumed_usage
+        return
+    assert len(llm.sent) == 1 and result == (None, None)  # refused at the seam: no second send
+    assert (admitted[-1][0] == admitted[0][0]) is (change in ("rendered_low", "rotated_key"))  # the same bytes there
+    record = resumed_usage[TIMEOUT_REPEAT_KEY]
+    assert record["state"] == "spent" and record["repeat"]["failure_code"] == "timeout_repeat_changed"
+    assert record["repeat"].get("attempt_custody_state") not in ("dispatched", "unresolved", "settled")
+    assert provider_no_call_source(resumed_usage, False) == ("timeout_repeat_spent_no_resend", True)
+    words = {"rendered_low": "it was no longer prepared in Max",
+             "rotated_key": "it was not bound for the recipient that timed out"}.get(
+        change, "its prepared request was no longer the one that timed out")
+    assert f"was not sent ({words})" in _timeout_repeat_notice(resumed_usage, CHILD)

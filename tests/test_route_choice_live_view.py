@@ -403,7 +403,7 @@ def test_an_openai_plan_cannot_price_an_openrouter_route():
 
 
 @contextlib.contextmanager
-def _live_openai_round(monkeypatch, before, failure=None):
+def _live_openai_round(monkeypatch, before, failure=None, *, memory=None):
     """A named OpenAI route (``openai@work``) priced by a real fit and sent by the SDK into a ``MockTransport`` peer.
 
     Yields the round's parts with ``save`` (the owner's Settings save: the connection's API and key, or the
@@ -441,7 +441,8 @@ def _live_openai_round(monkeypatch, before, failure=None):
     def evidence(_root, route, *, task, **_options):
         if live.edited and failure == "metadata":
             raise RuntimeError("synthetic metadata read unavailable")
-        return capability_evidence.CapabilityEvidence(500_000, "confirmed", "metadata", "fixture-window")
+        return capability_evidence.CapabilityEvidence(180_000 if memory == "tight" else 500_000,
+                                                       "confirmed", "metadata", "fixture-window")
 
     def measure(plan, *args, **kwargs):
         measured.append(plan.route_api_surface)
@@ -508,10 +509,23 @@ def _live_openai_round(monkeypatch, before, failure=None):
     with config.task_settings_scope(slot_snapshot), usage_accounting.usage_scope(
             usage_accounting.UsageScope(drive_root=root, task_id=task_id, root_task_id=task_id)):
         core = context_fit.ContextCore("SYSTEM", "BIBLE", "", "", "Identity", "Facts", '"Task."')
-        live.old = old = context_fit.build_context_fit_plan(None, core, {"model": model, "use_local_model": False},
+        if memory:
+            from tests._context_fit_fixtures import _built_with_map_parts
+
+            core, _ = _built_with_map_parts(root / "max-source", monkeypatch,
+                headings=230 if memory == "tight" else 8,
+                body="Its facts in detail. " * (165 if memory == "tight" else 20), ratio=1.0)
+        old = context_fit.build_context_fit_plan(None, core, {"model": model, "use_local_model": False},
             preferred_mode="max", tool_schemas=schemas, reasoning_effort=effort,
             route_resolver=context._context_fit_route)
+        if memory == "roomy":
+            from dataclasses import replace
+
+            old = replace(old, initial_mode="low")  # an already-folded Low, now with room for the optional Max
         assert old.route_api_surface == before
+        if memory:
+            assert old.initial_mode == "low" and old.core.memory_view_json
+        live.old = old
         owner.context_fit_plan, owner.active_context_mode = old, old.initial_mode
         live.messages = old.messages_for(old.initial_mode)
         yield live
@@ -663,3 +677,111 @@ def test_the_task_finishes_after_two_openai_api_saves_before_its_next_post(monke
         user_texts = [row["content"] for row in rows if row.get("role") == "user"]
         assert any(followup in text for content in user_texts for text in (
             [content] if isinstance(content, str) else [p["text"] for p in content if p.get("type") in {"text", "input_text"}]))
+
+
+def _ask_after_openai_low(live):
+    """Keep a real accepted Low's recipient. Seed the actor's already-made choice, not its next view or admission."""
+    from ouroboros import loop
+    from ouroboros.loop_model_call import _RoundModelCallContext, _call_round_model
+    from ouroboros.tools.compact_context import bound_for
+
+    prior = _RoundModelCallContext(messages=live.messages, context_fit_plan=live.old, active_context_mode="low",
+                                   **live.common)
+    result, _, _ = _call_round_model(prior)
+    assert result["content"] == "Done." and len(live.sent) == 1
+    capture = loop.last_physical_attempt_capture()
+    assert capture.physical_context.rendered_mode == "low"
+    recipient = bound_for(capture)
+    assert recipient[:2] == ["openai", live.model] and len(recipient) == 4 and recipient[3]
+    live.owner.context_fit_plan, live.owner.active_context_mode = prior.context_fit_plan, "low"
+    live.owner._max_wish = {"sent": recipient}
+    live.sent.clear()
+    live.measured.clear()
+    return prior.context_fit_plan, recipient
+
+
+@pytest.mark.parametrize("rail,memory", [("ordinary", "roomy"), ("final", "roomy"), ("final", "tight")])
+def test_late_openai_api_save_refits_the_send_deciding_a_max_ask(monkeypatch, rail, memory):
+    """The save lands after measurement; both an attempted Max and its declined Low must use the actual API.
+
+    The settings change both the API and the test credential. The next POST must use the new API and its
+    measurement. The old recipient cannot authorize Max for this new key, even where there is room.
+    """
+    from ouroboros import loop, loop_forced_finalization as forced
+    from ouroboros.loop_model_call import _RoundModelCallContext, _call_round_model
+    from ouroboros.loop_round_limits import _RoundLimitContext
+    from ouroboros.loop_routes import final_request
+    from ouroboros.tools.compact_context import bound_for
+
+    with _live_openai_round(monkeypatch, "chat_completions", memory=memory) as live:
+        low, recipient = _ask_after_openai_low(live)
+        text = "The folded material stands. Continue the decision."
+        live.messages.append({"role": "user", "content": text})
+        common = {**live.common, "round_idx": 3}
+        opened = []
+
+        def moved():
+            assert live.measured[-1] == "chat_completions" and not live.sent
+            opened.append(len(live.measured))
+            live.save("responses", key="fixture-new-recipient")
+
+        live.before_send = [moved]
+        if rail == "ordinary":
+            call = _RoundModelCallContext(messages=live.messages, context_fit_plan=low, active_context_mode="low",
+                                          **common)
+            response, _, mode = _call_round_model(call)
+            assert response["content"] == "Done." and mode == "low"
+        else:
+            call = _RoundLimitContext(messages=live.messages, max_rounds=2, **common)
+            live.messages.append({"role": "user", "content": "[ROUND_LIMIT] Give the final answer."})
+            with final_request("round_limit"):
+                assert forced._call_forced_model_once(call) == "Done."
+        [(path, authorization, body, shapes)] = live.sent
+        assert path == "/v1/responses" and authorization == "Bearer fixture-new-recipient"
+        assert "input" in body and "messages" not in body and body.get("tools")
+        assert len(shapes) > opened[0] and shapes[-1] == "responses"
+        wire = json.dumps(body, ensure_ascii=False)
+        assert text in wire and ("[ROUND_LIMIT]" in wire) == (rail == "final")
+        capture = loop.last_physical_attempt_capture()
+        named = bound_for(capture)
+        assert named[:2] == recipient[:2] and named[3] and named[3] != recipient[3]
+        assert capture.physical_context.rendered_mode == "low" and live.owner._max_wish is None
+        assert "It stays Low, temporarily, for the window." in wire
+        assert live.owner.context_fit_plan.route_api_surface == "responses"
+
+
+def test_refused_openai_max_restores_low_without_spending_the_timeout_repeat(monkeypatch):
+    """A repeat was already available for the original input. The prepared Max's actual target rejects it before
+    POST. Restore the Low and its rows instead of offering any different body under that same allowance."""
+    from ouroboros.context_view_facts import FRESH_FACTS_KEY
+    from ouroboros.loop_llm_call import TIMEOUT_REPEAT_KEY
+    from ouroboros.loop_model_call import _RoundModelCallContext, _call_round_model
+
+    with _live_openai_round(monkeypatch, "responses", memory="roomy") as live:
+        low, _ = _ask_after_openai_low(live)
+        latest = {"role": "user", "content": "Preserve this input beside my folded work."}
+        live.messages.append(latest)
+        prior_facts = [row["content"] for row in live.messages
+                       if str(row.get("content", "")).startswith("[CONTEXT_FACTS]")]
+        round_id = f"{live.common['accumulated_usage']['execution_id']}:round:3"
+        replay = {"round_id": round_id, "first": {"failure_code": "provider_transient"},
+                  "state": "granted", "budget_spent": False}
+
+        def moved():
+            assert call.unsent_max is not None and call.active_context_mode == "max"
+            live.save("responses", key="fixture-rotated")
+            call.accumulated_usage[TIMEOUT_REPEAT_KEY] = dict(replay)
+
+        live.before_send = [moved]
+        call = _RoundModelCallContext(messages=live.messages, context_fit_plan=low, active_context_mode="low",
+                                      **{**live.common, "round_idx": 3})
+        result, _, mode = _call_round_model(call)
+        assert result is None and mode == call.active_context_mode == "low" and call.unsent_max is None
+        assert not live.sent and not live.before_send
+        assert call.accumulated_usage[TIMEOUT_REPEAT_KEY] == replay  # no dispatch claim was taken
+        assert live.owner._max_wish is None and call.context_fit_plan is low
+        assert call.accumulated_usage.get("_context_fit_mode") == "low" and FRESH_FACTS_KEY not in call.accumulated_usage
+        assert latest in live.messages
+        assert [row["content"] for row in live.messages
+                if str(row.get("content", "")).startswith("[CONTEXT_FACTS]")] == prior_facts
+        assert "did not go on this attempt: it was not bound for the connection" in json.dumps(live.messages)

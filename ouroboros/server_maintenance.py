@@ -1,5 +1,5 @@
-"""Generation startup and periodic upkeep: custody, delegated runs, cancel intents, owed deliveries,
-orphaned results, held Continues, post-task synthesis and the subscription census. History-sized work runs
+"""Generation startup and upkeep: custody, delegated runs, cancel intents, owed deliveries, orphaned results,
+held Continues, owed checkpoint reads, post-task synthesis and subscription census. History-sized work runs
 off-loop; delegated-snapshot GC fails closed on an unreadable log."""
 
 from __future__ import annotations
@@ -48,6 +48,7 @@ _SYNTHESIS_SWEEP_LOCK = threading.Lock()
 _WAL_CHECKPOINT_LOOK_LOCK = threading.Lock()  # the checkpoint lane's look (``store_checkpoint``)
 _OWNER_PAUSE_SWEEP_LOCK = threading.Lock()
 _CONTINUATION_SWEEP_LOCK = threading.Lock()
+_ARCHIVE_RECOVERY_SWEEP_LOCK = threading.Lock()  # one pass across generations (``queue_snapshot.settle_archive_recovery``)
 _COLD_CUSTODY_SWEEP_LOCK = threading.Lock()
 _LAST_COLD_CUSTODY_SWEEP = [0.0]
 _CUSTODY_SWEEP_LOCK = threading.Lock()
@@ -206,6 +207,10 @@ def _run_terminal_duty(drive_root: pathlib.Path, step: str, latch: Any,
             released = recheck_held_continuations(stop_requested=lambda: _stop_requested(stop_event))
             if released:
                 log.info("Held Continue re-check released: %s", released)
+        elif step == "archive_recovery":
+            from supervisor import queue
+            from supervisor.queue_snapshot import settle_archive_recovery
+            settle_archive_recovery(queue, stop_requested=lambda: _stop_requested(stop_event))
         elif step == "post_task_synthesis_recovery":
             from ouroboros.agent_task_pipeline import recover_pending_root_post_task_synthesis
             from ouroboros.config import REPO_DIR
@@ -330,7 +335,8 @@ def _periodic_supervisor_maintenance(
     A tick starts the schedule duty when a pass is due (``schedule_time.pass_due``)
     and its previous pass ended; the 20 s cadence independently starts cancel, delivery,
     question, notice, usage and synthesis duties and the WAL checkpoint lane's look, plus the
-    held-Continue re-check while a pending Continue waits under its writer hold, and owes the
+    held-Continue re-check while a pending Continue waits under its writer hold and the archive
+    recovery while a queued row's archive read is owed, and owes the
     owner-Pause look (started by the tick that finds it owed, or that a member transition marked); every 600 s
     the custody block (reaping, delegated runs, the engine's route-health facts, then the working copies'
     retirers); every 300 s the reconcile
@@ -364,6 +370,9 @@ def _periodic_supervisor_maintenance(
         # A writer hold installs no root fence: the held row itself is the cheap
         # scheduling hint, and the off-loop pass re-reads the queue under its lock.
         held = (host_duty("held_continuation_recheck"),) if held_continuation_predecessors(queue.PENDING) else ()
+        from supervisor.queue_snapshot import archive_recovery_owed
+        # Rolling-checkpoint reads PENDING still owes (a returned successor's exact digest, a settling pause): this cadence.
+        owed = (host_duty("archive_recovery"),) if archive_recovery_owed(queue) else ()
         # A remote run's end has no transition: its tree is due on this cadence, not on every tick. A pass
         # still running is this cadence's look (never back to back): its stall is journaled like any duty's.
         from supervisor.owner_pause_control import request_settlement_look
@@ -372,7 +381,7 @@ def _periodic_supervisor_maintenance(
             _duty_busy(_OWNER_PAUSE_SWEEP_LOCK, BODY_MAINTENANCE_INTERVAL_SEC)
         else:
             request_settlement_look()
-        for duty in (*TWENTY_SECOND_DUTIES, *held):  # the one 20 s group of HOST_DUTIES, dispatched together
+        for duty in (*TWENTY_SECOND_DUTIES, *held, *owed):  # the one 20 s group of HOST_DUTIES, dispatched together
             if duty.latch.acquire(blocking=False):
                 _start_maintenance_thread(duty.latch, duty.name, duty.run,
                                           (pathlib.Path(DATA_DIR), duty.name, duty.latch, stop_event))
@@ -471,48 +480,47 @@ def _run_periodic_custody_sweep(stop_event: Any = None, latch: Any = None) -> No
                                  name="owned-daemon-latch-retry", daemon=True).start()
         except Exception:
             log.debug("Owned daemon latch release failed", exc_info=True)
-        # One guard for the steps (a failure still ends the pass), but the row names WHICH died:
-        # unnamed at DEBUG, weeks of silent non-reaping looked healthy.
-        step = "reap_orphaned_processes"
-        try:
+        # Each step under its own guard and named in its own row (unnamed at DEBUG, weeks of silent
+        # non-reaping looked healthy): one that keeps raising never skips the others, and the delegated
+        # reconcile below is its generation's only one (a boot runs none: ``_startup_custody_sweep``).
+        def _reap() -> None:
             from ouroboros.claudexor_daemon import CUSTODY_PURPOSE
             from ouroboros.process_custody import reap_orphaned_processes
-            from ouroboros.process_scope import settle_task_scopes
 
-            if _stop_requested(stop_event):
-                return
             reap_orphaned_processes(
                 DATA_DIR, running_task_ids=_live_task_ids,
                 live_owner_skills=_installed_skill_names(),
                 retained_purposes={CUSTODY_PURPOSE},
             )
-            step = "settle_task_scopes"  # ended tasks' leftovers, on positive terminal evidence only (abrupt death)
-            if _stop_requested(stop_event):
-                return
+
+        def _settle_scopes() -> None:  # ended tasks' leftovers, on positive terminal evidence only (abrupt death)
+            from ouroboros.process_scope import settle_task_scopes
+
             settle_task_scopes(DATA_DIR, _live_task_ids)
-            # A delegated Claudexor run is an orphan under exactly the same predicate: its owning task is
-            # no longer running. It has no pid, so the process reaper cannot see it, yet it still spends.
-            step = "reconcile_delegated_runs"
-            if _stop_requested(stop_event):
-                return
-            _reconcile_delegated_runs(_live_task_ids, stop_event=stop_event)
-            step = "cursor_refresh_settled_terminals"
-            if _stop_requested(stop_event):
-                return
-            _cursor_refresh_settled_terminals(_live_task_ids)
-            # The engine's per-route failure shares, after the runs above settled: attach-only, one row
-            # when they changed, so the Runtime vitals and deep self-review read them without a UI poll.
-            step = "refresh_route_health"
-            if _stop_requested(stop_event):
-                return
+
+        def _route_health() -> None:
             from ouroboros.claudexor_exit_facts import refresh_route_health
 
             refresh_route_health()
-            for name in ("reap_orphaned_processes", "settle_task_scopes", "reconcile_delegated_runs",
-                         "cursor_refresh_settled_terminals", "refresh_route_health"):
-                _step_recovered(name)
-        except Exception:
-            _step_failed(step, "Periodic custody step %s failed")
+
+        for step, run in (
+            ("reap_orphaned_processes", _reap),
+            ("settle_task_scopes", _settle_scopes),
+            # A delegated Claudexor run is an orphan under exactly the same predicate: its owning task is
+            # no longer running. It has no pid, so the process reaper cannot see it, yet it still spends.
+            ("reconcile_delegated_runs", lambda: _reconcile_delegated_runs(_live_task_ids, stop_event=stop_event)),
+            ("cursor_refresh_settled_terminals", lambda: _cursor_refresh_settled_terminals(_live_task_ids)),
+            # The engine's per-route failure shares, after the runs above settled: attach-only, one row
+            # when they changed, so the Runtime vitals and deep self-review read them without a UI poll.
+            ("refresh_route_health", _route_health),
+        ):
+            if _stop_requested(stop_event):
+                return
+            try:
+                run()
+                _step_recovered(step)
+            except Exception:
+                _step_failed(step, "Periodic custody step %s failed")
         # The working copies', old engine programs' and finished tasks' scratch retirers, after the delegated
         # runs above settled: a server up for weeks retires them too (each keeps what a task, custody, review
         # or daemon holds).
@@ -549,51 +557,49 @@ def _retry_latched_daemon_start() -> None:
         log.warning("Owned daemon retry after latch release failed unexpectedly", exc_info=True)
 
 
-def _reconcile_delegated_runs(running_task_ids: Any, *, stop_event: Any = None, remote_engines: bool = True) -> None:
-    """Settle or cancel delegated runs whose owning task is gone (startup + tick). The boot pass reaches no remote
-    engine (``remote_engines=False``): the periodic sweep, off the loop, does after readiness."""
-    try:
-        from ouroboros.claudexor_daemon import ensure_owned_gateway, read_owned_gateway
-        from ouroboros.delegate_custody import reconcile_orphaned_runs
-        from ouroboros.delegate_recovery import recoverable_handles, continuation_handles
-        from ouroboros.owner_wait import restore_owner_wait_allowed
-        from supervisor.queue import PENDING, _queue_lock
+def _reconcile_delegated_runs(running_task_ids: Any, *, stop_event: Any = None) -> None:
+    """Settle or cancel delegated runs whose owning task is gone: the periodic sweep's step, off the loop. A boot
+    runs none; its generation's first pass, due on the first tick, follows readiness. A failure of the pass reaches
+    that step's guard (a named row and its streak); one task's terminal-result refresh stays best effort."""
+    from ouroboros.claudexor_daemon import ensure_owned_gateway, read_owned_gateway
+    from ouroboros.delegate_custody import reconcile_orphaned_runs
+    from ouroboros.delegate_recovery import recoverable_handles, continuation_handles
+    from ouroboros.owner_wait import restore_owner_wait_allowed
+    from supervisor.queue import PENDING, _queue_lock
 
-        with _queue_lock:
-            pending_waits = [dict(task) for task in PENDING if task.get("_owner_wait_resume")]
-        continued = {str(task["id"]) for task in pending_waits
-                     if restore_owner_wait_allowed(DATA_DIR, task)}
+    with _queue_lock:
+        pending_waits = [dict(task) for task in PENDING if task.get("_owner_wait_resume")]
+    continued = {str(task["id"]) for task in pending_waits
+                 if restore_owner_wait_allowed(DATA_DIR, task)}
 
-        # Zero admission wait: a daemon in its recovery-only window waits for the next sweep. Once a
-        # stop, restart or panic is in flight the factory is ATTACH-ONLY and nothing is replayed or read
-        # (one predicate, re-asked before each re-POST and each accepted-start read); the one ensure left
-        # here is the latch retry (ARCHITECTURE §9). This admitted sweep is the ONLY surface replaying an
-        # ended task's start; it reads every other owner's accepted start, a paused owner's included.
-        running = lambda: not _stop_requested(stop_event)  # noqa: E731
-        outcomes = reconcile_orphaned_runs(
-            DATA_DIR, running_task_ids=running_task_ids,
-            gateway_factory=lambda: (read_owned_gateway() if _stop_requested(stop_event)
-                                     else ensure_owned_gateway(admission_wait_sec=0)),
-            recoverable_handles=recoverable_handles(DATA_DIR) | continuation_handles(DATA_DIR, continued),
-            replay_pending=running, observe_pending=running, remote_engines=remote_engines, attach_remote=running,
-        )
-        if outcomes:
-            log.info("Delegated-run reconciliation handled %d orphan(s): %s", len(outcomes), outcomes)
-            # A run settled here may belong to a task whose stored terminal result
-            # carries an unreconciled disclosure that would lie forever (nanny-leaf
-            # S1). Audit-only refresh; never cancels.
-            from ouroboros.delegate_terminal import refresh_terminal_reconciliation
+    # Zero admission wait: a daemon in its recovery-only window waits for the next sweep. Once a
+    # stop, restart or panic is in flight the factory is ATTACH-ONLY and nothing is replayed or read
+    # (one predicate, re-asked before each re-POST and each accepted-start read); the one ensure left
+    # here is the latch retry (ARCHITECTURE §9). This admitted sweep is the ONLY surface replaying an
+    # ended task's start; it reads every other owner's accepted start, a paused owner's included.
+    running = lambda: not _stop_requested(stop_event)  # noqa: E731
+    outcomes = reconcile_orphaned_runs(
+        DATA_DIR, running_task_ids=running_task_ids,
+        gateway_factory=lambda: (read_owned_gateway() if _stop_requested(stop_event)
+                                 else ensure_owned_gateway(admission_wait_sec=0)),
+        recoverable_handles=recoverable_handles(DATA_DIR) | continuation_handles(DATA_DIR, continued),
+        replay_pending=running, observe_pending=running, attach_remote=running,
+    )
+    if outcomes:
+        log.info("Delegated-run reconciliation handled %d orphan(s): %s", len(outcomes), outcomes)
+        # A run settled here may belong to a task whose stored terminal result
+        # carries an unreconciled disclosure that would lie forever (nanny-leaf
+        # S1). Audit-only refresh; never cancels.
+        from ouroboros.delegate_terminal import refresh_terminal_reconciliation
 
-            for tid in {str(o.get("task_id") or "") for o in outcomes
-                        if o.get("task_id") and (o.get("settled") or str(
-                            o.get("action") or "") in (
-                                "absent", "cancelled", "invocation_retired"))}:
-                try:
-                    refresh_terminal_reconciliation(DATA_DIR, tid)
-                except Exception:
-                    log.debug("Sweep terminal-result refresh failed for %s", tid, exc_info=True)
-    except Exception:
-        log.debug("Delegated-run reconciliation failed", exc_info=True)
+        for tid in {str(o.get("task_id") or "") for o in outcomes
+                    if o.get("task_id") and (o.get("settled") or str(
+                        o.get("action") or "") in (
+                            "absent", "cancelled", "invocation_retired"))}:
+            try:
+                refresh_terminal_reconciliation(DATA_DIR, tid)
+            except Exception:
+                log.debug("Sweep terminal-result refresh failed for %s", tid, exc_info=True)
 
 
 def _startup_retired_settings_notice(settings: dict) -> None:
@@ -975,20 +981,20 @@ def _cursor_refresh_settled_terminals(live_task_ids: Any = None) -> None:
     """Cursor-driven pass: runs settled OUTSIDE a generation's reconcile outcomes (terminal-boundary
     settlements, earlier generations) never reappear in the orphan sweep, so their stored evidence
     would stay stale forever. Bounded to newly appended custody rows per tick; reads the same
-    live-owner source as both custody surfaces (a still-billing owner defers the heal). At BOOT it
-    runs AFTER the D1a backfill (``_startup_custody_sweep``), keeping its ``boot_backfill`` attribution."""
-    try:
-        from ouroboros.delegate_terminal import refresh_recently_settled_terminals
+    live-owner source as both custody surfaces (a still-billing owner defers the heal). Its first run is
+    the first periodic pass, after the boot's D1a backfill (``_startup_custody_sweep``) kept its own
+    ``boot_backfill`` attribution.
+    A failure reaches the periodic step's guard (a named row and its streak)."""
+    from ouroboros.delegate_terminal import refresh_recently_settled_terminals
 
-        refreshed = refresh_recently_settled_terminals(DATA_DIR, live_task_ids=live_task_ids)
-        if refreshed:
-            log.info("Cursor refresh healed %d stale terminal result(s)", refreshed)
-    except Exception:
-        log.debug("Cursor terminal-refresh pass failed", exc_info=True)
+    refreshed = refresh_recently_settled_terminals(DATA_DIR, live_task_ids=live_task_ids)
+    if refreshed:
+        log.info("Cursor refresh healed %d stale terminal result(s)", refreshed)
 
 
 def _startup_custody_sweep() -> None:
-    """Both custody surfaces, swept once per generation at supervisor startup.
+    """Local custody repair, once per generation at supervisor startup, never waiting on an engine or SSH; delegated
+    runs wait for the generation's first periodic pass, due on the first tick after readiness.
 
     Live owners can survive an in-process supervisor revival. The shared
     installation daemon and those owners keep their existing custody.
@@ -1032,14 +1038,14 @@ def _startup_custody_sweep() -> None:
                 "Startup custody sweep left prior-generation peer SSH masters alive: %s", unsettled)
     except Exception:
         log.debug("Prior-generation peer SSH startup settle failed", exc_info=True)
-    _reconcile_delegated_runs(_live_task_ids, remote_engines=False)  # a boot never waits on SSH
     try:
-        # D1a boot backfill, ONCE per generation and AFTER the orphan reconcile
-        # (so this generation's settlements are already visible to the audit):
-        # a run settled in a PREVIOUS generation never appears in any current
-        # pass's outcomes, so the sweep-side refresh above can never reach its
-        # task's stored disclosure — the backfill joins from the stored terminal
-        # results instead and heals every generation-crossing stale row.
+        # D1a boot backfill, ONCE per generation. A boot runs no orphan reconcile (it never waits on
+        # an engine or on SSH): this generation's settlements are healed by the first periodic pass,
+        # whose reconcile parks every closing receipt in ``delegated_runs`` for the cursor refresh run
+        # right after it (``_cursor_refresh_settled_terminals``). A run settled in a PREVIOUS
+        # generation never appears in any current pass's outcomes, so that refresh can never reach its
+        # task's stored disclosure — the backfill joins from the stored terminal results instead and
+        # heals every generation-crossing stale row, before ``startup:task_recovery`` publishes cards.
         from ouroboros.delegate_terminal import backfill_terminal_reconciliations
 
         refreshed = backfill_terminal_reconciliations(DATA_DIR)
@@ -1139,7 +1145,7 @@ def _run_periodic_reconcile_sweep(marker: list, stop_event: Any = None, latch: A
 
         # This process's closed operations retry a failed final pointer; a dead controller's open one goes.
         retire_dead_review_pointers_softly(DATA_DIR, stop=lambda: _stop_requested(stop_event))
-        replay_owed_late_reviews(DATA_DIR, stop=lambda: _stop_requested(stop_event))  # owed rows only
+        replay_owed_late_reviews(DATA_DIR, stop=lambda: _stop_requested(stop_event))  # owed rows, then held paid waves
         if _stop_requested(stop_event):
             return
         try:
@@ -1149,7 +1155,7 @@ def _run_periodic_reconcile_sweep(marker: list, stop_event: Any = None, latch: A
             raise
         if not _stop_requested(stop_event):  # history-sized named jobs: the maintenance children, never here
             from ouroboros.maintenance import child
-            child.request(retry=True)  # both lanes owe a look; trash retries unchanged entries atomically
+            child.request(retry=True)  # the lanes owe a look; trash retries unchanged entries atomically
             _tick_maintenance_child()
         _step_recovered("reconcile_sweep")
     except Exception:
@@ -1197,6 +1203,7 @@ HOST_DUTIES: Tuple[HostDuty, ...] = (
     HostDuty("post_task_synthesis_recovery", _SYNTHESIS_SWEEP_LOCK, _run_terminal_duty),
     HostDuty("wal_checkpoint_look", _WAL_CHECKPOINT_LOOK_LOCK, _run_terminal_duty),
     HostDuty("held_continuation_recheck", _CONTINUATION_SWEEP_LOCK, _run_terminal_duty),
+    HostDuty("archive_recovery", _ARCHIVE_RECOVERY_SWEEP_LOCK, _run_terminal_duty),
     HostDuty("owner_pause_settlement", _OWNER_PAUSE_SWEEP_LOCK, _run_terminal_duty),
     HostDuty("cold-custody", _COLD_CUSTODY_SWEEP_LOCK, _run_cold_custody),
     HostDuty("custody-maintenance", _CUSTODY_SWEEP_LOCK, _run_periodic_custody_sweep),

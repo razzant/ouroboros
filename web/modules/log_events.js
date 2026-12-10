@@ -3,7 +3,7 @@ import { formatUsd } from './storage_format.js';
 import { compactTokens } from './cost_period.js';
 import { cancelCauseClauses, ownerStopEnding, stopRecordView } from './cancel_presentation.js';
 import { DETAIL_ONLY_WARNINGS, TASK_CAUSE_PHRASES, UNSTARTED_REASONS, taskReasonPhrase, describedCause, reasonCodesNote, residualToolErrorsPhrase,
-    handledRefusalHeadline, heldCallPhrase, heldCallsLine, deliveredAnswerCause, refusedByStop, refusedStepPhrase, configuredActorCauseKey, firstAttemptClauseKey, refusedSendWords, toolStartFailurePhrase } from './task_reason_words.js';
+    handledRefusalHeadline, heldCallPhrase, heldCallsLine, deliveredAnswerCause, resourceRefusalCause, refusedByStop, refusedStepPhrase, configuredActorCauseKey, firstAttemptClauseKey, refusedSendWords, toolStartFailurePhrase } from './task_reason_words.js';
 export { taskReasonPhrase, reasonCodesNote } from './task_reason_words.js';
 import { checkpointHasProgressRow, serviceCheckpointFacts, serviceStopCardRow, taskCheckpointIdentity, taskCheckpointLabel, waitEpisode } from './task_checkpoints.js';
 export { taskCheckpointLabel, serviceOutputLinksHtml } from './task_checkpoints.js';
@@ -131,7 +131,14 @@ export function childCauseFacts(evt) {
     const facts = Object.fromEntries(fields.filter(key => evt[key] !== undefined).map(key => [key, evt[key]]));
     if (evt.artifact_bundle?.status !== undefined) facts.artifact_bundle = { status: evt.artifact_bundle.status };
     if (Object.hasOwn(evt, 'result')) facts._result_text_present = typeof evt.result === 'string' && Boolean(evt.result);
+    if (resourceRefusalCause(evt, 'resource_refusal_no_resend') === 'subscription_window_exhausted') facts.card_quota_refusal = true;
     return facts;
+}
+
+// Only a selected catalogue key or the short English host incident can be said again in another language.
+// An error, receipt explanation or mixed fallback is already literal; its words never go through tx/tr.
+export function childFailureText({ kind, value }) {
+    return kind === 'code' ? taskReasonPhrase(value) : kind === 'incident' ? tx(value) : value;
 }
 
 export function childLineCause(evt) {
@@ -143,16 +150,21 @@ export function childLineCause(evt) {
     const originless = !evt.cancel_origin && typeof earlier === 'string' && Boolean(earlier)
         && (event === 'cancelled' || (event === 'completed' && taskOutcomeSeverity(evt) === 'cancelled'));
     const stopped = (evt.task_completion ?? evt.outcome_axes?.execution?.task_completion)?.action === 'stop';
+    const failed = event === 'failed' || (event === 'completed' && taskOutcomeSeverity(evt) === 'error');
     const composed = cancelled || originless || stopped || taskStoppedWithSummary(evt) || evt.terminal_plan_review_open === true
-        || evt.outcome_axes?.execution?.plan_review || (['completed', 'completed_warn', 'failed'].includes(event) && (evt.outcome_axes || debt !== undefined))
+        || evt.outcome_axes?.execution?.plan_review || failed || (['completed', 'completed_warn'].includes(event) && (evt.outcome_axes || debt !== undefined))
         || (event === 'cancelled' && Array.isArray(debt));  // an origin-less stop folds its custody debt; a stated list, [] too, answers the stamp — no actor
     const record = cancelled && event === 'cancelled' && taskOutcomeSeverity(evt) !== 'cancelled'
         ? { ...evt, task_terminal_status: 'cancelled', outcome_axes: { ...evt.outcome_axes, lifecycle: { status: 'cancelled' } } } : evt;
     const codes = [];
-    const cause = composed ? taskReasonDetail(record, codes)
-        : evt.reason_code ? taskReasonPhrase(configuredActorCauseKey(evt.reason_code, evt.outcome_axes?.execution)) : '';
-    return { detail: [cause, reasonCodesNote(codes)].filter(Boolean).join('\n\n'),
-        lead: cancelled || originless || stopped || UNSTARTED_REASONS.has(String(evt.reason_code || '')) ? cause : '' };
+    const { detail: cause, primary } = composed ? taskReasonView(record, codes) : { detail: evt.reason_code
+        ? taskReasonPhrase(configuredActorCauseKey(resourceRefusalCause(evt, evt.reason_code), evt.outcome_axes?.execution)) : '' };
+    const lead = cancelled || originless || stopped || UNSTARTED_REASONS.has(String(evt.reason_code || '')) ? cause : '';
+    const fallback = failed ? lead || shortText(evt.error, 220) : '';
+    const failure = failed ? primary || (fallback ? {
+        text: fallback, priority: lead ? 2 : 1, source: { kind: 'literal', value: fallback },
+    } : null) : null;
+    return { detail: [cause, reasonCodesNote(codes)].filter(Boolean).join('\n\n'), lead: failure?.text || lead, failure };
 }
 
 // A cost in Logs reads as every call's cost on the Dashboard (storage_format.formatUsd); a zero says nothing and is
@@ -276,6 +288,9 @@ function advisoryProceduralRefusal(record) {
 // the saved copy when one exists and says so when it does not. Twin: project_dialogue.terminal_delivery_clause.
 export function terminalDeliveryClause(delivery) {
     const state = String(delivery?.state || '');
+    if (state === 'unknown' && delivery.registry === 'unreadable') {
+        return tr('task.cause.terminal_delivery_unknown', 'Delivery of the final answer could not be confirmed because the delivery registry could not be read. The result is in task details.');
+    }
     if (state === 'exhausted' && delivery.scope === 'task') {
         return tr('task.delivery.unidentified', 'Delivery attempts ran out for a terminal message from this task. The affected answer is unknown.');
     }
@@ -292,7 +307,7 @@ const causePhraseLookup = (key) => (TASK_CAUSE_PHRASES[String(key || '')] ? task
 // The debt is the record's current delegated_runs_unreconciled list, never its reason (#1583): only a nonempty
 // list states debt beside the cause; absence proves no reconciliation. Live task_done carries it too
 // (_custody_debt_event_fields); an older row's custody stamp is read beneath, from its typed execution reason.
-// Twin: _custody_debt_reason; other codes pass unchanged.
+// Twin: _completion_verdict in project_dialogue.py; other codes pass unchanged.
 const CUSTODY_DEBT_REASON = 'delegated_custody_unreconciled';
 
 function custodyDebtReason(record) {
@@ -341,6 +356,17 @@ function joinCauseClauses(clauses) {
 const explicitAuthorStop = (d) => d?.reason === 'author_stop' || (d?.reason === 'review_cycles_exhausted'
     && d.author_action === 'stop' && d.author_disposition?.action === 'stop');
 // Its AUTHOR's reason (a stop's, or an acceptance the reviewers did not approve; never reviewer prose). Twin: project_dialogue._author_stop_rationale.
+// An author's finish without sign-off named by what it went over (review.author_finish_over; only `unsent` beside a
+// NOT_DISPATCHED says that wave was never sent); an older record keeps its stored reason, which never names a verdict.
+// Twin of project_completion_facts.finish_cause; FINISH_DELIVERY follows it.
+const FINISH_DELIVERY = ['answer_sent', 'answer_delivery_unconfirmed'];
+function finishCause(cause, over) {
+    const kind = cause === 'author_finish' && over && typeof over === 'object' ? over.kind : '';
+    if (kind === 'earlier_version') return ['PASS', 'FAIL'].includes(over.verdict) ? 'author_finish_revised'
+        : over.verdict === 'NOT_DISPATCHED' && over.unsent === true ? 'author_finish_revised_unsent' : 'author_finish_revised_unjudged';
+    return kind === 'same_answer' && over.verdict === 'FAIL' ? 'author_finish_over_fail'
+        : kind === 'before_verdict' ? 'author_finish_pending' : cause;
+}
 const authorStopRationale = (d) => (explicitAuthorStop(d) || ['author_finish', 'author_finish_pending'].includes(d?.reason) ? String(d.author_disposition?.rationale || '').split(/\s+/).filter(Boolean).join(' ') : '');
 
 // Recorded standing limitations: deferred children and terminal_plan_review_open, worded by its class when present.
@@ -367,12 +393,21 @@ export function taskReasonCodes(evt) {
     return codes;
 }
 
-export function taskReasonDetail(evt, codes = []) {
+export function taskReasonDetail(evt, codes = [], { includeDetails = true } = {}) {
+    return taskReasonView(evt, codes, { includeDetails }).detail;
+}
+
+const ARTIFACT_FAILURE_CAUSE = 'artifacts_unavailable';
+const severityOf = outcome => outcome === ARTIFACT_FAILURE_CAUSE ? 'error' : outcome;
+
+// includeDetails=false keeps the detail-only warnings and an accepted earlier revision out of the line; ``primary``
+// (the failure this attempt names) is the same either way.
+function taskReasonView(evt, codes, { includeDetails = true } = {}) {
     const phrase = (code) => describedCause(code, codes);
     const record = normalizeTaskTerminalRecord(evt);
     const canonicalReview = record.outcome_axes?.review, decision = canonicalReview != null
         ? canonicalReview.acceptance_decision : record.review_status?.acceptance_decision;  // the legacy carrier is read only when the canonical axis is absent
-    const severity = taskOutcomeSeverity(evt);
+    const outcome = taskOutcome(evt, record), severity = severityOf(outcome);
     const decisionCause = String(decision?.reason || '');
     const { objective, execution } = record.outcome_axes || {};
     const completion = record.task_completion ?? record.outcome_axes?.execution?.task_completion;
@@ -393,14 +428,21 @@ export function taskReasonDetail(evt, codes = []) {
         finalization_grace: 'acceptance_bypassed_deadline', deadline_local: 'acceptance_bypassed_deadline',
         provider_unavailable: 'acceptance_bypassed_provider_unavailable', context_overflow: 'acceptance_bypassed_context_overflow',
         children_unabsorbed: 'acceptance_bypassed_children_unabsorbed', owner_requested_finalization: 'acceptance_bypassed_owner_requested_finalization' };
-    let clause = '', firstAttempt = '';  // firstAttempt: the first coding attempt's proven fact beside a different primary reason
-    if (reason === 'foreign_install_root' && record.reason_detail) clause = String(record.reason_detail);
-    else if (taskStoppedWithSummary(evt)) clause = '';
+    let clause = '', firstAttempt = '', priority = 0, source;  // firstAttempt is a separate fact, never the primary cause
+    if (reason === 'foreign_install_root' && record.reason_detail) {
+        clause = String(record.reason_detail);
+        priority = 2;
+    } else if (taskStoppedWithSummary(evt)) clause = '';
     else if ((severity === "cancelled" || ownerStopEnding(record)[1] === 'stop') && origin && typeof origin === "object"
         && !Array.isArray(origin) && Object.keys(origin).length) {
         clause = joinCauseClauses(cancelCauseClauses(origin, record));
     } else if (held) {
-        clause = phrase(String(objective.reason || ''));
+        const key = String(objective.reason || '');
+        clause = phrase(key);
+        if (Object.hasOwn(TASK_CAUSE_PHRASES, key)) {
+            priority = 2;
+            source = { kind: 'code', value: key };
+        }
     } else if (!reason || reason === 'final_message' || (severity === 'cancelled' && reason === 'cancelled')
         || (authorStop && reason === 'plan_review_advisory')) {
         // A stop is the primary cause; the plan clause its exit stamped stands among the limitations below.
@@ -409,22 +451,41 @@ export function taskReasonDetail(evt, codes = []) {
         const firstTerminal = execution?.actor_first_terminal;
         if (firstTerminal?.reason === 'initial_execution_display_only') firstAttempt = phrase(firstAttemptClauseKey(reason, execution));
     } else {
-        const receiptVeto = objective?.receipt_veto;
-        const incident = severity === 'error' && reason === 'provider_unavailable' && record.completion_notice?.provider_incident;
-        clause = receiptVeto?.reason === reason && receiptVeto.detail
-            ? String(receiptVeto.detail).split(/\s+/).filter(Boolean).join(' ')
-            : incident ? tx(incident)
-                : phrase(configuredActorCauseKey(reason === 'plan_review_advisory' ? planReviewKey(record, reason) : deliveredAnswerCause(record, reason) || reason, execution));
+        const veto = objective?.receipt_veto;
+        const receipt = veto?.reason === reason && typeof veto.detail === 'string' && veto.detail.trim().replace(/\s+/g, ' ');
+        const candidate = record.completion_notice?.provider_incident;
+        const incident = severity === 'error' && ['provider_unavailable', 'context_capacity'].includes(reason)
+            && typeof candidate === 'string' && candidate.trim();
+        const key = configuredActorCauseKey(reason === 'plan_review_advisory' ? planReviewKey(record, reason)
+            : deliveredAnswerCause(record, reason) || resourceRefusalCause(record, reason), execution);
+        // A late reader can enrich the same attempt; a thinner copy cannot replace a more specific cause.
+        if (receipt) {
+            clause = receipt;
+            priority = 4;
+        } else if (incident) {
+            // provider_incident_line supplies just the host's short sentence, never the provider's raw diagnostics.
+            source = { kind: 'incident', value: candidate };
+            clause = childFailureText(source);
+            priority = 3;
+        } else {
+            clause = phrase(key);
+            if (Object.hasOwn(TASK_CAUSE_PHRASES, key)) {
+                source = { kind: 'code', value: key };
+                priority = 2;
+            }
+        }
         firstAttempt = phrase(firstAttemptClauseKey(reason, execution));
     }
     if (reviewCause && (reason === reviewCause || bypass[reason] === reviewCause)) clause = '';
-    const excluded = ['', 'delegated_custody_unreconciled', 'terminal_delivery_unknown', 'terminal_delivery_exhausted'];
+    const excluded = ['', 'delegated_custody_unreconciled', 'terminal_delivery_unknown', 'terminal_delivery_exhausted',
+        ...FINISH_DELIVERY, ...(includeDetails ? [] : DETAIL_ONLY_WARNINGS)];
     const warnings = [...(Array.isArray(objective?.warnings) ? objective.warnings : []), objective?.warning || ''];
     // The failure the record holds, in owner words; a record without the fact keeps its code's sentence.
     const named = { residual_tool_errors_without_review: residualToolErrorsPhrase(execution), verification_red_unreconciled: redCheckPhrase(objective) };
     const warningClauses = warnings.filter(w => !excluded.includes(w)).map(w => (Object.hasOwn(named, w) && named[w]) || taskReasonPhrase(w));
     const artifacts = record.artifact_bundle?.status || record.artifact_status || record.outcome_axes?.artifacts?.status;
-    if (['failed', 'missing'].includes(artifacts)) warningClauses.push(taskReasonPhrase('artifacts_unavailable'));
+    const artifactCause = outcome === ARTIFACT_FAILURE_CAUSE ? taskReasonPhrase(outcome) : '';
+    if (artifactCause || ['failed', 'missing'].includes(artifacts)) warningClauses.push(artifactCause || taskReasonPhrase(ARTIFACT_FAILURE_CAUSE));
     if (decision?.open_obligations?.length) warningClauses.push(taskReasonPhrase('open_obligations'));
     if (objective?.status === 'best_effort' && !clause && !objective.deferred_count && !taskStoppedWithSummary(evt)
         && ['', 'previous_revision_accepted'].includes(reviewCause)) warningClauses.push(taskReasonPhrase('partial_result'));
@@ -440,11 +501,18 @@ export function taskReasonDetail(evt, codes = []) {
     if (severity === 'cancelled' && execution?.cancel_policy_reason === 'evolution_disabled_in_light_mode') {
         context.unshift(phrase('evolution_disabled_in_light_mode'));
     }
-    const line = joinCauseClauses([clause, firstAttempt, ...context, ...warningClauses, phrase(reviewCause), rationale, remainderClause, cleanupClause,
+    const shownReviewCause = !includeDetails && reviewCause === 'previous_revision_accepted' ? '' : reviewCause;
+    const line = joinCauseClauses([clause, firstAttempt, ...context, ...warningClauses, phrase(finishCause(shownReviewCause, canonicalReview?.author_finish_over)),
+        ...FINISH_DELIVERY.filter((code) => warnings.includes(code)).map((code) => taskReasonPhrase(code)), rationale, remainderClause, cleanupClause,
         ...acceptanceIncidentClauses(decision, reason, causePhraseLookup),
         ...terminalLimitations(record, reason, held, authorStop), custody ? taskReasonPhrase(custody) : '',
         terminalDeliveryClause(record.terminal_delivery)]);  // the host twin appends the delivery clause last too
-    return (severity === 'cancelled' || remainderClause || cleanupClause) && line && !/[.!?…)\u2026]$/.test(line) ? `${line}.` : line;
+    const detail = (severity === 'cancelled' || remainderClause || cleanupClause) && line && !/[.!?…)\u2026]$/.test(line) ? `${line}.` : line;
+    const primary = clause && priority ? { text: clause, priority, source: source ?? { kind: 'literal', value: clause } }
+        // An artifact-only ending can be red even when the authored answer succeeded. Do not replace a more specific cause.
+        : artifactCause && !clause && !reviewCause && !shortText(record.error)
+            ? { text: artifactCause, priority: 1, source: { kind: 'code', value: ARTIFACT_FAILURE_CAUSE } } : null;
+    return { detail, primary };
 }
 
 // S3 (HQ1): the ONE shared projection of a typed owner_hurry event for the
@@ -464,7 +532,10 @@ export function ownerHurryProjection(evt) {
 }
 
 export function taskOutcomeSeverity(evt) {
-    const record = normalizeTaskTerminalRecord(evt);
+    return severityOf(taskOutcome(evt));
+}
+
+function taskOutcome(evt, record = normalizeTaskTerminalRecord(evt)) {
     const lifecycle = String(record.outcome_axes?.lifecycle?.status || record.status || '').toLowerCase();
     // v6.82 (P5): cancellation is Stopped, neither Done nor Failed. Checked first:
     // forced teardown's failure-shaped side facts (e.g. missing workspace artifacts)
@@ -484,18 +555,17 @@ export function taskOutcomeSeverity(evt) {
     const authorFinished = objective === 'pass' && record.outcome_axes?.objective?.source === 'author_acceptance';
     const authorStopped = record.outcome_axes?.objective?.source === 'task_completion'
         && record.outcome_axes?.objective?.reason === 'author_stop';
-    const artifacts = String(record.outcome_axes?.artifacts?.status || record.artifact_bundle?.status || record.artifact_status || '').toLowerCase();
-    const artifactStatus = String(record.artifact_bundle?.status || record.artifact_status || '').toLowerCase();
     if (
         ((lifecycle === 'failed' && !deliveredAnswerCause(record) || execution === 'failed') && !unanswered)
         || (execution === 'infra_failed' && !deliveredAnswerCause(record))
         || (objective === 'fail' && !authorStopped)
         || (review === 'fail' && !authorFinished)
-        || ['failed', 'missing'].includes(artifacts)
-        || artifactStatus === 'failed'
     ) {
         return 'error';
     }
+    const artifactStatus = String(record.artifact_bundle?.status || record.artifact_status || '').toLowerCase();
+    const artifacts = String(record.outcome_axes?.artifacts?.status || artifactStatus).toLowerCase();
+    if (['failed', 'missing'].includes(artifacts) || artifactStatus === 'failed') return ARTIFACT_FAILURE_CAUSE;
     if (unanswered || authorStopped) return 'cancelled';
     // A Wrap up's answer is a best_effort SUCCESS, not "Done with warnings".
     if (taskStoppedWithSummary(evt)) {
@@ -555,7 +625,7 @@ export function taskPresentation(phase = 'working', quietEffective = false) {
                     : 'working';
     const english = { done: 'Done', warn: 'Done with warnings', cancelled: 'Stopped', error: 'Failed', working: 'Working' }[word];
     // The English twin of project_dialogue.OUTCOME_PHASE_HEADLINE; an install language reads it by code.
-    return { phase: normalizedPhase, headline: quietEffective === true
+    return { phase: normalizedPhase, headline: quietEffective === true && word === 'done'
         ? tr('task.headline.quiet', 'Done · no message') : tr(`task.headline.${word}`, english) };
 }
 
@@ -980,12 +1050,13 @@ export function taskTerminalSummary(evt = {}) {
     const record = normalizeTaskTerminalRecord(evt);
     const knownStatus = String(record?.status || record?.outcome_axes?.lifecycle?.status || '').toLowerCase();
     const observedOutcome = OBSERVED_OUTCOME_STATUSES.has(knownStatus) ? outcome : '';
-    const quiet = terminal && evt.quiet_effective === true;
+    const quiet = terminal && evt.quiet_effective === true && outcome === 'done';  // a quiet run that ended otherwise keeps its cause
     const presentation = taskPresentation(terminal ? outcome : 'working', quiet);
     const body = quiet ? '' : [taskStoppedWithSummary(evt) ? OWNER_STOP_DETAIL_MARKER : '', taskReasonDetail(evt),
         reasonCodesNote(taskReasonCodes(evt)), heldCallsLine(record?.outcome_axes?.execution),  // here alone (owner 11.11, A)
         terminal ? savedTerminalRowNote(evt) : ''].filter(Boolean).join('\n');
     const cause = terminal && !quiet ? taskReasonDetail(evt) : '';
+    const materialCause = terminal ? Boolean(taskReasonDetail(evt, [], { includeDetails: false })) : false;
     return {
         ...chatView({
             phase: presentation.phase, headline: presentation.headline, body,
@@ -994,6 +1065,7 @@ export function taskTerminalSummary(evt = {}) {
             // A task that ends with a cause states it on the collapsed line (DESIGN, activity block).
             ...(cause ? { activityPreview: cause } : {}),
         }),
+        ...(terminal ? { materialCause } : {}),
         ...(observedOutcome ? { observedOutcome } : {}),
         ...(cause && outcome === 'error' && record.completion_notice?.provider_incident ? { providerIncident: true } : {}),
         ...(terminal && evt.schedule_report_only === true && evt.task_id && { fullRef: String(evt.task_id), truncated: true, fullField: 'schedule_report' }),
@@ -1045,7 +1117,11 @@ export function modelExecutionLabel(fact) {
 // The turn's origin label, the place that called it and its Continue's requester ride every frame of the turn, so
 // whichever frame minted the card names them; the projection branches below stay label-blind.
 const originLabels = (evt) => ({ ...(evt?.initiator && { initiator: String(evt.initiator) }), ...(evt?.place_origin && { placeOrigin: evt.place_origin }),
-    ...(evt?.continue_requester && { continueRequester: String(evt.continue_requester) }) });
+    ...(evt?.continue_requester && { continueRequester: String(evt.continue_requester) }),
+    ...(typeof evt?.convertible_to_project === 'boolean' && { convertibleToProject: evt.convertible_to_project }),
+    ...(evt?.main_message_sent === true && { mainMessageSent: true }),
+    ...(evt?.schedule_report_only === true && { scheduleReportOnly: true }),
+    ...(evt?.schedule_name && { scheduleName: String(evt.schedule_name) }) });
 export function summarizeChatLiveEvent(evt, known = null) {
     // A child's selection and its recorded coordinator facts ride each frame stating them; the card keeps both (chat.js)
     // and hands its kept selection back (`known`) for the executor chip of a frame that repeats none.
@@ -1072,7 +1148,9 @@ function summarizeChatLiveEventView(evt, known) {
     if (evt.lifecycle && typeof evt.lifecycle === 'object') {
         const lifecycle = evt.lifecycle;
         const status = String(lifecycle.status || '').toLowerCase();
-        const stale = Boolean(lifecycle.stale);
+        // Earlier review notices marked long runs stale by age alone.
+        const stale = Boolean(lifecycle.stale) && (lifecycle.kind !== 'review'
+            || ['heartbeat_stale', 'owner_process_exited'].includes(lifecycle.stale_reason));
         const phase = status === 'succeeded' ? 'done'
             : status === 'cancelled' ? 'cancelled'
                 : REVIEW_LIFECYCLE_ERROR_STATUSES.has(status) ? 'lifecycle_error'
@@ -1082,7 +1160,7 @@ function summarizeChatLiveEventView(evt, known) {
         const target = lifecycle.target ? `\`${lifecycle.target}\`` : 'skill';
         const headline = progressText.preview || `Skill ${lifecycle.kind || 'operation'}: ${target} — ${label}`;
         const details = noticeBody(evt).fullBody || '', body = stale  // a notice's raw facts open from the row, not its line
-            ? (lifecycle.recovery_hint || 'Lifecycle work is still running; restart may be required.')
+            ? (lifecycle.recovery_hint || 'Progress stopped updating. Check the job details.')
             : details ? '' : (lifecycle.error || lifecycle.message || '');
         return chatView({
             phase,
@@ -1119,7 +1197,7 @@ function summarizeChatLiveEventView(evt, known) {
         const resultText = describeText(evt.result || '', 320, { markdown: true });
         const traceText = describeText(evt.trace_summary || '', 320);
         const errorText = describeText(evt.error || '', 220);
-        const { detail, lead } = childLineCause(evt);
+        const { detail, lead, failure } = childLineCause(evt);
         // Completed frames take label and phase from their authoritative outcome axes.
         const completionSeverity = rawEvent === 'completed' ? taskOutcomeSeverity(evt) : 'done';
         const event = rawEvent === 'completed'
@@ -1177,7 +1255,8 @@ function summarizeChatLiveEventView(evt, known) {
             chip: executorChip(evt, known),
             model: evt.model,
             dedupeKey: `subagent:${sid}:${label}:${status}:${progressText.full || resultText.full || errorText.full || ''}`,
-        }), { fullOutput, outputPreview: activity.preview || '', childCause: terminal ? childCauseFacts(evt) : undefined });
+        }), { fullOutput, outputPreview: activity.preview || '', childCause: terminal ? childCauseFacts(evt) : undefined,
+            childFailure: terminal && phase === 'error' ? failure : null });
     }
 
     if (evt.is_progress || t === 'send_message') {
@@ -1324,8 +1403,8 @@ function summarizeChatLiveEventView(evt, known) {
     }
 
     if (t === 'task_done') return taskTerminalSummary(evt);
-    // A late review that resolved its ended task carries the CURRENT outcome a reload reads (late_review_marks).
-    if (t === 'review_late_result' && evt.current_outcome) return { ...taskTerminalSummary({ ...evt.current_outcome, task_id: evt.task_id, outcome_final: true }), currentOutcome: true };
+    // An in-place revision carries the same outcome as a history reload.
+    if ((t === 'review_late_result' || t === 'task_outcome_updated') && evt.current_outcome) return { ...taskTerminalSummary({ ...evt.current_outcome, task_id: evt.task_id, outcome_final: true }), currentOutcome: true };
     if (t === 'task_cost_finalized') {
         const unavailable = evt.cost_accounting_status === 'unavailable';
         const ownCost = unavailable ? 'cost unavailable' : formatLogMoney(accountedUpperBound(evt));
@@ -1380,8 +1459,19 @@ export function getLogTaskGroupId(evt) {
     return '';
 }
 
-// A late review's current outcome is as old as the row it read (its revision), not its later publication; it repaints only a shown, finished card, never over a newer frame of it (the card clock, chat.js, read to the microsecond).
-export const lateOutcomeIsCurrent = (record, evt) => Boolean(record?.finished) && !(isoMicros(evt?.current_outcome?.revision || evt?.ts) < isoMicros(record.latestSourceTs));
+// Order the stored revision, not this frame's later publication time.
+export function lateOutcomeIsCurrent(record, evt, confirmedAttempt = record?.cardAttempt) {
+    const outcome = evt?.current_outcome, revision = isoMicros(outcome?.revision);
+    if ((evt?.type || evt?.event) === 'task_outcome_updated') {
+        // May overtake task_done, but must not create a card or revise a different attempt.
+        return Boolean(record && revision && evt.task_id === outcome?.task_id && Number.isInteger(evt.task_attempt)
+            && evt.task_attempt >= 0 && evt.task_attempt === outcome.task_attempt
+            && (confirmedAttempt === evt.task_attempt || (confirmedAttempt == null && !record.finished
+                && !(revision < isoMicros(record.latestSourceTs))))
+            && !(revision < record.replayedEnding?.time));
+    }
+    return Boolean(record?.finished) && !(isoMicros(outcome?.revision || evt?.ts) < isoMicros(record.latestSourceTs));
+}
 
 export function isGroupedTaskEvent(evt) {
     const groupId = getLogTaskGroupId(evt);

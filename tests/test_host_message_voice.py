@@ -26,6 +26,8 @@ EXCEPTIONS = {
     ("supervisor/message_bus.py", "_send_markdown", "call"): (1, "Forwards the caller's role/type to the bridge."),
     ("supervisor/message_bus.py", "send_with_budget", "call"): (1, "Forwards caller authorship, not a producer of new text."),
     ("supervisor/message_bus.py", "send_with_budget", "envelope"): (1, "Persists the caller's role/type for progress history."),
+    ("ouroboros/skill_lifecycle_queue.py", "_send_progress", "call"): (1, "Forwards the lifecycle caller's role/type to send_with_budget when no worker lane takes the row; its callers are counted as sites."),
+    ("ouroboros/skill_lifecycle_queue.py", "_send_progress", "envelope"): (1, "The worker-lane envelope of the same row, with the caller's role/type; no new text."),
     ("supervisor/message_bus.py", "LocalChatBridge.send_message", "envelope"): (1, "Wire projection preserves caller role/type; legacy assistant default is intentional."),
     ("supervisor/message_bus.py", "LocalChatBridge.send_quiz", "envelope"): (1, "Relays the model-authored question pointer with its recorded voice."),
     ("supervisor/events_chat_delivery.py", "_send_message", "call"): (1, "Relays producer role/type without classifying content."),
@@ -77,7 +79,7 @@ def voice_sites(source):
 
         def visit_Call(self, node):
             name = getattr(node.func, "attr", getattr(node.func, "id", ""))
-            if name in {"send_message", "send_with_budget"}:
+            if name in {"send_message", "send_with_budget", "_send_progress"}:  # the last: lifecycle progress rows
                 fields = {kw.arg: kw.value for kw in node.keywords if kw.arg}
                 found.append((".".join(self.scope), "call", node.lineno, fields))
             self.generic_visit(node)
@@ -133,6 +135,7 @@ def test_all_runtime_chat_producers_declare_authorship():
     'send_with_budget(1, "host")',
     'bridge.send_message(1, "host", system_type="notice")',
     'frame = {"type":"chat", "role":"assistant", "content":"host"}',
+    '_send_progress(1, "host", is_progress=True)',
 ])
 def test_a_new_unstamped_site_is_red(call):
     assert unstamped_sites({"new.py": "def emit():\n    " + call}, {})
@@ -171,6 +174,7 @@ HOST_ROW_CLASSES = {
     "context_mode_changed": ("owner_act_receipt", 1),  # a room's context mode switched: old → new in that room
     "deep_self_review_queued": ("owner_act_receipt", 1),
     "deep_self_review_unavailable": ("not_started", 2),
+    "engine_floor_notice": ("no_mind", 1),  # Main runs on this engine and its own start was refused on newer data (#28)
     "evolution_cleanup": ("card_row", 1),  # what a cycle's cleanup moved; alone only on a page without its card
     "evolution_cycle_outcome": ("runtime_state", 1),
     "evolution_notice": ("runtime_state", 7),  # lifecycle x4, toggle, light-mode queue drop, /evolve off report; the failure, repeat and reserve stops are gone (owner, 2026-11-02)
@@ -215,7 +219,7 @@ HOST_ROW_CLASSES = {
     "task_pause_notice": ("card_row", 1),
     "task_reaper_notice": ("card_row", 2),  # wedged hold and stop; the two idle-retry notices are gone
     "task_scheduled": ("card_row", 1),
-    "task_start_unconfirmed": ("not_started", 1),
+    "task_start_unconfirmed": ("not_started", 3),  # + a turn kept for Restart and a /review, each saved or not unknown
     "taken_walk_notice": ("runtime_state", 1),  # what the engine was told of earlier delegated results, once
     "terminal_incident": ("no_mind", 2),
     "ui_hold": ("runtime_state", 1),

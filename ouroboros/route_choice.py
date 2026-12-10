@@ -68,7 +68,6 @@ from typing import Any, Callable, Mapping, Optional, Tuple
 from ouroboros import provider_models
 from ouroboros.model_slots import (
     MODEL_ACCOUNTS_KEY, MODEL_CONTEXT_WINDOWS_KEY, MODEL_PROCESSING_PREFERENCES_KEY, MODEL_ROLE_SETTINGS,
-    PROCESSING_PREFERENCE_KEY,
 )
 from ouroboros.settings_defaults import SETTINGS_DEFAULTS, settings_env_keys
 from ouroboros.settings_integrity import PROJECTED_PROPOSALS_ENV, PROJECTED_SETTINGS_ENV, runtime_setting
@@ -89,7 +88,7 @@ ROLE_LABELS = {"main": "Main", "light": "Light", "safety": "Supervisor", "vision
 ROUTE_CREDENTIAL_SETTING_KEYS: frozenset = frozenset(provider_models.ROUTE_CREDENTIAL_SETTING_KEYS)  # the kind table's
 ROUTE_SETTING_KEYS: frozenset = frozenset({
     *MODEL_ROLE_SETTINGS.values(), *(key for key in SETTINGS_DEFAULTS if key.startswith("USE_LOCAL_")),
-    MODEL_ACCOUNTS_KEY, MODEL_CONTEXT_WINDOWS_KEY, MODEL_PROCESSING_PREFERENCES_KEY, PROCESSING_PREFERENCE_KEY,
+    MODEL_ACCOUNTS_KEY, MODEL_CONTEXT_WINDOWS_KEY, MODEL_PROCESSING_PREFERENCES_KEY,
     "OUROBOROS_OR_PROVIDER", "OUROBOROS_WEBSEARCH_BACKEND", "OUROBOROS_ENGINE_CONNECTIONS", *ROUTE_CREDENTIAL_SETTING_KEYS,
     # Where a new agent session runs: read as the document is now, so a choice reaches the next start (remote_placement).
     "OUROBOROS_SUBAGENT_COMPUTERS", "OUROBOROS_NEW_SESSIONS_COMPUTER", "OUROBOROS_ENGINE_TRUST",
@@ -712,9 +711,13 @@ def _cognition(metadata: Mapping) -> Tuple[dict, str]:
 
 
 def opening_role(ctx: Any) -> str:
-    """The role a turn opened on when it carried no model of its own: a nanny of a following parent follows
+    """The role a turn opened on when it carried no model of its own: an explicit follow Main
+    carrier follows Main without overwriting ``model_role``; a nanny of a following parent follows
     that parent's role; a role-named task (a consciousness wake) its slot; everything else Main."""
     metadata = _metadata(ctx)
+    lead = lead_snapshot(metadata.get(LEAD_KEY))
+    if lead and lead.get("source") == "main":
+        return "main"
     cognitive, kind = _cognition(metadata)
     if kind == "agent_session" and cognitive.get("follows_role"):
         return str(cognitive["follows_role"])
@@ -768,6 +771,9 @@ def bind_task_route(ctx: Any, task_metadata: Mapping, *, presence: bool, admissi
     delegated = str(task_metadata.get("delegation_role") or "").lower() == "subagent"
     cognitive, kind = _cognition(task_metadata)
     if not delegated:
+        lead = lead_snapshot(task_metadata.get(LEAD_KEY))
+        if lead and lead.get("source") == "main":
+            return
         carrier = task_lead(task_metadata)
         if carrier:
             ctx.task_model_override, ctx.task_use_local_override = carrier["model"], carrier["use_local"]
@@ -811,6 +817,105 @@ def round_route(ctx: Any, llm: Any, acting: Tuple[str, bool]) -> Optional[Tuple[
 
 #: A refused call's wait yields with this reason when the role its turn follows moved (``following_moved``).
 ROUTE_MOVED_WAKE = "route_moved"
+#: A waiting API call retries its own model when its saved connection changed or became usable again.
+CONNECTION_UPDATED_WAKE = "connection_updated"
+_HELPER_SLOT_ROLES = frozenset(role for role in MODEL_ROLE_SETTINGS if role not in ("main", "fallback"))
+
+
+def _api_connection_watch_state(model: str, use_local: bool) -> Optional[Tuple[str, bool]]:
+    """``(revision_or_empty, usable_now)`` for an API route; ``None`` for local or subscription routes."""
+    if use_local or not str(model or "").strip():
+        return None
+    from ouroboros.provider_connections import (
+        CONNECTIONS_KEY, api_connection_for_model, connection_configured, connection_rows, live_connection_account,
+    )
+    from ouroboros.provider_models import parse_model_route
+
+    if not api_connection_for_model(model, False):
+        return None
+    route = parse_model_route(model, use_local=False)
+    read = lambda key, default="": (val if (val := _runtime(key)) is not None else default)
+    return (live_connection_account(model), connection_configured(route, read, connection_rows(_runtime(CONNECTIONS_KEY))))
+
+
+def _slot_role_binding(role: str) -> Tuple[str, bool, str]:
+    from ouroboros.model_slots import route_binding
+    return route_binding(*following_route(role), role)
+
+
+def _helper_role_follows_settings(waiter: Any, role: str) -> bool:
+    if role not in _HELPER_SLOT_ROLES or role in (getattr(waiter, "overrides", None) or {}):
+        return False
+    from ouroboros.deployment_policy import managed_model_roles
+    return role not in managed_model_roles()
+
+
+def _fallback_watch_state() -> Tuple[str, bool, Tuple[Tuple[str, Any], ...]]:
+    from ouroboros.model_slots import parse_fallback_chain
+
+    fb_local = _local_flag("USE_LOCAL_FALLBACK")
+    return (
+        str(_runtime("OUROBOROS_MODEL_FALLBACKS") or "").strip(),
+        fb_local,
+        tuple((m, _api_connection_watch_state(m, fb_local)) for m in parse_fallback_chain()),
+    )
+
+
+local_flag = _local_flag
+
+
+def wait_watch_entry(waiter: Any, role: str, model: str, use_local: bool, *,
+                     round_wake: bool = False, after_fallback_walk: bool = False) -> dict[str, Any]:
+    """Capture live-binding baselines at wait entry so parked calls wake on Settings, fallback, or key edits."""
+    ctx = getattr(waiter, "tool_context", None)
+    slot_entry = None
+    if round_wake:
+        if followed := follows(getattr(ctx, "route_choice", None)):
+            slot_entry = (followed, _slot_role_binding(followed))
+    elif _helper_role_follows_settings(waiter, role):
+        slot_entry = (role, _slot_role_binding(role))
+    watch_fb = round_wake and (after_fallback_walk or not (getattr(ctx, "exact_model_route", False) or getattr(ctx, "route_wait_on_primary", False)))
+    return {"model": str(model or ""), "use_local": bool(use_local), "round_wake": bool(round_wake),
+            "slot_entry": slot_entry, "fallback_entry": _fallback_watch_state() if watch_fb else None,
+            "connection_entry": _api_connection_watch_state(model, bool(use_local))}
+
+
+def wait_watch_change(waiter: Any, state: Mapping[str, Any]) -> Tuple[str, Any]:
+    """Return ``(reason, payload)`` when a waiting call's live binding, fallback chain, or API key changed."""
+    slot_entry = state.get("slot_entry")
+    if slot_entry is not None:
+        watched_role, entry_binding = slot_entry
+        if state.get("round_wake"):
+            ctx = getattr(waiter, "tool_context", None)
+            if follows(getattr(ctx, "route_choice", None)) == watched_role and _slot_role_binding(watched_role) != entry_binding:
+                return ROUTE_MOVED_WAKE, None
+        elif _helper_role_follows_settings(waiter, watched_role):
+            if (current := _slot_role_binding(watched_role)) != entry_binding:
+                return ROUTE_MOVED_WAKE, current
+    if (fb := state.get("fallback_entry")) is not None and _fallback_watch_state() != fb:
+        return ROUTE_MOVED_WAKE, None
+    if (conn_entry := state.get("connection_entry")) is not None:
+        conn_now = _api_connection_watch_state(str(state.get("model") or ""), bool(state.get("use_local")))
+        if conn_now is not None and ((conn_now[0] and conn_now[0] != conn_entry[0]) or (not conn_entry[1] and conn_now[1])):
+            return CONNECTION_UPDATED_WAKE, None
+    return "", None
+
+
+def apply_wait_rebind(kwargs: Mapping[str, Any], binding: Tuple[str, bool, str]) -> dict[str, Any]:
+    """Rebind a waiting helper call's kwargs in place for a moved slot role without writing overrides."""
+    from ouroboros.llm import LLMClient
+    from ouroboros.model_slots import resolve_processing_preference
+
+    new_model, new_local, new_account = binding
+    role = str(kwargs.get("model_role") or "")
+    updated = {**kwargs, "model": new_model, "use_local": bool(new_local)}
+    if "model_account_override" in updated or new_account:
+        updated["model_account_override"] = new_account
+    if "processing_preference" in updated:
+        updated["processing_preference"] = resolve_processing_preference(role, model=new_model, use_local=bool(new_local))
+    if updated.get("response_format") is not None and not LLMClient.supports_response_format(new_model, use_local=bool(new_local)):
+        updated["response_format"] = None
+    return updated
 
 
 def following_moved(ctx: Any) -> bool:

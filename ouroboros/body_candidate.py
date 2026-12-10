@@ -892,7 +892,9 @@ def process_environment(ctx: Any, work_dir: Any, *, source=None) -> Optional[Dic
 
     Reuses the test-environment owner: its own HOME, data root, settings, caches
     and temp beside the candidate, so candidate code never resolves the serving
-    ``DATA_DIR`` or repository. ``None`` for every other cwd. When the cwd IS
+    ``DATA_DIR`` or repository; a process on this host is also told where its test runs
+    record (the copy owner's task evidence: the only data-root path this adds; a carried pinned
+    Node names its own). ``None`` for every other cwd. When the cwd IS
     inside the candidate and the isolated environment cannot be prepared, the
     refusal is typed (``CANDIDATE_ENVIRONMENT_UNAVAILABLE``): the process is not
     started with the serving environment instead.
@@ -930,12 +932,20 @@ def process_environment(ctx: Any, work_dir: Any, *, source=None) -> Optional[Dic
         if source is None:  # a process on this host; an executor's container runs its own runtime, never a host path
             from ouroboros.config import DATA_DIR
             from ouroboros.node_runtime import carry_pinned_node, forward_playwright_node
+            from ouroboros.test_evidence import EVIDENCE_DEFAULT_ENV, EVIDENCE_ENV, private_copy_evidence_parent
 
             # The serving installation's pinned Node as one carried executable, never its store: the candidate's
             # lookups find it by its record (``claudexor_node_seed.generation_roots``), a nested safe_test keeps it.
             # An operator's literal driver stays the driver's, unmarked, even when it equals that executable.
             forward_playwright_node(env)
             carry_pinned_node(env, str(DATA_DIR))
+            # Where this work's test runs record: the copy owner's task evidence in the data root that holds the
+            # copy's record, which the commit gate's exhibit reads (``preflight_receipts._host_runs``). Only that
+            # folder is named, and named again as the host's default (while the parent still equals it, one that
+            # cannot be created falls back to retained scratch, unlike an author's explicit choice); an
+            # unregistered copy keeps its checkout-parent default.
+            if evidence := private_copy_evidence_parent(candidate, str(_wt._data_dir())):
+                env[EVIDENCE_ENV] = env[EVIDENCE_DEFAULT_ENV] = str(evidence)
         return env
     except Exception as exc:
         log.warning("candidate process environment unavailable", exc_info=True)
@@ -1092,7 +1102,7 @@ def unreviewed_commits(row: Dict[str, Any], candidate_sha: str) -> List[str]:
 # --------------------------------------------------------------------------- #
 # Retention: unique work outlives age; an incomplete capture keeps the original
 # --------------------------------------------------------------------------- #
-def unique_work(row: Dict[str, Any]) -> Dict[str, Any]:
+def unique_work(row: Dict[str, Any], *, raw: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """What only this candidate holds: dirty/untracked/ignored files and unadopted commits.
 
     Env/cache/junk paths (the patch-capture static rules) are not part of a capture; they are
@@ -1103,19 +1113,18 @@ def unique_work(row: Dict[str, Any]) -> Dict[str, Any]:
 
     path = pathlib.Path(str(row.get("path") or ""))
     try:
-        raw = checkout_work(path)
+        raw = raw if raw is not None else checkout_work(path)
         # The static rules name env/cache DIRECTORIES and runtime junk tails; a plain file that
         # merely carries such a directory's name ("env", "venv") is the author's own and unique.
-        files = [*raw["untracked"], *raw["ignored"]]
-        loose = [rel for rel in files
+        loose = [rel for rel in raw["untracked"]
                  if not _patch_exclude_reason(rel) or ("/" not in rel and not (path / rel).is_dir()
                                                        and _patch_exclude_reason(rel).startswith("top-level"))]
         serving = pathlib.Path(str(row["repo_dir"]))
         # Only the serving checkout establishes adoption. Another candidate or a
         # temporary child's branch can retain this tip without ever having adopted it.
         ahead = _git(serving, "rev-list", "--count", raw["tip"], "--not", "HEAD").stdout.strip()
-        return {"readable": True, "tracked": raw["tracked"], "loose": loose, "tip": raw["tip"],
-                "unadopted_commits": int(ahead or 0), "excluded": sorted(set(files) - set(loose))}
+        return {"readable": True, "tracked": raw["tracked"], "loose": loose, "tip": raw["tip"], "ignored": raw["ignored"],
+                "unadopted_commits": int(ahead or 0), "excluded": sorted((set(raw["untracked"]) - set(loose)) | set(raw["ignored"]))}
     except Exception as exc:
         return {"readable": False, "error": f"{type(exc).__name__}: {exc}"}
 
@@ -1124,7 +1133,7 @@ def checkout_work(path: pathlib.Path) -> Dict[str, Any]:
     """A checkout's raw state beyond its HEAD, no path judged by its name: changed tracked paths,
     untracked and ignored files, and its tip. A failed read raises."""
     env = dict(os.environ, GIT_OPTIONAL_LOCKS="0")
-    status = _wt._git_env(path, "status", "--porcelain", "-z", "--untracked-files=all", env=env).stdout
+    status = _wt._git_env(path, "status", "--porcelain", "-z", "--untracked-files=all", "--no-renames", env=env).stdout
     ignored = _wt._git_env(path, "ls-files", "-z", "--others", "--ignored", "--exclude-standard", env=env).stdout
     tracked = [chunk[3:].decode("utf-8", "surrogateescape") for chunk in status.split(b"\0")
                if chunk and not chunk.startswith(b"??")]
@@ -1172,8 +1181,8 @@ def _preserve(row: Dict[str, Any], work: Dict[str, Any]) -> str:
 
     A temporary index refreshes the tracked and staged paths, then adds every unique loose file by
     its exact name, ignored ones included. The ``excluded`` paths are never staged, nor written as
-    objects: they reach a capture only as the owner's accepted loss (``retention_verdict``'s
-    ``discard_excluded``), and would carry whole caches into Git. The capture counts only when each
+    objects: ``retention_verdict`` captures the non-ignored ones into the task's container first, and
+    Git-ignored ones would carry whole caches into Git. The capture counts only when each
     loose path became a blob entry and the whole staged tree still equals the files on disk;
     anything Git cannot hold (a nested repository, an unreadable file) leaves it
     incomplete, and the caller then keeps the original directory.
@@ -1230,17 +1239,8 @@ def _preserve(row: Dict[str, Any], work: Dict[str, Any]) -> str:
 
 
 def retention_verdict(row: Dict[str, Any], *, expired: bool, data_dir: Optional[Any] = None,
-                      discard_excluded: bool = False, owed: Optional[Any] = None) -> Dict[str, Any]:
-    """Whether the worktree GC may delete this candidate's checkout, and with what kept.
-
-    ``{"remove": bool, "keep_branch": bool, "reason": str, "pin": str}``. Age alone
-    never removes unique work: it is first captured COMPLETELY on a private pin,
-    and an incomplete capture retains the original directory. ``discard_excluded`` is the
-    owner's explicit discard alone (``copy_capture_proof.discard_unsaved_copy``): the paths
-    the capture leaves out are the accepted loss, everything else is still captured first.
-    ``owed`` (a pass over many rows): called only when this row reaches the kept-output gate, for the pass's one read of
-    those debts; ``verdict_holds`` reads them fresh at the effect.
-    """
+                      owed: Optional[Any] = None) -> Dict[str, Any]:
+    """Whether the worktree GC may delete this candidate's checkout, and with what kept."""
     path = pathlib.Path(str(row.get("path") or ""))
     if not path.is_dir():
         # Nothing on disk to lose; the branch keeps any commits it carries.
@@ -1257,12 +1257,22 @@ def retention_verdict(row: Dict[str, Any], *, expired: bool, data_dir: Optional[
     if _retained_scratch(row, classify=True, data_dir=data_dir):
         return {"remove": False, "keep_branch": True, "reason": "retained_process_environment", "pin": ""}
     work = unique_work(row)
-    if work.get("excluded") and not discard_excluded:
-        # No evidence these are temporary or saved, and a pin would copy whole caches into Git.
-        return {"remove": False, "keep_branch": True, "reason": "unproven_excluded_inputs", "pin": ""}
+    ignored: List[str] = []
+    if work.get("excluded"):
+        # Git-ignored entries go with the checkout, listed in its receipt; the non-ignored files the patch rules
+        # exclude are captured byte-exact first, and only a failed capture keeps the candidate.
+        from ouroboros.workspace_residual import capture_body_candidate_residual, is_nested_repository_entry
+
+        ignored = list(work.get("ignored") or ())
+        if any(is_nested_repository_entry(path, rel) for rel in ignored):
+            return {"remove": False, "keep_branch": True, "reason": "unproven_excluded_inputs", "pin": ""}
+        if set(work["excluded"]) - set(ignored):
+            if not capture_body_candidate_residual(_wt._data_dir(data_dir), row):
+                return {"remove": False, "keep_branch": True, "reason": "unproven_excluded_inputs", "pin": ""}
+            ignored = []  # the capture wrote the receipt of the ignored entries
     if not has_unique_work(work):
         return {"remove": True, "keep_branch": False, "reason": "no_unique_work", "pin": "", "work": work,
-                "owner": _owner_stamp(row)}
+                "owner": _owner_stamp(row), **({"ignored": ignored} if ignored else {})}
     before = _work_signature(row, work) if work.get("readable") else ""
     pin = _preserve(row, work) if before else ""
     after = _work_signature(row, work) if pin else ""
@@ -1273,8 +1283,7 @@ def retention_verdict(row: Dict[str, Any], *, expired: bool, data_dir: Optional[
     _event(data_dir, "body_candidate_preserved", candidate_id=row.get("candidate_id"), pin=pin,
            branch=row.get("branch"), tip=work.get("tip"))
     return {"remove": True, "keep_branch": True, "reason": "preserved_on_pin", "pin": pin, "work": work,
-            "signature": after,
-            "owner": _owner_stamp(row)}
+            "signature": after, "owner": _owner_stamp(row), **({"ignored": ignored} if ignored else {})}
 
 
 def _capture_owed(row: Dict[str, Any], data_dir: Optional[Any], owed: Any = None) -> bool:
@@ -1315,6 +1324,9 @@ def verdict_holds(row: Dict[str, Any], verdict: Dict[str, Any], *, data_dir: Opt
     if verdict.get("reason") == "preserved_on_pin":
         if not verdict.get("signature") or _work_signature(row, now) != verdict["signature"]:
             return False
+    from ouroboros.workspace_residual import record_body_candidate_ignored
+
+    record_body_candidate_ignored(_wt._data_dir(data_dir), row, verdict)
     return True
 
 

@@ -28,15 +28,22 @@ LONG_REASON = ("The owner asked for the corrected answer before the evening call
 PENDING_REASON = ("The owner needs this report for a call that starts now; the reviewers' verdict is read when it "
                   "arrives and any finding goes to the owner as a follow-up.")
 EARLIER_REASON = "Only the wording of the summary changed after the approved version."
-WITHOUT = "Ouroboros delivered this answer without the reviewers' sign-off"
-BEFORE = "Ouroboros delivered this answer before the reviewers answered; their verdict is kept when it arrives"
+# The author's decision, by what it went over (project_completion_facts.finish_cause), never its delivery; an older record
+# without that fact keeps WITHOUT. Beside it a root card states SENT or UNCONFIRMED (terminal_projection._project_row).
+WITHOUT = "Ouroboros chose to finish with this answer without the reviewers' sign-off"
+OVER_FAIL = "Ouroboros received the reviewers' FAIL of this answer and chose to finish with it unchanged"
+REVISED = ("The reviewers judged an earlier version of this answer; Ouroboros chose to finish with a revised one they did "
+           "not review")
+BEFORE = "Ouroboros chose to finish before the reviewers' verdict; it is kept when it arrives"
+SENT = "Ouroboros sent this exact answer to the task's room"
+UNCONFIRMED = "Sending this exact answer to the task's room is not confirmed"
 EARLIER = "The reviewers approved an earlier version of this answer; the current version was not re-reviewed."
 # name: (headline, words the expanded card says, words it must not say)
 CASES = {
-    "author-fail": ("Done with warnings", [WITHOUT, LONG_REASON], [EARLIER]),
-    "author-pending": ("Done with warnings", [BEFORE, PENDING_REASON], [WITHOUT]),
-    "earlier-pass": ("Done", [EARLIER], [WITHOUT, BEFORE]),
-    "clean-pass": ("Done", [], [WITHOUT, BEFORE, EARLIER]),
+    "author-fail": ("Done with warnings", [OVER_FAIL, UNCONFIRMED, LONG_REASON], [EARLIER, SENT, WITHOUT]),
+    "author-pending": ("Done with warnings", [BEFORE, UNCONFIRMED, PENDING_REASON], [WITHOUT, OVER_FAIL, SENT]),
+    "earlier-pass": ("Done", [EARLIER], [WITHOUT, BEFORE, UNCONFIRMED, SENT]),
+    "clean-pass": ("Done", [], [WITHOUT, BEFORE, EARLIER, UNCONFIRMED, SENT]),
 }
 
 
@@ -119,7 +126,8 @@ def test_result_review_cards_say_the_authors_acceptance_in_both_themes(direct_se
                         result = write_task_result(root, tid, "completed", chat_id=1, root_task_id=tid,
                             delegation_role="root", result=answer, terminal_origin="model_final",
                             reason_code="final_message", outcome_axes=_axes(name))
-                        summary = _project_row(tid, result, {}, {"chat_id": 1})
+                        unsigned = name in ("author-fail", "author-pending")
+                        summary = _project_row(tid, result, {}, {"chat_id": 1}, sent_to=0 if unsigned else None)
                         progress = {"task_id": tid, "chat_id": 1, "content": f"Checking {name}", "ts": summary["ts"],
                                     "narration": True}
                         dialogue_store.append(root, "progress", progress)
@@ -774,4 +782,420 @@ def test_settings_say_the_result_review_rules_in_both_themes(direct_server_with_
                 assert not errors.unexpected(), errors
                 context.close()
         finally:
+            browser.close()
+
+
+
+def _finish_axes(kind):
+    """An ordinary card's axes as the production binder writes them for an author's finish (``_bind_review_run`` /
+    ``_acceptance`` / ``_finish_pending``, then ``_review_axis``): over this answer's FAIL, after an earlier version's
+    FAIL with a revised answer, or before any verdict."""
+    from ouroboros.outcomes import _objective_axis, _review_axis
+    from ouroboros.tools.review_result import _acceptance, _bind_review_run, _finish_pending
+
+    trace = {}
+    ctx = SimpleNamespace(_completion_selected={"rationale": PENDING_REASON if kind == "pending" else LONG_REASON},
+                          task_metadata={}, task_id=f"finish-{kind}")
+    if kind == "pending":
+        _finish_pending(ctx, trace, "rec-pending", SimpleNamespace(diff_sha="current"))
+    else:
+        record = _record(kind, "FAIL", "earlier" if kind == "revised" else "current")
+        run = _bind_review_run(trace, record, "current", "advisory", earlier_revision=kind == "revised")
+        run["informed_finish"] = _acceptance(ctx, "current", record)
+    review = _review_axis(trace)
+    return {"execution": {"status": "ok"}, "review": review, "objective": _objective_axis(review)}
+
+
+# name: (axes kind, what the author's finish went over, words the expanded card says beside its sending, words it never says)
+FINISHES = {
+    "fail": ("fail", {"kind": "same_answer", "verdict": "FAIL"}, [OVER_FAIL, LONG_REASON], [WITHOUT, REVISED, BEFORE]),
+    "revised": ("revised", {"kind": "earlier_version", "verdict": "FAIL"}, [REVISED, LONG_REASON],
+                [OVER_FAIL, WITHOUT, BEFORE]),
+    "pending": ("pending", {"kind": "before_verdict", "verdict": ""}, [BEFORE, PENDING_REASON],
+                [OVER_FAIL, WITHOUT, REVISED, "FAIL"]),
+    "pass": ("pass", None, [], [OVER_FAIL, WITHOUT, REVISED, BEFORE, SENT, UNCONFIRMED]),
+}
+# The page's own history and task-detail reads, counted where the page makes them: asked, and answered (headers in).
+_COUNT_CARD_READS = """() => {
+    window.__cardReads = {history: {asked: 0, answered: 0}, task: {asked: 0, answered: 0}};
+    const nativeFetch = window.fetch.bind(window);
+    window.fetch = (input, init) => {
+        const raw = typeof input === 'string' ? input : input?.url || String(input);
+        const path = new URL(raw, location.href).pathname;
+        const kind = path === '/api/chat/history' ? 'history' : path.startsWith('/api/tasks/') ? 'task' : '';
+        if (!kind) return nativeFetch(input, init);
+        window.__cardReads[kind].asked += 1;
+        const reply = window.__cardReadGate ? window.__cardReadGate.then(() => nativeFetch(input, init)) : nativeFetch(input, init);
+        const answered = () => { window.__cardReads[kind].answered += 1; };
+        return reply.then((response) => { answered(); return response; }, (error) => { answered(); throw error; });
+    };
+}"""
+# The open cards themselves, kept by node: a repaint must change these, never mount others in their place.
+_KEEP_CARDS = """tids => {
+    window.__openCards = Object.fromEntries(tids.map(tid => [tid,
+        document.querySelector(`.chat-live-card[data-task-id="${tid}"]`)]));
+    return tids.filter(tid => !window.__openCards[tid]);
+}"""
+_READ_KEPT = """tids => Object.fromEntries(tids.map(tid => {
+    const kept = window.__openCards[tid];
+    return [tid, {same: Boolean(kept) && kept === document.querySelector(`.chat-live-card[data-task-id="${tid}"]`),
+                  connected: Boolean(kept?.isConnected), finished: kept?.dataset.finished || '',
+                  phase: kept?.querySelector('[data-live-phase]')?.textContent || '',
+                  line: kept?.querySelector('[data-live-activity]')?.textContent || ''}];
+}))"""
+# How many history and task reads had been answered when each kept card's line first said the words.
+_WATCH_KEPT = """([tids, words]) => {
+    const since = JSON.parse(JSON.stringify(window.__cardReads));
+    window.__saidAt = {};
+    for (const tid of tids) {
+        const kept = window.__openCards[tid];
+        new MutationObserver(() => {
+            if (tid in window.__saidAt || !kept.querySelector('[data-live-activity]')?.textContent.includes(words)) return;
+            const now = window.__cardReads;
+            window.__saidAt[tid] = {history: now.history.answered - since.history.answered,
+                                    task: now.task.answered - since.task.answered};
+        }).observe(kept, {subtree: true, childList: true, characterData: true});
+    }
+}"""
+_LINES_SAY = """([tids, words]) => tids.every(tid => document.querySelector(
+    `.chat-live-card[data-task-id="${tid}"] [data-live-activity]`)?.textContent.includes(words))"""
+
+
+@pytest.mark.parametrize("engine", ["chromium", "webkit"])
+@pytest.mark.parametrize("typed", [False, True], ids=["legacy", "typed"])
+def test_one_screen_separates_the_authors_decision_from_whether_that_exact_answer_reached_its_room(
+        direct_server_with_data, tmp_path, monkeypatch, engine, typed):
+    """Four ordinary root cards of one room: the author's three finishes (over this answer's FAIL, a revised answer
+    after an earlier FAIL, before any verdict) and a clean PASS, each a synthetic stored final. Each ending is the real
+    ``_handle_task_done``: it publishes the card row to the served store, and its ``task_done`` frame is captured from
+    the real bridge's ``push_log``, encoded by the server's ``_encode`` and relayed to the page's socket (the server is
+    its own process; this wire is the one stand-in). The notification rings from that same frame. Then the native sender
+    writes and acknowledges each answer late via ``_handle_send_message`` in the disposable room: a typed receipt
+    of this attempt marks the card and ``_refresh_card`` pushes ``task_outcome_updated``; an older sender's untyped
+    receipt and a PASS push nothing. The same open cards are read after the history sync that follows each
+    ``task_done``, again once the acknowledgement is durable but before its frame, and after the relay, while any
+    history or task reads caused by the sender's new chat row are held back without changing their responses. A
+    reload reads the served history. Separately, an admitted Continue fixture checks the earlier episode's own
+    cause in that history. Progress rows are synthetic scaffolding. Nothing patches a receipt into being or contacts
+    an external transport."""
+    import json
+    import time
+    from collections import deque
+    from datetime import datetime, timedelta, timezone
+    from urllib.parse import parse_qs, urlparse
+
+    from playwright.sync_api import expect, sync_playwright
+
+    from ouroboros import dialogue_store
+    from ouroboros.gateway.ws import _encode
+    from ouroboros.headless import prepare_terminal_task_files
+    from ouroboros.owner_continue import binding_sha
+    from ouroboros.task_results import load_task_result, write_task_result
+    from ouroboros.task_store import patch_document
+    from supervisor import events_chat_delivery as delivery
+    from supervisor import message_bus
+    from supervisor import terminal_delivery as td
+    from supervisor.events import _handle_task_done
+    from tests.test_task_done_durable_vs_transport import _mk_ctx
+    from tests.test_terminal_card_delivery_states import ATTEMPT, _send, _stated, _stored
+    from tests.ui_chat_viewport_smoke import (
+        _CAPTURE_TEST_SOCKET,
+        _OBSERVE_STATE_READS,
+        _emit_ws_frame,
+        _wait_socket_open_quiescent,
+        _wait_state_reads_quiescent,
+    )
+
+    fixture = direct_server_with_data
+    root = fixture["data_dir"]
+    evidence = producer_evidence_dir(tmp_path / "screenshots", "result-review-finish-delivery",
+                                     env="OUROBOROS_BROWSER_EVIDENCE_OUT")
+    evidence.mkdir(parents=True, exist_ok=True)
+    mode = "typed" if typed else "legacy"
+    tids = {name: f"card-{name}" for name in FINISHES}
+    author = [name for name, fields in FINISHES.items() if fields[0] != "pass"]
+    repainted = author if typed else []  # only a typed receipt of this attempt confirms the sending
+    record = {"task_done": {}, "banners": {}, "receipts": {}, "acked": [], "window": {}, "said_at": {}, "reloaded": {}}
+
+    def reading(name, sent):
+        """(headline, words the expanded card says, words it never says) beside a confirmed or unconfirmed sending."""
+        kind, _over, says, never = FINISHES[name]
+        if kind == "pass":
+            return "Done", says, never
+        word, other = (SENT, UNCONFIRMED) if sent else (UNCONFIRMED, SENT)
+        return "Done with warnings", [*says, word], [*never, other]
+
+    # The one stand-in: the server's WebSocket. The real bridge's frames, encoded as the server encodes them.
+    wire = []
+
+    def broadcast(frame):
+        wire.append(json.loads(_encode(frame)))
+        return True
+
+    bridge = message_bus.LocalChatBridge({})
+    bridge._broadcast_fn = broadcast
+    monkeypatch.setattr(delivery, "_DELIVERED_MESSAGE_IDS", deque(maxlen=256))
+    monkeypatch.setattr(message_bus, "DATA_DIR", root)  # the served install's store, never the test process's
+    monkeypatch.setattr(message_bus, "try_get_bridge", lambda: bridge)
+
+    # What the page asks of the server for these cards, and what the server itself sends about them.
+    net = {"open": 0, "at": time.monotonic(), "history": 0, "endings": []}
+
+    def card_read(url):
+        path = urlparse(url).path
+        return "history" if path == "/api/chat/history" else "task" if path.startswith("/api/tasks/") else ""
+
+    def asked(request):
+        if which := card_read(request.url):
+            net["open"] += 1
+            net["history"] += 1 if which == "history" else 0
+            net["at"] = time.monotonic()
+
+    def answered(request):
+        if card_read(request.url):
+            net["open"] -= 1
+            net["at"] = time.monotonic()
+
+    def heard(payload):
+        try:
+            frame = json.loads(payload)
+        except (TypeError, ValueError):
+            return
+        data = frame.get("data") if frame.get("type") == "log" else frame
+        if isinstance(data, dict) and data.get("task_id") in tids.values() and (
+                data.get("type") in ("task_done", "task_outcome_updated", "review_late_result")
+                or data.get("system_type") == "task_summary"):
+            net["endings"].append(frame)
+
+    def settle(page, quiet=1.5, limit=60):
+        deadline = time.monotonic() + limit
+        while net["open"] or time.monotonic() - net["at"] < quiet:
+            assert time.monotonic() < deadline, ("history and task reads never settled", net)
+            page.wait_for_timeout(100)
+
+    def look(page, name, step, headline, says, never):
+        card = page.locator(f'.chat-live-card[data-task-id="{tids[name]}"]')
+        expect(card.locator('[data-live-phase]')).to_have_text(headline, timeout=30_000)
+        if card.get_attribute("data-expanded") != "1":
+            card.locator('[data-live-disclosure]').click()
+        for words in says:
+            expect(card).to_contain_text(words)
+        text = card.inner_text()
+        assert not [words for words in never if words in text], (name, step, text)
+        assert "delivered this answer" not in text and f"The answer of {name}." not in text, (name, step)
+        card.evaluate("el => el.scrollIntoView({block: 'center'})")
+        card.screenshot(path=str(evidence / f"{engine}-{mode}-{step}-{name}.png"), animations="disabled")
+
+    events = {}
+
+    def end(page, name):
+        """One ordinary ending: the stored final, the real task_done and every frame it pushed, relayed unchanged."""
+        kind, over, says, _never = FINISHES[name]
+        tid = tids[name]
+        axes = _axes("clean-pass") if kind == "pass" else _finish_axes(kind)
+        assert axes["review"].get("author_finish_over") == over, (name, axes["review"])
+        ended = datetime.now(timezone.utc)
+        progress = {"task_id": tid, "chat_id": 1, "content": f"Checking {name}",
+                    "ts": (ended - timedelta(seconds=1)).isoformat(), "narration": True}
+        dialogue_store.append(root, "progress", progress)  # scaffolding: the card's earlier activity, no producer
+        event = _stored(root, tid, f"The answer of {name}.", axes, chat_id=1, root_task_id=tid,
+                        delegation_role="root", reason_code="final_message")
+        # The real builder carries the stored attempt into the event the sender acknowledges later.
+        assert (event.get("task_attempt"), event.get("terminal_origin")) == (ATTEMPT, "model_final"), event
+        if not typed:  # an older sender's event: model_final alone cannot confirm the physical attempt
+            del event["task_attempt"]
+        events[name] = event
+        sent = []
+        ctx = _mk_ctx(root, sent, [])
+        ctx.bridge = bridge
+        task = {"id": tid, "type": "task", "chat_id": 1, "_attempt": ATTEMPT}
+        ctx.RUNNING[tid] = {"task": task, "attempt": ATTEMPT}
+        assert not prepare_terminal_task_files(root, task)["error"]
+        start = len(wire)
+        _handle_task_done({"type": "task_done", "task_id": tid, "task_type": "task", "worker_id": 0, "chat_id": 1,
+                           "status": "completed", "ts": ended.isoformat(), "_files_prepared_attempt": ATTEMPT}, ctx)
+        pushed = wire[start:]
+        assert sent == [], sent  # a root's ending reaches the room as its pushed frame and stored row, no chat send
+        (done,) = [frame for frame in pushed if frame.get("type") == "log" and frame["data"].get("type") == "task_done"
+                   and frame["data"].get("task_id") == tid]
+        data = record["task_done"][name] = done["data"]
+        assert (done["chat_id"], data["chat_id"], data["status"]) == (1, 1, "completed"), data
+        (card,) = [entry.row for entry in dialogue_store.iter_probes(root, "chat", [("task_id", tid)])
+                   if entry.row.get("summary_id") == f"task-terminal:{tid}"]
+        stated = [] if kind == "pass" else ["answer_delivery_unconfirmed"]
+        assert _stated(data["outcome_axes"]) == stated == _stated(card["outcome_axes"]), (name, data)
+        if kind != "pass":
+            assert data["outcome_axes"]["review"]["author_finish_over"] == over, data
+            assert data["task_attempt"] == ATTEMPT and data["revision"], data
+        # Back to back, as the server streams them: no census lands between the card's activity and its ending.
+        _emit_ws_frame(page, {**progress, "type": "chat", "role": "assistant", "is_progress": True})
+        for frame in pushed:
+            _emit_ws_frame(page, frame)
+        tag = f"conclusion:{tid}"  # only a live task_done rings; a history row never does (notifications.js)
+        page.wait_for_function("tag => Object.hasOwn(window.testBanners, tag)", arg=tag)
+        body = record["banners"][name] = page.evaluate("tag => window.testBanners[tag]", tag)
+        if kind == "pass":
+            assert body == "Done", body
+        else:  # the frame's own facts, 140 characters: the decision first, never a sending it did not record
+            assert body.startswith(f"Done with warnings: {says[0][:100]}") and "Ouroboros sent" not in body, body
+        _wait_state_reads_quiescent(page)
+        settle(page)  # the history sync each task_done starts lands before the next ending
+
+    with sync_playwright() as pw:
+        browser = getattr(pw, engine).launch()
+        try:
+            context = browser.new_context(viewport={"width": 1100, "height": 750}, color_scheme="light",
+                                          reduced_motion="reduce")
+            page = context.new_page()
+            errors = PageErrors(page, engine)
+            page.on("request", asked)
+            page.on("requestfinished", answered)
+            page.on("requestfailed", answered)
+            page.on("websocket", lambda socket: socket.on("framereceived", heard))
+            page.add_init_script(f"({_CAPTURE_TEST_SOCKET})(); ({_OBSERVE_STATE_READS})(); ({_COUNT_CARD_READS})();")
+            # The OS is not part of this test. Run the real notification subscription with text enabled.
+            page.add_init_script("""window.testBanners = {}; window.Notification = class {
+                static permission = 'granted'; constructor(_title, {tag, body}) {window.testBanners[tag] = body;}
+            }; localStorage.setItem('ouroboros.notifications',JSON.stringify({enabled:true,show_text:true,sound:false}));""")
+            page.goto(fixture["url"], wait_until="domcontentloaded")
+            _wait_socket_open_quiescent(page)
+            settle(page)
+            for name in FINISHES:
+                end(page, name)
+            for name in FINISHES:  # live, after each ending's history sync: the sending is not confirmed yet
+                look(page, name, "live-unconfirmed", *reading(name, False))
+            settle(page)
+            assert page.evaluate(_KEEP_CARDS, list(tids.values())) == []
+            page.screenshot(path=str(evidence / f"{engine}-{mode}-live-unconfirmed.png"), animations="disabled")
+
+            # The late acknowledgement of each answer, by the native sender, while those cards stay open.
+            # Writing the answer row may start a history refresh. Hold its response (and task details) so the
+            # receipt frame is the only way the already-open card can learn of delivery. Reload is unmodified.
+            page.evaluate("() => {window.__cardReadGate = new Promise(resolve => {window.__releaseCardReads = resolve;});}")
+            start = len(wire)
+            for name in FINISHES:
+                assert _send(root, events[name], register=False) == [1], name  # the actual sender wrote and read the answer in Main
+                (receipt,) = td.terminal_answer_receipts(root, tids[name])["delivered"]
+                record["receipts"][name] = receipt
+                if typed:
+                    assert (receipt.get("task_attempt"), receipt.get("terminal_origin")) == (ATTEMPT, "model_final"), (
+                        "Sender did not retain the final event's attempt and origin; typed delivery is unproved", name)
+                else:
+                    assert receipt.get("task_attempt") is None, receipt
+            acked = record["acked"] = wire[start:]
+            for name, tid in tids.items():
+                mine = [frame for frame in acked if frame.get("type") == "log"
+                        and frame["data"].get("type") == "task_outcome_updated" and frame["data"].get("task_id") == tid]
+                stored = load_task_result(root, tid)
+                marker = stored["canonical_terminal_projection"]
+                if name not in repainted:  # an untyped receipt and a PASS: nothing to repaint
+                    assert mine == [], (name, mine)
+                    if name in author:
+                        assert not marker.get("answer_sent_to"), (name, marker)
+                    continue
+                assert marker["answer_sent_to"] == {"chat_id": 1, "delivery_id": events[name]["delivery_id"]}, marker
+                (frame,) = mine
+                data, done = frame["data"], record["task_done"][name]
+                current = data["current_outcome"]
+                assert (frame["chat_id"], data["chat_id"], data["task_attempt"]) == (1, 1, ATTEMPT), data
+                assert "outcome_axes" not in data, data  # the card repaints from the nested current outcome alone
+                assert (current["task_id"], current["task_attempt"]) == (tid, ATTEMPT), current
+                assert done["revision"] < current["revision"] <= stored["updated_at"], (done["revision"], current)
+                assert _stated(current["outcome_axes"]) == ["answer_sent"], current
+                assert current["outcome_axes"]["review"]["author_finish_over"] == FINISHES[name][1], current
+            # Durable on the served install, not yet relayed: neither a history read nor the server may repaint them.
+            page.wait_for_timeout(2000)
+            before = page.evaluate(_READ_KEPT, list(tids.values()))
+            for name, tid in tids.items():
+                kept = before[tid]
+                assert kept["same"] and kept["connected"] and kept["finished"] == "1", (name, kept)
+                assert SENT not in kept["line"] and (UNCONFIRMED in kept["line"]) == (name in author), (name, kept)
+            assert not net["endings"], net
+            page.evaluate(_WATCH_KEPT, [[tids[name] for name in repainted], SENT])
+            for frame in acked:
+                _emit_ws_frame(page, frame)
+            if repainted:
+                page.wait_for_function(_LINES_SAY, arg=[[tids[name] for name in repainted], SENT], timeout=30_000)
+            page.wait_for_timeout(1000)
+            after = page.evaluate(_READ_KEPT, list(tids.values()))
+            said = record["said_at"] = page.evaluate("() => window.__saidAt")
+            for name, tid in tids.items():
+                kept = after[tid]
+                assert kept["same"] and kept["connected"] and kept["finished"] == "1", (name, kept)
+                if name in repainted:
+                    assert said.get(tid) == {"history": 0, "task": 0}, (name, said)
+                    assert SENT in kept["line"] and UNCONFIRMED not in kept["line"], (name, kept)
+                else:
+                    assert SENT not in kept["line"] and (UNCONFIRMED in kept["line"]) == (name in author), (name, kept)
+            assert not net["endings"], net
+            record["window"] = {"before": before, "after": after}
+            page.evaluate("() => {delete window.__cardReadGate; window.__releaseCardReads();}")
+            for name in FINISHES:
+                headline, says, never = reading(name, name in repainted)
+                if name in repainted:  # the line states the sending; an ending row keeps the words it was written with
+                    never = [words for words in never if words != UNCONFIRMED]
+                look(page, name, "live-acknowledged", headline, says, never)
+            page.screenshot(path=str(evidence / f"{engine}-{mode}-live-acknowledged.png"), animations="disabled")
+            assert not errors.unexpected(), errors
+            page.close()
+
+            def main_history(response):
+                url = urlparse(response.url)
+                return url.path == "/api/chat/history" and not {"chat_id", "cursor", "around"} & set(parse_qs(url.query))
+
+            def stated_by(row):
+                axes = row.get("outcome_axes")
+                return tuple(_stated(axes)) if isinstance(axes, dict) and isinstance(axes.get("objective"), dict) else None
+
+            # A reload, no test hooks: the served history states what the store holds for the same tasks.
+            page = context.new_page()
+            errors = PageErrors(page, engine)
+            with page.expect_response(main_history, timeout=30_000) as served:
+                page.goto(fixture["url"], wait_until="domcontentloaded")
+            assert served.value.ok, served.value.status
+            rows = served.value.json()["messages"]
+            for name, tid in tids.items():
+                # Main annotates the current ending's carrier; a root receipt copying its publication's ending reads that
+                # same current ending (``restate_copied_endings``), so every row of the task states one sending.
+                said = {stated_by(row) for row in rows if row.get("task_id") == tid} - {None}
+                record["reloaded"][name] = sorted(map(str, said))
+                expected = (() if name not in author else ("answer_sent",) if name in repainted
+                            else ("answer_delivery_unconfirmed",))
+                assert said == {expected}, (name, said, [(r.get('role'), r.get('system_type'), r.get('is_progress'),
+                    r.get('task_attempt'), r.get('outcome_final'), tuple(r)) for r in rows if r.get('task_id') == tid])
+            for name in FINISHES:
+                look(page, name, "reloaded", *reading(name, name in repainted))
+            page.screenshot(path=str(evidence / f"{engine}-{mode}-reloaded.png"), animations="disabled")
+
+            # Seed only admission for this separate reader. No Continue operation, new on-wire ending, or edited receipt.
+            prior, later = tids["fail"], "later-episode"
+            binding = {"predecessor_task_id": prior, "successor_task_id": later, "chat_id": 1}
+            claim = {"state": "admitted", "successor_task_id": later, "binding": binding,
+                     "binding_sha256": binding_sha(binding)}
+            write_task_result(root, later, "running", chat_id=1, root_task_id=later, delegation_role="root", task_attempt=1)
+            dialogue_store.append(root, "progress", {"task_id": later, "chat_id": 1, "task_attempt": 1,
+                "content": "Checking the next report", "ts": datetime.now(timezone.utc).isoformat(), "narration": True})
+            patch_document(root, prior, lambda result: {**result, "continued_by": claim})
+            with page.expect_response(main_history, timeout=30_000) as served:
+                page.reload(wait_until="domcontentloaded")
+            assert served.value.ok, served.value.status
+            (prior_row,) = [row for row in served.value.json()["messages"] if row.get("task_id") == prior
+                            and row.get("is_progress") and row.get("outcome_final") is True]
+            assert stated_by(prior_row) == (("answer_sent",) if typed else ("answer_delivery_unconfirmed",)), prior_row
+            offer = record["continued"] = prior_row["continuation_offer"]
+            assert (offer["state"], offer["successor_task_id"]) == ("admitted", later), offer
+            successor = page.locator(f'.chat-live-card[data-task-id="{later}"]')
+            if successor.get_attribute("data-expanded") != "1":
+                successor.locator('[data-live-disclosure]').click()
+            episode = successor.locator('[data-episode="1"] .chat-live-episode-cause')
+            expect(episode).to_contain_text(OVER_FAIL)
+            expect(episode).to_contain_text(SENT if typed else UNCONFIRMED)
+            expect(episode).not_to_contain_text(UNCONFIRMED if typed else SENT)
+            successor.evaluate("el => el.scrollIntoView({block: 'center'})")
+            successor.screenshot(path=str(evidence / f"{engine}-{mode}-continued-episode.png"), animations="disabled")
+            assert not errors.unexpected(), errors
+            context.close()
+        finally:
+            (evidence / f"{engine}-{mode}-wire.json").write_text(
+                json.dumps(record, indent=1, ensure_ascii=False, default=str), encoding="utf-8")
             browser.close()

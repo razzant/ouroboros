@@ -91,10 +91,11 @@ _CONTAINED = """selector => {
 class FakeCore:
     """The census and the Resume door, synthetic: what each POST is answered with, recorded."""
 
-    def __init__(self, works=WORKS, complete=True):
+    def __init__(self, works=WORKS, complete=True, reason=...):
         self.works = copy.deepcopy(list(works))
         self.complete = complete
-        self.posts: list[tuple[str, dict]] = []   # Resume requests: (task id, body)
+        self.reason = reason                      # `panic_recovery_reason`; ... sends none (an older host)
+        self.posts: list[tuple[str, dict | None]] = []   # Resume requests: (task id, body)
         self.stops: list[tuple[str, dict]] = []   # Stop requests: (task id, body)
         self.writes: list[tuple[str, dict]] = []  # any other write the page made (preferences, read receipts)
         self.answers: dict[str, object] = {}
@@ -124,10 +125,11 @@ class FakeCore:
                 "current_questions": [], "current_questions_complete": True,
                 "main_attention": self.attention(), "main_attention_complete": True,
                 "works": [], "rooms": {}, "works_complete": True, "works_gaps": [],
-                "panic_recovery": copy.deepcopy(self.works), "panic_recovery_complete": self.complete}
+                "panic_recovery": copy.deepcopy(self.works), "panic_recovery_complete": self.complete,
+                **({} if self.reason is ... else {"panic_recovery_reason": self.reason})}
 
     def resume(self, route, task_id):
-        body = route.request.post_data_json
+        body = route.request.post_data_json if route.request.post_data else None
         self.posts.append((task_id, body))
         answer = self.answers.get(task_id, "ok")
         if answer == "hold":
@@ -227,12 +229,15 @@ def spa():
         thread.join(timeout=5)
 
 
-def capture(page, name, *, crop=True):
+def capture(page, name, *, crop=True, subject=None):
     root = os.environ.get("OUROBOROS_UI_EVIDENCE_DIR")
     if not root:
         return
     target = Path(root)
     target.mkdir(parents=True, exist_ok=True)
+    if subject is not None:
+        subject.screenshot(path=str(target / f"{name}.png"), animations="disabled")
+        return
     if page.locator(MESSAGE).count():
         page.locator(MESSAGE).scroll_into_view_if_needed()
     page.screenshot(path=str(target / f"{name}.png"), animations="disabled")
@@ -252,6 +257,47 @@ def wait_settled(page):
     """The press's answers are in and its reconciling read has repainted the message."""
     page.wait_for_function("selector => !document.querySelector(`${selector} [data-panic-resume]`)"
                            ".hasAttribute('aria-busy')", arg=MESSAGE, timeout=30_000)
+
+
+@pytest.mark.parametrize('engine', ['chromium', 'webkit'])
+def test_two_resume_doors_distinguish_a_refused_503_from_an_unknown_503(spa, engine, tmp_path, monkeypatch):
+    from playwright.sync_api import expect
+
+    if not os.environ.get('OUROBOROS_UI_EVIDENCE_DIR'):
+        monkeypatch.setenv('OUROBOROS_UI_EVIDENCE_DIR', str(tmp_path))
+    core = FakeCore(works=WORKS[:3])
+    words = 'The supervisor could not admit this request.'
+    plain = {'error': 'resume_unavailable', 'message': words}
+    marked = {**plain, 'resume_refused': True}
+    core.answers.update({'task-digest': (503, marked), 'task-outline': (503, plain)})
+    page, errors = spa(core, engine=engine)
+    budget = page.locator(".owner-action[data-owner-action='task-budget'] [data-resume-run]")
+    assert not core.posts
+    unknown = 'The Resume outcome is unknown; read the task.'
+    for payload, role, expected, frame in [(marked, 'alert', words, 'refused'), (plain, 'status', unknown, 'unknown')]:
+        core.answers['task-budget'] = (503, payload)
+        budget.click()
+        toast = page.locator(f'.toast[role={role}]').filter(has_text=expected)
+        expect(toast.locator('.toast-words')).to_have_text(expected)
+        expect(toast).to_be_visible()
+        expect(budget).to_be_enabled()
+        capture(page, f'resume-{frame}-{engine}', subject=toast)
+        toast.locator('.toast-dismiss').click()
+    assert core.posts == [('task-budget', None), ('task-budget', None)]
+    page.locator(f'{MESSAGE} [data-panic-all]').click()
+    page.locator(f'{MESSAGE} [data-panic-resume]').click()
+    wait_settled(page)
+    after = rows(page)
+    assert (after['task-digest']['outcome'], after['task-digest']['tone']) == (words, 'error')
+    assert (after['task-outline']['outcome'], after['task-outline']['tone']) == (
+        'No answer came back; it may already be back in the queue.', 'neutral')
+    assert (after['task-links']['outcome'], after['task-links']['tone']) == ('Resuming: the task returns to the queue.', 'ok')
+    for tid, frame in [('task-digest', 'refused'), ('task-outline', 'unknown'), ('task-links', 'accepted')]:
+        row = page.locator(f'{MESSAGE} .panic-recovery-row[data-task-id="{tid}"]')
+        expect(row.locator('.panic-recovery-outcome')).to_be_visible()
+        capture(page, f'panic-resume-{frame}-{engine}', subject=row)
+    assert core.posts[2:] == [(w['task_id'], {'expected_panic_hold_id': w['panic_hold_id']}) for w in WORKS[:3]]
+    assert not core.stops and not errors
 
 
 def test_expired_panic_row_crosses_to_close_without_joining_the_resume_selection(spa):
@@ -577,4 +623,74 @@ def test_an_empty_first_list_that_is_not_whole_is_one_notice(spa):
     core.since = "run-2"
     page.locator("#toast-stack .toast").wait_for()
     assert core.posts == [] and core.stops == [], "the notice and its × run nothing"
+    assert errors == []
+
+
+def _reads(page, core, more=2):
+    """Wait until the page has read the state `more` times again (its poll), so a quiet answer is a settled one."""
+    seen, deadline = core.state_reads, 30_000
+    while core.state_reads < seen + more and deadline > 0:
+        page.wait_for_timeout(250)
+        deadline -= 250
+    assert core.state_reads >= seen + more, core.state_reads
+
+
+def _main_left_and_back(page):
+    page.locator('#primary-sidebar [data-nav-page="settings"]').click()
+    page.locator('#primary-sidebar [data-nav-page="chat"]').click()
+
+
+NONE = "() => document.querySelectorAll('#toast-stack .toast').length === 0"
+
+
+@pytest.mark.parametrize("engine", ["chromium", "webkit"])
+def test_only_a_failed_census_read_speaks_and_startup_or_an_unowned_queue_is_quiet(spa, engine):
+    """#4378: the host says why its list is not whole. A ready host's failed read is the notice with Retry; a saved queue
+    not in this host's custody (a boot without a provider, every visit) is quiet and withdraws a notice standing, so a
+    return to Main brings nothing back; an older host's silence, or a reason this page does not know, leaves the flag
+    alone to decide, as before. A close holds for the host run, through a whole read. Nothing here resumes any work."""
+    # A phone under a finger: a standing failure, then the quiet reason withdraws it there, and the phone stays quiet.
+    phone = FakeCore(works=[], complete=False, reason="read_failed")
+    page, errors = spa(phone, engine=engine, viewport=PHONE, theme="light", touch=True, ready="#toast-stack .toast")
+    phone.reason = "queue_unowned"
+    page.wait_for_function(NONE)
+    _reads(page, phone)
+    assert page.locator("#toast-stack .toast").count() == 0 and page.locator(MESSAGE).count() == 0
+    if engine == "chromium":
+        capture(page, "panic-reason-queue-unowned-quiet", crop=False)
+    assert errors == [], "the phone's own page errors"
+    page.close()
+
+    core = FakeCore(works=[], complete=False, reason="read_failed")
+    page, errors = spa(core, engine=engine, ready="#toast-stack .toast")
+    toast = page.locator("#toast-stack .toast")
+    assert toast.locator(".toast-words").inner_text() == "Saved work could not be checked for anything waiting to resume."
+    if engine == "chromium":
+        capture(page, "panic-reason-read-failed-notice", crop=False)
+    reads = core.state_reads
+    toast.get_by_role("button", name="Retry").click()
+    page.wait_for_function("() => document.querySelectorAll('#toast-stack .toast:not(.is-hiding)').length === 1")
+    assert core.state_reads > reads, "Retry read the state again"
+    core.reason = "queue_unowned"
+    page.wait_for_function(NONE)
+    _main_left_and_back(page)
+    _reads(page, core)
+    core.reason = "not_ready"
+    _reads(page, core)
+    assert page.locator("#toast-stack .toast").count() == 0, "a quiet reason withdrew it; a return brings nothing back"
+    for reason in ("a_reason_from_a_newer_host", ...):  # the flag alone, as before: told again
+        core.reason = "queue_unowned"
+        page.wait_for_function(NONE)
+        core.reason = reason
+        page.locator("#toast-stack .toast").wait_for()
+    # Closed by the person, it stays closed for this host run, though a whole read ends the episode in between.
+    core.reason = "read_failed"
+    page.locator("#toast-stack .toast:not(.is-hiding)").get_by_role("button", name="Dismiss notice").click()
+    page.wait_for_function(NONE)
+    core.complete, core.reason = True, None
+    _reads(page, core)
+    core.complete, core.reason = False, "read_failed"
+    _reads(page, core)
+    assert page.locator("#toast-stack .toast").count() == 0, "closed in this run: a failure after a whole read says nothing"
+    assert core.posts == [] and core.stops == [], "neither the notice nor its Retry resumes anything"
     assert errors == []

@@ -247,6 +247,7 @@ RETENTION_MARKER = "OUROBOROS_RETAINED.txt"
 SCRATCH_MARKER = "OUROBOROS_TEST_SCRATCH.txt"
 # Logical ownership is outside the workspace handed to a session or a top-level gate.
 SCRATCH_CONTAINER_MARKER = ".ouroboros-scratch"
+PREFLIGHT_OWNER_MARKER = ".ouroboros-preflight-owner.json"
 SCRATCH_WORKSPACE = "w"
 
 
@@ -470,6 +471,10 @@ def gate_root(*, evidence=None) -> Path:
         container = Path(tempfile.mkdtemp(prefix="obs-preflight-", dir=default_temp_parent())).resolve()
         identity = new_scratch_identity(container)
         write_scratch_marker(container, identity["nonce"])
+        with (container / PREFLIGHT_OWNER_MARKER).open("xb") as stream:
+            stream.write((f'{{"pid": {os.getpid()}}}\n').encode("utf-8"))
+            stream.flush()
+            os.fsync(stream.fileno())
         root = container / SCRATCH_WORKSPACE
         root.mkdir()
         if evidence is not None:
@@ -541,3 +546,25 @@ def isolated_environment(root: Path, repo: Path, *, source=None, keep=(), create
         **bundled_git_paths(env),
     })
     return env
+
+
+EVIDENCE_POINTER = "OUROBOROS_TEST_EVIDENCE.txt"  # in a test owner's root from before its first process to its end
+MANAGED_PACKAGES = "managed-packages"  # beneath a commit gate's root: the base of its copy of the managed packages
+
+
+def active_managed_user_base(startup_site) -> str:
+    """Recognize a gate copy using the caller's already initialized site, or None under isolated startup.
+
+    The early environment helper never loads site or asks it to initialize a path. Only a real gate user site
+    already on this process's import path can carry its base to an ordinary child.
+    """
+    if sys.flags.no_site or getattr(startup_site, "ENABLE_USER_SITE", None) is not True:
+        return ""
+    base, user_site = startup_site.USER_BASE, startup_site.USER_SITE
+    if not isinstance(base, str) or not os.path.isabs(base) or os.path.basename(base) != MANAGED_PACKAGES:
+        return ""
+    if not isinstance(user_site, str) or not os.path.isabs(user_site):
+        return ""
+    physical = os.path.normcase(os.path.realpath(base)) == os.path.normcase(os.path.normpath(base))
+    owned = os.path.isfile(os.path.join(os.path.dirname(base), EVIDENCE_POINTER))
+    return base if physical and owned and os.path.abspath(user_site) in sys.path else ""
