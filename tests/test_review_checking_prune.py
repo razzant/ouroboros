@@ -616,33 +616,109 @@ def test_a_receipted_seat_saves_its_ordinary_files_beside_a_named_gap_before_it_
     assert receipt["gaps"] == [{"path": "nested", "reason": "nested_git_worktree_not_captured"}]
     assert _saved_residual(root, wanted) and not area.exists()
 
+def _git(cwd, *args):
+    import subprocess
+
+    return subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True, text=True).stdout.strip()
+
+
+def _own_repository(path):
+    """A Git repository of the reviewer's own with two commits at ``path``; its tip."""
+    path.mkdir(parents=True)
+    for args in (("init", "-q"), ("config", "user.email", "a@b"), ("config", "user.name", "a")):
+        _git(path, *args)
+    for value in (b"134.26\n", b"136.20\n"):
+        (path / "sample.tsv").write_bytes(value)
+        _git(path, "add", "sample.tsv")
+        _git(path, "commit", "-qm", "measure")
+    return _git(path, "rev-parse", "HEAD")
+
+
 @pytest.mark.parametrize("release", ["terminal", "prune"])
-def test_a_receipted_seat_whose_residual_the_container_refuses_now_stays_for_the_next_pass(tmp_path, monkeypatch,
-                                                                                          release):
-    """While another reader holds the task's container past its wait, the residual of a receipted seat cannot be
-    saved: the copy stays with the file, and the next prune pass saves the file and releases the copy."""
+@pytest.mark.parametrize("obstacle", ["container_busy", "copy_fails", "own_repository"])
+def test_a_receipted_seat_goes_whatever_its_second_capture_could_not_save(tmp_path, monkeypatch, release, obstacle):
+    """The second capture of a receipted seat is best effort and never keeps the copy (the owner's decision: save what
+    can be saved and always release, as before that capture existed). The task's container held by another reader past
+    its wait: nothing more is saved. A file whose private stage copy cannot be written, and a repository of the
+    reviewer's own under a folder the patch rules leave out: the ordinary file beside it is saved. The copy goes at
+    once in all three, at the run's end and in the prune pass."""
     import contextlib
+    import errno
 
     from ouroboros import task_source_store as tss
 
     operation = "op-" + release
     root, area, wanted = _receipted_seat_with_cache_file(tmp_path, operation, gitlink=False)
+    (area / ".cache" / "summary.txt").write_bytes(b"summary of the calibration")
     _custody(monkeypatch, settled=[area])
-    seed = "source_handles/context_checkpoints/other.bin"
-    tss.put_source(root, TASK, seed, b"another readable source", category="context_checkpoints", source_id="seed")
-    with monkeypatch.context() as short_wait, contextlib.closing(tss.iter_source_chunks(root, TASK, seed)) as reader:
-        short_wait.setattr(tss, "_remaining_timeout", lambda _deadline: 0.1)
-        assert next(reader) == b"another readable source"
+
+    def finish():
         if release == "terminal":
             rc.terminal_seat_evidence(root, TASK, operation, {"summary": {"state": "succeeded"}})
         else:
-            assert rp.prune_review_checkouts(root, set())["kept"] == 1
-    assert rc._receipt(root, TASK, operation)["status"] == "retained"
-    assert area.is_dir() and (area / ".cache" / "calibration.bin").read_bytes() == wanted
-    assert not _saved_residual(root, wanted)
+            assert rp.prune_review_checkouts(root, set())["released"] == 1
 
-    assert rp.prune_review_checkouts(root, set())["released"] == 1
-    assert _saved_residual(root, wanted) and not area.exists()
+    if obstacle == "container_busy":
+        seed = "source_handles/context_checkpoints/other.bin"
+        tss.put_source(root, TASK, seed, b"another readable source", category="context_checkpoints", source_id="seed")
+        with monkeypatch.context() as short_wait, contextlib.closing(tss.iter_source_chunks(root, TASK, seed)) as reader:
+            short_wait.setattr(tss, "_remaining_timeout", lambda _deadline: 0.1)
+            assert next(reader) == b"another readable source"
+            finish()
+        saved = {"calibration": False, "summary": False}
+    elif obstacle == "copy_fails":
+        real_open, failed = os.open, []
+
+        def full_stage(path, flags, *args, **kwargs):  # the first private stage copy meets a full volume
+            if flags & os.O_EXCL and Path(os.fspath(path)).name.startswith("blob-") and not failed:
+                failed.append(os.fspath(path))
+                raise OSError(errno.ENOSPC, "No space left on device", os.fspath(path))
+            return real_open(path, flags, *args, **kwargs)
+
+        with monkeypatch.context() as full:
+            full.setattr(os, "open", full_stage)
+            finish()
+        assert len(failed) == 1
+        saved = {"calibration": False, "summary": True}  # entries are staged in sorted order
+    else:
+        _own_repository(area / ".cache" / "bisect-fixture")
+        finish()
+        saved = {"calibration": True, "summary": True}
+    assert rc._receipt(root, TASK, operation)["status"] == "retained" and not area.exists()
+    assert _saved_residual(root, wanted) is saved["calibration"]
+    assert _saved_residual(root, b"summary of the calibration") is saved["summary"]
+
+
+@pytest.mark.parametrize("layout", ["thread", "successor"])
+def test_a_finished_seat_whose_receipt_lives_under_another_operation_goes_with_a_repository_in_its_evidence(
+        tmp_path, monkeypatch, layout):
+    """A thread seat's copy and a copy handed to a successor run keep their receipt under the holder operation's
+    folder, not under the copy's own. A reviewer's repository inside the evidence folder is held whole by that
+    receipt's capture (its Git folder included), and the finished copy is released."""
+    import subprocess
+
+    from ouroboros import review_continuation
+
+    repo, root = tmp_path / "author", tmp_path / "data"
+    _own_repository(repo)
+    source = rc.freeze_checking_source(repo, data_root=root, subject=rc.SUBJECT_INDEX)
+    operation = "turn-b"
+    if layout == "thread":
+        area = Path(rc.thread_seat_area(root, TASK, "plan_review:seat", source, operation_id=operation))
+    else:
+        area = Path(rc.prepare_seat_area(root, TASK, "turn-a", source))
+        rc.terminal_seat_evidence(root, TASK, "turn-a", {"summary": {"state": "interrupted"}}, hold=True)
+        review_continuation.transfer_checking_copy(root, TASK, "turn-a", operation)
+    tip = _own_repository(area / rc.EVIDENCE_DIRNAME / "comparison")
+    _custody(monkeypatch, settled=[area])
+    if layout == "thread":
+        assert rc.terminal_seat_evidence(root, TASK, operation, {"summary": {"state": "succeeded"}})["status"] == "retained"
+        assert rp.prune_review_checkouts(root, {TASK})["kept"] == 1 and area.is_dir()  # its task lives: the thread stays
+    assert rp.prune_review_checkouts(root, set())["released"] == 1 and not area.exists()
+    receipt = rc._receipt(root, TASK, operation)
+    kept = Path(receipt["evidence_dir"]) / "files" / rc.EVIDENCE_DIRNAME / "comparison"
+    assert receipt["status"] == "retained" and area.parent != Path(receipt["evidence_dir"]).parent
+    assert subprocess.run(["git", "rev-parse", "HEAD"], cwd=kept, capture_output=True, text=True).stdout.strip() == tip
 
 
 def _finish(monkeypatch, root, area, operation, release):
@@ -711,100 +787,3 @@ def test_a_seat_without_a_receipt_keeps_its_copy_when_its_residual_cannot_be_tak
         assert rp.prune_review_checkouts(root, set(), now=time.time() + LATER)["kept"] == 1
     assert rc._receipt(root, TASK, operation)["status"] == "capture_failed"
     assert area.is_dir() and not _saved_residual(root, cache)
-
-
-@pytest.mark.parametrize("release", ["terminal", "prune"])
-@pytest.mark.parametrize("fault", ["stage_refused", "file_size_limit"])
-def test_a_receipted_seat_whose_file_cannot_be_copied_now_stays_and_the_next_pass_saves_it(tmp_path, monkeypatch,
-                                                                                          release, fault):
-    """An opened file whose bytes cannot be copied to the private stage (a refused stage write, a file-size limit)
-    is a failed write, not an entry the capture cannot take: the copy stays with both files, and the next pass, with
-    the fault gone, saves both and releases the copy."""
-    import contextlib
-    import errno
-
-    operation = "op-" + release
-    root, area, cache = _receipted_seat_with_cache_file(tmp_path, operation, gitlink=False)
-    large = area / ".cache" / "calibration.tsv"
-    large.write_bytes(b"16\t193\t37.12378\n" * 150_000)
-    wanted = large.read_bytes()
-    with contextlib.ExitStack() as faults:
-        if fault == "stage_refused":
-            real_open = os.open
-
-            def refuse_stage(name, flags, *args, **kwargs):
-                if Path(name).parent.name.startswith("obo-residual-stage-") and flags & os.O_CREAT:
-                    raise OSError(errno.ENOSPC, "no space left at the private stage")
-                return real_open(name, flags, *args, **kwargs)
-
-            faults.enter_context(monkeypatch.context()).setattr(os, "open", refuse_stage)
-        else:
-            resource = pytest.importorskip("resource")
-            signal = pytest.importorskip("signal")
-            if not hasattr(signal, "SIGXFSZ"):
-                pytest.skip("no file-size limit signal on this platform")
-            soft, hard = resource.getrlimit(resource.RLIMIT_FSIZE)
-            previous = signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
-            faults.callback(signal.signal, signal.SIGXFSZ, previous)
-            resource.setrlimit(resource.RLIMIT_FSIZE, (1 << 20, hard))
-            faults.callback(resource.setrlimit, resource.RLIMIT_FSIZE, (soft, hard))
-        receipt = _finish(monkeypatch, root, area, operation, release)
-    assert receipt["status"] == "retained" and receipt["gaps"] == []
-    assert area.is_dir() and large.read_bytes() == wanted and not _saved_residual(root, wanted)
-
-    assert rp.prune_review_checkouts(root, set())["released"] == 1
-    assert _saved_residual(root, wanted) and _saved_residual(root, cache) and not area.exists()
-
-
-@pytest.mark.parametrize("release", ["terminal", "prune"])
-@pytest.mark.parametrize("named", [False, True, "evidence"], ids=["unnamed", "named", "held_as_evidence"])
-def test_an_untracked_repository_the_receipt_does_not_name_keeps_the_seat(tmp_path, monkeypatch, release, named):
-    """A reviewer's own repository under ``.cache/`` (the patch rules leave it out, so the seat's receipt does not see
-    it): its commits are in no capture, so the copy stays with a ``nested_repository`` hold; the same repository named
-    by the receipt's gaps goes with the copy, and so does one in the evidence folder, which the seat's own capture
-    holds whole with its Git folder."""
-    import subprocess
-
-    def git(cwd, *args):
-        return subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True, text=True).stdout.strip()
-
-    operation = "op-" + release
-    root, area, cache = _receipted_seat_with_cache_file(tmp_path, operation, gitlink=False)
-    nested = area / (rc.EVIDENCE_DIRNAME if named == "evidence" else ".cache") / "bisect-fixture"
-    nested.mkdir(parents=True)
-    for args in (("init", "-q"), ("config", "user.email", "a@b"), ("config", "user.name", "a")):
-        git(nested, *args)
-    for value in (b"134.26\n", b"136.20\n"):
-        (nested / "sample.tsv").write_bytes(value)
-        git(nested, "add", "sample.tsv")
-        git(nested, "commit", "-qm", "measure")
-    tip = git(nested, "rev-parse", "HEAD")
-    (nested / "measurement.txt").write_bytes(b"fixture result 12.73\n")
-    if named is True:
-        real_delta = rc._git_delta
-
-        def naming_delta(area_, source, evidence, gaps, *args, **kwargs):
-            delta = real_delta(area_, source, evidence, gaps, *args, **kwargs)
-            gaps.append({"path": ".cache/bisect-fixture", "reason": "nested_git_worktree_not_captured"})
-            return delta
-
-        monkeypatch.setattr(rc, "_git_delta", naming_delta)
-    _custody(monkeypatch, settled=[area])
-    holds = []
-    if release == "terminal":
-        rc.terminal_seat_evidence(root, TASK, operation, {"summary": {"state": "succeeded"}})
-    else:
-        holds = rp.prune_review_checkouts(root, set())["holds"]
-    receipt = rc._receipt(root, TASK, operation)
-    assert receipt["status"] in ("retained", "partial")
-    if named == "evidence":
-        kept = Path(receipt["evidence_dir"]) / "files" / rc.EVIDENCE_DIRNAME / "bisect-fixture"
-        assert (kept / "measurement.txt").read_bytes() == b"fixture result 12.73\n"
-        assert subprocess.run(["git", "rev-parse", "HEAD"], cwd=kept, capture_output=True, text=True).stdout.strip() == tip
-    if named:
-        assert not area.exists()
-    else:
-        assert area.is_dir() and git(nested, "rev-parse", "HEAD") == tip
-        assert (nested / "measurement.txt").read_bytes() == b"fixture result 12.73\n"
-        if release == "prune":
-            assert "nested_repository" in json.dumps(holds)
