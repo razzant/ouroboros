@@ -1,0 +1,59 @@
+# Temporary qualification branch only. The checkout under test is the product commit,
+# without this job. All case names come from that repository's synthetic test suite.
+name: Task map · baseline for eight neighbouring cases
+on:
+  push:
+    branches: ['qa/loupe-base-a97d6260']
+permissions:
+  contents: read
+jobs:
+  browser:
+    runs-on: ubuntu-latest
+    timeout-minutes: 210
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: 'a97d62609bc6489e7c85ed9fd4cbf177e3c3783f'
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Verify checkout
+        run: test "$(git rev-parse HEAD)" = 'a97d62609bc6489e7c85ed9fd4cbf177e3c3783f'
+      - uses: ./.github/actions/setup-python-env
+        with:
+          interpreter: shipped
+          install-project: 'false'
+      - name: Install the lane's browsers and Node
+        timeout-minutes: 65
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/ui-browsers
+        run: python -I -S scripts/ci_browser_install.py --pinned-node chromium webkit
+      - name: Test the named UI and history cases
+        id: check
+        timeout-minutes: 125
+        env:
+          OUROBOROS_RUN_UI_SMOKE: '1'
+          OUROBOROS_EXPECT_BROWSER_ENGINES: chromium,webkit
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/ui-browsers
+          PLAYWRIGHT_NODEJS_PATH: ${{ github.workspace }}/node-standalone/bin/node
+        shell: bash
+        run: |
+          set -euo pipefail
+          targets=(
+            'tests/test_completion_browser.py::test_unfinished_project_parent_preserves_running_child_and_full_output[chromium-1440]'
+            'tests/test_completion_browser.py::test_unfinished_project_parent_preserves_running_child_and_full_output[webkit-390]'
+            'tests/test_history_continuity_browser.py::test_wheel_aimed_at_a_card_moves_the_feed_unless_a_scroller_there_consumes_it[chromium]'
+            'tests/test_result_review_cards_browser.py::test_a_late_outcome_keeps_its_microsecond_order_on_root_and_child_cards[chromium]'
+            'tests/test_result_review_cards_browser.py::test_a_late_outcome_keeps_its_microsecond_order_on_root_and_child_cards[webkit]'
+            'tests/test_ui_smoke_playwright.py::test_ui_smoke_live_card_mutations_preserve_viewport[chromium]'
+            'tests/test_ui_smoke_playwright.py::test_ui_smoke_live_card_mutations_preserve_viewport[webkit]'
+            'tests/test_verification_check_row_browser.py::test_failed_check_row_live_expanded_finished_and_replayed[webkit]'
+          )
+          test "${#targets[@]}" -eq 8
+          python -I -S scripts/safe_test.py --timeout 7200 --evidence-dir "$RUNNER_TEMP/loupe-raw" -- python -m pytest -o addopts= -q -rfEs --tb=short --timeout=240 --ci-evidence-dir "$RUNNER_TEMP/ci-evidence/loupe" "${targets[@]}"
+          python -I -c 'import json,sys;r=json.load(open(sys.argv[1]))["reports"]; wanted=set(sys.argv[2:]); got={x["nodeid"] for x in r if x["phase"]=="call" and x["outcome"]=="passed"}; assert got==wanted and not any(x["outcome"]!="passed" for x in r); print(f"All {len(got)} named UI and history cases passed")' "$RUNNER_TEMP/ci-evidence/loupe/results.json" "${targets[@]}"
+      - name: Retain case-level final outcomes
+        if: ${{ !cancelled() }}
+        uses: ./.github/actions/test-evidence
+        with:
+          name: task-map-browser
+          passes: loupe=${{ steps.check.outcome }}
