@@ -246,7 +246,7 @@ export function allowOffer(form) {
  */
 export function createSecretRequestForms({ apiFetch, accept = () => {}, showToast = () => {}, canUse = () => true,
     host = () => document.body, bindFocus = bindDialogFocus, bindReveal = bindSecretReveal,
-    paintHead = () => false, waitMs = WAIT_MS, confirm = () => null } = {}) {
+    paintHead = () => false, waitMs = WAIT_MS, confirm: confirmLook = () => null } = {}) {
     let disposed = false;
     const views = new Map();  // card node -> its view
     const forms = new Map();  // request -> its form: outlives any one card node
@@ -780,7 +780,7 @@ export function createSecretRequestForms({ apiFetch, accept = () => {}, showToas
         form.attempt = attempt;
         form.pending = true;
         repaintCards(form);
-        const check = confirm(card);
+        const check = confirmLook(card);
         if (check) {
             const current = await check;
             if (disposed || form.attempt !== attempt) return;

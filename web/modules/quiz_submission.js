@@ -43,7 +43,7 @@ function validRecord(value, quiz) {
 }
 
 export function createQuizSubmission({ apiFetch, readQuestion, accept, canUse, onDomWrite, showToast = () => {},
-    paintHead = () => false, storage = () => globalThis.localStorage, waitMs = WAIT_MS, confirm = () => null }) {
+    paintHead = () => false, storage = () => globalThis.localStorage, waitMs = WAIT_MS, confirm: confirmLook = () => null }) {
     const views = new Map();
     let disposed = false;
     const alive = view => !disposed && views.get(view.card) === view;
@@ -365,7 +365,7 @@ export function createQuizSubmission({ apiFetch, readQuestion, accept, canUse, o
                 ...(Number.isInteger(index) ? { option_index: index } : {}),
                 ...(text ? { comment: text } : {}) } };
         save(view, 'attempt');
-        void dispatch(view, confirm(card)); // synchronous pending paint precedes the first await/network call
+        void dispatch(view, confirmLook(card)); // synchronous pending paint precedes the first await/network call
     }
     function localChange(event) {
         for (const view of views.values()) {
