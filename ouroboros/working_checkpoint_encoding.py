@@ -17,7 +17,7 @@ WORKING_PARTS_CALL_TYPE = "working_parts"  # the per-attempt manifest listing th
 
 
 def _list_working_parts(ctx: Any, root: Path, parts: Dict[str, bytes]) -> int:
-    """Write the parts new to this attempt into the CAS and list them in the attempt's manifest.
+    """Write the parts new to this attempt into the task's call container and list them in the attempt's manifest.
 
     The manifest holds the union of every part this attempt's checkpoints ever named (a part a
     later state drops is still a listed blob the packer retires with the task, never an orphan);
@@ -46,7 +46,7 @@ def _list_working_parts(ctx: Any, root: Path, parts: Dict[str, bytes]) -> int:
     if not new:
         return 0
     union = dict(listed)
-    union.update(write_parts(root, new))
+    union.update(write_parts(root, new, task_id=task_id))
     created_at = getattr(ctx, "_working_parts_created_at", None)
     write_call_manifest(root, task_id=task_id, call_id=call_id, manifest={
         "call_type": WORKING_PARTS_CALL_TYPE, "task_attempt": attempt, "shared_parts": list(union.values()),

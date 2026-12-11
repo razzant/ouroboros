@@ -1,6 +1,6 @@
 // Dashboard -> Storage: who removes or shrinks what a place holds, and how its last pass ended, as one plain line
-// (server `removers`, ouroboros/storage_removers.py, read fresh on every answer). Unknown, unavailable, unsupported
-// and unconfirmed are said as such, never as zero or done.
+// (server `removers`, ouroboros/storage_removers.py, read fresh on every answer). Unknown, unavailable and
+// unsupported are said as such, never as zero or done.
 
 import { fmt } from './i18n.js';
 import { holdsPhrase } from './storage_free.js';
@@ -10,7 +10,6 @@ const JOB_WORDS = {
     runtime_retirement: 'Retirement',
     saved_states: 'Saved states for exact return',
     custody_trash: 'Deleting moved folders',
-    evidence_packing: 'Evidence packing',
     record_compression: 'Compression',
     drive_settlement: 'Work folder settlement',
     copy_retirement: 'Worktree retirement',
@@ -26,13 +25,6 @@ const JOB_STATES = {
     never: '{job}: not run yet',
     unsupported: '{job}: not supported on this system',
     unavailable: '{job}: unknown, its record could not be read',
-};
-// What an archiver pass that is not running waits for (`index_retry`: what its last pass was held by).
-const PACKING_WAITS = {
-    continue: '{job}: waiting to continue',
-    space: '{job}: waiting for disk space',
-    lock: '{job}: waiting for the archive index',
-    space_and_lock: '{job}: waiting for disk space and the archive index',
 };
 
 function engineLine(fact, now) {
@@ -63,25 +55,8 @@ function compressionLine(fact, job) {
     return fact.state === 'pending' ? fmt('{line}, in progress', { line }) : line;
 }
 
-/** The archiver's own words for a state, '' for the shared ones. A process the server looked at says when it looked,
- *  so a page left open never claims more than that look; an earlier run's error does not speak over it. A pass that is
- *  not running says what its unfinished work waits for; one that finished stays done and says what it left. */
-function packingPhrase(fact, job, now) {
-    const when = whenLabel(fact.observed_at, now);
-    if (fact.state === 'running') return fmt('{job}: running, seen {when}', { job, when });
-    if (fact.state === 'unconfirmed') return fmt('{job}: could not tell if it is running, looked {when}', { job, when });
-    if (fact.last_error) return '';
-    const n = fact.waiting > 0 ? number(fact.waiting) : '';
-    if (fact.state === 'done') return n && fmt('{job}: pass finished, {n} still pending', { job, n });
-    if (fact.state !== 'pending') return '';
-    const line = fmt(PACKING_WAITS[fact.index_retry] || PACKING_WAITS.continue, { job });
-    return n ? fmt('{line}, {n} left', { line, n }) : line;
-}
-
 function jobPhrase(fact, now) {
     const job = fmt(JOB_WORDS[fact.id] || String(fact.id));
-    const packing = fact.id === 'evidence_packing' ? packingPhrase(fact, job, now) : '';
-    if (packing) return packing;
     if (fact.last_error) {
         return fmt('{job}: stopped by an error ({error}, {when})', { job, error: fact.last_error.class, when: whenLabel(fact.last_error.at, now) });
     }
@@ -106,7 +81,3 @@ export function removerLine(removers, now = new Date()) {
     const facts = Array.isArray(removers) ? removers.filter((fact) => fact && fact.id) : [];
     return facts.map((fact) => (fact.id === 'engine' ? engineLine(fact, now) : jobPhrase(fact, now))).join(' · ');
 }
-
-/** Whether a line says a process the server saw running: that look ages, so a page on screen reads again. */
-export const removersRunning = (removers) => Object.values(removers || {}).flat()
-    .some((fact) => fact?.state === 'running' && Boolean(fact.observed_at));

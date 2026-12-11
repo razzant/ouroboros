@@ -28,6 +28,7 @@ from ouroboros import artifacts, confined_files, evidence_packs
 from ouroboros.gateway import task_archive
 from ouroboros.task_custody import own_child_drives, store_artifact_view, task_artifact_stores
 from ouroboros.task_results import load_task_result, write_task_result
+from tests import _legacy_packs as legacy
 from tests.test_task_file_serving import TASK, _client, _split_child
 
 
@@ -183,16 +184,14 @@ def test_real_http_packed_source_preserves_placement_index_authority(tmp_path):
                                              data=raw, extension="json", loose=True)
     write_task_result(data, TASK, "completed", completion_observations={"source_ref": ref})
     loose = artifacts.task_artifact_dir_path(data, TASK) / ref["path"]
-    pack, sidecar = evidence_packs.write_pack(data, TASK, 1, [{"sha256": ref["sha256"], "size": len(raw),
-        "kind": evidence_packs.CHECKPOINT, "path": ref["path"], "source": loose}])
+    pack, sidecar = legacy.write_pack(data, TASK, 1, [legacy.member(raw, path=ref["path"])])
     loose.unlink()
     index = evidence_packs.packs_dir(data) / evidence_packs.INDEX_NAME
     with _http(data) as client:
         response = client.get(_url(Path(ref["path"]).name), params={"source": ref["path"]})
         assert (response.status_code, response.content) == (200, raw)
         assert not index.exists()  # the task's own sidecar answered; the shared index is the packer's to build
-        evidence_packs.ensure_index(data)  # the pass's one rebuild, before its writer (``index_upsert``)
-        evidence_packs.index_upsert(data, pack, sidecar)  # as the packer does before it unlinks a loose handle
+        legacy.index(data, pack, sidecar)  # the index the packer built once it had published the pack
         # A warm placement remains usable if its sidecar is damaged.
         (index.parent / evidence_packs.sidecar_name(TASK, 1)).write_text("{")
         cached = client.get(_url(Path(ref["path"]).name), params={"source": ref["path"]})

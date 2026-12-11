@@ -333,3 +333,20 @@ def test_failing_receipt_of_ignored_entries_does_not_keep_a_pinned_candidate(can
     assert body.verdict_holds(row, verdict, data_dir=data) is True  # the pin holds the work; the receipt is best effort
     assert wt.prune_orphans(retention_days=0) == {"removed": 1, "kept": 0}
     assert not ctx.repo_dir.exists()
+
+
+def test_an_assume_unchanged_edit_beside_an_ignored_file_is_captured_before_the_candidate_goes(candidate):
+    """The candidate's inventory is the residual capture's: an edit its index marks ``assume-unchanged`` is unique work
+    kept on the pin, not released with the checkout because only an ignored file stood beside it."""
+    from tests.body_candidate_support import git
+
+    ctx, data, _root = candidate
+    repo = ctx.repo_dir
+    git(repo, "update-index", "--assume-unchanged", "ouroboros/version.py")
+    (repo / "ouroboros" / "version.py").write_text("def get_version():\n    return 'edited'\n", encoding="utf-8")
+    (repo / "local-notes").mkdir()
+    (repo / "local-notes" / "scratch.txt").write_text("ignored\n", encoding="utf-8")
+    row = body.find(ctx.task_id, data)
+    verdict = body.retention_verdict(row, expired=True, data_dir=data)
+    assert verdict["reason"] == "preserved_on_pin", verdict
+    assert git(repo, "show", f"{verdict['pin']}:ouroboros/version.py") == "def get_version():\n    return 'edited'"

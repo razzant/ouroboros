@@ -29,6 +29,7 @@ import copy
 import json
 import os
 import pathlib
+import sqlite3
 import stat
 import tempfile
 from contextlib import ExitStack
@@ -471,12 +472,13 @@ def resolve_selection(ctx: Any, entries: List[Dict[str, Any]], receiving: Any = 
                             "detail": f"{type(exc).__name__}: {exc}"})
             continue
         try:
-            if not target.exists():
+            contained = None if target.exists() else _contained_capture(ctx, binding, target)
+            if not contained and not target.exists():
                 from ouroboros.evidence_packs import materialize_path
 
                 materialize_path(target)  # a packed checkpoint handle reads back as read_file reads it
-            mode = target.stat().st_mode
-        except OSError as exc:
+            mode = stat.S_IFREG if contained else target.stat().st_mode
+        except (OSError, ValueError) as exc:  # ValueError: a damaged container's verdict on a selected capture
             results.append({**row, "status": "missing", "source": str(target), "detail": str(exc)})
             continue
         if not stat.S_ISREG(mode):
@@ -485,7 +487,8 @@ def resolve_selection(ctx: Any, entries: List[Dict[str, Any]], receiving: Any = 
             continue
         resolved.append({**row, "source": str(target), **({"read_as": read_as} if read_as else {}),
                          **({"read_path": read_path} if read_as and read_path != str(target) else {}),
-                         **({"_expected": expected} if expected else {})})
+                         **({"_expected": expected} if expected else {}),
+                         **({"_contained": contained} if contained else {})})
         results.append({**row, "status": "checked", "source": str(target)})
     if any(row["status"] not in {"checked", "deferred"} for row in results):
         raise InputSelectionError("input_files_unavailable", (
@@ -501,6 +504,7 @@ def copy_selection(rows: List[Dict[str, Any]], root: Optional[pathlib.Path], *, 
     place (no second copy). An occupied address keeps its bytes only when they are these exact
     bytes; anything else refuses, never overwritten. A scheduled receiver must also admit the actual
     address before it is published. Any failure refuses the whole selection."""
+    from ouroboros import task_source_store as tss
     from ouroboros.artifact_storage import temporary_sibling
     from ouroboros.artifacts import ArtifactIdentityError, copy_artifact_file, stream_artifact_file
 
@@ -512,9 +516,11 @@ def copy_selection(rows: List[Dict[str, Any]], root: Optional[pathlib.Path], *, 
     for index, row in enumerate(rows):
         base = identity(row)
         name = row["path"] if "git_range" in row else pathlib.PurePath(row["source"]).name
+        staging = None
         try:
             recorded = {"sha256": row["sha256"], "size": row["size"]} if row.get("local") else {}
-            expected = _agreed_input_identity(row.get("_expected", {}), recorded) or None
+            expected = _agreed_input_identity(row.get("_expected", {}), recorded,
+                                              row.get("_contained", ((), {}))[1]) or None
             if root is None:
                 measured, local = stream_artifact_file(row["local"], expected=expected), pathlib.Path(row["local"])
             else:
@@ -522,23 +528,25 @@ def copy_selection(rows: List[Dict[str, Any]], root: Optional[pathlib.Path], *, 
                 origin = row.get("local") or row.get("_origin") or row["source"]
                 from ouroboros import work_domain
 
-                if work_domain.is_work(origin):  # a work file's bytes: the streamed confined intake, never a service open
+                if row.get("_contained"):  # a capture only its task's container holds: its verified rows, staged
+                    staging.parent.mkdir(parents=True, exist_ok=True)
+                    with staging.open("xb") as sink:
+                        for chunk in tss.iter_source_chunks(*row["_contained"][0]):
+                            sink.write(chunk)
+                    measured = stream_artifact_file(staging, expected=expected)
+                elif work_domain.is_work(origin):
+                    # a work file's bytes: the streamed confined intake, never a service open
                     staging.parent.mkdir(parents=True, exist_ok=True)
                     with staging.open("xb") as sink:
                         measured = work_domain.measure(origin, sink)
                     if any((expected or {}).get(key) not in (None, "") and expected[key] != measured[key]
                            for key in ("sha256", "size")):
-                        staging.unlink(missing_ok=True)
                         raise ArtifactIdentityError(f"selected input changed: {origin}", source_path=None, source_stamp=())
                 else:
                     measured = copy_artifact_file(origin, staging, expected=expected)
                 local = root / SELECTED_DIR / measured["sha256"][:ADDRESS_HEX] / name  # hash-stable, never positional
                 if receiving is not None:
-                    try:
-                        _admit_copy_address(receiving, local)
-                    except PermissionError:
-                        staging.unlink(missing_ok=True)
-                        raise
+                    _admit_copy_address(receiving, local)
                 local.parent.mkdir(parents=True, exist_ok=True)
                 if local.exists() or local.is_symlink():  # a repeated selection's same bytes stay; others refuse
                     staging.unlink()
@@ -550,7 +558,9 @@ def copy_selection(rows: List[Dict[str, Any]], root: Optional[pathlib.Path], *, 
                         raise OSError(f"{local} already holds other bytes; nothing was overwritten") from None
                 else:
                     staging.replace(local)
-        except (OSError, ValueError) as exc:
+        except (OSError, ValueError, sqlite3.Error) as exc:  # sqlite3.Error: a selected capture's container
+            if staging is not None:  # a failed copy leaves no staged bytes
+                staging.unlink(missing_ok=True)
             status = ("changed" if isinstance(exc, ArtifactIdentityError) else
                       "denied" if isinstance(exc, PermissionError) else "copy_failed")
             raise InputSelectionError("input_files_unavailable", (
@@ -560,6 +570,20 @@ def copy_selection(rows: List[Dict[str, Any]], root: Optional[pathlib.Path], *, 
         receipt.append({**base, "status": "prepared", "local": str(local),
                         "retained": str(row.get("retained") or local), **measured})
     return receipt
+
+
+def _contained_capture(ctx: Any, binding: Any, target: Any) -> Optional[tuple]:
+    """Where a selected ``delegated_runs/`` address only its task's container holds (``delegate_directory._keep``) is
+    read, at ``read_file``'s logical address (a linked task folder included): ``((drive, task id, relative address),
+    {sha256, size})``, the row and the identity its copy is checked against; None when the container holds none."""
+    from ouroboros import task_source_views as tsv
+
+    parsed = tsv._artifact_path_parts(tsv.logical_virtual_path(ctx, binding, target))
+    if not parsed or parsed[2][:1] != ("delegated_runs",):
+        return None
+    where = (parsed[0], parsed[1], "/".join(parsed[2]))
+    info = tsv.container_handle_info(*where)
+    return (where, {"sha256": info["sha256"], "size": info["size"]}) if info else None
 
 
 def schedule_selected_inputs(ctx: Any, entries: List[Dict[str, Any]], child_task_id: str,
@@ -866,15 +890,18 @@ def _owned_container(base: pathlib.Path) -> pathlib.Path:
 
 
 def _lineage_copies(ctx: Any, root: pathlib.Path) -> List[Dict[str, Any]]:
-    """Every permitted lineage file's exact bytes under ROOT, each its own inode (``artifacts.copy_artifact_file``):
-    a clone where the volume makes one, captured whole at one instant, else a bounded stream that refuses a source
-    changing while read. Bytes only: a copy gets ROOT's new-file mode, never the source's mode or times. A file a
-    supported ``record_compression`` pass may compress (``in_scope``) streams until already compressed, since an APFS clone
-    keeps its source shared while it lives (before macOS 14, for good); an already compressed record keeps its
-    compression in the clone."""
+    """Every permitted lineage file's exact bytes under ROOT, each its own inode (``artifacts.copy_artifact_file``): a
+    clone where the volume makes one, captured whole at one instant, else a bounded stream that refuses a source
+    changing while read. Bytes only: a copy gets ROOT's new-file mode, never the source's mode or times. A task
+    container's own files (``task_source_store.is_reserved_container_rel_path``, at the task-relative address) are never
+    copied, in any runtime mode, nor is a file only such a container holds (a delegated run's capture): ``read_file``
+    and an explicit selection read those. A file a supported ``record_compression`` pass may compress (``in_scope``)
+    streams until already compressed, since an APFS clone keeps its source shared while it lives (before macOS 14, for
+    good); an already compressed record keeps its compression in the clone."""
     from ouroboros.artifact_storage import compression_supported, is_compressed
     from ouroboros.artifacts import copy_artifact_file
     from ouroboros.record_compression import in_scope
+    from ouroboros.task_source_store import drive_task_address, is_reserved_container_rel_path
     from ouroboros.tool_access import (
         active_tool_profile,
         build_resolved_resource_binding,
@@ -909,7 +936,8 @@ def _lineage_copies(ctx: Any, root: pathlib.Path) -> List[Dict[str, Any]]:
                 for source in _input_files(base):
                     relative = source.relative_to(base)
                     seen.add(relative.as_posix())
-                    if source.is_symlink():
+                    if source.is_symlink() or is_reserved_container_rel_path(  # a task container's own files
+                            relative if label == "artifact_store" else drive_task_address(relative)):
                         continue
                     binding = build_resolved_resource_binding(reader, root=label, operation="read", path=str(source),
                                                               allow_virtual=False)

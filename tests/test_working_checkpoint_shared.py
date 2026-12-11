@@ -17,7 +17,9 @@ from ouroboros.request_wire_contract import physical_candidate_bytes
 from ouroboros.shared_values import SharedValueMissing, token_digests
 from ouroboros.task_results import write_task_result
 from tests._budget_pause_exact_helpers import _loop_ctx
+from tests import _legacy_packs as legacy
 from tests._cases import chosen_rows
+from tests._source_store_helpers import delete_source
 
 SECRET = "ghp_" + "abcdefghijklmnopqrstuvwxyz123456"
 
@@ -57,6 +59,15 @@ def _manifest(root, task_id="pause-task", attempt=1) -> dict:
 
 def _file(root, task_id="pause-task", attempt=1):
     return wc.checkpoint_path(root, task_id, attempt)
+
+
+def _lose_part(root, digest, task_id="pause-task"):
+    """Nothing holds the part any more: its row in the task's call container and any loose file are gone."""
+    from ouroboros import task_source_store as tss
+
+    name = obs.call_body_name(digest, "json")
+    (root / "observability" / "blobs" / f"{name}.gz").unlink(missing_ok=True)
+    delete_source(root, task_id, name, container_path=tss.call_container_path(root, task_id))
 
 
 @pytest.fixture(autouse=True)
@@ -108,6 +119,28 @@ def test_a_checkpoint_is_a_skeleton_over_cas_parts_listed_by_one_manifest_per_at
     assert sorted(p.name for p in _file(tmp_path).parent.glob("working_checkpoint-a*")) == ["working_checkpoint-a1.json"]
 
 
+def test_a_tasks_checkpoint_parts_live_in_its_private_call_container(tmp_path):
+    _ctx, limit_ctx = _state_fixture(tmp_path)
+    assert wc.save_round(limit_ctx, "post_batch") is True
+    blobs = tmp_path / "observability" / "blobs"
+    assert not blobs.exists() or not any(blobs.iterdir()), "no loose part file"
+    manifest = _manifest(tmp_path)
+    assert manifest["shared_parts"]
+    for part in manifest["shared_parts"]:
+        assert part["task_id"] == "pause-task"
+        raw = obs.container_blob_bytes(tmp_path, part)
+        assert hashlib.sha256(raw).hexdigest() == part["sha256"] and raw == _json_bytes(json.loads(raw))
+
+
+def test_a_checkpoint_expands_without_a_task_hint_from_the_task_its_state_names(tmp_path):
+    _ctx, limit_ctx = _state_fixture(tmp_path)
+    assert wc.save_round(limit_ctx, "post_batch") is True
+    document = json.loads(_file(tmp_path).read_bytes())
+    assert document["format"] == wc.WORKING_SHARED_FORMAT and document["state"]["task_id"] == "pause-task"
+    expected = wc.read_working(tmp_path, "pause-task", 1)[1]
+    assert wc.expand_working(tmp_path, document) == expected, "an unhinted expand reads the container its state names"
+
+
 @pytest.mark.parametrize("boundary", chosen_rows([*wc.BOUNDARIES, wc.RESUMED], 0, 2, 4))
 def test_restore_at_every_boundary_yields_the_same_continuation_state(tmp_path, boundary):
     from ouroboros.owner_wait import continuation_state
@@ -142,7 +175,7 @@ def test_restore_at_every_boundary_yields_the_same_continuation_state(tmp_path, 
     frozen = read_actor_source_bytes(tmp_path, "pause-task", task["_working_recovery"]["source_ref"])
     assert frozen == data and json.loads(frozen)["messages"] == limit_ctx.messages
     for part in _manifest(tmp_path)["shared_parts"]:
-        (tmp_path / "observability" / "blobs" / f"{part['sha256']}.json.gz").unlink()
+        _lose_part(tmp_path, part["sha256"])
     consumer = SimpleNamespace(task_id="pause-task", task_attempt=2, drive_root=tmp_path, budget_drive_root=tmp_path)
     loaded = wc.load_recovery(consumer, task["_working_recovery"])
     assert loaded["messages"] == limit_ctx.messages and loaded["trace"] == limit_ctx.llm_trace
@@ -250,26 +283,37 @@ def test_the_manifest_union_survives_a_resume_in_a_new_process_and_a_dropped_ele
     assert first < listed and manifest["created_at"] == created, "a part an earlier state named stays listed; the manifest keeps its birth"
     dropped = first - set(token_digests(_file(tmp_path).read_bytes()))
     assert dropped, "the compacted transcript no longer names the old rounds"
-    for digest in dropped:  # still reachable: listed by the attempt's manifest, retired with the task by the packer
-        assert (tmp_path / "observability" / "blobs" / f"{digest}.json.gz").is_file()
+    parts = {p["sha256"]: p for p in manifest["shared_parts"]}
+    for digest in dropped:  # still reachable: listed by the attempt's manifest, kept with the task's call bodies
+        assert hashlib.sha256(packs.blob_bytes(tmp_path, parts[digest])).hexdigest() == digest
     assert set(token_digests(_file(tmp_path).read_bytes())) <= listed
-    assert {sha for _kind, sha, _size in packs.manifest_blob_refs(tmp_path, "pause-task")} == listed, "the packer's walk sees every part"
+    assert {sha for _kind, sha, _size in legacy._manifest_refs(tmp_path, "pause-task")} == listed, "the packer's walk sees every part"
 
 
 @pytest.mark.parametrize("failure", ["part", "manifest"])
 def test_a_manifest_write_that_failed_is_written_by_the_same_contexts_next_save(tmp_path, monkeypatch, failure):
     """A part counts as listed only once a manifest naming it landed: the save that retries after a failed
-    manifest write (``save_or_log``'s next boundary, ``_hold_until``'s next try) lists it before its file names it."""
+    manifest write (``save_or_log``'s next boundary, ``_hold_until``'s next try) lists it before its file names it.
+    A part write fails only when the call container and its loose fallback both refuse it."""
+    import sqlite3
+
+    from ouroboros import task_source_store as tss
+
     _ctx, limit_ctx = _state_fixture(tmp_path, rounds=4)
     real, calls = obs.write_call_manifest, []
-    publish = obs.replace_atomic
+    publish, put = obs.replace_atomic, tss.put_sources
     part_attempts = []
 
     def part_fails_once(source, target):
         part_attempts.append(target)
-        if failure == "part" and len(part_attempts) == 2:
+        if failure == "part" and len(part_attempts) == 1:
             raise OSError("the disk refused a part")
         return publish(source, target)
+
+    def container_refuses_first(*args, **kwargs):
+        if failure == "part" and not part_attempts:
+            raise sqlite3.OperationalError("disk I/O error")
+        return put(*args, **kwargs)
 
     def fails_once(*args, **kwargs):
         calls.append(kwargs.get("call_id"))
@@ -279,6 +323,7 @@ def test_a_manifest_write_that_failed_is_written_by_the_same_contexts_next_save(
 
     monkeypatch.setattr(obs, "write_call_manifest", fails_once)
     monkeypatch.setattr(obs, "replace_atomic", part_fails_once)
+    monkeypatch.setattr(tss, "put_sources", container_refuses_first)
     with pytest.raises(OSError):
         wc.save_round(limit_ctx, "post_batch")
     assert not _file(tmp_path).exists() and _manifest(tmp_path) == {}, "no file names a part no manifest lists"
@@ -286,7 +331,7 @@ def test_a_manifest_write_that_failed_is_written_by_the_same_contexts_next_save(
     named = set(token_digests(_file(tmp_path).read_bytes()))
     listed = {p["sha256"] for p in _manifest(tmp_path)["shared_parts"]}
     assert calls == (["working-a1"] * (2 if failure == "manifest" else 1)) and named and named <= listed
-    assert {sha for _kind, sha, _size in packs.manifest_blob_refs(tmp_path, "pause-task")} == listed, "the packer's walk sees every part"
+    assert {sha for _kind, sha, _size in legacy._manifest_refs(tmp_path, "pause-task")} == listed, "the packer's walk sees every part"
 
 
 def test_an_older_body_refuses_the_shared_form_typed_and_a_missing_part_is_typed(tmp_path):
@@ -306,7 +351,7 @@ def test_an_older_body_refuses_the_shared_form_typed_and_a_missing_part_is_typed
         older_read_working(tmp_path, "pause-task", 1)
     # This body: a part nothing holds is a typed refusal; recovery keeps the original-prompt path, the file stays.
     part = _manifest(tmp_path)["shared_parts"][0]
-    (tmp_path / "observability" / "blobs" / f"{part['sha256']}.json.gz").unlink()
+    _lose_part(tmp_path, part["sha256"])
     with pytest.raises(SharedValueMissing, match=part["sha256"]):
         wc.read_working(tmp_path, "pause-task", 1)
     task: dict = {"id": "pause-task"}
@@ -372,7 +417,7 @@ def test_either_unavailable_reason_keeps_the_exact_digest_and_a_missing_part_doe
     handoff = retained["_working_recovery"]
     assert handoff["pending_rolling_sha256"] == hashlib.sha256(data).hexdigest() and "source_ref" not in handoff
     assert "_working_recovery" not in deferred and _file(tmp_path).read_bytes() == data
-    (tmp_path / "observability" / "blobs" / f"{part['sha256']}.json.gz").unlink()  # now nothing holds it
+    _lose_part(tmp_path, part["sha256"])  # now nothing holds it
     with pytest.raises(SharedValueMissing, match=part["sha256"]):
         wc.read_working(tmp_path, "pause-task", 1, retain_unavailable=True)
 
@@ -461,7 +506,6 @@ def test_a_pause_completion_issues_its_stops_before_reading_the_archive(tmp_path
 
 
 def test_the_packer_retires_the_parts_of_a_settled_task_and_keeps_a_live_tasks(tmp_path, monkeypatch):
-    from ouroboros import evidence_packer as packer
     from ouroboros import store
 
     monkeypatch.setenv("OUROBOROS_DATA_DIR", str(tmp_path))
@@ -471,14 +515,15 @@ def test_the_packer_retires_the_parts_of_a_settled_task_and_keeps_a_live_tasks(t
     assert wc.save_round(limit2, "post_batch") is True
     from ouroboros.utils import utc_now_iso
 
+    legacy.as_an_earlier_body_wrote_it(tmp_path)  # the bodies an earlier body packed
     with store.open_store(tmp_path, write=True) as txn:
         txn.store_task({"task_id": "settled", "status": "completed", "_schema_version": 1, "updated_at": utc_now_iso()})
         txn.store_task({"task_id": "live", "status": "running", "_schema_version": 1, "updated_at": utc_now_iso()})
     settled_parts = {p["sha256"] for p in _manifest(tmp_path, "settled")["shared_parts"]}
     live_parts = {p["sha256"] for p in _manifest(tmp_path, "live")["shared_parts"]}
-    report = packer.run_pass(tmp_path)
-    assert report["packed"] == 1 and report["kept"] == len(settled_parts & live_parts)
-    members = {m["sha256"] for m in packs.published_generations(tmp_path, "settled")[0]["members"]}
+    assert legacy.pack_settled(tmp_path)["packed"] == 1
+    (_path, sidecar), = packs.list_sidecars(tmp_path, names=set(packs._task_sidecar_names(tmp_path, "settled")))
+    members = {m["sha256"] for m in sidecar["members"]}
     assert settled_parts <= members
     for digest in settled_parts - live_parts:
         assert not (tmp_path / "observability" / "blobs" / f"{digest}.json.gz").exists()
@@ -519,7 +564,7 @@ def _fold_workload(root, monkeypatch, *, large=False):
 
 
 def test_three_folds_still_name_and_restore_the_earliest_packed_source(tmp_path, monkeypatch):
-    from ouroboros import evidence_packer, store
+    from ouroboros import store
     from ouroboros.artifacts import read_actor_source_bytes, task_artifact_dir_path
     from ouroboros.context_compaction import _capsule_metadata, context_units
     from ouroboros.loop_round_limits import _run_round_compaction
@@ -551,7 +596,7 @@ def test_three_folds_still_name_and_restore_the_earliest_packed_source(tmp_path,
     with store.open_store(tmp_path, write=True) as txn:
         txn.store_task({"task_id": ctx.task_id, "status": "completed", "_schema_version": 1,
                         "updated_at": utc_now_iso()})
-    assert evidence_packer.run_pass(tmp_path)["packed"] == 1
+    assert legacy.pack_settled(tmp_path)["packed"] == 1
     packed = task_artifact_dir_path(tmp_path, ctx.task_id, create=False)
     inherited = next(ref for ref in lineage if ref == refs[0])
 

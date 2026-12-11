@@ -1633,12 +1633,10 @@ def test_a_publication_that_would_cross_this_macs_floor_waits_and_keeps_the_copy
     assert block["disposition"] == custody.EVIDENCE_RETAINED and _root_files(ctx) == [FIGURE_NAME, REPORT_NAME], block
 
 
-def test_a_remote_copy_never_clones_a_file_of_the_same_name_and_bytes_here(tmp_path, monkeypatch):
-    """A file this computer's prepared folder holds with a result's very name and bytes is cloned in place of a local
-    run's download (``delegate_directory._clone_from_source``); a remote copy's results all come from its engine's
-    stream, and no clone is ever made or asked for."""
-    from contextlib import contextmanager
-
+def test_a_remote_copy_never_reads_a_file_of_the_same_name_and_bytes_here(tmp_path, monkeypatch):
+    """A file this computer's prepared folder holds with a result's very name and bytes is read there in place of a
+    local run's download (``delegate_directory._local_source``); a remote copy's results all come from its engine's
+    stream, and no local read is ever made or asked for."""
     from ouroboros import delegate_directory as directory
 
     scratch, metadata = _folderless(tmp_path)
@@ -1647,14 +1645,7 @@ def test_a_remote_copy_never_clones_a_file_of_the_same_name_and_bytes_here(tmp_p
     held = custody.replay(ctx.drive_root)[result["run_id"]]
     (Path(held.resource_ref["source_root"]) / "report.md").write_bytes(REPORT)  # same name and bytes, here
     asked = []
-
-    @contextmanager
-    def clones():
-        asked.append("private_clones")
-        yield lambda *_a: False
-
-    monkeypatch.setattr(directory, "private_clones", clones)
-    monkeypatch.setattr(directory, "_clone_from_source", lambda *a, **_k: asked.append(a))
+    monkeypatch.setattr(directory, "_local_source", lambda *a, **_k: asked.append(a))
     _product(engine, {"report.md": (None, REPORT)})
     block = _capture(ctx, held, engine)
     assert block["disposition"] == custody.EVIDENCE_RETAINED, block

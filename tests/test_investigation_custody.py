@@ -279,20 +279,23 @@ def test_directory_investigation_explicit_wait_retries_discard_in_same_generatio
             assert not fresh.patch_disposed and current.collection_pending(fresh)
         assert opens == ["offline", "unconfirmed"] and len(engine.decisions) == 1 and len(closes) == 1
 
-        # 2b. A failed local read of a saved file blocks discard while still returning retained terminal text.
-        saved_file = custody.delegated_capture_dir(drive, entry.task_id, entry.run_id) / "after-0"
-        backup = saved_file.with_suffix(".bak")
+        # 2b. A failed local read of a saved file (the task's container keeps it) blocks discard while still
+        # returning retained terminal text.
+        import sqlite3
+
+        from ouroboros import task_source_store as tss
+
+        def unreadable_container(*_args, **_kwargs):
+            raise sqlite3.OperationalError("disk I/O error")
+
         mode[0] = "local_unreadable"
-        saved_file.rename(backup)
-        try:
+        with monkeypatch.context() as local:
+            local.setattr(tss, "verify_source_sha256", unreadable_container)
             unreadable = json.loads(delegate._read_run(ctx, entry.run_id))
             fresh = current.run(drive, entry.run_id)
             assert unreadable["primary_output"]["text"] == answer and unreadable["collection"] == {"status": "pending"}
             assert not fresh.patch_disposed and current.collection_pending(fresh)
             assert len(engine.decisions) == 1 and len(closes) == 2
-        finally:
-            if backup.exists():
-                backup.rename(saved_file)
 
         # 3. Same-generation explicit wait with a healthy attach-only gateway confirms discard and closes custody.
         mode[0] = "ok"
