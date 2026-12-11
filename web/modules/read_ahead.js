@@ -194,7 +194,7 @@ function coversArea(rects, width, height) {
  * reading area (`project_read_state.readBand`); `shown()` says the room is the one on screen.
  * `sample()` runs at every reading moment the receipt notes (scroll edges, paints, arrivals), when a
  * part inside the feed scrolls, and when what concealed a message not read yet goes away (its own
- * listener and observer; `dispose` removes both).
+ * listener and observer; `dispose` removes both). `flush()` reads a part's scroll still waiting for its frame.
  */
 export function createSharedReadTracker({ chatId, feed, band, shown, post = postSharedRead }) {
     const room = String(Number(chatId) || 0);
@@ -268,11 +268,21 @@ export function createSharedReadTracker({ chatId, feed, band, shown, post = post
             }
         }
     }
-    // A part inside the feed that scrolls (a wide table, a long code block) moves what it shows: a reading moment.
-    const inner = (event) => { if (event.target !== feed) sample(); };
+    // A part inside the feed that scrolls (a wide table, a long code block) moves what it shows: a reading moment, read
+    // on its frame, once, still before paint (laid out inside a scroll event, WebKit can drop that part's own scroll
+    // anchoring). One still waiting is taken by `flush`, which the room calls while it still shows, before it hides or
+    // goes; `dispose` drops it unmeasured.
+    let frame = 0;
+    const take = () => { frame = 0; sample(); };
+    const drop = () => { if (frame && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(frame); frame = 0; };
+    const inner = (event) => {
+        if (event.target === feed || frame) return;
+        if (typeof requestAnimationFrame === 'function') frame = requestAnimationFrame(take); else sample();
+    };
     feed?.addEventListener?.('scroll', inner, { capture: true, passive: true });
     return {
         sample,
+        flush() { if (frame) { drop(); sample(); } },
         release(node) {
             const address = node?.dataset?.rowAddress;
             if (seen.get(address)?.node === node) seen.delete(address);
@@ -280,6 +290,7 @@ export function createSharedReadTracker({ chatId, feed, band, shown, post = post
         },
         dispose() {
             feed?.removeEventListener?.('scroll', inner, { capture: true });
+            drop();
             unwatch();
             seen.clear();
             sent.clear();

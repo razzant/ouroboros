@@ -54,8 +54,20 @@ export function initPagePlaces({ doc = document, win = window, drops = () => dro
     later = (run) => (win.setTimeout || setTimeout)(run, 0) } = {}) {
     const places = new Map();  // a scrolled box → where it was left, and how much it held then
     const remember = (box) => places.set(box, [box.scrollTop, box.scrollLeft, box.scrollHeight]);
+    // A scroll is read on its frame, once, still before paint: laid out inside a scroller's scroll event, the page can
+    // lose WebKit's scroll anchoring for that scroller. A box out of sight by then reads 0 and keeps the place it had;
+    // whatever reads the places or hides a page takes the boxes still waiting first.
+    const waiting = new Set();
+    let frame = 0;
+    const take = () => {
+        if (frame) win.cancelAnimationFrame?.(frame);
+        frame = 0;
+        for (const box of waiting) if (box.isConnected && box.getClientRects?.().length !== 0) remember(box);
+        waiting.clear();
+    };
     // A page, tab or room shown again: its boxes go back where they were; a box no longer in the page is forgotten.
     const restore = (root) => {
+        take();
         if (!root) return;
         for (const [box, [top, left]] of places) {
             if (!box.isConnected) { places.delete(box); continue; }
@@ -94,7 +106,7 @@ export function initPagePlaces({ doc = document, win = window, drops = () => dro
     const repainted = (records) => {
         const touched = new Map();
         for (const [box, [top]] of places) {
-            if (top <= 1) continue;
+            if (top <= 1 || waiting.has(box)) continue;  // the owner is moving it this frame: that is its place
             if (!box.isConnected) { places.delete(box); continue; }
             if (box.closest?.(OWN_PLACE)) continue;
             for (const record of records) {
@@ -138,7 +150,7 @@ export function initPagePlaces({ doc = document, win = window, drops = () => dro
         }
         // The whole document: pages, and the sheets and dialogs that lie over them.
         if (doc.body && win.MutationObserver) new win.MutationObserver(repainted).observe(doc.body, { childList: true, subtree: true });
-        for (const box of places.keys()) ownMoves(box);
+        for (const box of [...places.keys(), ...waiting]) ownMoves(box);
     };
     const ask = () => { if ((repairs = Boolean(drops()))) watchRepaints(); };
     const onScroll = (event) => {
@@ -146,15 +158,19 @@ export function initPagePlaces({ doc = document, win = window, drops = () => dro
         if (box?.nodeType !== 1 || box.matches(OWN_PLACE)) return;
         if (!asked) { asked = true; later(ask); }
         if (repairs && !places.has(box)) ownMoves(box);
-        remember(box);
+        waiting.add(box);
+        if (!frame) frame = win.requestAnimationFrame ? win.requestAnimationFrame(take) : (later(take), -1);
     };
     const onPage = (event) => restore(doc.getElementById(`page-${event.detail?.page}`));
     const onTab = (event) => restore(doc.getElementById(`dashboard-panel-${event.detail?.tab}`));
     doc.addEventListener('scroll', onScroll, { capture: true, passive: true });
     win.addEventListener('ouro:page-shown', onPage);
     win.addEventListener('ouro:dashboard-subtab-shown', onTab);
+    // What hides a page or a tab reads its scrolls still waiting first: a box out of sight reads none.
+    restore.take = take;
     // The room owner releases its boxes at disposal, even when no later page restore occurs.
     restore.forget = (root) => {
+        take();
         for (const box of places.keys()) if (!box.isConnected || root?.contains(box)) places.delete(box);
     };
     // A forward jump starts the visible destination anew; its captured return still owns the old reading place. A page
@@ -165,6 +181,7 @@ export function initPagePlaces({ doc = document, win = window, drops = () => dro
         remember(box);
     };
     restore.land = (root) => {
+        take();
         for (const box of [root, ...(root?.querySelectorAll('*') || [])]) {
             if (box && !box.matches(OWN_PLACE) && box.getClientRects().length) anew(box);
         }
@@ -174,6 +191,7 @@ export function initPagePlaces({ doc = document, win = window, drops = () => dro
     // still restore through their reading owners. Keep nearby anchors too: a row may disappear while away. A box left
     // within its fade's depth returns to its top, and a list beside its open page shows the row naming that page.
     restore.capture = (root, opener) => {
+        take();
         const boxes = [root, ...(root?.querySelectorAll('*') || [])].filter((box) => box && !box.matches(OWN_PLACE)
             && (box.scrollHeight > box.clientHeight || box.scrollWidth > box.clientWidth));
         const saved = boxes.map((box) => [box, box.scrollTop, box.scrollLeft]);

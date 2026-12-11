@@ -460,6 +460,8 @@ function pageHarness({ unread = 0, page = 'files', project = null } = {}) {
             resume(arrive) { claims.push(['resume', arrive]); }, closeTransient() {}, ws: { paused: page !== 'chat' } },
         rooms: { suspend(room) { room.ws.paused = true; }, restore(room) { room.ws.paused = false; }, rememberSelection() {},
             forgetShownSelections(others, options) { context.forgottenSelections += 1; context.forgetOptions = options; } },
+        // page_places.js: the page going reads its scrolls still waiting for their frame (commitPage).
+        restorePlaces: { take() {} },
         projectInstances: new Map(),
         forgottenSelections: 0,
         roomCoversMain: () => true,

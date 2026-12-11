@@ -375,7 +375,13 @@ export function bindExcerptAction({ feed, present, choose }) {
         }
         position(selection.getRangeAt(0));
     };
-    doc.addEventListener('scroll', reposition, true);
+    // On the scroll's frame, once: laid out inside a scroller's scroll event (any scroller's, heard here in capture), the
+    // page can lose WebKit's scroll anchoring for that scroller.
+    let scrollFrame = 0;
+    const repositionLater = () => {
+        if (candidate && !pressing && !scrollFrame) scrollFrame = requestAnimationFrame(() => { scrollFrame = 0; reposition(); });
+    };
+    doc.addEventListener('scroll', repositionLater, true);
     win?.addEventListener?.('resize', reposition);
     const atPoint = (row, point) => {
         const chosen = point && sourceRow(doc.elementFromPoint?.(point.x, point.y));
@@ -412,7 +418,8 @@ export function bindExcerptAction({ feed, present, choose }) {
             doc.removeEventListener('selectionchange', refresh);
             doc.removeEventListener('pointerdown', outside, true);
             doc.removeEventListener('keydown', escape);
-            doc.removeEventListener('scroll', reposition, true);
+            if (scrollFrame && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(scrollFrame);
+            doc.removeEventListener('scroll', repositionLater, true);
             win?.removeEventListener?.('resize', reposition);
         },
     };

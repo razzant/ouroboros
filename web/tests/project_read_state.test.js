@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { historyNodeIsProtected } from '../modules/chat_history_replay.js';
 import { createProjectReadReceipt, feedScale, isAtNewestMessage, newestMessageOffset } from '../modules/project_read_state.js';
-import { ElementStub, PREVIEW_SCOPE } from './chat_dom_fixture.js';
+import { ElementStub, nextFrame, PREVIEW_SCOPE } from './chat_dom_fixture.js';
 import { TS, row, late, room, placeAtTop, until, quiet } from './project_read_state_fixture.js';
 
 test('a history read already in flight cannot acknowledge a newer revision', async (t) => {
@@ -72,6 +72,7 @@ test('a hidden document paints but does not read; showing it again reports the r
     r.scroll(r.messages.scrollHeight);
     assert.equal(arrivals, 0, 'scrolling a hidden window is not arriving');
     r.setHidden(false);
+    nextFrame();  // the place is put back over two frames (chat_reading_position.js position), then read
     assert.equal(arrivals, 1, 'the window shown at the newest messages retries the acknowledgement');
     assert.equal((await r.instance.refreshHistory({ revision: 2 })).read, true);
 });

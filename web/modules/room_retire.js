@@ -133,8 +133,10 @@ export function createRoomRetirement({ instances, cancelPaint = () => {}, restor
         rememberSelection(inst);
         inst.closeTransient?.(true);
     };
-    // A room that has left the screen: hidden and kept for its return.
+    // A room that has left the screen: hidden and kept for its return, its boxes' scrolls still waiting for their frame
+    // read first (page_places.js: a box out of sight reads none).
     const away = (inst) => {
+        restorePlaces.take?.();
         inst.page.hidden = true;
         if (inst.hasPendingWork?.()) inst.page.dataset.pendingWork = '1';
     };
