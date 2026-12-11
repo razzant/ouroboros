@@ -2897,6 +2897,11 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
     text-overflow: ellipsis;
     white-space: nowrap;
 }
+.msg-routing-annotation[data-annotation-status="unanswered"] {
+    overflow: visible;
+    white-space: normal;
+    overflow-wrap: anywhere;
+}
 /* The receipt that names a room carries the Project reference on its own line, not in a second padded row. */
 .msg-routing-annotation.has-reference {
     display: flex;

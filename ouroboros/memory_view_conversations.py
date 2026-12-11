@@ -328,6 +328,10 @@ def _write_lines(shown, event_rooms, texts, root):
         built = {**word, "id": f"{item['room_id']}:{word['address']}", "rank": author["rank"],
                  "counted": author.get("counted", False)}
         by_room.setdefault(id(item), (item, []))[1].append((entry[0]["row_sha256"], built))
+    from ouroboros.unanswered_owner_mail import annotate_unanswered_words
+
+    # One batch over every room's whole owner rows (a copy naming another room's row carries no second fact).
+    annotate_unanswered_words(root, [word for _item, pairs in by_room.values() for _sha, word in pairs])
     for item, pairs in by_room.values():
         item["words"].extend(coalesce_room_host_items(pairs, texts))
 

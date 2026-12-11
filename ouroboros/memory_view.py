@@ -744,13 +744,13 @@ def _lanes(root: pathlib.Path, entries: List[Entry], lineage: Mapping[str, Any],
                 not task and cls["author"].get("kind") == "host"):
             needed.append(entry)
     from ouroboros.host_notice import coalesce_room_host_items
+    from ouroboros.unanswered_owner_mail import annotate_unanswered_words
 
     texts = _row_texts(root, needed)
     notes = _working_notes(root, list(groups))
-    lane1 = coalesce_room_host_items(
+    lane1 = annotate_unanswered_words(root, coalesce_room_host_items(
         [(entry[0]["row_sha256"], _spoken(entry, cls["author"], texts, root)) for entry, cls in classed if cls["lane"] == 1],
-        texts,
-    )
+        texts))
     lane2 = []
     for pos, task, loose in order:
         rows = groups[task] if task else [loose]
@@ -874,8 +874,10 @@ def _capture_room(store: ChronicleStore, root: pathlib.Path, spec: ViewSpec, lab
         facts["lane1"], facts["lane2"] = _lanes(root, entries, lineage, summaries)
     if sealed and project:  # never Main: my human's project rows that left the open conversation, whole and dated
         from ouroboros.owner_words import project_words
+        from ouroboros.unanswered_owner_mail import annotate_unanswered_project_words
 
-        facts["project_words"] = project_words(root, int(room), open_rows=[*facts["lane1"], *facts["origins"]], indent=INDENT)
+        facts["project_words"] = annotate_unanswered_project_words(root, project_words(
+            root, int(room), open_rows=[*facts["lane1"], *facts["origins"]], indent=INDENT))
     return facts
 
 

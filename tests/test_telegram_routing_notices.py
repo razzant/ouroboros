@@ -405,6 +405,7 @@ def test_a_landed_act_says_nothing_but_a_file_it_could_not_attach(phone, monkeyp
 def test_delivered_mailbox_only_notifies_telegram_about_staging_failures(phone):
     from ouroboros.project_dialogue import latest_chat_annotations
     from ouroboros.server_owner_routing import _record_routing_receipt
+    from supervisor.events_project_routing import _publish_routing_ack
 
     failures = [
         {"ordinal": 0, "label": "video.mp4", "status": "rejected", "reason": "too_large"},
@@ -423,6 +424,12 @@ def test_delivered_mailbox_only_notifies_telegram_about_staging_failures(phone):
                             action="mailbox_delivery", target="t1", status="delivered", attachment_manifest=mixed)
     [sent] = phone.sent()
     assert sent["text"] == "Not attached to the task: report.pdf" and sent["reply_to_message_id"] == 51
+    cause = "Not answered: the turn ended before finishing"
+    _publish_routing_ack(phone.ctx, {"chat_id": 42, "client_message_id": row["client_message_id"]},
+                         {"action": "mailbox_delivery", "target": "t1", "status": "unanswered",
+                          "cause": cause, "attachment_manifest": mixed})
+    first, update = phone.sent()
+    assert first == sent and update["text"] == cause and update["reply_to_message_id"] == 51
 
 
 @pytest.mark.parametrize("act", ["project_unavailable", "file_not_attached", "landed"])

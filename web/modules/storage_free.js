@@ -165,6 +165,7 @@ export const CAUSES = {
     artifacts_not_terminal: 'the task’s files are still being saved', child_drive_mismatch: 'the task record names another folder',
     artifact_source_mismatch: 'a saved artifact differs from its source', not_own_drive: 'the folder is not its task’s own',
     child_container_changed: 'the child’s saved sources changed during cleanup',
+    owner_receipt_owed: 'the receipt of words the turn left unanswered is still owed',
     child_artifact_store_unsafe: 'the child’s saved files are reached through a link', child_artifact_store_unreadable: 'the child’s saved files could not be read',
     artifact_registration_unreadable: 'the record of a saved file could not be read',
     admission_rollback_evidence: 'the folder holds evidence of a start', record_busy: 'the record is busy',

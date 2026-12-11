@@ -257,10 +257,14 @@ def _routing_notice_text(event: Dict[str, Any], lang: str) -> Tuple[str, bool]:
     numbered list the owner answers in plain words (the router reads it from history, P5) or
     on the web picker card; then the files it could not attach. A landed act says nothing,
     and a picker gets a reason line only when the host sent a cause, never an invented one.
+    An unanswered update reports the end of the turn, without repeating attachment outcomes.
     """
     lines = []
     if str(event.get("cause") or "").strip() and event.get("routing_notice_carrier") != "system":
         lines.append(" · ".join(str(event[key]).strip() for key in ("target_label", "cause") if str(event.get(key) or "").strip()))
+    mailbox = event.get("action") == "mailbox_delivery"
+    if mailbox and event.get("status") == "unanswered":
+        return "\n".join(lines), False  # attachment notices belong to the original delivery
     options = event.get("options") if isinstance(event.get("options"), list) else []
     labels = [label for label in map(routing_option_label, options) if label][:8] \
         if str(event.get("status") or "") == "needs_manual_target" else []
@@ -272,7 +276,7 @@ def _routing_notice_text(event: Dict[str, Any], lang: str) -> Tuple[str, bool]:
             lines.append(texts.format("routing_more_targets", count=len(options) - len(labels)))
         lines.append(texts["routing_reply_with_number"])
     # After confirmed mailbox delivery, the original message already carries the transport failure.
-    delivered = event.get("action") == "mailbox_delivery" and event.get("status") == "delivered"
+    delivered = mailbox and event.get("status") == "delivered"
     names = [str(row.get("label") or "file") for row in event.get("attachment_manifest") or []
              if isinstance(row, dict) and row.get("status") == "rejected"
              and not (delivered and row.get("reason") in DELIVERY_FAILURES)]

@@ -553,13 +553,10 @@ def routing_target_label(
         return fallback
 
 
-# Q3=A: the HOST owns the owner-facing sentence for a REFUSED routing act. One factual PHRASE per typed reason (what the
-# producer branch observed: ≤ 60 chars, lower-case start, no codes, no trailing period); the prefix comes from the ACT
-# and its outcome in routing_refusal_cause, so one reason reads "Not started: …" on a promote and "Not moved: …" on a
-# scope bind. The receipt under the owner's message, the host-initiated System row and the picker's 409 toast all read
-# this table; the browser renders the sentence verbatim (no client table). Tool results to the agent read the same
-# table: they keep the machine prefix and code, then append these words. A reason without a row stays raw
-# ("Not started (<reason>)") so a new refusal is visible before it has words.
+# Q3=A: the HOST owns the owner-facing sentence for a REFUSED routing act: one factual PHRASE per typed reason (≤ 60 chars,
+# lower-case start, no codes, no trailing period) after the prefix its act and outcome give (routing_refusal_cause).
+# Receipts, System rows, the picker’s 409 toast (verbatim) and tool results (after the code) read this table.
+# An unmapped reason stays visible in raw form ("Not started (<reason>)").
 ROUTING_REFUSAL_CAUSES: Dict[str, str] = {
     "workspace_unusable": "the working folder can't be used",
     "workspace_provisioning_failed": "no working folder could be created for the project",
@@ -623,6 +620,10 @@ ROUTING_REFUSAL_CAUSES: Dict[str, str] = {
     "target_unspecified": "no destination was chosen",
     "invalid_project_id": "that project id is not valid",
     "target_not_found": "that project does not exist",
+    "turn_ended_unread": "the turn ended before reading this message",  # unanswered_owner_mail: the turn's own ending
+    "turn_stopped_before_finishing": "the turn was stopped before finishing",
+    "turn_ended_before_finishing": "the turn ended before finishing",
+    "turn_finished_without_reply": "the turn finished without replying to this message",
 }
 
 # Host refusals and relay answers stand in their source chat regardless of the task's room;
@@ -651,21 +652,19 @@ _LANDED_ROUTING_STATUSES = frozenset({"scheduled", "delivered", "read", "pending
 
 
 def routing_refusal_cause(action: str, status: str, reason: str, options: Any = None) -> str:
-    """The owner-facing sentence for one routing receipt; "" when the act landed
-    or when the picker keeps «Choose a target» (a refusal WITH options).
+    """The owner-facing sentence for one routing receipt; "" when the act landed or when the picker keeps «Choose a target» (a refusal WITH options).
 
-    The prefix states only what the act's outcome proves: an UNCONFIRMED act
-    reads "Not confirmed" whatever it was; a refused steer "Not delivered"; a
-    refused scope bind "Not moved"; every other refused act (promote, route,
-    skill repair) "Not started". An unconfirmed act with an unknown reason
-    reads as the honest "may or may not have started"; any other unknown reason
-    stays raw (``Not started (<reason>)`` — DESIGN sanctions raw over invented)."""
+    The prefix states only what the act's outcome proves: an UNCONFIRMED act reads "Not confirmed" whatever it was;
+    a turn that took the message and ended without finishing "Not answered"; a refused steer "Not delivered"; a refused
+    scope bind "Not moved"; every other refused act "Not started". An unconfirmed act with an unknown reason reads as
+    the honest "may or may not have started"; any other unknown reason stays raw
+    (``Not started (<reason>)`` — DESIGN sanctions raw over invented)."""
     status_text = str(status or "").strip()
     if status_text in _LANDED_ROUTING_STATUSES:
         return ""
     if status_text == "needs_manual_target" and isinstance(options, list) and options:
         return ""
-    prefix = "Not confirmed" if status_text == "unconfirmed" else {
+    prefix = {"unconfirmed": "Not confirmed", "unanswered": "Not answered"}.get(status_text) or {
         "steer_task": "Not delivered", "mailbox_delivery": "Not delivered", "ensure_project_scope": "Not moved",
     }.get(str(action or "").strip(), "Not started")
     reason_text = str(reason or "").strip()

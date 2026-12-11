@@ -19,6 +19,7 @@ from typing import Any, Dict, Optional
 from ouroboros.owner_mailbox import MailboxWriteUnconfirmed
 from ouroboros.server_process import log
 from ouroboros.task_results import new_task_id
+from ouroboros.unanswered_owner_mail import settle_after_receipt
 from ouroboros.server_routing_context import (
     RootSnapshot,
     _decision_turn_metadata,
@@ -730,12 +731,19 @@ def _record_routing_receipt(
     live_id = client_message_id if fields.get("source_row_address") or (by_value and not paired_unplaced) else ""
     if persist and not origin_suppressed and not paired_unplaced and (source_ref is None or live_id):
         try:
+            from ouroboros.chat_annotations import addressed_chat_annotations
             from ouroboros.project_dialogue import append_chat_annotation
+            from ouroboros.unanswered_owner_mail import UNANSWERED
 
-            append_chat_annotation(
+            written = append_chat_annotation(
                 ctx.DRIVE_ROOT, client_message_id, source_chat_id=chat_id, reason=reason, detail=detail,
                 **{key: value for key, value in fields.items() if key in ROUTING_RECEIPT_FIELDS},
             )
+            if not written and action == "mailbox_delivery" and fields.get("source_row_address"):
+                settled = addressed_chat_annotations(ctx.DRIVE_ROOT, message_ids={client_message_id}).get(
+                    (chat_id, client_message_id, fields["source_row_address"])) or {}
+                if settled.get("action") == action and settled.get("status") == UNANSWERED and settled.get("target") == target:
+                    return  # keep its newer fact; a merely busy journal still gets the live acceptance ack
         except Exception:
             log.debug("Routing annotation append failed", exc_info=True)
     try:
@@ -1184,6 +1192,7 @@ def _route_owner_message(bridge: Any, ctx: Any, incoming: Dict[str, Any]) -> Non
             task=task_metadata.get("_routing_target"), unnamed_label=unnamed_label,
             source_ref=origin_ref, source_snapshot=source_snapshot,
             origin_suppressed=origin_suppressed, ingress_unkept=unkept)
+        settle_after_receipt(ctx, routed_to_task, client_message_id, delivery_status, origin_ref, bridge=bridge)  # #5099
         return
 
     try:

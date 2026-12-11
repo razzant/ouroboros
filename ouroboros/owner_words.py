@@ -102,7 +102,7 @@ UNREAD_TARGET = "(its words are not carried here; this address reads them)"
 UNREAD_PLATFORM = "(its words are not carried: the connector named only its platform message id, no host address)"
 _RUN_ORIGIN_MARKERS = ("initiator", "source", "task_type")
 _ANNOTATED_ACTS = frozenset({"promote_chat_to_task", "route_to_project", "steer_task", "mailbox_delivery"})
-_ANNOTATED_STATUSES = frozenset({"scheduled", "delivered", "read"})
+_ANNOTATED_STATUSES = frozenset({"scheduled", "delivered", "read", "unanswered"})  # #5099: still delivered
 _ORIGIN = " from task {root}"
 # One heading for every audience (a work order's titles are upper-case); ``root``: a project root's sealed rows' section.
 _HEADING = "My human's words for this work (verbatim, dated, host-attested)"
