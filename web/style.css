@@ -3460,10 +3460,11 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
     min-height: calc(var(--space-5) + var(--space-1));
 }
 
-/* The root card's band: facts left, the command cluster right on the controls' height; when the two do not fit the
-   cluster wraps whole under the facts, so no fact is ever stranded under a button. It sits 12px under the card's
-   line and keeps the card's 16px inset below. With no receipt, fact or command it closes the card on its summary
-   (`> *`, never `:empty`, inside `:has()`: WebKit re-matches that when a late Continue lands). */
+/* The root card's band: facts left (the work's model first, then the telemetry line), the command cluster right on the
+   controls' height; when the two do not fit the cluster wraps whole under the facts, so no fact is ever stranded under
+   a button. It sits 12px under the card's line and keeps the card's 16px inset below. With no receipt, fact or command
+   it closes the card on its summary (`> *`, never `:empty`, inside `:has()`: WebKit re-matches that when a late
+   Continue lands). */
 .chat-live-card:not(.subagent):not([data-portal="1"]) > .chat-live-foot {
     flex-direction: row;
     flex-wrap: wrap;
@@ -3483,22 +3484,28 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
     margin-inline-start: auto;
 }
 
-/* The work's model fact stands on its own full-width row in the foot, above the telemetry and actions band
-   (card_model.js; DESIGN "A work's model on its card"). Hidden when the card has no live model fact, so
-   finished history cards keep one compact line. */
+/* The work's model is the first fact of the facts row, in its own slot just before the telemetry line (card_model.js;
+   DESIGN "A work's model on its card"), so a repaint of that line never moves it or the sheet it opened. Hidden when
+   the card has no live model fact: a finished card's telemetry line names its model in the same place. */
 .chat-live-model {
-    flex: 0 0 100%;
     display: flex;
     flex-wrap: wrap;
     align-items: center;
-    gap: var(--space-1) var(--space-2);
+    inline-size: max-content;
     min-width: 0;
+    max-width: 100%;
     font-size: var(--type-meta);
     line-height: var(--line-meta);
 }
 
 .chat-live-model[hidden] {
     display: none;
+}
+
+/* The band's own gap stands between the model and the telemetry line, so a wrap leaves no separator at a line's end.
+   A remote session's line keeps its own row above them. */
+.chat-live-card:not(.subagent):not([data-portal="1"]) > .chat-live-foot > .remote-session-line:has(~ .chat-live-model:not([hidden])) {
+    flex: 0 0 100%;
 }
 
 /* A Swarm root's receipt stays one line of its own, first in the foot (DESIGN "Composer owner controls"), the band under
@@ -6498,17 +6505,25 @@ body.keyboard-open .model-sheet[data-sheet="bottom"] {
 /* A fact line in the shared confirm dialog's content: what an Ultrafast is asked for (processing_choice.js). */
 .chat-model-sheet-fact { margin: 0 0 2px; color: var(--text-secondary); font-size: var(--type-meta); line-height: var(--line-meta); }
 
-/* A work's model on its card (card_model.js; DESIGN "A work's model on its card"): its own row in the foot above
-   the telemetry and actions band. Where the server offers the control it uses the shared `.btn.btn-sm.btn-default`
-   capsule (`.btn-warn` while on an amber fallback); without the control it is plain text. On a narrow card what
-   leads (the source, when shown) gives way before the model's name. */
+/* A work's model on its card (card_model.js; DESIGN "A work's model on its card"): the first fact of the facts row.
+   Where the server offers the control it is the shared quiet control, `.btn.btn-sm.btn-ghost`: its words stand on
+   the card's column and its body shows only under the pointer and the press (`.btn-warn` while on an amber
+   fallback). Without the control it is plain text. Dots join single-line source and tier labels; gaps part the
+   wrapping facts. On a narrow card the computer's label gives way before the model's name, and the source before it. */
 .chat-live-meta-part.card-model {
     display: inline-flex;
     flex-wrap: wrap;
     align-items: center;
-    gap: var(--space-1) var(--space-2);
+    gap: var(--space-1) var(--space-3);
     max-width: 100%;
     min-width: 0;
+}
+.card-model-run { display: inline-flex; align-items: center; min-width: 0; max-width: 100%; }
+button.card-model-fact.btn-ghost {
+    /* Keep the hover body symmetric; offset it into the gutter while its words stay in the facts column. */
+    --control-pad-x: var(--space-2);
+    position: relative;
+    inset-inline-start: calc(-1 * var(--space-2));
 }
 .card-model-fact {
     display: inline-flex;
@@ -6546,18 +6561,24 @@ button.card-model-fact {
 .card-model-mark { display: inline-flex; flex: 0 0 auto; color: var(--text-secondary); }
 .card-model[data-basis="fallback"] .card-model-mark { color: currentColor; }
 .card-model-mark .model-source-mark { width: 13px; height: 13px; }
-.card-model-name { display: flex; column-gap: var(--space-1); min-width: 0; white-space: nowrap; }
+/* The name shares a narrow card's deficit only after the computer label has yielded (its mark's own ellipsis,
+   clipped at its box): then the name itself gives way in the fact's row, its own source lead before its id, never
+   the mark, the tier pill or the caret. The whole device name stays in the fact's accessible name and Details' Agent row. */
+.card-model-name { display: flex; column-gap: var(--space-1); flex: 0 1 auto; max-width: 100%; min-width: 0; white-space: nowrap; }
 .card-model-lead { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--text-secondary); font-weight: 400; }
 .card-model[data-basis="fallback"] .card-model-lead { flex-shrink: 0; color: currentColor; font-weight: inherit; }
 .card-model-id { flex: 0 0 auto; min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
 .card-model-tail { flex: 0 0 auto; }
 .card-model-pill-tier { flex: 0 0 auto; white-space: nowrap; color: var(--text-secondary); font-weight: 400; }
-.card-model-computer { display: inline-flex; align-items: center; gap: var(--space-1); flex: 0 1 auto; min-width: 0; white-space: nowrap; color: var(--text-secondary); font-weight: 400; }
+/* A device name uses the room left by the model; keep two meta ems for its separator and glyph. */
+.card-model-computer { display: inline-flex; align-items: center; gap: var(--space-1); flex: 1 1 0; min-inline-size: 2em; max-inline-size: max-content; overflow: hidden; white-space: nowrap; color: var(--text-secondary); font-weight: 400; }
 .card-model-computer .computer-mark { min-width: 0; }
 .card-model[data-basis="fallback"] .card-model-computer { color: currentColor; }
 /* A fallback's line is read whole: it wraps instead of giving way, keeping 28px height on 1 line. */
 .card-model[data-basis="fallback"] .card-model-name {
+    flex-shrink: 1; /* A long name wraps in the space left by the mark and caret. */
     flex-wrap: wrap;
+    column-gap: var(--space-2);
     min-height: calc(var(--control-h-sm) - 2 * var(--space-1) - 2px);
     align-items: center;
 }
@@ -6580,15 +6601,17 @@ button.card-model-fact {
     overflow-wrap: anywhere;
 }
 .card-model-pop-line { margin: 0; }
-.card-model-served {
+/* A sample holds the receipt line open. A longer provider report scrolls in place instead of moving the choices. */
+.card-model-servedbox { position: relative; flex: 0 0 auto; padding: 0 var(--space-3) var(--space-1); }
+.card-model-served, .card-model-served-sizer {
     margin: 0;
-    padding: 0 var(--space-3) var(--space-1);
     color: var(--text-meta);
     font-size: var(--type-meta);
     line-height: var(--line-meta);
     overflow-wrap: anywhere;
 }
-.card-model-served:empty::before { content: "\00a0"; }  /* a held line keeps its height until its receipt arrives */
+.card-model-served { position: absolute; inset-block: 0 var(--space-1); inset-inline: var(--space-3); overflow: auto; }
+.card-model-served-sizer { visibility: hidden; }
 .card-model-cited { color: var(--user-sender); white-space: pre-wrap; }
 .card-model-cited-note { display: block; margin-top: var(--space-1); }
 /* An expanded quotation scrolls within the popover, leaving its toggle and model choices reachable. */

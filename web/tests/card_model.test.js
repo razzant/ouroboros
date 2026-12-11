@@ -291,7 +291,23 @@ test('the fact owns its dedicated model slot and a repaint of the meta line neve
     c.paint({ lead: lead(ASTRA, 'main') });
     assert.ok(c.fact() === node, 'the same node: an open popover keeps its anchor');
     assert.equal(c.rerenders.length, 1, 'an unchanged fact asks for nothing');
-    assert.equal(c.part().querySelector('.chat-live-meta-sep'), null, 'no trailing separator needed on its own row');
+    const [run] = c.part().children;
+    assert.deepEqual([...run.children], [node], 'no separator to strand when the next fact wraps');
+});
+
+test('a choice and a pending switch are separate facts whose text can wrap without a trailing dot', () => {
+    const c = card();
+    c.paint({ lead: lead(GLM, 'owner') });
+    const why = c.part().querySelector('.card-model-why');
+    const pending = c.part().querySelector('.card-model-pending');
+    assert.equal(c.said('why'), 'you chose it');
+    assert.equal(pending.hidden, true);
+    c.paint({ lead: lead(GLM, 'owner', { pending: route(ASTRA) }) });
+    assert.equal(pending.querySelector('.card-model-words').textContent, '→ gpt-6-astra at the next step');
+    assert.equal(pending.hidden, false);
+    c.paint({ lead: lead(GLM, 'room') });
+    assert.equal(why.hidden, true, 'an inherited model says no basis on the face');
+    assert.equal(pending.hidden, true);
 });
 
 test('a subscription source wears a program mark before any catalog read, and a late descriptor repaints the mounted card', async () => {
@@ -465,15 +481,22 @@ test('the fact is a button where the server offers the model control and plain t
     const c = card();
     c.paint({ lead: lead(GLM, 'owner') });
     assert.equal(c.fact().tagName, 'BUTTON');
-    assert.ok(c.fact().classList.contains('btn') && c.fact().classList.contains('btn-sm') && c.fact().classList.contains('btn-default'));
+    // The shared quiet control: no body and no shadow at rest, never a raised capsule on the facts row.
+    assert.ok(c.fact().classList.contains('btn') && c.fact().classList.contains('btn-sm') && c.fact().classList.contains('btn-ghost'));
+    assert.equal(c.fact().classList.contains('btn-default'), false);
     assert.equal(c.fact().getAttribute('aria-haspopup'), 'dialog');
     assert.equal(c.fact().getAttribute('aria-label'), 'glm-5.3, z-ai/glm-5.3, OpenRouter, you chose it, this work\'s model');
-    assert.equal(c.said('why'), 'you chose it');
+    assert.equal(c.said('why'), 'you chose it', 'a choice changes what the reader expects: the face says it');
     assert.equal(c.part().dataset.basis, 'own');
-    // A room's model nobody chose there is said as its initial one, to a screen reader as on the line.
+    // A room's model nobody chose there is its initial one: inherited, so the face says nothing of it, while the
+    // fact's accessible name and the sheet's head keep that basis whole.
     c.paint({ lead: lead(GLM, 'room', { copied: true }) });
     assert.equal(c.fact().getAttribute('aria-label'), 'glm-5.3, z-ai/glm-5.3, OpenRouter, this room\'s initial model, this work\'s model');
-    assert.equal(c.said('why'), 'this room\'s initial model');
+    assert.equal(c.said('why'), '');
+    assert.equal(c.record.leadModelDetail, 'OpenRouter · z-ai/glm-5.3 · this room\'s initial model', 'Details keep the basis');
+    openCardModel(c.record);
+    assert.equal(c.popup().querySelector('.card-model-pop-words').textContent, 'Model for this work · this room\'s initial model');
+    closeCardModel();
     c.paint({ lead: lead(GLM, 'owner') });
     c.paint({ lead: lead(GLM, 'owner'), target: '' });
     assert.equal(c.fact().tagName, 'SPAN', 'without the control it is text');
@@ -488,20 +511,20 @@ test('a fallback is amber and a follower is not; amber ends when the server\'s f
     const c = card();
     c.paint({ lead: lead(ASTRA, 'main') });
     assert.equal(c.fact().classList.contains('model-fallback'), false);
-    assert.equal(c.fact().classList.contains('btn-default'), true);
+    assert.equal(c.fact().classList.contains('btn-ghost'), true);
     assert.equal(c.fact().classList.contains('btn-warn'), false);
     assert.equal(c.part().dataset.basis, 'main');
     c.paint({ lead: lead(OPUS, 'fallback', { role: 'fallback:0', primary: lead(ASTRA, 'main'), since: 5 }), since: '02:14' });
     assert.equal(c.fact().classList.contains('model-fallback'), true);
     assert.equal(c.fact().classList.contains('btn-warn'), true, 'pressable fallback switches to btn-warn');
-    assert.equal(c.fact().classList.contains('btn-default'), false);
+    assert.equal(c.fact().classList.contains('btn-ghost'), false);
     assert.equal(c.part().dataset.basis, 'fallback');
-    assert.equal(c.said('name'), 'fallback from Settings · claude-opus-5.5 · since 02:14');
+    assert.equal(c.said('name'), 'fallback from Settings claude-opus-5.5 since 02:14');
     assert.equal(c.said('why'), 'left Main (gpt-6-astra)');
     c.paint({ lead: lead(ASTRA, 'main') });
     assert.equal(c.fact().classList.contains('model-fallback'), false, 'the next fact is not a fallback: no amber');
     assert.equal(c.fact().classList.contains('btn-warn'), false);
-    assert.equal(c.fact().classList.contains('btn-default'), true);
+    assert.equal(c.fact().classList.contains('btn-ghost'), true);
     assert.equal(c.said('why'), '');
 });
 
@@ -647,8 +670,12 @@ test('the route a work is on, on a server engine, chosen again is sent: the serv
     await flush();
     await c.take(`route|${VPS}`);
     await flush();
-    assert.deepEqual([c.calls.length, c.calls.at(-1), c.toasts.length, c.said('why')], [3, ['t1', set], 1, 'this room\'s initial model']);
+    // Still the room's initial model, not this work's choice: the face says no inherited basis, its sheet and the
+    // fact's accessible name say which one.
+    assert.deepEqual([c.calls.length, c.calls.at(-1), c.toasts.length, c.said('why')], [3, ['t1', set], 1, '']);
     assert.ok(c.popup(), 'a decline closes nothing by itself');
+    assert.equal(c.popup().querySelector('.card-model-pop-words').textContent, 'Model for this work · this room\'s initial model');
+    assert.ok(c.fact().getAttribute('aria-label').includes('this room\'s initial model'));
     c.fact().click();  // closed by its control
     // An already confirmed route, chosen again: one set the server accepts as it is.
     c.reply.value = null;
@@ -850,7 +877,7 @@ test('an open sheet follows its work\'s fact and closes with the control, with E
 
 /* --- the work's processing tier: beside its model on the card, and at the foot of its sheet --- */
 
-test('non-fallback cards show compact tier inside the pill and served-receipt words outside; fallback keeps both outside', () => {
+test('non-fallback cards show the compact tier inside the pill and a receipt only where it differs from what was asked; a fallback\'s tier stands outside', () => {
     const c = card();
     const tierFact = (view) => { c.paint(view); return [c.said('pillTier'), c.said('tier')]; };
     assert.deepEqual(tierFact({ lead: lead(ASTRA, 'main'), tiers: { main: 'fast', default: 'standard' } }), ['· Fast', ''], 'a follower takes Main\'s tier inside the pill');
@@ -861,22 +888,29 @@ test('non-fallback cards show compact tier inside the pill and served-receipt wo
     assert.deepEqual(tierFact({ lead: lead(GLM, 'owner'), processing: { choice: 'ultrafast', source: 'owner' }, tiers: STANDARD }), ['· Ultrafast', '']);
     assert.deepEqual(tierFact({ lead: lead(ASTRA, 'main'), processing: { choice: 'standard', source: 'room' }, tiers: { main: 'fast', default: 'fast' } }), ['', ''],
         'an explicit Standard is not named');
+    // A call sent or served otherwise than asked is an exception the face says beside the tier, as a receipt (never
+    // why); the whole receipt is the sheet's line and Details'.
     assert.deepEqual(tierFact({ lead: lead(GLM, 'owner'), processing: { choice: 'fast', last: { requested: 'fast', submitted: 'fast', observed: 'standard' } }, tiers: STANDARD }),
-        ['· Fast', '· Fast asked · served Standard'], 'compact tier inside pill; served receipt outside beside basis');
+        ['· Fast', 'Fast asked · served Standard'], 'compact tier inside pill; served-otherwise receipt outside, a gap apart');
+    assert.equal(c.record.processingDetail, 'Fast · last call: asked Fast · sent Fast · served Standard', 'Details say it whole');
     assert.deepEqual(tierFact({ lead: lead(GLM, 'owner'), processing: { choice: '', last: { requested: 'fast', submitted: null, observed: 'unknown',
-        reason: 'processing_not_submitted' } }, tiers: STANDARD }), ['', '· Fast asked · sent with no tier'], 'not sent is never called Standard');
+        reason: 'processing_not_submitted' } }, tiers: STANDARD }), ['', 'Fast asked · sent with no tier'], 'not sent is never called Standard');
+    assert.equal(c.record.processingDetail, 'Default · Standard · last call: asked Fast · sent with no tier · served as not reported');
     assert.deepEqual(tierFact({ lead: lead(GLM, 'owner'), processing: { choice: 'ultrafast', source: 'owner', last: { requested: 'ultrafast', submitted: 'ultrafast',
         submittedNative: 'ultrafast', observed: 'fast', observedNative: ['priority'], reason: 'provider_mode_changed', source: 'provider_response' } }, tiers: STANDARD }),
-    ['· Ultrafast', '· Ultrafast asked · served Fast'], 'the provider\'s own change');
+    ['· Ultrafast', 'Ultrafast asked · served Fast'], 'the provider\'s own change');
     assert.deepEqual(tierFact({ lead: lead(GLM, 'owner'), processing: { choice: 'ultrafast', source: 'owner', last: { requested: 'ultrafast', submitted: 'ultrafast',
-        observed: 'unknown', observedNative: [], source: 'host_request' } }, tiers: STANDARD }), ['· Ultrafast', '· Ultrafast asked · not confirmed'], 'nothing echoed it');
+        observed: 'unknown', observedNative: [], source: 'host_request' } }, tiers: STANDARD }), ['· Ultrafast', 'Ultrafast asked · not confirmed'], 'nothing echoed it');
     assert.deepEqual(tierFact({ lead: lead(GLM, 'owner'), processing: { choice: 'fast', last: { requested: 'fast', submitted: 'fast', observed: 'fast' } }, tiers: STANDARD }),
         ['· Fast', ''], 'served as asked: nothing more');
+    assert.deepEqual(tierFact({ lead: lead(GLM, 'owner'), processing: { choice: '', last: { requested: 'standard', submitted: 'standard', observed: 'standard' } }, tiers: STANDARD }),
+        ['', ''], 'a routine Standard call sent and served as Standard: the face stays quiet');
     assert.deepEqual(tierFact({ lead: lead(GLM, 'owner') }), ['', ''], 'no tier fact and no tiers: nothing');
     // On a fallback a work still asks the tier of what it left (model_slots.task_processing_preference): Main's, when
     // it followed Main, kept outside the amber fallback pill.
     const fell = (primary) => lead('moonshotai/kimi-k3', 'fallback', { role: 'fallback:1', primary });
-    assert.deepEqual(tierFact({ lead: fell(lead(ASTRA, 'main')), tiers: { main: 'fast', default: 'standard' } }), ['', '· Fast']);
+    assert.deepEqual(tierFact({ lead: fell(lead(ASTRA, 'main')), tiers: { main: 'fast', default: 'standard' } }), ['', 'Fast']);
+    assert.equal(c.part().children[2], c.part().querySelector('.card-model-tier'), 'after what the fallback left');
     assert.equal(c.record.processingDetail, '', 'no receipt yet: Details say nothing of a last call');
     assert.deepEqual(tierFact({ lead: fell(lead(ASTRA, 'owner')), tiers: { main: 'fast', default: 'standard' } }), ['', ''],
         'a work that left its own model takes the default');
@@ -913,7 +947,7 @@ test('a tier press is this work\'s own act from its next call: the sheet stays o
     closeCardModel();
 });
 
-test('the strip says before a press what a tier means for this work\'s route; the sheet\'s head says what the newest call was served as', async () => {
+test('the strip says before a press what a tier means for this work\'s route; the sheet\'s head says the newest call\'s whole receipt', async () => {
     const c = card();
     c.paint({ lead: lead(GLM, 'owner'), queued: true, tiers: STANDARD,
         processing: { choice: 'economy', source: 'room', last: { requested: 'economy', submitted: 'economy', observed: 'standard', observedNative: ['default'] } } });
@@ -922,38 +956,46 @@ test('the strip says before a press what a tier means for this work\'s route; th
     const served = () => { const node = c.popup().querySelector('.card-model-served'); return node.hidden ? '' : node.textContent; };
     // Above the field, so a receipt arriving while the sheet is open never moves the strip at its foot.
     assert.deepEqual([c.tierView().checked, c.tierView().scope, served()],
-        [['economy'], 'Flex · for this work when it starts, and its new subagents without a tier of their own', 'Flex asked · served Standard']);
+        [['economy'], 'Flex · for this work when it starts, and its new subagents without a tier of their own', 'asked Flex · sent Flex · served Standard']);
     c.paint({ lead: lead(GLM, 'owner'), queued: true, tiers: STANDARD,
         processing: { choice: 'economy', source: 'room', last: { requested: 'economy', submitted: 'economy', observed: 'economy' } } });
-    assert.deepEqual([c.tierView().scope.endsWith('of their own'), served()], [true, ''], 'served as asked: the head says nothing');
+    assert.deepEqual([c.tierView().scope.endsWith('of their own'), served()], [true, 'asked Flex · sent Flex · served Flex'],
+        'served as asked: the head says that too, as Details do');
     c.paint({ lead: lead(GLM, 'owner'), queued: true, tiers: STANDARD,
         processing: { choice: 'economy', source: 'room', last: { requested: 'economy', submitted: 'economy', observed: 'standard', observedNative: ['default'] } } });
     assert.equal(c.tierView().means, 'Requests slower processing at a discount when capacity is available. Not confirmed for glm-5.3 here: a provider may serve it as Standard. Price unknown.',
         'the catalog does not say this route serves Flex, nor what Flex is listed at on it');
     assert.deepEqual(c.popup().querySelector('.model-tier').querySelectorAll('.model-tier-seg').map((seg) => seg.dataset.support), ['unknown', 'listed', 'unknown', 'unknown']);
-    assert.deepEqual([c.said('pillTier'), c.said('tier')], ['· Flex', '· Flex asked · served Standard']);
-    // The whole receipt (asked, sent, served) stands in the card's Details, not in the sheet or the meta line.
+    assert.deepEqual([c.said('pillTier'), c.said('tier')], ['· Flex', 'Flex asked · served Standard'],
+        'the face names the tier and the exception; the sheet\'s line the whole receipt');
+    // The whole receipt (asked, sent, served) stands in the sheet's head and the card's Details, never in the meta line.
     assert.equal(c.record.processingDetail, 'Flex · last call: asked Flex · sent Flex · served Standard');
     closeCardModel();
 });
 
-test('a work on a named tier holds its receipt line in an open sheet, so the receipt\'s arrival moves nothing', async () => {
+test('a work holds its receipt line in an open sheet on any tier, so the receipt\'s arrival moves nothing', async () => {
     const c = card();
     const node = () => c.popup().querySelector('.card-model-served');
     c.paint({ lead: lead(GLM, 'owner'), tiers: STANDARD, processing: { choice: 'fast', source: 'owner' } });
     c.fact().click();
     await flush();
     const held = node();
-    assert.deepEqual([held.hidden, held.textContent], [false, ''], 'held empty: CSS keeps its one line');
+    assert.deepEqual([held.hidden, held.textContent], [false, ''], 'held empty: its box keeps the longest receipt\'s height');
+    const sizer = c.popup().querySelector('.card-model-served-sizer');
+    assert.deepEqual([sizer.parentElement === held.parentElement, sizer.getAttribute('aria-hidden'), sizer.textContent],
+        [true, 'true', 'asked Ultrafast · sent with no tier · served as the provider reported (auto)'],
+        'a hidden copy of the longest ordinary receipt shares the box\'s one cell');
     c.paint({ lead: lead(GLM, 'owner'), tiers: STANDARD,
         processing: { choice: 'fast', source: 'owner', last: { requested: 'fast', submitted: null, reason: 'processing_not_submitted' } } });
-    assert.deepEqual([node() === held, held.hidden, held.textContent], [true, false, 'Fast asked · sent with no tier']);
+    assert.deepEqual([node() === held, held.hidden, held.textContent], [true, false, 'asked Fast · sent with no tier · served as not reported']);
+    assert.ok(!held.getAttribute('tabindex'), 'only the scroll binding adds a keyboard stop');
     closeCardModel();
-    // A Standard work holds nothing: no receipt of another tier is coming.
+    // A Standard work holds its line too: its first receipt may arrive with the sheet open, so the line is held
+    // empty until it does and nothing below it moves when it lands.
     c.paint({ lead: lead(GLM, 'owner'), tiers: STANDARD, processing: { choice: '', source: '' } });
     c.fact().click();
     await flush();
-    assert.equal(node().hidden, true);
+    assert.deepEqual([node().hidden, node().textContent], [false, ''], 'held empty on Default as well: its box keeps its height');
     closeCardModel();
 });
 
@@ -975,17 +1017,113 @@ test('the strip offers Ultrafast where the work\'s source and model list it, or 
         ['economy', 'standard', 'fast', 'ultrafast'], 'the work\'s own Ultrafast can be seen and left');
 });
 
-test('a tier sent as Standard (a native setting, or the host\'s continuation of a refused Fast or Flex) reads as that on the card and in Details', () => {
+test('a tier sent as Standard (a native setting, or the host\'s continuation of a refused Fast or Flex) reads as that on the card, in the sheet and in Details', async () => {
     // The receipt of a call sent as Standard: the host retried it after the engine refused its tier before any
-    // generation (owner 13.11: continue on Standard and say so), or the route's own native setting stood over it. It
-    // keeps what the work asked beside what was sent and served, and never reads as the provider's own change.
-    for (const [tier, word] of [['fast', 'Fast'], ['economy', 'Flex']]) {
+    // generation (owner 13.11: continue on Standard and say so), or the route's own native setting stood over it. The
+    // sheet's head and Details keep what the work asked beside what was sent and served, and never read it as the
+    // provider's own change; the face says it as a receipt beside the tier, never as a claim of why.
+    for (const [tier, word] of [['fast', 'Fast'], ['economy', 'Flex'], ['ultrafast', 'Ultrafast']]) {
         const c = card();
-        c.paint({ lead: lead(GLM, 'owner'), tiers: STANDARD, processing: { choice: tier, source: 'owner', last: { requested: tier,
-            submitted: 'standard', submittedNative: 'default', observed: 'standard', observedNative: ['default'], reason: 'submitted_mode_differs' } } });
-        assert.deepEqual([c.said('pillTier'), c.said('tier')], [`· ${word}`, `· ${word} asked · sent as Standard`]);
+        const last = { requested: tier, submitted: 'standard', submittedNative: 'default', observed: 'standard', observedNative: ['default'],
+            reason: 'submitted_mode_differs' };
+        c.paint({ lead: lead(GLM, 'owner'), tiers: STANDARD, processing: { choice: tier, source: 'owner', last } });
+        assert.deepEqual([c.said('pillTier'), c.said('tier')], [`· ${word}`, `${word} asked · sent as Standard`]);
         assert.equal(c.record.processingDetail, `${word} · last call: asked ${word} · sent Standard · served Standard`);
+        c.fact().click();
+        await flush();
+        assert.equal(c.popup().querySelector('.card-model-served').textContent, `asked ${word} · sent Standard · served Standard`, 'and the sheet\'s head');
+        closeCardModel();
     }
+});
+
+test('a call sent as Standard reads on the face as the receipt it is: what was asked and what was sent, never a retry', async () => {
+    // A receipt says what the call was asked, sent and served as; a field it may carry beyond those (one unknown key
+    // stands for any) never makes the control claim a retry, a charge or a generation took place.
+    const retried = { requested: 'economy', submitted: 'standard', observed: 'standard', retriedAsStandard: true };
+    const c = card();
+    const face = (view) => { c.paint({ lead: lead(GLM, 'owner'), tiers: STANDARD, ...view }); return c.said('tier'); };
+    assert.equal(face({ processing: { choice: 'economy', source: 'owner', last: retried } }), 'Flex asked · sent as Standard');
+    assert.equal(c.said('pillTier'), '· Flex', 'the tier the work runs on is still named');
+    assert.doesNotMatch(c.part().textContent, /retr|resen|charg|bill/i, 'no claim beyond the receipt');
+    // A fallback keeps its tier outside its amber line, after what it left, then the receipt.
+    assert.equal(face({ lead: lead('moonshotai/kimi-k3', 'fallback', { role: 'fallback:1', primary: lead(ASTRA, 'main') }),
+        tiers: { main: 'economy', default: 'standard' }, processing: { choice: '', source: '', last: retried } }), 'Flex · Flex asked · sent as Standard');
+    // A tier act's answer: the same tier, now the work's own choice; the receipt stays whole for the sheet and Details.
+    c.paint({ lead: lead(GLM, 'owner'), tiers: { main: '', default: 'economy' }, processing: { choice: '', source: '', last: retried } });
+    assert.equal(c.said('tier'), 'Flex asked · sent as Standard', 'Default runs Flex here');
+    c.fact().click();
+    await flush();
+    await c.chooseTier('economy');
+    await flush();
+    assert.deepEqual(c.calls.at(-1), ['t1', { action: 'processing', processing: 'economy' }]);
+    assert.deepEqual([c.said('pillTier'), c.said('tier')], ['· Flex', 'Flex asked · sent as Standard']);
+    assert.equal(c.popup().querySelector('.card-model-served').textContent, 'asked Flex · sent Standard · served Standard');
+    assert.equal(c.record.processingDetail, 'Flex · last call: asked Flex · sent Standard · served Standard');
+    closeCardModel();
+    // A model act's answer: a new model, the same tier; the newest call's receipt stays until the server drops it.
+    const m = card();
+    m.paint({ lead: lead(ASTRA, 'owner'), tiers: STANDARD, processing: { choice: 'economy', source: 'owner', last: retried } });
+    m.fact().click();
+    await flush();
+    await m.take(`route|${GLM}`);
+    await flush();
+    assert.deepEqual(m.calls.at(-1), ['t1', { action: 'set', model: GLM, use_local: false }]);
+    assert.deepEqual([m.said('name'), m.said('pillTier'), m.said('tier')], ['glm-5.3', '· Flex', 'Flex asked · sent as Standard']);
+    assert.equal(m.record.processingDetail, 'Flex · last call: asked Flex · sent Standard · served Standard', 'the receipt itself stays');
+    // Done: the card has no fact, so nothing of it is said after the work.
+    c.paint(null);
+    assert.deepEqual([c.model.hidden, c.part(), c.record.processingDetail], [true, null, '']);
+});
+
+test('a switch pending to another model keeps the newest call\'s receipt beside it, and in the sheet and Details', async () => {
+    const retried = { requested: 'economy', submitted: 'standard', observed: 'standard' };
+    const c = card();
+    const at = (view) => c.paint({ tiers: STANDARD, processing: { choice: 'economy', source: 'owner', last: retried }, ...view });
+    at({ lead: lead(GLM, 'owner') });
+    assert.deepEqual([c.said('name'), c.said('pillTier'), c.said('tier')], ['glm-5.3', '· Flex', 'Flex asked · sent as Standard']);
+    // Another model is chosen and lands at the next step, or when a queued work starts: until then the newest call is
+    // still the old model's, and its receipt stays a separate fact from the switch.
+    for (const [queued, when] of [[false, 'at the next step'], [true, 'when it starts']]) {
+        at({ lead: lead(GLM, 'owner', { pending: route(ASTRA) }), queued });
+        assert.deepEqual([c.said('name'), c.said('pillTier'), c.said('tier'), c.said('pending')],
+            ['glm-5.3', '· Flex', 'Flex asked · sent as Standard', `→ gpt-6-astra ${when}`], when);
+        assert.equal(c.record.processingDetail, 'Flex · last call: asked Flex · sent Standard · served Standard', 'Details keep the receipt');
+    }
+    c.fact().click();
+    await flush();
+    assert.equal(c.popup().querySelector('.card-model-served').textContent, 'asked Flex · sent Standard · served Standard', 'and so does the sheet\'s line');
+    closeCardModel();
+    // The switch lands: the server publishes the new lead and drops the old call's receipt with the handover.
+    at({ lead: lead(ASTRA, 'owner'), processing: { choice: 'economy', source: 'owner' } });
+    assert.deepEqual([c.said('name'), c.said('tier'), c.said('pending'), c.record.processingDetail], ['gpt-6-astra', '', '', '']);
+});
+
+test('a receipt arriving or changing with the sheet open keeps its anchor, the sheet and its words in place', async () => {
+    const receipt = { requested: 'fast', submitted: 'standard', observed: 'standard' };
+    const c = card();
+    const paint = (processing) => c.paint({ lead: lead(GLM, 'owner'), tiers: STANDARD, processing });
+    paint({ choice: '', source: '' });
+    assert.equal(c.said('tier'), '');
+    const anchor = c.fact();
+    anchor.click();
+    await flush();
+    const sheet = c.popup();
+    for (const [processing, words, face, how] of [
+        [{ choice: '', source: '' }, '', '', 'no receipt yet: the line is held for it'],
+        [{ choice: '', source: '', last: { requested: 'standard', submitted: 'standard', observed: 'standard' } },
+            'asked Standard · sent Standard · served Standard', '', 'a routine Standard receipt: the face stays quiet'],
+        [{ choice: '', source: '', last: receipt }, 'asked Fast · sent Standard · served Standard', 'Fast asked · sent as Standard', 'sent otherwise'],
+        [{ choice: '', source: '', last: { ...receipt, observed: 'fast' } }, 'asked Fast · sent Standard · served Fast',
+            'Fast asked · sent as Standard · served Fast', 'a newer receipt']]) {
+        paint(processing);
+        await flush();
+        assert.equal(c.said('tier'), face, how);
+        assert.ok(c.fact() === anchor && c.popup() === sheet, `${how}: the same anchor, the sheet still open`);
+        assert.equal(anchor.getAttribute('aria-expanded'), 'true', how);
+        assert.equal(sheet.querySelector('.card-model-served').textContent, words, `${how}: the sheet keeps the receipt`);
+        assert.equal(c.record.processingDetail, words ? `Default · Standard · last call: ${words}` : '', `${how}: and Details`);
+    }
+    closeCardModel();
 });
 
 /* --- the strip follows the next route as it is bound --- */
@@ -1185,8 +1323,9 @@ test('a tier act\'s answer lands on the card as it stands now: a newer body\'s m
     c.paint({ lead: lead(KIMI, 'owner'), tiers: STANDARD, processing: { choice: '', last: newer } });
     answer('fast');
     await flush();
+    // The newer receipt stays the card's: its exception on the face, the whole of it in Details.
     assert.deepEqual([c.said('name'), c.said('pillTier'), c.said('tier'), c.record.processingDetail],
-        ['kimi-k3', '· Fast', '· Standard asked · served Fast', 'Fast · last call: asked Standard · sent Standard · served Fast']);
+        ['kimi-k3', '· Fast', 'Standard asked · served Fast', 'Fast · last call: asked Standard · sent Standard · served Fast']);
     assert.deepEqual([Boolean(c.popup()), c.tierView().checked], [true, ['fast']]);
     closeCardModel();
 
@@ -1201,8 +1340,8 @@ test('a tier act\'s answer lands on the card as it stands now: a newer body\'s m
     assert.equal(c.popup(), null, 'the sheet goes with its control');
     answer('fast');
     await flush();
-    assert.deepEqual([c.fact().tagName, c.fact().hasAttribute('aria-expanded'), c.said('name'), c.said('tier')],
-        ['SPAN', false, 'kimi-k3', '· Standard asked · served Fast']);
+    assert.deepEqual([c.fact().tagName, c.fact().hasAttribute('aria-expanded'), c.said('name'), c.said('tier'), c.record.processingDetail],
+        ['SPAN', false, 'kimi-k3', 'Standard asked · served Fast', 'Default · Standard · last call: asked Standard · sent Standard · served Fast']);
     assert.deepEqual(c.toasts, [['Fast for this work. Switches at the next step; the running call finishes.', 'ok']], 'the server took it');
 
     // Another window set this work's tier meanwhile: the newer body's tier stands until the next body.
@@ -1234,7 +1373,8 @@ test('a model act\'s answer lands on the card as it stands now: its model only w
     c.paint({ lead: lead(ASTRA, 'main'), tiers: STANDARD, processing: { choice: 'fast', source: 'owner', last: newer } });
     answer();
     await flush();
-    assert.deepEqual([c.said('name'), c.said('why'), c.said('pillTier'), c.said('tier')], ['glm-5.3', 'you chose it', '· Fast', '· Fast asked · served Standard']);
+    assert.deepEqual([c.said('name'), c.said('why'), c.said('pillTier'), c.said('tier'), c.record.processingDetail],
+        ['glm-5.3', 'you chose it', '· Fast', 'Fast asked · served Standard', 'Fast · last call: asked Fast · sent Fast · served Standard']);
     assert.equal(c.popup(), null);
 
     // A body that already names another model (the mind switched meanwhile): the answer's older model is not put back.
@@ -1335,7 +1475,8 @@ test('a work\'s tier and its newest call\'s receipt reach its card from the stat
     assert.deepEqual(state.tiers, { main: 'economy', default: 'standard' });
     c.read(body({ works: [work({ lead: lead(GLM, 'room'), processing: { choice: 'fast', source: 'room',
         last: { requested: 'fast', submitted: 'fast', observed: 'standard' } } })] }), state);
-    assert.deepEqual([pillTier(), tier()], ['· Fast', '·\u00a0Fast asked · served Standard'], 'compact tier inside pill; served receipt outside');
+    assert.deepEqual([pillTier(), tier(), c.record.processingDetail], ['· Fast', 'Fast asked · served Standard', 'Fast · last call: asked Fast · sent Fast · served Standard'],
+        'compact tier inside the pill; the served-otherwise receipt outside, whole in Details');
     c.read(body({ works: [work({ lead: lead(GLM, 'room') })] }), state);
     assert.deepEqual([pillTier(), tier()], ['', ''], 'a lead on the default tier says nothing more');
 });
@@ -1346,7 +1487,7 @@ test('the server-resolved fallback tier drives both the card and its open footer
     c.paint({ lead: fallback, tiers: { main: 'fast', default: 'standard' },
         processing: { choice: '', resolved: 'economy', last: { requested: 'fast', submitted: null,
             observed: 'unknown', reason: 'processing_not_submitted' } } });
-    assert.equal(c.said('tier'), '· Flex · Fast asked · sent with no tier');
+    assert.equal(c.said('tier'), 'Flex · Fast asked · sent with no tier', 'a fallback names the tier its calls take, then the receipt\'s exception');
     c.fact().click();
     await flush();
     assert.match(c.tierView().scope, /^Default · Flex/);
@@ -1365,7 +1506,7 @@ test('a tier confirmed for another model or account than the work is on reads De
     // same fact stands for an Auto or keyed route whose confirmation the chat no longer holds.
     const fallback = { ...lead(GLM, 'fallback'), role: 'fallback:0', primary: lead(ASTRA, 'main') };
     c.paint({ lead: fallback, tiers: { main: 'fast', default: 'standard' }, processing: { choice: '', withheld: 'ultrafast', resolved: 'fast' } });
-    assert.equal(c.said('tier'), '· Fast', 'the card names the tier these calls take, never the one withheld');
+    assert.equal(c.said('tier'), 'Fast', 'the card names the tier these calls take, never the one withheld');
     c.fact().click();
     await flush();
     assert.deepEqual([c.tierView().checked, c.tierView().ring], [[], ['fast']], 'no tier of its own stands here');
@@ -1705,7 +1846,7 @@ test('fallback keeps required source prefix, same-source short collision uses fu
     await staleAct;
     await flush();
     assert.equal(staleSuccessCard.toasts.length, quietSuccess, 'superseded success says nothing');
-    assert.equal(staleSuccessCard.said('name'), 'fallback from Settings · claude-opus-5.5', 'superseded success does not repaint card');
+    assert.equal(staleSuccessCard.said('name'), 'fallback from Settings claude-opus-5.5', 'superseded success does not repaint card');
     assert.equal(staleSuccessCard.popup().querySelector('.card-model-retry').hidden, false, 'newer Retry remains shown');
     closeCardModel();
 });

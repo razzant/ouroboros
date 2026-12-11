@@ -54,7 +54,9 @@ MARK = "ROOM_WIRE_TIER"
 _SEG = '.ui-popup.model-sheet .model-tier-seg[data-tier="{}"]'
 _LEGACY_OFFERED = ["economy", "standard", "fast"]
 _PINNED = "() => [...document.querySelectorAll('.ui-popup.model-sheet .chat-model-row[data-pinned=\"true\"]')].map((row) => row.dataset.row)"
-# The tier words on a card: compact tier inside the pill (non-fallback) joined with served-receipt words outside.
+# The tier words on a card's face: compact tier inside the pill (non-fallback) joined with what stands outside it (a
+# fallback's tier, and what the newest call was sent or served as when that differs from what it asked); the whole
+# receipt is the sheet's receipt line and Details'.
 _CARD_TIER = """(sel) => {
     const pill = document.querySelector(sel + ' .card-model-pill-tier');
     const out = document.querySelector(sel + ' .card-model-tier');
@@ -259,13 +261,16 @@ def test_a_works_tier_switches_at_its_next_call_and_a_paused_work_has_no_model_c
             in_flight = len(provider.models_of(MARK))
             assert in_flight == 2, ("one call answered, the next one in flight", provider.models_of(MARK))
             # The card paints the receipt on the next state body it receives: wait for its words, never a fixed pause
-            # (an absent fact would also read as nothing).
+            # (an absent fact would also read as nothing). An unsent tier is an exception, so the face says it.
             page.wait_for_function(f"(sel) => ({_CARD_TIER})(sel) === 'Standard asked · sent with no tier'", arg=card, timeout=30_000)
-            seen["standard_words"] = page.evaluate(_CARD_TIER, card)
-
-            # Fast, pressed on the card while that call is in flight: one act, applied from the next call.
             page.click(f"{card} button.card-model-fact")
             page.wait_for_selector(".ui-popup.model-sheet .card-model-head", timeout=20_000)
+            page.wait_for_function("(words) => document.querySelector('.ui-popup.model-sheet .card-model-served')?.innerText === words",
+                                   arg="asked Standard · sent with no tier · served as not reported", timeout=30_000)
+            seen["standard_words"] = page.evaluate("() => document.querySelector('.ui-popup.model-sheet .card-model-served').innerText")
+            seen["standard_face"] = page.evaluate(_CARD_TIER, card)
+
+            # Fast, pressed on the card while that call is in flight: one act, applied from the next call.
             sheet = page.evaluate(_SHEET)
             seen["card_sheet"] = sheet
             assert sheet["offered"] == _LEGACY_OFFERED and sheet["chosen"] == "standard", sheet
@@ -309,17 +314,18 @@ def test_a_works_tier_switches_at_its_next_call_and_a_paused_work_has_no_model_c
             assert _receipt(third) == ("fast", None, "unknown", "processing_not_submitted"), ("the next call asked Fast", third)
             assert {key: third["processing"].get(key) for key in ("choice", "source")} == {"choice": "fast", "source": "owner"}, third
             assert not any("service_tier" in body or "speed" in body for body in provider.received), "the loopback transport is sent no tier"
-            page.wait_for_function(f"(sel) => ({_CARD_TIER})(sel) === 'Fast · Fast asked · sent with no tier'", arg=card, timeout=30_000)
             # The open sheet says it in its head, above the field: the strip at its foot keeps its words and place.
             page.wait_for_function("(words) => document.querySelector('.ui-popup.model-sheet .card-model-served')?.innerText === words",
-                                   arg="Fast asked · sent with no tier", timeout=30_000)
+                                   arg="asked Fast · sent with no tier · served as not reported", timeout=30_000)
+            # The face names the tier and that it went unsent; the sheet's line says the whole receipt.
+            assert page.evaluate(_CARD_TIER, card) == "Fast · Fast asked · sent with no tier", page.evaluate(_CARD_LINE, card)
             seen["strip_top_after_receipt"] = page.evaluate(strip_at)
             assert seen["strip_top_after_receipt"] == seen["strip_top_before_receipt"], \
                 ("the receipt filled its held line: the strip at the sheet's foot did not move", seen)
             seen["fast_sheet"] = page.evaluate(_SHEET)
             assert seen["fast_sheet"]["scope"] == f"Fast · {WORK_SCOPE_OWN}", seen["fast_sheet"]
             _shot(page, evidence, f"tier-card-fast-{engine}")
-            # The whole receipt (asked, sent, served) is the card's Details line, not its meta line's.
+            # The whole receipt (asked, sent, served) is also the card's Details line, never its meta line's.
             _close_sheet(page)
             page.click(f"{card} > [data-live-summary-button] [data-live-disclosure]")
             page.wait_for_function(f"(sel) => Boolean(({_PROCESSING})(sel))", arg=card, timeout=15_000)
@@ -344,10 +350,12 @@ def test_a_works_tier_switches_at_its_next_call_and_a_paused_work_has_no_model_c
             page.wait_for_function("() => !document.querySelector('.ui-popup.model-sheet')", timeout=10_000)
             _shot(page, evidence, f"tier-card-paused-{engine}")
             assert not _sent(writes, "owner/chat-model") and len(_sent(writes, f"tasks/{task}/model")) == 1, writes
-            # DESIGN "A work's model on its card": a tier other than Standard is named, and what the newest call was
-            # served as only when it was served otherwise. An omission leaves the explicit Standard request unsubmitted.
-            assert (seen["standard_words"], seen["standard_scope"]) == ("Standard asked · sent with no tier", f"Standard · {WORK_SCOPE_OWN}"), \
-                ("the unsent Standard request stays visible", seen["standard_words"], seen["standard_scope"])
+            # DESIGN "A work's model on its card": a tier other than Standard is named on the face, and what the newest
+            # call was sent or served as only when that differs; the whole receipt is the sheet's line and Details'. An
+            # omission leaves the explicit Standard request unsubmitted, and both say so.
+            assert (seen["standard_words"], seen["standard_scope"], seen["standard_face"]) == (
+                "asked Standard · sent with no tier · served as not reported", f"Standard · {WORK_SCOPE_OWN}",
+                "Standard asked · sent with no tier"), ("the unsent Standard request stays visible", seen)
         except Exception as failure:
             # A failed check leaves its words, its line, the page and the card's line as they then read in this
             # case's evidence; the case keeps its own failure.
