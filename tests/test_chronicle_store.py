@@ -1,13 +1,19 @@
 """Chronicle store: append-only authority, set-based page coverage, folds, heads and typed refusals."""
 import ast
+import datetime
+import hashlib
+import itertools
 import json
 import pathlib
 import sqlite3
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from types import SimpleNamespace
 
 import pytest
 
+from ouroboros import chronicle_store
 from ouroboros.chronicle_store import ChronicleStore, PublishResult, correction_line
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
@@ -881,6 +887,127 @@ def test_an_account_freezes_source_versions_folds_nothing_and_a_selection_choose
     assert [r["kind"] for r in store.room_records("1")] == ["account", "account"]
     assert store.correct(g.record["id"], "Across a and b, said better.", MIND).ok
     assert store.accounts()[0]["current_text"].startswith("Across a and b.\n\n[correction ")
+
+
+# --- a journal of the kinds that existed before ``telling`` reads exactly as it did -----------------------
+
+# sha256 of ``_old_readings`` over ``_old_kinds``, taken on the store as it stood before the ``telling`` kind (the
+# commit that added this pin changed no line of the store). A reader's answer for an old record moves it: that is the
+# claim "existing readers keep their exact results on a journal that holds no telling", for the index and a capture.
+OLD_KINDS_SHA256 = "7ea8513e793d173da554c611573828a3174796832e6cd2039d8fb3571a70d807"
+
+
+def _fixed_ids_and_clock(monkeypatch):
+    """Publication ids and times that repeat run to run, so the journal built under them is the same bytes each time."""
+    ticks, ids = itertools.count(), itertools.count(1)
+    start = datetime.datetime(2026, 10, 1, tzinfo=datetime.timezone.utc)
+    monkeypatch.setattr(chronicle_store, "utc_now_iso",
+                        lambda: (start + datetime.timedelta(seconds=next(ticks))).isoformat())
+    monkeypatch.setattr(chronicle_store, "uuid", SimpleNamespace(uuid4=lambda: uuid.UUID(int=next(ids))))
+
+
+def _fold(store, room, *members, author=MIND):
+    result = store.publish_part(room_id=room, text=f"part over {len(members)} of {room}", member_ids=list(members),
+                                author=author, expected_sequence=store.room_head(room))
+    assert result.ok, result
+    return result.record
+
+
+def _account(store, text, sources, replaces=None, reason="told once"):
+    result = store.publish_account(room_id="1", text=text, sources=sources, author=MIND)
+    assert result.ok, result
+    if replaces is not None:
+        assert store.select_account(result.record["id"], replaces=replaces, author=MIND, reason=reason).ok
+    return result.record
+
+
+def _old_kinds(store):
+    """Every kind and derived fact a journal could hold before ``telling``: legacy sections and a part over them,
+    pages, nested parts, a conversation page, helper drafts accepted, rejected, pending, adopted and later withdrawn,
+    a withdrawn page of the mind, a helper's part acting and one rejected, a sealed note, two corrections of one
+    page, accounts shown, re-selected, withdrawn and never selected, one telling another, a page both folded into a
+    part and replaced by an account (``p[0]``), marks seen, viewed and released, and a gap."""
+    old = [legacy(store, block, room="a") for block in (0, 1)]
+    era = _fold(store, "a", old[0]["id"], old[1]["id"])
+    p = [page(store, f"a{n}", room="a", at=n).record for n in range(6)]
+    inner = _fold(store, "a", p[0]["id"], p[1]["id"])
+    outer = _fold(store, "a", inner["id"])
+    accepted = page(store, "a10", room="a", at=10, author=LIGHT).record
+    assert store.decide(accepted["id"], True, MIND, "matches the rows").ok
+    rejected = page(store, "a11", room="a", at=11, author=LIGHT).record
+    assert store.decide(rejected["id"], False, MIND, "not what happened").ok
+    assert page(store, "a12", room="a", at=12, author=LIGHT, metadata={"candidate": True}).ok  # pending
+    adopted = page(store, "a13", room="a", at=13, author=LIGHT, metadata={"candidate": True}).record
+    assert store.decide(adopted["id"], True, MIND, "adopt").ok
+    sealing = page(store, "note:" + note(store, "an open question", room="a")["id"], "a20", room="a", at=20).record
+    first = store.correct(sealing["id"], "said better", MIND)
+    assert first.ok and store.correct(sealing["id"], "said better still", MIND, expected_revision=first.record["id"]).ok
+    withdrawn = page(store, "a30", room="a", at=30).record
+    assert store.decide(withdrawn["id"], False, MIND, "the wrong outcome").ok
+    assert _fold(store, "a", p[2]["id"], author=LIGHT)  # a helper's part, acting and undecided
+    assert store.decide(_fold(store, "a", p[3]["id"], author=LIGHT)["id"], False, MIND, "loses the owner's words").ok
+    b = [page(store, f"b{n}", room="b", at=n).record for n in range(2)]
+    wide = store.publish_page(room_id="b", text="the conversation's page", author=MIND, covers={
+        "mode": "conversation", "rows": ["b9", "c9"], "stream_span": [9, 9], "rooms": {"b": ["b9"], "c": ["c9"]}})
+    assert wide.ok, wide
+    one = _account(store, "Across a and b.", [inner["id"], b[0]["id"], accepted["id"],
+                                              {"id": sealing["id"], "revision": first.record["id"]}],
+                   replaces=[p[0]["id"], b[0]["id"]])
+    two = _account(store, "b alone.", [b[1]["id"]], replaces=[b[1]["id"]])
+    assert store.select_account(two["id"], replaces=[], author=MIND, reason="not now", shown=False).ok
+    _account(store, "Never chosen.", [p[4]["id"]])
+    _account(store, "Told once more.", [one["id"], p[5]["id"]], replaces=[one["id"], p[5]["id"]])
+    assert store.correct(one["id"], "Across a and b, said better.", MIND).ok
+    assert store.correct(b[0]["id"], "b0, corrected after the account", MIND).ok
+    assert store.decide(accepted["id"], False, MIND, "withdrawn after the account").ok
+    assert store.select_account(one["id"], replaces=[p[0]["id"], b[0]["id"], wide.record["id"]], author=MIND,
+                                reason="it stands itself again").ok
+    assert store.publish([{"id": "gap-b", "kind": "gap", "room_id": "b", "author": {"kind": "host"},
+                           "metadata": {"source_gap": "test"}}]).ok
+    seen = store.mark({"kind": "chronicle", "id": sealing["id"]}, "keep", MIND, room_id="a", quote="better").record
+    assert store.set_mark_view(seen["id"], "meaning", MIND, "enough").ok
+    assert store.mark({"kind": "task", "task_id": "t1"}, "for all", MIND, room_id="b", scope="global").ok
+    gone = store.mark({"kind": "task", "task_id": "t1"}, "later", MIND, room_id="a").record
+    assert store.release_mark(gone["id"], MIND, "done").ok
+    return {"era": era["id"], "inner": inner["id"], "outer": outer["id"], "sealing": sealing["id"],
+            "first_fix": first.record["id"], "dual": p[0]["id"], "one": one["id"]}
+
+
+def _index_tables(store, *names):
+    # closed here: a dropped connection stays open until garbage collection, and Windows cannot unlink an open file
+    with closing(sqlite3.connect(store.index_path)) as db:
+        return {name: sorted(map(list, db.execute(f"SELECT * FROM {name}"))) for name in names}
+
+
+def _old_readings(store, named):
+    """What every reader of the old kinds answers, and the three projections they read."""
+    records, rooms = store.records(), ("a", "b", "c", "1")
+    return {"interpret": store.interpret(records), "frozen": store.interpret(records, sources=False),
+            "as_of": store.interpret([store.get(named["sealing"])], revision=named["first_fix"]),
+            "room_records": {room: store.room_records(room) for room in rooms}, "story": store.room_records(None),
+            "pages": {room: store.pages_of_room(room) for room in rooms}, "accounts": store.accounts(),
+            "folded_members": {key: store.folded_members(named[key]) for key in ("era", "inner", "outer")},
+            "sealed": {room: sorted(store.sealed_row_refs(room)) for room in rooms},
+            "heads": {room: store.room_head(room) for room in rooms},
+            "acting": [store.acting_pages(), store.acting_parts(), store.waiting_drafts()],
+            "told": store.telling_selections([record["id"] for record in records]),
+            "marks": store.active_marks(), "tables": _index_tables(store, "page_rows", "folded", "told")}
+
+
+def test_a_journal_of_old_kinds_reads_exactly_as_before_the_telling(tmp_path, monkeypatch):
+    _fixed_ids_and_clock(monkeypatch)
+    store = ChronicleStore(tmp_path)
+    named = _old_kinds(store)
+    outside = _old_readings(store, named)
+    # The fixture holds what it claims to: a page folded and replaced, and each draft state.
+    assert outside["tables"]["folded"] and [named["dual"], named["one"]] in [row[:2] for row in outside["tables"]["told"]]
+    assert {r.get("status") for r in outside["interpret"]} >= {"final", "draft", "accepted", "rejected", "candidate"}
+    with chronicle_store.capture(tmp_path):
+        assert _old_readings(store, named) == outside
+    store.index_path.unlink()
+    assert _old_readings(store, named) == outside
+    canonical = json.dumps(outside, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    assert hashlib.sha256(canonical).hexdigest() == OLD_KINDS_SHA256, len(canonical)
 
 
 def test_store_imports_no_writer_view_or_model_code():
