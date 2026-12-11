@@ -748,6 +748,65 @@ test('Storage flow clears its poll while a POST is out, so the POST\'s own answe
     assert.equal(timers.polls(), 1);
 });
 
+// A read a count's admission crossed (`crossed`, StorageCounter.projection) holds no count's state and omits the count
+// the page names: the page keeps what it shows and polls once more, then follows the answer it gets.
+const savedAt = (finishedAt, bytes) => ({ started_at: '2026-10-05T09:00:00Z', finished_at: finishedAt, bytes, files: 1, unreadable: 0,
+    volume: storageVolume, basis: 'logical', places: [] });
+const countUrl = (finishedAt) => `${storageUrl}?count=${encodeURIComponent(finishedAt)}`;
+const crossedBody = { counting: null, error: null, attempt: null, volume: storageVolume, retention_days: 7, crossed: true };
+const nextLook = { ...counting, started_at: '2026-10-05T11:00:00Z', place: 'first_look', current: 'archives', places_done: 0, bytes: 0,
+    files: 0, glance: [{ name: 'archives', bytes: 8192, files: 1, unreadable: 0 }] };
+
+test('Storage keeps a polled count shown and polls once more when a read crossed the next count\'s start, then follows it to rest', async (t) => {
+    const { mount, routes, timers, start } = openStorage(t);
+    const status = () => mount.querySelector('[data-storage-status]').textContent;
+    const stop = () => mount.querySelector('[data-storage-action="stop"]');
+    routes.set(storageUrl, response(storageBody({ count: savedAt('2026-10-05T09:30:00Z', 4096), counting })));
+    start();
+    await settle();
+    const shown = status();
+    assert.equal(timers.polls(), 1, 'a running count is polled');
+    routes.set(countUrl('2026-10-05T09:30:00Z'), response(crossedBody));
+    await timers.fire();
+    await settle();
+    assert.equal(timers.polls(), 1, 'a crossing is no rest: one more poll');
+    assert.equal(stop().hidden, false, 'Stop stays');
+    assert.equal(status(), shown, 'what was shown stays until an answer replaces it');
+    routes.set(countUrl('2026-10-05T09:30:00Z'), response(storageBody({ count: savedAt('2026-10-05T10:30:00Z', 73728), counting: nextLook })));
+    await timers.fire();
+    await settle();
+    assert.match(status(), /First look at/);
+    assert.equal(stop().hidden, false);
+    assert.equal(timers.polls(), 1, 'the new count is polled');
+    routes.set(countUrl('2026-10-05T10:30:00Z'), response(storageBody({ count: savedAt('2026-10-05T11:30:00Z', 81920) })));
+    await timers.fire();
+    await settle();
+    assert.equal(timers.polls(), 0, 'an answer at rest stops the polls');
+    assert.equal(stop().hidden, true);
+});
+
+test('Storage at rest reads once more when its read crossed a count\'s start; a tab left reads nothing', async (t) => {
+    const { mount, routes, timers, start, show } = openStorage(t);
+    const stop = () => mount.querySelector('[data-storage-action="stop"]');
+    routes.set(storageUrl, response(storageBody({ count: savedAt('2026-10-05T09:30:00Z', 4096) })));
+    start();
+    await settle();
+    assert.equal(timers.polls(), 0, 'nothing runs: nothing is polled');
+    routes.set(countUrl('2026-10-05T09:30:00Z'), response(crossedBody));
+    show('logs');
+    show('storage');
+    await settle();
+    assert.equal(timers.polls(), 1, 'the answer held no count\'s state: one more poll');
+    assert.equal(stop().hidden, true, 'what was shown stays');
+    show('logs');
+    assert.equal(timers.polls(), 0, 'a tab left reads nothing');
+    routes.set(countUrl('2026-10-05T09:30:00Z'), response(storageBody({ count: savedAt('2026-10-05T09:30:00Z', 4096), counting: nextLook })));
+    show('storage');
+    await settle();
+    assert.equal(stop().hidden, false, 'the count the read crossed is shown');
+    assert.equal(timers.polls(), 1);
+});
+
 test('Storage flow holds the review inert while Remove is out: no Cancel, no new choice, the press reads as sent', async (t) => {
     const { mount, routes } = await openReady(t);
     const held = deferred();

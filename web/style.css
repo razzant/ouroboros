@@ -7309,9 +7309,11 @@ html[data-layout="stack"] .logs-card { padding: 0; background: none; box-shadow:
     line-height: var(--line-meta);
 }
 .storage-progress > .status-mark { align-self: flex-start; margin-top: calc((var(--type-meta) * var(--line-meta) - var(--mark-fact)) / 2); }
-/* The places a first count has already finished, under its progress line: nothing is summed yet. */
-.storage-first-count { display: grid; gap: var(--space-1); margin: var(--space-2) 0 0; padding: 0; list-style: none; }
-.storage-first-count > li { display: flex; justify-content: space-between; gap: var(--space-3); color: var(--text-meta); font-size: var(--type-meta); line-height: var(--line-meta); }
+/* What a running or unfinished count has measured, under the saved count's legend: nothing is summed. */
+[data-storage-bar]:not(:empty) + [data-storage-status] > :first-child { margin-top: var(--space-3); }
+.storage-measured { display: grid; gap: var(--space-1); margin: var(--space-2) 0 0; padding: 0; list-style: none; }
+.storage-measured > li { display: flex; justify-content: space-between; gap: var(--space-3); color: var(--text-meta); font-size: var(--type-meta); line-height: var(--line-meta); }
+.storage-measured > li > :last-child { flex-shrink: 0; white-space: nowrap; }  /* a long name wraps, never the size */
 
 /* The bar: five group shares of a finished count, a 2 px surface gap between neighbours (a 1 px
    card-colour border is invisible in light), no track: a finished count fills it. */

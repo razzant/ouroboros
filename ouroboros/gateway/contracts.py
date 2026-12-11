@@ -12,8 +12,8 @@ from ouroboros.gateway.reference_contracts import (  # noqa: F401 -- public cont
     ChatInbound, ChatReferenceFields, ConnectionProfileOutbound, HostNoticeField, ReplyExcerpt, SharedRowFrame,
 )
 from ouroboros.storage import (  # noqa: F401 -- public re-exports
-    StorageCount, StorageCounting, StorageError, StoragePart, StoragePlace, StorageResponse, StorageRest,
-    StorageVolume, StorageRemover,
+    StorageAttempt, StorageCount, StorageCounting, StorageError, StorageMeasured, StoragePart, StoragePlace,
+    StorageResponse, StorageRest, StorageVolume, StorageRemover,
 )
 from ouroboros.owner_keep import OwnerKeepRequest, OwnerKeepResponse  # noqa: F401 -- public re-exports
 from ouroboros.launch_custody import (  # noqa: F401 -- public re-exports
@@ -1588,8 +1588,8 @@ __all__ = [
     "TaskHurryRequest", "TaskHurryResponse",
     "OwnerHurryProjection",
     "EffortRange", "OwnerEffortRangeResponse", "OwnerSubagentsModeResponse", "LogTailResponse",
-    "StorageCount", "StorageCounting", "StorageError", "StoragePart", "StoragePlace", "StorageResponse",
-    "StorageRest", "StorageVolume", "StorageRemover",
+    "StorageAttempt", "StorageCount", "StorageCounting", "StorageError", "StorageMeasured", "StoragePart",
+    "StoragePlace", "StorageResponse", "StorageRest", "StorageVolume", "StorageRemover",
     "StorageActiveProject", "StorageDeletedFolder", "StorageDeletedProject", "StorageDeletedProjects", "StorageFolderPart",
     "StorageFree", "StorageFreeEntry", "StorageFreeGroup", "StorageFreeItem", "StorageFreeItemsResponse", "StorageFreeKept",
     "StorageFreePool", "StorageFreeRequest", "StorageFreeRun", "OwnerKeepRequest", "OwnerKeepResponse",
