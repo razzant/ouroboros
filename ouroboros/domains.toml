@@ -794,6 +794,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/process_scope.py" = "D09"
 "ouroboros/project_admission.py" = "D17"
 "ouroboros/project_dialogue.py" = "D17"
+"ouroboros/unanswered_owner_mail.py" = "D17"  # the receipt and view fact of owner words a turn left unfinished (#5099)
 "ouroboros/tool_error_words.py" = "D17"
 "ouroboros/room_membership.py" = "D17"
 "ouroboros/room_appearances.py" = "D17"  # the dialogue store's derived appearance index: writer facts and catch-up job

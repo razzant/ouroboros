@@ -538,19 +538,25 @@ def _owner_mail_fields(current: Dict[str, Any], captured: Dict[str, Any]) -> Dic
 
 
 def settle_task_mailbox(canonical_root: Any, task_id: str, mailbox_root: Any, *, carry_inputs: bool = True,
-                        stop: Optional[Callable[[], bool]] = None) -> bool:
+                        stop: Optional[Callable[[], bool]] = None, bridge: Any = None, lane: bool = False) -> bool:
     """Unlink one mailbox, its acks and any intake fact beside them only once the task is settled with post-work and
-    input copy closed (``owner_mailbox.settled_mailbox_cleanup_allowed``) and the canonical row
-    durably holds every owner row (acknowledged ones included), every unread row
-    AND a verified canonical projection of every input-bearing
-    row's attachments (a drive's acknowledged inputs are carried through
-    ``promote_owner_attachments`` first). Carrying or re-verifying inputs copies and hashes
-    under the custody lock, so ``carry_inputs=False`` (the loop thread's task-done seam) keeps
-    such a mailbox for the off-loop sweep or the drive settlement. ``stop()`` is the off-loop
-    generation's close, fenced over every copy and asked again after each lock wait, at the
-    row commit and before the unlinks: a close keeps the mailbox. A no-op retry rewrites
-    nothing. Returns whether the mailbox and its intake fact are gone, never a fact that stayed."""
+    input copy closed (``owner_mailbox.settled_mailbox_cleanup_allowed``) and the canonical row durably holds every
+    owner row (acknowledged ones included), every unread row AND a verified canonical projection of every input-bearing
+    row's attachments (a drive's acknowledged inputs are carried through ``promote_owner_attachments`` first). Carrying
+    or re-verifying inputs copies and hashes under the custody lock, so ``carry_inputs=False`` (the loop thread's
+    task-done seam) keeps such a mailbox for the off-loop sweep or the drive settlement. ``stop()`` is the off-loop
+    generation's close, fenced over every copy and asked again after each lock wait, at the row commit and before the
+    unlinks: a close keeps the mailbox. A no-op retry rewrites nothing. Before the unlink it settles the words the turn left
+    unanswered (``unanswered_owner_mail``), keeping the mailbox when the journal declines a receipt or a witness is
+    unreadable now, while one of the turn's own accepted answers may still be queued for the consumer or inside its
+    dispatch (the lane's own settlement too), and — off the event lane (``lane=False``, the default) — while its
+    producer is not proven past or this process does not serve the live queue (a maintenance child, a worker: the
+    server's sweep or drive settlement repeats it); ``bridge`` is the live bus a caller holds for those receipts —
+    the task-done seam's or the server sweep's own — the split-drive settlements pass none (durable only). Returns
+    whether the mailbox and its intake fact are gone, never a
+    fact that stayed."""
     from ouroboros.owner_mailbox import promote_owner_attachments, retire_intake, settled_mailbox_cleanup_allowed
+    from ouroboros.unanswered_owner_mail import producer_may_send, settle_unanswered_owner_words
 
     canonical, source = pathlib.Path(canonical_root).resolve(strict=False), pathlib.Path(mailbox_root)
     mailbox = _mailbox_path(mailbox_root, task_id)
@@ -578,6 +584,8 @@ def settle_task_mailbox(canonical_root: Any, task_id: str, mailbox_root: Any, *,
                             if state["pending_refs"]:
                                 raise _Retained("inputs_uncustodied")
                         inputs = _mail_closure(canonical, source, task_id, current, rows)
+            # Read ahead of the mail lock (and outside custody): Phase B takes Q before both.
+            may_send = None if lane else producer_may_send(task_id)
             with task_mail_lock(mailbox_root, task_id) as locked:
                 if not locked:
                     return False
@@ -594,9 +602,12 @@ def settle_task_mailbox(canonical_root: Any, task_id: str, mailbox_root: Any, *,
                         return {**_mail_fields(row, rows, inputs), **_owner_mail_fields(row, owner_capture)}
                     if mail_fields(current):
                         _write_custody_fields(canonical, task_id, current, mail_fields, closed=stop)
-                        readback = load_task_result(canonical, task_id, strict=True) or {}
-                        if mail_fields(readback):
+                        current = load_task_result(canonical, task_id, strict=True) or {}
+                        if mail_fields(current):
                             return False  # rows landed since the closure, or inputs are owed: the next call carries them
+                    if settle_unanswered_owner_words(canonical, task_id, bridge=bridge, lane=lane,
+                                                     may_send=may_send, result=current) is None:
+                        return False  # a receipt the journal declined, or an answer not proven past: the mailbox stays
                     settle_quiz_mailbox_receipts(canonical, task_id, mailbox_root)
                     fence_publication()
                     mailbox.unlink()
@@ -1117,6 +1128,10 @@ def _prepare_occupant(canonical: pathlib.Path, drive: pathlib.Path, task_id: str
         raise _Retained("canonical_not_settled")  # only the DURABLE row settles; a projection is not custody
     if not settled_mailbox_cleanup_allowed(current):
         raise _Retained("post_work_open")
+    from ouroboros.unanswered_owner_mail import settle_unanswered_owner_words
+
+    if settle_unanswered_owner_words(canonical, task_id, result=current) is None:
+        raise _Retained("owner_receipt_owed")  # a declined receipt of words the turn left unanswered: the next pass
     cancelled = cancellation_blocks_child_result(current)
     if str(child.get("status") or "") in _SETTLED and not cancelled and not _copied_back(drive, current):
         from ouroboros.workspace_residual import try_adopt_unadopted_drive
@@ -1266,7 +1281,7 @@ TRANSIENT_RETENTIONS = frozenset({"liveness_unknown", "task_live", "generation_c
                                    "mailbox_busy", "store_busy", "canonical_changed", "drive_occupant_changed", "copy_source_in_use",
                                    "call_inventory_changed", "task_result_unreadable", "review_environment_held", "copy_records_unreadable", "copy_records_changed",
                                    "review_custody_active", "review_state_unreadable", "kept_service_capture_owed", "service_logs_uncustodied",
-                                   "adoption_deferred", "child_container_changed"})
+                                   "adoption_deferred", "child_container_changed", "owner_receipt_owed"})
 
 
 def settlement_basis(parent: pathlib.Path, task_id: str, task_dir: pathlib.Path, drive: pathlib.Path) -> list:
@@ -1405,6 +1420,8 @@ def settle_child_drive(canonical_root: Any, task_id: str, drive: Any, *, live: O
     """
     canonical = pathlib.Path(canonical_root).resolve(strict=False)
     tid = validate_task_id(task_id)
+    from ouroboros.unanswered_owner_mail import settle_unanswered_owner_words
+
     drive = pathlib.Path(drive).resolve(strict=False)
     base = drive.parent if drive.parent.name == tid and drive.name == "data" else drive
     outcome: Dict[str, Any] = {"status": "retained", "reason": "", "published": 0}
@@ -1448,6 +1465,13 @@ def settle_child_drive(canonical_root: Any, task_id: str, drive: Any, *, live: O
         # supervisor's signed ownership read AFTER that publication, outside its
         # queue lock; Phase B still rejects any subsequent change or new owner.
         _require_not_live([item["task_id"] for item in prepared], live)
+        # A late owner row only Phase A's publication custodied was not in the row the
+        # pre-secure settlement read (``_prepare_occupant``): settle again from the row
+        # as published, still at this not-live boundary, so a drive is never removed
+        # owing the receipt of words its turn left unanswered.
+        for item in prepared:
+            if settle_unanswered_owner_words(canonical, item["task_id"]) is None:
+                raise _Retained("owner_receipt_owed")  # a receipt or a lane-held answer is still owed: the next pass
         with contextlib.ExitStack() as phase_b:  # Phase B: the move, under the guard
             allowed = phase_b.enter_context(guard() if guard is not None else contextlib.nullcontext(True))
             phase_b.callback(lambda: under_q.append(time.monotonic()))  # its last step ends as the guard is left

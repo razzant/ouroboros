@@ -56,15 +56,17 @@ _HOST_SALVAGE_RECEIPT = (
 
 def cleanup_settled_owner_mailbox(
     drive_root: Any, task_id: str, task: Optional[Dict[str, Any]] = None, *, carry_inputs: bool = True, stop: Any = None,
+    bridge: Any = None, lane: bool = False,
 ) -> None:
-    """Release the execution mailbox once its canonical obligations settle and the canonical row holds its unread rows with their input closure; ``carry_inputs=False`` (the loop thread) leaves inputs to an off-loop owner, whose generation ``stop()`` fences the cleanup."""
+    """Release the execution mailbox once its canonical obligations settle and the canonical row holds its unread rows with their input closure; ``carry_inputs=False`` (the loop thread) leaves inputs to an off-loop owner, whose generation ``stop()`` fences the cleanup. ``bridge`` is that caller's live bus for the receipts the settlement moves (``unanswered_owner_mail``), ``lane`` marks the supervisor's event FIFO as the caller (its settlement is ordered past the turn's own answers)."""
     from ouroboros.owner_mailbox import cleanup_task_mailbox, settled_mailbox_cleanup_allowed
     from ouroboros.task_results import load_task_result
     from supervisor.queue import _task_drive_for_task
 
     durable = load_task_result(pathlib.Path(drive_root), str(task_id)) or {}
     if settled_mailbox_cleanup_allowed(durable):
-        cleanup_task_mailbox(_task_drive_for_task(task or durable, str(task_id)), str(task_id), canonical_root=drive_root, carry_inputs=carry_inputs, stop=stop)
+        cleanup_task_mailbox(_task_drive_for_task(task or durable, str(task_id)), str(task_id), canonical_root=drive_root,
+                             carry_inputs=carry_inputs, stop=stop, bridge=bridge, lane=lane)
 
 
 # A terminal ANSWER's identity; custody-notice and other suffixed rows are not answers.
