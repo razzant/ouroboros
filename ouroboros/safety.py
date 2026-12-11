@@ -880,7 +880,7 @@ class _SafetyRateLimited(Exception):
 
 def _primary_storm_until(binding: tuple) -> float:
     from ouroboros.failure_classification import safety_primary_storm_until
-    return safety_primary_storm_until(binding, _SAFETY_STORM_UNTIL, _LAST_MARKED_STORM_UNTIL, _PRIMARY_STORMS)
+    return safety_primary_storm_until(binding, _SAFETY_STORM_UNTIL, _LAST_MARKED_STORM_UNTIL, _PRIMARY_STORMS, now=time.time())
 
 
 def _mark_storm(error: BaseException, binding: tuple, *, own: bool, fail_open: bool) -> None:
@@ -891,7 +891,7 @@ def _mark_storm(error: BaseException, binding: tuple, *, own: bool, fail_open: b
     global _SAFETY_STORM_UNTIL, _LAST_MARKED_STORM_UNTIL
     updated = safety_mark_storm_entry(
         error, binding, own=own, fail_open=fail_open, default_sec=_SAFETY_STORM_COOLDOWN_SEC,
-        primary_storms=_PRIMARY_STORMS, chain_storms=_CHAIN_STORMS, current_global_until=_SAFETY_STORM_UNTIL)
+        primary_storms=_PRIMARY_STORMS, chain_storms=_CHAIN_STORMS, current_global_until=_SAFETY_STORM_UNTIL, now=time.time())
     if updated is not None:
         _SAFETY_STORM_UNTIL = _LAST_MARKED_STORM_UNTIL = updated
 
@@ -918,15 +918,12 @@ def _safety_rate_limit_reason(
     return sanitize_tool_result_for_log(f"{body.get('kind')} (code={body.get('code')}): {body.get('message')}")[:300]
 
 
-def _safety_rate_limit_backoff(ctx: Optional[Any], *, retry_after_sec: Optional[float] = None) -> bool:
-    """One bounded backoff honoring vendor Retry-After; returns False when delay exceeds deadline/bound."""
+def _safety_rate_limit_backoff(ctx: Optional[Any]) -> None:
+    """One bounded backoff, capped by the task deadline."""
     from ouroboros.failure_classification import safety_rate_limit_backoff_delay
-    delay = safety_rate_limit_backoff_delay(_safety_deadline_epoch(ctx), _SAFETY_RATE_LIMIT_BACKOFF_SEC, retry_after_sec)
-    if delay is None:
-        return False
-    if delay > 0:
+    delay = safety_rate_limit_backoff_delay(_safety_deadline_epoch(ctx), _SAFETY_RATE_LIMIT_BACKOFF_SEC)
+    if delay and delay > 0:
         time.sleep(delay)
-    return True
 
 
 def _rate_limited_outcome(
@@ -1018,8 +1015,15 @@ def _safety_model_call(
                 if deadline is not None and time.time() >= deadline:
                     break  # the task deadline is spent: the retry would be a paid call past it
                 if not fast_retry:
-                    if not _safety_rate_limit_backoff(ctx, retry_after_sec=last_retry_after):
-                        break  # vendor Retry-After exceeds deadline/bound: skip early redial
+                    if last_retry_after is not None:
+                        from ouroboros.failure_classification import safety_rate_limit_backoff_delay
+                        delay = safety_rate_limit_backoff_delay(deadline, _SAFETY_RATE_LIMIT_BACKOFF_SEC, last_retry_after)
+                        if delay is None:
+                            break  # vendor Retry-After exceeds deadline/bound: skip early redial
+                        if delay > 0:
+                            time.sleep(delay)
+                    else:
+                        _safety_rate_limit_backoff(ctx)
                     if deadline is not None and time.time() >= deadline:
                         break  # the backoff sleep itself consumed the deadline
             fast_retry = False

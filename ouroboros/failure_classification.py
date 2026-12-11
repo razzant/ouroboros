@@ -310,8 +310,6 @@ def should_avoid_failed_profile(
     warm prefix & continuation when no sibling exists or sibling availability is unproven.
     Independently matches `route.model` or `context.requestedModel` against `resolved_model`.
     """
-    if getattr(error, "code", "") == "model_outcome_unknown":
-        return ""
     route = getattr(error, "route", None) or {}
     problem = getattr(error, "problem", None)
     context = problem.get("context") if isinstance(problem, dict) else None
@@ -349,6 +347,8 @@ def safety_primary_storm_until(
     global_until: float,
     last_marked: float,
     storms: dict,
+    *,
+    now: Optional[float] = None,
 ) -> float:
     """Binding-keyed storm lookup with Auto exemption, expired-entry pruning, and external-reset detection."""
     if is_claudexor_auto_binding(binding):
@@ -358,9 +358,9 @@ def safety_primary_storm_until(
             storms.clear()
             return 0.0
         return float(global_until)
-    now = time.time()
+    now_ts = time.time() if now is None else float(now)
     until = float(storms.get(binding, 0.0))
-    if until and until <= now:
+    if until and until <= now_ts:
         storms.pop(binding, None)
         return 0.0
     return until
@@ -386,6 +386,7 @@ def safety_mark_storm_entry(
     primary_storms: dict,
     chain_storms: dict,
     current_global_until: float,
+    now: Optional[float] = None,
 ) -> Optional[float]:
     """Update binding-keyed storm map for a confirmed 2-attempt non-Auto 429 storm.
     Returns the new global primary storm watermark if updated, else None."""
@@ -394,14 +395,14 @@ def safety_mark_storm_entry(
     win = safety_storm_window_sec(error, default_sec)
     if win <= 0.0:
         return None
-    now = time.time()
-    until = now + win
+    now_ts = time.time() if now is None else float(now)
+    until = now_ts + win
     if not own:
         chain_storms[binding] = until
         return None
     if fail_open:
         return None
-    for k in [k for k, v in primary_storms.items() if v <= now]:
+    for k in [k for k, v in primary_storms.items() if v <= now_ts]:
         primary_storms.pop(k, None)
     primary_storms[binding] = until
     return max(current_global_until, until)

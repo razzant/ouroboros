@@ -227,7 +227,7 @@ def test_inline_retry_backoff_and_sole_account_364s_zero_early_redials():
         timed_out=False, error_kind="provider_error", accumulated_usage=usage_mono,
         transient_cap_sec=60.0, subscription_window_kind="subscription_window_exhausted",
     )
-    assert budget1 == 3 and b1 is not None and usage_mono["_round_retry_budget"] == ("r2", 3)
+    assert budget1 == 3 and b1 is not None and usage_mono["_round_retry_budget"] == ["r2", 3]
 
     # Sole account with 364s Retry-After -> exits inline wall immediately (None) for TransportWaitEpisode.
     usage_sole = {"_last_llm_retry_after_sec": 364.0, "_last_llm_other_clean_accounts": False}
@@ -461,7 +461,12 @@ def test_wave1_regressions_opaque_fail_closed_round_scope_multi_key_and_unknown_
         {"code": "provider_failed", "message": "Bad", "retryable": True,
          "context": {"httpStatus": 503, "failure": {"cause": ["bad"], "retryAfterMs": 10 ** 400}}},
     )
-    assert bad.failure_cause == "" and bad.retry_after_sec == fc._MAX_RETRY_AFTER_SEC
+    assert bad.failure_cause == "" and bad.retry_after_sec is None
+    huge = llm_claudexor.ClaudexorModelError(
+        {"code": "provider_failed", "message": "Huge", "retryable": True,
+         "context": {"httpStatus": 503, "failure": {"cause": "overload", "retryAfterMs": 10 ** 400}}},
+    )
+    assert huge.failure_cause == "overload" and huge.retry_after_sec == fc._MAX_RETRY_AFTER_SEC
 
 
 def test_wave1_context_overflow_basis_fallback_attribution_and_overload_incidents():
@@ -500,7 +505,8 @@ def test_wave1_context_overflow_basis_fallback_attribution_and_overload_incident
 
     # 5. All overload wire codes normalize to server_is_overloaded -> provider_overloaded incident (Neon #6, Astra #17).
     for code in ("server_is_overloaded", "server_overloaded", "overloaded_error", "service_unavailable_error", "overload"):
-        row = {"failure_code": "provider_transient", "provider_code": code, "status_code": 503, "attempt_end_known": True}
+        row = {"failure_code": "provider_transient", "provider_code": code, "status_code": 503,
+               "attempt_end_known": True, "attempt_custody_state": "settled"}
         assert loop_transport.server_refusal_cause(row) == "server_is_overloaded"
         assert pro.terminal_display_cause(row) == "server_is_overloaded"
         assert tf._provider_incident("server_is_overloaded")[0] == "provider_overloaded"
@@ -570,12 +576,14 @@ def test_wave1_safety_overload_deadline_and_fallback_cyber_policy_preserves_loca
         if kw["light_model"] == "local-model":
             raise RuntimeError("local offline")
         raise denial
+    monkeypatch.setattr(safety, "_resolve_safety_routing", lambda _sel=None: (True, True, None))
+    monkeypatch.setattr(safety, "_get_safety_prompt", lambda: "sys")
+    monkeypatch.setattr(safety, "LLMClient", lambda *a, **kw: SimpleNamespace())
     monkeypatch.setattr(safety, "_safety_model_call", fake_call)
     monkeypatch.setattr(safety, "_emit_durable_safety_event", lambda *_a, **_kw: None)
     assessment = safety._run_llm_check(
-        client=SimpleNamespace(), ctx=SimpleNamespace(drive_root=tmp_path, task_id="t2"),
-        tool_name="run_shell", prompt="check", light_model="local-model", use_local_light=True,
-        fail_open=True, system_prompt="sys",
+        "run_shell", {"cmd": "echo hi"}, [{"role": "user", "content": "hi"}],
+        SimpleNamespace(drive_root=tmp_path, task_id="t2", task_metadata={"work_kind": "owner"}),
     )
     assert called_models == ["local-model", "claudexor::codex=gpt-6.2-sol"]
     assert assessment.allowed is True and assessment.status == "UNAVAILABLE"
