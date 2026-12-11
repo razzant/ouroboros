@@ -362,7 +362,7 @@ def test_a_later_project_turn_reads_the_notice_as_the_signed_skills_addressed_da
     assert response.status_code == 200, response.text
     chat_id = mailbox.project["chat_id"]
     rendered = room_text(mailbox.root, {"id": "next-project-turn", "type": "task", "chat_id": chat_id})
-    [line] = [line for line in rendered.splitlines() if "Notice · synthetic-mailbox" in line]
+    [line] = [line for line in rendered.splitlines() if "A parcel is ready for pickup." in line]
     header, _ = line.split("] ", 1)
     label = '[Program "synthetic-mailbox" (host-signed skill); '  # the skill's words, under the host's signature
     assert header.startswith(f"{label}row:{chat_id}@")
@@ -370,3 +370,118 @@ def test_a_later_project_turn_reads_the_notice_as_the_signed_skills_addressed_da
     assert row is not None and (row["direction"], row["type"], row["source"], row["ts"]) == (
         "system", "project_notice", "synthetic-mailbox", response.json()["ts"])
     assert "A parcel is ready for pickup." in rendered
+
+
+def test_reply_and_search_share_the_committed_notice_address(mailbox, monkeypatch):
+    from ouroboros.agent import Env
+    from ouroboros.chat_chain import resolve_row
+    from ouroboros.chat_references import reply_target
+    from ouroboros.context import _owner_message_facts, build_llm_messages
+    from ouroboros.context_budget import HOST_CONTEXT_KIND_KEY, REPLY_CITATION_KIND
+    from ouroboros.dialogue_evidence import read_room_source
+    from ouroboros.dialogue_provenance import program_reply_text, relation_text
+    from ouroboros.memory import Memory
+    from ouroboros.memory_inventory import row_meta
+
+    _grant(mailbox)
+    skill = SyntheticMailbox("mail")
+    words = skill.pending["text"]
+    assert skill.deliver(mailbox.host).status_code == 200
+    chat = mailbox.project["chat_id"]
+    [display] = _history(mailbox, chat)
+    [frame] = mailbox.frames
+    address, author = display["row_address"], 'Program "synthetic-mailbox" (host-signed skill)'
+    assert display["reply_author_label"] == frame["reply_author_label"] == author
+    assert display["row_address"] == frame["row_address"] and display["text"] == frame["content"] == f"Notice · synthetic-mailbox\n{words}"
+    app = Starlette(routes=_room_reading_routes(mailbox.root))
+    found = _request(app, "GET", "/api/chat/search", params={"chat_id": chat, "q": "parcel"})
+    assert found.status_code == 200, found.text
+    [hit] = found.json()["candidates"]
+    assert (hit["row_address"], hit["text"], hit["role"]) == (address, display["text"], "system")
+    bridge, queued = message_bus.try_get_bridge(), []
+    monkeypatch.setattr(bridge, "enqueue_local_message", lambda *args, **kwargs: queued.append(kwargs))
+    bridge.handle_web_message("When can I pick it up?", chat_id=chat, project_id="mail", client_message_id="parcel-reply",
+                              task_metadata={"reply_to": address})
+    [accepted] = queued
+    saved = accepted["accepted_source_row"]
+    ref = saved["reply_to"]
+    assert {key: ref[key] for key in ("address", "author_label", "snippet", "program_source", "target_home", "ordinary")} == {
+        "address": address, "author_label": author, "snippet": "Notice · synthetic-mailbox", "program_source": "agent_note",
+        "target_home": "room", "ordinary": True}
+    shown = {**ref, "snippet": words}
+    assert mailbox.frames[-1]["reply_to"] == shown
+    assert next(row for row in _history(mailbox, chat) if row["role"] == "user")["reply_to"] == shown
+    target = reply_target(mailbox.root, ref, with_source=True)
+    assert target["source_available"] and target["text"] == words and target["author"] == author
+    assert address in relation_text(saved, model=True) and words not in relation_text(saved, model=True)
+    data = program_reply_text(target)
+    assert author in data and address in data and words in data and "not owner words" in data
+    facts = _owner_message_facts(accepted["task_metadata"], program_source=target["program_source"])
+    assert facts["reply_to"] == {"address": address, "program_source": "agent_note"}
+    repo = mailbox.root / "repo"
+    messages, _ = build_llm_messages(Env(repo_dir=repo, drive_root=mailbox.root), Memory(mailbox.root, repo_dir=repo),
+                                     {"id": "parcel-next-turn", "type": "task", "chat_id": chat, "text": saved["text"],
+                                      "metadata": accepted["task_metadata"]})
+    [citation] = [item for item in messages if item.get(HOST_CONTEXT_KIND_KEY) == REPLY_CITATION_KIND]
+    assert citation["role"] == "user" and data == citation["content"]
+    assert all(words not in json.dumps(item["content"]) for item in messages if item["role"] == "system")
+    [exported] = [row for row in read_room_source(mailbox.root, chat)["rows"] if row.get("type") == "project_notice"]
+    assert (exported["author"], exported["text"], exported["row_address"]) == (author, words, address)
+    source, _ = resolve_row(mailbox.root, address)
+    assert source["text"] == "Notice · synthetic-mailbox" and source["agent_note_text"] == words
+    assert row_meta(source)["text_chars"] == len(words)
+
+
+def test_live_notice_uses_the_committed_project_when_thread_lens_is_unavailable(mailbox, monkeypatch):
+    from ouroboros import projects_registry
+
+    _grant(mailbox)
+
+    def unavailable(root):
+        raise OSError("Project thread list temporarily unreadable")
+
+    monkeypatch.setattr(projects_registry, "project_thread_chat_ids", unavailable)
+    assert SyntheticMailbox("mail").deliver(mailbox.host).status_code == 200
+    [frame] = mailbox.frames
+    assert frame["chat_id"] == mailbox.project["chat_id"] and frame["project_thread"] is True
+    assert not mailbox.published and not mailbox.replies
+
+
+def test_word_search_rebuilds_older_postings_only_when_there_are_project_notices(mailbox, monkeypatch):
+    from ouroboros import dialogue_recall, dialogue_store, dialogue_word_index as index
+    from ouroboros.dialogue_words import parse
+    from ouroboros.memory import Memory
+
+    if not index.fts5_available():
+        pytest.skip("SQLite has no word postings")
+    _grant(mailbox)
+    dialogue_store.append(mailbox.root, "chat", {"chat_id": 1, "direction": "in", "text": "Snow tomorrow."})
+    with monkeypatch.context() as old:
+        old.setattr(index, "FORMAT", 3)
+        assert index.run(mailbox.root, lambda: False)["state"] == "done"
+    with dialogue_store.transaction(mailbox.root, write=False) as conn:
+        generation = index.generation(conn)
+        assert generation["format"] == 3 and generation["sound"]
+    assert index.run(mailbox.root, lambda: False)["items"] == 0  # a v3 index without notices stays intact
+    with monkeypatch.context() as old:
+        old.setattr(index, "FORMAT", 3)
+        current = index.posting_text
+        old.setattr(index, "posting_text", lambda row: "mailbox notice synthetic"
+                    if row.get("type") == "project_notice" else current(row))  # only the receipt on the old kernel
+        assert SyntheticMailbox("mail").deliver(mailbox.host).status_code == 200
+        assert index.run(mailbox.root, lambda: False)["state"] == "done"
+    upper = dialogue_store.stream_end(mailbox.root, "chat")
+    query = parse(["parcel"])
+    with dialogue_store.transaction(mailbox.root, write=False) as conn:
+        assert index.generation(conn)["generation"] == generation["generation"]
+        assert not conn.execute("SELECT rowid FROM dw_post WHERE dw_post MATCH 'parcel'").fetchall()
+        assert index.candidates(conn, query, upper=upper, limit=5) is None  # exact scan while the writer rebuilds
+    transient = dialogue_recall.search(Memory(mailbox.root), query, room=None, filters={})
+    assert transient["observed"] == 1 and transient["hits"][0]["row"]["type"] == "project_notice"
+    assert index.run(mailbox.root, lambda: False)["state"] == "done"
+    with dialogue_store.transaction(mailbox.root, write=False) as conn:
+        assert index.generation(conn)["format"] == index.FORMAT
+        candidates = index.candidates(conn, query, upper=upper, limit=5)
+        assert candidates is not None and (candidates.posted, candidates.uncovered) == (1, 0)
+    found = dialogue_recall.search(Memory(mailbox.root), query, room=None, filters={})
+    assert found["observed"] == 1 and found["hits"][0]["address"] == transient["hits"][0]["address"]

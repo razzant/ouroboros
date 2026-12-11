@@ -213,6 +213,8 @@ def projection_fields(row: dict, root=None) -> dict:
     record is not named: it merges its frame's meta, owner correlation included.
     """
     fields = {key: row[key] for key in ("reply_to", "relay", "room_revisions") if isinstance(row.get(key), dict)}
+    if root is not None and (reply := fields.get("reply_to")) and reply.get("project_notice") is True:
+        fields["reply_to"] = _project_notice_preview(root, reply)
     if row.get("reply_to_relay"):
         fields["reply_to_relay"] = row["reply_to_relay"]
     # A host-fact ingress row (a call's opening) is the host's own row named by that id, as history keys it.
@@ -254,6 +256,19 @@ def _preview(text, shown=None) -> dict:
     return {"snippet": _snippet(words), **({"chars": len(full)} if len(" ".join(words.split())) > 160 else {})}
 
 
+def _project_notice_preview(root, reply):
+    """Only the UI projects the words into a saved Reply's preview; older readers keep its neutral receipt."""
+    from ouroboros.host_notice import project_notice_skill, project_notice_words
+
+    try:
+        row, _ = resolve_row(root, str(reply.get("address") or ""))
+        if row is not None and project_notice_skill(row):
+            return {**reply, **_preview(project_notice_words(row))}
+    except (OSError, StoreError, ValueError):
+        pass  # absence or an unreadable source leaves the existing receipt visible
+    return reply
+
+
 def project_answer_text(row: dict) -> str:
     """Authored words displayed instead of a Project lifecycle notice (project_answer.js).
 
@@ -267,10 +282,14 @@ REPLY_ROLES = ("user", "assistant", "system")
 
 
 def _reply_author_label(row: dict) -> str:
-    from ouroboros.dialogue_provenance import author_words, declared_author, dialogue_speaker, place_machine_actor, recorded_speaker_name, row_provenance
+    from ouroboros.dialogue_provenance import (author_words, declared_author, dialogue_speaker, place_machine_actor,
+                                               recorded_speaker_name, row_author, row_provenance)
+    from ouroboros.host_notice import project_notice_skill
 
     if author := declared_author(row):
         return author_words(author)
+    if project_notice_skill(row):
+        return row_author(row)["label"]
     if place_machine_actor(row):
         return dialogue_speaker(row)
     if reply_role(row) == "user":
@@ -293,7 +312,8 @@ def reference_from_row(row: dict, root=None, *, shown=None) -> dict:
     answer = project_answer_text(row)
     # My human's recorded answer to a card reads as their choice, never the host frame the System row stores;
     # its role and address stay the row's, which room membership and saved stamps read.
-    from ouroboros.dialogue_provenance import agent_note_text, declared_author, program_source
+    from ouroboros.dialogue_provenance import agent_note_text, program_source
+    from ouroboros.host_notice import project_notice_skill
     from ouroboros.owner_relay import owner_text, quotable_owner_row
     chose = owner_text(row) if kind == "quiz_answer" and quotable_owner_row(row) else ""
     kind = ("question" if kind == "quiz" else "completion" if kind in
@@ -304,13 +324,21 @@ def reference_from_row(row: dict, root=None, *, shown=None) -> dict:
     from ouroboros.room_membership import reply_target_home
     address = row_address(row)
     failures = delivery_failures(row.get("attachments"))
-    preview = agent_note_text(row) if declared_author(row) else body or answer or chose or row.get("text") or row.get("caption")
+    program = program_source(row)
+    project_notice = bool(project_notice_skill(row))
+    preview = (agent_note_text(row) if program in {"agent_note", "late_result"} and not project_notice
+               else body or answer or chose or row.get("text") or row.get("caption"))
+    if project_notice:  # the previous kernel can carry this snippet inside its system view
+        from ouroboros.host_notice import project_notice_receipt
+
+        preview = project_notice_receipt(project_notice_skill(row))
     if row.get("text_placeholder"):
         preview = ""
     if shown is None and row.get("type") == "quiz" and not body:
         shown = drawn_words(preview)  # its card draws Markdown
     return {"address": format_address(address), "row_sha256": address["row_sha256"], "chat_id": address["chat_id"],
-            **({"program_source": program} if (program := program_source(row)) else {}),
+            **({"program_source": program} if program else {}),
+            **({"project_notice": True} if project_notice else {}),
             **({"quote_role": "user"} if chose else {}),
             "role": role, "author_label": str(row.get("sender_label") or "You") if chose else _reply_author_label(row),
             "kind": kind, **_preview(preview, shown),

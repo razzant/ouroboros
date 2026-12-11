@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any, Callable, Collection, Iterable, List, Literal, Tuple
 
 from ouroboros.contracts.chat_id_policy import HIDDEN_CHAT_ID, WEB_UI_CHAT_ID
-from ouroboros.host_notice import mind_text as notice_text, standalone_host_row
+from ouroboros.host_notice import mind_text as notice_text, project_notice_skill, project_notice_words, standalone_host_row
 
 # A recorded author who is not my human (#3873), written only by ``recorded_author``, the host's one constructor:
 # on the canonical row (``declared_author``) and on the turn that row starts (the task's top-level
@@ -96,13 +96,12 @@ def agent_note_heading(author: Mapping[str, Any], *, ts: str = "", address: str 
 
 
 def agent_note_text(row: Mapping[str, Any]) -> str:
-    """The literal body of an agent's note as program DATA, the one projection every reader shares
-    (history, Reply, context, the model). The canonical host row (``system_type='agent_note_received'``,
-    a valid ``declared_author``) keeps the body in ``agent_note_text``; its ``text`` is only the neutral
-    receipt fact old readers show. Fail-closed: a typed received note whose body is absent or not a string
-    reads ``''`` — never the receipt fact as the program's words. The pre-release author format (a valid
-    ``declared_author`` with the body in ``text``) falls back to ``text``. A row without a valid
-    ``declared_author`` is not a note: ``''``. The author is ``declared_author``/``row_author``, never here."""
+    """Exact program data for history, Reply and the model; ``row_author`` labels the author. A typed
+    ``agent_note_received`` with a valid ``declared_author`` keeps its body in ``agent_note_text``,
+    with missing or invalid body reading empty (never the neutral receipt ``text`` old readers see).
+    Only the pre-release declared format reads its body from ``text``; Project notices use their signed stamp."""
+    if project_notice_skill(row):
+        return project_notice_words(row)
     if not declared_author(row):
         return ""
     if row.get("system_type") == "agent_note_received":
@@ -588,6 +587,8 @@ def program_source(row: Any) -> str:
     """The source of a canonical program row; the late-letter stamp is not an author or a delivery grant."""
     if declared_author(row):
         return "late_result" if row.get("late_report_sha256") else "agent_note"
+    if isinstance(row, Mapping) and project_notice_skill(row):
+        return "agent_note"  # older Reply readers already keep this class out of owner words
     return "place_machine" if isinstance(row, Mapping) and place_machine_actor(row) else ""
 
 
@@ -780,7 +781,7 @@ def dialogue_text(entry: Mapping[str, Any], *, model_reply: bool = False, reacti
 
     entry = card_answer_row(entry, root=root)
     delivery = attachment_ref_delivery_block(entry.get("attachments")) if entry.get("source") == "skill:telegram" else ""
-    if declared_author(entry):  # an agent's note: its literal body as program data, never the neutral receipt fact
+    if declared_author(entry) or project_notice_skill(entry):
         content = agent_note_text(entry)
     else:
         content = (place_body if place_body is not None else
@@ -1108,8 +1109,7 @@ def row_author(row: Mapping[str, Any], *, pos: int | None = None, lineage_epoch:
     if direction == "system":
         if row.get("summary_kind") == LEGACY_RETELLING_SUMMARY_KIND:
             return {"kind": "helper", "label": "Light (legacy retelling)"}
-        if ((row.get("type") or row.get("system_type")) == "project_notice"
-                and str(row.get("client_message_id") or "").startswith("project-notice:") and (skill := _text(row.get("source")))):
+        if skill := project_notice_skill(row):
             return {"kind": AGENT_AUTHOR, "label": f"{program_speaker(skill)} (host-signed skill)", "via": "project_notice"}
         host: dict[str, Any] = {"kind": "host", "label": _with_transport("host", row)}
         host.update({key: _text(row.get(key)) for key in ("type", "summary_kind") if _text(row.get(key))})
@@ -1269,7 +1269,7 @@ def quote_parts(row: Mapping[str, Any], root: Any = None) -> tuple[str, ...]:
     else ``render_row_text``.
     Connector facts and delivery details shown beside those words are the host's labels, never the speaker's."""
     from ouroboros.answer_facts import carried_form_reading, living_card_input, word_spans
-    if declared_author(row):  # a program's note: its literal body alone, even when it itself quoted another row
+    if declared_author(row) or project_notice_skill(row):  # a program's literal body alone, even when it quotes another row
         return (agent_note_text(row),)
     if carried := _mapping(row.get("corpus_answer")):
         if (carried_form_reading(row).get("source") or carried.get("source")) in ("owner_press", "owner_card_input"):

@@ -42,8 +42,8 @@ from typing import Any, Callable, Dict, List, NamedTuple, Optional, Sequence, Tu
 
 log = logging.getLogger(__name__)
 
-# 3: index the labelled fields of a recorded living form, not its flattened display bubble.
-FORMAT = 3  # the searchable projection, token rule and encoding; older generations are bypassed and rebuilt
+# 3: living form fields; 4: exact Project notice words rather than the host's receipt.
+FORMAT = 4  # searchable projection, token rule and encoding
 TOKEN_CHARS = 64
 # Rows one posting commit carries: a bound on how long one commit holds the write lock, never a policy. On a loaded
 # Mac one 256-row chunk held it 1.5 s and 3.0 s; at 128 the worst observed hold beside a writer was 28 ms. The first
@@ -106,7 +106,12 @@ def generation(conn: sqlite3.Connection) -> Optional[Dict[str, Any]]:
     triggers = {name for (name,) in conn.execute(
         "SELECT name FROM sqlite_master WHERE type='trigger' AND name IN ('dw_edit','dw_import')")}
     unicode = str(facts["generation"]).split(":")[1] if str(facts["generation"]).count(":") >= 2 else ""
-    reason = ("format" if facts["format"] != FORMAT else "latched unusable" if not facts["usable"]
+    # Format 3 differs only for Project notices. One indexed existence check keeps it usable on installations
+    # without those rows; otherwise the existing maintenance job rebuilds it once, including after downgrade.
+    compatible = facts["format"] == FORMAT or (facts["format"] == 3 and conn.execute(
+        "SELECT 1 FROM dialogue INDEXED BY dialogue_kind WHERE stream='chat' AND kind='project_notice' LIMIT 1"
+    ).fetchone() is None)
+    reason = ("format" if not compatible else "latched unusable" if not facts["usable"]
               else f"unicode data {unicode or 'unrecorded'} != {unicodedata.unidata_version}"
               if unicode != unicodedata.unidata_version
               else f"witness {facts['seen_rev']} != chat_text_revision {revision}" if facts["seen_rev"] != revision

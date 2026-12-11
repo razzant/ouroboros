@@ -29,6 +29,7 @@ import uuid
 from typing import Any, Callable, Dict, Iterable, Iterator, List, NamedTuple, Optional, Tuple
 
 from ouroboros import room_messages, shared_values, store, store_empty, store_timing
+from ouroboros.host_notice import project_notice_words
 from ouroboros.store import StoreBusy, StoreError, StoreLost, StoreMigrating, TIER_ENFORCED, TIER_NAME
 from ouroboros.store_capture import capture
 from ouroboros.utils import json_dumps_utf8, utc_now_iso
@@ -695,7 +696,7 @@ def append(root: Any, stream: str, row: Dict[str, Any], *, dispatch: Optional[Di
             existing = _existing_named(conn, columns["chat_id"], columns["client_message_id"], *notice_scope)
             if existing is not None:
                 receipt = _receipt(conn, existing)
-                if notice_scope and receipt.row["text"] != row["text"]:
+                if notice_scope and project_notice_words(receipt.row) != project_notice_words(row):
                     raise ProjectNoticeConflict
                 return receipt
         marks = conn.execute("SELECT next_seq, live, next_ordinal, next_pos FROM streams WHERE stream=?", (stream,)).fetchone()

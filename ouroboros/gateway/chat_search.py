@@ -182,7 +182,7 @@ def _candidate(entry, data_dir, answers=None) -> Dict[str, Any]:
     kind = str(entry.get("system_type") or entry.get("type") or "")
     found = {"history_id": entry["history_id"], "row_address": entry["row_address"],
              "role": "system" if entry.get("role") == "system" else {"in": "user", "out": "assistant"}.get(direction, "system"),
-             "ts": str(entry.get("ts") or ""), "text": str(entry.get("text") or "")}
+             "ts": str(entry.get("ts") or ""), "text": host_notice.project_notice_display(entry) or str(entry.get("text") or "")}
     if kind:
         found["system_type"] = kind
     if str(entry.get("format") or "").lower() == "markdown":

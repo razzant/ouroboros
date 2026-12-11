@@ -23,6 +23,7 @@ from ouroboros import dialogue_store
 from ouroboros.chat_references import projection_fields
 from ouroboros.gateway.host_notify import NOTIFY_TEXT_MAX_CHARS
 from ouroboros.gateway.host_service import HostServiceAuthError, _authenticated, _bounded_host_read, _json_error
+from ouroboros.host_notice import project_notice_display, project_notice_receipt
 from ouroboros.project_facts import sanitize_project_id
 from ouroboros.project_registry_recovery import registry_path, writer_lock
 from ouroboros.projects_registry import PROJECT_ACTIVE, get_reserved_project
@@ -51,16 +52,18 @@ def _deliver(ctx, skill_name, token_payload, project_id, key, text):
             raise HostServiceAuthError("no open Project has this ID")
         chat_id = project["chat_id"]
         _, row = _chat_record(
-            "system", chat_id, 0, f"Notice · {skill_name}\n{text}", drive_root=root, source=skill_name,
+            "system", chat_id, 0, project_notice_receipt(skill_name), drive_root=root, source=skill_name,
             client_message_id="project-notice:" + identity, record_type="project_notice",
             message_meta={"role": "system", "system_type": "project_notice", "narration": False},
         )
+        row["agent_note_text"] = text
         receipt = dialogue_store.append(root, "chat", row, feed=True, room_revisions=True)
     saved = receipt.row
     if not receipt.duplicate:
         try:
-            bridge.send_message(chat_id, saved["text"], ts=saved["ts"], role="system", system_type="project_notice",
-                                progress_meta={"source": skill_name, **projection_fields(saved)}, local_only=True)
+            bridge.send_message(chat_id, project_notice_display(saved), ts=saved["ts"], role="system",
+                                system_type="project_notice", local_only=True, committed_project_chat_id=chat_id,
+                                progress_meta={"source": skill_name, **projection_fields(saved)})
         except Exception:
             log.warning("Live frame for a committed Project notice could not be sent", exc_info=True)
     return {"ok": True, "chat_id": chat_id, "ts": saved["ts"], "notice_ref": f"{chat_id}:{saved['client_message_id']}"}

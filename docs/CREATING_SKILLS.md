@@ -2087,8 +2087,9 @@ and writes nothing, never a row in Main. `GET /identity` advertises
 `project_notice_version: 1`.
 
 The host writes one System row (`system_type: "project_notice"`) signed
-`Notice · <skill>` in that Project alone. Its live frame stays local, including
-when Telegram mirroring is on, and it starts no task or model turn.
+`Notice · <skill>` in that Project alone. A Reply names the skill; memory reads
+its words as program data. Older kernels see only the receipt line. No mirror,
+task or model turn starts on delivery.
 
 The token authenticates the skill on entry. After reading the body, the host
 rechecks enablement, executable acceptance, the token's content hash and the
