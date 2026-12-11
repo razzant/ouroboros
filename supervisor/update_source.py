@@ -267,15 +267,44 @@ def git_fetch_bounded(remote_name: str, *, timeout: Optional[float] = None,
 
 
 def _delete_managed_tags(previous: Dict[str, str], names: Set[str], left: Callable[[], float]) -> Tuple[int, str]:
-    if not names:
-        return 0, ""
-    batch = "".join(f"option no-deref\ndelete {MANAGED_TAG_NAMESPACE}/{name} {previous[name]}\n"
-                    for name in sorted(names)).encode("utf-8", "surrogateescape")
-    spare = left()
-    if spare <= 0:
-        return FETCH_TIMEOUT_RC, "git managed update check used its whole ceiling; the managed tag index was not reconciled"
-    rc, _, err = capture_ref_output(["git", "update-ref", "--stdin"], timeout=spare, input_data=batch)
-    return rc, err or ("could not reconcile the managed tag index" if rc else "")
+    """Delete ``names`` from the managed tag index, each only at a value of the locked listing ``previous``.
+
+    Names held in one case share one transaction at their listed values. Spellings of one name in different
+    cases (an upstream case-only rename) each get their own: on a case-insensitive disk their lock files
+    collide, and a loose spelling answers for a packed one, so Git compares against the loose value. Such a
+    name is deleted at the value it resolves to now if that is one of its spellings' listed values (removing
+    the loose file too), else at its own listed value, which Git refuses for a moved ref. A spelling that no
+    longer resolves went with an earlier one.
+    """
+    spent = "git managed update check used its whole ceiling; the managed tag index was not reconciled"
+    spellings: Dict[str, Set[str]] = {}
+    for held in previous:
+        spellings.setdefault(held.casefold(), set()).add(held)
+    alone = {name for name in names if len(spellings[name.casefold()]) == 1}
+    steps: List[Dict[str, Optional[str]]] = [{name: previous[name] for name in alone}] if alone else []
+    steps += [{name: None} for name in sorted(names - alone)]
+    for step in steps:
+        if None in step.values():
+            [name] = step
+            spare = left()
+            if spare <= 0:
+                return FETCH_TIMEOUT_RC, spent
+            rc, now, err = capture_ref_output(
+                ["git", "rev-parse", "--verify", "--quiet", f"{MANAGED_TAG_NAMESPACE}/{name}"], timeout=spare)
+            if rc == 1:
+                continue
+            if rc:
+                return rc, err or "could not read the managed tag index"
+            step = {name: now if now in {previous[s] for s in spellings[name.casefold()]} else previous[name]}
+        spare = left()
+        if spare <= 0:
+            return FETCH_TIMEOUT_RC, spent
+        rc, _, err = capture_ref_output(["git", "update-ref", "--stdin"], timeout=spare, input_data="".join(
+            f"option no-deref\ndelete {MANAGED_TAG_NAMESPACE}/{name} {oid}\n"
+            for name, oid in sorted(step.items())).encode("utf-8", "surrogateescape"))
+        if rc:
+            return rc, err or "could not reconcile the managed tag index"
+    return 0, ""
 
 
 def _refresh_managed_refs(remote_name: str, update_channel: str | None,

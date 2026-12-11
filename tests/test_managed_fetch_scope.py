@@ -548,6 +548,69 @@ def test_a_failed_fetch_after_clearing_a_legacy_blocker_preserves_the_previous_r
     assert calls == ["ls-remote", "fetch"] and refs(local) == before - {legacy}
 
 
+@pytest.mark.parametrize("layout", ["packed-old-loose-new", "loose-old-packed-new", "both-revoked", "moved"])
+def test_a_case_only_rename_left_by_the_wildcard_fetch_is_cleared_by_the_next_checks(world, tmp_path, monkeypatch,
+                                                                                    layout):
+    """The old updater's wildcard fetch mirrored ``v2.0.0-RC.1`` (tag object A), the refs were packed, upstream renamed
+    the tag to ``v2.0.0-rc.1`` (object B) and the next wildcard fetch wrote that loose. On a case-insensitive disk the
+    loose file answers for both names, so deleting the obsolete spelling at its listed A was refused and every Check
+    failed. Both Checks now succeed and reach the feed's new tip; the swapped layout and a release revoked in both
+    spellings settle the same way. A spelling moved during the Check to a value the listing never held is refused,
+    and the next Check, reading the index afresh, recovers. Owner tags stay as they are throughout."""
+    remote, local = world
+    (tmp_path / "Probe").write_text("")
+    folds = (tmp_path / "probe").exists()
+    old, new = f"{NS}/v2.0.0-RC.1", f"{NS}/v2.0.0-rc.1"
+    git(remote, "tag", "-a", "-m", "A", "v2.0.0-RC.1", "main")
+    fetch("development")
+    git(local, "tag", "-a", "-m", "owner sentinel", "v2.0.0-owner")
+    a = git(local, "rev-parse", old)
+    git(remote, "tag", "-d", "v2.0.0-RC.1")
+    git(remote, "tag", "-a", "-m", "B", "v2.0.0-rc.1", "ouroboros")
+    b = git(remote, "rev-parse", "refs/tags/v2.0.0-rc.1")
+    git(local, "fetch", "-q", "--no-tags", "managed", "refs/tags/v2.0.0-rc.1")
+    if layout == "loose-old-packed-new":
+        git(local, "update-ref", "-d", old)
+        git(local, "update-ref", new, b)
+        git(local, "pack-refs", "--all", "--prune")
+        git(local, "update-ref", old, a)
+    else:
+        git(local, "pack-refs", "--all", "--prune")
+        git(local, "update-ref", new, b)
+    if layout == "both-revoked":
+        git(remote, "tag", "-d", "v2.0.0-rc.1")
+    git(remote, "checkout", "-q", "ouroboros")
+    tip = commit(remote, "feed moves on")
+    listing = git(local, "for-each-ref", "--format=%(refname) %(objectname)", NS)
+    listed = dict(row.split(" ") for row in listing.splitlines())
+    assert (listed[old], listed[new]) == (a, b)
+    assert git(local, "rev-parse", old) == (b if folds and layout != "loose-old-packed-new" else a)
+    owner = {ref: git(local, "rev-parse", ref) for ref in refs(local, "refs/tags")}
+    if folds and layout != "loose-old-packed-new":
+        refused = subprocess.run(["git", "-C", str(local), "update-ref", "-d", old, a], capture_output=True, env=ENV)
+        assert refused.returncode != 0, "the control: an obsolete spelling's own listed value no longer deletes it"
+    if layout == "moved":
+        stray = git(local, "rev-parse", "HEAD")
+        real = update_source.capture_ref_output
+
+        def move_before_the_read(cmd, **kwargs):
+            if "rev-parse" in cmd and old in cmd:
+                git(local, "update-ref", "--no-deref", old, stray)
+            return real(cmd, **kwargs)
+
+        with monkeypatch.context() as moving:
+            moving.setattr(update_source, "capture_ref_output", move_before_the_read)
+            rc, _out, err = update_source.git_fetch_bounded("managed", update_channel="development")
+        assert rc != 0 and old in err, "a value the locked listing never held is not deleted"
+        assert git(local, "rev-parse", old) == stray
+    for _check in range(2):
+        fetch("development")
+        assert git(local, "rev-parse", "managed/ouroboros") == tip
+        assert old not in refs(local, NS)
+        assert (git(local, "rev-parse", new) == b) if layout != "both-revoked" else new not in refs(local, NS)
+        assert {ref: git(local, "rev-parse", ref) for ref in refs(local, "refs/tags")} == owner
+
+
 @pytest.mark.parametrize("serialized", [True, False], ids=["lock", "expected-old-alone"])
 def test_checks_overlap_while_a_revoked_tag_is_restored_at_the_same_oid(world, monkeypatch, serialized):
     from ouroboros import platform_layer
