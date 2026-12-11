@@ -3,6 +3,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { installDom, restoreDom } from './chat_dom_fixture.js';
+import * as stand from './chat_dom_fixture.js';
 import { domDouble } from './dom_double.js';
 
 test('row-level DOM double keeps a diagnostic within the failed node’s subtree', () => {
@@ -73,4 +74,48 @@ test('stub back-references work, stay non-enumerable, and keep a failing compari
     } finally {
         restoreDom(prior);
     }
+});
+
+// A page's animation frames as a browser runs them. A callback inside the asking code made `frame ??= request(...)`
+// keep a handle whose frame had already run (chat_markdown.js scroll marks), and left nothing to cancel.
+test('a frame runs after the code that asks for it, by a handle that cancels it; one a frame asks for runs next', async () => {
+    const { prior } = installDom();
+    const ran = [];
+    try {
+        let first = 0;
+        first = requestAnimationFrame(() => {
+            ran.push(['first', first]);
+            cancelAnimationFrame(third);  // eslint-disable-line no-use-before-define
+            requestAnimationFrame(() => ran.push('next'));
+        });
+        const second = requestAnimationFrame(() => ran.push('second'));
+        const third = requestAnimationFrame(() => ran.push('third'));
+        const gone = requestAnimationFrame(() => ran.push('gone'));
+        assert.deepEqual(ran, [], 'nothing runs inside the asking code');
+        assert.ok(first > 0 && second > first && third > second && gone > third, 'a handle is never 0 and never reused');
+        cancelAnimationFrame(gone);
+        stand.nextFrame();
+        assert.deepEqual(ran, [['first', first], 'second'], 'the handle is kept by its frame; a callback cancelled before it runs is gone');
+        stand.nextFrame();
+        assert.deepEqual(ran.slice(2), ['next'], 'a frame asked for by a frame runs in the next one');
+        requestAnimationFrame(() => ran.push('by itself'));
+        await Promise.resolve();
+        assert.equal(ran.at(-1), 'by itself', 'frames run by themselves once the asking code is done');
+        assert.equal(globalThis.window.requestAnimationFrame, requestAnimationFrame, 'the window\'s frames are the page\'s');
+        requestAnimationFrame(() => ran.push('dropped'));
+    } finally { restoreDom(prior); }
+    await Promise.resolve();
+    assert.equal(ran.includes('dropped'), false, 'a page taken down drops its frames');
+});
+
+test('a page that asks a frame from every frame fails loudly instead of holding the test\'s thread', () => {
+    const due = [], realQueue = globalThis.queueMicrotask;
+    globalThis.queueMicrotask = (fn) => due.push(fn);
+    try {
+        const frames = stand.frameQueue(3);
+        const loop = () => frames.request(loop);
+        frames.request(loop);
+        assert.throws(() => { while (due.length) due.shift()(); }, /a frame from each of 3 frames/);
+        assert.equal(frames.size, 0, 'its frames are dropped');
+    } finally { globalThis.queueMicrotask = realQueue; }
 });

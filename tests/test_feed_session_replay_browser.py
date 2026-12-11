@@ -2,15 +2,16 @@
 
 Each session (tests/fixtures/feed_sessions/*.json) is played on the production page against the real history endpoint
 over the session's synthetic store (tests/_feed_sessions.py): openings, replies, older pages, photos, width, height,
-the phone keyboard, wheel, keys and touch, in the order a reader meets them. After every event the rules it touches are
-checked (``Reader``), and a session reports every rule it broke with the feed's facts before and after each event.
+the phone keyboard, wheel, keys (a row growing under one) and touch, in the order a reader meets them. After every
+event the rules it touches are checked (``Reader``), and a session reports every rule it broke with the feed's facts
+before and after each event.
 
-Three engines: Chromium, Playwright's WebKit, and that WebKit with ``overflow-anchor: none`` on the feeds, as the
-macOS window's WKWebView (macOS 26) has no scroll anchoring: the feed holds its place itself. Real input where the
-engine has it (wheel, keys, mouse, Chromium's touch); WebKit has no touch input to drive, so a swipe there is the
-touch events and the scroll a finger makes, written by the page only where the engine would scroll (a move nobody
-cancelled, on a feed that scrolls). Uses the static server and the real history endpoint; never starts the runtime,
-never reads live data.
+Two engines: Chromium and Playwright's WebKit. Neither anchors the feed's scroll (style.css gives every feed
+``overflow-anchor: none``, as the macOS window's WKWebView has no scroll anchoring at all): the reading owner alone
+holds the place, and each opening checks that the page's own style says so. Real input where the engine has it
+(wheel, keys, mouse, Chromium's touch); WebKit has no touch input to drive, so a swipe there is the touch events and
+the scroll a finger makes, written by the page only where the engine would scroll (a move nobody cancelled, on a feed
+that scrolls). Uses the static server and the real history endpoint; never starts the runtime, never reads live data.
 """
 from __future__ import annotations
 
@@ -20,13 +21,13 @@ import os
 
 import pytest
 
-from tests._feed_sessions import FACTS, INIT, NO_ANCHOR, REST, Reader, Stand, load, photo_url, sessions
+from tests._feed_sessions import FACTS, INIT, REST, Reader, Stand, load, photo_url, sessions
 from tests._phone_room_shared import VIEWPORT
 from tests._shared import producer_evidence_dir
 from tests.ui_chat_viewport_smoke import wait_drawer_closed
 
 pytestmark = [pytest.mark.ui_browser]
-ENGINES = ['chromium', 'webkit', 'webkit-no-anchor']
+ENGINES = ['chromium', 'webkit']
 
 # Frames from ↓ until the feed stands at its retained end: one to handle the click, one to write the place. Sampled
 # from before the press (``pressed``: the samples taken before its click), so the frames right after it are seen.
@@ -39,6 +40,9 @@ LATEST = """sel => {
     };
     requestAnimationFrame(tick);
 }"""
+# Whether a photo's picture in the feed has its bytes (an image event's, or a wheel's that names one).
+LOADED = ('([sel, src]) => [...document.querySelectorAll(sel + " img.chat-photo")]'
+          '.some(img => img.getAttribute("src") === src && img.complete && img.naturalHeight)')
 # A finger on WebKit, which Playwright cannot drive: the touch events on the feed and the scroll the finger makes, only
 # where the engine would make it: a move no listener cancelled, on a feed that scrolls. Each step lands between frames,
 # as an engine's touch scroll lands before a frame's callbacks; written inside a frame, a resize in the same frame (the
@@ -68,6 +72,76 @@ TOUCH = """([sel, dy]) => new Promise(done => {
     };
     setTimeout(move, 16);
 })"""
+# A key pressed from the place read, each frame of its page sampled after the app's own observers and before paint (an
+# observer made in a frame's animation callback is delivered after the app's): where the line read stands, when the
+# feed scrolls and when the app writes the feed's scroll itself (a scroll that write makes is no step of the key's).
+# With `grow`, the row above the line grows that much from outside the app (no seam), in a task of its own right after
+# the run's first scroll, while the engine still animates the key's page. KEY_DONE ends the sampling: times are ms after
+# the keydown. A key's page is as tall as the feed shown above the composer, so each run records both heights as it
+# starts.
+KEY_FRAMES = """([sel, place, key, grow]) => {
+    const feed = document.querySelector(sel), keyed = '[data-history-id], [data-client-message-id]';
+    const rows = [...feed.querySelectorAll(keyed)].filter(node => {
+        const bubble = node.closest('.chat-bubble');
+        return !bubble || bubble === node || !bubble.matches(keyed);
+    });
+    const line = rows.find(node => (node.dataset.historyId || 'client:' + node.dataset.clientMessageId) === place);
+    const above = line && rows[rows.indexOf(line) - 1];
+    if (!above) return false;
+    const run = window.__keyFrames = {feed, line, above, ys: [], scrolls: [], writes: [], pressedAt: null, grownAt: null};
+    const growth = () => {
+        const block = document.createElement('div');
+        block.style.height = `${grow}px`;
+        (above.querySelector('.message') || above).append(block);
+        run.grownAt = performance.now();
+    };
+    feed.addEventListener('scroll', () => {
+        if (run.done || run.pressedAt === null) return;
+        run.scrolls.push(performance.now());
+        if (grow && run.scrolls.length === 1) setTimeout(growth);
+    }, {passive: true});
+    const slot = Object.getOwnPropertyDescriptor(Element.prototype, 'scrollTop');
+    const noted = write => function (...rest) {
+        if (!run.done && run.pressedAt !== null) run.writes.push(performance.now());
+        return write.apply(this, rest);
+    };
+    for (const name of ['scrollBy', 'scrollTo', 'scroll']) feed[name] = noted(Element.prototype[name]);
+    Object.defineProperty(feed, 'scrollTop', {configurable: true, get: slot.get, set: noted(slot.set)});
+    const probe = document.body.appendChild(document.createElement('div'));
+    probe.style.cssText = 'position:fixed;left:0;top:0;width:1px;height:1px;opacity:0;pointer-events:none';
+    const frame = () => {
+        if (run.done) return probe.remove();
+        const seen = new ResizeObserver(() => { seen.disconnect(); run.ys.push(line.getBoundingClientRect().top); });
+        seen.observe(probe);
+        requestAnimationFrame(frame);
+    };
+    const press = event => {
+        if (event.key !== key) return;
+        document.removeEventListener('keydown', press, true);
+        run.pressedAt = performance.now();
+        const composer = feed.parentElement.querySelector('#chat-input-area, .chat-input-area');
+        run.start = {y: line.getBoundingClientRect().top, top: feed.scrollTop, feed: feed.clientHeight,
+            composer: composer?.getClientRects().length ? composer.getBoundingClientRect().height : null};
+        run.aboveHeight = above.getBoundingClientRect().height;
+        requestAnimationFrame(frame);
+    };
+    document.addEventListener('keydown', press, true);
+    return true;
+}"""
+KEY_DONE = """() => {
+    const run = window.__keyFrames, since = time => time === null ? null : time - run.pressedAt;
+    run.done = true;
+    for (const name of ['scrollBy', 'scrollTo', 'scroll', 'scrollTop']) delete run.feed[name];
+    return {start: run.start, end: {y: run.line.getBoundingClientRect().top, top: run.feed.scrollTop}, ys: run.ys,
+        scrolls: run.scrolls.map(since), writes: run.writes.map(since), grownAt: since(run.grownAt),
+        grown: run.above.getBoundingClientRect().height - run.aboveHeight};
+}"""
+# The reader's own scroll back to where a key started (a wheel's, so the app reads it as the reader's).
+BACK = """([sel, top]) => {
+    const feed = document.querySelector(sel);
+    feed.dispatchEvent(new WheelEvent('wheel', {deltaY: -1}));
+    feed.scrollTop = top;
+}"""
 
 
 def _require_browser():
@@ -93,9 +167,10 @@ class Player:
         return f'[id="panel-pchat-{self.stand.rooms[room]["project_id"]}"] .chat-messages'
 
     def facts(self, room: str, named: str = '', photo: str = ''):
-        place = (self.reader.place.get(room) or {}).get('id')
+        place = self.reader.place.get(room) or {}
         reply = self.stand.newest_reply(room) if room else ''
-        return self.page.evaluate(FACTS, [self.feed(room), place, named, reply, photo]) if room else None
+        read = (place.get('word') or {}).get('id')
+        return self.page.evaluate(FACTS, [self.feed(room), place.get('id'), named, reply, photo, read]) if room else None
 
     def marked(self, room: str, unread: bool) -> bool:
         """Whether the room's row in the list comes to show (``unread``) or lose its unread mark, the row's own
@@ -208,6 +283,11 @@ class Player:
             self.trace[-1]['step'] = f'wait for {room} history and outgoing room handover'
             self.page.locator(f'{self.feed(room)}[data-history-hydrated="true"]').wait_for(state='attached')
             self.page.wait_for_function("() => !document.querySelector('.chat-instance-panel[data-leaving]')")
+        # One owner of the place: the feed as the page styles it, nothing injected, leaves no line to the engine's
+        # scroll anchoring (an engine without the property has none to leave).
+        anchoring = self.page.locator(self.feed(room)).evaluate(
+            "el => CSS.supports('overflow-anchor', 'none') ? getComputedStyle(el).overflowAnchor : 'none'")
+        assert anchoring == 'none', f"{room} in {self.engine}: the feed's overflow-anchor is {anchoring}, a second owner"
         self.reader.room = room
         self.rest(room)
         # An unread room's opening lands on its newest arrival (DESIGN "Unread").
@@ -233,10 +313,21 @@ class Player:
         x, y = self._box()
         self.page.mouse.move(x, y)
         steps = max(1, event.get('steps', abs(event['wheel']) // 300))
-        for _ in range(steps):
+        # A photo the wheel names arrives while it moves: its bytes go after step ``at``, and ``loaded`` is the first
+        # step taken with its picture in (the reader requires one).
+        photo, release, loaded = event.get('image'), event.get('at', 1), None
+        src = [self.feed(self.reader.room), photo_url(photo)] if photo else None
+        for step in range(1, steps + 1):
+            if photo and step > release and loaded is None and self.page.evaluate(LOADED, src):
+                loaded = step
             self.page.mouse.wheel(0, event['wheel'] / steps)
-            self.page.wait_for_timeout(40)
+            if photo and step == release:
+                self.stand.release_photo(photo)
+            self.page.wait_for_timeout(event.get('every', 40))
+        if photo:
+            self.page.wait_for_function(LOADED, arg=src)
         self.rest(self.reader.room)
+        return {'loaded_at_step': loaded, 'steps': steps} if photo else None
 
     def _swipe(self, event):
         dy = event['swipe']
@@ -264,14 +355,32 @@ class Player:
         # Keys scroll the room the reader last pressed in: a press on the text being read, as the owner does.
         x, y = self._box()
         self.page.mouse.click(x, y)
+        if 'grow' in event:
+            return self._key_and_growth(event)
         self.page.keyboard.press(event['key'])
         self.rest(self.reader.room)
 
+    def _key_and_growth(self, event):
+        """The same key from the same place three times, each frame sampled (KEY_FRAMES): twice alone, the matched
+        controls, then with the row above the line read growing under it; between them the reader scrolls back to where
+        the key started."""
+        sel, place = self.feed(self.reader.room), self.reader.place[self.reader.room]['id']
+        start = self.page.evaluate('sel => document.querySelector(sel).scrollTop', sel)
+        pair = {}
+        for name, grow in (('alone', 0), ('again', 0), ('grown', event['grow'])):
+            if name != 'alone':
+                self.page.evaluate(BACK, [sel, start])
+                self.rest(self.reader.room)
+            assert self.page.evaluate(KEY_FRAMES, [sel, place, event['key'], grow]), \
+                f'no row above {place} to grow (a fixture error)'
+            self.page.keyboard.press(event['key'])
+            self.rest(self.reader.room)
+            pair[name] = self.page.evaluate(KEY_DONE)
+        return {'key_pair': pair}
+
     def _image(self, event):
         self.stand.release_photo(event['image'])
-        self.page.wait_for_function('([sel, src]) => [...document.querySelectorAll(sel + " img.chat-photo")]'
-                                    '.some(img => img.getAttribute("src") === src && img.complete && img.naturalHeight)',
-                                    arg=[self.feed(self.reader.room), photo_url(event['image'])])
+        self.page.wait_for_function(LOADED, arg=[self.feed(self.reader.room), photo_url(event['image'])])
         self.rest(self.reader.room)
 
     def _viewport(self, event):
@@ -368,7 +477,8 @@ def _brief(facts):
     if not facts:
         return None
     return {key: facts.get(key) for key in ('scrollTop', 'scrollHeight', 'clientHeight', 'gap', 'band', 'first',
-                                            'place', 'named', 'picture', 'replyView', 'newest', 'rows', 'latest', 'reads')}
+                                            'place', 'word', 'wordThen', 'named', 'picture', 'replyView', 'newest',
+                                            'rows', 'latest', 'reads')}
 
 
 @pytest.mark.parametrize('engine', ENGINES)
@@ -383,7 +493,7 @@ def test_a_recorded_session_keeps_the_reading_rules(name, engine, tmp_path):
     player = None
     try:
         with playwright.sync_playwright() as pw:
-            browser = getattr(pw, engine.split('-')[0]).launch(headless=True)
+            browser = getattr(pw, engine).launch(headless=True)
             try:
                 width, height = session.get('viewport', [1280, 860])
                 phone = bool(session.get('phone'))
@@ -401,8 +511,6 @@ def test_a_recorded_session_keeps_the_reading_rules(name, engine, tmp_path):
                     # The stand-in viewport starts at the height of the laid-out page, not of the document's first
                     # moment (a phone page is laid out at its meta viewport's width only once that is parsed).
                     page.add_init_script("addEventListener('DOMContentLoaded', () => window.__viewport(innerHeight))")
-                if engine == 'webkit-no-anchor':
-                    page.add_init_script(f"document.addEventListener('DOMContentLoaded', () => {NO_ANCHOR})")
                 player = Player(page, stand, session, engine)
                 try:
                     player.play()

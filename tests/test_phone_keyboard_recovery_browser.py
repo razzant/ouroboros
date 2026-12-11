@@ -138,6 +138,42 @@ ROOM_CONTRACT = """({id, rowIndex}) => {
     };
 }"""
 
+# The words read at the band's top (ARCHITECTURE 03 "Reading position"). With no word: the first word of the feed's text
+# whose line reaches below the bar and its edge, named by its row, text node and offset. With one: where that word is
+# drawn now (null once its row no longer says it there).
+READ_WORDS = """({id, word}) => {
+    const feed = document.getElementById(id.replace(/input$/, 'messages'));
+    const bar = (feed.closest('.project-panel') || document.getElementById('page-chat'))
+        .querySelector('.chat-page-header, .project-panel-bar');
+    const tint = bar.querySelector(':scope > .room-edge[data-edge="tint"]');
+    const barBox = bar.getBoundingClientRect();
+    const bandTop = Math.max(feed.getBoundingClientRect().top, barBox.bottom
+        + (tint ? Math.max(0, Math.round(parseFloat(getComputedStyle(tint).height) - barBox.height)) : 0));
+    const box = (node, at, length) => {
+        const range = document.createRange();
+        range.setStart(node, at); range.setEnd(node, at + length);
+        return [...range.getClientRects()].find((r) => r.width && r.height);
+    };
+    const rows = word ? [feed.querySelector(`[data-history-id="${word.row}"]`)] : feed.querySelectorAll('[data-history-id^="chat:"]');
+    for (const row of rows) {
+        const message = row?.querySelector('.message');
+        if (!message) continue;
+        const walk = document.createTreeWalker(message, NodeFilter.SHOW_TEXT);
+        for (let n = walk.nextNode(), i = 0; n; n = walk.nextNode(), i++) {
+            if (word) {
+                if (i !== word.node) continue;
+                const same = n.data.slice(word.offset, word.offset + word.text.length) === word.text;
+                return same ? box(n, word.offset, word.text.length).top : null;
+            }
+            for (const m of n.data.matchAll(/\\S+/g)) {
+                const r = box(n, m.index, m[0].length);
+                if (r && r.bottom > bandTop + 0.5) return {row: row.dataset.historyId, node: i, offset: m.index, text: m[0], top: r.top};
+            }
+        }
+    }
+    return null;
+}"""
+
 
 def assert_contract(state, *, vvh, reading_y=None, at_bottom=False, keyboard=None):
     assert state['room'] == vvh and state['vvh'] == vvh, state
@@ -419,8 +455,19 @@ def test_rotation_while_typing_and_bfcache_return_after_rotation(shell_ui, first
     texts = [f'Saved line {i}. ' + LONG_LINE for i in range(28)]
     page, field, field_id = loaded_telegram_room(shell_ui, False, True, texts, width=375, height=667)
     row_idx = 12
-    target_y = scroll_row_to(page, field_id, row_idx, 8, top_anchor=True)
-    read_state = lambda: page.evaluate(ROOM_CONTRACT, {'id': field_id, 'rowIndex': row_idx})  # noqa: E731
+    scroll_row_to(page, field_id, row_idx, 8, top_anchor=True)
+    # The place kept is the words read at the band's top: row 12's last line at 375 px, partly under the bar's edge. Each
+    # width wraps the row anew (three lines at 375 px, two at 667 px), so its text top moves while those words stay where
+    # they were seen; keeping the text top instead would put them under the bar.
+    word = page.evaluate(READ_WORDS, {'id': field_id, 'word': None})
+    assert word and word['row'] == f'chat:{row_idx}', word
+    target_y = word['top']
+
+    def read_state():
+        state = page.evaluate(ROOM_CONTRACT, {'id': field_id, 'rowIndex': row_idx})
+        state['lineTop'] = page.evaluate(READ_WORDS, {'id': field_id, 'word': word})
+        assert state['lineTop'] is not None, (state, word)
+        return state
 
     draft = 'This draft survives rotation and bfcache.'
     field.fill(draft)

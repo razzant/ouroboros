@@ -16,10 +16,9 @@
 // style.css `vh`) never sleeps: only the window's height changes it, which wakes nothing else.
 //
 // Only message rows sleep (a bubble, a work card), and never within a screen of the feed's view: a skipped row is
-// contained (layout, style and paint), and WebKit's scroll anchoring does not hold the passage being read when rows
-// around it are contained (a row above the passage growing outside a write, a work card's buttons arriving after an
-// older page, moved the passage by their height); a contained row also clips what reaches past it, such as a
-// control's larger touch area. Near the view the browser renders every row anyway: nothing is lost there.
+// contained (layout, style and paint) and clips what reaches past it, such as a control's larger touch area. Near the
+// view the browser renders every row anyway: nothing is lost there. What a row's size, asleep or awake, does to the
+// passage read is the reading owner's to take back (chat_reading_position.js; the feed has no engine anchoring).
 
 const MARK = 'data-laid';
 const ADDED_FRAMES = 2;     // a row added is laid out by the next frame; it sleeps after the one after
@@ -36,7 +35,7 @@ const NEAR = '100% 0px';  // within the feed's own height above and below its vi
 const WINDOW_SIZED = '.review-facts[open] > .review-facts-body, .skill-review-full, .widget-json pre, .widget-chart-canvas';
 
 // `onRestyle`: the room's reading owner places the passage again once a restyle (theme, layout, language, fonts) has
-// woken every row: rows far from the view change size at once, which WebKit's scroll anchoring does not absorb.
+// woken every row: rows far from the view change size at once, in one layout.
 export function createRowSleep({ feed, win = globalThis.window, onRestyle } = {}) {
     if (!feed || typeof win?.requestAnimationFrame !== 'function' || typeof win.MutationObserver !== 'function') {
         return { flush() {}, destroy() {} };
