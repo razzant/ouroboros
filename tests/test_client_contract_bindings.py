@@ -662,3 +662,21 @@ def test_place_conflict_lookup_keeps_its_id_after_handler_cancellation(client, m
         assert json.loads(json.dumps(current())) == place
 
     asyncio.run(exercise())
+
+
+def test_the_windows_hosting_setup_request_is_what_the_card_sends():
+    """Carbon RR1 N2, Neon RR1 N3: ``interfaces`` holds the connection-profile ids (strings) of the Public networks
+    the owner ticked, as the Host computer card sends them; integers are not that contract."""
+    shape = contract_typed_dict("WindowsHostingSetupRequest")
+    card = {"key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl",
+            "interfaces": ["{5C1A4B4E-0D35-4E8E-9A51-3F1C0A1D2B3C}"]}
+    assert not validate_ingress(card, shape)
+    assert validate_ingress({"interfaces": [7]}, shape)
+    published = DOCUMENT["schemas"]["WindowsHostingSetupRequest"]["properties"]["interfaces"]
+    assert published["items"] == {"type": "string"}
+    assert BY_TOKEN["POST /api/windows-hosting/commands"]["request"]["schemas"] == ["WindowsHostingSetupRequest"]
+    # Setup sends the same fields and the owner's approved preview of exactly them (an empty one is no approval).
+    assert BY_TOKEN["POST /api/windows-hosting/setup"]["request"]["schemas"] == ["WindowsHostingSetupPressRequest"]
+    press = contract_typed_dict("WindowsHostingSetupPressRequest")
+    assert not validate_ingress({**card, "approval": "ab" * 16}, press)
+    assert validate_ingress(card, press)

@@ -19,7 +19,7 @@ def _sha(text: str) -> str:
 
 
 def _link_place(root, note="Velm may count files for me."):
-    from ouroboros import peer_links
+    from ouroboros import peer_link_store
     from ouroboros.places import AUTHOR_OWNER, STATE_ACTIVE, connect_place, edit_place
 
     init_control_state(root, enabled=False)
@@ -27,7 +27,7 @@ def _link_place(root, note="Velm may count files for me."):
                           conversation_id="link-0001-fictional", scope="conversation", state=STATE_ACTIVE,
                           first={"note": note}, author=AUTHOR_OWNER)
     edit_place(root, place.place_id, "set_peer", author=AUTHOR_OWNER, mine=True, may_start=True)
-    peer_links.update_registry(root, lambda doc: doc["links"].__setitem__("link-0001-fictional", {
+    peer_link_store.update_registry(root, lambda doc: doc["links"].__setitem__("link-0001-fictional", {
         "place_id": place.place_id, "peer_label": "Velm", "peer_url": "http://127.0.0.1:9",
         "peer_install_id": "install-b", "own_install_id": "install-a",
         "code_confirmed_at": "2026-11-24T00:00:00+00:00",

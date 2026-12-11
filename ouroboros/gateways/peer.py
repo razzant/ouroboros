@@ -13,7 +13,8 @@ that does not name the letter, a dead transport) leaves acceptance unknown: only
 bytes (``letter_bytes``) may be sent again. An answer to a question is itself a letter (``in_reply_to``) whose id
 derives from the question and the answer, so the same answer sent again is the same letter. Same-computer URL links
 stay on loopback addresses (other URLs are refused before the secret leaves); cross-machine channel links send only to
-the derived POSIX Unix-domain socket for the link.
+the derived POSIX Unix-domain socket for the link, a Windows opener's verified end, or a v3 link's pinned TLS end
+(``peer_channel_tls.sender_target``).
 """
 from __future__ import annotations
 
@@ -21,6 +22,7 @@ import hashlib
 import json
 import logging
 import math
+import pathlib
 import re
 import threading
 from typing import Any, Dict, List, Optional, Tuple
@@ -53,13 +55,13 @@ def peer_outgoing_speech_refusal(drive_root: Any, place_id: str) -> Optional[Tup
     any actual outgoing POST still honours the place's current Silent/Paused prohibition without
     taking any write lock or mutating ``places.json``.
     """
-    from ouroboros import peer_links, places
+    from ouroboros import peer_link_store, places
 
     pid = str(place_id or "").strip()
     if not drive_root or not pid:
         return None
     if not places.places_path(drive_root).exists():
-        if peer_links.registry_path(drive_root).exists():
+        if peer_link_store.registry_path(drive_root).exists():
             return ("peer_link_unavailable", "this link's place record is missing here; nothing was sent")
         return None
     try:
@@ -232,8 +234,8 @@ class PeerGateway:
                 connect_timeout_sec=_CONNECT_TIMEOUT_SEC,
             )
 
-    def _resolve_active_channel_socket(self) -> str:
-        from ouroboros import peer_channel, peer_links
+    def _resolve_active_channel_socket(self) -> Any:
+        from ouroboros import peer_channel, peer_channel_tls, peer_links
 
         bound = getattr(self._channel_tls, "socket_path", "")
         if bound:
@@ -241,6 +243,10 @@ class PeerGateway:
         link = self._link
         now = peer_links.outgoing_link(link.place_id, drive_root=link.drive_root) or peer_links.stopping_link(
             link.place_id, drive_root=link.drive_root)
+        if (target := peer_channel_tls.link_target(now or link)) is not peer_channel_tls.NOT_V3:
+            return target or ""  # a v3 link: only its promoted or local end, pinned
+        if peer_channel.IS_WINDOWS:  # the opener's live descriptor, verified again on connect
+            return peer_channel.resolve_channel_endpoint(now or link) or ""
         return str(peer_channel.channel_socket_for_link(now or link))
 
     def handshake(self, **_kw: Any) -> Dict[str, Any]:
@@ -274,7 +280,7 @@ class PeerGateway:
                   timeout_sec: Optional[float] = None, stop: str = "") -> Tuple[Any, bool]:
         """One request and whether it went through a Pause of my place (only my Stop's own requests do)."""
         from ouroboros import peer_channel, peer_links
-        from ouroboros.peer_links import PeerLinkError
+        from ouroboros.peer_link_store import PeerLinkError
 
         # The link as it stands at this request, like its key: a client kept across a Pause, an unmarking or a
         # revocation sends nothing then. A Pause still lets my side's own Stop of a letter it started (``stop``)
@@ -292,16 +298,15 @@ class PeerGateway:
         if not ok:
             raise _unavailable(err_code, err_msg)
         channel = peer_channel.is_channel_link(now)
-        target_str = ""
+        target_str: Any = ""
         if channel:
-            target_sock = peer_channel.channel_socket_for_link(now)
-            if not target_sock.exists():
-                exc = _unavailable("channel_unavailable",
-                                   f"the channel socket to the linked Ouroboros is not present ({target_sock.name})")
+            target_sock = peer_channel.resolve_channel_endpoint(now)
+            if target_sock is None:
+                exc = _unavailable("channel_unavailable", "the channel end to the linked Ouroboros is not present")
                 exc.channel_connect_failed = True
                 exc.channel_transport_error = True
                 raise exc
-            target_str = str(target_sock)
+            target_str = str(target_sock) if isinstance(target_sock, pathlib.PurePath) else target_sock
         try:  # read at this request: the secret stays in its file between sends
             headers = {**now.auth_headers(), "Content-Type": "application/json"}
         except PeerLinkError as exc:
@@ -574,7 +579,7 @@ class PeerGateway:
         its exact ``in_reply_to``, ``delivered`` and the mailbox record ``msg_id`` its words landed as) confirms
         delivery, the same for a repeat of the same bytes; any other response or unnamed 4xx raises ``unconfirmed``."""
         from ouroboros import peer_channel, peer_links
-        from ouroboros.peer_links import PeerLinkError
+        from ouroboros.peer_link_store import PeerLinkError
 
         letter_id, body, raw = peer_answer_letter(run_id, interaction_id, answers)
         self._check_outgoing_speech()
@@ -587,10 +592,8 @@ class PeerGateway:
         if not ok:
             raise _unavailable(err_code, err_msg)
         if peer_channel.is_channel_link(now):
-            target_sock = peer_channel.channel_socket_for_link(now)
-            if not target_sock.exists():
-                exc = _unavailable("channel_unavailable",
-                                   f"the channel socket to the linked Ouroboros is not present ({target_sock.name})")
+            if peer_channel.resolve_channel_endpoint(now) is None:
+                exc = _unavailable("channel_unavailable", "the channel end to the linked Ouroboros is not present")
                 exc.channel_connect_failed = True
                 exc.channel_transport_error = True
                 raise exc

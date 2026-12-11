@@ -8,7 +8,7 @@ Each tick publishes liveness, rotates logs, checks workers, drains one bounded b
 
 `supervisor/event_observation.py` indexes pending idle inputs and tracks outstanding deliveries (`put_unless_outstanding`); `event_taxonomy.py` names idle-input reducers. Heartbeats, telemetry and host narration cannot suppress attention indefinitely; dequeue certifies no failed handler's effects.
 
-After saving intent, workers emit `peer_link_wake`; `supervisor/events.py` wakes delivery or reconciles the link's holder (§12).
+Workers emit `peer_link_wake` after saving intent; `supervisor/events.py` wakes delivery or reconciles the holder (§12).
 
 `state.json` money is display, not admission (§10.28): totals persist, `usage_projection` owns per-root values; `display_projections.py` writes budget, root figures (both retried) and stall rows off the loop. Ledger `(compaction_epoch, seq)` ordering rejects stale renders. Quarantine (`integrity_degraded`) freezes display until explicit repair; the async OpenRouter comparison never changes admission.
 

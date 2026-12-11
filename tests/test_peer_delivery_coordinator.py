@@ -10,8 +10,8 @@ from types import SimpleNamespace
 import pytest
 
 from ouroboros import (
-    delegate_custody, delegate_resume, owner_pause, peer_channel, peer_channel_queue, peer_links, peer_replies,
-    place_projection, places,
+    delegate_custody, delegate_resume, owner_pause, peer_channel, peer_channel_queue, peer_link_store, peer_links,
+    peer_replies, place_projection, places,
 )
 from ouroboros.gateways.peer import PeerGateway, _unavailable
 from ouroboros.install_identity import acting_as
@@ -83,7 +83,7 @@ def test_task_stop_is_read_inside_physical_admission(tmp_path, monkeypatch):
 
 
 def test_last_channel_session_refuses_wrap():
-    with pytest.raises(peer_links.PeerLinkError) as exc:
+    with pytest.raises(peer_link_store.PeerLinkError) as exc:
         peer_channel.next_channel_session("ffffffffffff")
     assert exc.value.code == "channel_session_exhausted"
 
@@ -108,7 +108,7 @@ def test_loopback_explicit_retry_preserves_receiver_deadline_and_identity(tmp_pa
 
         first = call()
         lid = first["letter_id"]
-        saved = peer_links.sending_record(pair.root_a, pair.link_id, lid)
+        saved = peer_link_store.sending_record(pair.root_a, pair.link_id, lid)
         assert saved["not_before"] > time.time() + 50
         sleepers = []
         monkeypatch.setattr(peer_channel_queue, "trigger_link_flush", peer_channel_queue.flush_link_sync)
@@ -186,14 +186,14 @@ def test_held_admitted_tool_note_reports_same_pending_letter_and_delivers_on_wak
     posts = []
 
     def unavailable(*args, **kwargs):
-        raise peer_links.PeerLinkError("peer_links_unreadable", "sent record cannot be saved now", 503)
+        raise peer_link_store.PeerLinkError("peer_links_unreadable", "sent record cannot be saved now", 503)
 
     monkeypatch.setattr(PeerGateway, "send_message", lambda _self, note, **kw: posts.append((kw["letter_id"], note)))
     with acting_as(root):
         with monkeypatch.context() as failure:
-            failure.setattr(peer_links, "record_sending", unavailable)
+            failure.setattr(peer_link_store, "record_sending", unavailable)
             held = json.loads(_message_ouroboros(ctx, place_id=pair.place_a, text=text).text)
-            assert posts == [] and peer_links.sending_record(root, link, lid) is None
+            assert posts == [] and peer_link_store.sending_record(root, link, lid) is None
             assert peer_channel_queue.queued_message(root, link, lid)["pending"] is True
             _poll_until(lambda: (str(root.resolve()), link) not in peer_channel_queue._FLUSHING_LINKS,
                         label="held pass done")
@@ -209,7 +209,7 @@ def test_held_admitted_tool_note_reports_same_pending_letter_and_delivers_on_wak
 def test_two_outputs_of_one_producer_have_independent_retry_deadlines(tmp_path, monkeypatch):
     pair = introduce(tmp_path, monkeypatch, b_lets_a_start=False)
     root, link = pair.root_a, pair.link_id
-    account = peer_links.read_registry(root)["links"][link]["peer_install_id"]
+    account = peer_link_store.read_registry(root)["links"][link]["peer_install_id"]
     speaker = SimpleNamespace(place_id=pair.place_a, conversation_id=link, account_id=account)
     durations = {"interim": 60.0, "final": 15.0}
     posts = []
@@ -221,16 +221,16 @@ def test_two_outputs_of_one_producer_have_independent_retry_deadlines(tmp_path, 
     monkeypatch.setattr(peer_replies, "resolve_outgoing", lambda *a, **kw: (True, None))
     monkeypatch.setattr(peer_replies, "check_speech_basis", lambda *a, **kw: None)
     monkeypatch.setattr(peer_replies, "earlier_state", lambda r, l, ac, id: (
-        "none", set(), peer_links.sending_record(r, l, id) or {}, ""))
+        "none", set(), peer_link_store.sending_record(r, l, id) or {}, ""))
     monkeypatch.setattr(peer_replies, "_tool_sent", lambda *a: False)
-    monkeypatch.setattr(peer_links, "owed_record", lambda *a: {"approved": {
+    monkeypatch.setattr(peer_link_store, "owed_record", lambda *a: {"approved": {
         hashlib.sha256(s.encode()).hexdigest(): "basis" for s in durations}})
 
     def wire(r, p, *, letter_id, text, reply_to, origin, **kw):
         posts.append(text)
         if posts.count(text) == 1:
-            peer_links.record_sending(r, link, letter_id, account_id=account, text=text,
-                                      reply_to=reply_to, origin=origin, place_id=p)
+            peer_link_store.record_sending(r, link, letter_id, account_id=account, text=text,
+                                           reply_to=reply_to, origin=origin, place_id=p)
             return {"state": "retry", "retry_after": durations[text]}
         return {"state": "delivered", "recorded": True}
 
@@ -255,8 +255,8 @@ def test_revocation_wins_over_retry_deadline_repair(tmp_path, monkeypatch):
     pair = introduce(tmp_path, monkeypatch, b_lets_a_start=False)
     root, lid, letter = pair.root_a, pair.link_id, "deadline-repair"
     key = (str(root.resolve()), lid, letter)
-    account = peer_links.read_registry(root)["links"][lid]["peer_install_id"]
-    store = peer_links.set_sending_deadline
+    account = peer_link_store.read_registry(root)["links"][lid]["peer_install_id"]
+    store = peer_link_store.set_sending_deadline
 
     def store_then_revoke(*args):
         assert store(*args)
@@ -264,10 +264,10 @@ def test_revocation_wins_over_retry_deadline_repair(tmp_path, monkeypatch):
         assert key not in peer_channel_queue._UNPERSISTED_RETRY
         return True
 
-    monkeypatch.setattr(peer_links, "set_sending_deadline", store_then_revoke)
+    monkeypatch.setattr(peer_link_store, "set_sending_deadline", store_then_revoke)
     with acting_as(root):
-        peer_links.record_sending(root, lid, letter, account_id=account, text="held note", reply_to="",
-                                  origin={"kind": "tool", "task_id": "producer"}, place_id=pair.place_a)
+        peer_link_store.record_sending(root, lid, letter, account_id=account, text="held note", reply_to="",
+                                       origin={"kind": "tool", "task_id": "producer"}, place_id=pair.place_a)
         monkeypatch.setitem(peer_channel_queue._UNPERSISTED_RETRY, key, (time.time() + 60, time.monotonic() + 60, 1))
         outcome = peer_channel_queue.deadline(root, lid, letter, {})
         assert key not in peer_channel_queue._UNPERSISTED_RETRY
@@ -280,7 +280,7 @@ def test_link_pass_attempts_owed_before_sleeping_on_queue_and_preserves_old_dead
     monkeypatch.setattr(peer_channel_queue, "queued_messages", lambda *a: [("link", {"letter_id": "queued"})])
     monkeypatch.setattr(peer_channel_queue, "_flush_one_queued", lambda *a, **kw: (
         events.append("queued"), 3600.0))
-    monkeypatch.setattr(peer_links, "owed_refs", lambda *a: [("link", "old"), ("link", "new")])
+    monkeypatch.setattr(peer_link_store, "owed_refs", lambda *a: [("link", "old"), ("link", "new")])
     monkeypatch.setattr(peer_replies, "_one_pass", lambda _root, _link, ref: (
         events.append(ref), 60.0 if ref == "old" else None))
     before = time.monotonic()
@@ -328,7 +328,7 @@ def test_channel_explicit_retry_respects_saved_deadline(tmp_path, monkeypatch):
         monkeypatch.setattr(PeerGateway, "send_message", lambda _self, _text, **kw: posts.append(kw["letter_id"]))
         with acting_as(pair.root_a):
             lid = "msg-" + "7" * 32
-            account = peer_links.read_registry(pair.root_a)["links"][pair.link_id]["peer_install_id"]
+            account = peer_link_store.read_registry(pair.root_a)["links"][pair.link_id]["peer_install_id"]
             basis = peer_letters.speech_basis(pair.root_a, pair.place_a, kind="owner")
             # A previous delivery pass already recorded the receiver's deadline. Seed that
             # same durable precondition on both trees rather than requiring the initial send.
@@ -336,10 +336,10 @@ def test_channel_explicit_retry_respects_saved_deadline(tmp_path, monkeypatch):
                 pair.root_a, pair.link_id, lid, place_id=pair.place_a, account_id=account,
                 text="note", reply_to="", origin={"kind": "tool", "task_id": ctx.task_id},
                 approved_basis=basis, coverage_kind="owner", wake=False)
-            peer_links.record_sending(pair.root_a, pair.link_id, lid, account_id=account,
+            peer_link_store.record_sending(pair.root_a, pair.link_id, lid, account_id=account,
                 place_id=pair.place_a, text="note", reply_to="", origin={"kind": "tool", "task_id": ctx.task_id})
-            assert peer_links.set_sending_deadline(pair.root_a, pair.link_id, lid, time.time() + 60, 1)
-            record = peer_links.sending_record(pair.root_a, pair.link_id, lid)
+            assert peer_link_store.set_sending_deadline(pair.root_a, pair.link_id, lid, time.time() + 60, 1)
+            record = peer_link_store.sending_record(pair.root_a, pair.link_id, lid)
             assert record is not None and record["not_before"] > time.time() + 45
             again = json.loads(_message_ouroboros(ctx, place_id=pair.place_a, text="note", retry_of=lid).text)
         assert posts == [], "retry before the saved deadline must not dispatch"
@@ -354,16 +354,16 @@ def _scheduler_fixture(root, monkeypatch):
     monkeypatch.setattr(place_projection, "linked_speech_switch_state", lambda _root: "off")
     monkeypatch.setattr(peer_channel_queue, "_has_pending_files_for_link", lambda root, lid, *, if_unreadable=False:
                         not if_unreadable or bool(peer_channel_queue.queued_messages(root, lid)
-                                                  or peer_links.owed_refs(root, lid)))
+                                                  or peer_link_store.owed_refs(root, lid)))
     monkeypatch.setattr(peer_channel_queue, "queued_messages", lambda *a: [])
-    monkeypatch.setattr(peer_links, "owed_refs", lambda *a: [])
+    monkeypatch.setattr(peer_link_store, "owed_refs", lambda *a: [])
     return lambda: key not in peer_channel_queue._FLUSHING_LINKS
 
 
 def test_new_producer_wake_keeps_older_due_reply(tmp_path, monkeypatch):
     idle = _scheduler_fixture(tmp_path, monkeypatch)
     pending, posts, deadline = ["older"], [], [None]
-    monkeypatch.setattr(peer_links, "owed_refs", lambda *a: [("link", ref) for ref in pending])
+    monkeypatch.setattr(peer_link_store, "owed_refs", lambda *a: [("link", ref) for ref in pending])
     monkeypatch.setattr(peer_replies, "_peer_speaker", lambda *a: SimpleNamespace(conversation_id="link"))
     monkeypatch.setattr(peer_replies, "_FOLLOW_UP_SEC", (0.01, 0.01))
 
@@ -403,7 +403,7 @@ def test_ready_owed_reply_finishes_before_waiting_on_a_queued_letter(tmp_path, m
         Event=ObserveWait, Thread=threading.Thread, TIMEOUT_MAX=threading.TIMEOUT_MAX))
     monkeypatch.setattr(peer_channel_queue, "queued_messages", lambda *a: list(queued))
     monkeypatch.setattr(peer_channel_queue, "_flush_one_queued", lambda *a, **kw: ("retry", 3600.0))
-    monkeypatch.setattr(peer_links, "owed_refs", lambda *a: [("link", "ready")] if "reply" not in events else [])
+    monkeypatch.setattr(peer_link_store, "owed_refs", lambda *a: [("link", "ready")] if "reply" not in events else [])
 
     def deliver(*_args):
         events.append("reply")

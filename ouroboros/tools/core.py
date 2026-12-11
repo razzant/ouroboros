@@ -50,7 +50,7 @@ from ouroboros.contracts.skill_payload_policy import (
     is_skill_create_typo,
     resolve_skill_payload_target,
 )
-from ouroboros.tools.core_secret_paths import is_restricted_subagent_profile  # noqa: F401
+from ouroboros.tools.core_secret_paths import is_restricted_subagent_profile, peer_state_refusal  # noqa: F401
 from ouroboros.tools.core_file_tools import (  # noqa: F401
     _ListingFailure,
     _MEMORY_AT_DRIVE_MEMORY,
@@ -330,9 +330,8 @@ def _data_write(
         else pathlib.Path(_cfg.DATA_DIR).resolve(strict=False)
     )
     ctx_data_root = pathlib.Path(ctx.drive_root).resolve(strict=False)
-    if _resolved_binding is not None:
-        lexical_target = pathlib.Path(p).resolve(strict=False)
-    elif task_constraint and task_constraint.has_selected_skill and task_constraint.payload_root:
+    if _resolved_binding is not None or (
+            task_constraint and task_constraint.has_selected_skill and task_constraint.payload_root):
         lexical_target = pathlib.Path(p).resolve(strict=False)
     else:
         lexical_target = pathlib.Path(ctx.drive_root).resolve(strict=False) / safe_relpath(write_path)
@@ -347,9 +346,8 @@ def _data_write(
     skill_owner_state_path = (
         _is_skill_owner_state_target(lexical_target, data_root)
         or _is_skill_owner_state_target(target_path, data_root)
+        or is_skill_owner_state_alias(target_path, data_root)
     )
-    if not skill_owner_state_path:
-        skill_owner_state_path = is_skill_owner_state_alias(target_path, data_root)
     if skill_owner_state_path and not cyber:
         return (
             "⚠️ DATA_WRITE_BLOCKED: skill review, enablement, grants, and "
@@ -380,6 +378,8 @@ def _data_write(
             "owner/runtime control-plane state. Use process/service lifecycle "
             "tools instead of writing state/workspace_executor_processes directly."
         )
+    if not cyber and (peer_state := peer_state_refusal(ctx, write=True)(lexical_target, target_path)):
+        return peer_state
     matches = False
     try:
         if target_path.exists() and settings_path.exists():

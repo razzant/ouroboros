@@ -21,7 +21,7 @@ from starlette.routing import Route
 
 from ouroboros import chat_uploads, store
 from ouroboros.gateway._helpers import json_error, run_sync_to_completion
-from ouroboros.peer_links import is_secret_file, may_be_secret_file
+from ouroboros.peer_link_store import is_secret_file, may_be_secret_file
 from ouroboros.server_auth import is_loopback_host
 from ouroboros.utils import safe_relpath
 from ouroboros.contracts.skill_payload_policy import (
@@ -173,7 +173,7 @@ def _is_owner_only_file(target: pathlib.Path) -> bool:
     data_root = pathlib.Path(_cfg.DATA_DIR).resolve(strict=False)
     if is_skill_owner_state_alias(target, data_root):
         return True
-    return is_secret_file(target, data_root)  # a link's key or its landing temporary: never through Files
+    return is_secret_file(target, data_root)  # peer state (peer_link_store): never through Files
 
 
 def _contains_owner_only_file(target: pathlib.Path) -> bool:
@@ -365,7 +365,7 @@ async def api_files_list(request: Request) -> JSONResponse:
     # The browser's filter, matched before the cap below cuts the list: a folder longer than its list is searched whole.
     needle = (request.query_params.get("filter") or "").strip().lower()
     try:
-        root_dir, target, _ = _resolve_target(request, rel_path)
+        root_dir, target, resolved = _resolve_target(request, rel_path)
         if not target.exists():
             return JSONResponse({"error": f"Path not found: {rel_path}"}, status_code=404)
         if not target.is_dir():
@@ -375,9 +375,9 @@ async def api_files_list(request: Request) -> JSONResponse:
         from ouroboros import config as _cfg
         data_root, rows = pathlib.Path(_cfg.DATA_DIR).resolve(strict=False), []
         for entry in (path for path in target.iterdir() if needle in path.name.lower()):
-            # Never a link's key (only a row that can be one is resolved), nor such a row the resolver failed on.
+            # Never peer state (only a row that can be is resolved), nor such a row the resolver failed on.
             with suppress(OSError, RuntimeError):
-                if not (may_be_secret_file(entry) and is_secret_file(entry, data_root)):
+                if not (may_be_secret_file(entry, resolved) and is_secret_file(entry, data_root)):
                     rows.append(entry)
         # The folder's own entries before its hidden (dot) ones, folders first in each, sorted before the cap below cuts
         # the list, so a home full of dot folders still lists its Desktop and Documents (the browser keeps this order).
