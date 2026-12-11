@@ -29,8 +29,8 @@ _ADDRESS_COPY = "ouroboros.result_material._retained_copy"
 _SESSION_WRITER = "ouroboros.review_session_reads._stored_read_history"
 _SESSION_CALL = "ouroboros.review_session_reads.session_read_facts"
 _PRICE_ONLY = {
-    "ouroboros.context_renewal.physical_window_cut",
-    "ouroboros.context_renewal.renewal_view",
+    "ouroboros.context_renewal._prepare_window_cut",
+    "ouroboros.context_renewal._prepare_renewal_view",
     "ouroboros.context_source_view._emergency_host_copies",
     "ouroboros.context_source_view.fresh_room_rows",
     "ouroboros.context_review_menu.bounded_review_menu",
@@ -581,8 +581,7 @@ _WRITES = re.compile(r"\bwrites [^:;`]*:((?:`[^`]*`|[^;`.]|\.(?=\S))*)")
 # A fully dynamic first component needs its identity as well as its shape:
 # the cut's digest row is not the compactor's fingerprint or the author's receipt.
 _TYPED_IDS = {
-    "ouroboros.context_renewal.physical_window_cut": ("context_checkpoints", "*-*.json", "digest"),
-    "ouroboros.context_renewal.renewal_view": ("context_checkpoints", "*-*.json", "digest"),
+    "ouroboros.context_renewal._kept_exactly": ("context_checkpoints", "*-*.json", "digest"),
     "ouroboros.context_compaction._persist_reclaim_checkpoint": ("context_checkpoints", "*-*.json", "fingerprint"),
     "ouroboros.loop_round_limits._run_authored_context_view": ("context_checkpoints", "*-*.json", "receipt"),
     "ouroboros.artifacts.materialize_tool_result_source": ("tool_results", "*-*.txt", "call"),

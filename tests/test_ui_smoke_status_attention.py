@@ -4,6 +4,7 @@ import json
 
 import pytest
 
+from tests._task_map_shared import pick_on_map
 from tests.ui_chat_viewport_smoke import _OBSERVE_STATE_READS, _wait_state_reads_quiescent, wait_drawer_closed
 
 pytest_plugins = ("tests.test_ui_smoke_playwright",)
@@ -151,14 +152,13 @@ def test_task_status_stays_factual_in_main_and_project_chat(
         )
 
     def assert_card_geometry(page, scope_selector, task_ids):
-        # A finished subagent folds into its finished, collapsed root's Details (owner 09.11 A, DESIGN line
-        # "under a finished, collapsed root a finished subagent folds away"): open the root to measure it.
+        # A subagent stands on its root's map and its card is read there once picked; a finished team under a finished,
+        # collapsed root waits behind the team capsule (DESIGN §5, the subagent map): the reader opens it and picks.
         for task_id in task_ids:
             card = page.locator(f'{scope_selector} .chat-live-card[data-task-id="{task_id}"]')
-            if card.evaluate("node => node.getClientRects().length") == 0:
-                root = card.locator("xpath=ancestor::*[contains(concat(' ', normalize-space(@class), ' '), ' chat-live-card ')][1]")
-                root.locator(":scope > [data-live-summary-button] [data-live-disclosure]").click()
-                card.wait_for(state="visible")
+            if card.evaluate("node => node.classList.contains('subagent')"):
+                pick_on_map(page, task_id, within=scope_selector)
+            card.wait_for(state="visible")
         geometry = page.evaluate(
             """({scopeSelector, taskIds}) => {
                 const scope = document.querySelector(scopeSelector);
@@ -278,6 +278,8 @@ def test_task_status_stays_factual_in_main_and_project_chat(
             f'.chat-live-card.subagent[data-task-id="{child_id}"]'
         )
         parent.wait_for(state="visible", timeout=30_000)
+        child.wait_for(state="attached", timeout=30_000)
+        pick_on_map(page, child_id, within=scope_selector)  # a helper is read under its root's map once picked there
         child.wait_for(state="visible", timeout=30_000)
         assert phase_text(parent) == "Working"
         assert phase_text(child) == "Working"
@@ -355,6 +357,11 @@ def test_task_status_stays_factual_in_main_and_project_chat(
         wait_for_phase(page, scope_selector, continuing_root, "Done")
         assert parent.get_attribute("data-finished") == "1"
         assert phase_text(parent) == "Done"
+        # The reader's pick keeps the map open through the team's end (DESIGN §5): the settled team's capsule stands
+        # open and the helper is still read under it, with no new gesture.
+        scope.locator(f'.chat-subagents[data-subagents-for="{continuing_root}"] '
+                      'button.task-map-team[aria-expanded="true"]').wait_for()
+        assert child.is_visible()
         assert phase_text(child) == "Failed"
         assert_phase_accessibility(parent, "Task", "Done")
         assert_phase_accessibility(child, "Subagent", "Failed")

@@ -946,6 +946,20 @@ def withhold_images(messages: List[Dict[str, Any]], error: BaseException, *,
     return _rewrite(messages, lambda _block: (marker, 'preparation_failed'))
 
 
+def priced_as_sent(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """``messages`` as a send of them would carry their images where that projection asks no model and no route:
+    the Off mode's marker, ``_project``'s one such branch. ``messages`` itself under every other mode, whose
+    projection may caption (a model call) or prepare pixels, so a size check prices the canonical image there.
+
+    For a host check sizing a request it has not built (``context_renewal``): the estimator prices an image block
+    at the proxy of its pixels (``context_budget.IMAGE_BLOCK_CHAR_EQUIVALENT``), which no send under this mode
+    carries, and a request is admitted on what it carries.
+    """
+    if not _has_image(messages) or get_image_input_mode() != "off":
+        return messages
+    return _rewrite(messages, lambda _block: _OFF_MARKER)  # the same words, with no projection note to keep
+
+
 def prepare_messages_for_send(
     messages: List[Dict[str, Any]],
     *,

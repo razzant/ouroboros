@@ -14,6 +14,7 @@ import pathlib
 
 import pytest
 
+from tests._task_map_shared import _FRAMES, pick_on_map
 from tests.ui_console_errors import PageErrors
 
 pytest_plugins = ("tests.test_ui_smoke_playwright",)
@@ -222,6 +223,14 @@ def test_folded_settled_child_reads_detail_only_when_revealed(direct_server_with
             # The existing hydrator starts in a microtask, even if the page cannot show the child.
             assert child_path not in page.evaluate("window.taskDetailReads")
             _open_details(parent)
+            # Opened, the root draws its settled team on its map, a frame later: the helper stays there unread, unpicked.
+            expect(parent).to_have_attribute("data-expanded", "1")
+            page.evaluate(_FRAMES)
+            page.evaluate(_FRAMES)
+            page.wait_for_timeout(300)
+            expect(child).to_be_hidden()
+            assert child_path not in page.evaluate("window.taskDetailReads")
+            pick_on_map(page, CHILD)  # revealed: a helper is read under its root's map once the reader picks it there
             assert _handover_lines(page, child) == LINES
             assert page.evaluate("window.taskDetailReads").count(child_path) == 1
             _open_details(parent)

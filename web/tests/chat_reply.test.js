@@ -8,6 +8,7 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import vm from 'node:vm';
 import { createChatReplies } from '../modules/chat_reply.js';
+import { createHistoryReveal } from '../modules/chat_history_reveal.js';
 import { excerptBody } from '../modules/chat_reply_excerpt.js';
 import { createMessageActions, messageRow } from '../modules/message_actions.js';
 import { mountChatMarkdown } from '../modules/chat_markdown.js';
@@ -116,19 +117,41 @@ test('a drawn card, including a quoted portal, is a destination app needs no rea
     env.doc.body.append(feed, input);
     const card = env.el('div', { dataset: { rowAddress: 'task:c0ffee42' } });
     const portal = env.el('div', { dataset: { rowAddress: 'task:d3adb33f', portal: '1' } });
-    const drawn = new Map([[card.dataset.rowAddress, card], [portal.dataset.rowAddress, portal]]);
-    const pinned = [];
+    const inPortal = env.el('div', { dataset: { rowAddress: 'task:feedf00d' } });
+    const copy = env.el('div', { dataset: { rowAddress: 'task:5eed5eed', originProjected: '1' } });
+    portal.append(inPortal);
+    feed.append(card, portal, copy);
+    const pinned = [], revealed = [], reads = [];
+    // The room's real exact() opens, hydrates and surfaces what it finds (a member is picked on its map): a reveal's
+    // work, which a look asked before the room is shown never does. Each node here has its record, so only the look's
+    // own rules keep a portal's node and a projected copy out.
+    const records = new Map([card, portal, inPortal, copy].map((root) => [root.dataset.rowAddress.slice(5), { root }]));
+    const moved = { status: 'anchor', anchor: { state: 'moved', chat_id: 7 } };
+    const history = createHistoryReveal({ feed, records, present: () => true, reading: {},
+        pager: { around: async (address) => { reads.push(address); return moved; } },
+        expand: (record) => revealed.push(record), hydrate: (record) => revealed.push(record),
+        surface: (node) => { revealed.push(node); return node; }, pin: (address, node) => pinned.push([address, node]) });
     const replies = createChatReplies({ feed, input, reading: () => ({ cancel() {}, scroll() {}, remember() {}, stick: true }),
-        history: () => ({ exact: (address) => drawn.get(address) || null, pin: (address, node) => pinned.push([address, node]) }) });
+        history: () => history });
     t.after(() => replies.destroy());
     assert.equal(replies.draws('task:c0ffee42'), true);
     assert.equal(replies.draws('task:d3adb33f'), true, 'a quote of the Main portal returns to the portal');
+    assert.equal(replies.draws('task:feedf00d'), false, 'inside a portal, its work lives in another room');
+    assert.equal(replies.draws('task:5eed5eed'), false, 'a copy projected from another room');
     assert.equal(replies.draws('task:0badf00d'), false);
-    assert.deepEqual(pinned, [], 'draws() inspection never sets an explicit pin');
+    assert.deepEqual([pinned, revealed], [[], []], 'draws() only looks: it never reveals or sets an explicit pin');
     assert.deepEqual(await replies.reveal('task:c0ffee42', () => false), null);
     assert.deepEqual(pinned, [], 'a superseded reveal never sets an explicit pin');
     assert.deepEqual(await replies.reveal('task:c0ffee42'), { state: 'found', target: card });
     assert.deepEqual(pinned, [['task:c0ffee42', card]], 'only a successful mounted fastpath landing notifies history.pin');
+    // A press keeps the look's rule: what a portal holds and a copy are no landing here, so the read says where they
+    // live before anything opens, reads its Details or is picked, and the portal's own quote still lands on it.
+    revealed.splice(0);
+    assert.deepEqual(await replies.reveal('task:feedf00d'), { state: 'moved', chat_id: 7 });
+    assert.deepEqual(await replies.reveal('task:5eed5eed'), { state: 'moved', chat_id: 7 });
+    assert.deepEqual([reads, revealed, pinned.length], [['task:feedf00d', 'task:5eed5eed'], [], 1]);
+    assert.deepEqual(await replies.reveal('task:d3adb33f'), { state: 'found', target: portal });
+    assert.deepEqual(reads.length, 2, 'the portal is drawn here: no read');
 });
 
 test('a reveal that moves nothing hands a following reader the live edge back; a gesture, newer reveal or exit decides instead', async t => {

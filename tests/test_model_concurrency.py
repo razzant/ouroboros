@@ -810,6 +810,21 @@ def test_the_built_in_senders_count_takes_the_slot_only_when_it_is_sent(monkeypa
     assert not _records(isolated_queue, "slot") and not _records(isolated_queue, "ticket")
 
 
+def test_a_count_try_that_holds_no_slot_answers_none(monkeypatch, isolated_queue, no_controls):
+    """A try answers only a slot it holds: a limit saved as zero or less after its caller read none admits it without
+    one (``_Waiter.step``), and that try is ``None`` with no record left, never a waiter holding nothing."""
+    from ouroboros.utils import atomic_write_json
+
+    monkeypatch.delenv(KEY)
+    atomic_write_json(isolated_queue / "settings.json", {})
+    held = mc._attempt_measurement_slot("local-model", BUILTIN)  # no number chosen: the try holds the one slot
+    assert held is not None and held.acquired and len(_records(isolated_queue, "slot")) == 1
+    held.close()
+    monkeypatch.setattr(mc, "_cap", lambda use_local=False: 0)  # the owner's zero, saved between that read and the try
+    assert mc._attempt_measurement_slot("local-model", BUILTIN) is None
+    assert not _records(isolated_queue, "slot") and not _records(isolated_queue, "ticket")
+
+
 def test_a_count_waiting_for_the_built_in_servers_slot_ends_at_its_callers_deadline(monkeypatch, isolated_queue,
                                                                                     no_controls):
     from ouroboros.utils import atomic_write_json

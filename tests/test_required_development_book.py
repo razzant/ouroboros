@@ -1910,11 +1910,11 @@ def test_the_physical_cut_is_sized_without_the_book(tmp_path, monkeypatch):
     size = estimate_context_prompt_tokens(messages, [])
     seen = {}
 
-    def cut(seed, *, drive_root, task_id, measure, usable, density=1.0, readers=None, fine=None):
+    def cut(seed, *, measure, usable, **_how):
         seen.update(measured=measure(seed), raw=estimate_context_prompt_tokens(seed, []), usable=usable)
-        return seed, None
+        return seed, None, None
 
-    monkeypatch.setattr(context_renewal, "physical_window_cut", cut)
+    monkeypatch.setattr(context_renewal, "_prepare_window_cut", cut)
     import ouroboros.loop as loop_module
     monkeypatch.setattr(loop_module, "_emit_checkpoint_event", lambda *_a, **_kw: None)
     tools = SimpleNamespace(_ctx=SimpleNamespace(messages=messages))
@@ -2484,9 +2484,14 @@ def test_a_starts_answer_review_requirement_rides_its_contract_through_promotion
 
 
 def test_round_uses_the_two_complete_prices_at_a_one_token_book_wall(tmp_path, fixed_density, monkeypatch):
+    """The fit's two complete prices hold the book's own excess apart; the renewal then judges the request the send
+    carries, the clock line beside it: where only the book does not fit, the refusal is the book's and nothing is
+    renewed or cut; one token short without the book, that view renews."""
     from ouroboros.context_anchor import InputAnchor
+    from ouroboros.context_budget import REQUIRED_BOOK_UNFIT_KEY
     from ouroboros.llm_messages import STABLE_PREFIX_BLOCKS_KEY
     from ouroboros.section_floor import RequiredBookPlacement
+    from ouroboros.send_clock import pending_clock_row_tokens
 
     p = _plan(tmp_path, _core(tmp_path), "low", 1_000_000)
     lead = {"type": "text", "text": "rules"}
@@ -2520,19 +2525,21 @@ def test_round_uses_the_two_complete_prices_at_a_one_token_book_wall(tmp_path, f
         seen = []
         def observe(rows, **_kwargs):
             seen.append(True)
-            return rows, None
-        monkeypatch.setattr(context_renewal, "renewal_view", observe)
+            return rows, None, None
+        monkeypatch.setattr(context_renewal, "_prepare_renewal_view", observe)
         if anchor:
             monkeypatch.setattr(context_anchor, "main_input_anchor", lambda *_a: (anchor, None))
-        for capacity, calls in ((price(80001), 0), (price(80001) - 1, 1)):
+        wall = price(80001 + pending_clock_row_tokens(None))  # the book-less request with its clock line, at this price
+        for capacity, calls in ((wall, 0), (wall - 1, 1)):
             rows = copy.deepcopy(whole)
             ctx = _renewal_context(tmp_path, rows, _context_fit_mode="low", _context_measurement_density=1.2,
                 _context_measurement_basis=m.measurement_basis, _context_anchor_input_tokens=m.anchor_input_tokens,
                 _context_required_book_tokens=m.required_book_tokens, _context_capacity_total_tokens=capacity)
             # Keep the physical cut inert: this test observes the renewal decision, not archival I/O.
-            monkeypatch.setattr(context_renewal, "physical_window_cut", lambda seed, **_kw: (seed, None))
+            monkeypatch.setattr(context_renewal, "_prepare_window_cut", lambda seed, **_kw: (seed, None, None))
             assert not context_renewal.renew_after_refusal(ctx, SimpleNamespace(_ctx=SimpleNamespace(context_fit_plan=p, messages=rows)))
             assert len(seen) == calls
+            assert ctx.accumulated_usage.get(REQUIRED_BOOK_UNFIT_KEY) is (None if calls else True)
 
 
 def test_reprojection_is_the_exact_prepared_estimate_at_the_one_token_boundary(tmp_path, fixed_density):
@@ -2568,14 +2575,16 @@ def test_reprojection_is_the_exact_prepared_estimate_at_the_one_token_boundary(t
     assert at_integer.measure_prepared(100) == 110 < math.ceil(100 * at_integer.density)
 
 
-@pytest.mark.parametrize("capacity,cuts", [(105_000, 0), (104_999, 1)],
+@pytest.mark.parametrize("below,cuts", [(0, 0), (1, 1)],
                          ids=["anchor_carries_the_seed", "one_token_below_the_anchored_seed"])
 def test_a_renewal_without_a_book_prices_the_seed_at_the_requests_own_anchor(
-        tmp_path, fixed_density, monkeypatch, capacity, cuts):
-    """Renewal uses the recorded round basis even when there is no handbook to remove."""
+        tmp_path, fixed_density, monkeypatch, below, cuts):
+    """Renewal uses the recorded round basis even when there is no handbook to remove; the request it prices is the
+    seed with the clock line its send carries."""
     from ouroboros import context_anchor, context_renewal
     from ouroboros.context_anchor import InputAnchor
     from ouroboros.llm_messages import STABLE_PREFIX_BLOCKS_KEY
+    from ouroboros.send_clock import pending_clock_row_tokens
 
     p = _plan(tmp_path, _core(tmp_path), "low", 1_000_000)
     words = {"role": "user", "content": "exact "}
@@ -2589,18 +2598,20 @@ def test_a_renewal_without_a_book_prices_the_seed_at_the_requests_own_anchor(
                          anchor=anchor).measurement
     assert m.measurement_basis == "fresh_route_usage" and m.required_book_tokens == 0
     assert m.anchor_input_tokens == 100_000 and m.estimated_input_tokens == anchor.measure(110_000) == 105_000
+    capacity = anchor.measure(110_000 + pending_clock_row_tokens(None)) - below
     seen = []
 
     def observe(rows, **_kwargs):
         seen.append("renewed")
-        return rows, None  # observe the cut decision without archival I/O
+        return rows, None, None  # observe the cut decision without archival I/O
 
-    def cut(seed, **_kwargs):
-        seen.append("cut")
-        return seed, None
+    def cut(seed, *, admission, judge, **_kwargs):  # a cut is sought only where the view's own verdict refuses it
+        if (judge or admission)(seed).fits is False:
+            seen.append("cut")
+        return seed, None, None
 
-    monkeypatch.setattr(context_renewal, "renewal_view", observe)
-    monkeypatch.setattr(context_renewal, "physical_window_cut", cut)
+    monkeypatch.setattr(context_renewal, "_prepare_renewal_view", observe)
+    monkeypatch.setattr(context_renewal, "_prepare_window_cut", cut)
     monkeypatch.setattr(context_anchor, "main_input_anchor", lambda *_a: (anchor, None))
     ctx = _renewal_context(tmp_path, rows, _context_fit_mode="low",
                            _context_measurement_density=m.measurement_density,
