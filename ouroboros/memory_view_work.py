@@ -2,6 +2,7 @@
 
 The sending task, not a relay's recipient, owns its speech. A work's last reply
 stays whole after its intermediate replies have yielded to its recorded gist.
+A reply's recorded attempt changes no telling: it only marks what that telling proves.
 A relay that quotes my human's words belongs to no work: no gist stands for them.
 """
 from __future__ import annotations
@@ -64,7 +65,11 @@ def speech_facts(row, author):
         task = ""
     source = program_source(row)
     words = agent_note_text(row) if source == "agent_note" and "text" in row else str(row.get("text") or "")
+    # The attempt of that task that wrote these words, as the row read by address recorded it (row metadata never
+    # carries it: without the words, no author); a relay's row is its receiver's and has none.
+    said = row.get("reply_attempt") if task and row.get("type") != "relay_entry" and "text" in row else None
     return {"task_id": str(task or ""), "via": author.get("via", ""),
+            **({"reply_attempt": said} if type(said) is int and said >= 0 else {}),
             "speaker": [str(transport.get(k) or "") for k in ("provider", "account_id")] + [dialogue_speaker(row)],
             "text": words, "reply_to": (row.get("reply_to") or {}).get("address", ""),
             "author": author.get("label", ""), "relay_summary": str(relay.get("summary") or ""),
@@ -126,20 +131,42 @@ def model_room(snapshot, level, *, floor_note="", opening_address="", observe=No
 
 
 def gists(by_room, format_address, *other_sources):
-    """A terminal's own gist, keyed by its work, across the rows this capture already read."""
-    found = {}
+    """A terminal's own gist, keyed by its work, across the rows this capture already read; and apart from them the
+    proofs ``bind`` marks ``established`` by: ``("told", work)``, the attempt whose finish its newest gist row records
+    (``finish_attempt``); ``("written", work, attempt)``, the position of that attempt's own terminal row whose
+    gist its finishing attempt staged (``wake_summary_own``), never a Main mirror's (a later copy proves nothing)."""
+    from ouroboros.memory_view import TERMINAL_SUMMARY_KINDS
+
+    found, proofs = {}, {}
     for room, entries in (pair for source in (by_room, *other_sources) for pair in source.items()):
         for address, meta, pos in entries:
-            task = str(meta.get("task_id") or "")
-            if task and meta.get("wake_summary") and pos >= found.get(task, {}).get("pos", -1):
+            task, attempt = str(meta.get("task_id") or ""), meta.get("finish_attempt")
+            if not (task and meta.get("wake_summary")):
+                continue
+            if (meta.get("wake_summary_own") is True and type(attempt) is int and meta.get("type") == "task_summary"
+                    and meta.get("summary_kind") in TERMINAL_SUMMARY_KINDS):
+                proofs["written", task, attempt] = min(pos, proofs.get(("written", task, attempt), pos))
+            if pos >= found.get(task, {}).get("pos", -1):
                 found[task] = {"summary": str(meta["wake_summary"]), "ts": meta.get("ts") or "",
                                "room_id": room, "address": format_address(address), "pos": pos}
-    return found
+                proofs["told", task] = attempt
+    return found, proofs
 
 
-def bind(room, groups, summaries):
-    """Copy the capture's author facts onto its projections, never onto cached store metadata."""
-    rooms = ([room] if room else []) + [r for g in groups for r in g["rooms"]]
+def _established(word, proofs):
+    """Whether the gist a reply of mine took provably tells it: the reply's words recorded attempt ``k``, its work's
+    newest gist is the finish of ``k``, and that finish's own terminal row, read here, proves the gist ``k``'s own
+    and was written after the reply. Anything unproven is simply not established (never a negative fact)."""
+    task, said = word.get("task_id"), word.get("reply_attempt")
+    return (type(said) is int and not word.get("relay_summary") and proofs.get(("told", task)) == said
+            and proofs.get(("written", task, said), -1) > word["pos"])
+
+
+def bind(room, groups, summaries, proofs=None):
+    """Copy the capture's author facts onto its projections, never onto cached store metadata. Every reply takes its
+    work's newest gist, a relay its own line; a word's copy also says whether that gist is ``established`` for it
+    (``proofs``: ``gists``; without them nothing is)."""
+    proofs, rooms = proofs or {}, ([room] if room else []) + [r for g in groups for r in g["rooms"]]
     for item in rooms:
         for word in item.get("lane1", item.get("words", ())):
             if word.get("kind") != "ouroboros":
@@ -155,7 +182,7 @@ def bind(room, groups, summaries):
             else:
                 word["work_id"] = word.get("task_id", "")
             if gist:
-                word["gist"] = dict(gist)
+                word["gist"] = {**gist, "established": True} if _established(word, proofs) else dict(gist)
         for task in item.get("lane2", item.get("tasks", ())):
             if gist := summaries.get(task.get("task")):
                 task["gist"] = dict(gist)

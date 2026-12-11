@@ -335,8 +335,11 @@ def offer_refused_answer(ctx: Any, request: dict, text: str | None, error: str, 
         return ""
     from ouroboros.mermaid_repair import authoring_route
     sha256 = hashlib.sha256(text.encode("utf-8")).hexdigest()
-    # ``author``: the send that wrote it, alone able to repair it once chosen (``mermaid_repair.authoring_route``)
-    ctx._completion_offered = {"answer_sha256": sha256, "answer": text, "refusal": code, "author": authoring_route(ctx)}
+    # ``author``: the send that wrote it, alone able to repair it once chosen (``mermaid_repair.authoring_route``);
+    # ``attempt``: the attempt whose call wrote these bytes, when known (``delivery_facts.note_author``)
+    ctx._completion_offered = {"answer_sha256": sha256, "answer": text, "refusal": code, "author": authoring_route(ctx),
+                               **({"attempt": staged} if (staged := written_by(ctx, request, "answer")) is not None
+                                  else {})}
     return ("; the whole answer this call offered is kept unselected as answer_sha256=" + sha256
             + ": after reading the new input, select it by that hash with the fresh owner-source selector, "
               "or supply complete bytes")
@@ -480,16 +483,27 @@ def ends_before_revision(tool_ctx: Any, candidate: Any, reason_code: str, deadli
         reason_code in {"deadline_local", "finalization_grace"} or owner_deadline_exhausted(deadline_ts=deadline_ts))
 
 
-def fixed_arguments(ctx: Any) -> list[str]:
-    """The selection arguments the ceiling fixes on this schedule's door: a fixed report is never the author's act.
-    Any other frozen binding (the older call's ``outcome``) is applied at dispatch like a Presence call's."""
+def fixed_arguments(ctx: Any, tool: str = SCHEDULE_DOOR, names: Any = _SELECTION_ARGUMENTS) -> list[str]:
+    """The ``names`` among ``tool``'s arguments the frozen ceiling fixes (by default the selection arguments of this
+    schedule's door): a fixed value is never the author's act, so the door refuses it and no writer is named for it
+    (``written_by``, ``owner_delivery.own_words``). Any other frozen binding (the older call's ``outcome``) is
+    applied at dispatch like a Presence call's."""
     from ouroboros.contracts.task_contract import canonical_tool_name
     from ouroboros.presence_authority import presence_ceiling_from_context
 
     ceiling = presence_ceiling_from_context(ctx)
     return sorted({str(binding.argument_path[0]) for grant in (ceiling.tool_grants if ceiling else ())
-                   if canonical_tool_name(grant.name) == SCHEDULE_DOOR for binding in grant.bindings
-                   if binding.argument_path and binding.argument_path[0] in _SELECTION_ARGUMENTS})
+                   if canonical_tool_name(grant.name) == tool for binding in grant.bindings
+                   if binding.argument_path and binding.argument_path[0] in names})
+
+
+def written_by(ctx: Any, request: Any, argument: str) -> int | None:
+    """The attempt that staged ``request`` (``_staged_by``) as the writer of its ``argument`` (``answer``, ``summary``),
+    unless the frozen ceiling fixed that argument of the staging tool: the host's words name no writer."""
+    staged = request.get("_staged_by") if isinstance(request, dict) else None
+    if type(staged) is not int or fixed_arguments(ctx, str(request.get("source") or "finish_task"), {argument}):
+        return None
+    return staged
 
 
 def fixed_refusal(ctx: Any) -> Any:

@@ -182,6 +182,29 @@ def test_lane_tasks_get_the_full_endpoint_and_pooled_tasks_the_telemetry_stamp()
     assert "cancelable" not in frame and fired == [1]
 
 
+def test_either_endpoint_carries_a_chat_row_frame_as_its_producer_stamped_it():
+    """A task's endpoint is a carrier, made per attempt: it names no author on any chat-row frame (the attempt that
+    wrote the words is stamped where they were composed, ``owner_delivery.stamp_lineage``), adds no ``task_attempt``
+    (the delivery receipts' key), and a frame its producer stamped keeps that attempt, in either lane."""
+    from supervisor.log_addressing import task_event_queue
+
+    inner = stdqueue.Queue()
+
+    def sent(endpoint, **frame):
+        endpoint.put(frame)
+        return inner.get_nowait()
+
+    pooled = task_event_queue(inner, {"id": "t2", "chat_id": 7, "_attempt": 2, "_execution_owner": {
+        "kind": "pooled", "lane": LANE_PROJECT, "task_id": "t2", "task_attempt": 2}})
+    direct = task_event_queue(inner, {"id": "t1", "chat_id": 7, "_is_direct_chat": True, "_execution_owner": {
+        "kind": "direct", "lane": LANE_CONVERSATION, "executor": EXECUTOR_WORKER, "task_id": "t1", "task_attempt": 0}})
+    for endpoint, task in ((pooled, "t2"), (direct, "t1")):
+        for kind in ("send_message", "send_photo", "send_video", "send_document", "send_links", "send_card", "send_quiz"):
+            frame = sent(endpoint, type=kind, task_id=task)
+            assert "reply_attempt" not in frame and "task_attempt" not in frame, (task, kind)
+        assert sent(endpoint, type="send_message", task_id=task, reply_attempt=1)["reply_attempt"] == 1
+
+
 def test_carrier_phase_frames_land_on_the_row_and_titles_broadcast(pool):
     ctx = SimpleNamespace(RUNNING=workers.RUNNING, bridge=SimpleNamespace(broadcast=lambda m: broadcasts.append(m)))
     broadcasts = []

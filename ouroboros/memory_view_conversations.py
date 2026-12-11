@@ -78,14 +78,14 @@ def conversation_of(room: str, entries: List[Entry], notes: List[Dict[str, Any]]
 def _task_line(root_id: str, group: List[Tuple[Entry, Dict[str, Any]]], summaries: Mapping[str, Any]) -> Dict[str, Any]:
     """One line for a task's lane-2 rows in another conversation: the host's word for its ending from its stored
     facts, the root's closing sentence and its reader; children by count, never their words."""
-    from ouroboros.memory_view import _HOST_FACTS, _KINDLESS, _TERMINAL, _minute
+    from ouroboros.memory_view import _HOST_FACTS, _KINDLESS, TERMINAL_SUMMARY_KINDS, _minute
     from ouroboros.memory_view_work import first_sentence
 
     def chosen(kinds: frozenset, kind: str = "task_summary") -> Optional[Entry]:  # ``memory_view._task_line``'s order
         return next((entry for entry, _cls in reversed(group) if entry[1].get("type") == kind
                      and entry[1].get("summary_kind") in kinds and str(entry[1].get("task_id") or "") == root_id), None)
 
-    terminal = chosen(_TERMINAL) or chosen(_KINDLESS, "project_completion_summary") or chosen(_HOST_FACTS)
+    terminal = chosen(TERMINAL_SUMMARY_KINDS) or chosen(_KINDLESS, "project_completion_summary") or chosen(_HOST_FACTS)
     # The card's stored word ("Stopped", "Done"), as this task's own room reads it; a row without one keeps its status.
     status = (str(terminal[1].get("outcome") or terminal[1].get("status") or "status not recorded") if terminal is not None
               else "running or unreported")
@@ -115,7 +115,7 @@ def capture(store: Any, root: Any, spec: Any, label: Callable[..., str], by_room
     from ouroboros.memory_sealing import linked_rows
     from ouroboros.memory_view_work import gists
 
-    summaries = gists(by_room, chat_chain.format_address, quiet, sealed) if summaries is None else summaries
+    summaries = gists(by_room, chat_chain.format_address, quiet, sealed)[0] if summaries is None else summaries
     membership = memory_inventory.membership_facts(root)
     running = running_by_room(root, by_room, notes, membership.bindings, projects or [])
     rooms = sorted(set(by_room) | set(notes) | {room for room, kinds in gaps.items() if kinds}

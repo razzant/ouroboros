@@ -92,14 +92,20 @@ def _send_photo(ctx: ToolContext, file_path: str = "", image_base64: str = "",
     if not actual_b64 or len(actual_b64) < 100:
         return _publish_tool_result(ctx, ToolResult(status="error", code="LEGACY_TOOL_ERROR", text="⚠️ Image data is empty or too short."))
 
-    from ouroboros.tools.owner_delivery import deliver_owner_event, publish_delivery_receipt, shown_material
-    event = {
+    from ouroboros.tools.owner_delivery import (
+        deliver_owner_event,
+        own_words,
+        publish_delivery_receipt,
+        shown_material,
+        stamp_lineage,
+    )
+    event = stamp_lineage(ctx, {
         "type": "send_photo",
         "chat_id": _photo_chat_id,
         "image_base64": actual_b64,
         "mime": mime,
         "caption": caption or "",
-    }
+    }, said=own_words(ctx, "send_photo", "caption", caption))  # its own caption names its author; a label none
     shown = [shown_material(name, b64=actual_b64)]
     return publish_delivery_receipt(ctx, event, deliver_owner_event(ctx, event), "photo", shown)
 
@@ -142,14 +148,20 @@ def _send_video(ctx: ToolContext, file_path: str = "", caption: str = "") -> str
     except Exception as e:
         return _publish_tool_result(ctx, ToolResult(status="error", code="LEGACY_TOOL_ERROR", text=f"⚠️ Failed to read video file: {e}"))
 
-    from ouroboros.tools.owner_delivery import deliver_owner_event, publish_delivery_receipt, shown_material
-    event = {
+    from ouroboros.tools.owner_delivery import (
+        deliver_owner_event,
+        own_words,
+        publish_delivery_receipt,
+        shown_material,
+        stamp_lineage,
+    )
+    event = stamp_lineage(ctx, {
         "type": "send_video",
         "chat_id": chat_id,
         "video_base64": actual_b64,
         "mime": mime,
         "caption": caption or "",
-    }
+    }, said=own_words(ctx, "send_video", "caption", caption))  # its own caption names its author; a label none
     return publish_delivery_receipt(ctx, event, deliver_owner_event(ctx, event), "video", [shown_material(fp.name, raw)])
 
 
@@ -223,10 +235,16 @@ def _send_file(ctx: ToolContext, file_path: str = "", caption: str = "") -> str:
     except ValueError as exc:
         return _publish_tool_result(ctx, ToolResult(status="error", code="LEGACY_TOOL_ERROR", text=f"⚠️ Failed to capture file: {exc}"))
 
-    from ouroboros.tools.owner_delivery import deliver_owner_event, publish_delivery_receipt, shown_material
+    from ouroboros.tools.owner_delivery import (
+        deliver_owner_event,
+        own_words,
+        publish_delivery_receipt,
+        shown_material,
+        stamp_lineage,
+    )
     shown = [{"name": fp.name, "sha256": file_ref["sha256"], "size": file_ref["size"]} if file_ref
              else shown_material(fp.name, b64=actual_b64)]  # captured bytes, else the inline copy the frame carries
-    event = {
+    event = stamp_lineage(ctx, {
         "type": "send_document",
         "chat_id": chat_id,
         "file_base64": actual_b64,
@@ -236,7 +254,7 @@ def _send_file(ctx: ToolContext, file_path: str = "", caption: str = "") -> str:
         "download_url": download_url,
         "download_url_compat": compat_url,
         "file_ref": file_ref,
-    }
+    }, said=own_words(ctx, "send_file", "caption", caption))  # its own caption names its author; a label none
     return publish_delivery_receipt(ctx, event, deliver_owner_event(ctx, event), f"file '{path_for_prose(fp.name)}'", shown)
 
 
@@ -486,13 +504,13 @@ def _send_links(
 
         return _publish_tool_result(ctx, LegacyTextResultAdapter.from_text(
             "send_links", f"⚠️ {exc.code}: {exc} No links were sent."))
-    from ouroboros.tools.owner_delivery import deliver_owner_event, publish_delivery_receipt
-    event = {
+    from ouroboros.tools.owner_delivery import deliver_owner_event, own_words, publish_delivery_receipt, stamp_lineage
+    event = stamp_lineage(ctx, {
         "type": "send_links",
         "chat_id": chat_id,
         "title": str(title or "")[:240],
         "actions": actions,
-    }
+    }, said=own_words(ctx, "send_links", "title", title))  # its own whole title names its author; a cut none
     return publish_delivery_receipt(ctx, event, deliver_owner_event(ctx, event), "link buttons")
 
 
