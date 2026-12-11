@@ -3149,18 +3149,19 @@ plan offers Check again. Results put problems first and keep every item reachabl
 to its reason, removers and parts; a place nothing removes, such as model calls, names
 no remover. Not learned is said as such, never as done; unfinished work says it is in
 progress. Free disk space is
-secondary, with its own reading date: counted size never promises free space. An
+secondary, with its own reading date: a count never promises free space. An
 environment goes whole.
-`Folders of deleted projects` is one read-only fold under the groups: no key, share, headline or action. A folder lists
-under the place already holding its bytes, or as outside the total; a shared one
-is one row, a nested one part of its parent. Not counted yet, not measured yet,
-could not be read, not found and never had a folder stay five answers; a size never
-promises space. Measure walks folders outside the roots after the places; Stop keeps
-the places and folders it finished (before the places finish, the previous count),
-and the rest read not measured yet. Those folders are found first, with the
-remaining projects' folders once any is listed (to relate them), so a disk that
-does not answer can hold the start of a count; Stop requests cancellation through
-the existing count owner.
+`Folders of deleted projects`: a read-only fold under the groups, no key, share,
+headline or action. Folders sit under their place or outside the total; one row
+per shared folder, nested folders join their parent. Keep five answers: not counted
+yet, not measured yet, could not be read, not found, never had a folder.
+Measure looks at places separately, then counts places and outside folders. First
+looks appear under the bar, marked until counted: shared files in each, no sum,
+and cut-short rows say not finished. Stop keeps finished results; the rest are
+not measured yet. Before the places finish, keep the previous count and the list
+under its own start. If saving the list failed, say a restart loses it. Counts
+without disk blocks say file sizes in their block. A hung disk can delay the
+start or exit after Stop; the Stop request does not wait.
 
 ### A limit's card
 
