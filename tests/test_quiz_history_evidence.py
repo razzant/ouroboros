@@ -97,6 +97,70 @@ def _facts(runtime):
     return [row for row in chat_rows(runtime.root) if row.get("type") == "quiz_answer"]
 
 
+def test_quiz_quotes_keep_the_askers_options_but_not_the_origin_reply(runtime):
+    from ouroboros.chat_chain import format_address, row_address
+    from ouroboros.chat_references import card_reply_display, ingress_reply, reply_target
+    from ouroboros.project_dialogue import build_owner_message_ref
+    from ouroboros.task_results import write_task_result
+    from ouroboros.tools.chronicle import check_quotes
+    from tests._dialogue import chat_rows
+
+    origin_words = "Please investigate the rain gauge."
+    previous = message_bus.log_chat("out", 1, 0, "Check the rainfall sensor.", ts="2026-09-30T23:59:00Z")
+    selected = ingress_reply(runtime.root, {"reply_to": format_address(row_address(previous)),
+                                         "reply_excerpt": {"text": "rainfall sensor", "start_utf16": 10}})
+    opening = message_bus.log_chat("in", 1, 1, origin_words, client_message_id="rain-gauge-opening",
+                                   ts="2026-10-01T00:00:00Z", message_meta={"reply_to": selected})
+    ref = build_owner_message_ref(chat_id=1, client_message_id=opening["client_message_id"],
+                                  ts=opening["ts"], text=opening["text"])
+    write_task_result(runtime.root, runtime.task["id"], "running", chat_id=1, origin_message_ref=ref)
+    _ask(runtime, "rain-gauge")
+    [card] = [row for row in chat_rows(runtime.root) if row.get("type") == "quiz"]
+    address = format_address(row_address(card))
+    opening_address = format_address(row_address(opening))
+    assert opening["reply_to"]["excerpt"] == selected["excerpt"]
+    assert card["origin_reply"] is True and card["reply_to"]["address"] == opening_address
+    assert "excerpt" not in card["reply_to"]
+    assert not card_reply_display(runtime.root, card)
+    context = reply_target(runtime.root, ingress_reply(runtime.root, {"reply_to": address}), with_source=True)
+    assert context["author"] == f"Ouroboros (task {runtime.task['id']})" and context["source_available"] is True
+    assert context["text"] == "[question rain-gauge] Choose for rain-gauge? — options: (1) First (2) Second; recommended (2)"
+    assert "authored_source" not in context
+
+    def valid(text, speaker="ouroboros", at=address):
+        return check_quotes(runtime.root, [{"address": at, "speaker": speaker, "text": text}]) == (True, None)
+
+    assert valid(origin_words, speaker="human", at=opening_address)
+    assert not valid(origin_words) and not valid(opening_address) and not valid("[question rain-gauge]")
+    assert valid("Choose for rain-gauge?")
+    assert valid("First") and valid("Second")
+    assert not valid("First (2) Second") and not valid("First", speaker="human")
+    assert _answer(runtime, "rain-gauge", request_id="rain-gauge-choice", comment="Before noon.")[0] == 200
+    [answer] = _facts(runtime)
+    answer_address = format_address(row_address(answer))
+    assert valid("Before noon.", speaker="human", at=answer_address)
+    assert not valid("First", speaker="human", at=answer_address)
+
+
+def test_task_mark_quotes_the_last_outgoing_quiz_one_field_at_a_time(runtime):
+    from ouroboros.tools.chronicle import _memory_mark
+    from ouroboros.tools.registry import ToolContext
+
+    task_id = runtime.task["id"]
+    message_bus.log_chat("out", 1, 0, "Earlier setup.", task_id=task_id, ts="2026-10-01T00:00:00Z")
+    _ask(runtime, "rain-gauge")
+    ctx = ToolContext(repo_dir=runtime.root, drive_root=runtime.root, task_id=task_id, current_chat_id=1)
+
+    def mark(quote):
+        return json.loads(_memory_mark(ctx, text="Remember this decision", task_id=task_id, quote=quote))
+
+    for quote in ("Choose for rain-gauge?", "Second"):
+        result = mark(quote)
+        assert result["ok"], result
+    for quote in ("Earlier setup.", "First (2) Second", "[question rain-gauge]", "recommended (2)"):
+        assert mark(quote)["reason"] == "quote_mismatch"
+
+
 def _read(runtime, quiz_id):
     """The live asker reads its answer: only this saved read settles the owed delivery."""
     from ouroboros.owner_mailbox import acknowledge_transcript_entry

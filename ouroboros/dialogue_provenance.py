@@ -96,9 +96,8 @@ def agent_note_heading(author: Mapping[str, Any], *, ts: str = "", address: str 
 
 
 def agent_note_text(row: Mapping[str, Any]) -> str:
-    """Literal program data shared by history, Reply and model readers; ``row_author`` names the author.
-    Typed received notes and signed Project notices read ``agent_note_text`` or empty if invalid, never
-    their neutral receipt in ``text``. Only a valid pre-release declaration reads its body from ``text``."""
+    """Literal program data: typed notes use ``agent_note_text``. Early signed Project notices with no such
+    field keep their body after the exact receipt in ``text``; untyped declared notes use all of ``text``."""
     if project_notice_skill(row):
         return project_notice_words(row)
     if not declared_author(row):
@@ -1156,16 +1155,19 @@ def row_class(row: Mapping[str, Any], **lineage: Any) -> dict[str, Any]:
     return {"lane": 1 if spoken else 2, "author": author}
 
 
-def _question_text(row: Mapping[str, Any], quiz: Mapping[str, Any]) -> str:
-    """A quiz card as text: question, each option's ``label`` and the recommendation."""
+def _question_parts(row: Mapping[str, Any], quiz: Mapping[str, Any]) -> tuple[str, ...]:
     options = quiz.get("options") if isinstance(quiz.get("options"), list) else []
-    labels = [_text(option.get("label")) if isinstance(option, Mapping) else str(option) for option in options]
+    return (str(quiz.get("question") or row.get("text") or ""),
+            *(_text(option.get("label")) if isinstance(option, Mapping) else str(option) for option in options))
+
+
+def _question_text(row: Mapping[str, Any], quiz: Mapping[str, Any]) -> str:
+    question, *labels = _question_parts(row, quiz)
     recommended = quiz.get("recommended_index")
-    if type(recommended) is not int:
-        recommended = next((index for index, option in enumerate(options)
+    if type(recommended) is not int and labels:
+        recommended = next((index for index, option in enumerate(quiz["options"])
                             if isinstance(option, Mapping) and option.get("recommended") is True), None)
     listed = " ".join(f"({index}) {label}" for index, label in enumerate(labels, start=1))
-    question = quiz.get("question") or row.get("text") or ""
     return (f"[question {_text(quiz.get('quiz_id'))}] {question} — options: {listed}"
             + (f"; recommended ({recommended + 1})" if type(recommended) is int else ""))
 
@@ -1265,9 +1267,7 @@ def render_row_text(row: Mapping[str, Any], *, model_reply: bool = False, reacti
 
 
 def quote_parts(row: Mapping[str, Any], root: Any = None) -> tuple[str, ...]:
-    """Exact sources for ``chronicle_quotes`` and ``memory_mark``: accepted card fields, literal words of
-    a program, Reply, relay, inbound Place row or reaction, and otherwise the ordinary rendered text.
-    References, relayed words, connector facts and delivery details are not the containing author's words."""
+    """Quotable words at this address, excluding references, relayed speech, and host display metadata."""
     from ouroboros.answer_facts import carried_form_reading, living_card_input, word_spans
     if declared_author(row) or project_notice_skill(row):  # a program's literal body alone, even when it quotes another row
         return (agent_note_text(row),)
@@ -1279,14 +1279,14 @@ def quote_parts(row: Mapping[str, Any], root: Any = None) -> tuple[str, ...]:
         return word_spans(living["content"], living["reply_to"]) if living["source"] == "owner_mailbox" else ()
     if row.get("type") == "quiz_answer" or row.get("late_answer"):
         from ouroboros.owner_words import answered_card_source
-
         quiz, _ = answered_card_source(row, row.get("_owner_source_root") or root)
         quiz = _mapping(quiz)
         return () if quiz.get("secret_request") else (str(quiz.get("comment") or ""),)
+    if row.get("type") == "quiz" and isinstance(quiz := row.get("quiz"), dict):
+        return _question_parts(row, quiz)
     reply = _mapping(row.get("reply_to"))
     if row.get("source") == "skill:telegram":
         from ouroboros.chat_uploads import delivery_failures
-
         if delivery_failures(row.get("attachments")) or reply.get("attachment_failures"):
             return () if row.get("text_placeholder") else (str(row.get("text") or ""),)
     if (reply or relay_quotes(row)

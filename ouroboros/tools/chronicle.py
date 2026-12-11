@@ -1229,14 +1229,13 @@ def _source_texts(ctx: Any, root: Path, ref: Dict[str, Any]) -> List[str]:
     return texts
 
 
-def _task_final_text(root: Path, task_id: str) -> str:
-    """The task's last outgoing row in chat: its final words to people (``quote_words``). A wordless reaction
-    receipt is a gesture, no words, so the words before it stay final."""
-    final = ""
+def _task_final_quote_parts(root: Path, task_id: str) -> tuple[str, ...]:
+    """The last outgoing row's own words, with a quiz's fields kept separate. A wordless reaction does not replace them."""
+    final = ()
     for _address, row, _pos in chat_chain.iter_rows(root):
         if (str(row.get("task_id") or "") == task_id and str(row.get("direction") or "") in ("out", "outgoing")
                 and not wordless_reaction(row)):
-            final = quote_words(row, root)
+            final = quote_parts(row, root) if row.get("type") == "quiz" else (quote_words(row, root),)
     return final
 
 
@@ -1256,7 +1255,7 @@ def _mark_target(ctx: Any, root: Path, store: ChronicleStore, a: Dict[str, Any])
             return None, None, "quote_mismatch"
         return found["address"], None, ""
     if a["task_id"]:
-        if quote and quote not in _task_final_text(root, str(a["task_id"])):
+        if quote and not any(quote in part for part in _task_final_quote_parts(root, str(a["task_id"]))):
             return None, None, "quote_mismatch"
         return {"kind": "task", "task_id": str(a["task_id"])}, None, ""
     ref = a["source_ref"]
