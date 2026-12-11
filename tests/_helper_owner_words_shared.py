@@ -121,3 +121,19 @@ def root_context(tmp_path, settings, monkeypatch):
 def schedule(ctx, **extra):
     return _schedule_task(ctx, subagent_id="session-builder", objective="Inspect the assigned files",
                           expected_output="Findings", memory_mode="empty", **extra)
+
+
+def _supervisor(drive):
+    """A supervisor with a real scheduling event handler and an inert worker queue."""
+    from types import SimpleNamespace
+    from ouroboros.utils import append_jsonl
+
+    sent, pending = [], []
+    return SimpleNamespace(
+        DRIVE_ROOT=drive, PENDING=pending, RUNNING={}, WORKERS={0: SimpleNamespace(busy_task_id=None)}, sent=sent,
+        load_state=lambda: {"owner_chat_id": 7}, save_state=lambda _state: None,
+        enqueue_task=lambda task: pending.append(task) or task,
+        persist_queue_snapshot=lambda **_kw: None, sort_pending=lambda: None,
+        append_jsonl=append_jsonl, bridge=SimpleNamespace(push_log=lambda _row: None),
+        send_with_budget=lambda chat_id, text, **kw: sent.append((chat_id, text, kw)),
+    )

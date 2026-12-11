@@ -515,6 +515,15 @@ def _focus_start_note(metadata, private, owner_basis) -> str:
     return ""
 
 
+def _result_path_note(metadata: Any, tid: str) -> str:
+    """How the starting turn reaches the result: a live call reads it without parking (its turn is the speech)."""
+    from ouroboros.task_carrier import is_live_call
+
+    if is_live_call({"metadata": metadata if isinstance(metadata, dict) else {}}):
+        return f"Use get_task_result(task_id={tid!r}) to check its state or read its answer without pausing this call."
+    return "Use wait_task/get_task_result if its result is needed in this conversation."
+
+
 def _start_rooms(ctx: ToolContext, project_id: Any, display_name: str, source: Any, *,
                  private: bool) -> tuple[str, str, str]:
     """``(the event's project id, the room the work will live in, refusal)`` of a start, before any authority reads it."""
@@ -776,9 +785,7 @@ def _start_task(
         response = (
             f"OK: task {tid}{scope_note} accepted and durably scheduled ({mode}){repo_root_note}."
             f"{source_confirmation}{kind_note}{_files_note(ctx, evt, confirmation, files)} "
-            "The task now runs independently, and follow-up chat can steer it. "
-            "Use wait_task/get_task_result if its result "
-            "is needed in this conversation."
+            "The task now runs independently, and follow-up chat can steer it. " + _result_path_note(metadata, tid)
             + (" It is the owner's private work: nothing it does reaches this conversation by itself, "
                "and it is not this turn's deferred work." if private else "")
             + (f"\n{effort_note}" if effort_note else "")

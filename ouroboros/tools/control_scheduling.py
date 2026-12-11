@@ -593,13 +593,16 @@ def _request_origin(ctx: ToolContext) -> Dict[str, Any]:
 
 
 def _child_project(ctx: ToolContext, metadata: Dict[str, Any], current_task_id: str,
-                   status_drive_root: Path) -> tuple[str, str]:
-    """The room a child scheduled now belongs to, read before its drive and inputs are prepared.
+                   status_drive_root: Path) -> tuple[str, str, Any]:
+    """The room a child scheduled now belongs to, read before its supervisor's cognition, drive and inputs are
+    prepared, with the delegating work as judged in that one room (``cognitive_parent_context(room=…)``: a call's
+    supervisor takes this room's model, so a move mid-assignment never splits the two; admission refuses a move since).
 
     A move binds the moved root alone, and a running worker keeps the room it started in
     (``ctx.project_id``): the room the lineage's nearest binding names now wins, else that
     scope. An unreadable or damaged binding refuses this call before anything is prepared."""
     from ouroboros.project_admission import lineage_project
+    from ouroboros.supervisor_route import cognitive_parent_context
 
     lineage = [current_task_id, *(metadata.get(key) for key in (
         "original_task_id", "timeout_retry_from", "parent_task_id", "root_task_id"))]
@@ -610,8 +613,9 @@ def _child_project(ctx: ToolContext, metadata: Dict[str, Any], current_task_id: 
             ctx, "unavailable", "TOOL_ADMISSION_UNAVAILABLE",
             f"⚠️ TOOL_ADMISSION_UNAVAILABLE: this task's Project could not be read ({type(exc).__name__}: {exc}). "
             "The subagent was not scheduled; nothing was prepared for it.",
-            reason="project_routing_fence_lookup_failed")
-    return bound or str(getattr(ctx, "project_id", "") or "").strip(), ""
+            reason="project_routing_fence_lookup_failed"), ctx
+    room = bound or str(getattr(ctx, "project_id", "") or "").strip()
+    return room, "", cognitive_parent_context(ctx, room=room)
 
 
 def _prepare_child_drive(tid, status_drive_root, memory_mode, parent_project_id):
@@ -953,13 +957,19 @@ def _schedule_task(ctx: ToolContext, internal: Dict[str, Any] | None = None, /, 
     execution_left = _inherited_execution_allowance(ctx)
     if execution_left is not None and execution_left <= 0:
         return _publish_scheduling_refusal(ctx, "error", "TOOL_ERROR", _EXECUTION_SPENT, reason="task_lifetime_exhausted")
+    current_task_id = str(getattr(ctx, "task_id", "") or "")
+    budget_drive_root = str(metadata.get("budget_drive_root") or getattr(ctx, "budget_drive_root", "") or ctx.drive_root)
+    status_drive_root = Path(budget_drive_root)
+    parent_project_id, refusal, acting = _child_project(ctx, metadata, current_task_id, status_drive_root)
+    if refusal:
+        return refusal
     try:
         from ouroboros.supervisor_route import capture_cognitive_route, work_effort, work_tier
 
         _require_room_subagents()
         settings = runtime_subagent_settings(settings_reader=_ctl().load_settings)
         configured_subagent, legacy_selection = select_subagent_snapshot(
-            settings, work_tier=work_tier(ctx, settings),
+            settings, work_tier=work_tier(acting, settings),
             subagent_id=str(params.get("subagent_id") or ""), access=params.get("access"),
             legacy_model_lane=params.get("model_lane"),
             legacy_executor=params.get("executor"),
@@ -973,8 +983,8 @@ def _schedule_task(ctx: ToolContext, internal: Dict[str, Any] | None = None, /, 
         except ValueError as exc:
             return _computer_schedule_refusal(ctx, exc)
         parent_cognitive_route = capture_cognitive_route(
-            ctx, configured_subagent, settings, **({"supervisor": params["supervisor"]} if "supervisor" in params else {}))
-        if level := work_effort(ctx):  # an Auto leaf's start at dispatch, whichever supervisor cognition it gets
+            acting, configured_subagent, settings, **({"supervisor": params["supervisor"]} if "supervisor" in params else {}))
+        if level := work_effort(acting):  # an Auto leaf's start at dispatch, whichever supervisor cognition it gets
             configured_subagent = {**configured_subagent, "work_effort": level}
     except SubagentSelectionError as exc:
         return _publish_scheduling_refusal(ctx, "error", "TOOL_ARG_ERROR", f"⚠️ {exc.code}: {exc.detail}", reason=exc.code)
@@ -995,20 +1005,16 @@ def _schedule_task(ctx: ToolContext, internal: Dict[str, Any] | None = None, /, 
             current_depth=current_depth, new_depth=new_depth, max_depth=max_depth,
         )
 
-    current_task_id = str(getattr(ctx, "task_id", "") or "")
     parent_task_id = str(current_task_id or metadata.get("parent_task_id") or "").strip()
     root_task_id_seed = str(metadata.get("root_task_id") or current_task_id or "").strip()
     session_id = str(metadata.get("session_id") or "")
     # Absence stays absence: this stamps the child's address, and 0 is a real
     # destination now rather than a synonym for "unset".
     current_chat_id = _schedule_parent_chat(ctx)
-    budget_drive_root = str(metadata.get("budget_drive_root") or getattr(ctx, "budget_drive_root", "") or ctx.drive_root)
-    status_drive_root = Path(budget_drive_root)
     # Only the root authors this fact; a legacy child's local fallback is not it.
     root_cost_ceiling_usd = (getattr(getattr(ctx, "_cost_ceiling", None), "ceiling_usd", None)
                             if root_task_id_seed == current_task_id else metadata.get("root_cost_ceiling_usd"))
-    parent_project_id, refusal = _child_project(ctx, metadata, current_task_id, status_drive_root)
-    if refusal or (refusal := schedule_delegation_refusal(parent_contract, status_drive_root, parent_task_id)):
+    if refusal := schedule_delegation_refusal(parent_contract, status_drive_root, parent_task_id):
         return refusal
     workspace_root, workspace_mode, parent_workspace, folder_error = _child_workspace(ctx, metadata, params)
     if folder_error:

@@ -20,6 +20,7 @@ from ouroboros.contracts.realtime import RouteFacts
 from ouroboros.tool_policy import NANO_RESIDENT_SCHEMA_NAMES, NANO_SCHEMA_META_NAMES
 from tests import _memory_scale_fixture as scale
 from tests import _memory_view_synthetic as syn
+from tests._live_call_start import START_ROOM, adapter_start, assert_start_room
 from tests._live_world import host_world as host_world
 
 FACTS = RouteFacts(conversation_window_tokens=92_000, working_reserve_tokens=10_000, source="synthetic call window")
@@ -139,108 +140,13 @@ def test_the_fresh_fixture_starts_on_every_shipped_call_model_and_on_hard_85k_te
     assert not shown.memory_facts.get("host_sections_addressed"), "no host section addressed for the window"
 
 
-def _adapter_start(tmp_path, monkeypatch, host_world, skill, model_id, *, window=None, shape="fresh", published=None,
-                   published_tools=None):
-    """The ``shape`` drive's call start (``rich`` with its twelve MCP servers published through the real manager on
-    the drive the call preparation reads; their guides go into ``published``, each server's published tool names, with
-    their multiplicity, into ``published_tools``) through the adapter's own setup: the real ``ToolRegistry``, the call feature's
-    ``INITIAL_TOOLS``, ``call_tools`` and ``session_options``, the ordinary builder for the call's messages, then
-    ``realtime_setup.session_candidate`` with the adapter's registered session factory and a ``connect`` that fails the
-    test. ``window`` narrows the catalogue's window for the candidate only (the ordinary build keeps the declared one).
-    Returns ``(session_candidate's answer, connection attempts)``; the plugin is loaded as a package
-    (``extension_loader``)."""
-    import asyncio
-    import copy
-    import importlib.util
-    import sys
-    from dataclasses import replace
-
-    from ouroboros import capability_evidence as ce, config, context
-    from ouroboros.call_peers import LiveCallHub
-    from ouroboros.live_conversation import ConversationHost
-    from ouroboros.realtime_setup import session_candidate
-    from ouroboros.tool_policy import initial_tool_schemas
-    from ouroboros.tools.registry import ToolRegistry
-    from ouroboros.tools.tool_context import ToolContext
-    from skills.live_conversation.call_setup import INITIAL_TOOLS, call_tools, session_options
-
-    path = pathlib.Path(__file__).resolve().parents[1] / "skills" / skill / "plugin.py"
-    spec = importlib.util.spec_from_file_location(f"_adapter_start_{skill}", path,
-                                                  submodule_search_locations=[str(path.parent)])
-    module = importlib.util.module_from_spec(spec)
-    monkeypatch.setitem(sys.modules, spec.name, module)
-    spec.loader.exec_module(module)
-    model = module.CATALOG.model(model_id)
-    turn = copy.copy(host_world.host.turn)
-    turn.route, turn.catalog_model, turn.native_model = module.ROUTE, model, model_id
-    turn.model = module.ROUTE.model_prefix + model_id
-    turn.spec = replace(turn.spec, chat_id=1, model=model_id)
-    drive = scale.installed(tmp_path, shape)
-    # The data root is the drive before anything publishes: catalogues published on another root are dropped by the
-    # ordinary settings refresh of the call preparation (``mcp_client`` rebinds to the root it reads).
-    monkeypatch.setattr(config, "DATA_DIR", drive)
-    monkeypatch.setattr(ce, "canonical_evidence_root", lambda: drive)
-    if shape == "rich":
-        from ouroboros import mcp_client
-        monkeypatch.setenv("OUROBOROS_DATA_DIR", str(drive))
-        _registry, guides = scale.mcp_registry(drive, monkeypatch)
-        facts = mcp_client.get_manager().server_facts()
-        assert all(facts[server]["instructions"] == guide for server, guide in guides.items())
-        if published is not None:
-            published.update(guides)
-        if published_tools is not None:
-            from collections import Counter
-            for tool in mcp_client.get_manager().list_tools_for_registry():
-                published_tools.setdefault(tool["server_id"], Counter())[tool["raw_name"]] += 1
-    env, memory = scale.env_on(drive)
-    turn.feature = dict(turn.feature, initial_tools=INITIAL_TOOLS, call_tools=call_tools(drive))
-    task = dict(host_world.task, chat_id=1, model=turn.model,
-                origin_message_ref={"chat_id": 1, "client_message_id": "call:fixture-call:open"})
-    ctx = ToolContext(repo_dir=env.repo_dir, drive_root=drive, branch_dev="test", task_id=task["id"], current_chat_id=1,
-                      is_direct_chat=True, task_metadata=task["metadata"], task_contract={})
-    registry = ToolRegistry(env.repo_dir, drive)
-    registry.set_context(ctx)
-    monkeypatch.setattr(context, "get_context_mode", lambda: "nano")
-    monkeypatch.setattr(fit, "main_output_reserve_tokens", lambda **_kw: 16_384)
-    scope = f"{skill}-{shape}-start"
-    route = dict(provider=turn.route.accounting_provider, model=turn.model, base_url=turn.route.endpoint,
-                 use_local=False, model_role="main", options={})
-    evidence = SimpleNamespace(route_fp=scope, status="confirmed", stale=False,
-                               window_tokens=model.facts.conversation_window_tokens, source=model.facts.source,
-                               route_facts=asdict(model.facts))
-    selection = initial_tool_schemas(registry, context_mode="max", standing=False, schema_names=INITIAL_TOOLS)
-    rows, _cap = context.build_llm_messages(env, memory, task, ctx=ctx, tool_schemas=selection, tool_registry=registry,
-                                            nano_base=INITIAL_TOOLS,
-                                            route_resolver=lambda _task, allow_fetch: (route, evidence))
-    if window is not None:
-        turn.catalog_model = replace(model, facts=replace(model.facts, conversation_window_tokens=window,
-                                                          accepted_input_tokens=None))
-    host = ConversationHost(turn, ctx, rows, registry, task, "", LiveCallHub(turn.spec))
-    factories, attempts = [], []
-    api = SimpleNamespace(register_realtime_provider=lambda _provider, **kw: factories.append(kw["session"]),
-                          get_settings=lambda *_a, **_kw: pytest.fail("sizing read settings or an account"))
-    module.register(api)
-
-    def connect(*_a, **_kw):
-        attempts.append(1)
-        pytest.fail("sizing tried to connect")
-
-    def factory(*args, **kwargs):
-        return factories[0](*args, connect=connect, **kwargs)
-    try:
-        return session_candidate(host, factory, session_options(host), observation_fp=scope), attempts
-    finally:
-        asyncio.run(host.finish())
-        host.wire.close()
-
-
 @pytest.mark.parametrize("route", [pytest.param(route, id=f"{route[0]}:{route[1]}") for route in scale.call_routes()])
 def test_each_shipped_adapter_admits_the_fresh_start_at_its_own_session_candidate(tmp_path, monkeypatch, host_world,
                                                                                   route):
     """Every shipped call model's own session candidate (its instructions, the call's tools, its serializer) admits a
     new install's start within the catalogue's window, with no work-room deficit and no connection attempt."""
     skill, model_id, facts = route
-    (_session, _request, proof), attempts = _adapter_start(tmp_path, monkeypatch, host_world, skill, model_id)
+    (_session, _request, proof), attempts = adapter_start(tmp_path, monkeypatch, host_world, skill, model_id)
     measured = proof["fit"]["measurement"]
     assert measured["capacity_deficit_tokens"] == 0 and measured["capacity_total_tokens"] == facts.conversation_window_tokens
     assert measured["estimated_input_tokens"] + measured["response_reserve_tokens"] <= facts.conversation_window_tokens
@@ -255,7 +161,7 @@ def test_a_window_too_small_for_the_native_candidate_is_refused_before_any_conne
 
     skill, model_id, _facts = next(route for route in scale.call_routes() if route[0] == "grok_realtime")
     with pytest.raises(RealtimeSetupError) as raised:  # a connection attempt would fail the test instead
-        _adapter_start(tmp_path, monkeypatch, host_world, skill, model_id, window=40_000)
+        adapter_start(tmp_path, monkeypatch, host_world, skill, model_id, window=40_000)
     assert raised.value.code == "context_capacity"
 
 
@@ -286,23 +192,6 @@ def selected_tool_names(texts):
             server = line[len("- mcp_"):].split(" ", 1)[0]
             listed.setdefault(server, Counter()).update(line.partition("__<name>: ")[2].split(", "))
     return listed
-
-
-START_ROOM = "Start room is smaller than requested"
-
-
-def assert_start_room(proof, window):
-    """The start's work-room record: present, consistent with the window, the selected input and the reserve, and, when
-    less than the requested eighth is left, the recorded reason with the owner-facing detail. Its delivery (the in-model
-    row when it fits, the owner's progress line otherwise) is pinned in tests/test_live_start_room.py and
-    tests/test_live_conversation.py."""
-    measured, room = proof["fit"]["measurement"], proof["work_room"]
-    left = window - measured["estimated_input_tokens"] - measured["response_reserve_tokens"]
-    assert room["remaining_tokens"] == left and room["requested_tokens"] == -(-window // 8)
-    short = left < room["requested_tokens"]
-    assert (room["deficit_tokens"] > 0) is short
-    if short:
-        assert room.get("reason") == "start_room_shortfall" and START_ROOM in room.get("detail", "")
 
 
 def _room_proof(left, *, record=True, reason=True):
@@ -342,11 +231,11 @@ def test_each_shipped_adapter_admits_or_refuses_a_mature_start_at_its_own_sessio
     guides, published_tools = {}, {}
     if skill not in ADMITS:
         with pytest.raises(fit.MinimumViewUnfit) as raised:  # a connection attempt would fail the test instead
-            _adapter_start(tmp_path, monkeypatch, host_world, skill, model_id, shape=shape, published=guides)
+            adapter_start(tmp_path, monkeypatch, host_world, skill, model_id, shape=shape, published=guides)
         assert raised.value.window_tokens == facts.conversation_window_tokens and raised.value.deficit_tokens > 0
         assert len(guides) == (scale.MCP_SHAPE["servers"] if shape == "rich" else 0)
         return
-    (session, _request, proof), attempts = _adapter_start(tmp_path, monkeypatch, host_world, skill, model_id, shape=shape,
+    (session, _request, proof), attempts = adapter_start(tmp_path, monkeypatch, host_world, skill, model_id, shape=shape,
                                                           published=guides, published_tools=published_tools)
     measured = proof["fit"]["measurement"]
     assert not attempts and measured["capacity_deficit_tokens"] == 0
