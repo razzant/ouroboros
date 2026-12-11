@@ -508,7 +508,7 @@ def test_wave1_context_overflow_basis_fallback_attribution_and_overload_incident
         row = {"failure_code": "provider_transient", "provider_code": code, "status_code": 503,
                "attempt_end_known": True, "attempt_custody_state": "settled"}
         assert loop_transport.server_refusal_cause(row) == "server_is_overloaded"
-        assert pro.terminal_display_cause(row) == "server_is_overloaded"
+        assert pro.terminal_display_cause({"_last_llm_failure": row}, 1) == "server_is_overloaded"
         assert tf._provider_incident("server_is_overloaded")[0] == "provider_overloaded"
 
 
@@ -586,7 +586,8 @@ def test_wave1_safety_overload_deadline_and_fallback_cyber_policy_preserves_loca
         SimpleNamespace(drive_root=tmp_path, task_id="t2", task_metadata={"work_kind": "owner"}),
     )
     assert called_models == ["local-model", "claudexor::codex=gpt-6.2-sol"]
-    assert assessment.allowed is True and assessment.status == "UNAVAILABLE"
+    ok, _msg = assessment
+    assert ok is True and assessment.status == "UNAVAILABLE"
 
 
 def test_wave1_transport_wait_elapsed_and_vendor_paced_ending(tmp_path):
