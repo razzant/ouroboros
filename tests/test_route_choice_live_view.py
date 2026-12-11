@@ -60,6 +60,25 @@ def test_reused_worker_cannot_resurrect_a_cleared_or_disabled_key(monkeypatch):
     assert os.environ["OPENROUTER_API_KEY"] == "router-old"  # the mirror itself is untouched: it is simply never read
 
 
+def test_the_owners_manual_tariff_reaches_a_running_tasks_next_candidate_and_never_its_pinned_one():
+    """A tariff the owner clears or changes in Settings prices no next candidate of a task already running (the table
+    is a route key, never the task's entry snapshot); a candidate built before keeps the tariff it pinned."""
+    from ouroboros.manual_pricing import attempt_fields
+
+    target = {"provider": "openai-compatible", "usage_model": "openai-compatible/m", "base_url": "https://old.invalid/v1"}
+    rates = {"input": 2, "cache_read": 0.5, "cache_write": 3, "output": 10}
+    save_owner({**_document("old"), "OUROBOROS_MANUAL_PRICING": json.dumps({"openai-compatible::m": rates})})
+    task = subagent_runtime.apply_task_start_settings()
+    with config.task_settings_scope(task):
+        first = attempt_fields(target, {"model": "m"})
+        assert first["cost_evidence"]["manual_tariff"] == {"key": "openai-compatible::m", **rates}
+        save_owner({**_document("old"), "OUROBOROS_MANUAL_PRICING": json.dumps({"m": {**rates, "input": 4}})})
+        assert attempt_fields(target, {"model": "m"})["cost_evidence"]["manual_tariff"]["input"] == 4
+        save_owner({**_document("old"), "OUROBOROS_MANUAL_PRICING": ""})
+        assert attempt_fields(target, {"model": "m"}) == {}
+    assert first["cost_evidence"]["manual_tariff"]["input"] == 2  # the earlier candidate's own pin
+
+
 def test_an_added_key_replaced_disabled_or_removed_mid_task_is_read_at_the_next_call(monkeypatch):
     """The named half of r2_opus §(3): within one task a replaced row key serves the next call, and a row
     the owner turns off or removes refuses there; the built-in key never stands in for it."""

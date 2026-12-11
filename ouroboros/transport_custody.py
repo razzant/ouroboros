@@ -688,7 +688,9 @@ def sealed_provider_routing(payload: Mapping[str, Any]) -> Any:
     return extra["provider"] if isinstance(extra, dict) and "provider" in extra else payload.get("provider")
 
 
-_TEXT_CONTENT_TYPES = frozenset({"text", "input_text", "output_text"})
+# Parts billed as text tokens: plain text, a refusal, and Messages' own tool calls and thinking.
+_TEXT_CONTENT_TYPES = frozenset({"text", "input_text", "output_text", "refusal", "tool_use", "thinking",
+                                 "redacted_thinking"})
 _NESTED_TOOL_RESULT_TYPES = frozenset({"tool_result", "function_call_output"})
 _NONTEXT_CONTENT_KEYS = frozenset({"image_url", "image", "input_audio", "audio", "video_url", "video", "file", "source"})
 
@@ -736,7 +738,8 @@ def carries_nontext_output(payload: Mapping[str, Any]) -> bool:
 
 
 def carries_nontext_input(payload: Mapping[str, Any]) -> bool:
-    """Whether this candidate carries non-text media input blocks (image/audio/video/file)."""
+    """Whether this candidate carries non-text media input blocks (image/audio/video/file, an Ollama message's
+    ``images``)."""
     extra = payload.get("extra_body") if isinstance(payload.get("extra_body"), Mapping) else {}
     for carrier in (payload, extra):
         for seq in (carrier.get("messages"), carrier.get("input")):
@@ -745,7 +748,8 @@ def carries_nontext_input(payload: Mapping[str, Any]) -> bool:
             for item in seq:
                 if not isinstance(item, Mapping):
                     continue
-                if _has_nontext_content(item.get("content")) or _has_nontext_content(item.get("output")):
+                if (item.get("images") or _has_nontext_content(item.get("content"))
+                        or _has_nontext_content(item.get("output"))):
                     return True
                 item_type = str(item.get("type") or "").strip().lower()
                 if item_type and item_type not in ("message", "function_call", "function_call_output", "reasoning",
@@ -782,11 +786,15 @@ def carries_add_on_charge(payload: Mapping[str, Any]) -> bool:
 def attempt_pricing_fields(target: dict, payload: dict) -> dict:
     """Price the final carrier as sent. Only a genuine omission on public OpenRouter selects the whole pool; a tier
     pool admits what this payload's own routing admits (a recovery rung's ``only`` included), never a later setting;
-    an add-on charge or non-text modality leaves the price unknown."""
+    an add-on charge or non-text modality leaves the price unknown. The owner's tariff for a route no catalog prices is
+    pinned beside these facts (``manual_pricing.attempt_fields``), never changing them."""
+    from ouroboros.manual_pricing import attempt_fields
+
+    owned = attempt_fields(target, payload)
     if provider_reported_cost_only(target):
-        return {"provider_reported_cost_only": True}
+        return {"provider_reported_cost_only": True, **owned}
     if target.get("provider") != "openrouter":
-        return {}
+        return owned
     if carries_add_on_charge(payload) or carries_nontext_output(payload):
         return {"force_unknown_reservation": True, "unpriced_add_on": True}
     nontext = {"has_nontext_input": True} if carries_nontext_input(payload) else {}

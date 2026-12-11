@@ -5,9 +5,9 @@ choice, and that a role's binding is a reference, not a value frozen when the tu
 leaf answers both; it holds no model call and no checkpoint store of its own.
 
 Live view. ``ROUTE_SETTING_KEYS`` (the role model slots, the web search Source its Model belongs to,
-their local flags, accounts, windows, processing preferences, the OpenRouter routing preset and every
-provider credential key) are read from the settings document as it is NOW, never from the task's entry
-snapshot: a saved Main reaches work that follows Main on its next call, and a cleared or disabled key
+their local flags, accounts, windows, processing preferences, the OpenRouter routing preset, the owner's
+manual tariffs and every provider credential key) are read from the settings document as it is NOW, never from the
+task's entry snapshot: a saved Main reaches work that follows Main on its next call, and a cleared or disabled key
 stops every task's next send. The read has ``skill_settings()`` semantics (the full effective loader over
 ``skill_environ()``: an operator's own variable still stands in for a key the document leaves
 unset; this process tree's own mirrored values never do, so a key the owner cleared cannot come
@@ -90,6 +90,7 @@ ROUTE_SETTING_KEYS: frozenset = frozenset({
     *MODEL_ROLE_SETTINGS.values(), *(key for key in SETTINGS_DEFAULTS if key.startswith("USE_LOCAL_")),
     MODEL_ACCOUNTS_KEY, MODEL_CONTEXT_WINDOWS_KEY, MODEL_PROCESSING_PREFERENCES_KEY,
     "OUROBOROS_OR_PROVIDER", "OUROBOROS_WEBSEARCH_BACKEND", "OUROBOROS_ENGINE_CONNECTIONS", *ROUTE_CREDENTIAL_SETTING_KEYS,
+    "OUROBOROS_MANUAL_PRICING",  # the owner's tariff a call pins as it is built: a cleared table prices no next send
     # Where a new agent session runs: read as the document is now, so a choice reaches the next start (remote_placement).
     "OUROBOROS_SUBAGENT_COMPUTERS", "OUROBOROS_NEW_SESSIONS_COMPUTER", "OUROBOROS_ENGINE_TRUST",
     "OUROBOROS_MAIN_CHAT_MODEL", "OUROBOROS_ENGINE_SCOPES",  # remote recipients and consent for the next send

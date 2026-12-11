@@ -830,6 +830,7 @@ class StateResponse(WorkStateFields, ComputersFields):
     main_route: ChatModelRoute  # Main the role's route now: what follows Main runs on it
     processing_tiers: ProcessingTiers  # Main the role's own tier and the default one (Settings values)
     main_chat: MainChatChoice  # the Main chat's own model and tier for new work there; POST /api/owner/chat-model, /chat-processing
+    media_recipients: Dict[str, str]  # "<model>|<0|1>" -> opaque recipient word; Send returns it (ChatInbound.attachment_recipient)
     safety_mode: str
     skills_repo_configured: bool
     github_token_configured: bool

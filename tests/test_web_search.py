@@ -1579,6 +1579,28 @@ def test_a_search_event_carries_the_ledgers_own_estimate_as_an_estimate(paid_leg
     _one_fact(event, row, persisted, expected, False, estimated=estimate is not None)
 
 
+@pytest.mark.parametrize("source,usage,envelope,cost,pin", [
+    pytest.param("anthropic", _NATIVE_CACHE, {}, None, "add_on", id="anthropic-native-search-unknown"),
+    pytest.param("openai", _RESPONSES_USAGE, {}, None, "add_on", id="responses-search-unknown"),
+    pytest.param("openrouter", _CHAT_USAGE, {}, None, None, id="public-openrouter-no-pin"),
+    pytest.param("anthropic", _NATIVE_CACHE, {"total_cost_usd": 0.031}, 0.031, "add_on", id="anthropic-reported"),
+])
+def test_an_owner_tariff_never_prices_a_paid_search_leg(paid_leg, monkeypatch, source, usage, envelope, cost, pin):
+    """The owner's flat ``OUROBOROS_MANUAL_PRICING`` tariff names each paid leg's own model, yet a provider-run
+    search tool bills beyond tokens: the native and Responses legs pin it marked unpriced, public OpenRouter pins
+    nothing, so a leg without a bill stays unknown (never an estimate from the table) and a reported $0.031 wins."""
+    from ouroboros import config
+
+    rates = {"input": 2, "cache_read": 0.5, "cache_write": 3, "output": 10}
+    table = json.dumps({"anthropic::claude-sonnet-5-5": rates, "openai::gpt-5.5": rates, "openai/gpt-5.5": rates})
+    read = config.runtime_setting
+    monkeypatch.setattr(config, "runtime_setting",
+                        lambda key, *a, **k: table if key == "OUROBOROS_MANUAL_PRICING" else read(key, *a, **k))
+    _result, event, row, persisted = paid_leg(source, usage, envelope)
+    _one_fact(event, row, persisted, cost, cost is not None)
+    assert (row.get("manual_tariff") or {}).get("unpriced") == pin and ("manual_tariff" in row) is (pin is not None)
+
+
 _LABELLED = {"cost_invalid": True}  # a reply's own claim about its bill: no host fact
 
 
