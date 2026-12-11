@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Run a verification command with disposable filesystem and configuration roots.
 
-Use `python -I -S scripts/safe_test.py --temp-parent /tmp -- <venv-python> -m pytest ...`.
+Use `python -I -S scripts/safe_test.py [--temp-parent DIR] -- <venv-python> -m pytest ...`;
+the root goes under DIR as given, else where docs/PERSISTENCE.md "Outside the data root" says.
 This stdlib launcher audits its environment helper before loading it, then prints
 the boundary before starting the command. It installs nothing and is not a sandbox.
 
@@ -108,29 +109,36 @@ def main() -> int:
             raise RuntimeError("test environment helper must import only its audited stdlib leaves")
     environment = runpy.run_path(str(helper))
     boundary = environment["isolated_environment"]
-    parent = Path(args.temp_parent or environment["default_temp_parent"]()).resolve()
-    if parent == repo or repo in parent.parents:
-        # A disposable root nested in the checkout is not disposable: `git`
-        # started in it walks up into THIS working tree, and a run that
-        # snapshots or resets its own temp path then operates on the
-        # operator's source. Refuse instead of accepting a false boundary.
-        parser.error("--temp-parent must be outside the repository working tree")
-    ancestor = environment["git_ancestor"](parent)
-    if ancestor is not None:
-        # The same hazard one level up: any enclosing checkout, not only this one.
-        parser.error(f"--temp-parent must not be inside a Git working tree ({ancestor})")
+    refusal = environment["disposable_parent_problem"]
+
     # Importing ouroboros runs its pending-adoption hook. Verification must not
-    # accidentally switch the source checkout before loading stage two.
+    # switch the checkout or create a temporary root for a run that cannot start.
     git_dir = repo / ".git"
     if git_dir.is_file():
         target = git_dir.read_text(encoding="utf-8").removeprefix("gitdir:").strip()
         git_dir = (repo / target).resolve()
     if (git_dir / "ouroboros-body-adoption").exists():
         parser.error("source checkout has a pending body adoption; finish it before verification")
+
+    def made_under(parent: Path) -> Path:
+        return Path(tempfile.mkdtemp(prefix="ob-", suffix=".noindex", dir=parent)).resolve()
+
+    if args.temp_parent:
+        parent = args.temp_parent.resolve()
+        if problem := refusal(parent, repo):
+            parser.error(f"--temp-parent {problem}")
+        root = made_under(parent)
+    else:
+        try:
+            root = Path(environment["bulky_temp_dir"]("ob-", ".noindex", repo=repo))
+        except OSError as exc:
+            parser.error(str(exc))
     # Short on purpose: server sockets live several levels below this root and
     # macOS caps an AF_UNIX path at 104 bytes. Born `.noindex`: Spotlight never
     # registers the fixtures below it (fake `Ouroboros.app` bundles among them).
-    root = Path(tempfile.mkdtemp(prefix="ob-", suffix=".noindex", dir=parent)).resolve()
+    # Unselected: /tmp, or on Linux a disk /var/tmp when /tmp is in memory and /var/tmp qualifies and is outside
+    # every Git working tree; either parent refused, the other one is used, both, none. A chosen parent is used
+    # as given. test_environment.bulky_temp_dir retries one failed allocation in the former when both are allowed.
     # The boundary replaces OUROBOROS_DATA_DIR with scratch state. Carry only the
     # caller's data-root fact to stage two so the existing private-copy record can
     # select task-owned evidence and find the caller's prepared pinned Node; no task

@@ -85,8 +85,9 @@ def test_temp_parent_is_short_on_macos_and_linux_and_the_platform_default_elsewh
     monkeypatch.setattr(test_environment.sys, "platform", platform)
     monkeypatch.setattr(test_environment.tempfile, "gettempdir", lambda: str(tmp_path))
     assert test_environment.default_temp_parent() == (tmp_path if platform == "win32" else Path("/tmp"))
-    # Session scratch alone moves out of the OS cleaners' /tmp (O3, owner Q1=A narrowed by A-1):
-    # the preflight, commit-admission and safe_test parent above is unchanged.
+    # Session scratch alone moves out of the OS cleaners' /tmp (O3, owner Q1=A narrowed by A-1). /tmp stays the
+    # parent of commit-admission roots and the slot ledger, and the fallback of a new top-level gate and a no-flag
+    # safe_test root, which start from bulky_temp_parent() (#5072).
     assert test_environment.session_scratch_parent() == (tmp_path if platform == "win32" else Path("/var/tmp"))
 
 
@@ -209,10 +210,10 @@ def test_real_manager():
     assert Path(json.loads(node_report.read_text(encoding="utf-8"))["node"]).resolve() == Path(selected).resolve()
     facts = json.loads(manager_report.read_text(encoding="utf-8"))
     # A gate under a run's owner (safe_test, whatever its --temp-parent) lives beneath that owner; a top-level one in
-    # the short default parent (``test_environment.gate_root``). Never in the long inherited TMPDIR.
+    # the short unselected parent (``test_environment.gate_root``). Never in the long inherited TMPDIR.
     owner = os.environ.get("OUROBOROS_TEST_TEMP_ROOT")
-    short_parent = Path(owner) if owner else test_environment.default_temp_parent()
-    assert Path(facts["tmpdir"]).is_relative_to(short_parent.resolve()), (facts["tmpdir"], short_parent)
+    short_parent = Path(owner).resolve() if owner else _unselected_parent()
+    assert Path(facts["tmpdir"]).is_relative_to(short_parent), (facts["tmpdir"], short_parent)
     assert not Path(facts["tmpdir"]).resolve().is_relative_to(ambient.resolve())
     assert facts["engine"] is None
 
@@ -306,5 +307,47 @@ def test_safe_launcher_default_is_short_and_explicit_parent_still_wins(tmp_path,
                             text=True, capture_output=True, timeout=120)
     assert result.returncode == 0, result.stdout + result.stderr
     root = Path(json.loads(result.stdout.splitlines()[-1])["root"])
-    assert root.parent == (ambient.resolve() if explicit else Path("/tmp").resolve())
+    assert root.parent == (ambient.resolve() if explicit else _unselected_parent())
     assert not root.exists() and f"SAFE_TEST_RELEASED {root}" in result.stderr
+
+
+def _unselected_parent() -> Path:
+    """The one parent an unselected root takes on this host (#5072), read apart from the selector under test
+    (``tests._shared.expected_bulky_parent``): /tmp, except on a Linux host whose /tmp is in memory and /var/tmp a
+    writable, executable local disk outside Git with the documented peak free; the former /tmp only when that one
+    cannot be allocated (checked here with one empty directory made and removed), never either at random."""
+    from tests._shared import expected_bulky_parent
+
+    chosen, former = expected_bulky_parent(), Path("/tmp")
+    if chosen is None:
+        pytest.skip("findmnt (util-linux) gives no answer for /tmp or /var/tmp on this host")
+    if chosen != former:
+        try:
+            os.rmdir(tempfile.mkdtemp(prefix="ob-probe-", dir=chosen))
+        except OSError:
+            chosen = former
+    return chosen.resolve()
+
+
+def test_an_explicit_safe_test_parent_that_cannot_be_allocated_is_never_replaced(tmp_path):
+    chosen = tmp_path / "chosen"
+    chosen.write_text("not a directory")
+    env = {key: value for key, value in os.environ.items() if key != "OUROBOROS_TEST_TEMP_ROOT"}
+    result = subprocess.run([sys.executable, "-I", "-S", str(REPO / "scripts/safe_test.py"), "--temp-parent",
+                             str(chosen), "--", sys.executable, "-c", "pass"],
+                            cwd=REPO, text=True, capture_output=True, timeout=120, env=env)
+    assert result.returncode != 0 and "SAFE_TEST_" not in result.stdout + result.stderr, result.stderr  # no root made
+
+
+def test_a_pending_body_adoption_is_refused_before_any_root_is_made(tmp_path):
+    repo, parent = tmp_path / "repo", tmp_path / "parent"
+    for source in ("scripts/safe_test.py", "ouroboros/test_environment.py"):
+        (repo / source).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(REPO / source, repo / source)
+    (repo / ".git").mkdir()
+    (repo / ".git" / "ouroboros-body-adoption").write_text("pending\n", encoding="utf-8")
+    parent.mkdir()
+    result = subprocess.run([sys.executable, "-I", "-S", str(repo / "scripts/safe_test.py"), "--temp-parent", str(parent),
+                             "--", sys.executable, "-c", "pass"], cwd=repo, text=True, capture_output=True, timeout=120)
+    assert result.returncode != 0 and "pending body adoption" in result.stderr, result.stderr
+    assert list(parent.iterdir()) == [] and "SAFE_TEST_" not in result.stdout + result.stderr

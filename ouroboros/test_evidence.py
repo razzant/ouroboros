@@ -712,11 +712,11 @@ class CapturedPass(tuple):
 def _gate_container(root, identity):
     """Resolve only this fresh gate's issued identity, using the shared scratch predicate."""
     from ouroboros.session_scratch import SCRATCH_WORKSPACE, _recorded_scratch
-    from ouroboros.test_environment import default_temp_parent
+    from ouroboros.test_environment import temp_parents
 
     if identity is None:
         if (root.name == SCRATCH_WORKSPACE and root.parent.name.startswith("obs-")
-                and root.parent.parent == default_temp_parent().resolve()):
+                and root.parent.parent in temp_parents()):
             raise ValueError("no identity issued by this gate's fresh allocator")
         return root  # an older or nested gate: no new identity can be inferred for it
     if (not isinstance(identity, dict) or identity.get("schema_version") != 2
@@ -732,13 +732,13 @@ def record_kept_scratch(ctx, root, kept, tokens, *, identity=None) -> None:
     allocator's per-run carrier, not the contents of an unknown directory. Existing records are read
     and re-noted unchanged, v1 included. A run with no task or with an outer owner records nothing."""
     from ouroboros.session_scratch import recorded_scratch
-    from ouroboros.test_environment import default_temp_parent
+    from ouroboros.test_environment import temp_parents
     from ouroboros.tool_access_paths import canonical_data_root
     from ouroboros.workspace_preflight import SESSION_SCRATCH_DIRNAME, _note_open_scratch, _owned_directory
 
     task_id, drive = str(getattr(ctx, "task_id", "") or ""), getattr(ctx, "drive_root", "")
     root = _gate_container(root, identity)
-    if not task_id or not drive or root.parent != default_temp_parent().resolve():
+    if not task_id or not drive or root.parent not in temp_parents():
         return
     owner = _owned_directory(drive, ("task_drives", task_id, SESSION_SCRATCH_DIRNAME, root.name), root)
     record = owner / "scratch.json"

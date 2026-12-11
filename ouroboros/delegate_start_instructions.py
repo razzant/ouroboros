@@ -109,10 +109,13 @@ def scratch_fact(*, launcher: bool = False, granted: str = "", remote: bool = Fa
                 if launcher else "choose a temp directory on the remote host outside every Git working tree")
     from pathlib import Path
 
-    from ouroboros.test_environment import default_temp_parent, git_ancestor
+    from ouroboros.test_environment import bulky_temp_parent, default_temp_parent, disposable_parent_problem, git_ancestor
 
     try:
-        parent = Path(default_temp_parent())
+        repo = Path(__file__).resolve().parents[1]
+        parent, former = Path(bulky_temp_parent()), Path(default_temp_parent()).resolve()
+        if disposable_parent_problem(parent, repo) and not disposable_parent_problem(former, repo):
+            parent = former  # the launcher's unselected root falls back to the former when the bulky one is refused
         ancestor = git_ancestor(parent.resolve())
     except (OSError, RuntimeError) as exc:  # no usable temp directory: name the gap, never block a start
         return (f"this host's default temp parent is unknown ({type(exc).__name__}): "
