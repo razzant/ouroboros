@@ -183,9 +183,9 @@
   },
   {
     "name": "node",
-    "url": "https://nodejs.org/dist/v24.22.3/node-v24.22.3-linux-arm64.tar.gz",
-    "sha256": "261af2af250dfd7e9f25cf151d1b2713a0adf8f10a9ad116c4947f68627affe8",
-    "size_bytes": 58051304,
+    "url": "https://nodejs.org/dist/v24.24.0/node-v24.24.0-linux-arm64.tar.gz",
+    "sha256": "b6f6681e3560e4d61ffbcd6686e25640624276f4b6b28015647bbeee0fb9a5a8",
+    "size_bytes": 58151492,
     "extract_to": "node",
     "strip_components": 1
   },
