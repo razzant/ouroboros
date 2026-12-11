@@ -37,12 +37,12 @@ class Pair:
         return {key: value for key, value in headers.items() if value is not None}
 
     def secret_a(self) -> str:
-        from ouroboros.peer_links import token_path
+        from ouroboros.peer_link_store import token_path
 
         return json.loads(token_path(self.root_a, self.link_id).read_text(encoding="utf-8"))["token"]
 
     def secret_b(self) -> str:
-        from ouroboros.peer_links import token_path
+        from ouroboros.peer_link_store import token_path
 
         return json.loads(token_path(self.root_b, self.link_id).read_text(encoding="utf-8"))["token"]
 
@@ -84,7 +84,7 @@ def introduce(tmp_path: pathlib.Path, monkeypatch, *, b_lets_a_start: bool = Tru
               note: str = "Velm may count files for me.", confirm: bool = True) -> Pair:
     """B invites (its owner door), A accepts (its owner door), B records A through ``introduce``; then my human
     confirms the six digits on both sides (``confirm=False`` leaves both links waiting for that check)."""
-    from ouroboros import peer_links
+    from ouroboros import peer_link_store, peer_links
     from ouroboros.install_identity import acting_as
 
     root_a, root_b, repo = make_roots(tmp_path)
@@ -105,7 +105,7 @@ def introduce(tmp_path: pathlib.Path, monkeypatch, *, b_lets_a_start: bool = Tru
         view = peer_links.accept_invite(root_a, invite["invite"], own_url="http://127.0.0.1:8", label="Velm",
                                         own_label="Laptop", may_start=a_lets_b_start)
     with acting_as(root_b):
-        place_b = peer_links.read_registry(root_b)["links"][view["link_id"]]["place_id"]
+        place_b = peer_link_store.read_registry(root_b)["links"][view["link_id"]]["place_id"]
     for root in (root_a, root_b) if confirm else ():
         with acting_as(root):
             peer_links.confirm(root, view["link_id"])

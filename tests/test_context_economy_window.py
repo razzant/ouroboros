@@ -188,7 +188,8 @@ def test_the_facts_line_names_window_room_and_target_excess_apart(monkeypatch):
     assert "window unknown" in unknown and "free unknown" in unknown and "over target 50,000" in unknown
     nano = _facts(monkeypatch, **{**base, "_context_prompt_estimate": 60_000, "_context_response_reserve_tokens": 8_192,
                                   "_context_target_total_tokens": 85_000}, _context_capacity_total_tokens=200_000)
-    assert "predicted free ~131,808 (reply floor 8,192)" in nano and "target room 16,808 (reply floor 8,192)" in nano
+    assert "reply reservation 65,536 (reply floor 8,192) | predicted free ~131,808 |" in nano
+    assert "target room 16,808 (reply floor 8,192)" in nano
     cold = _facts(monkeypatch, **{**base, "_context_anchor_input_tokens": None}, _context_capacity_total_tokens=500_000)
     assert "predicted free ~134,464" in cold and "cold chars/4 estimate" in cold
     assert "reply reservation 65,536" in cold

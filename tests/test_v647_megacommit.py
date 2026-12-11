@@ -517,7 +517,7 @@ def test_verify_and_record_handler_fail_closed(tmp_path):
         assert f"check={blank!r} holds no command" in refused, refused
 
 
-def test_verify_and_record_handler_artifact_and_declared(tmp_path):
+def test_verify_and_record_handler_artifact_and_declared(tmp_path, monkeypatch):
     from ouroboros.outcomes import read_verification_receipts
     from ouroboros.tools.verify import _verify_and_record
 
@@ -539,10 +539,12 @@ def test_verify_and_record_handler_artifact_and_declared(tmp_path):
     # nest tmp ~7 levels under the user home — six `..` landed INSIDE home there,
     # where the deliberate user_files read lane made the probe an honest miss
     # instead of a refusal).
-    escaped = _verify_and_record(
-        ctx, contract_kind="artifact_observation",
-        artifact_paths=["../" * 15 + "etc/passwd"],
-    )
+    # Owner 10.12 (4B/1B): an unjailed host-shell principal reaches the host itself, so the probe is no oracle
+    # there; under a user_files jail the traversal stays refused as REFUSED_OUT_OF_SCOPE.
+    probe = ["../" * 15 + "etc/passwd"]
+    assert "REFUSED_OUT_OF_SCOPE" not in _verify_and_record(ctx, contract_kind="artifact_observation", artifact_paths=probe)
+    monkeypatch.setenv("OUROBOROS_USER_FILES_ROOT", str(tmp_path / "jail"))
+    escaped = _verify_and_record(ctx, contract_kind="artifact_observation", artifact_paths=probe)
     assert "OBSERVED" not in escaped and "REFUSED_OUT_OF_SCOPE" in escaped
     # no_visible_machine_contract -> honest declared receipt (a declaration, not an examination)
     assert "DECLARED" in _verify_and_record(ctx, contract_kind="no_visible_machine_contract", check="manual UI review")

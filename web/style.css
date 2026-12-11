@@ -71,8 +71,9 @@ body {
     --sidebar-pad-bottom: calc(var(--space-3) + var(--inset-bottom));
     --sidebar-foot-line: var(--control-h-sm);
     --sidebar-foot-gap: max(var(--space-2), calc((var(--touch-target-min) - var(--sidebar-foot-line)) / 2));
-    /* The Projects zone ends above the footer and its touch targets. Docked overlays use this same edge. */
-    --sidebar-foot-clearance: calc(var(--sidebar-pad-bottom) + var(--sidebar-foot-line) + var(--sidebar-foot-gap) + var(--space-1));
+    /* The Projects zone ends above the footer (a rail row tall, style.css .sidebar-foot-meta) and its touch targets.
+       Docked overlays use this same edge; the call mark reads it too (skills/live_conversation/ui/call.css). */
+    --sidebar-foot-clearance: calc(var(--sidebar-pad-bottom) + var(--touch-target-min) + var(--sidebar-foot-gap) + var(--space-1));
 }
 :root[dir="rtl"] {
     --app-inset-start: var(--app-inset-right);
@@ -285,6 +286,16 @@ html[data-layout="docked"] #primary-sidebar {
         --sidebar-head-clearance: calc(var(--sidebar-head-h, 0px) + var(--space-4));
         grid-template-rows: auto minmax(min-content, 1fr) auto;
     }
+    /* Here the column itself is the scroller, and its system bar — classic in some engines, overlay while it
+       shows in desktop WebKit — answers for the column over the end of its span; the notice's close stood its
+       last touch reach under it. The clearance stands outside the painted capsule: the dismissible capsule
+       gives up a trailing margin, so the paint ends at the × and no dead coloured tail follows it, while the
+       room between the capsule and the column's own end inset holds the ×'s whole reach clear of any bar up
+       to that width. In a narrow drawer a larger word beside the capsule may ellipsize the number (below 390px,
+       even the offer's word may at 320px; the 240px container trims the capsule's own pads there) — whole beside
+       every state's word at 390px, as measured — and the version is then plain text, with #nav-version keeping
+       its whole text for assistive technology and its title for a pointer. An ordinary window shows no bar here (its column does not scroll), so the foot does not move there. */
+    #primary-sidebar .update-notice.has-close { margin-inline-end: var(--space-4); }
     #primary-sidebar[data-bars-crowd] { --sidebar-head-clearance: 0px; }
     #primary-sidebar .nav-projects * {
         scroll-margin-block: var(--sidebar-head-clearance) var(--space-4);
@@ -388,11 +399,15 @@ html[data-layout="docked"] #primary-sidebar {
 
 /* The column's foot: one quiet version line under Projects, outside its scroller in a
    normal window, in the meta ink. The number starts on the Project names' line; the check's glyph, its answer or the
-   Update capsule with its close stand beside it on that line, never under it. The line is a small control's height
-   in every state (plain, busy, answer, offer), so nothing above it moves and the number never shifts; a finger reaches
-   its controls through their hit areas (.ui-hit-area, .btn), which the line's margins above and the column's inset
-   below keep clear of the Projects. A version too long for the column ellipsizes on the line; the check's name still
-   reads it whole (update_status.js). In a short window the whole column is the one scroller with the head sticky and
+   Update capsule with its close end it on that line, never under it. The line is a rail row tall in every state
+   (plain, busy, answer, offer), so its middle is the Settings gear's, nothing above it moves and the number never
+   shifts; a finger reaches its controls through their hit areas (.ui-hit-area, .btn), which the line's margins above
+   and the column's inset below keep clear of the Projects. Beside a capsule the number gives up its trailing inset,
+   and a narrow foot (a phone's drawer) narrows the capsule's: the capsule always stays whole, and the number does
+   beside every state's word at 390px, as measured; at 320px or 360px a larger word beside it may ellipsize the
+   number — even the offer's word may at 320px — and a version too long for its room ellipsizes at any width. Its
+   whole text stays in the DOM: the check's name reads it, and the plain version beside a capsule keeps it as its own
+   text and title (update_status.js), which assistive technology and a pointer read. In a short window the whole column is the one scroller with the head sticky and
    the rail in view; there the foot rides with the column and its controls keep their reach (scroll margins above). */
 .sidebar-foot-meta {
     position: relative;
@@ -400,13 +415,15 @@ html[data-layout="docked"] #primary-sidebar {
     align-items: center;
     gap: var(--space-1);
     min-width: 0;
-    min-height: var(--sidebar-foot-line);
+    min-height: var(--nav-rail-row);
     padding-inline-start: var(--space-1);
     color: var(--text-meta);
+    container: sidefoot / inline-size;
 }
 /* The plain version (before the first status read, under a capsule, where the install offers no check) keeps the
    check's inset, so its number stands where the check's does. */
 .sidebar-foot-meta > #nav-version { padding-inline: var(--space-2); }
+.sidebar-foot-meta.has-notice > #nav-version { padding-inline-end: 0; }
 .nav-version-check {
     /* Its glyph shows on hover, on focus, while it checks and under a finger (1). */
     --nav-version-glyph-shown: 0;
@@ -615,8 +632,8 @@ body.resizing-panels { -webkit-user-select: none; user-select: none; }
 html[data-layout="stack"] .resize-handle { display: none; }
 
 /* The version is a readable fact in the meta ink (owner Q6=A); its check's hover takes it to the primary ink (the
-   version row above). It keeps its one line: a version longer than the column is wide ellipsizes there, its text
-   whole in the DOM for the check's name. */
+   version row above). It keeps its one line: a version longer than its room ellipsizes there, its text whole in the
+   DOM (the check's name, or the plain version's own text and title beside a capsule). */
 #nav-version {
     display: block;
     min-width: 0;
@@ -2306,9 +2323,10 @@ html[data-layout="stack"] .chat-find {
 .chat-load-older-btn:not(:disabled):active { filter: var(--press); }
 .chat-load-older-btn:disabled { opacity: 0.6; cursor: default; box-shadow: none; }
 
-/* A completed Continue is a persistent reference, still readable when inert. */
+/* Continued is a record, still readable when inert. */
 .btn[data-continue-successor]:disabled {
     opacity: 1;
+    background: transparent;
     color: var(--text-secondary);
     cursor: default;
 }
@@ -2461,6 +2479,10 @@ html[data-layout="stack"] :is(.project-panel, .chat-instance-panel) {
     --chat-feed-top: calc(var(--chat-top-reserve, var(--chat-header-reserve, 56px)) + var(--chat-find-reserve, 0px));
     padding-top: var(--chat-feed-top);
     scroll-padding-top: var(--chat-feed-top);
+    /* The place read is one owner's (chat_reading_position.js): whatever changes size (a picture's bytes, a card, any
+       part), the line read is kept by as much as it moved, so no engine's scroll anchoring picks a line of its own, and
+       none is missing where an engine has none (DESIGN "History edges"). A box inside the feed keeps its own. */
+    overflow-anchor: none;
     scroll-padding-bottom: max(var(--chat-input-reserve, 108px),
         var(--chat-composer-height, 92px) + var(--control-h-float) + var(--space-2) - var(--composer-air, 24px));
     padding-bottom: 0;
@@ -2488,6 +2510,18 @@ html[data-layout="stack"] :is(.project-panel, .chat-instance-panel) {
     contain-intrinsic-size: auto 160px;
 }
 
+/* While a key's page or a finger still moves the feed, the reading owner keeps the place by moving the feed's content,
+   not its scroll, as a write would stop that move: an empty first box takes it (--feed-owed, set on the feed until it
+   rests, then written into its scroll in that task), its margin below giving back the column's gap. In the flow, so
+   the feed's end moves with its rows: a move run on to the end meets the end it shows, nothing to settle there (rows
+   drawn by a transform leave the end where they lie in the flow). */
+:is(#chat-messages, .chat-messages)::before {
+    content: '';
+    flex: 0 0 0;
+    margin-top: var(--feed-owed, 0px);
+    margin-bottom: calc(-1 * var(--chat-feed-gap));
+}
+
 /* Lazy rows while the column's width keeps moving (a live window resize, the sidebar's or a Project panel's handle):
    chat_reading_position.js marks the feed [data-resizing], and the browser lays out only the rows near the screen;
    every other row keeps the size it was last laid out at (the `auto` above remembers it; 160px stands in only for a
@@ -2499,9 +2533,9 @@ html[data-layout="stack"] :is(.project-panel, .chat-instance-panel) {
 
 /* Rows asleep at rest (chat_row_sleep.js; owner 20.10, 3A): a bubble or work card laid out at the feed's width with
    everything in it, and more than a screen from the view, is skipped and keeps that size, its own; a row that
-   changes, comes near the view, a new width, theme or fonts wake it. Only such rows: a row that takes its real size
-   only as it nears the screen moves the passage being read in WebKit, as does a contained row near the view (WebKit's
-   scroll anchoring then fails); landings, history pages and the bottom are measured against exact rows
+   changes, comes near the view, a new width, theme or fonts wake it. Only such rows: a row that took its real size
+   only as it neared the screen would change the feed's geometry each time the reader came near it, and a contained
+   row near the view clips what reaches past it; landings, history pages and the bottom are measured against exact rows
    (tests/test_chat_lazy_rows_browser.py, tests/test_chat_row_sleep_browser.py). With the rows far away skipped,
    moving the room card under the drawer no longer restyles and repaints the whole feed. */
 :is(#chat-messages, .chat-messages) > [data-laid] {
@@ -4784,7 +4818,6 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
     right: var(--space-2);
 }
 .md-code-copy.is-copied { color: var(--status-ok-fg); }
-[data-window-words] .md-code-copy { display: none; }
 
 .md-code-block .hljs-comment,
 .md-code-block .hljs-quote { color: #8b8294; font-style: italic; }
@@ -7823,53 +7856,60 @@ html[data-layout="stack"] .dashboard-shell { padding-inline: 0; }
     color: var(--text-secondary);
 }
 
-/* P2: main-screen Update capsule — a pointer to Dashboard -> Updates, never an apply (update_status.js). It stands on
-   the version's line beside the number (owner 25.11): a round neutral capsule (.btn.btn-default.btn-sm, docs/DESIGN.md
-   "Status and chips"; owner 22.11: not the crimson) holding the glyph of its state, its words its name and its title the
-   detail. An update on offer is the arrow up in the success ink; uncommitted local changes ARE a caveat about what an
-   update would do, the owner's turn in the amber tone; a failed attempt takes the red tone; a stage and an unknown
-   outcome stay neutral, in the meta ink, and a needed restart, the owner's step, is its own arrow in the primary ink; a
-   confirmed success has no capsule (owner 1B). A tone outranks the shared hover, so a finger's lingering hover keeps
-   it; a hovering pointer deepens it. */
-.update-pill:is(.has-local, [data-tone="warn"]):not(:disabled) { background: var(--tone-amber); color: var(--status-warn-fg); }
-.update-pill[data-tone="error"]:not(:disabled) { background: var(--tone-red); color: var(--status-error-fg); }
-@media (hover: hover) {
-    .update-pill:is(.has-local, [data-tone="warn"]):not(:disabled):hover { background: var(--tone-amber-hover); }
-    .update-pill[data-tone="error"]:not(:disabled):hover { background: var(--tone-red-hover); }
-}
-.update-pill-glyph { display: inline-flex; flex: none; color: var(--text-meta); }
-.update-pill-glyph[data-says="restart"] { color: var(--text-primary); }
-.update-pill-glyph > svg { display: block; width: 16px; height: 16px; }
-.update-pill:not([data-tone], .has-local) > .update-pill-glyph { color: var(--status-ok-fg); }
-.update-pill:is([data-tone="error"], [data-tone="warn"], .has-local) > .update-pill-glyph { color: inherit; }
-.update-pill-words { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
-/* The notice (update_status.js): the capsule and, for a failed or unconfirmed outcome, the close that ends it, the
-   shared neutral capsule, small and round beside it, its reach clear of the capsule's. It stands on the version's
-   line after the plain number, in the check's place, at the line's height. */
+/* P2: main-screen Update indicator — a pointer to Dashboard -> Updates, never an apply (update_status.js). It ends the
+   version's line (owner 8.12, «Метка в конце строки»): one flat capsule, no shadow, its right edge on the Project rows'
+   right edge, holding the glyph of its state and its line word (updatePillWord; the sentence is its title). The notice
+   is the body and carries the tone (data-tone): an update on offer green, its local caveat amber (the owner's turn),
+   a failed attempt red, a stage, a needed restart and an unresolved or unconfirmed outcome neutral in the primary ink;
+   a confirmed success has none (owner 1B). Its words and, after a concluded attempt, its × are the two targets inside
+   it: a hover over either deepens the body, each has its own ring. Under a finger the gap (12px) keeps the ×'s reach
+   (8px sideways, .btn's touch reach) 4px clear of the words. */
 .update-notice {
     display: flex;
     flex: none;
     align-items: center;
-    gap: var(--space-2);
+    gap: var(--space-1);
+    margin-inline-start: auto;
+    border-radius: var(--pill-radius);
+    background: var(--tone-green);
+    color: var(--status-ok-fg);
+    transition: var(--motion-tone);
 }
 .update-notice[hidden] { display: none; }
-.update-notice > .update-pill {
-    --control-h: var(--sidebar-foot-line);
-    --control-pad-x: 0px;
-    --control-pad-y: 0px;
-    width: var(--control-h);
-    margin: 0;
+.update-notice[data-tone="warn"] { background: var(--tone-amber); color: var(--status-warn-fg); }
+.update-notice[data-tone="error"] { background: var(--tone-red); color: var(--status-error-fg); }
+.update-notice[data-tone="neutral"] { background: var(--status-neutral-bg); color: var(--text-primary); }
+@media (hover: hover) {
+    .update-notice:has(> .btn:not(:disabled):hover) { background: var(--tone-green-hover); }
+    .update-notice[data-tone="warn"]:has(> .btn:not(:disabled):hover) { background: var(--tone-amber-hover); }
+    .update-notice[data-tone="error"]:has(> .btn:not(:disabled):hover) { background: var(--tone-red-hover); }
+    .update-notice[data-tone="neutral"]:has(> .btn:not(:disabled):hover) { background: var(--tone-quiet-deep); }
 }
+.update-notice:has(> .btn:not(:disabled):active) { filter: var(--press); }
+.update-notice > .btn,
+.update-notice > .btn:not(:disabled):is(:hover, :active) { background: transparent; color: inherit; box-shadow: none; filter: none; }
+.update-notice > .update-pill { margin: 0; gap: var(--space-1); font-weight: 500; white-space: nowrap; }
+.update-notice.has-close > .update-pill { --control-pad-x: var(--space-3) 0px; }
+.update-pill-glyph { display: inline-flex; flex: none; }
+.update-pill-glyph > svg { display: block; width: 16px; height: 16px; }
+/* The × takes the row's own control height, so its box is the capsule's end cap and the glyph sits centred in it. */
 .update-notice > .update-notice-close {
-    --control-h: 24px;
+    --control-h: var(--control-h-sm);
     --control-pad-x: 0px;
+    flex: none;
     width: var(--control-h);
 }
 .update-notice-close > svg { display: block; width: 12px; height: 12px; }
-.update-pill[data-tone="error"] + .update-notice-close { color: var(--status-error-fg); }
-/* Under a finger each reaches out sideways to the touch minimum (8px and 10px): the gap keeps the reaches apart. */
 @media (pointer: coarse) {
-    .update-notice { gap: var(--space-5); }
+    .update-notice.has-close { gap: var(--space-3); }
+}
+/* A phone's drawer: trim capsule padding at 240px and below. If the version ellipsizes, its title stays whole. */
+@container sidefoot (max-width: 240px) {
+    .update-notice {
+        --update-pad: calc(var(--space-2) - 1px);
+    }
+    .update-notice > .update-pill { --control-pad-x: var(--update-pad); }
+    .update-notice.has-close > .update-pill { --control-pad-x: var(--update-pad) 0px; }
 }
 
 .settings-embedded-content {
@@ -8537,9 +8577,12 @@ dialog .confirm-dialog.is-simple {
     max-height: none;
 }
 
+/* A token with no break in it (a key fingerprint the owner compares) wraps inside the dialog's measure, its characters
+   as they are, never past the phone's edge. */
 .confirm-dialog .ui-modal-body p {
     margin: 0;
     white-space: pre-line;
+    overflow-wrap: anywhere;
 }
 
 /* A dialog carrying rendered prose (the update description before Apply) reads at a wider
@@ -11252,7 +11295,7 @@ html[data-layout="stack"] .project-panel {
 /* The update description: Ouroboros's own account of the update this panel
    offers, kept after it lands as "What changed in this version". A fact block,
    so it is separated from the headline the way Recovery is — a rule, not a
-   card, with one small action (Check and describe, Write for the update just
+   card, with one small action (Describe this update, Write for the update just
    applied, or Check while a description is written); Rewrite waits in Details. */
 .updates-letter {
     display: flex;
@@ -11308,12 +11351,15 @@ html[data-layout="stack"] .project-panel {
     line-height: var(--line-meta);
     color: var(--text-meta);
 }
-/* What the update on offer brings over a review FAIL or no verdict: one host status sentence (`.ui-status`, warn)
-   above the prose, in the panel and in the Apply confirmation; ordinary wrapping text, never clipped. */
+/* The offer's review history, in the description's Details only (the Apply confirmation keeps its own in its Details):
+   one host status sentence (`.ui-status`, warn when it counts what went in over a review FAIL or no verdict), then
+   those items by name in the Updates facts list, a subject over its line; ordinary wrapping text, never clipped. */
 .updates-letter-over {
     margin: var(--space-2) 0 0;
     overflow-wrap: anywhere;
 }
+.updates-letter-over-names { margin-top: var(--space-2); }
+.updates-letter-over-names dd { white-space: pre-line; }
 .updates-letter-details {
     margin-top: var(--space-3);
     font-size: var(--type-meta);

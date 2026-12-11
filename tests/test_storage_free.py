@@ -668,7 +668,7 @@ def _stuck_trash_entry(tmp_path, monkeypatch):
     run view compare the entry against that very record. The trash folder is listed the way Windows
     lists it (no inode), so an identity read from the listing would never match. Returns the data
     root, the storage owner and the real removal (the hold released)."""
-    from ouroboros import maintenance
+    from ouroboros import maintenance, maintenance_retirement
 
     root = tmp_path / "data"
     probes = _drives(root, [("gone", "direct", "completed", OLD)])
@@ -682,9 +682,9 @@ def _stuck_trash_entry(tmp_path, monkeypatch):
     def held_open(entry):
         raise PermissionError(13, "a file in it is held open", str(entry))
 
-    released = task_custody._remove_entry
+    released = maintenance_retirement._remove_entry
     _windows_listing_of(monkeypatch, root / "state" / "custody_trash")
-    monkeypatch.setattr(task_custody, "_remove_entry", held_open)
+    monkeypatch.setattr(maintenance_retirement, "_remove_entry", held_open)
     assert maintenance.run_job(root, "custody_trash") == {"state": "failed", "items": 0}
     assert "custody_trash" not in maintenance.due(root), "a stuck entry is no reason to spawn the child"
     view = owner.projection(root)
@@ -696,7 +696,7 @@ def test_a_stuck_trash_entry_is_retried_whenever_the_child_runs(tmp_path, monkey
     """A released handle changes neither the entry's inode nor its time (Windows, an antivirus
     scan), so the entry stays honestly stuck and is no reason to spawn the child; the child still
     retries it whenever it runs for another job, and then it is removed."""
-    from ouroboros import maintenance, maintenance_jobs
+    from ouroboros import maintenance, maintenance_jobs, maintenance_retirement
 
     root, owner, released = _stuck_trash_entry(tmp_path, monkeypatch)
     # Still held: the child's retry walks the entry again but commits nothing (the store does not move,
@@ -704,7 +704,7 @@ def test_a_stuck_trash_entry_is_retried_whenever_the_child_runs(tmp_path, monkey
     revision, row = maintenance._store_facts(root)["revision"], maintenance_jobs.job(root, "custody_trash")
     assert maintenance.run_job(root, "custody_trash") == {"state": "failed", "items": 0}
     assert maintenance._store_facts(root)["revision"] == revision and maintenance_jobs.job(root, "custody_trash") == row
-    monkeypatch.setattr(task_custody, "_remove_entry", released)  # the hold is gone; nothing in the entry changed
+    monkeypatch.setattr(maintenance_retirement, "_remove_entry", released)  # the hold is gone; nothing in the entry changed
     assert "custody_trash" not in maintenance.due(root)
     assert owner.projection(root)["run"]["stuck"] == 1
     assert maintenance.run_job(root, "custody_trash") == {"state": "done", "items": 1}
@@ -724,7 +724,7 @@ def test_a_stuck_entry_removed_just_before_storebusy_still_gets_its_retirement_s
     assert maintenance.run_job(root, "custody_trash") == {"state": "failed", "items": 0}  # recorded stuck
     row = maintenance_jobs.job(root, "custody_trash")
     assert row["stuck"]
-    monkeypatch.setattr(task_custody, "_remove_entry", released)  # this attempt removes the entry
+    monkeypatch.setattr(maintenance_retirement, "_remove_entry", released)  # this attempt removes the entry
     schedule = maintenance_retirement.schedule_in
 
     def refused(*_args, **_kwargs):

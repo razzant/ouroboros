@@ -43,7 +43,7 @@ function validRecord(value, quiz) {
 }
 
 export function createQuizSubmission({ apiFetch, readQuestion, accept, canUse, onDomWrite, showToast = () => {},
-    paintHead = () => false, storage = () => globalThis.localStorage, waitMs = WAIT_MS }) {
+    paintHead = () => false, storage = () => globalThis.localStorage, waitMs = WAIT_MS, confirm = () => null }) {
     const views = new Map();
     let disposed = false;
     const alive = view => !disposed && views.get(view.card) === view;
@@ -190,7 +190,24 @@ export function createQuizSubmission({ apiFetch, readQuestion, accept, canUse, o
                 : 'Answer recorded. The task had finished; nothing is waiting on it.', 'info');
         return settled;
     }
-    async function dispatch(view) {
+    // A new press its look has not confirmed (`confirm`, chat_decision `confirmLook`) shows as sending while its question
+    // is read: answered or closed elsewhere, the card settles so and nothing is sent. A read that failed, stalled or
+    // outlived its room or socket sends nothing; the words return to the editable draft. A late result can confirm a new press.
+    async function checkFirst(view, check) {
+        const attempt = JSON.stringify(view.record.attempt);
+        view.phase = 'sending'; view.note = ''; paint(view);
+        const frame = await check;
+        if (!alive(view)) return false;
+        const state = terminal(view.card.dataset.state) ? view.card.dataset.state : settle(view, frame) && frame.state;
+        if (state) showToast(state === 'answered' ? 'Already answered.' : 'This question is no longer open.', 'error');
+        if (state || JSON.stringify(view.record.attempt) !== attempt) return false;
+        if (ANSWERABLE_QUIZ_STATES.includes(frame?.state) && canUse(view.card)) return true;
+        view.record = { ...view.record, attempt: null }; view.phase = '';
+        view.note = tr('quiz.unchecked', 'Not sent: the question could not be checked. Your words are kept; try again.');
+        save(view, 'refused', attempt); accept(view.card, null); paint(view);
+        return false;
+    }
+    async function dispatch(view, check = null) {
         if (!alive(view) || !canUse(view.card) || !view.record.attempt) return;
         const stored = load(view.quiz);
         // An empty read after our failed write is not proof the press vanished.
@@ -198,6 +215,7 @@ export function createQuizSubmission({ apiFetch, readQuestion, accept, canUse, o
         if (!stored.storageFailed && (!view.storageFailed || stored.record.attempt)) {
             if (adopt(view, stored)) { paint(view); return; }
         }
+        if (check && !await checkFirst(view, check)) return;
         // Persist before I/O: a refusal proves only this physical send. Once a
         // retry exists (or an older record has no dispatch facts), no negative
         // reply can discharge the earlier uncertainty, even after reload.
@@ -347,7 +365,7 @@ export function createQuizSubmission({ apiFetch, readQuestion, accept, canUse, o
                 ...(Number.isInteger(index) ? { option_index: index } : {}),
                 ...(text ? { comment: text } : {}) } };
         save(view, 'attempt');
-        void dispatch(view); // synchronous pending paint precedes the first await/network call
+        void dispatch(view, confirm(card)); // synchronous pending paint precedes the first await/network call
     }
     function localChange(event) {
         for (const view of views.values()) {

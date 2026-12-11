@@ -127,7 +127,7 @@ def _source(root, db, budget):
             raise
     else:
         from ouroboros import evidence_packs
-        # The cache's one lock is held through the SQL read; one awaiting the packing pass's rebuild is
+        # The cache's one lock is held through the SQL read; one awaiting the index job's rebuild is
         # refused (``EvidenceUnavailable``), never rebuilt here.
         try:
             with evidence_packs.open_index(root, wait_sec=budget.remaining()):
@@ -139,8 +139,8 @@ def _source(root, db, budget):
                     raise
         except ValueError as exc:
             if evidence_packs._damaged(exc.__cause__):  # past the index lock, as ``open_index``'s own reads
-                from ouroboros.evidence_packer import enroll_observed_child
-                enroll_observed_child(root)
+                from ouroboros.evidence_index_retry import enroll_observed
+                enroll_observed(root)
             raise
     budget.remaining()
 

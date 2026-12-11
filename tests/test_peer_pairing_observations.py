@@ -3,7 +3,7 @@ import json
 
 import pytest
 
-from ouroboros import peer_links, peer_ssh_manager, places
+from ouroboros import peer_link_store, peer_links, peer_ssh_manager, places
 from ouroboros.gateway.schema import contract_typed_dict, json_schema_for, validate_ingress
 from ouroboros.install_identity import acting_as
 from ouroboros.peer_ssh_exec import PeerSshCommandResult
@@ -62,7 +62,7 @@ def test_code_observation_is_not_local_or_two_sided_consent(paired, monkeypatch,
     monkeypatch.setattr(peer_ssh_manager, "_manager_for_pairing", lambda _root: manager)
     with acting_as(here):
         if read_error:
-            with pytest.raises(peer_links.PeerLinkError) as refused:
+            with pytest.raises(peer_link_store.PeerLinkError) as refused:
                 manager.remote_code(lid)
             assert (refused.value.status, refused.value.code) == read_error
         else:
@@ -73,7 +73,7 @@ def test_code_observation_is_not_local_or_two_sided_consent(paired, monkeypatch,
                 "ssh_pending_step": "",
             }
         for confirm_remote in (False, True):
-            with pytest.raises(peer_links.PeerLinkError) as refused:
+            with pytest.raises(peer_link_store.PeerLinkError) as refused:
                 peer_ssh_manager.confirm_with_remote(here, lid, confirm_remote=confirm_remote)
             assert (refused.value.status, refused.value.code) == confirm_error
         assert peer_links.introduction_view(here, lid)["code_check"] == "pending"
@@ -92,7 +92,7 @@ def test_remote_code_observes_local_changes_during_the_code_read(paired, monkeyp
     def show(link_id, alias, argv, **_kwargs):
         calls.append((link_id, alias, argv))
         if change == "reserved":
-            row = peer_links.read_registry(here)["links"][lid]
+            row = peer_link_store.read_registry(here)["links"][lid]
             peer_links.reserve_remote_confirmation(here, lid, row)
         elif change == "confirmed":
             peer_links.confirm(here, lid)
@@ -107,7 +107,7 @@ def test_remote_code_observes_local_changes_during_the_code_read(paired, monkeyp
             assert response.get("ssh_pending_step") == "confirm"
             assert response["code_check"] == "pending"  # the local reservation isn't a confirmation there
         else:
-            with pytest.raises(peer_links.PeerLinkError) as refused:
+            with pytest.raises(peer_link_store.PeerLinkError) as refused:
                 manager.remote_code(lid)
             assert (refused.value.status, refused.value.code) == (409, "link_not_pending")
     assert calls == [(lid, "box-dev", ["link", "show", lid, "--json"])], "the read never writes to the peer"

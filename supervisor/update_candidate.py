@@ -45,7 +45,7 @@ routes into its typed update error, after the process TREE is killed
 def _git_run(
     cmd: List[str], *, cwd: Optional[str] = None,
     extra_env: Optional[Dict[str, str]] = None,
-    timeout: float = _GIT_RUN_TIMEOUT_SEC,
+    timeout: float = _GIT_RUN_TIMEOUT_SEC, require_settled: bool = False,
 ) -> Tuple[int, str, str]:
     """Run a git command with an optional cwd / extra env (e.g. GIT_INDEX_FILE), WITHOUT
     the REPO_DIR pin and index-repair retry of ``git_capture``. For merge-planning in a
@@ -57,6 +57,7 @@ def _git_run(
         env.update(extra_env)
     rc, out, err = _g._run_git_process_bounded(
         cmd, timeout=timeout, cwd=cwd or _g.REPO_DIR, env=_g.host_git_env(env), text=True,
+        **({"require_settled": True} if require_settled else {}),
     )
     return rc, str(out or "").strip(), str(err or "").strip()
 
@@ -749,7 +750,7 @@ def destructive_apply_guard(branch: str, pre_update_sha: str) -> str:
     return ""
 
 
-def project_version_carriers(target_sha: str, *, cwd: Optional[str] = None) -> Tuple[bool, str, str]:
+def project_version_carriers(target_sha: str, *, cwd: Optional[str] = None, write_git=None) -> Tuple[bool, str, str]:
     """Mandatory Q8 projection, shared by BOTH lanes: VERSION := the target's
     blob (conflicted or fork-only-drifted alike), then every purely mechanical
     carrier token is rewritten by the release-sync SSOT and staged — only for
@@ -764,13 +765,14 @@ def project_version_carriers(target_sha: str, *, cwd: Optional[str] = None) -> T
     the marker onto them and commits unpublished URLs into its local merge, and only this
     next projection repairs that. Official refs and fast-forwards never carry it."""
     workdir = str(cwd or _g.REPO_DIR)
+    write_git = write_git or _git_run
     rc_tv, target_blob, _tve = _git_run(["git", "rev-parse", f"{target_sha}:VERSION"], cwd=workdir)
     if rc_tv != 0 or not target_blob:
         return True, "", ""
     note = ""
     rc_sv, staged_blob, _sve = _git_run(["git", "rev-parse", ":VERSION"], cwd=workdir)
     if rc_sv != 0 or staged_blob != target_blob:
-        rc_co, _co, co_error = _git_run(["git", "checkout", target_sha, "--", "VERSION"], cwd=workdir)
+        rc_co, _co, co_error = write_git(["git", "checkout", target_sha, "--", "VERSION"], cwd=workdir)
         if rc_co != 0:
             return False, "", f"VERSION checkout failed: {co_error}"
         note = ", VERSION projected to the target's version"
@@ -820,7 +822,7 @@ def project_version_carriers(target_sha: str, *, cwd: Optional[str] = None) -> T
         return False, note, f"carrier token sync failed: {type(exc).__name__}: {exc}"
     addable = [p for p in changed_carriers if p not in unmerged]
     if addable:
-        rc_ca, _cao, ca_error = _git_run(["git", "add", "--", *addable], cwd=workdir)
+        rc_ca, _cao, ca_error = write_git(["git", "add", "--", *addable], cwd=workdir)
         if rc_ca != 0:
             return False, note, f"carrier staging failed: {ca_error}"
         note += f", {len(addable)} carrier file(s) token-synced"

@@ -914,7 +914,7 @@ def retain_stream(raw, partial, facts, error=None):
         root = current_physical_attempt_drive_root() or (scope.drive_root if scope is not None else config.DATA_DIR)
         # Raw frames can contain private native signatures. Only the blob
         # reference and structural facts enter the ordinary public projection.
-        raw_ref = write_blob(root, evidence, kind="json")
+        raw_ref = write_blob(root, evidence, kind="json", task_id=getattr(scope, "task_id", ""))
         retained = persist_call(root, task_id=str(getattr(scope, "task_id", "") or "llm"),
                                 call_id=f"physical_{attempt_id}_stream", call_type="physical_stream",
                                 payload={**facts, "private_wire_ref": raw_ref}, manifest=facts)

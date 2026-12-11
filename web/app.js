@@ -235,6 +235,7 @@ function commitPage(pageName, options = {}) {
         // Main behind another page: a document it opened closes, what it plays goes on; a Project over it keeps its
         // selection now, as the page shown next takes focus (which ends a selection in WebKit).
         if (state.activePage === 'chat') { mainChat?.closeTransient?.(); rooms.suspend(mainChat); rooms.rememberSelection(projectInstances.get(navState.activeProjectId)); }
+        restorePlaces.take();  // the scrolls of the page going, still waiting for their frame (page_places.js)
         document.querySelectorAll('.page').forEach(p => p.classList.remove('active'));
         document.getElementById(`page-${pageName}`)?.classList.add('active');
         state.activePage = pageName;
@@ -260,6 +261,7 @@ async function openDashboardTab(tabName, options = {}) {
 }
 // A line elsewhere that points at a Dashboard tab (a quiet place's sheet at Consciousness) asks for it by this event.
 window.addEventListener('ouro:open-dashboard', (event) => { void openDashboardTab(String(event.detail?.tab || 'activity')); });
+window.addEventListener('ouro:update-mark', () => paintNavToggles());
 
 // Main's unread standalone messages, the count a Project's revision gives; unknown counts none.
 function mainUnreadCount() {
@@ -290,15 +292,17 @@ function updateUnreadBadge() {
     paintNavToggles();
 }
 
-// Main's revision from a state snapshot (null: unreadable, keep what was known). A cursor the server has never held is
-// set to what Main holds now, as the per-window count this replaced started at zero; a newer one offers the read.
+// Main's first known snapshot seeds a never-set cursor; arrivals after it still need a covering paint.
+let mainBaselineRevision = null, mainSeedWrite = null;
 let mainOpening = true;  // the app's start opens Main once, unless the reader moved it first (DESIGN "Unread")
 function observeMainRevision(revision) {
     if (Number.isSafeInteger(revision)) state.mainVisibleRevision = revision;
     if (!Number.isSafeInteger(state.mainVisibleRevision)) return;
+    mainBaselineRevision ??= state.mainVisibleRevision;
+    if (document.hidden || document.hasFocus?.() === false) return void updateUnreadBadge();
     // A cursor no read has answered yet is unknown, not unset: read it again, set nothing.
     if (!state.mainSeenLoaded) { refreshSharedProjectSeen(); return; }
-    if (state.mainSeenRevision === null) void markMainViewed(state.mainVisibleRevision);
+    if (state.mainSeenRevision === null) void seedMainCursor();
     else if (mainUnreadCount() > 0) {
         refreshSharedProjectSeen();
         if (mainOpening) enterMain('land'); else void acknowledgeMainAfterPaint();
@@ -337,7 +341,7 @@ function mergeMainSeenRevision(prefs) {
 }
 
 async function markMainViewed(revision) {
-    if (!ownerReads() || mainChat?.archiveOpen?.()) return false;  // observer or archive: no Main read credit
+    if (!ownerReads() || document.hidden || document.hasFocus?.() === false || mainChat?.archiveOpen?.()) return false;
     try {
         const prefs = await fetchJson('/api/ui/preferences', {
             method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -349,13 +353,23 @@ async function markMainViewed(revision) {
     }
 }
 
+function seedMainCursor() {
+    if (!state.mainSeenLoaded || state.mainSeenRevision !== null || !Number.isSafeInteger(mainBaselineRevision)) return;
+    mainSeedWrite ||= markMainViewed(mainBaselineRevision).then((advanced) => {
+        if (advanced && mainUnreadCount() > 0) void acknowledgeMainAfterPaint();
+    }).finally(() => { mainSeedWrite = null; });
+    return mainSeedWrite;
+}
+
 // Main reads as a Project room does (DESIGN "Unread"): a revision is acknowledged only once a history read covering it
 // was painted while Main is the room on screen (no Project over it) and its reader is at the newest message.
 let mainPaintRequest = null;
 async function acknowledgeMainAfterPaint() {
     const revision = state.mainVisibleRevision;
-    if (!mainOnScreen() || mainChat?.archiveOpen?.() || !mainChat?.refreshHistory || !Number.isSafeInteger(revision)
-        || !Number.isSafeInteger(state.mainSeenRevision) || revision <= state.mainSeenRevision) return;
+    if (document.hidden || document.hasFocus?.() === false || !mainOnScreen() || mainChat?.archiveOpen?.()
+        || !mainChat?.refreshHistory || !Number.isSafeInteger(revision)) return;
+    if (!Number.isSafeInteger(state.mainSeenRevision)) return seedMainCursor();
+    if (revision <= state.mainSeenRevision) return;
     if (mainPaintRequest && mainPaintRequest.revision >= revision) return mainPaintRequest.promise;
     const promise = (async () => {
         let paint = null;
@@ -749,27 +763,25 @@ function cancelProjectPaint(pid, inst) {
 // A Project room that is left keeps its content while it leaves and while it is away (room_retire.js); app.js says when.
 const rooms = createRoomRetirement({ instances: projectInstances, cancelPaint: cancelProjectPaint, restorePlaces, latestState: () => stateSnapshots.latest?.() });
 
-// Main is away while nothing of it shows (behind another page, covered by a Project, a hidden window); back, it returns.
+// Main is away while nothing of it shows (behind another page, covered by a Project); back, it returns. A hidden window
+// changes neither: Main shown in it stays live (chat.js reconciles it quietly once shown), Main away waits to be shown.
 function syncMainLifetime(how = 'return') {
     if (state.activePage !== 'chat' || (navState.activeProjectId && roomCoversMain())) rooms.suspend(mainChat);
-    else if (document.hidden) {
-        // A registry repaint while still hidden does not end an otherwise unchanged window return.
-        if (how === 'window' || !mainChat.ws.paused) rooms.suspend(mainChat, how === 'window');
-    }
-    else if (mainChat.ws.paused) {
+    else if (!document.hidden && mainChat.ws.paused) {
         rooms.restore(mainChat);
         enterMain(how, false);
     }
 }
 document.addEventListener('visibilitychange', () => {
     syncMainLifetime('window');
-    const inst = projectInstances.get(navState.activeProjectId);
-    if (inst) document.hidden ? rooms.suspend(inst, true) : rooms.restore(inst);
-    // Back on screen the live selection is the rooms' own; the copy kept while hidden would undo its later end. A room
+    if (document.hidden) return;
+    // The Project shown stayed live; its inner boxes take back a place an engine dropped while hidden.
+    rooms.restore(projectInstances.get(navState.activeProjectId));
+    // Back on screen the live selection is the rooms' own; a copy kept for a room away would undo its later end. A room
     // under the drawer holds none: its copy waits for the drawer to close.
-    if (!document.hidden) rooms.forgetShownSelections([mainChat], { keepCovered: true });
-    // Hidden, the page reads no state. Shown again it reads once: a room through its return (its socket `open`), else here.
-    if (!document.hidden && state.activePage !== 'chat') refreshProjectsNav(true);
+    rooms.forgetShownSelections([mainChat], { keepCovered: true });
+    // Hidden, the page reads no state; shown again it reads once.
+    refreshProjectsNav(true);
 });
 
 let projectNavigationGeneration = 0;
@@ -1051,7 +1063,7 @@ async function revealProjectQuestion(project, inst, taskId, quizId) {
 // until a history read covering it has been painted while the reader is at the
 // newest messages (DESIGN "Unread"); `paintOnly` paints without that decision.
 async function acknowledgeProjectAfterPaint(project, instance = null, { forcePaint = false, paintOnly = false, why = null } = {}) {
-    if (!project?.id || navState.activeProjectId !== project.id) return;
+    if (globalThis.document?.hidden || !project?.id || navState.activeProjectId !== project.id) return;
     const inst = instance || projectInstances.get(project.id);
     if (!inst || inst.page.hidden) return;
     const revision = Math.max(0, Number(project.visible_revision) || 0);
@@ -1216,13 +1228,18 @@ function paintMainRow() {
 }
 
 // The ☰ tells what waits behind it (owner 19.10, 3A): an amber dot while Main or a Project waits for the owner, else a
-// crimson dot while one has new messages, else nothing; its name says the same. Both placements (a page header's, a
-// room's composer row) are painted; a composer that mounted later is painted by the navigation sync that shows it.
+// crimson dot while one has new messages, else an update's dot (owner 8.12: green, red after a failed one), else
+// nothing; its name says the same. Both placements (a page
+// header's, a room's composer row) are painted; a composer that mounted later is painted by the navigation sync.
 function paintNavToggles() {
     const owner = pictureOwner(projectRooms, projectActivityIndex).any;
     const unread = (!mainOnScreen() && mainUnreadCount() > 0) || projectsNav.unreadRows().length > 0;
-    const view = markView({ owner, unread });
-    const name = owner ? 'Open navigation · something waits for you' : unread ? 'Open navigation · new messages' : 'Open navigation';
+    // update_status.js sets html[data-update-mark]; it takes the dot only where nothing else does.
+    const update = owner || unread ? '' : document.documentElement?.dataset?.updateMark || '';
+    const view = markView({ owner, unread, outcome: update === 'error' ? 'error' : update ? 'done' : '' });
+    const name = owner ? 'Open navigation · something waits for you' : unread ? 'Open navigation · new messages'
+        : update === 'error' ? 'Open navigation · the last update failed'
+            : update ? 'Open navigation · an update is waiting' : 'Open navigation';
     for (const toggle of document.querySelectorAll('[data-mobile-nav-toggle]')) {
         paintStatusMark(toggle.querySelector('.status-mark'), view);
         // Written only when it changes, so the interface language's overlay is not asked to translate it again.
@@ -1516,7 +1533,7 @@ ws.on('projects_changed', (msg) => {
 setInterval(function pollShownRoomState() { if (state.activePage === 'chat' && !document.hidden) refreshProjectsNav(false); }, 3000);
 setInterval(() => { if (!document.hidden && state.activePage !== 'chat') refreshProjectsNav(false); }, 20000);
 settingsControls = initSettings({ ...ctx, layers });
-dashboardControls = initDashboard({ ...ctx, layers });
+dashboardControls = initDashboard({ ...ctx, layers, places: restorePlaces });
 logsControls = initLogs({ ...ctx, mount: document.getElementById('dashboard-panel-logs'), setControls: dashboardControls.setControls });
 evolution = initEvolution({ ...ctx, mount: document.getElementById('dashboard-panel-evolution') });
 const tabAnswer = (tab) => (answer) => dashboardControls.setTabAnswer(tab, answer);

@@ -136,6 +136,7 @@ class ChatOutbound(ChatReferenceFields, SharedRowFrame, HostNoticeField, AgentNo
     role: Literal["user", "assistant", "system"]
     content: str
     ts: str
+    stored_history_id: NotRequired[str]  # This append's physical row; identity across text revisions, not coverage.
     ingress_accepted: NotRequired[bool]  # Canonical inbound row saved; not processing/start proof.
     ingress_dispatched: NotRequired[bool]  # This live host process accepted the row and entered its dispatch. Absence after a host restart is unknown.
     ingress_pending: NotRequired[bool]  # This live host process accepted the row and has entered or refused neither yet. A later echo or history read determines whether dispatch occurred or was refused.

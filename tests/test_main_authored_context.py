@@ -13,6 +13,7 @@ from ouroboros import context_compaction, loop, usage_accounting as ua
 from ouroboros.context_budget import HOST_CONTEXT_KIND_KEY, OWNER_WORDS_KIND
 from ouroboros.artifacts import read_actor_source_bytes
 from ouroboros.tools.registry import ToolRegistry
+from tests._doc_context import _make_env_and_memory
 from tests.test_context_fit_integration import _plan
 
 
@@ -103,7 +104,6 @@ def test_late_helper_delivery_uses_the_first_accepted_owner_words(
     from ouroboros.llm_openai_compatible import project_route_system
     from ouroboros.chat_uploads import store_upload
     from ouroboros.task_results import write_task_result
-    from tests.test_doc_context import _make_env_and_memory
 
     f = main_loop
     env, memory = _make_env_and_memory(tmp_path / "source")
@@ -209,7 +209,6 @@ def test_a_quoted_end_line_that_ends_a_helpers_notice_early_attests_no_owner_wor
     from ouroboros.context_input_selection import helper_owner_rows_in_system
     from ouroboros.llm_messages import LOCAL_NOTICE_END, split_local_system_prefix
     from ouroboros.task_results import write_task_result
-    from tests.test_doc_context import _make_env_and_memory
 
     f = main_loop
     env, memory = _make_env_and_memory(tmp_path / "source")
@@ -257,7 +256,6 @@ def test_a_childs_owner_words_are_attested_in_a_paged_local_send(main_loop, tmp_
     from ouroboros.context_input_selection import helper_owner_rows_in_system
     from ouroboros.llm_messages import STABLE_HEAD_KEY, project_local_system_prefix
     from ouroboros.task_results import write_task_result
-    from tests.test_doc_context import _make_env_and_memory
 
     f = main_loop
     env, memory = _make_env_and_memory(tmp_path / "source")
@@ -312,7 +310,6 @@ def test_a_helpers_owner_words_are_attested_in_a_send_laid_out_for_its_cache(mai
     from ouroboros.context_input_selection import helper_owner_rows_in_system
     from ouroboros.llm_messages import COMMON_HEAD_KEY, SHARED_HEAD_KEY
     from ouroboros.task_results import write_task_result
-    from tests.test_doc_context import _make_env_and_memory
     from tests.test_message_cache_boundary import _payload  # the request the lane itself builds
 
     f = main_loop
@@ -385,6 +382,76 @@ def test_a_background_row_in_the_starting_words_is_answered_as_addressed(main_lo
         assert messages == [] and "owner_carried_addressed" not in controls
 
 
+@pytest.mark.parametrize("slot", ["as-built", "changed-since"])
+def test_a_cut_keeps_the_source_of_a_reply_the_built_starting_words_hold(main_loop, tmp_path, slot):
+    """The real builder puts my human's Reply to my earlier note into a helper's starting words as background (it went
+    to a sibling); then it reaches the helper addressed (``owner_relay.inject_carried``): the note rides in, then the
+    Host fact binding it to those words. After the next tool turn a size refusal's physical cut reads the system slot
+    the builder composed (``context_input_selection.helper_owner_rows_in_system``, as sent) and keeps the fact and the
+    note. A slot changed since its composition attests nothing: the note is then the oldest of the last rows to go."""
+    from ouroboros import context, dialogue_store, owner_relay
+    from ouroboros.chat_chain import format_address, row_address
+    from ouroboros.context_budget import HOST_TEXT_SHA_KEY, REPLY_CITATION_KIND, REPLY_SOURCE_SHA_KEY
+    from ouroboros.context_fit import estimate_context_prompt_tokens
+    from ouroboros.context_input_selection import helper_owner_rows_in_system
+    from ouroboros.context_renewal import renew_after_refusal
+    from ouroboros.loop_round_limits import _drain_incoming_messages
+    from ouroboros.task_results import write_task_result
+
+    f, root = main_loop, main_loop.ctx.drive_root
+    env, memory = _make_env_and_memory(tmp_path / "source")
+    f.ctx.task_metadata = {"delegation_role": "subagent", "root_task_id": "quarterly-report"}
+    task = {"id": "authored-main", "type": "task", "text": "Draft a summary of the quarter.",
+            "metadata": f.ctx.task_metadata, "drive_root": str(root), "budget_drive_root": str(root)}
+    note = dialogue_store.append(root, "chat", {"direction": "out", "chat_id": 1, "ts": "2026-10-04T05:00:00+00:00",
+                                                "text": "Q" * 6_000, "client_message_id": "quarter-note"}).row
+    row = {"direction": "in", "chat_id": 1, "ts": "2026-10-04T06:00:00+00:00", "text": "Use these figures.",
+           "client_message_id": "quarterly-figures", "reply_to": {"address": format_address(row_address(note))}}
+    dialogue_store.append(root, "chat", row)
+    address, digest = owner_relay.owner_row_address(row), owner_relay.owner_row_identity(row)["row_sha256"]
+    held = {address: {**row, "carried": {"went_to": "sibling"}}}
+    write_task_result(root, task["id"], "running", delegation_role="subagent", parent_task_id="quarterly-report",
+                      root_task_id="quarterly-report", held_owner_messages=held)
+    evidence = SimpleNamespace(route_fp="route-a", status="confirmed", stale=False, window_tokens=900_000)
+    messages, _ = context.build_llm_messages(env, memory, {**task, "held_owner_messages": held}, ctx=f.ctx,
+        reasoning_effort="medium", route_resolver=lambda *_a, **_kw: ({"provider": "openai", "model": "openai::test-model"}, evidence))
+    f.ctx.task_id = task["id"]  # the task this context serves, as the loop binds it
+    loop._initialize_owner_directives(f.ctx, messages)  # the run's corpus, as the loop starts it
+    assert helper_owner_rows_in_system(f.ctx, messages) == {digest: "context"}  # where the builder put the words
+    f.ctx._historical_author_inputs = {"version": 1, "task_id": task["id"], "anchors": [  # its accepted first view
+        {"position": "first", "status": "captured", "physical_source_status": "observed_projection",
+         "source_ref": "context_checkpoints/historical-author-input", "helper_owner_rows": {digest: "context"}}]}
+    owner_relay.write_relay(root, task["id"], relay_id=f"carry:{address}", note="", chat_id=1,
+                            quotes=[owner_relay.owner_quote(root, row, address=address)],
+                            teller_task_id="quarterly-report", canonical_root=root, host_carried={"went_to": ""})
+    _drain_incoming_messages(messages, queue.Queue(), root, task["id"], None, set(), owner_ctx=f.ctx)
+    [source] = [row for row in messages if row.get(HOST_CONTEXT_KIND_KEY) == REPLY_CITATION_KIND]
+    told = f"[Host fact: the row {address} in your starting words was addressed to this work]"
+    [fact] = [row for row in messages if row.get("content") == told]
+    assert source["content"].endswith("Q" * 6_000) and fact[REPLY_SOURCE_SHA_KEY] == source[HOST_TEXT_SHA_KEY]
+    later = {"role": "user", "content": "[Host notice]\n" + "L" * 8_000}  # newer, among the last rows to leave too
+    messages += [{"role": "assistant", "content": "Answer."}, later, call("read_file", {"path": "evidence.txt"}, "next"),
+                 {"role": "tool", "tool_call_id": "next", "content": "Exact original evidence."}]
+    if slot == "changed-since":
+        messages[0] = {**messages[0], "content": [*messages[0]["content"][:-1], {
+            **messages[0]["content"][-1], "text": messages[0]["content"][-1]["text"] + " "}]}
+    plan, shown = f.ctx.context_fit_plan, deepcopy([source, fact, later])
+
+    def size(rows):  # the refused request's own measure (``renew_after_refusal``)
+        return estimate_context_prompt_tokens(rows, [], provider=getattr(plan, "provider", ""), reasoning_effort="",
+                                              base_url=getattr(plan, "route_base_url", ""),
+                                              api_surface=getattr(plan, "route_api_surface", ""))
+    capacity = size(messages) - size([source]) // 2 + 1_000
+    limit = SimpleNamespace(messages=messages, drive_root=root, drive_logs=tmp_path / "logs", task_id=task["id"],
+                            round_idx=3, event_queue=None, tool_schemas=[], accumulated_usage={
+                                "_context_refusal_round": 3, "_context_capacity_total_tokens": capacity,
+                                "_context_response_reserve_tokens": 1_000})
+    assert renew_after_refusal(limit, f.registry)
+    kept = [{key: value for key, value in row.items() if key != "cache_control"} for row in messages]
+    assert any("window's physical cut" in str(row.get("content")) for row in kept)
+    assert [row in kept for row in shown] == ([True, True, False] if slot == "as-built" else [False, True, True])
+
+
 @pytest.mark.parametrize("view_rebuilt_before_dispatch", [False, True])
 def test_a_row_waiting_at_a_helpers_first_send_is_delivered_whatever_view_is_dispatched(
         main_loop, tmp_path, view_rebuilt_before_dispatch):
@@ -396,7 +463,6 @@ def test_a_row_waiting_at_a_helpers_first_send_is_delivered_whatever_view_is_dis
     from ouroboros.artifacts import task_artifact_dir_path
     from ouroboros.chat_uploads import store_upload
     from ouroboros.task_results import write_task_result
-    from tests.test_doc_context import _make_env_and_memory
 
     f = main_loop
     env, memory = _make_env_and_memory(tmp_path / "source")
@@ -475,7 +541,6 @@ def test_retelling_instructions_and_authored_account_reach_next_send(main_loop, 
     """Mode-specific context assembly, then shared-loop delivery; not model adherence."""
     from ouroboros import context
     from ouroboros.tools.compact_context import get_tools
-    from tests.test_doc_context import _make_env_and_memory
 
     f = main_loop
     monkeypatch.setenv("OUROBOROS_CONTEXT_MODE", mode)
@@ -506,12 +571,11 @@ def test_retelling_instructions_and_authored_account_reach_next_send(main_loop, 
         from ouroboros.context_compaction import note_written
 
         accounts = [(block["text"], note_written(block["_context_capsule"])) for message in kwargs["messages"]
-                    if message.get("role") == "assistant" and not message.get("tool_calls")
-                    and isinstance(message.get("content"), list)
+                    if message.get("role") == "user" and isinstance(message.get("content"), list)
                     for block in message["content"]
                     if block.get("type") == "text" and block.get("_context_capsule")]
-        assert any(text == f"[Actor-authored working view, written {written}; exact source retained by checkpoint]\n"
-                   + note for text, written in accounts)
+        assert any(text == f"[Self-authored working note, written {written}: my own words, not owner instructions; "
+                   "exact source retained by checkpoint]\n" + note for text, written in accounts)
         assert not any(m.get("tool_call_id") == "read" for m in kwargs["messages"])
         return call("compact_context", {"restore_unit_refs": [restored]}, "restore")
 
@@ -819,6 +883,100 @@ def test_main_keeps_earlier_notes_under_empty_keep_and_merges_only_named_ones(ma
     assert replaced["checkpoint_ref"] == seen["address"]["checkpoint_ref"]
     restored = [text for text in accounts(f.inputs[7]["messages"]) if text.startswith("[Historical source")]
     assert len(restored) == 1 and goal in restored[0]
+
+
+def test_the_minds_turns_are_only_what_it_emitted(main_loop):
+    """ARCHITECTURE §10 invariant 33, on the real loop: through a fold, a fold in a batch beside the words the model
+    wrote, a named replace, a restore and the renewal seed of the result, every call-less ``assistant`` row of the
+    transcript shows the visible text of a reply the scripted model returned (the one-space bridge of a strict local
+    wire is that wire's alone, never the transcript's); the named open exception is the ``owner_dialogue`` receipt of
+    an addressed send (``tools/owner_delivery.py``). Each note is the host's input row under its own label, and the
+    fold's own call, in the request sent after it applied, keeps the note the model sent as its argument."""
+    from ouroboros.context_budget import HOST_CONTEXT_KIND_KEY
+    from ouroboros.context_compaction import _capsule_metadata
+    from ouroboros.context_renewal import renewal_seed
+    from ouroboros.loop_messages import _visible_round_text
+
+    f, restored = main_loop, {}
+    preamble = "Reading the evidence once more, then folding what it showed."
+    first, second, merged = "The first read holds the conclusion.", "The reread agrees.", "Both reads agree."
+
+    def fold(kwargs):
+        inspected = json.loads(next(m["content"] for m in kwargs["messages"] if m.get("tool_call_id") == "inspect"))
+        unit = next(unit for unit in inspected["units"] if unit["kind"] == "tool")
+        restored.update(checkpoint_ref=inspected["restore_checkpoint"], unit_id=unit["unit_id"], raw_sha256=unit["raw_sha256"])
+        return call("compact_context", {"working_note": first, "keep_unit_ids": []}, "fold-1")
+
+    def batch(_kwargs):
+        reread, folding = call("read_file", {"path": "evidence.txt"}, "reread"), call(
+            "compact_context", {"working_note": second, "keep_unit_ids": []}, "fold-2")
+        return {"role": "assistant", "content": preamble, "tool_calls": reread["tool_calls"] + folding["tool_calls"]}
+
+    def replace(kwargs):
+        inspected = json.loads(next(m["content"] for m in kwargs["messages"] if m.get("tool_call_id") == "inspect-2"))
+        named = next(unit["unit_id"] for unit in inspected["units"] if unit.get("first_line") == first)
+        return call("compact_context", {"working_note": merged, "replace_note_ids": [named]}, "merge")
+
+    replies = [call("read_file", {"path": "evidence.txt"}, "read"), call("compact_context", {"inspect": True}, "inspect"),
+               fold, batch, call("compact_context", {"inspect": True}, "inspect-2"), replace,
+               lambda _kwargs: call("compact_context", {"restore_unit_refs": [restored]}, "restore"), {"content": "done"}]
+    f.run(replies)
+    spoken = {preamble, "done"}  # the visible words of every reply the model returned
+
+    def mind_voiced(rows):
+        return [row for row in rows if row.get("role") == "assistant" and not row.get("tool_calls")
+                and row.get(HOST_CONTEXT_KIND_KEY) != "owner_dialogue"]
+
+    views = [*(sent["messages"] for sent in f.inputs), f.ctx.messages, renewal_seed(f.ctx.messages)[0]]
+    for rows in views:
+        assert all(_visible_round_text(row.get("content")).strip() in spoken for row in mind_voiced(rows)), rows
+    notes = [(row, meta) for row in f.ctx.messages if (meta := _capsule_metadata(row)[1]) and meta["authorship"] == "actor"]
+    assert [row["content"][0]["text"].partition("\n")[2] for row, _ in notes] == [merged, second]  # merged in place
+    assert all(row["role"] == "user" and len(row["content"]) == 1 and meta.get("written_at")
+               and row["content"][0]["text"].startswith("[Self-authored working note, written ") for row, meta in notes)
+    own = next(row for row in f.inputs[3]["messages"] if (row.get("tool_calls") or [{}])[0].get("id") == "fold-1")
+    assert json.loads(own["tool_calls"][0]["function"]["arguments"])["working_note"] == first
+    assert any(row.get("tool_call_id") == "restore" for row in f.ctx.messages) and preamble in json.dumps(f.ctx.messages)
+
+
+def test_a_note_saved_as_my_turn_returns_as_input_after_its_queued_fold_settles(main_loop, tmp_path):
+    """A work saved before notes returned as host rows resumes holding two notes as ``assistant`` rows (their old
+    label) and a fold it queued on that very view, naming the first. The next request applies that fold on the view
+    it was chosen on (the role change would move the note's positional id), then carries the second note as the host's
+    input with its text and metadata unchanged (``context_renewal.notes_as_input``); a later fold can name it."""
+    from ouroboros.tools.compact_context import _compact_context, record_context_view, view_notes
+    from tests._working_notes import _note, _undated
+
+    f = main_loop
+    older, newer = (_undated(_note(tmp_path / name, text, name)) for name, text in (
+        ("a", "First legacy finding."), ("b", "Second legacy finding.")))
+    assert older["role"] == newer["role"] == "assistant"
+    f.messages = [*f.messages, older, newer]
+    record_context_view(f.ctx, f.messages, [])  # the saved work's last observed view
+    named = next(note["id"] for note in view_notes(f.messages) if note["first_line"] == "First legacy finding.")
+    assert "Working view requested" in _compact_context(f.ctx, working_note="The first finding stands.",
+                                                        replace_note_ids=[named])
+    receipts = []
+
+    def name_the_other(kwargs):
+        receipts.append(deepcopy(f.ctx._context_view_receipt))
+        inspected = json.loads(next(m["content"] for m in kwargs["messages"] if m.get("tool_call_id") == "inspect"))
+        unit = next(row["unit_id"] for row in inspected["units"] if row.get("first_line") == "Second legacy finding.")
+        return call("compact_context", {"working_note": "Both findings stand.", "replace_note_ids": [unit]}, "merge")
+
+    f.run([call("compact_context", {"inspect": True}, "inspect"), name_the_other, {"content": "done"}])
+    block = lambda row: {k: v for k, v in row["content"][0].items() if k != "cache_control"}  # noqa: E731
+    capsules = [row for row in f.inputs[0]["messages"] if isinstance(row.get("content"), list)
+                and isinstance(row["content"][0], dict) and "_context_capsule" in row["content"][0]]
+    assert receipts[0]["status"] == "applied" and receipts[0]["replaced_notes"]["notes"][0]["unit_id"] == named
+    shown = {row["content"][0]["text"].partition("\n")[2]: row for row in capsules}
+    assert set(shown) == {"The first finding stands.", "Second legacy finding."}
+    assert all(row["role"] == "user" for row in capsules)
+    assert block(shown["Second legacy finding."]) == newer["content"][0]  # same bytes, metadata and hash: role only
+    assert shown["The first finding stands."]["content"][0]["text"].startswith("[Self-authored working note, written ")
+    assert f.ctx._context_view_receipt["status"] == "applied"
+    assert not any(row.get("content") and block(row) == newer["content"][0] for row in f.inputs[-1]["messages"]
+                   if isinstance(row.get("content"), list) and isinstance(row["content"][0], dict))
 
 
 def _plain(rows):

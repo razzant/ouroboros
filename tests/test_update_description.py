@@ -19,6 +19,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 import pytest
+from unittest import mock
 
 from ouroboros import update_letter as ul
 from ouroboros.contracts.task_constraint import TaskConstraint
@@ -49,7 +50,9 @@ def _versions(argv):
 
 @pytest.fixture(autouse=True)
 def _no_git_for_versions(monkeypatch):
-    monkeypatch.setattr(ul, "_default_git", lambda: _versions)
+    real = ul._default_git
+    monkeypatch.setattr(ul, "_default_git", lambda *_: _versions)
+    return real
 
 
 def _registry(repo, drive, **fields):
@@ -357,7 +360,7 @@ def _checked(monkeypatch, base=BASE, target=TARGET, *, check_ok=True, available=
               "current_sha": base, "latest_sha": target, "update_channel": channel, "target_ref": ref,
               "official_repo_url": "", "warnings": [] if check_ok else ["fetch_error:offline"],
               **({"checked_target_sha": target} if check_ok else {})}
-    monkeypatch.setattr(git_ops, "compute_managed_update_status", lambda fetch: dict(status))
+    monkeypatch.setattr(git_ops, "compute_managed_update_status", lambda fetch, **_: dict(status))
     monkeypatch.setattr(git_ops, "git_capture", lambda *a, **k: (1, "", ""))
     monkeypatch.setattr(git_ops, "list_official_update_tags", lambda *a, **k: [])
     monkeypatch.setattr("ouroboros.server_process.server_source_baseline", lambda: base if running is None else running)
@@ -367,6 +370,40 @@ def _checked(monkeypatch, base=BASE, target=TARGET, *, check_ok=True, available=
 def _describe(door):
     """Check and describe: no range, the server's check names it."""
     return door.client.post("/api/update/description", json={"mode": "latest"})
+
+
+@pytest.mark.parametrize("target", [TARGET, NEWER], ids=["same-target", "different-target"])
+@pytest.mark.parametrize("stored", ["absent", "empty", "unreadable", "letter"])
+def test_preflight_distinguishes_saved_prose_absence_and_failed_read(door, monkeypatch, target, stored):
+    from ouroboros import update_impact
+    from supervisor import update_merge
+
+    plan = _key(BASE, target)
+    monkeypatch.setattr(update_merge, "plan_managed_update_merge", lambda *, fetch: plan)
+    monkeypatch.setattr(update_impact, "update_effects", lambda p: {"target_sha": p["target_sha"]})
+    path = ul.record_path(door.root)
+    facts = {**plan, "commits": []}
+    if stored == "empty":
+        # A valid record can have qualification but no panel action or text.
+        ul.atomic_write_json(path, {"key": plan, "state": "none", "qualification": facts})
+    elif stored == "unreadable":
+        path.write_text("{invalid JSON", encoding="utf-8")
+    elif stored == "letter":
+        ul.atomic_write_json(path, {"key": plan, "text": "Exact saved prose.", "state": "ready", "qualification": facts})
+    before = path.read_bytes() if path.exists() else None
+    response = door.client.post("/api/update/preflight", json={})
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["merge_plan"] == plan and payload["effects"]["target_sha"] == target
+    if stored == "unreadable":
+        assert payload["letter"] is None
+    elif stored == "letter":
+        assert payload["letter"]["description_current"] is True
+        assert payload["letter"]["text"] == "Exact saved prose." and payload["letter"]["key"] == plan
+    else:
+        assert payload["letter"]["state"] == "none" and not payload["letter"].get("text")
+    assert payload["qualification"] == (facts if stored in {"empty", "letter"} else None)
+    assert (path.read_bytes() if path.exists() else None) == before and not door.pending
 
 
 def _finish(root, task_id, status):
@@ -380,7 +417,7 @@ def test_latest_admission_binds_only_the_partial_letter_in_its_own_offer(
         door, monkeypatch, history_repo, includes_earlier):  # noqa: F811
     repo, base = history_repo["repo"], history_repo["c4"]
     git = _capture_for(repo)
-    monkeypatch.setattr(ul, "_default_git", lambda: git)
+    monkeypatch.setattr(ul, "_default_git", lambda *_: git)
     feed = {"channel": "development", "ref": "managed/ouroboros"}
 
     def commit(name):
@@ -778,7 +815,7 @@ def test_late_continue_finishes_its_replaced_request_and_cannot_save_for_the_nex
     task_results.write_task_result(door.root, first, "cancelled",
                                    cancel_origin={"source": "snapshot_restore", "reason": "server_shutdown"})
     status = _checked(monkeypatch, base=base, target=middle, channel="development", ref="managed/ouroboros")
-    monkeypatch.setattr(ul, "_default_git", lambda: git)
+    monkeypatch.setattr(ul, "_default_git", lambda *_: git)
     second = _describe(door).json()
     assert second["status"] == "queued" and second["task_id"] != first
     assert ul.legal_ranges(ul.read_record(door.root)) == [second["key"]]
@@ -829,7 +866,7 @@ def test_late_continue_finishes_its_replaced_request_and_cannot_save_for_the_nex
                     ul.refresh_after_check(latest, drive_root=door.root, git=git)
             return git(cmd)
 
-        monkeypatch.setattr(ul, "_default_git", lambda: advance_during_git)
+        monkeypatch.setattr(ul, "_default_git", lambda *_: advance_during_git)
         assert save_original() == _key(base, earlier)
         assert probes == [middle, merged, base]
     else:
@@ -1337,7 +1374,7 @@ def test_a_page_closed_during_check_and_describe_cancels_only_its_wait(door, mon
     status = _checked(monkeypatch)
     entered, release = threading.Event(), threading.Event()
 
-    def slow_check(fetch):
+    def slow_check(fetch, **_):
         entered.set()
         assert release.wait(30), "the check was never released"
         return dict(status)
@@ -1377,7 +1414,7 @@ def test_two_windows_pressing_check_and_describe_at_once_admit_one_task(door, mo
     status = _checked(monkeypatch)
     both_checked = threading.Barrier(2, timeout=30)
 
-    def together(fetch):
+    def together(fetch, **_):
         both_checked.wait()
         return dict(status)
 
@@ -1393,6 +1430,457 @@ def test_two_windows_pressing_check_and_describe_at_once_admit_one_task(door, mo
     assert {outcome["task_id"] for outcome in outcomes} == {task["id"]}
 
 
+def _describe_offer(door, key=None):
+    """Describe this update: the four fields of the offer the panel shows."""
+    return door.client.post("/api/update/description", json={"mode": "offer", **(key or _key())})
+
+
+def _read_only(monkeypatch, status):
+    """The server after a successful check with no network: a passive read answers, a fetch would fail the test."""
+    import supervisor.git_ops as git_ops
+
+    reads = []
+
+    def passive(fetch, **_):
+        reads.append(fetch)
+        assert not fetch, "Describe this update fetched"
+        return dict(status)
+
+    monkeypatch.setattr(git_ops, "compute_managed_update_status", passive)
+    return reads
+
+
+def _save_check_cache(root, status):
+    from supervisor import state
+
+    state.update_state_for(root, lambda live: live.update(managed_update_cache={
+        **status, "checked_head_sha": status["current_sha"],
+    }))
+
+
+@pytest.mark.parametrize("unread", ["cached_tip", "running_sha", "recorded_offer"])
+def test_describe_offer_distinguishes_unread_from_changed(door, monkeypatch, unread):
+    _offer(door.root, state="ready", text="Previous description", revision=1,
+           **({"checked_key": None} if unread == "recorded_offer" else {}))
+    status = _checked(monkeypatch)
+    if unread == "cached_tip":
+        status.update(check_ok=None, available=False, latest_sha="", checked_target_sha="",
+                      warnings=["status_error:The last checked update could not be read from local Git."])
+    if unread == "running_sha":
+        monkeypatch.setattr("ouroboros.server_process.server_source_baseline", lambda: "")
+    _read_only(monkeypatch, status)
+    before = ul.record_path(door.root).read_bytes()
+    response = _describe_offer(door)
+    assert response.status_code == 503 and response.json()["reason"] == "offer_unavailable", response.text
+    assert door.pending == door.frames == [] and ul.record_path(door.root).read_bytes() == before
+
+
+@pytest.mark.parametrize("target", [TARGET, NEWER])
+def test_describe_offer_rechecks_the_cached_key_not_its_time(door, monkeypatch, target):
+    _offer(door.root)
+    shown = {**_checked(monkeypatch), "checked_at": "t1", "check_ok": None}
+    _read_only(monkeypatch, shown)
+    _save_check_cache(door.root, {**shown, "checked_at": "t2", "latest_sha": target})
+    reply = _describe_offer(door)
+    if target == TARGET:
+        assert reply.status_code == 200 and reply.json()["status"] == "queued", reply.text
+        assert len(door.pending) == 1
+    else:
+        assert reply.status_code == 409 and reply.json()["reason"] == "offer_changed", reply.text
+        assert door.pending == []
+
+
+def test_passive_status_and_describe_do_not_lazy_fetch_version(door, history_repo, tmp_path, monkeypatch):  # noqa: F811
+    import supervisor.git_ops as git_ops
+    from tests.test_update_letter import _git
+
+    repo, base, target = (history_repo[k] for k in ("repo", "base", "c4"))
+    _git(repo, "config", "uploadpack.allowFilter", "true")
+    _git(repo, "config", "uploadpack.allowAnySHA1InWant", "true")
+    clone = tmp_path / "promisor"
+    monkeypatch.delenv("GIT_NO_LAZY_FETCH", raising=False)
+    monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file")
+    _git(tmp_path, "clone", "--no-checkout", "--filter=blob:none", repo.as_uri(), str(clone))
+    _git(clone, "checkout", "-b", "ouroboros", base)
+    trace = tmp_path / "trace.jsonl"
+    monkeypatch.setenv("GIT_TRACE2_EVENT", str(trace))
+    version_blob = _git(repo, "rev-parse", f"{target}:VERSION")
+
+    def missing_version():
+        return f"?{version_blob}" in _git(clone, "rev-list", "--objects", "--all", "--missing=print").splitlines()
+
+    assert missing_version(), "the clone must not already have the incoming VERSION blob"
+    monkeypatch.setattr(git_ops, "current_repo_dir", lambda: clone)
+    monkeypatch.setattr(git_ops, "current_drive_root", lambda: door.root)
+    monkeypatch.setattr(git_ops, "_read_managed_repo_meta", lambda: {"managed_remote_name": "origin"})
+    monkeypatch.setattr(git_ops, "managed_branch_defaults", lambda: ("ouroboros", "ouroboros-stable"))
+    monkeypatch.setattr(git_ops, "_managed_update_target", lambda _: ("origin", "main", "origin/main"))
+    monkeypatch.setattr("supervisor.git_ops_reset._foreign", lambda *_: "")
+    monkeypatch.setattr("ouroboros.update_channels.get_update_channel", lambda: "development")
+    monkeypatch.setattr("ouroboros.server_process.server_source_baseline", lambda: base)
+    key = {**_key(base, target), "update_channel": "development", "target_ref": "origin/main"}
+    _offer(door.root, base, target, key=key, checked_key=key)
+    _save_check_cache(door.root, {**key, "latest_sha": target, "remote": "origin", "remote_branch": "main",
+                                "current_sha": base, "checked_at": "2026-12-10T12:00:00+00:00"})
+    trace.write_text("")
+    before = _git(clone, "count-objects", "-v")
+    read = door.client.get("/api/update/status")
+    assert read.status_code == 200 and read.json()["available"] is True, read.text
+    assert read.json()["latest_sha"] == target and read.json()["latest_version"] == ""
+    assert door.client.get("/api/git/log").status_code == 200  # the adjacent Recovery list is also local
+    published = _describe_offer(door, key)
+    assert published.status_code == 200 and published.json()["status"] == "queued", published.text
+    assert published.json()["update"]["latest_version"] == "" and len(door.pending) == 1
+    assert _git(clone, "count-objects", "-v") == before and missing_version()
+
+    def lazy_fetches():
+        return [row for line in trace.read_text().splitlines() if (row := json.loads(line)).get("event") == "start"
+                and "fetch" in row.get("argv", [])]
+
+    assert not lazy_fetches()
+    # Positive control: the same request outside the passive scope really hydrates the missing blob.
+    assert git_ops.git_capture(["git", "show", f"{target}:VERSION"])[1] == "1.4.0"
+    assert not missing_version() and lazy_fetches()
+
+
+@pytest.mark.parametrize("describe", [False, True], ids=["check", "check-and-describe"])
+@pytest.mark.parametrize(("expires", "remaining"), [("before-tag-index", 0), ("after-fetch", 0), ("after-fetch", 1),
+                                                    ("after-fetch", 28)],
+                         ids=["tag-index-unreconciled", "spent", "slow-read", "healthy"])
+def test_manual_check_uses_only_its_remaining_git_time_for_promised_blobs(
+        door, history_repo, tmp_path, monkeypatch, describe, expires, remaining, _no_git_for_versions):  # noqa: F811
+    """The check's one Git ceiling, spent at two different places. Time that ends between the network fetch and the
+    reconciliation of the managed tag index leaves the freshness of the feed unproven: the check does not succeed
+    and no writer is admitted. Time that ends only after the whole fetch (tag index included) leaves a successful
+    offer whose material could not be read; 1 s is spent by a slow promisor read, 28 s reads the promised blobs."""
+    from supervisor import git_ops, git_ops_updates, update_source
+    from tests.test_update_letter import _git
+
+    repo, base, target = (history_repo[k] for k in ("repo", "base", "c4"))
+    _git(repo, "config", "uploadpack.allowFilter", "true")
+    _git(repo, "config", "uploadpack.allowAnySHA1InWant", "true")
+    _git(repo, "branch", "seed", base)
+    _git(repo, "branch", "ouroboros", target)
+    clone = tmp_path / "promisor"
+    monkeypatch.delenv("GIT_NO_LAZY_FETCH", raising=False)
+    monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file")
+    _git(tmp_path, "clone", "--single-branch", "--branch", "seed", "--filter=blob:none", repo.as_uri(), str(clone))
+    _git(clone, "switch", "-c", "ouroboros")
+    version, readme = (_git(repo, "rev-parse", f"{target}:{name}") for name in ("VERSION", "README.md"))
+    monkeypatch.setattr(git_ops, "REPO_DIR", clone)
+    monkeypatch.setattr(git_ops, "current_repo_dir", lambda: clone)
+    monkeypatch.setattr(git_ops, "current_drive_root", lambda: door.root)
+    monkeypatch.setattr(git_ops, "_read_managed_repo_meta", lambda: {
+        "managed_remote_name": "origin", "managed_remote_url": repo.as_uri()})
+    monkeypatch.setattr(git_ops, "managed_branch_defaults", lambda: ("ouroboros", "ouroboros-stable"))
+    monkeypatch.setattr("supervisor.git_ops_reset._foreign", lambda *_: "")
+    monkeypatch.setenv("OUROBOROS_UPDATE_CHANNEL", "development")
+    monkeypatch.setattr("ouroboros.server_process.server_source_baseline", lambda: base)
+
+    # Real file:// Check and a real promisor repository. Advance a private clock at the remote setup, and either
+    # inside the fetch (before the tag index is reconciled) or when the whole real git_fetch_bounded has returned;
+    # model slow README hydration at the tracked runner seam.
+    clock = types.SimpleNamespace(now=0.0, monotonic=lambda: clock.now)
+    monkeypatch.setattr(update_source, "time", clock)
+    monkeypatch.setattr("ouroboros.gateway.control.time", clock)
+    monkeypatch.setattr(git_ops_updates, "monotonic", clock.monotonic)
+    monkeypatch.setattr(ul, "monotonic", clock.monotonic)
+    monkeypatch.setattr(ul, "_default_git", _no_git_for_versions)
+    monkeypatch.setattr("ouroboros.update_channels.get_managed_update_fetch_timeout_sec", lambda: 30)
+    real_run = git_ops._run_git_process_bounded
+    material_runs = []
+    fetches = []
+
+    def tracked(cmd, *, timeout, env, **kwargs):
+        if cmd[1:2] == ["log"] and cmd[-1] == "README.md":
+            material_runs.append(timeout)
+            if remaining == 1:
+                clock.now += timeout
+                return git_ops.FETCH_TIMEOUT_RC, "", "simulated slow promisor transport"
+        if cmd[1:2] == ["show"] and env.get("GIT_NO_LAZY_FETCH") != "1":
+            material_runs.append(timeout)
+        result = real_run(cmd, timeout=timeout, env=env, **kwargs)
+        if cmd[1:3] == ["remote", "set-url"]:
+            clock.now = 2.0
+        if "fetch" in cmd and "--refmap=" in cmd:
+            assert result[0] == 0, result
+            missing = _git(clone, "rev-list", "--objects", "--all", "--missing=print").splitlines()
+            assert all(f"?{blob}" in missing for blob in (version, readme))
+            fetches.append(timeout)
+            if expires == "before-tag-index":
+                clock.now = 30 - remaining  # the network fetch is done; the managed tag index is not
+        return result
+
+    real_fetch = git_ops.git_fetch_bounded
+    completed = []
+
+    def bounded_fetch(*args, **kwargs):
+        outcome = real_fetch(*args, **kwargs)
+        completed.append(outcome)
+        if expires == "after-fetch":
+            assert outcome[0] == 0, outcome  # the real, whole fetch and its tag reconciliation finished
+            clock.now = 30 - remaining
+        return outcome
+
+    monkeypatch.setattr(git_ops, "_run_git_process_bounded", tracked)
+    monkeypatch.setattr(git_ops, "git_fetch_bounded", bounded_fetch)
+    response = _describe(door) if describe else door.client.post("/api/update/check")
+    assert response.status_code == 200, response.text
+    payload = response.json()["update"] if describe else response.json()
+    assert fetches == [28] and len(completed) == 1
+    if expires == "before-tag-index":
+        rc, _out, error = completed[0]
+        assert rc == git_ops.FETCH_TIMEOUT_RC and "the managed tag index was not reconciled" in error
+        assert payload["check_ok"] is False and payload["latest_sha"] == "" and not payload["available"]
+        assert any("the managed tag index was not reconciled" in warning for warning in payload["warnings"]), payload
+        if describe:
+            assert response.json()["status"] == "check_failed" and response.json()["checked_key"] is None
+        assert door.pending == [] and door.frames == [] and material_runs == []
+        assert not ul.material_path(door.root).exists()
+        return
+    assert payload["check_ok"] is True and payload["latest_sha"] == target
+    assert len(door.pending) == int(describe)
+    if describe:
+        assert response.json()["key"] == payload["letter"]["checked_key"]
+    if remaining == 28:
+        assert payload["letter"]["material"]["commits"] == 4
+        assert payload["latest_version"] == "1.4.0" and material_runs
+        saved = json.loads(ul.material_path(door.root).read_text(encoding="utf-8"))
+        assert "second with an escaped" in saved["text"]
+    else:
+        assert material_runs == ([1] if remaining else [])
+        assert payload["latest_version"] == "" and payload["letter"]["error_kind"] == "material_unavailable"
+        assert not ul.material_path(door.root).exists()
+
+
+@pytest.mark.parametrize("field", tuple(_key()))
+@pytest.mark.parametrize("value", [None, "  ", 123], ids=["missing", "blank", "wrong-type"])
+def test_malformed_offer_is_rejected_before_any_read_or_admission(door, monkeypatch, field, value):
+    _offer(door.root)
+    reads = _read_only(monkeypatch, _checked(monkeypatch))
+    before = ul.record_path(door.root).read_bytes()
+    key = _key()
+    if value is None:
+        del key[field]
+    else:
+        key[field] = value
+    response = _describe_offer(door, key)
+    assert response.status_code == 400, response.text
+    assert reads == door.pending == door.frames == [] and ul.record_path(door.root).read_bytes() == before
+
+
+@pytest.mark.parametrize("target", ["b" * 12, "z" * 40, BASE], ids=["short", "not-hex", "same-revision"])
+def test_offer_needs_two_distinct_full_git_object_ids(door, monkeypatch, target):
+    reads = _read_only(monkeypatch, _checked(monkeypatch))
+    response = _describe_offer(door, _key(target=target))
+    assert response.status_code == 400 and not reads and not door.pending, response.text
+
+
+def test_describe_this_update_asks_for_the_offer_shown_without_a_fetch(door, tmp_path, monkeypatch):
+    """Offline after a successful check: the press only reads and admits one writer for the offer shown and last
+    checked; another window's press answers with that writer, and once it saves, the press answers current with
+    the text for that range. An automatic read never asks."""
+    _offer(door.root)
+    reads = _read_only(monkeypatch, _checked(monkeypatch))
+    first = _describe_offer(door)
+    assert first.status_code == 200, first.text
+    body = first.json()
+    assert (body["status"], body["key"], body["checked_key"]) == ("queued", _key(), _key())
+    assert body["update"]["available"] is True and body["update"]["checked_target_sha"] == TARGET
+    [task] = door.pending
+    assert task["id"] == body["task_id"] and task["metadata"]["update_description"]["key"] == _key()
+    assert door.frames == ["update_progress_changed"], "the admission tells every window; no check ran"
+    again = _describe_offer(door).json()
+    assert (again["status"], again["task_id"], again["key"]) == ("writing", body["task_id"], _key())
+    assert door.client.get("/api/update/status").status_code == 200 and len(door.pending) == 1
+    _ok(_save(_registry(tmp_path / "repo", door.root, task_id=body["task_id"]), "what a..b brings"))
+    saved = _describe_offer(door).json()
+    assert (saved["status"], saved["key"], len(door.pending)) == ("current", _key(), 1)
+    assert saved["update"]["letter"]["text"] == "what a..b brings"
+    assert reads and not any(reads)
+
+
+@pytest.mark.parametrize("change", ["feed", "newer-check", "restart", "no-update", "record-behind"])
+def test_describe_this_update_admits_nothing_for_an_offer_no_longer_shown(door, monkeypatch, change):
+    """A stale window (a feed switch, a newer check, a restart onto another base, a level check) or a record whose
+    last check named another range: 409 offer_changed, no task, the record untouched."""
+    shown = _key()
+    if change == "record-behind":
+        _offer(door.root, BASE, NEWER)  # the read says a..b, the last check recorded a..c
+    else:
+        _offer(door.root)
+    status = {"feed": lambda: _checked(monkeypatch, channel="development", ref="managed/ouroboros"),
+              "newer-check": lambda: _checked(monkeypatch, BASE, NEWER),
+              "restart": lambda: _checked(monkeypatch, running=NEWER),
+              "no-update": lambda: _checked(monkeypatch, available=False),
+              "record-behind": lambda: _checked(monkeypatch)}[change]()
+    _read_only(monkeypatch, status)
+    before = ul.record_path(door.root).read_bytes()
+    refused = _describe_offer(door, shown)
+    assert refused.status_code == 409 and refused.json()["reason"] == "offer_changed", refused.text
+    assert door.pending == [] and door.frames == [] and ul.record_path(door.root).read_bytes() == before
+    assert door.client.post("/api/update/description", json={"mode": "offer", "base_sha": BASE}).status_code == 400
+
+
+@pytest.mark.parametrize("moved", ["later-target", "other-feed", "during-admission"])
+def test_an_older_offer_is_never_current_after_a_check_found_another(door, moved):
+    """B has a saved text and was shown; the record's last successful check names C (another target, another feed, or
+    a check landing between the unlocked read and the lock). All four fields of that check are compared under the lock
+    before ``current``: the press admits nothing, creates no second author, and answers ``offer_changed``."""
+    held = {"state": "ready", "text": "about b", "revision": 1,
+            "author": {"task_id": "t", "model": "m", "requested": False}}
+    shown = {"available": True, "running_sha": BASE, "checked_target_sha": TARGET,
+             "update_channel": "stable", "target_ref": "managed/main"}
+    checked = {"later-target": _key(BASE, NEWER), "other-feed": {**_key(), "update_channel": "development"},
+               "during-admission": _key(BASE, NEWER)}[moved]
+    _offer(door.root, **held, **({"checked_key": checked} if moved != "during-admission" else {}))
+    admitted = []
+    if moved == "during-admission":  # the record moves after the first read, before the lock is taken
+        real = ul._request_view
+
+        def moving(record, *args, **kwargs):
+            view = real(record, *args, **kwargs)
+            ul.atomic_write_json(ul.record_path(door.root), {**ul.read_record(door.root), "checked_key": checked})
+            return view
+
+        with mock.patch.object(ul, "_request_view", moving):
+            outcome = ul.request_offer(shown, _key(), admit=lambda *a: admitted.append(a) or "", drive_root=door.root)
+    else:
+        outcome = ul.request_offer(shown, _key(), admit=lambda *a: admitted.append(a) or "", drive_root=door.root)
+    assert outcome["outcome"] == "offer_changed", outcome
+    assert admitted == [] and door.pending == []
+    assert ul.read_record(door.root).get("request") is None
+
+
+@pytest.mark.parametrize("inside", [True, False])
+def test_describe_this_update_replaces_only_a_partial_text_the_check_judged_inside(door, monkeypatch, inside):
+    """The press reuses the last check's own judgement: a saved a..b text inside the offered a..c is the revision the
+    writer replaces; a text the check judged outside it is not."""
+    _offer(door.root, BASE, NEWER, key=_key(), state="ready", text="about a..b", revision=1,
+           author={"task_id": "t", "model": "m", "requested": False},
+           range_witness={"base_sha": BASE, "target_sha": NEWER, "inside": {TARGET: inside}})
+    _read_only(monkeypatch, _checked(monkeypatch, BASE, NEWER))
+    body = _describe_offer(door, _key(BASE, NEWER)).json()
+    assert (body["status"], body["key"], body.get("replaces_revision")) == ("queued", _key(BASE, NEWER),
+                                                                           1 if inside else None)
+    assert ul.read_record(door.root)["request"].get("replaces_revision") == (1 if inside else None)
+
+
+def test_two_windows_pressing_describe_this_update_at_once_admit_one_task(door, monkeypatch):
+    import threading
+
+    import supervisor.git_ops as git_ops
+
+    from ouroboros.gateway import control
+
+    _offer(door.root)
+    status = _checked(monkeypatch)
+    both_read = threading.Barrier(2, timeout=30)
+
+    def together(fetch, **_):
+        assert not fetch
+        both_read.wait()
+        return dict(status)
+
+    monkeypatch.setattr(git_ops, "compute_managed_update_status", together)
+    outcomes = []
+    windows = [threading.Thread(target=lambda: outcomes.append(control._describe_latest(_key())[1])) for _ in range(2)]
+    for window in windows:
+        window.start()
+    for window in windows:
+        window.join(60)
+    assert sorted(outcome["outcome"] for outcome in outcomes) == ["queued", "writing"]
+    [task] = door.pending
+    assert {outcome["task_id"] for outcome in outcomes} == {task["id"]}
+
+
+@pytest.mark.parametrize("delay", ["before_letter", "during_letter"])
+def test_manual_checks_publish_letter_facts_only_for_the_current_cache(door, monkeypatch, history_repo, delay):  # noqa: F811
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from ouroboros import update_qualification
+    from supervisor import git_ops
+
+    base, earlier, newer = (history_repo[k] for k in ("base", "c2", "c4"))
+    prior = history_repo["c1"]
+    _offer(door.root, base, prior, state="ready", text="Previous description", revision=1)
+    status = _checked(monkeypatch, base, earlier)
+    b = {**status, "checked_at": "2026-12-10T12:00:00+00:00"}
+    c = {**b, "latest_sha": newer, "checked_target_sha": newer, "checked_at": "2026-12-10T12:00:01+00:00"}
+    latest = dict(b)
+    paused, resume, saved_c = Event(), Event(), Event()
+
+    def hold():
+        paused.set()
+        assert resume.wait(10)
+
+    def calculate(fetch, **_):
+        own = dict(latest)
+        if not fetch:
+            return {**own, "check_ok": None}
+        _save_check_cache(door.root, own)
+        if own == c:
+            saved_c.set()
+        elif delay == "before_letter":
+            hold()
+        return own
+
+    def read_reds(_):
+        if delay == "during_letter" and not paused.is_set():
+            hold()
+        return {"read": "unavailable"}
+
+    monkeypatch.setattr(git_ops, "compute_managed_update_status", calculate)
+    monkeypatch.setattr(ul, "_default_git", lambda *_: _capture_for(history_repo["repo"]))
+    monkeypatch.setattr(update_qualification, "post_merge_reds", read_reds)
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        describing = workers.submit(_describe, door)
+        try:
+            assert paused.wait(10)
+            latest.update(c)
+            second = workers.submit(door.client.post, "/api/update/check")
+            assert saved_c.wait(10)
+            if delay == "before_letter":
+                assert second.result(timeout=10).json()["letter"]["checked_key"] == _key(base, newer)
+            # C's check has cached its target. Even with B held (possibly inside _CHECK_FLIGHT), both passive routes answer.
+            fresh = door.client.get("/api/update/status")
+            assert fresh.status_code == 200 and fresh.json()["checked_target_sha"] == newer
+            assert _describe_offer(door, _key(base, earlier)).json()["reason"] == "offer_changed"
+        finally:
+            resume.set()
+        assert second.result(timeout=10).json()["letter"]["checked_key"] == _key(base, newer)
+        reply = describing.result(timeout=10)
+
+    assert reply.status_code == 200 and reply.json()["key"] == _key(base, earlier), reply.text
+    assert "replaces_revision" not in reply.json(), "B cannot borrow C's positive replacement witness"
+    record = ul.read_record(door.root)
+    assert record["checked_key"] == record["material"]["key"] == _key(base, newer)
+    assert record["text"] == "Previous description" and record["revision"] == 1
+    assert record["request"]["key"] == _key(base, earlier) and "replaces_revision" not in record["request"]
+    assert len(door.pending) == 1
+
+
+@pytest.mark.parametrize("fault", ["write_failed", "read_failed"])
+def test_unconfirmed_cache_keeps_other_check_facts_and_lends_no_witness(door, monkeypatch, fault):
+    status = _checked(monkeypatch, BASE, NEWER)
+    retained = {**status, "latest_sha": TARGET, "checked_target_sha": TARGET, "checked_at": "old"}
+    _save_check_cache(door.root, retained)
+    status["checked_at"] = "new"
+    if fault == "read_failed":
+        _save_check_cache(door.root, status)
+        monkeypatch.setattr(ul, "read_json_dict", lambda *_: None)
+    _offer(door.root, key=_key(BASE, "d" * 40), state="ready", text="Previous description", revision=3,
+           range_witness={"base_sha": BASE, "target_sha": TARGET, "inside": {"d" * 40: True}})
+    before = ul.read_record(door.root)
+    reply = _describe(door).json()
+    assert reply["status"] == "queued" and reply["key"] == _key(BASE, NEWER)
+    assert "replaces_revision" not in reply
+    record = ul.read_record(door.root)
+    assert {k: v for k, v in record.items() if k != "request"} == before
+    assert len(door.pending) == 1
+
+
 @pytest.mark.parametrize("case", ["same-revision", "new-revision", "only-later-offer"])
 def test_check_and_describe_keeps_its_own_replacement_witness_through_another_check(
         door, monkeypatch, history_repo, case):  # noqa: F811
@@ -1401,7 +1889,7 @@ def test_check_and_describe_keeps_its_own_replacement_witness_through_another_ch
 
     import supervisor.git_ops as git_ops
 
-    monkeypatch.setattr(ul, "_default_git", lambda: _capture_for(history_repo["repo"]))
+    monkeypatch.setattr(ul, "_default_git", lambda *_: _capture_for(history_repo["repo"]))
     base, earlier, asked, latest = (history_repo[name] for name in ("base", "c2", "c3", "c4"))
     if case == "only-later-offer":
         asked = history_repo["c1"]  # E includes C, but D does not.
@@ -1487,7 +1975,7 @@ def test_a_worker_save_reaches_an_open_window_through_the_supervisor(tmp_path, m
     monkeypatch.setattr("ouroboros.config.DATA_DIR", drive)
     monkeypatch.setattr(ws, "_ws_clients", [])
     monkeypatch.setattr(ws, "_event_loop", None)
-    monkeypatch.setattr(git_ops, "compute_managed_update_status", lambda fetch: {
+    monkeypatch.setattr(git_ops, "compute_managed_update_status", lambda fetch, **_: {
         "managed": True, "available": True, "current_sha": BASE, "latest_sha": TARGET, "checked_target_sha": TARGET,
         "update_channel": "stable", "target_ref": "managed/main", "check_ok": None})
     monkeypatch.setattr("ouroboros.server_process.server_source_baseline", lambda: BASE)
@@ -1621,7 +2109,7 @@ def test_main_can_read_an_ambiguous_target_only_patch_and_save_what_it_found(tmp
         return proc.returncode, proc.stdout.strip(), proc.stderr.strip()
 
     drive = tmp_path / "data"
-    monkeypatch.setattr(ul, "_default_git", lambda: capture)
+    monkeypatch.setattr(ul, "_default_git", lambda *_: capture)
     monkeypatch.setattr("ouroboros.update_qualification.post_merge_checks",
                         lambda commits, url: {"status": "unavailable", "reason": "offline", "runs": [], "missing_shas": []})
     status = {"check_ok": True, "available": True, "running_sha": base, "current_sha": base, "latest_sha": target,

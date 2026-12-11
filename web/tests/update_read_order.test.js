@@ -148,6 +148,41 @@ test('the harness wires the three readers as app.js does, and a progress notice 
     assert.deepEqual([app.summary(), app.pill()], ['Update available: 7.13.3 → 7.14.0', 'Update']);
 });
 
+test('official releases: a successful check that read the list replaces it, and an unread or failed read keeps it', async (t) => {
+    const app = start(t);
+    const releases = app.panel.querySelector('#updates-official-tags');
+    // The page keeps a shown list by its element count, which the fixture's node lacks.
+    Object.defineProperty(releases, 'childElementCount', { get: () => releases.children.length });
+    // The gateway sends `official_tags` only with a successful check that read the list.
+    const { official_tags: _none, ...cached } = offer('qa');
+    const checked = (facts = {}) => ({ ...cached, check_ok: true, ...facts });
+    const failed = { ...cached, check_ok: false, available: false, warnings: ['fetch_error:timed out'] };
+    await app.boot(cached);
+    const seen = [app.tags()];
+    const check = async (body, code) => {
+        app.routes.set('/api/update/check', response(body, code));
+        await app.press(app.panel.querySelector('#btn-update-check'));
+        while (app.asked.length) await app.answer(app.asked.shift(), cached); // a failed check's passive reread
+        seen.push(app.tags());
+    };
+    await check(failed);
+    await check(checked({ official_tags: [] }));
+    await check(failed);
+    await check(checked({ official_tags: [{ tag: 'v7.14.0', sha: 'f'.repeat(40) }] }));
+    await check(failed);
+    await check(checked());
+    await check({ error: 'Bad gateway' }, 502);
+    const { page, row } = await app.cue();
+    await app.answer(page, cached);
+    await app.answer(row, cached);
+    await check(checked({ official_tags: [] }));
+    assert.equal(app.posts('/api/update/check'), 8, 'every press sent its check');
+    const unread = 'Run a check to load official releases.';
+    const empty = 'No official releases found.';
+    assert.deepEqual(seen.map((text) => (text.includes('v7.14.0') ? 'v7.14.0' : text)),
+        [unread, unread, empty, empty, 'v7.14.0', 'v7.14.0', 'v7.14.0', 'v7.14.0', empty]);
+});
+
 // ---- (1) One installation attempt read by two readers ----------------------------------------------------------------
 
 test('a transaction that passed its check, or stopped for recovery, is not taken back by a late answer that still read the check running; a fresh attempt still appears', async (t) => {
@@ -776,7 +811,7 @@ test('a reviewed resolution, then its restart check passed: an answer still read
     await app.answer(asks.row, done);
     seen.done = app.row();
     // The menu and the closed row alike: the restart the passed check waits for stays said.
-    assert.deepEqual(seen, { requeued: RESOLVING, ready: [WAITING, 'Restart needed'], lateResolution: [WAITING, 'Restart needed'], newAttempt: RESOLVING,
+    assert.deepEqual(seen, { requeued: RESOLVING, ready: [WAITING, 'Restart'], lateResolution: [WAITING, 'Restart'], newAttempt: RESOLVING,
         done: 'Up to date · 7.14.0' });
     assert.equal(sentNothing(app), 0);
 });
@@ -836,7 +871,7 @@ const resolution = (tx, id = 7, at = 11) => offer('qa', { update_tx: { active: t
     update_progress: { operation_id: `op-${id}`, active: false, result: 'assisted_started', stage: 'applying', outcome: '', tx_attempt_id: `tx-${id}`,
         started_at: `2026-12-06T12:${at}:00Z`, stage_started_at: `2026-12-06T12:${at}:30Z`, current_generation: true } });
 const AT_WORK = resolution({ phase: 'committing_assisted' }), PASSED = resolution({ phase: 'pending_boot_smoke', pre_restart_smoke: 'passed' });
-const RESTART_READY = [`${WAITING}.`, 'restart', 'Restart needed', WAITING];
+const RESTART_READY = [`${WAITING}.`, 'restart', 'Restart', WAITING];
 
 for (const first of ['the version row', 'the page']) {
     test(`the open page, a reviewed resolution whose restart check passed, read first by ${first}: the other reader's answer that still read the resolution takes nothing back, nor do reads asked later; a new attempt and its end still speak`, async (t) => {
@@ -863,14 +898,14 @@ for (const first of ['the version row', 'the page']) {
         await app.answer(asks.row, resolution({ phase: 'committing_assisted' }, 8, 31));
         await app.answer(asks.page, PASSED);
         const RESOLVING = 'A conflicting update is being resolved under review';
-        const next = [app.summary(), app.pill(), app.row()];
+        const next = [app.summary(), app.pill(), menu(app), app.row()];
         asks = await app.cue();
         const done = current('qa', { current_version: '7.14.0', checked_at: '2026-12-06T12:40:00Z',
             update_progress: { ...resolution({}, 8, 31).update_progress, outcome: 'applied', outcome_at: '2026-12-06T12:39:00Z' } });
         await app.answer(asks.page, done);
         await app.answer(asks.row, done);
         assert.deepEqual([next, [app.summary(), app.pill(), app.row()], sentNothing(app)],
-            [[`${RESOLVING}.`, 'Resolving update…', RESOLVING], ['Up to date · 7.14.0', '', 'Up to date · 7.14.0'], 0]);
+            [[`${RESOLVING}.`, 'Updating…', 'A reviewed resolution owns this update.', RESOLVING], ['Up to date · 7.14.0', '', 'Up to date · 7.14.0'], 0]);
     });
 }
 
@@ -934,8 +969,8 @@ for (const how of ['a page read already out fails', 'the reads asked after it fa
         await app.answer(asks.page, done);
         await app.answer(asks.row, done);
         seen.done = [app.summary(), app.action().startsWith('restart'), app.row(), app.pill()];
-        const restart = ['restart', `${RESTART}.`, 'Restart needed'];
-        assert.deepEqual(seen, { told: [...restart, `${RESTART}. Restart Ouroboros to finish.`], unread: restart, closed: [RESTART, 'Restart needed'],
+        const restart = ['restart', `${RESTART}.`, 'Restart'];
+        assert.deepEqual(seen, { told: [...restart, `${RESTART}. Restart Ouroboros to finish.`], unread: restart, closed: [RESTART, 'Restart'],
             durable: restart, done: ['Up to date · 7.14.0', false, 'Up to date · 7.14.0', ''] });
         assert.deepEqual([app.posts('/api/update/apply'), app.posts('/api/command')], [1, 0], 'one apply, and no restart asked by anything but its button');
     });
@@ -955,7 +990,7 @@ for (const server of ['still owes the restart', 'was restarted from elsewhere'])
             await app.confirm();
             await pressed;
             await settle();
-            const restart = ['restart', `${RESTART}.`, 'Restart needed'];
+            const restart = ['restart', `${RESTART}.`, 'Restart'];
             assert.deepEqual([[app.action(), app.summary(), app.pill()], app.asked.length], [restart, 0], 'told at once, with no read out');
             if (showing === 'opened again by its row') { app.close(); await app.open(); } else { await app.go('settings'); await app.go('dashboard'); }
             assert.equal(app.asked.length, 1, 'the page shown again asks the server once');
@@ -1010,7 +1045,7 @@ test('a status the server could not read still read the attempt: a running one i
         started_at: '2026-12-06T12:20:00Z', stage_started_at: '2026-12-06T12:21:00Z' };
     await app.answer(asks.page, gitFailed('qa', { update_progress: running }));
     await app.answer(asks.row, gitFailed('qa', { update_progress: running }));
-    assert.deepEqual(facing(app), ['Applying the update…', 'update (held)', 'Applying update…', 'Applying the update…']);
+    assert.deepEqual([...facing(app), menu(app)], ['Applying the update…', 'update (held)', 'Updating…', 'Applying the update…', 'Applying the update…']);
 });
 
 test('a status the server could not read that names another channel keeps nothing of the channel left', async (t) => {
@@ -1025,16 +1060,20 @@ test('a status the server could not read that names another channel keeps nothin
         [UNREAD, '', false, false, 'describe', true, true]);
 });
 
-test('an explicit Check refused with the same git failure (check_ok false) is that check\'s failure, not an unread status: the menu and the closed row keep the offer', async (t) => {
+test('an explicit Check refused with the same git failure (check_ok false) is that check\'s failure, not an unread status: the menu and the closed row keep the offer, and the page reads it back under that failure', async (t) => {
     const app = start(t);
     const writing = { letter: { state: 'none', text: '', request: { task_id: 'writer-1', mode: 'latest', key: {}, status: 'running', saved: false } } };
     await app.boot(offer('qa', writing));
     app.routes.set('/api/update/check', response(gitFailed('qa', { ...writing, check_ok: false })));
-    await app.press(app.panel.querySelector('#updates-letter-action'));
-    const seen = { open: reading(app) };
+    await app.press(app.panel.querySelector('#btn-update-check'));
+    const seen = { open: reading(app).map((said) => String(said).replace(/good check was [^.]+/, 'good check was <age>')) };
+    await app.answer(app.asked.shift(), offer('qa', writing)); // the one read the failed Check asks by itself
+    seen.back = [app.pill(), app.summary(), /The last check did not finish\. Showing the last successful check\./.test(hintSaid(app)),
+        app.panel.querySelector('#btn-update-check').hidden, app.posts('/api/update/check'), app.asked.length];
     app.close();
     seen.closed = app.row();
-    assert.deepEqual(seen, { open: ['Update', ...FAILED.slice(0, 2), 'Try again when the network is available.', 'check', true, true], closed: OFFERED[1] });
+    assert.deepEqual(seen, { open: ['Update', ...FAILED.slice(0, 2), 'The last check did not finish. The last good check was <age>.', 'check (held)', 'true', 'true'],
+        back: ['Update', OFFERED[0], true, false, 1, 0], closed: OFFERED[1] });
 });
 
 // Another window chose Stable, whose first offer is another version than QA's.
@@ -1102,8 +1141,9 @@ test('the page\'s Check failed over a known offer, then one notice whose status 
     const app = start(t);
     await app.boot(offer('qa', WRITING));
     app.routes.set('/api/update/check', response({ ...status('qa', WRITING), check_ok: false, warnings: ['fetch_error:could not resolve host'] }));
-    await app.press(app.panel.querySelector('#updates-letter-action'));
+    await app.press(app.panel.querySelector('#btn-update-check'));
     const seen = { failed: facing(app) };
+    await app.answer(app.asked.shift(), gitFailed('qa', WRITING)); // the Check's own reading back of the offer
     const asks = await app.cue();
     await app.answer(asks.page, gitFailed('qa', WRITING));
     await app.answer(asks.row, gitFailed('qa', WRITING));
@@ -1112,8 +1152,11 @@ test('the page\'s Check failed over a known offer, then one notice whose status 
     seen.closed = app.row();
     await app.answer(await app.askRow(), offer('qa', WRITING));
     seen.whole = [app.pill(), app.row()];
-    assert.deepEqual(seen, { failed: [FAILED[0], 'check', '', FAILED[1]],
-        unread: ['', ...UNREFRESHED, 'Last confirmed <age>: 7.13.3 → 7.14.0 · The last check failed: fetch_error:could not resolve host', 'check', true, true],
+    // A failed check ends no standing offer (update_status.js readProvesOffer/mergeRead): the page and the closed row
+    // say the failure itself, while the version row's capsule keeps pointing at the verified offer that still stands —
+    // the unread passive read cannot erase it either (the facts of a check stay together).
+    assert.deepEqual(seen, { failed: [FAILED[0], 'check (held)', 'Update', FAILED[1]],
+        unread: ['Update', ...UNREFRESHED, 'Last confirmed <age>: 7.13.3 → 7.14.0 · The last check did not finish.', 'check', true, true],
         closed: FAILED[1], whole: ['Update', OFFERED[1]] });
 });
 
@@ -1121,20 +1164,21 @@ test('a Check the server answered as unmanaged (its official remote could not be
     const app = start(t);
     await app.boot(offer('qa', WRITING));
     app.routes.set('/api/update/check', response({ ...status('qa', WRITING), managed: false, check_ok: false, warnings: ['remote_config_error:could not set the official remote'] }));
-    await app.press(app.panel.querySelector('#updates-letter-action'));
+    await app.press(app.panel.querySelector('#btn-update-check'));
     const seen = { refused: facing(app) };
+    await app.answer(app.asked.shift(), { error: 'starting' }, 503); // the Check's own reading back of the offer
     const asks = await app.cue();
     await app.answer(asks.page, { error: 'starting' }, 503);
     await app.answer(asks.row, { error: 'starting' }, 503);
     seen.failed = reading(app);
     assert.deepEqual(seen, { refused: ['Managed updates are unavailable for this checkout.', '', '', 'Managed updates unavailable'],
-        failed: ['', ...UNREFRESHED, 'Last confirmed <age>: 7.13.3 → 7.14.0 · The last check failed: remote_config_error:could not set the official remote', 'check', true, true] });
+        failed: ['', ...UNREFRESHED, 'Last confirmed <age>: 7.13.3 → 7.14.0 · The last check could not run: the update source is not set up in this checkout.', 'check', true, true] });
 });
 
 // ---- (10) The attempt's own record orders the installation and a check's stamp only its channel; the page's own restart is the capsule's too ----
 
 const REVIEW = 'A conflicting update is being resolved under review';
-const AT_REVIEW = [`${REVIEW}.`, '', 'Resolving update…', REVIEW];
+const AT_REVIEW = [`${REVIEW}.`, '', 'Updating…', REVIEW];
 const UP_TO_DATE = ['Up to date · 7.14.0', 'describe', '', 'Up to date · 7.14.0'];
 // The server begins an attempt only while no transaction is active (control.py answers 409 "a managed update is already
 // in progress"), and a transaction whose check passed is ended by the next boot. So of two reads out together the one
@@ -1231,10 +1275,9 @@ for (const row of ['read nothing of it', 'read the server\'s record of it']) {
         while (app.asked.length) await app.answer(app.asked.shift(), current('qa', { current_version: '7.14.0', checked_at: '2026-12-06T12:45:00Z',
             update_progress: { ...OWED.update_progress, outcome: 'applied', outcome_at: '2026-12-06T12:44:00Z', current_generation: false } }));
         seen.back = facing(app);
-        // Where the row read no attempt the capsule says the restart the page asked for; where it read one, that reading stays.
-        const waiting = row === 'read nothing of it' ? ['Restart requested…', 'Restarting the server…'] : ['Restart needed', 'The update needs a restart to finish.'];
-        assert.deepEqual(seen, { told: [`${RESTART}.`, 'restart', 'Restart needed', RESTART],
-            waiting: ['Restarting the server…', 'restart (held)', waiting[0], 'Restarting the server…', waiting[1]],
+        // While the page waits on the restart it just requested, the capsule says that wait even if the row read the pre-restart `restart_required` record.
+        assert.deepEqual(seen, { told: [`${RESTART}.`, 'restart', 'Restart', RESTART],
+            waiting: ['Restarting the server…', 'restart (held)', 'Updating…', 'Restarting the server…', 'Restarting the server…'],
             back: UP_TO_DATE });
         assert.deepEqual([app.posts('/api/update/apply'), app.posts('/api/command')], [1, 1]);
     });
@@ -1261,9 +1304,9 @@ test('what Restart now rests on: this window\'s own answer stays through reads t
         wholeReadAgain: await notice(offer('qa', OWED)),
         ended: await notice(current('qa', concluded), offer('qa', { ...OWED, update_progress: { ...OWED.update_progress, current_generation: false }, checked_at: '2026-12-06T12:55:00Z' })),
         next: await notice({ ...resolution({ phase: 'committing_assisted' }, 10, 50), current_version: '7.14.0', latest_version: '7.14.1' }, current('qa', { ...concluded, checked_at: '2026-12-06T12:58:00Z' })) });
-    const restart = [`${RESTART}.`, 'restart', 'Restart needed', RESTART, '', true, true];
+    const restart = [`${RESTART}.`, 'restart', 'Restart', RESTART, '', true, true];
     assert.deepEqual(seen, { read: ['Update available: 7.13.3 → 7.14.0', 'update', 'Update', '7.13.3 → 7.14.0', '', false, true], ownAnswerThenUnread: restart, wholeRead: restart,
-        thenUnread: ['Could not refresh update status.', 'check', 'Restart needed', 'Could not refresh update status', `${RESTART}. Restart Ouroboros to finish.`, true, true],
+        thenUnread: ['Could not refresh update status.', 'check', 'Restart', 'Could not refresh update status', `${RESTART}. Restart Ouroboros to finish.`, true, true],
         wholeReadAgain: restart, ended: [...UP_TO_DATE, '', false, true], next: [...AT_REVIEW, '', true, true] });
     assert.deepEqual([app.posts('/api/update/apply'), app.posts('/api/command'), app.posts('/api/update/check')], [1, 0, 0]);
 });
@@ -1332,6 +1375,22 @@ for (const [what, read, said, closed] of [
         assert.equal(sentNothing(app), 0);
     });
 }
+
+// The SAME HEAD's passive read whose cache could not establish availability (git_ops_updates.py:
+// official_status_requires_check, no stamp of its own): its `available: false` and empty tip are the producer's
+// defaults, not findings, so the standing verified check keeps its facts together everywhere — the row keeps the
+// offer and broadcasts a reading no surface can read as "Up to date" while the offer's own arrival toast still
+// stands (Neon 1, run-8bb7d3e43305 §1).
+test('the same HEAD\u2019s unchecked passive read keeps the standing offer said by every surface, never a false "Up to date"', async (t) => {
+    const app = start(t);
+    await app.boot(offer('qa'));
+    const asks = await app.cue();
+    await app.answer(asks.page, unchecked('qa'));
+    await app.answer(asks.row, unchecked('qa'));
+    assert.deepEqual([app.summary(), app.row(), app.pill()], [OFFERED[0], OFFERED[1], 'Update'],
+        'the row\u2019s merged reading keeps the check\u2019s facts together on the page, the closed row and the capsule');
+    assert.equal(app.posts('/api/update/check'), 0, 'nothing here pressed a check');
+});
 
 // The version row asked first and its read of the HEAD before answers after the page's own later read of the new HEAD,
 // whose git status failed (HTTP 200, shared with no one): the row takes and shares it, and the page's next read fails
@@ -1489,5 +1548,39 @@ for (const [what, rowRead, stale] of [
         if (stale) assert.deepEqual(afterCheck, afterRow, 'the earlier-asked check of the HEAD before says nothing');
         else assert.equal(afterCheck[0], 'Update', 'the same revision\'s check speaks');
         assert.deepEqual([gets() - before, app.asked.length, app.posts('/api/update/check')], [1, 0, 1]);
+    });
+}
+
+// ---- (13) A manual Check whose answer never came, and one whose answer could not be read ----------------------------
+
+// Neither a lost answer nor an unreadable one proves that the check ran, that it did not, or that it finished. Each
+// press says only that gap, the last successful check stays on the page with its retry, and the raw reason is the
+// card's Details. `page` is the browser's own failed request (no answer at all); `unreadable` is an OK answer whose
+// body was cut before it said anything (api_client's requireBody).
+for (const [what, answer, cause, raw] of [
+    ['no answer at all', new TypeError('Failed to fetch'),
+        'got no answer from Ouroboros; whether it ran is unknown', "Couldn't reach Ouroboros."],
+    ['an answer that could not be read',
+        { ok: true, status: 200, json: async () => { throw new SyntaxError('Unexpected end of JSON input'); } },
+        'got an answer that could not be read; whether it ran is unknown',
+        'the response to the update check could not be read'],
+]) {
+    test(`a manual Check with ${what} says only that and keeps the last successful check`, async (t) => {
+        const app = start(t);
+        const known = offer('qa', { checked_at: '2026-12-06T12:00:00Z' });
+        await app.boot(known);
+        app.routes.set('/api/update/check', answer);
+        await app.press(app.panel.querySelector('#btn-update-check'));
+        await app.answer(app.asked.shift(), known); // the offer the failed Check reads back by itself
+        const hint = hintSaid(app);
+        assert.equal(hint.endsWith(`The last check ${cause}. Showing the last successful check.`), true, hint);
+        assert.doesNotMatch(hint, /could not start|did not finish|could not run/, 'neither a start, an absence of one nor a completion');
+        assert.deepEqual([app.action(), app.summary(), app.asked.length],
+            ['update', 'Update available: 7.13.3 → 7.14.0', 0], 'the offer of the last good check stands, with its check beside it');
+        assert.equal(app.panel.querySelector('#btn-update-check').disabled, false, 'the retry is right there');
+        assert.deepEqual(app.toasts(), [`The update check ${cause}.`]);
+        // The raw reason is the card's Details' (the stub keeps the escaped apostrophe a real DOM decodes).
+        const facts = app.panel.querySelector('#updates-facts').textContent.replace(/&#39;/g, "'");
+        assert.equal(facts.includes('Last check failed') && facts.includes(raw), true, facts);
     });
 }

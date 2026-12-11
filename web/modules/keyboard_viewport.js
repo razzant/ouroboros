@@ -132,12 +132,27 @@ export function bindKeyboardViewport({ shownRoom = () => null } = {}) {
         keyboardOpen = next;
     }
 
+    // A scroll is read on its frame, still before paint: laid out inside a scroller's scroll event (any scroller's, heard
+    // here in capture), the page can lose WebKit's scroll anchoring for that scroller (a box that keeps its own).
+    // A scroll is no reader's touch (the feed scrolls itself, and the owner's drag can be what put the keyboard away): it
+    // ends the watch once the room took a restore or the viewport is no keyboard short of the layout one; a short one
+    // stays a close in flight until a touch, which ends it and lets updateVvh take a stale height for the layout one.
+    let postBlurFrame = 0;
     const onPostBlurInput = (event) => {
-        if (event?.type !== 'scroll') watchAfterBlur(false);
-        if (updateVvh() && event?.type === 'scroll') watchAfterBlur(false);
+        if (event?.type !== 'scroll') { watchAfterBlur(false); updateVvh(); return; }
+        if (!postBlurFrame) postBlurFrame = requestAnimationFrame(() => {
+            postBlurFrame = 0;
+            if (!watchingAfterBlur) return;
+            const h = viewportHeight();
+            if (updateVvh() || !keyboardShort(window.innerHeight || h, h)) watchAfterBlur(false);
+        });
     };
 
     function watchAfterBlur(on) {
+        if (!on && postBlurFrame) {
+            if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(postBlurFrame);
+            postBlurFrame = 0;
+        }
         if (on === watchingAfterBlur) return;
         watchingAfterBlur = on;
         const method = on ? 'addEventListener' : 'removeEventListener';
@@ -170,26 +185,9 @@ export function bindKeyboardViewport({ shownRoom = () => null } = {}) {
     }
 
     // A keyboard that closes while the room keeps its height (a pinch) leaves the feed's box as it was while the
-    // composer's typing air and the feed's end let go, and WebKit's native scroll anchoring can answer that with a move
-    // of its own after the reading owner's correction (chat_reading_position.js), which then takes it for the reader's
-    // scroll. For the two frames that relayout takes the shown feed's place is the app's alone; an inline value it had
-    // comes back after.
-    let releaseFeedAnchor = null;
+    // composer's typing air and the feed's end let go: one room change, whose place the reading owner keeps (the feed
+    // has no engine anchoring of its own, style.css).
     function closeKeyboardInPlace() {
-        releaseFeedAnchor?.();
-        const style = shownRoom()?.page?.querySelector?.('#chat-messages, .chat-messages')?.style;
-        if (style) {
-            const value = style.getPropertyValue('overflow-anchor'), priority = style.getPropertyPriority('overflow-anchor');
-            let frame = 0;
-            const release = releaseFeedAnchor = () => {
-                cancelAnimationFrame(frame);
-                releaseFeedAnchor = null;
-                if (value) style.setProperty('overflow-anchor', value, priority);
-                else style.removeProperty('overflow-anchor');
-            };
-            style.setProperty('overflow-anchor', 'none');
-            frame = requestAnimationFrame(() => { frame = requestAnimationFrame(release); });
-        }
         commitRoomChange(() => applyKeyboardState(false));
     }
 
@@ -353,7 +351,6 @@ export function bindKeyboardViewport({ shownRoom = () => null } = {}) {
 
     function dispose() {
         cancelChecks();
-        releaseFeedAnchor?.();
         applyKeyboardState(false);
         syncShortRoom(shownRoom()?.page);
         document.removeEventListener('focusin', onFocusIn);

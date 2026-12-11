@@ -60,7 +60,7 @@ def test_healthy_local_model_is_ready_when_informational_binding_fails(tmp_path,
     if failure == 'metadata':
         monkeypatch.setattr(server_process, 'record_service_binding', lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError('start time unavailable')))
     elif failure == 'write':
-        monkeypatch.setattr(server_process, 'update_json_locked', lambda *_a, **_k: (_ for _ in ()).throw(OSError('read-only filesystem')))
+        monkeypatch.setattr(server_process, 'update_owner_only_json', lambda *_a, **_k: (_ for _ in ()).throw(OSError('read-only filesystem')))
     manager._wait_for_healthy(timeout=1)
     assert manager.is_running
     assert manager._proc is proc

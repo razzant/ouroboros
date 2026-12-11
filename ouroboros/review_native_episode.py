@@ -503,7 +503,7 @@ class NativeToolRoundReviewExecutor(ReviewSlotExecutor):
     def _apply_working_view(self, messages: list, schemas: list, round_idx: int) -> bool:
         from ouroboros.context_budget import ContextReclaimRequest, authored_view_fields
         from ouroboros.context_compaction import compact_tool_history_llm, context_reclaim_transcript_sha256
-        from ouroboros.tools.compact_context import FOLD_FACT_KEYS, fold_receipt_facts, residue_by_kind
+        from ouroboros.tools.compact_context import fold_facts_view, fold_receipt_facts, residue_by_kind
 
         pending = getattr(self._inspection_ctx, "_pending_compaction", None)
         if pending is None:
@@ -542,7 +542,7 @@ class NativeToolRoundReviewExecutor(ReviewSlotExecutor):
             notice = {"role": "user", "content": json.dumps({"context_view_status": receipt.status,
                        "receipt_source": ref, "reclaimed_tokens": receipt.reclaimed_tokens,
                        **({"residue": residue_by_kind(messages), "basis": "host estimates"} if receipt.status == "applied" else {}),
-                       **{key: self._view_receipt[key] for key in FOLD_FACT_KEYS if self._view_receipt.get(key)}},
+                       **{k: v for k, v in fold_facts_view(self._view_receipt, observed["messages"], stored=bool(ref)).items() if v}},
                        ensure_ascii=False)}
             messages.append(notice)
         return receipt.status == "applied"

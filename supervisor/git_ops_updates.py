@@ -15,12 +15,15 @@ this module saw at import time.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import os
 import pathlib
 import re
-from typing import Any, Dict, List, Optional, Tuple
+import threading
+from time import monotonic
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 
 
@@ -119,8 +122,10 @@ def advance_colab_recovery_point(repo: pathlib.Path, served_sha: str, result: di
 
 
 def list_versions(max_count: int = 50) -> List[Dict[str, Any]]:
-    """Return list of annotated git tags sorted newest-first."""
-    rc, raw, _ = _go().git_capture([
+    """Read tags newest-first. Restore displays a name but addresses its peeled SHA."""
+    from supervisor.update_source import capture_ref_output
+
+    rc, raw, _ = capture_ref_output([
         "git", "tag", "-l", "--sort=-creatordate",
         "--format=%(refname:short)\t%(creatordate:iso-strict)\t"
         "%(objectname)\t%(*objectname)\t%(subject)",
@@ -128,19 +133,20 @@ def list_versions(max_count: int = 50) -> List[Dict[str, Any]]:
     if rc != 0 or not raw.strip():
         return []
     versions: List[Dict[str, Any]] = []
-    for line in raw.splitlines()[:max_count]:
-        parts = line.split("\t", 4)
-        if len(parts) >= 1:
+    for line in raw.split("\n"):
+        parts = line.removesuffix("\r").split("\t", 4)
+        if parts[0]:
             # An annotated tag's commit is the peeled *objectname; a
             # lightweight tag's objectname IS the commit already.
             peeled = parts[3] if len(parts) > 3 else ""
             versions.append({
-                "tag": parts[0],
+                "tag": parts[0].encode("utf-8", "backslashreplace").decode("utf-8"),
                 "date": parts[1] if len(parts) > 1 else "",
                 "sha": peeled or (parts[2] if len(parts) > 2 else ""),
-                "message": parts[4] if len(parts) > 4 else "",
+                "message": parts[4].encode("utf-8", "surrogateescape").decode("utf-8", "replace")
+                if len(parts) > 4 else "",
             })
-    return versions
+    return versions[:max_count]
 
 
 def list_commits(max_count: int = 30) -> List[Dict[str, Any]]:
@@ -204,30 +210,30 @@ def ensure_official_update_remote() -> Tuple[bool, str]:
     return rc == 0, err
 
 
-def list_official_update_tags(max_count: int = 30) -> List[Dict[str, Any]]:
-    """Return official tags from the official managed remote, separate from local/user tags."""
-    remote_name = _go()._managed_remote_name()
-    if not _go()._has_remote(remote_name):
-        return []
-    rc, raw, _err = _go()._git_network_bounded([
-        "ls-remote", "--tags", "--refs", "--sort=-version:refname",
-        remote_name, "refs/tags/v*",
+def list_official_update_tags(max_count: int = 30) -> Optional[List[Dict[str, Any]]]:
+    """The newest official version tags as the last fetch mirrored them, never the owner's ``refs/tags``.
+
+    Local only: the check that shows them has just fetched ``refs/ouroboros-managed/tags``
+    (``git_fetch_bounded``), so listing adds no network wait. ``None`` means the list could not
+    be read (no managed remote, or Git refused); ``[]`` means it was read and holds no release.
+    ``sha`` is the tag ref's own object, an annotated tag's tag object included.
+    """
+    from supervisor.update_source import MANAGED_TAG_NAMESPACE, _is_version_tag, capture_ref_output
+
+    if not _go()._has_remote(_go()._managed_remote_name()):
+        return None
+    rc, raw, _err = capture_ref_output([
+        "git", "for-each-ref", "--sort=-version:refname",
+        "--format=%(objectname) %(refname:strip=3)", f"{MANAGED_TAG_NAMESPACE}/v*",
     ])
     if rc != 0:
-        return []
+        return None
     tags: List[Dict[str, Any]] = []
-    for line in raw.splitlines():
-        parts = line.split()
-        if len(parts) != 2:
-            continue
-        tags.append({
-            "tag": parts[1].rsplit("/", 1)[-1],
-            "sha": parts[0],
-            "source": "official",
-        })
-        if len(tags) >= max_count:
-            break
-    return tags
+    for line in raw.split("\n"):
+        sha, _space, name = line.removesuffix("\r").partition(" ")
+        if _is_version_tag(name):
+            tags.append({"tag": name, "sha": sha, "source": "official"})
+    return tags[:max_count]
 
 
 def _public_repo_url(url: str) -> str:
@@ -240,7 +246,9 @@ def _public_repo_url(url: str) -> str:
     return cleaned
 
 
-def local_changes_since_shared_base(head_sha: str, target_sha: str, ahead: int) -> Dict[str, str]:
+def local_changes_since_shared_base(
+    head_sha: str, target_sha: str, ahead: int, *, capture: Optional[Callable[[List[str]], Tuple[int, str, str]]] = None,
+) -> Dict[str, str]:
     """Whether the checkout carries content of its own against the update target.
 
     Commit counts are history: the updater's own merge commits, or a commit and
@@ -251,95 +259,88 @@ def local_changes_since_shared_base(head_sha: str, target_sha: str, ahead: int) 
     the trees are equal (HEAD with nothing ahead is the base itself). ``unknown``:
     a shallow history, several bases or none, or a Git read that failed.
     Read-only Git: no index, no lock, no network. ``ahead`` must be counted from
-    this same ``head_sha``, never from a re-read HEAD.
+    this same ``head_sha``, never from a re-read HEAD. ``capture`` is the
+    serving-Git reader; a target that lives only in the update probe's store
+    needs one that also sees that store.
     """
     unknown = {"local_changes": "unknown", "local_changes_base": ""}
+    git = capture or _go().git_capture
     if not head_sha or not target_sha:
         return {**unknown, "local_changes_reason": "unresolved_sha"}
     if not ahead:
         return {"local_changes": "absent", "local_changes_base": head_sha}
-    rc, shallow, _err = _go().git_capture(["git", "rev-parse", "--is-shallow-repository"])
+    rc, shallow, _err = git(["git", "rev-parse", "--is-shallow-repository"])
     if rc != 0 or shallow.strip() != "false":
         return {**unknown, "local_changes_reason": "shallow_history" if rc == 0 else "git_error"}
-    rc, out, _err = _go().git_capture(["git", "merge-base", "--all", head_sha, target_sha])
+    rc, out, _err = git(["git", "merge-base", "--all", head_sha, target_sha])
     bases = out.split()
     if rc != 0 or len(bases) != 1:
         reason = "several_bases" if rc == 0 and bases else "no_shared_base" if rc == 1 else "git_error"
         return {**unknown, "local_changes_reason": reason}
-    rc, trees, _err = _go().git_capture(["git", "rev-parse", f"{bases[0]}^{{tree}}", f"{head_sha}^{{tree}}"])
+    rc, trees, _err = git(["git", "rev-parse", f"{bases[0]}^{{tree}}", f"{head_sha}^{{tree}}"])
     trees = trees.split()
     if rc != 0 or len(trees) != 2:
         return {**unknown, "local_changes_reason": "git_error"}
     return {"local_changes": "absent" if trees[0] == trees[1] else "present", "local_changes_base": bases[0]}
 
 
-def compute_managed_update_status(fetch: bool = False) -> Dict[str, Any]:
-    """Return current managed-remote divergence for the UI Update panel.
+_CACHE_VALUE_KEYS = (
+    "remote", "remote_branch", "target_ref", "update_channel", "available",
+    "safe_to_apply", "latest_sha", "latest_short_sha", "latest_message",
+    "behind", "ahead", "local_changes", "local_changes_base", "checked_head_sha",
+)
+# One small in-process lock guards the two check-activity counters so the 6 h background
+# probe stays strictly subordinate to every manual, boot, and check-and-describe check.
+_CHECK_ACTIVITY_LOCK = threading.Lock()
+_CHECKS_STARTED = 0
+_CHECKS_RUNNING = 0
+_IN_FETCHING_CHECK = threading.local()
 
-    ``ahead``/``behind`` count commits (history); ``local_changes`` says whether
-    HEAD carries content of its own (``local_changes_since_shared_base``), and
-    only that or uncommitted work makes an available update unsafe to apply
-    blindly. The apply path plans from Git on its own (``merge_plan``)."""
-    branch_dev, _branch_stable = _go().managed_branch_defaults()
-    from ouroboros.update_channels import get_update_channel
-    from supervisor.git_ops_reset import _foreign
 
-    update_channel = get_update_channel()
-    remote_name, remote_branch, branch_ref = _go()._managed_update_target(update_channel)
-    # Decided first (#4696): another checkout over the launch's data root gets no remote repair, fetch, target or
-    # verified check, so a consumer that records only check_ok (update_letter.refresh_after_check) records nothing.
-    foreign = _foreign("Update check") if fetch else ""
-    official_remote_ok = True
-    official_remote_err = ""
-    if fetch and remote_name and not foreign:
-        official_remote_ok, official_remote_err = _go().ensure_official_update_remote()
-    state: Dict[str, Any] = {
-        "managed": bool(_go()._read_managed_repo_meta()),
-        "remote": remote_name,
-        "remote_branch": remote_branch,
-        "target_ref": branch_ref,
-        "official_repo_url": "",
-        "update_channel": update_channel,
-        "current_branch": "unknown",
-        "current_sha": "",
-        "current_short_sha": "",
-        "latest_sha": "",
-        "latest_short_sha": "",
-        "latest_message": "",
-        "ahead": 0,
-        "behind": 0,
-        "dirty": False,
-        "dirty_count": 0,
-        "dirty_preview": [],
-        "warnings": [],
-        "check_ok": None if not fetch else False,
-        "available": False,
-        "safe_to_apply": False,
+class _ProbeDropped(Exception):
+    """Internal sentinel: abort the probe's state write inside the state lock without writing."""
+
+
+def _cache_changed(prev: Any, snapshot: Dict[str, Any]) -> bool:
+    return not (isinstance(prev, dict) and all(prev.get(k) == snapshot.get(k) for k in _CACHE_VALUE_KEYS))
+
+
+@contextlib.contextmanager
+def fetching_update_check() -> Iterator[None]:
+    """Mark one fetching update check (manual press, boot check, or check-and-describe) in flight
+    so the 6 h probe yields before starting and drops any result it was computing."""
+    global _CHECKS_STARTED, _CHECKS_RUNNING
+    depth = getattr(_IN_FETCHING_CHECK, "depth", 0)
+    if depth == 0:
+        with _CHECK_ACTIVITY_LOCK:
+            _CHECKS_STARTED += 1
+            _CHECKS_RUNNING += 1
+    _IN_FETCHING_CHECK.depth = depth + 1
+    try:
+        yield
+    finally:
+        _IN_FETCHING_CHECK.depth = depth
+        if depth == 0:
+            with _CHECK_ACTIVITY_LOCK:
+                _CHECKS_RUNNING -= 1
+
+
+def _initial_status(
+    *, managed: bool, remote_name: str, remote_branch: str, branch_ref: str,
+    update_channel: str, fetch: bool, official_repo_url: str = "",
+) -> Dict[str, Any]:
+    return {
+        "managed": managed, "remote": remote_name, "remote_branch": remote_branch,
+        "target_ref": branch_ref, "official_repo_url": official_repo_url,
+        "update_channel": update_channel, "current_branch": "unknown",
+        "current_sha": "", "current_short_sha": "", "latest_sha": "",
+        "latest_short_sha": "", "latest_message": "", "ahead": 0, "behind": 0,
+        "dirty": False, "dirty_count": 0, "dirty_preview": [], "warnings": [],
+        "check_ok": None if not fetch else False, "available": False, "safe_to_apply": False,
     }
-    if foreign:
-        state["warnings"].append(f"foreign_checkout:{foreign}")
-        return state
-    if remote_name:
-        url_rc, remote_url, _url_err = _go().git_capture(["git", "remote", "get-url", remote_name])
-        state["official_repo_url"] = _public_repo_url(
-            remote_url.strip() if url_rc == 0 and remote_url.strip() else _go().managed_update_remote_url()
-        )
-    if not official_remote_ok:
-        state["warnings"].append(f"remote_config_error:{official_remote_err or 'unknown error'}")
-        state["managed"] = False
-        state["available"] = False
-        state["safe_to_apply"] = False
-        return state
 
-    # Fetch before recording the local base: a long network call gives a live
-    # writer time to advance HEAD, and the returned SHA becomes the apply pin.
-    fetch_failed = False
-    if fetch and remote_name:
-        rc, _out, err = _go().git_fetch_bounded(remote_name)
-        if rc != 0:
-            fetch_failed = True
-            state["warnings"].append(f"fetch_error:{err or 'unknown error'}")
-
+def _read_local_checkout(state: Dict[str, Any]) -> bool:
+    """Populate HEAD branch, SHA, and clean/dirty tree status without locking the Git index."""
     rc, branch, err = _go().git_capture(["git", "rev-parse", "--abbrev-ref", "HEAD"])
     if rc == 0:
         state["current_branch"] = branch
@@ -361,8 +362,199 @@ def compute_managed_update_status(fetch: bool = False) -> Dict[str, Any]:
         state["dirty"] = bool(dirty_lines)
         state["dirty_count"] = len(dirty_lines)
         state["dirty_preview"] = dirty_lines[:20]
-    else:
-        state["warnings"].append(f"status_error:{err or 'unknown error'}")
+        return True
+    state["warnings"].append(f"status_error:{err or 'unknown error'}")
+    return False
+
+
+def _evaluate_update_target(
+    state: Dict[str, Any], target_ref: str, latest_sha: str, *,
+    capture: Optional[Callable[[List[str]], Tuple[int, str, str]]] = None,
+) -> bool:
+    """Populate target metadata, divergence counts, and local-content classification from Git."""
+    git = capture or _go().git_capture
+    state["target_ref"] = target_ref
+    state["latest_sha"] = latest_sha
+    state["latest_short_sha"] = latest_sha[:8]
+
+    rc, latest_msg, _err = git(["git", "log", "-1", "--format=%s", latest_sha])
+    if rc == 0:
+        state["latest_message"] = latest_msg
+
+    head = state["current_sha"]  # the captured HEAD: counts, local_changes and the cache describe one tree
+    rc, counts, err = git(
+        ["git", "rev-list", "--left-right", "--count", f"{head}...{latest_sha}"]
+    ) if head else (1, "", "HEAD is unresolved")
+    if rc == 0:
+        try:
+            ahead, behind = (int(part) for part in counts.split())
+        except Exception:
+            ahead, behind = 0, 0
+            state["warnings"].append(f"divergence_parse_error:{counts}")
+        else:
+            state["check_ok"] = True
+            state.update(local_changes_since_shared_base(state["current_sha"], latest_sha, ahead, capture=git))
+        state["ahead"] = ahead
+        state["behind"] = behind
+        state["available"] = behind > 0
+        state["safe_to_apply"] = (
+            behind > 0 and not state["dirty"] and state.get("local_changes") == "absent"
+        )
+    elif err:
+        state["warnings"].append(f"divergence_error:{err}")
+    return bool(state["check_ok"])
+
+
+def probe_managed_update_status(
+    *, owner_busy: Optional[Callable[[], bool]] = None
+) -> Tuple[Dict[str, Any], str, bool]:
+    """Isolated 6 h background discovery probe: fetches only the selected feed into the update probe's
+    own bare Git under the installation's data (``state/update-probe.git``), where its objects, refs
+    and ``FETCH_HEAD`` stay. The serving checkout is only read: a comparison with the local HEAD
+    lends the probe's objects to that one read child. Strictly subordinate to manual, boot, and
+    check-and-describe checks and to owner updates.
+    Returns ``(status, aborted_reason, published)``: ``published`` is true only when the state store
+    committed this probe's record, whether or not the feed's tip changed."""
+    from ouroboros.git_observation import local_git_objects
+    from ouroboros.update_channels import get_update_channel
+    from supervisor import state as sup_state
+    from supervisor.git_ops_reset import _foreign
+
+    if owner_busy is not None and owner_busy():
+        return {}, "owner", False
+    with _CHECK_ACTIVITY_LOCK:
+        if _CHECKS_RUNNING > 0:
+            return {}, "press", False
+        started = _CHECKS_STARTED
+    update_channel = get_update_channel()
+    meta = _go()._read_managed_repo_meta()
+    remote_name, remote_branch, branch_ref = _go()._managed_update_target(update_channel) if meta else ("", "", "")
+    if not meta or not remote_name or not branch_ref or _foreign("Update check"):
+        return {}, "", False
+    if sup_state.read_state(_go().current_drive_root()).quality == "uninitialized":
+        return {}, "", False
+    remote_url = _go().managed_update_remote_url(meta)
+    rc, _out, _err = _go()._update_source.git_fetch_probe_bounded(remote_url, update_channel=update_channel)
+    if rc != 0:
+        # A category, never the remote's stderr: the automatic probe's log carries no text from the network.
+        log.info("background update probe fetch failed (%s)",
+                 "timeout" if rc == _go()._update_source.FETCH_TIMEOUT_RC else "error")
+        return {}, "", False
+    branch_dev, _branch_stable = _go().managed_branch_defaults()
+    state = _initial_status(
+        managed=True, remote_name=remote_name, remote_branch=remote_branch,
+        branch_ref=branch_ref, update_channel=update_channel, fetch=True,
+        official_repo_url=_public_repo_url(remote_url),
+    )
+    with local_git_objects():
+        if not _read_local_checkout(state) or state["current_branch"] != branch_dev:
+            return {}, "", False
+    probe_read, serving_read = _go()._update_source.probe_readers()
+    target_ref, latest_sha, _err = _go()._update_source.resolve_managed_update_target(
+        remote_name, remote_branch, branch_ref,
+        update_channel=update_channel, capture=probe_read, probe=True,
+    )
+    if not target_ref or not latest_sha or not _evaluate_update_target(
+            state, target_ref, latest_sha, capture=serving_read):
+        return {}, "", False
+    state["checked_target_sha"] = latest_sha
+    snapshot = {key: state.get(key) for key in _CACHE_VALUE_KEYS[:-1]}
+    # The HEAD the counts and local_changes describe: a later reader that sees
+    # another HEAD knows the cached content fact is not about its tree.
+    snapshot["checked_head_sha"] = state["current_sha"]
+    snapshot["checked_at"] = _go().utc_now_iso()
+    published = False
+    aborted = ""
+
+    def _publish(saved: Dict[str, Any]) -> None:
+        nonlocal published, aborted
+        with _CHECK_ACTIVITY_LOCK:
+            if _CHECKS_STARTED != started or _CHECKS_RUNNING > 0:
+                aborted = "press"
+                raise _ProbeDropped()
+        if get_update_channel() != update_channel:
+            raise _ProbeDropped()
+        if owner_busy is not None and owner_busy():
+            aborted = "owner"
+            raise _ProbeDropped()
+        prev = saved.get("managed_update_cache")
+        # The same tip keeps its facts and takes only the new time; a page reading again sees a fresh check.
+        saved["managed_update_cache"] = (
+            snapshot if _cache_changed(prev, snapshot) else {**prev, "checked_at": snapshot["checked_at"]}
+        )
+        published = True
+
+    try:
+        sup_state.update_state_for(_go().current_drive_root(), _publish)
+    except _ProbeDropped:
+        return {}, aborted, False
+    except sup_state.StateUnavailable as exc:
+        log.debug("background update probe skipped state publish (%s)", exc.reason, exc_info=True)
+        return {}, "", False
+    except Exception:
+        log.debug("background update probe state publish failed", exc_info=True)
+        return {}, "", False
+    state["checked_at"] = snapshot["checked_at"]
+    return state, "", published
+
+
+def compute_managed_update_status(fetch: bool = False, *, git_deadline: float | None = None) -> Dict[str, Any]:
+    """Return current managed-remote divergence for the UI Update panel.
+
+    ``ahead``/``behind`` count commits (history); ``local_changes`` says whether
+    HEAD carries content of its own (``local_changes_since_shared_base``), and
+    only that or uncommitted work makes an available update unsafe to apply
+    blindly. The apply path plans from Git on its own (``merge_plan``).
+    A manual check passes a deadline it also uses for the description's Git reads."""
+    if fetch:
+        with fetching_update_check():
+            return _compute_managed_update_status(fetch=True, git_deadline=git_deadline)
+    return _compute_managed_update_status(fetch=False)
+
+
+def _compute_managed_update_status(*, fetch: bool, git_deadline: float | None = None) -> Dict[str, Any]:
+    branch_dev, _branch_stable = _go().managed_branch_defaults()
+    from ouroboros.update_channels import get_update_channel
+    from supervisor.git_ops_reset import _foreign
+
+    update_channel = get_update_channel()
+    remote_name, remote_branch, branch_ref = _go()._managed_update_target(update_channel)
+    # Decided first (#4696): another checkout over the launch's data root gets no remote repair, fetch, target or
+    # verified check, so a consumer that records only check_ok (update_letter.refresh_after_check) records nothing.
+    foreign = _foreign("Update check") if fetch else ""
+    state = _initial_status(
+        managed=bool(_go()._read_managed_repo_meta()), remote_name=remote_name,
+        remote_branch=remote_branch, branch_ref=branch_ref, update_channel=update_channel, fetch=fetch,
+    )
+    if foreign:
+        state["warnings"].append(f"foreign_checkout:{foreign}")
+        return state
+
+    # Fetch before recording the local base: a long network call gives a live
+    # writer time to advance HEAD, and the returned SHA becomes the apply pin.
+    fetch_failed = False
+    if remote_name:
+        official_remote_ok, official_remote_err = _go().ensure_official_update_remote() if fetch else (True, "")
+        url_rc, remote_url, _url_err = _go().git_capture(["git", "remote", "get-url", remote_name])
+        state["official_repo_url"] = _public_repo_url(
+            remote_url.strip() if url_rc == 0 and remote_url.strip() else _go().managed_update_remote_url()
+        )
+        if not official_remote_ok:
+            state["warnings"].append(f"remote_config_error:{official_remote_err or 'unknown error'}")
+            state["managed"] = False
+            return state
+        if fetch:
+            remaining = git_deadline - monotonic() if git_deadline is not None else None
+            if remaining is not None and remaining <= 0:
+                rc, err = _go().FETCH_TIMEOUT_RC, "The check's Git time ran out before fetching."
+            else:
+                bound = {} if remaining is None else {"timeout": remaining}
+                rc, _out, err = _go().git_fetch_bounded(remote_name, update_channel=update_channel, **bound)
+            if rc != 0:
+                fetch_failed = True
+                state["warnings"].append(f"fetch_error:{err or 'unknown error'}")
+
+    if not _read_local_checkout(state):
         return state
 
     if fetch_failed:
@@ -374,7 +566,10 @@ def compute_managed_update_status(fetch: bool = False) -> Dict[str, Any]:
         state["warnings"].append(f"managed_update_requires_branch:{branch_dev}")
         return state
     if not fetch:
-        cached_target_ref, _cached_target_sha, _cached_target_error = (
+        # A cached target the background probe discovered may exist only in the probe's own Git:
+        # these reads also see it, without lending it to any writer (``update_source.probe_readers``).
+        probe_read, serving_read = _go()._update_source.probe_readers()
+        cached_target_ref, cached_target_sha, _cached_target_error = (
             _go()._resolve_managed_update_target(
                 remote_name, remote_branch, branch_ref, update_channel
             )
@@ -387,18 +582,44 @@ def compute_managed_update_status(fetch: bool = False) -> Dict[str, Any]:
             saved = {} if _foreign("Update cache read") else sup_state.load_state_for(
                 _go().current_drive_root(), fallback=_go().load_state)  # another checkout's cache is not this one's
             cache = (saved or {}).get("managed_update_cache") or {}
-            identity_matches = all(
+            feed_matches = all(
                 str(cache.get(key) or "") == str(state.get(key) or "")
-                for key in ("remote", "remote_branch", "target_ref", "update_channel")
+                for key in ("remote", "remote_branch", "update_channel")
             )
+            cached_ref = str(cache.get("target_ref") or "")
             cached_sha = str(cache.get("latest_sha") or "")
+            if feed_matches and update_channel == "stable":
+                # Validate the specific published tag and commit without searching probe refs for newer tags.
+                # If install refs already hold a newer valid release than the cached probe tag, do not serve
+                # the stale cache: fall back to the base "needs a check" state on install refs' target_ref.
+                cached_ver = _go()._update_source.release_tag_version(cached_ref)
+                install_ver = _go()._update_source.release_tag_version(cached_target_ref)
+                if cached_target_ref and cached_ref == cached_target_ref and (
+                    not cached_target_sha or not cached_sha or cached_target_sha == cached_sha
+                ):
+                    identity_matches = True
+                elif (
+                    cached_ref
+                    and cached_sha
+                    and cached_ver is not None
+                    and (install_ver is None or cached_ver > install_ver)
+                    and _go()._update_source.stable_target_matches(
+                        remote_name, cached_ref, cached_sha, capture=serving_read, probe_capture=probe_read
+                    )
+                ):
+                    state["target_ref"] = cached_ref
+                    identity_matches = True
+                else:
+                    identity_matches = False
+            else:
+                identity_matches = feed_matches and cached_ref == str(state.get("target_ref") or "")
             consumed = bool(cached_sha and cached_sha == state["current_sha"])
             if cached_sha and state["current_sha"] and not consumed:
-                consumed = _go().git_capture(
+                consumed = serving_read(
                     ["git", "merge-base", "--is-ancestor", cached_sha, state["current_sha"]]
                 )[0] == 0
             # Counted from the HEAD captured above, never a re-read one ("...X" alone would mean HEAD).
-            counts_rc, cached_counts, _counts_error = _go().git_capture(
+            counts_rc, cached_counts, _counts_error = serving_read(
                 ["git", "rev-list", "--left-right", "--count", f"{state['current_sha']}...{cached_sha}"]
             ) if cached_sha and state["current_sha"] else (1, "", "")
             try:
@@ -408,6 +629,8 @@ def compute_managed_update_status(fetch: bool = False) -> Dict[str, Any]:
             except Exception:
                 counts_rc, cached_ahead, cached_behind = 1, 0, 0
             divergence_validated = not cached_sha or consumed or counts_rc == 0
+            if identity_matches and not divergence_validated:
+                state["warnings"].append("status_error:The last checked update could not be read from local Git.")
             if identity_matches and divergence_validated and str(cache.get("checked_at") or ""):
                 # Additive truthfulness: the passive read discloses WHEN the
                 # official channel was last actually checked, even when the
@@ -445,7 +668,8 @@ def compute_managed_update_status(fetch: bool = False) -> Dict[str, Any]:
                     "from_cache": True,
                 })
                 # Recomputed for the captured HEAD, like the counts: never the cached verdict.
-                state.update(local_changes_since_shared_base(state["current_sha"], cached_sha, cached_ahead))
+                state.update(local_changes_since_shared_base(
+                    state["current_sha"], cached_sha, cached_ahead, capture=serving_read))
                 state["safe_to_apply"] = not state["dirty"] and state["local_changes"] == "absent"
             elif identity_matches and cached_sha and counts_rc == 0:
                 # Nothing incoming (e.g. a commit of its own adopted on top of the tip): this HEAD's relation to the
@@ -454,8 +678,10 @@ def compute_managed_update_status(fetch: bool = False) -> Dict[str, Any]:
                 if str(cache.get("checked_head_sha") or "") == state["current_sha"] and cache.get("local_changes"):
                     state.update({key: str(cache.get(key) or "") for key in ("local_changes", "local_changes_base")})
                 else:
-                    state.update(local_changes_since_shared_base(state["current_sha"], cached_sha, cached_ahead))
+                    state.update(local_changes_since_shared_base(
+                        state["current_sha"], cached_sha, cached_ahead, capture=serving_read))
         except Exception:
+            state["warnings"].append("status_error:The last official check could not be read.")
             log.debug("managed update status cache overlay failed", exc_info=True)
         return state
     if not _go()._has_remote(remote_name):
@@ -468,34 +694,7 @@ def compute_managed_update_status(fetch: bool = False) -> Dict[str, Any]:
     if not target_ref or not latest_sha:
         state["warnings"].append(f"target_ref_error:{target_error or branch_ref}")
         return state
-    state["target_ref"] = target_ref
-    state["latest_sha"] = latest_sha
-    state["latest_short_sha"] = latest_sha[:8]
-
-    rc, latest_msg, _err = _go().git_capture(["git", "log", "-1", "--format=%s", latest_sha])
-    if rc == 0:
-        state["latest_message"] = latest_msg
-
-    head = state["current_sha"]  # the captured HEAD: counts, local_changes and the cache describe one tree
-    rc, counts, err = _go().git_capture(["git", "rev-list", "--left-right", "--count", f"{head}...{latest_sha}"]
-                                        ) if head else (1, "", "HEAD is unresolved")
-    if rc == 0:
-        try:
-            ahead, behind = (int(part) for part in counts.split())
-        except Exception:
-            ahead, behind = 0, 0
-            state["warnings"].append(f"divergence_parse_error:{counts}")
-        else:
-            state["check_ok"] = True
-            state.update(local_changes_since_shared_base(state["current_sha"], latest_sha, ahead))
-        state["ahead"] = ahead
-        state["behind"] = behind
-        state["available"] = behind > 0
-        state["safe_to_apply"] = (behind > 0 and not state["dirty"]
-                                  and state.get("local_changes") == "absent")
-    elif err:
-        state["warnings"].append(f"divergence_error:{err}")
-    if not state["check_ok"]:
+    if not _evaluate_update_target(state, target_ref, latest_sha):
         # A failed divergence read is NOT a completed check: minting checked_at
         # here (or overwriting the last good cache) would let a later passive
         # read present the failure as a verified "up to date" (wave-2 review
@@ -503,14 +702,7 @@ def compute_managed_update_status(fetch: bool = False) -> Dict[str, Any]:
         return state
     state["checked_target_sha"] = latest_sha
     try:
-        snapshot = {
-            key: state.get(key)
-            for key in (
-                "remote", "remote_branch", "target_ref", "update_channel", "available",
-                "safe_to_apply", "latest_sha", "latest_short_sha", "latest_message",
-                "behind", "ahead", "local_changes", "local_changes_base",
-            )
-        }
+        snapshot = {key: state.get(key) for key in _CACHE_VALUE_KEYS[:-1]}
         # The HEAD the counts and local_changes describe: a later reader that sees
         # another HEAD knows the cached content fact is not about its tree.
         snapshot["checked_head_sha"] = state["current_sha"]

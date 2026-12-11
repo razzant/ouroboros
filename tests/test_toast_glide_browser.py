@@ -12,6 +12,7 @@ from tests import test_subscription_setup_browser as setup_browser
 from tests._phone_room_shared import VIEWPORT
 from tests.settings_browser_helpers import open_settings
 from tests.test_design_system_gate_browser import PROJECTS, rest, save_evidence, seed_page, settle
+from tests.test_update_toast_delivery_browser import RECORD, WRITE_RECORD
 from tests.ui_clipboard_sink import INSTALL, recorded
 
 subscription_ui = setup_browser.subscription_ui
@@ -481,6 +482,86 @@ def test_a_timed_hurry_refusal_fades_only_where_its_words_are_cut(toast_ui, tmp_
         assert facts['after_words_press'] == [{'hiding': False, 'text': 'Saved.'}], 'a press on the words leaves the notice'
         toast.get_by_role('button', name='Dismiss notice').click()
         toast.wait_for(state='detached')
+    finally:
+        save_evidence(tmp_path, name, facts)
+        page.close()
+
+
+def test_update_arrival_waits_out_an_overflowing_toast_stack_without_claiming_or_scrolling(toast_ui, tmp_path):
+    """Astra 4 / C4: when a retained notice already fills #toast-stack so an arriving update toast would lie wholly
+    outside the visible scrollport, the update toast is removed without claiming the SHA or moving the reader's scroll
+    position, and reconsiders once space opens."""
+    page = _open(toast_ui, *PHONE)
+    name = f'toast-update-overflow-{toast_ui["engine"]}'
+    facts = {}
+    sha_a, sha_b = 'a' * 40, 'b' * 40
+    retained_text = 'The task has not confirmed its current action. ' * 40 + 'Keep reading this notice.'
+    try:
+        page.evaluate(WRITE_RECORD, None)
+        facts['step1'] = page.evaluate("""async ([text, shaA]) => {
+            const { showToast } = await import('/static/modules/toast.js');
+            const { createUpdateAnnouncement } = await import('/static/modules/update_announcement.js');
+            window.__testAnnounce = createUpdateAnnouncement({ openUpdates() { window.__openedUpdates = true; } });
+            const retained = showToast(text, 'warn', { ttl: 0, haptic: false });
+            const stack = document.getElementById('toast-stack');
+            await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+            stack.scrollTop = 40;
+            await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+            const scrollBefore = stack.scrollTop;
+            window.__testAnnounce.sync(shaA, { channel: 'development' });
+            await new Promise((r) => setTimeout(r, 80));
+            const toasts = [...stack.querySelectorAll('.toast:not(.is-hiding)')];
+            return {
+                scrollBefore,
+                scrollAfter: stack.scrollTop,
+                clientHeight: stack.clientHeight,
+                retainedHeight: retained.offsetHeight,
+                toastCount: toasts.length,
+                hasUpdateToast: toasts.some((n) => n.textContent.includes('An update to Ouroboros is available')),
+            };
+        }""", [retained_text, sha_a])
+        facts['step1']['seenRaw'] = page.evaluate(RECORD)
+        assert facts['step1']['retainedHeight'] > facts['step1']['clientHeight'], facts
+        assert facts['step1']['toastCount'] == 1 and not facts['step1']['hasUpdateToast'], facts
+        assert facts['step1']['seenRaw'] == '', 'overflowing stack must not claim the SHA'
+        assert facts['step1']['scrollAfter'] == facts['step1']['scrollBefore'] == 40, 'must never move reader scrollTop'
+
+        # Dismissing the retained notice opens space: the deferred update toast mounts visibly and claims sha_a.
+        page.locator(f'{STACK} .toast').first.get_by_role('button', name='Dismiss notice').click()
+        update_toast = page.locator(f'{STACK} .toast:not(.is-hiding)', has_text='An update to Ouroboros is available')
+        update_toast.wait_for(state='visible', timeout=3000)
+        rest(page)
+        facts['after_dismiss'] = page.evaluate("""async () => {
+            const stack = document.getElementById('toast-stack');
+            const toast = [...stack.querySelectorAll('.toast:not(.is-hiding)')]
+                .find((n) => n.textContent.includes('An update to Ouroboros is available'));
+            const s = stack.getBoundingClientRect(), t = toast.getBoundingClientRect();
+            return {
+                visibleInStack: t.top >= s.top - 1 && t.bottom <= s.bottom + 1,
+            };
+        }""")
+        facts['after_dismiss']['seen'] = json.loads(page.evaluate(RECORD) or '{}')
+        assert facts['after_dismiss']['visibleInStack'] is True, facts
+        assert sha_a in facts['after_dismiss']['seen'].get('seen', []), facts
+        update_toast.get_by_role('button', name='Dismiss notice').click()
+        update_toast.wait_for(state='detached')
+
+        # Second build under overflow: an unobstructed peer claims sha_b first; once space opens here, nothing shows.
+        page.evaluate("""async ([text, shaB]) => {
+            const { showToast } = await import('/static/modules/toast.js');
+            showToast(text, 'warn', { ttl: 0, haptic: false });
+            await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+            window.__testAnnounce.sync(shaB, { channel: 'development' });
+            await new Promise((r) => setTimeout(r, 80));
+        }""", [retained_text, sha_b])
+        facts['peer_overflow'] = {'unclaimed': sha_b not in page.evaluate(RECORD)}
+        page.evaluate(WRITE_RECORD, {'seen': [sha_a, sha_b], 'channels': {'development': sha_b}})
+        assert facts['peer_overflow']['unclaimed'] is True, facts
+        page.locator(f'{STACK} .toast').first.get_by_role('button', name='Dismiss notice').click()
+        page.locator(f'{STACK} .toast').wait_for(state='detached')
+        page.wait_for_timeout(150)
+        assert page.locator(f'{STACK} .toast').count() == 0, 'peer-claimed SHA must stay silent once space opens'
+        page.evaluate("() => window.__testAnnounce?.dispose?.()")
     finally:
         save_evidence(tmp_path, name, facts)
         page.close()

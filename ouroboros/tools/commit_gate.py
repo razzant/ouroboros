@@ -896,7 +896,7 @@ def deterministic_preflight(ctx: ToolContext, commit_message: str, paths: Option
 
 
 def run_commit_preflight(ctx: ToolContext, reviewer: str, *, commit_message: str, goal: str, scope: str,
-                         review_rebuttal: str) -> Dict[str, Any]:
+                         review_rebuttal: str, collected_paths=()) -> Dict[str, Any]:
     """The author's preflight (decision 3A): ``review_change(subject=worktree, surface=preflight,
     reviewers=[reviewer])`` over the system repository. It informs and never gates (the commit
     panel holds the gate). The fact follows the record, as the checkout's look does
@@ -911,6 +911,23 @@ def run_commit_preflight(ctx: ToolContext, reviewer: str, *, commit_message: str
     from ouroboros.tools import review_change as rc
     from ouroboros.usage_accounting import BudgetExceeded
 
+    if collected_paths:
+        # Collection is independent of the working bytes, but a new paid worktree look is not.
+        import subprocess
+        from ouroboros.tools.git_plumbing import prepared_index_drift
+        from ouroboros.utils import path_for_prose
+
+        try:
+            drift = prepared_index_drift(ctx, collected_paths)
+            detail = "selected working files now differ from the prepared index: " + ", ".join(
+                map(path_for_prose, sorted(drift))) if drift else ""
+        except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+            detail = f"the selected working files could not be checked ({exc})"
+        if detail:
+            note = f"Preflight by {reviewer} was not performed: {detail}."
+            ctx.emit_progress_fn(note)
+            ctx._review_advisory.append(note)
+            return {"status": "not_performed", "record_id": "", "reviewer": reviewer, "reason": "worktree_revalidation_failed"}
     ctx.emit_progress_fn(f"Preparing worktree preflight for {reviewer}...")
     try:
         result = rc.run_review_change(ctx, root="system_repo", subject="worktree", surface="preflight",
@@ -980,6 +997,7 @@ def _return_commit_feedback(ctx: ToolContext, message: str, started: float, befo
     from ouroboros.tools import git as git_mod
     from ouroboros.review_state import load_state, make_repo_key
     from ouroboros.mutation_attribution import selection_disclosure
+    from ouroboros.tools.git_plumbing import StagingHandbackUnavailable, unstaged_edits_sentence
 
     gap = selection_disclosure(getattr(ctx, "_commit_attribution", None))  # the reviewed composition's attribution gap
     note = (gap + " " if gap else "") + note
@@ -1025,8 +1043,15 @@ def _return_commit_feedback(ctx: ToolContext, message: str, started: float, befo
                      getattr(ctx, "_review_detached_operations", []) or []) else "An addressed message reached you")
             note = (event + " while the reviewers ran: this call returned and their paid work continues separately; "
                     + left_wave_terms(commit=True) + " " + note)
+    if unstaged := unstaged_edits_sentence(ctx, settled=not pending):  # #5180: read before the undo spends its record
+        note += unstaged + " "
     if not pending:  # what was not undone rides the returned outcome (``_reporting_unsettled_staging``)
-        ctx._staging_left = git_mod._settle_own_staging(ctx, retain=False, collected_wave=True)
+        try:
+            ctx._staging_left = git_mod._settle_own_staging(ctx, retain=False, collected_wave=True)
+        except StagingHandbackUnavailable as exc:
+            return {"status": "blocked", "message": (f"⚠️ {exc}. No index entry was undone. The saved review is "
+                    "unchanged; retry the collection at $0 once the attempt is writable.\n"
+                    + json.dumps({"review_reference": reference}, default=str))}
     record = record_with_continuation_candidates(ctx, reference.get("review_record_id"))
     offers = offered_now(ctx, root, row, record) if record else {}
     if offers.get("continuable_seats"):
@@ -1124,7 +1149,7 @@ def bind_author_commit_candidate(ctx: ToolContext, commit_message: str, pre_fing
     from ouroboros.tools.review_collection import disclose_subject_delta
     author["subject_delta"] = disclose_subject_delta(ctx, pre_fingerprint)  # published before the tests and Git
     ctx._author_commit_record = author
-    staged = git_mod.run_cmd(["git", "diff", "--cached", "--name-status"], cwd=ctx.repo_dir)
+    staged = git_mod.run_cmd(["git", "diff", "--cached", "--name-status", "--ignore-submodules=none"], cwd=ctx.repo_dir)
     return _preflight_check(commit_message, format_name_status_for_preflight(staged), ctx.repo_dir,
                             neutral_allowed=_neutral_commit_allowed(ctx))
 
@@ -1205,8 +1230,9 @@ def _read_only_why(ctx, attempt, record, staged):
 
 def commit_readback_text(ctx, attempt, record, staged, result, lead):
     from ouroboros.review_ledger import open_additional_seats
-    from ouroboros.tools.review_collection import SHOWN_OUTCOMES, reference_for
+    from ouroboros.tools.review_collection import SHOWN_OUTCOMES, reference_for, reviewed_subject
     from ouroboros.review_waiting import publish_delivery, shown_outcomes
+    from ouroboros.tools.git_plumbing import unstaged_drift_note
 
     payload = {**result, **exhibit_handback(record), "review_reference": {
         **reference_for(record, attempt), SHOWN_OUTCOMES: shown_outcomes(record, result.get("rows") or [])},
@@ -1215,12 +1241,26 @@ def commit_readback_text(ctx, attempt, record, staged, result, lead):
     running = not gap and (payload.get("state") != "settled" or open_additional_seats(record))
     sent = ("the continuation choice concerns only the original wave over its frozen subject"
             if payload.get("continuation") else "no new reviewer was sent")
+    try:  # what a continuation with paths omitted selects: only those staged entries are its to note
+        scope = reviewed_subject(ctx, attempt)
+        note = "" if "error" in scope else unstaged_drift_note(ctx.repo_dir, [*scope["paths"], *scope["returned"]])
+    except Exception:
+        note = ""
     text = (f"{lead}: {_read_only_why(ctx, attempt, record, staged)}, so nothing was staged, committed, tagged or "
             f"pushed, {sent}, and the files and index are unchanged. "
             + (f"{gap} " if gap else "Its reviewers are still running: the same review_reference collects them again at $0. " if running else "")
-            + "To land the current candidate, continue with this review_reference and an author_disposition.\n"
-            + json.dumps(payload, ensure_ascii=False, indent=2, default=str))
+            + _landing_advice(note) + "\n" + json.dumps(payload, ensure_ascii=False, indent=2, default=str))
     return publish_delivery(ctx, text, record, rendered_rows=payload["rows"])
+
+
+def _landing_advice(note: str) -> str:
+    """How a read-back's candidate lands; a drift note is an observation, not a staging decision."""
+    scope = "with paths omitted it selects the files this review covered, and other files only when named in paths"
+    if not note:
+        return f"To land the current candidate, continue with this review_reference and an author_disposition; {scope}."
+    return (f"{note} To land the current candidate, continue with this review_reference and an author_disposition; "
+            f"{scope}. If the continuation refuses to replace a staged entry, set the newer edit aside to keep the "
+            "staged version, or repeat with stage_working_files=true to take the working file.")
 
 
 def unavailable_commit_source(ctx, exc, *, possibly_sent=False):
@@ -1376,10 +1416,20 @@ def name_review_record(ctx: ToolContext, result: Any) -> Any:
 
 
 def _review_tests_facts(ctx: ToolContext, tests_passed: Any) -> Dict[str, Any]:
-    """Passed requires a proof covering this tree/index/workload, not merely a kept flag.
-    Skipped/stale runs are NOT_RUN. The frozen exhibit governs too: deterministic
+    """What THIS call's tests gate established (``_tests_gate_outcome``), for a dispatching wave and a settling one
+    alike: a suite this runner executed red is a failed run (Cyber Pro dispatches past it), a runner that could not
+    execute one is unknown, never failed. Passed requires a proof covering this tree/index/workload, not merely a
+    kept flag. Skipped/stale runs are NOT_RUN. The frozen exhibit governs too: deterministic
     refusal means tests never started, even when an older proof still covers the tree.
     """
+    gate = getattr(ctx, "_tests_gate_outcome", None)
+    if gate == "failed":
+        return {"policy": "run", "result": "failed", "reason": "tests_preflight_blocked"}
+    if gate == "interrupted":
+        return {"policy": "run", "result": "unknown", "reason": "tests_interrupted"}
+    if gate in ("not_started", "unavailable"):
+        return {"policy": "NOT_RUN", "result": "unknown", "reason": (
+            "tests_not_started" if gate == "not_started" else "tests_execution_unavailable")}
     if tests_passed is not True:
         return {"policy": "NOT_RUN", "result": "unknown"}
     try:
@@ -1449,10 +1499,21 @@ def settle_commit_review_ledger(ctx: ToolContext, commit_message: str, *, goal: 
             # its rules, panel, fingerprints, the seats' prompt refs) stays; this attempt
             # contributes the late answers, the verdict, the cost and the state.
             fresh = ledger.build_commit_gate_record(facts, record_id=prior, drive_root=root).to_dict()
+            # #5180: the tests fact names what THIS call's gate observed (``_review_tests_facts``), never a green of
+            # another call; a call that ran no tests keeps the record's own fact, the dispatching wave's.
+            if existing.get("tests") and getattr(ctx, "_tests_gate_outcome", None) is None:
+                fresh["tests"] = dict(existing["tests"])
             ledger.revise_record(root, prior, lambda payload: ledger.settle_pending_payload(payload, fresh))
             ctx._current_review_record_id = prior
         else:
             record = ledger.build_commit_gate_record(facts, drive_root=root)
+            # #5180: the entries the flag replaced for this wave and the handback returns to their earlier staged
+            # version, absent from the reviewed diff when the working file equalled the base; the record keeps them
+            # so an omitted-path continuation still names them (``review_collection.reviewed_subject``).
+            forced = set(getattr(ctx, "_index_forced", None) or ())  # this wave's alone: never another open wave's carried entries
+            returned = sorted(set(getattr(getattr(ctx, "_staged_selection", None), "over_staged", None) or ()) & forced)
+            if returned:
+                record.subject["returned_staging"] = returned
             # The composition facts the panel was built with (requested rows, added critics,
             # the reason) ride the record's panel block as on ``review_change`` (its
             # ``reason_missing`` is the composer's: a panel that names the whole pool owes none).

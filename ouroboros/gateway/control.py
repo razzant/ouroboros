@@ -17,8 +17,10 @@ from ouroboros.gateway._helpers import (boot_precondition, json_error, json_exce
                                         request_json_or, request_repo_dir, run_sync_to_completion)
 from ouroboros.gateway.ws import broadcast_ws_sync
 from ouroboros.gateway import update_progress
+from ouroboros.git_observation import local_git_objects
 from ouroboros.server_control import request_owner_restart, restart_consumer_is_live
 from ouroboros.utils import utc_now_iso
+from supervisor.git_ops_updates import fetching_update_check
 
 if TYPE_CHECKING:
     from ouroboros.update_letter import CheckedReplacement
@@ -43,25 +45,26 @@ def _runtime_branch_defaults(request: Request) -> tuple[str, str]:
 def _managed_update_payload(*, fetch: bool, include_tags: bool,
                             on_replacement: Callable[[CheckedReplacement], None] | None = None) -> dict[str, Any]:
     from ouroboros.contracts.schema_versions import read_schema_version
-    from supervisor.git_ops import compute_managed_update_status, git_capture
+    from ouroboros.update_channels import get_managed_update_fetch_timeout_sec
+    from supervisor import update_source as _update_source
+    from supervisor.git_ops import compute_managed_update_status, list_official_update_tags
     from supervisor.update_merge import UPDATE_TX_SCHEMA_VERSION, active_update_tx
 
-    status = {"running_sha": "", **compute_managed_update_status(fetch=fetch)}
-    # Only a fetching check records facts. Apply uses checkout HEAD even if the letter is unreadable.
-    letter = None
+    deadline = time.monotonic() + get_managed_update_fetch_timeout_sec() if fetch else None
+    with local_git_objects():  # Pins/status stay local; the explicit fetch controls its own transport.
+        status = {"running_sha": "", **compute_managed_update_status(fetch=fetch, git_deadline=deadline)}
     try:
         from ouroboros import update_letter as _letter
 
         status = _letter.runtime_status(status)
         if fetch:
-            _letter.refresh_after_check(status, on_replacement=on_replacement)
+            _letter.refresh_after_check(status, on_replacement=on_replacement, git_deadline=deadline)
         letter = _letter.project_letter_for_panel(status)
     except Exception:
+        letter = None
         status["letter_unavailable"] = True
         log.debug("update letter projection failed", exc_info=True)
-    # Additive minimal public projection of an active managed-update
-    # transaction, so a re-opened panel can say "resolution in progress"
-    # instead of silently reading as ordinary state (a second apply 409s).
+    # An active transaction lets a reopened panel say "resolution in progress" (a second apply would 409).
     try:
         tx = active_update_tx()
     except Exception:
@@ -82,21 +85,15 @@ def _managed_update_payload(*, fetch: bool, include_tags: bool,
         if tx
         else {"active": False}
     )
-    latest_version = ""
-    latest_sha = status.get("latest_sha") or ""
-    if latest_sha:
-        rc, version_text, _ = git_capture(["git", "show", f"{latest_sha}:VERSION"])
-        if rc == 0:
-            latest_version = version_text.strip()
-    official_tags = []
-    if include_tags:
-        from supervisor.git_ops import list_official_update_tags
-
-        official_tags = list_official_update_tags()
+    with local_git_objects():
+        rc, version, _ = (_update_source.read_serving_git(["git", "show", f"{latest_sha}:VERSION"],
+            no_fetch=not fetch, extra_objects=None if fetch else _update_source.probe_objects_dir())
+            if (latest_sha := status.get("latest_sha")) else (1, "", ""))
+        official_tags = list_official_update_tags() if include_tags and status.get("check_ok") is True else None
     return {
         "current_version": get_version(),
-        "latest_version": latest_version,
-        "official_tags": official_tags,
+        "latest_version": version.strip() if rc == 0 else "",
+        **({"official_tags": official_tags} if official_tags is not None else {}),
         "update_tx": update_tx,
         "update_progress": update_progress.snapshot(tx),
         "letter": letter,
@@ -298,10 +295,11 @@ async def api_git_log(_request: Request) -> JSONResponse:
     try:
         from supervisor.git_ops import git_capture, list_commits, list_versions
 
-        commits = list_commits(max_count=30)
-        tags = list_versions(max_count=20)
-        rc, branch, _ = git_capture(["git", "rev-parse", "--abbrev-ref", "HEAD"])
-        rc2, sha, _ = git_capture(["git", "rev-parse", "--short", "HEAD"])
+        with local_git_objects():
+            commits = list_commits(max_count=30)
+            tags = list_versions(max_count=20)
+            rc, branch, _ = git_capture(["git", "rev-parse", "--abbrev-ref", "HEAD"])
+            rc2, sha, _ = git_capture(["git", "rev-parse", "--short", "HEAD"])
         return JSONResponse({
             "commits": commits,
             "tags": tags,
@@ -398,29 +396,28 @@ async def api_git_rollback(request: Request) -> JSONResponse:
 
 
 async def api_git_promote(request: Request) -> JSONResponse:
-    """Promote the current dev branch to the runtime's stable branch."""
+    """Promote the current dev branch to the runtime's stable branch off the event loop."""
     if managed := _body_refusal():
         return JSONResponse(managed, status_code=403)
-    try:
+    branch_dev, branch_stable = _runtime_branch_defaults(request)
+
+    def _promote() -> JSONResponse:
         lock_fh, lock_error = _acquire_repo_mutation_lock()
         if lock_error is not None:
             return lock_error
         try:
             from supervisor.git_ops import promote_branch_exact
 
-            branch_dev, branch_stable = _runtime_branch_defaults(request)
-            ok, result = promote_branch_exact(
-                branch_dev, branch_stable, push_remote=False
-            )
+            ok, result = promote_branch_exact(branch_dev, branch_stable, push_remote=False)
             if not ok:
                 return json_error(str(result.get("error") or "promotion failed"), 400)
-            return JSONResponse({
-                "status": "ok",
-                "sha": result["sha"],
-                "message": f"{branch_stable} updated to {result['sha'][:8]}",
-            })
+            return JSONResponse({"status": "ok", "sha": result["sha"],
+                                 "message": f"{branch_stable} updated to {result['sha'][:8]}"})
         finally:
             _release_repo_mutation_lock(lock_fh)
+
+    try:
+        return await asyncio.to_thread(_promote)
     except Exception as exc:
         return json_exception(exc)
 
@@ -437,7 +434,8 @@ async def api_update_status(_request: Request) -> JSONResponse:
 
 def _checked_payload(on_replacement: Callable[[CheckedReplacement], None] | None = None) -> dict[str, Any]:
     """One fetching check; a completed one changes availability for every client, never the retained attempt (#1818)."""
-    payload = _managed_update_payload(fetch=True, include_tags=True, on_replacement=on_replacement)
+    with fetching_update_check():
+        payload = _managed_update_payload(fetch=True, include_tags=True, on_replacement=on_replacement)
     if payload.get("check_ok") is True:
         update_progress.notify_changed()
     return payload
@@ -489,24 +487,25 @@ async def _preflight_description(plan: dict) -> dict:
 
 
 async def api_update_description(request: Request) -> JSONResponse:
-    """Admit one Main writer. Write/Rewrite names its range and returns 409 for an unfinished writer.
-    Latest checks first and returns the outcome for the range it found."""
+    """Admit one Main writer for a named range, a fresh check, or the offer already shown."""
+    from ouroboros.update_letter import (
+        AdmissionUnconfirmed, RecordBusy, RecordUnreadable, description_offer_key, request_description)
     body = await request_json_or(request, {})
     body = body if isinstance(body, dict) else {}
     mode = str(body.get("mode") or "")
     base_sha, target_sha = (str(body.get(name) or "").strip().lower() for name in ("base_sha", "target_sha"))
     named = mode in ("write", "rewrite") and base_sha and target_sha
-    if not named and (mode != "latest" or base_sha or target_sha):
-        return json_error("mode write or rewrite with base_sha and target_sha, or mode latest alone, is required.", 400)
+    offer = description_offer_key(body) if mode == "offer" else None
+    if not named and not offer and (mode != "latest" or base_sha or target_sha):
+        return json_error("Use write/rewrite with base_sha and target_sha, offer with base_sha, target_sha, "
+                          "update_channel and target_ref, or latest alone.", 400)
     try:
-        from ouroboros.update_letter import AdmissionUnconfirmed, RecordBusy, RecordUnreadable, request_description
-
         try:
             if named:
                 payload, outcome = None, await asyncio.to_thread(request_description, mode, base_sha, target_sha,
                                                                  admit=_admit_description_task)
             else:
-                payload, outcome = await asyncio.to_thread(_describe_latest)
+                payload, outcome = await asyncio.to_thread(_describe_latest, offer)
         except RecordBusy:
             return json_error("The update description record is busy; nothing was requested.", 503,
                               reason="record_busy")
@@ -521,6 +520,12 @@ async def api_update_description(request: Request) -> JSONResponse:
         if outcome["outcome"] == "range_not_offered":
             return json_error("This range has no checked update, retained material or saved description; "
                               "check for updates first.", 409, legal_ranges=outcome["legal_ranges"])
+        if outcome["outcome"] == "offer_changed":
+            return json_error("The update shown is no longer the one last checked; nothing was requested. Check for "
+                              "updates first.", 409, reason="offer_changed")
+        if outcome["outcome"] == "offer_unavailable":
+            return json_error("Could not confirm the update to describe; nothing was requested. Check again.",
+                              503, reason="offer_unavailable")
         if outcome["outcome"] == "range_unavailable":
             return json_error("The check found an update, but could not identify two distinct revisions to describe.",
                               409, reason="range_unavailable")
@@ -543,15 +548,15 @@ async def api_update_description(request: Request) -> JSONResponse:
         return json_exception(exc)
 
 
-def _describe_latest() -> tuple[dict[str, Any], dict[str, Any]]:
-    """Check and describe: the check's payload and what ``update_letter.request_latest`` did with the range it found.
-    One worker thread runs both halves and tells every client, so a page closed meanwhile cancels only its wait."""
-    from ouroboros.update_letter import request_latest
+def _describe_latest(offer: dict[str, str] | None = None) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Check then request its range; for an exact offer, read only. A closed page drops only its wait."""
+    from ouroboros.update_letter import request_latest, request_offer
 
-    replacements: list[CheckedReplacement] = []
-    payload = _checked_payload(replacements.append)
-    outcome = request_latest(payload, admit=_admit_description_task,
-                             replacement=replacements[0] if replacements else None)
+    found: list[CheckedReplacement] = []  # this press's own check's witness; a passive read has none
+    passive = offer is not None
+    payload = _managed_update_payload(fetch=False, include_tags=False) if passive else _checked_payload(found.append)
+    outcome = request_offer(payload, offer, admit=_admit_description_task) if passive else request_latest(
+        payload, admit=_admit_description_task, replacement=found[0] if found else None)
     if outcome["outcome"] == "queued":
         update_progress.notify_changed()
     return payload, outcome
@@ -1541,11 +1546,10 @@ async def api_update_apply(request: Request) -> JSONResponse:
 
         plan = await asyncio.to_thread(plan_managed_update_merge, fetch=True)
         return JSONResponse({"status": "manual", "merge_plan": plan})
-    if strategy != "manual":
-        from supervisor.update_merge import active_update_tx
+    from supervisor.update_merge import active_update_tx
 
-        if active_update_tx():
-            return JSONResponse({"error": "a managed update is already in progress"}, status_code=409)
+    if active_update_tx():
+        return JSONResponse({"error": "a managed update is already in progress"}, status_code=409)
     if not expected_base_sha or not expected_target_sha:
         return json_error("fresh preflight base and target SHA are required", 400)
     if strategy == "replace":

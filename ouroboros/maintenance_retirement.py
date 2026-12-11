@@ -21,6 +21,7 @@ followed, which Storage and the mind's ``storage`` fact read; an open gate leave
 """
 from __future__ import annotations
 
+import contextlib
 import errno
 import logging
 import os
@@ -28,6 +29,7 @@ import pathlib
 import stat
 import sys
 import uuid
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from ouroboros import maintenance_jobs, store
 from ouroboros.record_compression import WIRE_JOURNAL
@@ -39,6 +41,8 @@ JOB = "runtime_retirement"
 STARTUP = "startup_recovery"
 RECOVERY_HOLD = "source_recovery_pending"  # the class ``headless.prune_task_trees`` gives a tree kept for recovery
 BYTECODE_UNLINKS_PER_RUN = 20_000  # removals of one run; the rest is owed to the next (FSEvents pacing)
+_STAGING_DIR = pathlib.Path("state") / "custody_staging"
+_TRASH_DIR = pathlib.Path("state") / "custody_trash"
 
 
 def record_startup(root, *, gaps, report=None):
@@ -551,3 +555,137 @@ def _answers(path) -> bool:
     return True
 
 
+def _remove_entry(entry: pathlib.Path) -> None:
+    """A moved drive or a crashed settlement's staging goes whole: the removal grants owner write and
+    list bits inside the tree (never through a link), so read-only folders do not strand it."""
+    if entry.is_dir() and not entry.is_symlink():
+        from ouroboros.force_remove import force_rmtree as _force_rmtree
+
+        _force_rmtree(entry)
+    else:
+        entry.unlink(missing_ok=True)
+
+
+def sweep_custody_leftovers(canonical_root: Any, *, min_age_sec: float = 3600.0) -> None:
+    """Remove the staging a crashed settlement left behind (older than ``min_age_sec``, so a
+    running settlement keeps its own); staging is a private copy, unserved and unreferenced. A release's
+    entry ('+' in its name: a scratch record, the only one, or files the owner released, the only originals)
+    is never swept: the next release pass publishes it (``payload_release.recover``) instead."""
+    root = pathlib.Path(canonical_root) / _STAGING_DIR
+    if not root.is_dir() or root.is_symlink():
+        return
+    for entry in root.iterdir():
+        try:
+            if "+" not in entry.name and time.time() - entry.lstat().st_mtime >= min_age_sec:
+                _remove_entry(entry)
+        except OSError:
+            continue
+
+
+def custody_trash_scan(canonical_root: Any) -> Tuple[List[Tuple[str, Optional[List[int]]]], bool]:
+    """``(entries, complete)``: each listed name with its identity, and whether enumeration proved the
+    names whole. An unreadable identity is ``None``: its name is still present. Only complete
+    enumeration proves that a name not in the listing is gone."""
+    root = pathlib.Path(canonical_root) / _TRASH_DIR
+    entries: List[Tuple[str, Optional[List[int]]]] = []
+    if root.is_symlink():
+        return entries, False  # a denied listing is not a proved-empty one
+    try:
+        listing = os.scandir(root)
+    except FileNotFoundError:
+        return entries, True
+    except NotADirectoryError:
+        return entries, False
+    with listing:
+        for entry in listing:
+            try:
+                stat = os.lstat(entry.path)  # preserve the remover's identity, including on Windows
+            except OSError:
+                entries.append((entry.name, None))
+            else:
+                entries.append((entry.name, [stat.st_ino, stat.st_mtime_ns]))
+    return entries, True
+
+
+def custody_trash_entries(canonical_root: Any) -> List[Tuple[str, List[int]]]:
+    """Readable ``(name, identity)`` pairs; callers that need absence evidence use the scan."""
+    return [(name, identity) for name, identity in custody_trash_scan(canonical_root)[0] if identity is not None]
+
+
+def remove_custody_trash(canonical_root: Any, *, stop: Optional[Callable[[], bool]] = None,
+                         before_unlink: Optional[Callable[[pathlib.Path], None]] = None,
+                         notify_retirement: bool = True,
+                         listing: Optional[Dict[str, List[str]]] = None) -> Dict[str, Any]:
+    """Delete the drives settlements moved aside: each was fully custodied before its move, and
+    nothing serves or references it, so no age or liveness applies. The maintenance child runs this,
+    off the serving process. Returns the count removed, stuck and held entries that survived
+    (``name -> identity``; the child retries it at its next run, a changed identity makes the job due)
+    and ``holds``. An entry goes only once its scratch is released and each record a producer's retention
+    marker keeps (#2708) has moved into its own ``<id>+scratch-<token>/`` entry, held, re-read every run,
+    as ``producer_retained`` (the marker's words, since it was written) until the marker is gone
+    (``session_scratch.release_trash_entry``). A failed release or handoff, or a removal it survived, keeps
+    the entry whole, its records included, as the hold ``removal_failed`` (its name and the failure).
+    BEFORE_UNLINK(entry) is the caller's debt record: it runs before each unlink attempt, and a failure of it
+    unlinks nothing more. NOTIFY_RETIREMENT (the default) schedules the removed sources' retirement here; the
+    trash lane passes False because it books that same fact in the transaction that writes its row — one owner
+    for one fact, while a direct caller keeps its own notification. LISTING, when given, is filled by this
+    pass with ``initial`` (the whole enumeration before processing) and ``gone`` (the names already counted
+    removed by this pass). A Stop ends processing, not the earlier enumeration. The report is unchanged."""
+    from ouroboros.session_scratch import _trash_read_view, aggregate_holds, release_trash_entry
+    from ouroboros.tools.kept_service_outputs import owed_declarations
+
+    report: Dict[str, Any] = {"removed": 0, "stuck": {}, "holds": []}
+    held: List[Any] = []
+    root = pathlib.Path(canonical_root) / _TRASH_DIR
+    owed = owed_declarations(canonical_root)  # one selection for the whole pass: every entry reads the same debts
+    reads, members, live = _trash_read_view(canonical_root)
+    try:
+        if root.is_symlink():
+            raise OSError(f"custody trash listing denied: {root} is a symlink")
+        entries = list(root.iterdir())
+    except FileNotFoundError:
+        entries = []
+    except NotADirectoryError:
+        return report if notify_retirement else {**report, "incomplete": True}
+    except OSError:
+        if notify_retirement:
+            raise
+        log.warning("Custody trash listing incomplete", exc_info=True)
+        return {**report, "incomplete": True}
+    if listing is not None:
+        listing.update(initial=[entry.name for entry in entries], gone=[])
+    for entry in entries:
+        if stop is not None and stop():
+            break
+        holding, failed = False, ""
+        try:  # the scratch release and every retained record's handoff are the conditions of the removal
+            holding, retained = release_trash_entry(canonical_root, entry, owed=owed, reads=reads, live=live, members=members)
+        except Exception as exc:  # whatever failed, the entry and every record still in it wait
+            failed = f"{entry.name}: {type(exc).__name__}"
+            held += [(row["class"], row["example"], row["since"]) for row in getattr(exc, "retained", ())]
+            log.warning("Custody trash entry %s kept: its scratch release did not complete", entry.name, exc_info=True)
+        else:
+            held += [(row["class"], row["example"], row["since"]) for row in retained]
+            if not holding:
+                if before_unlink is not None:
+                    before_unlink(entry)  # outside the suppress: a failed debt record unlinks nothing
+                with contextlib.suppress(OSError):
+                    _remove_entry(entry)
+        try:
+            stat = entry.lstat()
+            report.setdefault("held" if holding else "stuck", {})[entry.name] = [stat.st_ino, stat.st_mtime_ns]
+            if not holding:
+                held.append(("removal_failed", failed or f"{entry.name}: survived its removal", stat.st_mtime))
+        except FileNotFoundError:
+            report["removed"] += 1
+            if listing is not None:
+                listing["gone"].append(entry.name)
+        except OSError as exc:
+            report["stuck"][entry.name] = [type(exc).__name__]
+            held.append(("removal_failed", f"{entry.name}: {type(exc).__name__}", None))
+    report["holds"] = aggregate_holds(held)
+    if report["removed"] and notify_retirement:  # the bytecode the removed sources left is owed to retirement now
+        from ouroboros.maintenance_retirement import artifact_changed
+
+        artifact_changed(canonical_root, immediate=True)
+    return report

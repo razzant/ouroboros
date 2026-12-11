@@ -19,7 +19,7 @@ def _sha(text: str) -> str:
 
 
 def _link_place(root, note="Velm may count files for me."):
-    from ouroboros import peer_links
+    from ouroboros import peer_link_store
     from ouroboros.places import AUTHOR_OWNER, STATE_ACTIVE, connect_place, edit_place
 
     init_control_state(root, enabled=False)
@@ -27,7 +27,7 @@ def _link_place(root, note="Velm may count files for me."):
                           conversation_id="link-0001-fictional", scope="conversation", state=STATE_ACTIVE,
                           first={"note": note}, author=AUTHOR_OWNER)
     edit_place(root, place.place_id, "set_peer", author=AUTHOR_OWNER, mine=True, may_start=True)
-    peer_links.update_registry(root, lambda doc: doc["links"].__setitem__("link-0001-fictional", {
+    peer_link_store.update_registry(root, lambda doc: doc["links"].__setitem__("link-0001-fictional", {
         "place_id": place.place_id, "peer_label": "Velm", "peer_url": "http://127.0.0.1:9",
         "peer_install_id": "install-b", "own_install_id": "install-a",
         "code_confirmed_at": "2026-11-24T00:00:00+00:00",
@@ -273,7 +273,8 @@ def test_my_humans_rows_never_leave_for_a_linked_ouroboros_on_their_own(monkeypa
     monkeypatch.setattr("ouroboros.execution_domain.run_gateway", gateway)
     monkeypatch.setattr("ouroboros.delegate_message_store.place_frame", lambda ctx, run, text, owner_words, host=False: (
         {"frame": {"message_id": "m-1", "owner_words": owner_words}, "text": text}, ""))
-    monkeypatch.setattr("ouroboros.delegate_message_store.placement_text", lambda quote, address, went: (quote, {"address": address}))
+    monkeypatch.setattr("ouroboros.delegate_message_store.placement_text",
+                        lambda quote, address, went, root=None: (quote, {"address": address}))
     monkeypatch.setattr(interactions, "_message_result", lambda ctx, facts, **verdict: results.append(verdict))
     peer = SimpleNamespace(run_id="letter-1", route_id="peer", engine_ref={"kind": "peer", "place_id": "p", "link_id": "l"})
     older = {"frame": {"message_id": "m-0", "owner_words": {"address": "row:0"}}, "text": "older", "outcome": "prepared"}

@@ -385,22 +385,39 @@ def test_a_corrupt_or_foreign_file_is_no_count_yet(tmp_path, content):
     assert projection["count"] is None and projection["error"] is None and projection["counting"] is None
 
 
-def test_the_projection_carries_recorded_checkpoint_write_amplification_and_none_when_unknown(tmp_path):
-    """Passive: one small file read. Nothing recorded, or a record that is not numbers, is None, never zero."""
-    from ouroboros import artifacts
-    from ouroboros.task_source_store import WRITE_AMP_RELPATH
+def test_the_projection_carries_the_counted_container_write_amplification_and_none_before_a_count(tmp_path):
+    """The owner's count reads every task container it walks past: the bytes its kept (not retired) sources amount to
+    against the bytes the container file takes. GET answers the saved figure, and the mind's storage fact reads the
+    same one; before a count it is None, never zero, and no checkpoint write records anything. A container the count
+    cannot read is left out and counted as an unreadable item."""
+    from ouroboros import artifacts, context_runtime_facts
+    from ouroboros import task_source_store as tss
 
     data = tmp_path / "data"
     (data / "state").mkdir(parents=True)
-    assert StorageCounter().projection(data)["write_amplification"] is None
     payload = b'{"checkpoint":1,"messages":["' + b"m" * 4096 + b'"]}'
-    artifacts.store_actor_source_bytes(data, "task-amp", category="context_checkpoints", source_id="ordinary-memory",
-                                       data=payload, extension="json")
-    amp = StorageCounter().projection(data)["write_amplification"]
-    assert amp["logical_bytes"] == len(payload) and amp["writes"] == 1 and amp["stored_bytes"] > 0
-    assert amp["ratio"] == round(amp["stored_bytes"] / amp["logical_bytes"], 4) > 0
-    (data / WRITE_AMP_RELPATH).write_text('{"writes": 1, "logical_bytes": "many", "stored_bytes": 1}', encoding="utf-8")
+    tasks = ("task-amp-a", "task-amp-b")
+    for task in tasks:
+        artifacts.store_actor_source_bytes(data, task, category="context_checkpoints", source_id="ordinary-memory",
+                                           data=payload, extension="json")
+    retired = "source_handles/context_checkpoints/retired.json"
+    tss.put_source(data, tasks[0], retired, b'{"old":' + b"1" * 2048 + b"}", category="context_checkpoints",
+                   source_id="old")
+    assert tss.retire_source(data, tasks[0], retired, reason="test")
     assert StorageCounter().projection(data)["write_amplification"] is None
+    assert not (data / "state" / "storage_write_amp.json").exists()
+    damaged = tss.container_path_for_task(data, "task-amp-damaged")
+    damaged.parent.mkdir(parents=True)
+    damaged.write_bytes(b"not a database at all" * 64)
+
+    save_count(data, _count(data))
+    amp = StorageCounter().projection(data)["write_amplification"]
+    stored = sum(tss.container_path_for_task(data, task).stat().st_size for task in tasks)
+    logical = len(payload) * len(tasks)
+    assert amp == {"logical_bytes": logical, "stored_bytes": stored, "ratio": round(stored / logical, 4), "containers": 2}
+    assert load_saved(data)["latest"]["unreadable"] == 1  # the damaged container, left out of the figure
+    assert context_runtime_facts.storage_fact(data)["write_amplification"] == amp
+    assert not (data / "state" / "storage_write_amp.json").exists()
 
 
 @pytest.mark.parametrize("previous", [{}, 7, {"finished_at": "2026-10-16T15:10:05Z", "bytes": 1, "files": 1, "unreadable": 0, "places": [{"id": 3}]}])
@@ -1147,7 +1164,8 @@ def test_a_real_count_has_exactly_the_contract_fields(tmp_path):
     _write(data / "observability" / "a.bin", 1)
     record = _count(data)
     required = {key for key, kind in storage.StorageCount.__annotations__.items() if "NotRequired" not in str(kind)}
-    assert set(record) == required | {"deleted_projects"}, "optional only on a count saved before it existed"
+    assert set(record) == required | {"deleted_projects", "write_amplification"}, \
+        "optional only on a count saved before it existed"
     place_required = {key for key, kind in storage.StoragePlace.__annotations__.items() if "NotRequired" not in str(kind)}
     assert all(set(row) == place_required for row in record["places"])
     assert all(set(part) == set(storage.StoragePart.__annotations__) for row in record["places"] for part in row["parts"])

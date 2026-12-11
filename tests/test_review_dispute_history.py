@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 from tests.test_review_change_end_to_end import staged_body as _staged_body
+from tests._source_store_helpers import delete_source
 
 staged_body = _staged_body
 
@@ -372,7 +373,9 @@ def test_commit_reviewed_compares_with_a_named_review_and_refuses_the_name_where
     from ouroboros.review_history_brief import render_comparison
     assert briefs and all(_brief_text(brief).count(render_comparison(comparison)) == 1 for brief in briefs)
     collected = git._commit_reviewed(ctx, "fix: proposal", review_reference=reference, since_review=earlier["record_id"])
-    assert "cannot change its commit message, brief, panel or author disposition (changed: since_review)" in collected
+    # a paid reference may change neither the immutable fields nor which bytes the wave staged; the refusal names what changed
+    assert "cannot change its commit message, brief, panel, author disposition" in collected
+    assert "(changed: since_review)" in collected
     assert shared.git(repo, "rev-parse", "HEAD") == head  # no commit: Cyber Pro hands every outcome back first
     # 06.11: a continuation sets a field of another step aside with a note instead of refusing the decision.
     continued = git._commit_reviewed(ctx, "fix: proposal", skip_tests=True, skip_advisory_review=True,
@@ -1277,9 +1280,8 @@ def test_a_rejoin_names_only_what_its_dispatched_seats_were_given_and_keeps_its_
     mixed = wave("mixed", [_raw("ran", "m")], rows=[_plan("ran", "m"), _plan("never-sent", "n", parts=("change", "coupling"))])
     paid = rejoin("mixed", mixed)
     assert [b["seat_id"] for b in paid["paid_briefs"]] == ["ran"] and paid["status"] == "complete"
-    from ouroboros import task_source_store as tss
     prompt = next(s for s in ledger.load_record(tmp_path, mixed)["rows"][0]["source_refs"] if s["role"] == "prompt")
-    tss.delete_source(tmp_path, "mixed", prompt["ref"]["path"])
+    delete_source(tmp_path, "mixed", prompt["ref"]["path"])
     gone = rejoin("mixed", mixed)
     assert gone["status"] == "source_unavailable" and not gone.get("paid_briefs")
     assert any(g["source"].get("seat_id") == "ran" for g in gone["gaps"])
@@ -1344,11 +1346,11 @@ def test_a_rejoin_counts_the_ledgers_dispatch_fact_and_the_whole_brief_a_paged_l
     raw_page = tss.get_source_bytes(tmp_path, "paged", page["path"])
     assert isinstance(raw_page, bytes)
     tss.put_source(retained, "paged", page["path"], raw_page, category="context_checkpoints", source_id=COMPLETE_BRIEF_SOURCE)
-    tss.delete_source(tmp_path, "paged", page["path"])
+    delete_source(tmp_path, "paged", page["path"])
     moved = rejoin()
     assert moved["paid_briefs"][0]["complete_brief"]["sha256"] == page["sha256"]
     assert [g["source"].get("seat_id") for g in moved["gaps"]] == ["older"]
-    tss.delete_source(retained, "paged", page["path"])  # gone everywhere now; the landing stays byte-exact
+    delete_source(retained, "paged", page["path"])  # gone everywhere now; the landing stays byte-exact
     gone = rejoin()
     assert gone["status"] == "source_unavailable" and [b["seat_id"] for b in gone.get("paid_briefs") or []] == ["running"]
     assert sorted(g["source"].get("seat_id") for g in gone["gaps"] if g["source"].get("seat_id")) == ["older", "ran"]

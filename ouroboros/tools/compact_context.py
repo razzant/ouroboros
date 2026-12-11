@@ -128,7 +128,7 @@ def standing_rows(messages: list) -> dict:
     round after that fold's receipt, so an
     arrival before a fold's call belongs to an earlier round: that fold's round brought nothing foldable and its
     call, result and receipt stand."""
-    from ouroboros.context_budget import HOST_CONTEXT_KIND_KEY, OWNER_ROW_KINDS
+    from ouroboros.context_budget import HOST_CONTEXT_KIND_KEY, OWNER_ROW_KINDS, owner_context_rows
     from ouroboros.capability_breakage import CHANGE_KIND
     from ouroboros.context_compaction import _is_dialogue_prose_row
     from ouroboros.loop_messages import CONTEXT_FACTS_NAME
@@ -152,7 +152,7 @@ def standing_rows(messages: list) -> dict:
     start_end = next((i for i in range(first + 1, end) if _mark_changes_row(messages[i])), end)
     standing = {i: None for i in range(first + 1, start_end)
                 if _note_meta(messages[i]) is None and not _handed_over(messages[i])}
-    notes, i = {}, first + 1
+    notes, i, beside = {}, first + 1, owner_context_rows(messages)  # the rows my human's words cite stand as theirs
     while i < len(messages):
         row, meta = messages[i], _note_meta(messages[i])
         if meta is not None:
@@ -160,7 +160,7 @@ def standing_rows(messages: list) -> dict:
                 break
             if meta.get("unit_id"):
                 notes[meta["unit_id"]] = i
-        elif not (i in standing or row.get(HOST_CONTEXT_KIND_KEY) in OWNER_ROW_KINDS):
+        elif not (i in standing or i in beside or row.get(HOST_CONTEXT_KIND_KEY) in OWNER_ROW_KINDS):
             calls = row.get("role") == "assistant" and bool(row.get("tool_calls"))
             # A mark-change arrival ends what stands at its own position (the first block above, a fold's own range
             # below); it is not prose and not a barrier, so the walk continues and a later clean fold is still found.
@@ -262,12 +262,18 @@ def _producing_view(ctx):
 
 
 def residue_by_kind(messages: list) -> dict:
-    """What a view keeps in dialogue units, by kind, protected dialogue apart (host estimates)."""
+    """What a view keeps in dialogue units, by kind, protected dialogue apart (host estimates); the fold's own call (the
+    view's newest call, when it is a lone ``compact_context`` call with its result) is not a tool turn it kept. A lane
+    that keeps that open exchange out of its units (``native_tool_unit_active``) has none to leave out."""
     from ouroboros.context_compaction import context_units, owner_protected_unit_ids, unit_kind
 
     units = context_units(messages, scope="dialogue")
     protected, residue = owner_protected_unit_ids(messages, units), {}
+    own = next((i for i in range(len(messages) - 1, -1, -1) if messages[i].get("role") == "assistant"
+                and messages[i].get("tool_calls")), -1)
     for unit in units:
+        if unit.start == own and _lone_compact_call(messages, own):
+            continue  # the fold's own call
         row = residue.setdefault("protected" if unit.unit_id in protected else unit_kind(messages, unit), [0, 0])
         row[0], row[1] = row[0] + 1, row[1] + unit.context_size_tokens
     return {kind: {"units": units_, "tokens": tokens} for kind, (units_, tokens) in sorted(residue.items())}
@@ -309,8 +315,94 @@ def _body_source(messages: list, unit) -> str:
     return "tool " + "; ".join(call.rstrip() for call in calls)
 
 
+def turn_calls(rows: list, start: int) -> list:
+    """The tools the model turn at ``start`` called, in order; a gateway call (``call_tool``) by the tool it reached."""
+    from ouroboros.tools.tool_discovery import unwrap_tool_call_function
+
+    calls = rows[start].get("tool_calls") if 0 <= start < len(rows) and isinstance(rows[start], dict) else None
+    return [unwrap_tool_call_function(call.get("function") if isinstance(call, dict) else None)[0] or "?"
+            for call in (calls if isinstance(calls, list) else ())]
+
+
+def turn_shape(names) -> str:
+    """``name×count`` per tool in first-call order: what one turn called, without arguments."""
+    return ", ".join(f"{name}×{count}" for name, count in Counter(names).items())
+
+
+def foldable_tool_units(rows: list, units=None, stand=None) -> list:
+    """The tool units ``fold_last_n`` counts, oldest first: each one model turn with all its calls and their results,
+    none that stands through a fold (``standing_rows``). Inspect's facts and the round facts count the same."""
+    from ouroboros.context_compaction import context_units, unit_kind
+
+    units = context_units(rows, scope="dialogue") if units is None else units
+    stand = set(_standing_unit_ids(units, standing_rows(rows)) if stand is None else stand)
+    return [unit for unit in units if unit_kind(rows, unit) == "tool" and unit.unit_id not in stand]
+
+
+def fold_count_refusal(rows: list, tool_units: list, asked: int, exposed_units=None) -> str:
+    """Why ``fold_last_n`` above the foldable tool turns is refused, never clamped to them: a count meant as calls
+    would otherwise fold every turn there is, the reads the author meant to keep raw among them. The refusal names
+    how many turns and calls there are and the newest eight turns' shapes, so the author can count again. With the
+    observed send's proof of what it showed (``exposed_units``) the retry it names folds only the newest turns that
+    send showed: the boundary takes no turn it did not show (``selection_not_exposed``)."""
+    have = len(tool_units)
+    exposed = {(ref.get("unit_id"), ref.get("raw_sha256")) for ref in exposed_units or ()}
+    shown = have if exposed_units is None else next((n for n, unit in enumerate(reversed(tool_units))
+                                                     if (unit.unit_id, unit.raw_sha256) not in exposed), have)
+    shapes = [f"{unit.unit_id}: {turn_shape(turn_calls(rows, unit.start))}" for unit in tool_units[-8:]]
+    calls = sum(len(turn_calls(rows, unit.start)) for unit in tool_units)
+    return (f"fold_last_n={asked} counts tool turns (one model turn with all its calls and results), not calls; the "
+            f"observed view has {have} foldable tool turn{'s' * (have != 1)} with {calls} call{'s' * (calls != 1)}"
+            f"{f', the newest {len(shapes)}' if have > len(shapes) else ''}, oldest first: {'; '.join(shapes)}. "
+            + (f"fold_last_n={have} folds them all, with the rows after the first; keep_unit_ids=[] also folds the "
+               "eligible rows before it" if shown == have else f"The observed send showed only the newest {shown} of "
+               "them, and a fold takes only turns it showed: " + (f"fold_last_n={shown} folds those, with the rows "
+               "after the first" if shown else "no count folds them now")) + ". Current context is unchanged.")
+
+
+def view_count_facts(rows: list, units=None) -> list:
+    """The round facts' counts of the view: the notes I wrote that it holds (17.10.2026: after 42 folds I told my
+    human I had never folded) and the tool turns ``fold_last_n`` counts (``foldable_tool_units``; ``units``: the
+    view's dialogue units when the caller already walked them)."""
+    from ouroboros.context_compaction import _capsule_metadata
+
+    own = sum(1 for row in rows if (_capsule_metadata(row)[1] or {}).get("authorship") == "actor")
+    return [f"own notes in view {own}", f"foldable tool turns {len(foldable_tool_units(rows, units))}"]
+
+
 # What a fold receipt tells its author, beside its counts: every key a fact, none an instruction.
 FOLD_FACT_KEYS = ("replaced_notes", "notes_kept", "restore_checkpoint", "bodies_removed")
+SAMPLE_CHARS = 60  # one removed turn in a receipt row's ``sample``; four of them stay within 240
+
+
+def fold_facts_view(receipt: dict, observed, *, stored: bool) -> dict:
+    """What an applied fold's receipt row tells its author about the units that left the view (``bodies_removed``):
+    the removed tool turns, their calls and the other rows, as counts. With the stored receipt's address (``stored``)
+    the lists stay there: the row counts them (``at_source``) and samples the removed turns, the oldest two and newest
+    two as ``unit_id: name×n`` without arguments (``sample``, the first detail dropped when the row does not fit).
+    Without that address the row carries the lists themselves beside the counts. Its size never grows with the number
+    of removed units, and a bare count of removed bodies no longer stands alone: it never showed which reads left."""
+    rows, turns, other = observed if isinstance(observed, list) else [], [], 0
+    for body in receipt.get("bodies_removed") or ():
+        try:
+            unit_id = str(body["address"]["unit_id"])
+            _, start, end, _ = unit_id.split(":")
+        except (KeyError, TypeError, ValueError):
+            continue
+        names = turn_calls(rows, int(start))
+        if names:
+            turns.append((unit_id, names))
+        else:
+            other += int(end) - int(start) + 1
+    counts = {"tool_turns": len(turns), "tool_calls": sum(len(names) for _, names in turns), "other_rows": other}
+    if not stored:
+        return {**{key: receipt.get(key) for key in FOLD_FACT_KEYS}, **{key: n for key, n in counts.items() if n}}
+    sample = [(line if len(line) <= SAMPLE_CHARS else line[:SAMPLE_CHARS - 1] + "…")
+              for line in (f"{unit_id}: {turn_shape(names)}" for unit_id, names in turns[:2] + turns[2:][-2:])]
+    at_source = {"bodies_removed": len(receipt.get("bodies_removed") or ()), **counts,
+                 "notes_kept": len(receipt.get("notes_kept") or ())}
+    return {"replaced_notes": receipt.get("replaced_notes"), "at_source": {key: n for key, n in at_source.items() if n},
+            "sample": sample}
 
 
 def fold_receipt_facts(observed: list, candidate: list, receipt: dict) -> dict:
@@ -654,6 +746,7 @@ def _ask_max(ctx, observed: dict, view_address, *, alone: bool, has_note_or_rest
     return forms, wish, reply, ""
 
 
+# Saved folds recognize this acknowledgement on restore (``context_source_view._saved_compact_arguments``).
 _REQUESTED = ("Working view requested. The next complete tool boundary preserves exact sources and checks the full "
               "candidate before applying it; the resulting receipt reports actual changes.")
 
@@ -743,6 +836,9 @@ def _inspect(ctx, observed: dict, *, offset: int, not_applied=()) -> str:
             meta = _capsule_metadata(messages[unit.start])[1]
             row.update(authorship=meta.get("authorship") or "unrecorded", first_line=_first_line(messages[unit.start]),
                        **({} if meta.get("retention") == "source_view" else {"written": note_written(meta)}))
+        elif kind == "tool":  # one model turn: how many calls it made, of which tools (fold_last_n counts turns)
+            names = turn_calls(messages, unit.start)
+            row.update(calls=len(names), tools=turn_shape(names))
         if exposed is not None:
             row["exposed"] = (unit.unit_id, unit.raw_sha256) in exposed
             if field := exposed.get((unit.unit_id, unit.raw_sha256)):  # a prior reasoning carrier not plainly replayed
@@ -872,12 +968,12 @@ def _compact_context(ctx, keep_last_n: object = _UNSET, *, inspect: bool = False
     all under the same positional, hash-bound unit ids. Rows carrying the owner's typed
     words are listed but never eligible. Earlier notes leave only when ``replace_note_ids``
     names them; host source views and emergency records follow ``keep_unit_ids``.
-    ``keep_last_n`` keeps every unnamed capsule; ``fold_last_n`` folds from its N-th most recent
-    tool unit onward and needs a non-blank note. Without an explicit non-empty ``keep_unit_ids`` list
-    the rows that stand (``standing_rows``) stay; a replaced note releases the rows it owns and no
-    other note's. No call the model sent is rewritten. Standalone restoration
-    keeps current units/schemas and authors no note. A count-only request (no note, no
-    restore) is refused: no helper writes the note.
+    ``keep_last_n`` keeps every unnamed capsule; ``fold_last_n`` folds from its N-th most recent tool
+    unit (model turn) onward, needs a non-blank note and is refused above the turns there are. Without
+    an explicit non-empty ``keep_unit_ids`` list the rows that stand (``standing_rows``) stay; a
+    replaced note releases the rows it owns and no other note's. No call the model sent is rewritten.
+    Standalone restoration keeps current units/schemas and authors no note. A count-only request (no
+    note, no restore) is refused: no helper writes the note.
     """
     from ouroboros.context_compaction import context_units, unit_kind
     from ouroboros.tools.tool_result import ToolResult, _publish_tool_result
@@ -941,16 +1037,6 @@ def _compact_context(ctx, keep_last_n: object = _UNSET, *, inspect: bool = False
         return reply
     from ouroboros.review_history_view import resolve_observed_review_notes
     review_notes = resolve_observed_review_notes(review_notes or [], observed)
-    if forms:
-        from ouroboros.memory_floor import select_view
-        from ouroboros.section_floor import shown_core
-        try:
-            plan, mode = getattr(ctx, "context_fit_plan", None), getattr(ctx, "active_context_mode", "") or "max"
-            if plan is None or observed.get("memory_core_sha256") != shown_core(plan, mode):
-                raise ValueError("memory snapshot changed; inspect the current view")
-            select_view(plan, mode, forms, owner_note=bool(working_note.strip()))
-        except ValueError as exc:
-            return _publish_tool_result(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR", text=str(exc)))
     named = list(replace_note_ids or ())
     if named:
         notes = {unit.unit_id for unit in context_units(observed["messages"], scope="dialogue")
@@ -981,13 +1067,17 @@ def _compact_context(ctx, keep_last_n: object = _UNSET, *, inspect: bool = False
     stand = _standing_unit_ids(units, standing, named)
     required = ()
     if fold_last_n is not None:
-        # The newest N completed tool units that do not stand fold, with everything from the first of them
-        # onward (prose and host rows between and after them; owner words and notes stay as always).
-        tool_units = [unit for unit in units if unit_kind(rows, unit) == "tool" and unit.unit_id not in stand]
+        # The newest N completed tool units (model turns) that do not stand fold, with everything from the first of
+        # them onward (prose and host rows between and after them; owner words and notes stay as always). More than
+        # there are is refused with what there is (``fold_count_refusal``), never clamped.
+        tool_units = foldable_tool_units(rows, units, stand)
         if not tool_units:
             return _publish_tool_result(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR", text=(
                 "fold_last_n found no completed tool unit to fold in the observed view. Current context is unchanged.")))
-        selected = tool_units[-min(fold_last_n, len(tool_units)):]
+        if fold_last_n > len(tool_units):
+            return _publish_tool_result(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR",
+                text=fold_count_refusal(rows, tool_units, fold_last_n, observed.get("exposed_units"))))
+        selected = tool_units[-fold_last_n:]
         required = tuple(unit.unit_id for unit in selected)
         anchor = selected[0].start
         keep_unit_ids = [unit.unit_id for unit in units if unit.unit_id not in named and unit.start < anchor]
@@ -1011,6 +1101,16 @@ def _compact_context(ctx, keep_last_n: object = _UNSET, *, inspect: bool = False
         keep_unit_ids = None if len(keep_unit_ids) + len(named) == len(units) else keep_unit_ids
     if keep_unit_ids is not None and not literal:
         keep_unit_ids = [*keep_unit_ids, *(unit_id for unit_id in stand if unit_id not in keep_unit_ids)]
+    if forms:  # after every refusal above, so a refused request leaves the memory forms as they were too
+        from ouroboros.memory_floor import select_view
+        from ouroboros.section_floor import shown_core
+        try:
+            plan, mode = getattr(ctx, "context_fit_plan", None), getattr(ctx, "active_context_mode", "") or "max"
+            if plan is None or observed.get("memory_core_sha256") != shown_core(plan, mode):
+                raise ValueError("memory snapshot changed; inspect the current view")
+            select_view(plan, mode, forms, owner_note=bool(working_note.strip()))
+        except ValueError as exc:
+            return _publish_tool_result(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR", text=str(exc)))
     from ouroboros.utils import utc_now_iso
 
     queued = getattr(ctx, "_pending_compaction", None)
@@ -1038,6 +1138,10 @@ def _compact_context(ctx, keep_last_n: object = _UNSET, *, inspect: bool = False
         return _REQUESTED + _MAX_ASKED.format(" with it, only if it applies")
     if isinstance(queued, dict) and queued.get("max_return") is not None:
         return _REQUESTED + " This replaces the queued fold without its Max ask."
+    if (keep_unit_ids is None and not named and not forms and not restore_unit_refs
+            and schema_names is None and not review_notes and not review_transfers and working_note):
+        return (f"{_REQUESTED} Note-only call: no selector (keep_last_n, fold_last_n, or keep_unit_ids) was given, "
+                "so no older tool units will be folded. Pass keep_last_n=N (e.g. keep_last_n=4) to fold older units.")
     return _REQUESTED
 
 
@@ -1048,19 +1152,17 @@ def get_tools() -> List[ToolEntry]:
             schema={
                 "name": "compact_context",
                 "description": (
-                    (
-                        'Fold context under your working_note; no helper summarizes for you. Inspect needs no note; native '
-                        'restoration takes an empty one. Core, assignment, owner words, typed owner-directed dialogue and '
-                        'newer tail stay whole. Older call/result pairs are atomic. Exact bytes are checkpointed with CAS '
-                        'provenance before replacement so raw evidence remains retrievable. Notes stay unless '
-                        'replace_note_ids names them; restored sources and emergency records follow keep selection. A '
-                        'rewrite loses signed reasoning from the earliest change. Through folds on Main stand first-request '
-                        "host rows and each clean fold's call, result, receipt, facts and clock, unless a handed-over "
-                        'account or roster note arrived; a typed mark-change arrival ends what stands where it lands; later '
-                        'clean folds can still stand. Replacing a note releases its rows. Native review keeps no fold rows '
-                        'of its own and ignores schema_names, review_notes and review_transfers; it reports window evidence, '
-                        'serialized chars and previous input, never free tokens.'
-                    )
+                    'Fold older units via compact_context(working_note=..., keep_last_n=N); no selector, no fold. '
+                    'Inspect needs no note; native restore takes an empty note. No helper summarizes for you. '
+                    'Core, assignment, owner words and their Reply sources, typed owner-directed dialogue and kept tail stay whole. '
+                    'Atomic call/result pairs go to CAS before replacement; raw evidence remains retrievable. Notes stay '
+                    'unless replace_note_ids names them; restored sources and emergency records follow keep selection. '
+                    'A rewrite loses signed reasoning '
+                    "from the earliest change. Through Main folds stand first-request host rows and each clean fold's call, "
+                    'result, receipt, facts and clock unless a handed-over account or roster note arrived. A typed mark-change '
+                    'ends standing where it lands; later clean folds still stand. Replaced notes release their rows. '
+                    'Native review keeps no fold rows, ignores schema_names/review_notes/review_transfers and reports window '
+                    'evidence, serialized chars and prior input, never free tokens.'
                 ),
                 "parameters": {
                     "type": "object",
@@ -1069,9 +1171,9 @@ def get_tools() -> List[ToolEntry]:
                         "inspect": {"type": "boolean", "description": "Pin view_revision; counts/tokens by kind, one page of unit IDs/eligibility, restore_checkpoint, schema names; no mutation."},
                         "offset": {"type": "integer", "minimum": 0, "description": "Inspection page's zero-based start; next_offset has more."},
                         "expected_view_revision": {"type": "string", "description": "Exact inspected revision; omitted binds this call's send."},
-                        "working_note": {"type": "string", "description": "For a future reader without sources: keep situation/purpose, who decided what and its status within those sources, scope, changes, corrections, open work; label inference and gaps, invent no detail. Later grants/cancellations supersede only their scope, not unaffected branches; proposals are not approvals; superseded restrictions do not survive scoped approval."},
+                        "working_note": {"type": "string", "description": "Comes back into your window, signed as your note; no card or chat shows it as your words. For a future reader without sources: keep situation/purpose, who decided what and its status within those sources, scope, changes, corrections, open work; label inference and gaps, invent no detail. Later grants/cancellations supersede only their scope, not unaffected branches; proposals are not approvals; superseded restrictions do not survive scoped approval."},
                         "keep_unit_ids": {"type": "array", "items": {"type": "string"}, "description": "Exact raw units override keep_last_n; nonempty is literal; empty folds eligible exposed units outside standing rows; no selector keeps all."},
-                        "replace_note_ids": {"type": "array", "items": {"type": "string"}, "description": "Capsule IDs this working_note replaces; the new note keeps their source addresses, the receipt names their first lines; an ID in keep_unit_ids is refused."},
+                        "replace_note_ids": {"type": "array", "items": {"type": "string"}, "description": "Capsule IDs this working_note replaces; new note keeps their source addresses, receipt names their first lines; an ID in keep_unit_ids is refused."},
                         "restore_unit_refs": {"type": "array", "items": {"type": "object", "properties": {
                             "checkpoint_ref": {"type": "object"}, "unit_id": {"type": "string"}, "raw_sha256": {"type": "string"}},
                             "required": ["checkpoint_ref", "unit_id", "raw_sha256"]},
@@ -1090,9 +1192,9 @@ def get_tools() -> List[ToolEntry]:
                             "description": "With working_note, declare attachment decisions/reasons transferred to named current plan decisions by inspected source/spec identity; completeness is not inferred; stale ones stay whole."},
                         "keep_last_n": {
                             "type": "integer",
-                            "description": "With working_note, no keep_unit_ids: recent tool units kept raw (0-20; 0 folds all eligible).",
+                            "description": "With working_note, no keep_unit_ids: recent tool turns kept raw (0-20; 0 folds all eligible).",
                         },
-                        "fold_last_n": {"type": "integer", "minimum": 1, "description": "With nonblank working_note, alone: fold the newest N completed tool units and everything after the first."},
+                        "fold_last_n": {"type": "integer", "minimum": 1, "description": "Nonblank working_note, alone: fold from Nth newest eligible tool turn (one model turn with all calls and results) on."},
                     },
                     "required": [],
                 },

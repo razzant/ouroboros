@@ -613,6 +613,40 @@ def test_an_install_without_any_lineage_row_attributes_old_outgoing_rows_by_task
     assert _memory_read(ctx, rows=True).split("\n")[-1] == f"[Ouroboros (task root0002); {addr(later[0])}] Next."
 
 
+@pytest.mark.parametrize("lineage", ["read", "unread"])
+def test_a_reply_names_its_row_as_memory_read_prints_it_or_says_the_lineage_is_unread(tmp_path, monkeypatch, lineage):
+    """A Reply's author is the one ``memory_read(rows=true)`` prints for its row in the store holding it: an old
+    outgoing row no task result claims is not mine by its fields. Where this lock-free path cannot read the lineage
+    epoch (an index behind its log), a row only the epoch decides says so; its words and their proof stay as read."""
+    from ouroboros.chat_references import LINEAGE_UNREAD_AUTHOR, reply_target
+    from ouroboros.dialogue_provenance import row_author
+    from ouroboros.task_result_schema import SCHEMA_VERSION_KEY, TASK_RESULT_SCHEMA_VERSION
+
+    rows = chat(tmp_path, [
+        {"chat_id": 1, "direction": "in", "ts": ts(1), "text": "Review the patch."},
+        {"chat_id": 1, "direction": "out", "ts": ts(2), "task_id": "kid00001", "text": "Child review: unsafe."},
+        {"chat_id": 1, "direction": "out", "ts": ts(3), "task_id": "kid00002", "text": "Second look."},
+        {"chat_id": 1, "direction": "out", "ts": ts(4), "task_id": "root0001", "text": "Done."},
+    ])
+    for task_id, fields in (("root0001", {}), ("kid00002", {"parent_task_id": "root0001", "root_task_id": "root0001",
+                                                             "delegation_role": "subagent"})):
+        seed_result(tmp_path, task_id, {
+            SCHEMA_VERSION_KEY: TASK_RESULT_SCHEMA_VERSION, "task_id": task_id, "status": "completed", **fields})
+    ctx = ctx_for(tmp_path)
+    _memory_read(ctx, rows=True)  # activation: the lineage epoch after these four rows
+    rows += chat(tmp_path, [{"chat_id": 1, "direction": "out", "ts": ts(5), "task_id": "root0002", "text": "Next."}])
+    lines = _memory_read(ctx, rows=True).split("\n")[2:]
+    printed = [line[1:line.index(f"; {addr(row)}]")] for line, row in zip(lines, rows)]
+    assert printed[1:] == ["outgoing, author not recorded", "child kid00002 of root0001", "Ouroboros (task root0001)",
+                           "Ouroboros (task root0002)"]
+    if lineage == "unread":  # memory_read catches the index up; the Reply's lock-free read never does
+        monkeypatch.setattr(ChronicleStore, "_current", lambda _store: None)
+    read = [reply_target(tmp_path, {"address": addr(row)}, with_source=True) for row in rows]
+    assert all(row["text"] in got["text"] and got["source_available"] for row, got in zip(rows, read))
+    assert read[0]["author"] == row_author(rows[0])["label"], "a row its own fields name, either way"
+    assert [got["author"] for got in read[1:]] == (printed[1:] if lineage == "read" else [LINEAGE_UNREAD_AUTHOR] * 4)
+
+
 def test_node_read_shows_stamp_original_and_corrections_with_the_acting_revision(tmp_path):
     chat(tmp_path, [{"chat_id": 1, "direction": "out", "ts": ts(1), "task_id": "taskA001", "text": "done"}])
     ctx = ctx_for(tmp_path)

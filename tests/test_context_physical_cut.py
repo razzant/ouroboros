@@ -43,18 +43,25 @@ def test_fitting_view_and_irreducible_tail_never_cut(tmp_path):
         assert receipt is None and kept == rows == before
 
 
-def test_a_fresh_selection_keeps_its_earlier_shared_full_source_during_a_physical_cut(tmp_path):
+@pytest.mark.parametrize("reply", ["passage", "whole_row"])
+def test_a_fresh_reply_keeps_its_earlier_shared_source_during_a_physical_cut(tmp_path, reply):
+    """A fresh selection of an earlier source, or a fresh Reply to a whole row whose words stand above, names that
+    source by its digest: a physical cut keeps the source beside it."""
     from ouroboros.context_budget import HOST_TEXT_SHA_KEY, REPLY_SOURCE_SHA_KEY
-    from ouroboros.loop_round_limits import _append_reply_context
+    from ouroboros.reply_source import append_reply_source
 
-    rows = conversation()[:2]
+    rows, owner = conversation()[:2], SimpleNamespace(_owner_directives=[])
     source = {"address": "row:1@source#0123456789ab", "author": "Ouroboros", "text": "North trail. South gate.",
               "attachments": [{"name": "map.pdf", "mime": "application/pdf", "size": 55}]}
-    _append_reply_context(rows, {**source, "excerpt": {"text": "North trail", "start_utf16": 0}}, None)
+
+    def replied(text, start):
+        return {**source, "excerpt": {"text": text, "start_utf16": start}} if reply == "passage" else source
+
+    append_reply_source(rows, owner, replied("North trail", 0), owner=True)
     full = rows[2]
     rows.append(bound_host_row("owner_words", "First question."))
     rows.extend(conversation()[2:-2])
-    _append_reply_context(rows, {**source, "excerpt": {"text": "South gate", "start_utf16": 13}}, None)
+    append_reply_source(rows, owner, replied("South gate", 13), owner=True)
     rows.append(bound_host_row("owner_words", "Second question."))
     rows.append({"role": "assistant", "content": "Current tail."})
     assert rows[-3][REPLY_SOURCE_SHA_KEY] == full[HOST_TEXT_SHA_KEY]
@@ -101,6 +108,9 @@ def test_physical_cut_takes_an_older_full_source_alone_and_keeps_the_fresh_sourc
                                        measure=estimate_context_prompt_tokens, usable=total - (source - 400))
     assert receipt['positions'] == [2, 5], 'the earlier answer, then the older source alone'
     assert old_quote in kept and old_words in kept and kept[-4:] == rows[-4:]
+    # The departed source stays readable exactly: the surviving cut record names the checkpoint that holds it.
+    assert any(json.dumps(receipt['source'], sort_keys=True) in str(row.get('content')) for row in kept)
+    assert json.loads(read_actor_source_bytes(tmp_path, 'source-cut', receipt['source']))[2] == old_source
     kept, receipt = physical_window_cut(rows, drive_root=tmp_path, task_id='source-cut-more',
                                        measure=estimate_context_prompt_tokens, usable=total - (source + 20))
     assert receipt['positions'] == [2, 3, 4, 5], 'the older selection leaves only with its words'
@@ -309,8 +319,12 @@ def test_the_text_refusal_never_publishes_a_result_without_its_native_call(tmp_p
 def test_an_arrival_nobody_has_acted_on_stays_until_the_first_act(tmp_path):
     """Before the mind's first act nothing after my human's newest turn has been seen: a child's report delivered
     there stays (the mailbox already gave it up, so no later drain brings it back). Once the mind has acted after it,
-    the report is older work like any other and may leave, after the clock that request consumed."""
+    the report is older work like any other and may leave, after the clock that request consumed. A note the mind
+    wrote at its own fold is such an act, though the host returns it as its own row (ARCHITECTURE §10 invariant 33);
+    the memory floor's account of owner commitments, built the same way (``memory_floor.owner_note_capsule``), is not."""
+    from ouroboros import context_compaction as cc
     from ouroboros.send_clock import CLOCK_ROW_NAME
+    from tests._working_notes import _note, _request
     price = estimate_context_prompt_tokens
     rows = [{'role': 'system', 'content': 'Core.'}, {'role': 'user', 'content': 'Assignment.'},
             bound_host_row('owner_words', 'Review the measurements the child is sending.'),
@@ -328,6 +342,17 @@ def test_an_arrival_nobody_has_acted_on_stays_until_the_first_act(tmp_path):
     kept, receipt = physical_window_cut(acted, drive_root=tmp_path, task_id='seen', measure=price,
                                        usable=price(acted) // 2)
     assert receipt['positions'] == [3, 4] and kept[-1] == acted[-1]
+    note = _note(tmp_path / 'fold', 'The measurements in the report agree.')
+    told = [{'role': 'user', 'content': 'Keep the staging database.'}]
+    unit = cc._unit_from_slice(told, 0, 0, trace_refs_by_tool_call_id={}, measurement_density=1.0)
+    floor = cc._capsule_message(unit, 'My human asked me to keep the staging database.', [cc._part(
+        unit.unit_id, unit.source_text)], {'kind': 'context_checkpoints', 'path': 'owner.json'}, _request(told))[0]
+    assert note['role'] == floor['role'] == 'user' and floor['content'][0]['_context_capsule']['authorship'] == 'actor'
+    for after, act in ((note, True), (floor, False)):
+        later = [*rows, after]
+        kept, receipt = physical_window_cut(later, drive_root=tmp_path, task_id='later', measure=price,
+                                           usable=price(later) // 2)
+        assert (receipt or {}).get('positions') == ([3, 4] if act else None) and kept[-1] == after, act
 
 
 

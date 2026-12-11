@@ -109,6 +109,17 @@ def _assignment_form(value: Any) -> str:
     return str(value or "").strip()
 
 
+def _composed_assignment_lead(objective: str, task: Mapping[str, Any]) -> bool:
+    """The objective is the description an admitted task's text opens with, and only the host's own appended
+    blocks follow it (``workspace_admission.description_then_host_blocks``)."""
+    from ouroboros.workspace_admission import description_then_host_blocks
+
+    description, text = task.get("description"), task.get("text")
+    return (isinstance(description, str) and isinstance(text, str) and bool(_assignment_form(objective))
+            and _assignment_form(objective) == _assignment_form(description)
+            and description_then_host_blocks(description, text))
+
+
 def _assignment_reference(objective: str, task: Mapping[str, Any]) -> Dict[str, Any]:
     """The objective as a reference to the assignment as a request actually delivers it.
 
@@ -222,6 +233,11 @@ def project_main_task_authority(task: Mapping[str, Any], *, owner_rows: Any = No
         if (isinstance(objective, str) and _assignment_form(objective)
                 and _assignment_form(objective) == _assignment_form(task.get("text"))):
             projected_contract["objective"] = _assignment_reference(objective, task)
+        elif isinstance(objective, str) and _composed_assignment_lead(objective, task):
+            projected_contract["objective"] = _shown_elsewhere(objective, "assignment_lead", (
+                "The objective is the task description that precedes the host's workspace or attachment blocks "
+                "in this task's opening assignment; when a tight start delivers a source pointer instead, it "
+                "stands at that stored source. It is not repeated here."))
         context = projected_contract.get("context")
         if isinstance(context, str) and context and context == task.get("context"):
             projected_contract["context"] = _shown_elsewhere(context, "task_context", (

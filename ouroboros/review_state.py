@@ -86,6 +86,7 @@ def _commit_attempt_from_dict(d: Dict[str, Any]) -> CommitAttemptRecord:
         review_input=dict(d.get("review_input") or {}),
         adviser_selectors=[str(x) for x in (d.get("adviser_selectors") or [])],
         paid=bool(d.get("paid", False)),
+        staging_handback_consumed=bool(d.get("staging_handback_consumed", False)),
         review_owner_pid=_coerce_int(d.get("review_owner_pid", 0)),
         raw_stripped=bool(d.get("raw_stripped", False)),
     )
@@ -97,7 +98,7 @@ _ATTEMPT_AUTHORITY_STRING_FIELDS = frozenset({
     "review_contract_fingerprint", "block_reason", "review_owner_session_id",
 })
 _ATTEMPT_AUTHORITY_BOOL_FIELDS = frozenset({
-    "blocked", "paid", "late_result_pending", "raw_stripped",
+    "blocked", "paid", "late_result_pending", "raw_stripped", "staging_handback_consumed",
 })
 
 

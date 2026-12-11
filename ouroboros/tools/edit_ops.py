@@ -144,19 +144,18 @@ def _edit_mutation_block(ctx: ToolContext, binding: ResolvedResourceBinding,
         artifact_store_path_block_reason, is_skill_create_typo,
     )
     from ouroboros.protected_artifacts import block_reason_for_path
-    from ouroboros.runtime_mode_policy import mode_has_unrestricted_agency
+    from ouroboros.runtime_mode_policy import (
+        is_protected_runtime_path, mode_allows_protected_write, mode_has_unrestricted_agency,
+        normalize_repo_path, protected_write_block_message,
+    )
+    from ouroboros.tools.core_secret_paths import peer_state_edit_block
+    from ouroboros.tools.tool_resolution import body_relative_path
+    from ouroboros.workspace_copies import is_system_copy
 
     target = binding.target_path
     root = binding.root
     if reason := block_reason_for_path(ctx, target, operation, binding):
         return f"protected artifact path blocked: {reason}"
-    from ouroboros.runtime_mode_policy import (
-        is_protected_runtime_path, mode_allows_protected_write,
-        normalize_repo_path, protected_write_block_message,
-    )
-    from ouroboros.tools.tool_resolution import body_relative_path
-    from ouroboros.workspace_copies import is_system_copy
-
     if (body_path := body_relative_path(ctx, binding, own_body_copy=is_system_copy(ctx))) is not None:
         relative = normalize_repo_path(body_path)
         from ouroboros.tools.registry import _authorized_managed_update_resolver
@@ -165,9 +164,10 @@ def _edit_mutation_block(ctx: ToolContext, binding: ResolvedResourceBinding,
                 and not mode_allows_protected_write(get_runtime_mode())
                 and not _authorized_managed_update_resolver(ctx)):
             return protected_write_block_message(path=relative, runtime_mode=get_runtime_mode(), action="edit")
-    if root in {"active_workspace", "system_repo"} and binding.source in {
-        "active_workspace", "system_repo", "project_room"
-    }:
+    if reason := peer_state_edit_block(ctx, binding, path):
+        return reason
+    if (root in {"active_workspace", "system_repo"}
+            and binding.source in {"active_workspace", "system_repo", "project_room"}):
         return ""
     # The shared reservation applies its own mode rule, exactly as write_file reads it.
     if root == "artifact_store":
@@ -250,12 +250,14 @@ def _resolve_edit_target(
         )
     target = pathlib.Path(binding.target_path)
     try:
-        rel = target.relative_to(binding.base_path).as_posix()
+        rel = safe_relpath(target.relative_to(binding.base_path).as_posix())
     except ValueError:
-        return None, "", None, f"⚠️ {error_tag}: selected target escapes its repository root."
+        if binding.root != "user_files" or not target.is_absolute():
+            return None, "", None, f"⚠️ {error_tag}: selected target escapes its repository root."
+        rel = str(target)
     if reason := _edit_mutation_block(ctx, binding, path):
         return None, "", None, f"⚠️ {error_tag}: {reason}"
-    return target, safe_relpath(rel), binding, ""
+    return target, rel, binding, ""
 
 
 def _runtime_mode() -> str:
@@ -1339,7 +1341,7 @@ def _edit_batch(
             ctx,
             path,
             root,
-            error_tag="EDIT_BATCH_BLOCKED",
+            error_tag=f"{source_tool.upper()}_BLOCKED",
             _resolved_binding=item_binding,
             bucket=bucket, skill_name=skill_name,
         )

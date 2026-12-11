@@ -137,7 +137,7 @@ def test_container_write_the_volume_refuses_is_an_os_error_and_degrades_the_comp
     first = b'{"kept": "' + b"a" * 2000 + b'"}'
     kept = artifacts.store_actor_source_bytes(tmp_path, "full", category="context_checkpoints", source_id="kept",
                                               data=first, extension="json")
-    opened = tss._open_verified_rw
+    opened = tss._connect
 
     def full_volume(*args, **kwargs):
         conn = opened(*args, **kwargs)
@@ -145,7 +145,7 @@ def test_container_write_the_volume_refuses_is_an_os_error_and_degrades_the_comp
             conn.execute(f"PRAGMA max_page_count = {conn.execute('PRAGMA page_count').fetchone()[0]}")
         return conn
 
-    monkeypatch.setattr(tss, "_open_verified_rw", full_volume)
+    monkeypatch.setattr(tss, "_connect", full_volume)
     big = ",".join(hashlib.sha256(str(i).encode()).hexdigest() for i in range(4000)).encode()
     with pytest.raises(OSError) as refused:
         artifacts.store_actor_source_bytes(tmp_path, "full", category="context_checkpoints", source_id="big",
@@ -156,7 +156,7 @@ def test_container_write_the_volume_refuses_is_an_os_error_and_degrades_the_comp
     trace = {"tool_calls": [], DISPLACED_ANSWER_KEY: [big.decode()]}
     result = build_completion_observations(tmp_path, {"id": "full"}, trace, final_text="short final")
     assert result["source_status"] == "unavailable" and "source_ref" not in result
-    monkeypatch.setattr(tss, "_open_verified_rw", opened)
+    monkeypatch.setattr(tss, "_connect", opened)
     again = artifacts.store_actor_source_bytes(tmp_path, "full", category="context_checkpoints", source_id="big",
                                                data=big, extension="json")
     assert artifacts.read_actor_source_bytes(tmp_path, "full", again) == big

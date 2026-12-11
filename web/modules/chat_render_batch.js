@@ -7,7 +7,7 @@ import { appendDelegatedItem, reconcileDelegatedItems } from './delegated_activi
 import { isStoreMigrating } from './api_client.js';
 import { tr, tx } from './i18n.js';
 import { replaceScrollFade, restoreFocusWithoutReveal } from './scroll_fade.js';
-import { compareTimelineOrder } from './chat_timeline_order.js';
+import { timelineSlot } from './chat_timeline_order.js';
 import { insertWithReviewReadingPlace } from './review_dom_patch.js';
 
 // A feed holding only chrome has no conversation: the history control, the typing
@@ -276,19 +276,9 @@ function restoreSelection(doc, scope, { active, caret, selection, ranges, endpoi
     }
 }
 
-export function insertTimelineNode(messages, node, typing = null, kept = null) {
-    let before = null;
-    if (node?.dataset?.ts) {
-        const children = messages?.children || [];
-        for (let index = 0; index < children.length; index += 1) {
-            const child = children[index];
-            if (child === node || child === typing) continue;
-            if (compareTimelineOrder(child.dataset, node.dataset) > 0) {
-                before = child;
-                break;
-            }
-        }
-    }
+export function insertTimelineNode(messages, node, typing = null, kept = null, predecessor = null) {
+    const before = timelineSlot(messages, node, typing, predecessor);
+    if (before === undefined) return { before: node.nextElementSibling };
     const target = before || (typing?.parentNode === messages ? typing : null);
     if (node.parentNode === messages && node.nextElementSibling === target) return { before };
     const doc = messages.ownerDocument;
@@ -545,7 +535,11 @@ function updateInnerFade(previous, line) {
 /**
  * Capture the first timestamped node in the read band and restore its exact offset after a mutation.
  */
-export function createTimelineAnchors({ messagesDiv, liveCardRecords, band = () => null }) {
+export function createTimelineAnchors({ messagesDiv, liveCardRecords, band = () => null, flowTop = null }) {
+    // Every offset of the bookmark, a line's inside its timeline too, is where rows lie (`flowTop`), not as drawn: the phone
+    // drawer scales the room card, a press a row, and a place saved under one scale comes back under another.
+    const flowAt = (node) => flowTop?.(node) ?? (node.getBoundingClientRect().top - messagesDiv.getBoundingClientRect().top)
+        / (messagesDiv.getBoundingClientRect().height / messagesDiv.offsetHeight || 1);
     function captureVisibleTimelineAnchor(excludeNode = null, { inPlace = true } = {}) {
         // Anchor a timestamped message, not Load older or a typing bubble.
         const nodes = Array.from(messagesDiv.children).filter(
@@ -553,8 +547,6 @@ export function createTimelineAnchors({ messagesDiv, liveCardRecords, band = () 
                 && !node.classList.contains('typing-bubble') && !node.classList.contains('chat-load-older'),
         );
         const messagesRect = messagesDiv.getBoundingClientRect();
-        // The phone drawer scales the room card. Anchors are in scroll pixels, not transformed screen pixels.
-        const scale = messagesRect.height / messagesDiv.offsetHeight || 1;
         // The row read is the first in the read band (the feed runs on under the bar); one whose picture still loads above
         // the band's top is passed over, as that picture grows up out of it (one in the band grows down). Feed-relative.
         const bandTop = Math.max(messagesRect.top, band()?.top ?? messagesRect.top);
@@ -675,7 +667,7 @@ export function createTimelineAnchors({ messagesDiv, liveCardRecords, band = () 
                 fallbacks.push({
                     node: item, historyId: item.dataset?.historyId || '',
                     clientMessageId: item.dataset?.clientMessageId || '',
-                    offset: (rect.top - messagesRect.top) / scale,
+                    offset: flowAt(item),
                 });
             }
         }
@@ -685,7 +677,7 @@ export function createTimelineAnchors({ messagesDiv, liveCardRecords, band = () 
         while (card && messagesDiv.contains(card)) {
             cardChain.push({
                 node: card, taskId: card.dataset?.taskId || '',
-                offset: (card.getBoundingClientRect().top - messagesRect.top) / scale,
+                offset: flowAt(card),
             });
             card = card.parentElement?.closest?.('.chat-live-card') || null;
         }
@@ -724,8 +716,8 @@ export function createTimelineAnchors({ messagesDiv, liveCardRecords, band = () 
             clientMessageId: topNode.dataset?.clientMessageId || '',
             ts,
             ordinal: ts ? nodes.filter((item) => item.dataset?.ts === ts).indexOf(topNode) : -1,
-            offset: (node.getBoundingClientRect().top - messagesRect.top) / scale,
-            topOffset: (topNode.getBoundingClientRect().top - messagesRect.top) / scale,
+            offset: flowAt(node),
+            topOffset: flowAt(topNode),
         };
     }
 
@@ -748,7 +740,7 @@ export function createTimelineAnchors({ messagesDiv, liveCardRecords, band = () 
                 && anchor.scrollBox.contains?.(node)) {
                 targetOffset -= anchor.scrollBox.scrollTop - (anchor.boxScrollTop || 0);
             }
-            const delta = (nodeRect.top - rect.top) / scale - targetOffset;
+            const delta = flowAt(node) - targetOffset;
             // A node still in place leaves the feed alone: even a write of the
             // same scrollTop stops a scroll the engine animates (WebKit's End).
             // Subpixel transform noise rounds down in WebKit's scrollTop setter; writing it every frame drifts.
@@ -776,20 +768,18 @@ export function createTimelineAnchors({ messagesDiv, liveCardRecords, band = () 
         };
 
         if (restoreNode(anchor.node, anchor.offset)) return true;
-        // The saved node found: its owner timeline puts it back at its offset
-        // there (that scroll moves the node), then its own box scrolls. A box
-        // that is missing, or an own box that cannot reach its scroll, is not
-        // exact. A timeline at its scroll limit has done what it can: its node
-        // still takes the exact feed offset, and a reflowed earlier row only
-        // moves the box around it.
+        // The saved node found: its owner timeline puts it back at its offset there (that scroll moves the node, by
+        // whole pixels as an engine keeps a scroll: WebKit floors a part, and a measure a hair short would move the
+        // line a pixel), then its own box scrolls. A box that is missing, or an own box that cannot reach its scroll,
+        // is not exact. A timeline at its scroll limit has done what it can: its node still takes the exact feed
+        // offset, and a reflowed earlier row only moves the box around it.
         const restoreSaved = (node) => {
             const timeline = node.closest?.('[data-live-timeline]'), inner = innerBox(node);
             let settled = true;
             if (Number.isFinite(anchor.timelineOffset)) {
-                const offset = () => node.getBoundingClientRect().top - timeline.getBoundingClientRect().top;
-                if (timeline) timeline.scrollTop += offset() - anchor.timelineOffset;
-                const miss = timeline ? offset() - anchor.timelineOffset : NaN;
-                settled = Boolean(timeline) && (Math.abs(miss) <= 1 || (miss > 0
+                const miss = () => flowAt(node) - flowAt(timeline) - anchor.timelineOffset;
+                if (timeline) timeline.scrollTop += Math.round(miss());
+                settled = Boolean(timeline) && (Math.abs(miss()) <= 1 || (miss() > 0
                     ? timeline.scrollTop >= timeline.scrollHeight - timeline.clientHeight - 1
                     : timeline.scrollTop <= 0));
             }
@@ -872,8 +862,7 @@ export function createTimelineAnchors({ messagesDiv, liveCardRecords, band = () 
         const timeline = node?.closest?.('[data-live-timeline]'), inner = node && innerBox(node);
         return { ...fields, cardChain: (cardChain || []).map(({ taskId, offset }) => ({ taskId, offset })),
             ...(savedFallbacks.length ? { fallbacks: savedFallbacks } : {}),
-            ...(timeline && messagesDiv.contains(timeline) ? { timelineOffset:
-                node.getBoundingClientRect().top - timeline.getBoundingClientRect().top } : {}),
+            ...(timeline && messagesDiv.contains(timeline) ? { timelineOffset: flowAt(node) - flowAt(timeline) } : {}),
             ...(inner ? { innerTop: inner.scrollTop } : {}) };
     }
 

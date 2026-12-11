@@ -346,7 +346,7 @@ def write_owner_only_bytes(path: pathlib.Path, content: bytes, *, landing: str =
     owner (``platform_layer.restrict_to_owner``), before any byte lands: no window shows the content
     under a wider mode, and an existing file's mode is never carried over (unlike ``write_bytes_atomic``).
     ``landing`` names that temporary ``.<name>.tmp.<landing>`` for a caller that must find exactly it after a
-    stop between its creation and the replace (``peer_links``); without it the name is unique per call."""
+    stop between its creation and the replace (``peer_link_store``); without it the name is unique per call."""
     from ouroboros import platform_layer
     path = pathlib.Path(path)
     assert_test_data_path(path)
@@ -1433,7 +1433,7 @@ _SECRET_PATTERNS = _re.compile(
     r'|gsk_[A-Za-z0-9]{30,}'      # Groq API key
     r'|sk-[A-Za-z0-9]{40,}'       # OpenAI API key
     r'|(?:(?<=bot)|\b)[0-9]{8,}:[A-Za-z0-9_\-]{20,}\b'  # Telegram bot token (digits:secret; matches the /bot<id>:<secret>/ URL form — no \b exists between 'bot' and a digit)
-    r'|' + (OUROBOROS_INVITE_PATTERN := r'\bouroboros-invite:[12]:[A-Za-z0-9_\-]{16,}')  # shared with secret_masking
+    r'|' + (OUROBOROS_INVITE_PATTERN := r'\bouroboros-invite:[123]:[A-Za-z0-9_\-]{16,}')  # shared with secret_masking
 )
 _SECRET_URL_CREDENTIAL_RE = _re.compile(
     r'(?i)\b(?:postgres|postgresql|mysql|mariadb|mongodb(?:\+srv)?|redis)://[^/\s:@]+:[^/\s@]+@'

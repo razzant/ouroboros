@@ -537,14 +537,15 @@ def test_maintenance_census_covers_a_spawn_before_the_child_handle_is_published(
 
 @pytest.mark.parametrize("door", ["boot", "restart"])
 def test_switch_doors_pass_restore_callback_and_restore_before_switch(tmp_path, monkeypatch, door):
-    from ouroboros import evidence_packs, evidence_packer
+    from ouroboros import evidence_packs
+    from tests import _legacy_packs as legacy
     from tests.test_evidence_packs import _task, _handle_path
 
     root = tmp_path / "data"
     root.mkdir()
     raw = b"checkpoint restored before switching"
     _, handle = _task(root, "restore", blobs=1, handle=raw)
-    assert evidence_packer.run_pass(root)["packed"] == 1
+    assert legacy.pack_settled(root)["packed"] == 1
     target = _handle_path(root, "restore", handle)
     assert not target.exists()
     monkeypatch.setattr(store_switch, "switch_needs", lambda *a: {"handles": True, "money": False, "facts": False})

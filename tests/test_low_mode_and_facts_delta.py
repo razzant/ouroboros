@@ -325,10 +325,91 @@ def test_2a_floor_allowances_never_invert_margin_over_window_on_256k_to_337k():
             assert a["budget"] is None and a["margin"] == a["window"]
 
 
+def test_5a_unified_delta_and_first_appearance_glosses(monkeypatch):
+    """Unified Rule 1 delta: steady zeros/unknowns and qualifiers emit on change and after any reset;
+    a gloss rides the first row where its fact actually appears (even mid-baseline, e.g. superseded rows
+    on round 2 or a wallet becoming known later), never strips authored focus text, round_limit clears
+    cleanly on unbounded -> finite -> unbounded, and legacy window_evidence rows never overwrite window."""
+    from ouroboros import loop
+    from ouroboros.context_budget import FACTS_DELTA_KEY, bound_host_row, facts_delta_baseline
+    from ouroboros.loop_messages import _build_context_facts
+
+    limit_box = {"val": None}
+    monkeypatch.setattr(loop, "_resolve_loop_max_rounds", lambda _ctx: limit_box["val"])
+    tool_ctx = SimpleNamespace(task_started_at=1_700_000_000.0, last_model_reply_at=None)
+    usage = {"_context_profile": "owner_low", "_context_prompt_estimate": 120_000, "_context_reply_allowance_tokens": 65_536,
+             "_context_response_reserve_tokens": 65_536, "_context_capacity_total_tokens": 1_000_000,
+             "_context_target_total_tokens": 250_000, "_context_target_input_tokens": 250_000,
+             "_context_anchor_input_tokens": 118_000, "_context_anchor_round": 1, "_context_accepted_input_tokens": 118_000}
+    ctx = SimpleNamespace(round_idx=1, active_context_mode="low", active_model="openai/gpt-5.4", messages=[],
+                          tool_schemas=[{"type": "function", "function": {"name": "compact_context"}}],
+                          tools=SimpleNamespace(_ctx=tool_ctx, available_tools=lambda: ["compact_context"]),
+                          context_fit_plan=SimpleNamespace(provider="openrouter", rendered_mode="low", preferred_mode="low"),
+                          accumulated_usage=usage)
+    # R1: wallet unknown, no superseded rows yet -> all steady zeros/unknowns & clock start/exec gloss shown once.
+    r1, s1 = _build_context_facts(ctx, money={}, now=1_700_000_060.0)
+    assert r1.startswith("[CONTEXT_FACTS] round 1 (no round limit) | ")
+    assert "reply reservation 65,536" in r1 and " | window " in r1 and "window evidence" not in r1
+    assert "own notes in view 0" in r1 and "own cost unknown" in r1 and "observed tool results 0 (0 errored)" in r1
+    assert "shared wallet unknown (not observed)" in r1 and "since start " in r1
+    assert "(quota waits and pauses excluded)" in r1 and "no execution limit" in r1
+    assert "superseded host rows" not in r1
+    ctx.messages.append(bound_host_row("ouroboros_context_facts", r1, extra={FACTS_DELTA_KEY: s1}))
+
+    # R2: steady zeros/unknowns suppressed; superseded rows appear for the FIRST time -> gloss shown here!
+    # Wallet transitions unknown -> known for the FIRST time -> unreserved gloss shown here!
+    # Authored focus containing literal gloss text is NOT corrupted.
+    ctx.round_idx, usage["_context_prompt_estimate"] = 2, 121_000
+    usage.update({"_context_anchor_input_tokens": 119_000, "_context_anchor_round": 2})
+    authored_focus = "own focus: keep (quota waits and pauses excluded) verbatim"
+    r2, s2 = _build_context_facts(ctx, money={"wallet": {"status": "known", "remaining_usd": 12.5, "limit_usd": 50.0}},
+                                  focus_fact=authored_focus, now=1_700_000_120.0)
+    assert r2.startswith("[CONTEXT_FACTS] round 2 | ")
+    assert "reply reservation" not in r2 and "own notes in view" not in r2 and "own cost unknown" not in r2
+    assert "observed tool results" not in r2 and "no execution limit" not in r2 and "since start " not in r2
+    assert "window evidence: largest accepted input 118,000" in r2
+    assert "superseded host rows 1 ~" in r2 and "(leave at a rebuild that starts before them)" in r2
+    assert "shared wallet $12.50 known headroom of $50.00 limit (unreserved; shared with other tasks)" in r2
+    assert authored_focus in r2
+    ctx.messages.append(bound_host_row("ouroboros_context_facts", r2, extra={FACTS_DELTA_KEY: s2}))
+
+    # R3: superseded & wallet glosses now suppressed; round limit changes unbounded -> 20 max.
+    limit_box["val"] = 20
+    ctx.round_idx = 3
+    usage["_context_accepted_input_tokens"] = 119_000
+    r3, s3 = _build_context_facts(ctx, money={"wallet": {"status": "known", "remaining_usd": 11.0, "limit_usd": 50.0}},
+                                  now=1_700_000_180.0)
+    assert r3.startswith("[CONTEXT_FACTS] round 3 of 20 max | ")
+    assert "window evidence: largest accepted input is the anchor" in r3
+    assert "(leave at a rebuild that starts before them)" not in r3 and "(unreserved; shared with other tasks)" not in r3
+    assert "shared wallet $11.00 known headroom of $50.00 limit" in r3
+    ctx.messages.append(bound_host_row("ouroboros_context_facts", r3, extra={FACTS_DELTA_KEY: s3}))
+
+    # R4: round limit lifted back to unbounded -> "(no round limit)" re-appears cleanly!
+    limit_box["val"] = None
+    ctx.round_idx = 4
+    r4, s4 = _build_context_facts(ctx, money={"wallet": {"status": "known", "remaining_usd": 11.0, "limit_usd": 50.0}},
+                                  now=1_700_000_240.0)
+    assert r4.startswith("[CONTEXT_FACTS] round 4 (no round limit) | ")
+    assert "shared wallet" not in r4 and "window evidence" not in r4
+
+    # Reset via sleep notice restores full baseline & glosses.
+    ctx.messages = [{"role": "user", "content": "[SYSTEM NOTICE]\nYou slept for a while."}]
+    again, _ = _build_context_facts(ctx, money={"wallet": {"status": "known", "remaining_usd": 11.0}}, now=1_700_000_300.0)
+    assert "reply reservation 65,536" in again and " | window " in again and "(quota waits and pauses excluded)" in again
+    assert "(unreserved; shared with other tasks)" in again
+
+    # Legacy header without structured metadata: window evidence never overwrites window.
+    legacy = bound_host_row("ouroboros_context_facts",
+                            "[CONTEXT_FACTS] round 1 | window 1,000,000 | window evidence: largest accepted input 900,000")
+    carried_legacy, _, _ = facts_delta_baseline([legacy])
+    assert carried_legacy["window"] == "window 1,000,000"
+    assert carried_legacy["window_evidence"] == "largest accepted input 900,000"
+
+
 def test_5a_structured_facts_delta_handles_real_clock_memory_multiline_citation_scoped_rebuild_and_tool_less():
     from ouroboros.context_budget import FACTS_DELTA_KEY, bound_host_row
     from ouroboros.loop_messages import _build_context_facts
-    from ouroboros.transcript_prefix import SCOPED_SANCTION_ATTR
 
     # Structured baseline survives live clock ("time sampled ..."), multiline model citation with " | model ",
     # tariff withdrawal, scoped prefix rebuild, and tool-less routes (priced_schemas -> None).
@@ -357,41 +438,50 @@ def test_5a_structured_facts_delta_handles_real_clock_memory_multiline_citation_
     )
     line1, state1 = _build_context_facts(ctx, now=1_700_000_060.0)
     assert "mode " in line1 and "window " in line1 and "over target 15,000 (" in line1
-    assert "compact_context folds" in line1
+    assert "compact_context(working_note=" in line1
+    assert "chosen reads" not in line1
     ctx.messages.append(bound_host_row("ouroboros_context_facts", line1, extra={FACTS_DELTA_KEY: state1}))
 
     # Round 2 with same state: mode/model/window/target/cue stay suppressed even with live clock & multiline citation!
     ctx.round_idx = 2
     line2, state2 = _build_context_facts(ctx, now=1_700_000_120.0)
     assert " | window " not in line2 and " | mode " not in line2 and " | target " not in line2
-    assert "compact_context folds" not in line2
+    assert "compact_context(working_note=" not in line2
     ctx.messages.append(bound_host_row("ouroboros_context_facts", line2, extra={FACTS_DELTA_KEY: state2}))
 
-    # Scoped system/tools prefix rebuild stamped on ToolContext (production slot) resets baseline once!
-    from ouroboros.transcript_prefix import sanction_rewrite
-
+    # Focus transition (none -> unavailable -> none) re-emits none instead of leaving stale error (Astra #11).
+    none_focus = "self-authored focus: none; my human reads nothing under this work's name"
     ctx.round_idx = 3
-    sanction_rewrite(ctx.tools._ctx, "ceiling_changed", scope="tools")
-    line3, state3 = _build_context_facts(ctx, now=1_700_000_180.0)
-    assert " | window " in line3 and "compact_context folds" in line3
-    assert "mode" in state3 and "window" in state3 and state3.get("over_target_cue_shown")
-    delattr(ctx.tools._ctx, SCOPED_SANCTION_ATTR)
+    line3, state3 = _build_context_facts(ctx, focus_fact=none_focus, now=1_700_000_180.0)
+    assert "self-authored focus: none; my human reads nothing under this work's name" in line3
     ctx.messages.append(bound_host_row("ouroboros_context_facts", line3, extra={FACTS_DELTA_KEY: state3}))
-    # Ordinary Round 4 resumes delta suppression once the scoped sanction is consumed.
     ctx.round_idx = 4
-    line4, state4 = _build_context_facts(ctx, now=1_700_000_210.0)
-    assert " | window " not in line4 and "compact_context folds" not in line4
-    assert "window" not in state4 and "over_target_cue_shown" not in state4
+    line4_err, state4_err = _build_context_facts(ctx, focus_fact="own focus unavailable (OSError)", now=1_700_000_200.0)
+    assert "own focus unavailable (OSError)" in line4_err and state4_err.get("focus") == "own focus unavailable (OSError)"
+    ctx.messages.append(bound_host_row("ouroboros_context_facts", line4_err, extra={FACTS_DELTA_KEY: state4_err}))
+    ctx.round_idx = 5
+    line5_back, state5_back = _build_context_facts(ctx, focus_fact=none_focus, now=1_700_000_210.0)
+    assert "self-authored focus: none" in line5_back
 
-    # Retiring earlier visible baseline rows while a sparse follow-up row survives must NOT hide re-emission!
+    # Retiring earlier visible baseline rows while a sparse follow-up row survives must restore missing glosses
+    # (wallet_known included, Astra #12) and baseline facts instead of marking suppressed glosses visible!
+    m10 = {"wallet": {"status": "known", "remaining_usd": 10.0, "limit_usd": 20.0}}
+    m9 = {"wallet": {"status": "known", "remaining_usd": 9.0, "limit_usd": 20.0}}
+    w1, sw1 = _build_context_facts(ctx, money=m10, now=1_700_000_220.0)
+    assert "(unreserved; shared with other tasks)" in w1
+    ctx.messages.append(bound_host_row("ouroboros_context_facts", w1, extra={FACTS_DELTA_KEY: sw1}))
+    w2, sw2 = _build_context_facts(ctx, money=m9, now=1_700_000_222.0)
+    assert "shared wallet $9.00" in w2 and "(unreserved; shared with other tasks)" not in w2
+    # Retire the $10 row holding the gloss; keep only the $9 row without the gloss -> next row with $9 MUST re-emit it!
     ctx.messages = [
         bound_host_row("ouroboros_host_state_retired", "[HOST STATE RETIRED] earlier facts retired"),
-        bound_host_row("ouroboros_context_facts", line4, extra={FACTS_DELTA_KEY: state4}),
+        bound_host_row("ouroboros_context_facts", w2, extra={FACTS_DELTA_KEY: sw2}),
     ]
-    ctx.round_idx = 5
-    line5, state5 = _build_context_facts(ctx, now=1_700_000_225.0)
-    assert " | mode " in line5 and " | window " in line5 and "compact_context folds" in line5
-    assert state5.get("window") and state5.get("over_target_cue_shown")
+    ctx.round_idx = 6
+    line5, state5 = _build_context_facts(ctx, money=m9, now=1_700_000_225.0)
+    assert " | mode " in line5 and " | window " in line5 and "compact_context(working_note=" in line5
+    assert "shared wallet $9.00" in line5 and "(unreserved; shared with other tasks)" in line5
+    assert state5.get("window") and state5.get("over_target_cue_shown") and state5.get("gloss:wallet_known") == "1"
 
     # Window-capped Low (W - R < 250K or input-only < 250K) reports window cap accurately without guessing reply reserve.
     ctx.messages.clear()
@@ -407,7 +497,7 @@ def test_5a_structured_facts_delta_handles_real_clock_memory_multiline_citation_
     # Tool-less route (empty sent schemas) omits compact_context suggestion.
     ctx.tool_schemas = []
     line_notools, _ = _build_context_facts(ctx, now=1_700_000_300.0)
-    assert "compact_context folds" not in line_notools
+    assert "compact_context(working_note=" not in line_notools
 
 
 def test_facts_row_with_structured_delta_metadata_stays_foldable_dialogue_unit():

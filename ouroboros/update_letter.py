@@ -12,8 +12,8 @@ preserved code. The material lives beside the record (``state/update_material.js
 current range), so the record every round and status read parses stays small.
 
 The prose is written by the main mind as ordinary work: on the owner's request from the
-Updates panel (one ordinary Main task: ``request_latest`` for the update the press's own check
-found, ``request_description`` for a named range) or on its own initiative,
+Updates panel (one ordinary Main task: ``request_offer`` for the update shown, ``request_latest`` for the one
+the press's own check found, ``request_description`` for a named range) or on its own initiative,
 reading the material with ``query_data(kind='update_material')`` and unclear changes with
 ``vcs_read``, and saved through the ``record_update_description`` tool (``save_description``).
 Floor (host code): exact SHAs, the ranges a description may name, one revision every writer
@@ -40,6 +40,7 @@ import logging
 import pathlib
 import re
 import threading
+from time import monotonic
 from typing import Any, Callable, Dict, Iterator, List, NamedTuple, Optional, Tuple
 
 from ouroboros.update_channels import get_update_channel
@@ -64,6 +65,14 @@ RECORD_LOCK_WAIT_SEC = 10.0
 # The Runtime context's pointer while an update is on offer: where the range is, and the one writer.
 DESCRIPTION_SOURCES = ("query_data(op='json', kind='update_material', select='text', max_bytes=<letter.material"
                        ".text_bytes>); vcs_read(root='system_repo'); save with record_update_description")
+# The same fact's plain statement while the update on offer cannot be described yet: no key the
+# save gate would accept and no retained material name the cached check's range — the probe
+# that can set that status records availability only, and a writer sent to an earlier range
+# or to no material at all would be refused (``range_not_offered``). The owner's explicit
+# Updates Check is the one way to record the range; nothing here checks, gathers or writes.
+DESCRIPTION_NEEDS_CHECK = ("not writable yet: the retained material and offered ranges do not name the update on "
+                           "offer; the owner's explicit Updates Check (POST /api/update/check) must record it "
+                           "before record_update_description can accept a description of it")
 # Every status names its basis and the one way to refresh it (a check is the owner's Update panel's own call).
 CHECK_SOURCE = ("as of status_as_of; POST /api/update/check refreshes it; GET /api/update/status reads without "
                 "fetching; operations: GET /api/contract")
@@ -128,14 +137,22 @@ class AdmissionUnconfirmed(RuntimeError):
 # Material: the update range as evidence
 # ---------------------------------------------------------------------------
 
-def _default_git() -> GitCapture:
-    """Local git under the managed-update ceiling (config SSOT); never an unbounded wait
-    while the single-flight lock is held."""
+def _default_git(deadline: float | None = None) -> GitCapture:
+    """Use a manual check's remaining time, otherwise the ordinary per-read limit."""
     from ouroboros.update_channels import get_managed_update_fetch_timeout_sec
-    from supervisor.git_ops import git_capture
+    from supervisor.git_ops import FETCH_TIMEOUT_RC, git_capture
 
-    limit = float(get_managed_update_fetch_timeout_sec())
-    return lambda cmd: git_capture(cmd, timeout=limit)
+    if deadline is None:
+        limit = float(get_managed_update_fetch_timeout_sec())
+        return lambda cmd: git_capture(cmd, timeout=limit)
+
+    def capture(cmd: List[str]) -> Tuple[int, str, str]:
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            return FETCH_TIMEOUT_RC, "", "The check's Git time ran out before the update material could be read."
+        return git_capture(cmd, timeout=remaining)
+
+    return capture
 
 
 def _split_row(line: str) -> Optional[Tuple[str, str, str]]:
@@ -508,6 +525,18 @@ def _range_key(candidate: Any) -> Optional[Dict[str, str]]:
     return key if key["base_sha"] and key["target_sha"] and key["base_sha"] != key["target_sha"] else None
 
 
+def description_offer_key(body: Any) -> Optional[Dict[str, str]]:
+    """Validate the wire key without the historical coercions of the saved-record reader."""
+    if not isinstance(body, dict) or any(not isinstance(body.get(name), str) or not body[name].strip() for name in _KEY_FIELDS):
+        return None
+    key = {name: body[name] for name in _KEY_FIELDS}
+    for name in ("base_sha", "target_sha"):
+        key[name] = key[name].strip().lower()
+        if not _SHA_RE.fullmatch(key[name]):
+            return None
+    return _range_key(key)
+
+
 def _same_range(key: Optional[Dict[str, Any]], base_sha: str, target_sha: str) -> bool:
     return bool(key) and (key.get("base_sha"), key.get("target_sha")) == (base_sha, target_sha)
 
@@ -521,12 +550,30 @@ def _has_description(record: Dict[str, Any], key: Dict[str, str]) -> bool:
 # The fetching check: facts only, never prose
 # ---------------------------------------------------------------------------
 
+def _read_check_cache(drive_root: Optional[pathlib.Path]) -> Dict[str, Any]:
+    state = read_json_dict(record_path(drive_root).with_name("state.json")) or {}
+    cache = state.get("managed_update_cache")
+    return cache if isinstance(cache, dict) and cache.get("checked_at") else {}
+
+
+def _same_cached_check(status: Dict[str, Any], drive_root: Optional[pathlib.Path]) -> bool:
+    """Compare the check's own durable receipt, not the order in which enrichment finished."""
+    stamp = status.get("checked_at")
+    if not stamp:  # no cache identity supplied by the producer
+        return True
+    cache = _read_check_cache(drive_root)
+    return (cache.get("checked_at") == stamp
+            and cache.get("latest_sha") == _key_from_status(status)["target_sha"]
+            and all(cache.get(field) == status.get(field) for field in ("update_channel", "target_ref")))
+
+
 def refresh_after_check(
     status: Dict[str, Any],
     *,
     drive_root: Optional[pathlib.Path] = None,
     git: Optional[GitCapture] = None,
     on_replacement: Optional[Callable[[CheckedReplacement], None]] = None,
+    git_deadline: float | None = None,
 ) -> Optional[Dict[str, Any]]:
     """Record what a successful fetching check learned; the description is left as it is.
 
@@ -544,11 +591,14 @@ def refresh_after_check(
         if not _CHECK_FLIGHT.acquire(timeout=float(get_managed_update_fetch_timeout_sec())):
             return read_record(drive_root)
         try:
-            record = _record_check(status, drive_root, git or _default_git())
+            capture = git or (_default_git() if git_deadline is None else _default_git(git_deadline))
+            record = _record_check(status, drive_root, capture)
         finally:
             _CHECK_FLIGHT.release()
     except Exception:
         log.debug("update description check facts were not recorded", exc_info=True)
+        return read_record(drive_root)
+    if record is None:  # another check changed the durable receipt before this write
         return read_record(drive_root)
     if on_replacement is not None and status.get("available"):
         if (replacement := _checked_replacement(record)) is not None:
@@ -556,7 +606,9 @@ def refresh_after_check(
     return record
 
 
-def _record_check(status: Dict[str, Any], drive_root: Optional[pathlib.Path], git: GitCapture) -> Dict[str, Any]:
+def _record_check(status: Dict[str, Any], drive_root: Optional[pathlib.Path], git: GitCapture) -> Optional[Dict[str, Any]]:
+    if not _same_cached_check(status, drive_root):
+        return None
     key = _key_from_status(status)
     checkout_sha = str(status.get("current_sha") or "")
     running_sha = str(status.get("running_sha", key["base_sha"]) or "")
@@ -601,6 +653,8 @@ def _record_check(status: Dict[str, Any], drive_root: Optional[pathlib.Path], gi
     facts["post_merge_reds"] = post_merge_reds(str(status.get("official_repo_url") or ""))
     checking = key if key["base_sha"] and not no_update else None
     with _record_with_witness(drive_root, git, checking=checking, material=material) as (current, witness):
+        if not _same_cached_check(status, drive_root):  # enrichment can take longer than a second check
+            return None
         facts["range_witness"] = witness
         record = _with_check_facts(current, key, facts, running_sha=running_sha, checkout_sha=checkout_sha,
                                    target_version=target_version)
@@ -869,6 +923,26 @@ def request_latest(status: Dict[str, Any], *, admit: Callable[[str, str, Dict[st
     return {**_admit_request(found, "latest", admit, drive_root, replacement=replacement), "checked_key": found}
 
 
+def request_offer(status: Dict[str, Any], offer: Dict[str, Any], *, admit: Callable[[str, str, Dict[str, Any]], str],
+                  drive_root: Optional[pathlib.Path] = None) -> Dict[str, Any]:
+    """Describe this update: the owner's press on the offer the panel shows, with no fetch. ``status`` is a passive
+    read. The offer's four fields must be the update that read finds and the record's ``checked_key`` (the last
+    successful check), re-read under the record lock. Known changes and unread offers admit nothing. Then it is
+    ``request_latest`` for that range: ``current``, ``writing`` or ONE ``queued`` writer, its ``replaces_revision``
+    judged from the same record facts that check wrote."""
+    observed = _key_from_status(status)
+    found = description_offer_key(observed) if status.get("available") is True else None
+    if (any(observed[f] and observed[f] != offer[f] for f in ("update_channel", "base_sha"))
+            or found is not None and found != offer
+            or status.get("available") is False and (status.get("check_ok") is True or status.get("checked_at"))):
+        return {"outcome": "offer_changed", "checked_key": found}
+    if found is None:
+        return {"outcome": "offer_unavailable", "checked_key": None}
+    replacement = _checked_replacement(read_record(drive_root, strict=True) or {})
+    return {**_admit_request(found, "offer", admit, drive_root, replacement=replacement,
+                             check_offer_cache=bool(status.get("checked_at"))), "checked_key": found}
+
+
 class CheckedReplacement(NamedTuple):
     """This press's check proved one saved revision was an earlier part of its own offer."""
 
@@ -896,24 +970,37 @@ def _checked_replacement(record: Dict[str, Any]) -> Optional[CheckedReplacement]
 
 def _admit_request(key: Dict[str, str], mode: str, admit: Callable[[str, str, Dict[str, Any]], str],
                    drive_root: Optional[pathlib.Path], *,
-                   replacement: Optional[CheckedReplacement] = None) -> Dict[str, Any]:
+                   replacement: Optional[CheckedReplacement] = None,
+                   check_offer_cache: bool = False) -> Dict[str, Any]:
     """Read task status outside the record lock. Decide against the text and revision inside it,
     then admit with that same record as the author's input."""
     from ouroboros.task_results import new_task_id
 
+    describing = mode in ("latest", "offer")  # the owner's press on one update found; write/rewrite name a range
     with _REQUEST_FLIGHT:
         before = read_record(drive_root, strict=True) or {}
+        # An offer is current only once the record's last successful check still names it (below, under the lock):
+        # a saved text of an older B must not answer a press made after a check found C.
         if mode == "latest" and _has_description(before, key):
             return {"outcome": "current", "key": key}
         prior = _request_view(before, drive_root, with_status=True)
         with _record_lock(drive_root):
             record = read_record(drive_root, strict=True)
-            if mode != "latest":
+            if check_offer_cache:
+                cache = _read_check_cache(drive_root)
+                # Another check of the same offer changes its timestamp, not the four pins of the request.
+                observed = description_offer_key({**key, **{f: cache.get(f) for f in ("update_channel", "target_ref")},
+                                                  "target_sha": cache.get("latest_sha")})
+                if observed != key:
+                    return {"outcome": "offer_changed" if observed else "offer_unavailable"}
+            if not describing:
                 offered = legal_ranges({**(record or {}), "request": None})
                 named = next((k for k in offered if _same_range(k, key["base_sha"], key["target_sha"])), None)
                 if named is None:
                     return {"outcome": "range_not_offered", "legal_ranges": offered}
                 key = named
+            elif mode == "offer" and (recorded := description_offer_key((record or {}).get("checked_key"))) != key:
+                return {"outcome": "offer_changed" if recorded else "offer_unavailable"}
             elif record and _has_description(record, key):
                 return {"outcome": "current", "key": key}
             if record is None or record.get("request") != before.get("request"):
@@ -922,14 +1009,14 @@ def _admit_request(key: Dict[str, str], mode: str, admit: Callable[[str, str, Di
                 return {"outcome": "refused", "reason": "task_status_unknown",
                         "task_id": prior["current_task_id"], "status": "unknown"}
             if prior and prior["status"] in _LIVE_TASK_STATUSES:
-                replaces_revision = prior.get("replaces_revision") if mode == "latest" and not prior["saved"] else None
-                return {"outcome": "writing" if mode == "latest" else "in_flight",
+                replaces_revision = prior.get("replaces_revision") if describing and not prior["saved"] else None
+                return {"outcome": "writing" if describing else "in_flight",
                         "task_id": prior["current_task_id"], "status": prior["status"], "key": prior["key"],
                         **({"replaces_revision": replaces_revision} if replaces_revision is not None else {})}
             task_id = new_task_id()
-            request = {"task_id": task_id, "mode": "write" if mode == "latest" else mode, "key": key,
+            request = {"task_id": task_id, "mode": "write" if describing else mode, "key": key,
                        "requested_at": utc_now_iso(), "revision_at_request": _revision(record)}
-            if (mode == "latest" and replacement is not None and replacement.offer == key
+            if (describing and replacement is not None and replacement.offer == key
                     and replacement.revision == request["revision_at_request"]):
                 shown, text, _last_good = shown_letter(record)
                 if text and replacement.earlier == _range_key(shown.get("key")):
@@ -1360,6 +1447,29 @@ def project_letter_for_panel(
     )
 
 
+def _description_fact(record: Optional[Dict[str, Any]], cache: Dict[str, Any], latest: str,
+                      status: str) -> Dict[str, str]:
+    """The explicit Check binds the feed and target; a probe alone cannot offer writing.
+
+    ``checked_key`` binds the writer's range from the running baseline, not checkout HEAD.
+    Retained material can come from an earlier feed for those same commits, which the
+    save gate accepts by SHA pair. Neither this fact nor the probe collects material.
+    """
+    if status != "update_available":
+        return {}
+    record = record or {}
+    checked = _range_key(record.get("checked_key"))
+    if not checked or checked["target_sha"] != latest or any(
+        cache.get(field) and checked[field] != cache[field] for field in ("update_channel", "target_ref")
+    ):
+        return {"description_needs_check": DESCRIPTION_NEEDS_CHECK}
+    material = record.get("material")
+    material_key = _range_key(material.get("key")) if isinstance(material, dict) else None
+    if _same_range(material_key, checked["base_sha"], latest):
+        return {"description_sources": DESCRIPTION_SOURCES}
+    return {"description_needs_check": DESCRIPTION_NEEDS_CHECK}
+
+
 def official_update_projection(
     head_sha: str,
     *,
@@ -1375,7 +1485,9 @@ def official_update_projection(
     availability is the cache's, so an available update may carry a failed letter or none at
     all), ``up_to_date`` also when HEAD is the checked target itself, ``moved_since_check``
     when HEAD matches neither, ``unchecked`` before any fetching check has completed.
-    ``status_as_of`` names the check the fact comes from.
+    ``status_as_of`` names the check the fact comes from. The description pointer is honest
+    the same way: ``description_sources`` only when the explicit check names the offered
+    feed and target and its range has retained material; otherwise ``description_needs_check``.
     ``head_sha`` is the HEAD the caller already resolved for its own repository; a
     child worktree that committed reads ``moved_since_check`` for its own tree, which
     is a true statement about that tree, not about the canonical body.
@@ -1451,9 +1563,8 @@ def official_update_projection(
             if head == str(cache.get("checked_head_sha") or "") else "unknown",
             "letter": letter,
             "post_merge_reds": (record or {}).get("post_merge_reds"),
-            # Where the range and the one writer are, for a mind that decides to describe it.
             "check": CHECK_SOURCE,
-            **({"description_sources": DESCRIPTION_SOURCES} if status == "update_available" else {}),
+            **_description_fact(record, cache, latest, status),
         }
     except Exception as exc:  # noqa: BLE001 — a fact that raises would take the whole context with it
         log.debug("official_update projection failed", exc_info=True)

@@ -103,12 +103,6 @@
   },
   {
     "id": "test_chat_progress_updates_route_into_live_card",
-    "path": "web/modules/chat_reading_position.js",
-    "kind": "contains",
-    "value": "nearBottom: (threshold = 48) => feed.scrollHeight - feed.scrollTop - feed.clientHeight <= threshold"
-  },
-  {
-    "id": "test_chat_progress_updates_route_into_live_card",
     "path": "web/modules/chat.js",
     "kind": "contains",
     "value": "const isMounted = node.parentNode === messagesDiv;"
@@ -121,15 +115,15 @@
   },
   {
     "id": "test_chat_progress_updates_route_into_live_card",
-    "path": "web/modules/chat.js",
+    "path": "web/modules/task_episodes.js",
     "kind": "contains",
-    "value": "            || record.items.some((item) => !item.receipt && (item.fullField === 'schedule_report'\n                || !String(item.dedupeKey || '').startsWith('task_done|')))\n            || record.toolErrors > 0;"
+    "value": "|| record.items?.some((item) => !item.receipt && (item.fullField === 'schedule_report'\n        || !String(item.dedupeKey || '').startsWith('task_done|')));"
   },
   {
     "id": "test_chat_progress_updates_route_into_live_card",
     "path": "web/modules/chat.js",
     "kind": "contains",
-    "value": "        if (blockVisible(record)) insertMessageNode(record.root, { reorderExisting });\n        else if (record.root.parentNode === messagesDiv) record.root.remove();"
+    "value": "episodes.sync(record, () => (blockVisible(record) ? insertMessageNode(record.root, { reorderExisting, predecessor: record.episodeAnchor })\n            : record.root.parentNode === messagesDiv && record.root.remove()));"
   },
   {
     "id": "test_chat_progress_updates_route_into_live_card",
@@ -921,7 +915,7 @@
     "id": "test_sync_history_sweep_rederives_block_presence",
     "path": "web/modules/chat.js",
     "kind": "contains",
-    "value": "                function mountReplayedCard(rec) {\n                    if (rec?._anchorOrderDirty && !liveCardRecords.has(rec.parentGroupId) && rec.root?.isConnected) {\n                        insertMessageNode(rec.root, { reorderExisting: true });\n                        rec._anchorOrderDirty = false;\n                    }\n                    ensureLiveCardVisible(rec);\n                }"
+    "value": "ensureLiveCardVisible(rec, { reorderExisting: rec?._anchorOrderDirty });\n                    if (rec) rec._anchorOrderDirty = false;"
   },
   {
     "id": "test_sync_history_sweep_rederives_block_presence",
@@ -1191,7 +1185,7 @@
     "id": "test_chat_block_chrome_follows_work",
     "path": "web/modules/chat.js",
     "kind": "contains",
-    "value": "    function blockHasWork(record) {\n        const id = record.groupId;\n        // Visibility depends on work, never the lane.\n        return record.reviewController?.groups.size > 0"
+    "value": "return hasCardReadingContent(record) || episodes.represents(record)\n            || [...subagentChildParents.values()].some((info) => info.parentId === id)\n            || record.toolErrors > 0;"
   },
   {
     "id": "test_chat_block_chrome_follows_work",

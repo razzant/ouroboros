@@ -6,7 +6,7 @@ header of their own, so a request without it is ``link_unknown``. Every letter r
 stands now (``_link_refusal``: the protocol, both install ids, the link's place); only a new letter or answer then
 meets my human's choices (``_admission``: the confirmed code, a pause, ``mine``, ``may_start``), so a paused link
 still reads, repeats and cancels what it already sent. A letter id names one outcome on its link, a new work (its
-root, ``letter_task_id``) or one answer (its receipt, ``peer_links.reply_receipt``), checked and recorded under
+root, ``letter_task_id``) or one answer (its receipt, ``peer_link_store.reply_receipt``), checked and recorded under
 that id's lock before anything of it is published. A record that cannot be read now is a 503, never an absent
 one. Every refused letter or introduction leaves a row in ``logs/events.jsonl`` before any model call and
 creates no work; a refused read leaves none. An accepted letter is admitted through the one task admission core
@@ -31,7 +31,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
-from ouroboros.gateway._helpers import request_drive_root, request_json_or, run_sync_to_completion
+from ouroboros.gateway._helpers import request_drive_root, run_sync_to_completion
 from ouroboros.gateway.peer_contracts import (LETTER_ID_PATTERN, REFUSAL_STATUS, LetterRefused, parse_letter,
                                               refusal_body)
 # The cancel source of a linked Ouroboros (``supervisor.cancel_publication`` names it; never my human's Stop).
@@ -71,12 +71,14 @@ def _not_found(letter_id: str) -> JSONResponse:
                         headers=_NO_STORE)
 
 
-def _refuse(root: Any, code: str, message: str = "", *, audited: bool = True, **facts: Any) -> JSONResponse:
+def _refuse(root: Any, code: str, message: str = "", *, audited: bool = True, fields: dict | None = None,
+            **facts: Any) -> JSONResponse:
     if audited:
         from ouroboros.peer_letters import audit
 
         audit(root, "peer_letter_refused", refusal_code=code, **facts)
-    return JSONResponse(refusal_body(code, message), status_code=REFUSAL_STATUS.get(code, 400), headers=_NO_STORE)
+    return JSONResponse({**refusal_body(code, message), **(fields or {})}, status_code=REFUSAL_STATUS.get(code, 400),
+                        headers=_NO_STORE)
 
 
 def _peer(request: Request) -> dict | None:
@@ -190,7 +192,7 @@ def _letter_root(root: Any, caller: dict, letter_id: str) -> tuple[str, dict] | 
 def _letter_row(root: Any, caller: dict, letter_id: str) -> tuple[str, dict] | None:
     """What ``letter_id`` names on this link, for a read, a repeat and a cancel alike: its own root, or the root
     its delivered answer of that id went to (a reservation names none); None when this link sent nothing of it."""
-    from ouroboros.peer_links import reply_receipt
+    from ouroboros.peer_link_store import reply_receipt
 
     found = _letter_root(root, caller, letter_id)
     if found is not None:
@@ -243,7 +245,7 @@ def _accept_new(request: Request, caller: dict, letter: dict, sha: str, facts: d
     from ouroboros.dialogue_provenance import LINK_KEY, recorded_author
     from ouroboros.gateway.tasks import _create_task_from_body
     from ouroboros.peer_letters import audit, letter_ceiling, letter_task_id
-    from ouroboros.peer_links import message_receipt, reply_receipt
+    from ouroboros.peer_link_store import message_receipt, reply_receipt
 
     root, letter_id, place_id = request_drive_root(request), letter["letter_id"], caller["place_id"]
     task_id = letter_task_id(place_id, letter_id)
@@ -299,7 +301,7 @@ def _deliver_reply(request: Request, caller: dict, letter: dict, sha: str, task_
     from ouroboros.dialogue_provenance import LINK_KEY, recorded_author
     from ouroboros.owner_mailbox import place_event_retained, write_task_message
     from ouroboros.peer_letters import SETTLED_LETTER_STATUSES, answer, audit, confirm_answer, quoted_letter
-    from ouroboros.peer_links import PeerLinkError, record_reply
+    from ouroboros.peer_link_store import PeerLinkError, record_reply
     from ouroboros.task_pacing import recorded_producer_ceiling
 
     root, letter_id = request_drive_root(request), letter["letter_id"]
@@ -409,11 +411,11 @@ def _deliver_reply(request: Request, caller: dict, letter: dict, sha: str, task_
 
 
 def _accept_reply(request: Request, caller: dict, letter: dict, sha: str, facts: dict | None = None) -> JSONResponse:
-    """An answer to this side's question: the same root wakes with what is left of its ceiling, no new work. Under
-    its letter id's lock and its question's it reserves the id (``peer_links.record_reply``) before anything lands; a
+    """An answer to this side's question: the same root wakes with what is left of its ceiling, no new work. Under its
+    letter id's lock and its question's it reserves the id (``peer_link_store.record_reply``) before anything lands; a
     repeat of the id and bytes gets the same receipt with nothing written again, or finishes an unproven delivery."""
     from ouroboros.peer_letters import SETTLED_LETTER_STATUSES, letter_task_id
-    from ouroboros.peer_links import message_receipt, record_reply, reply_receipt
+    from ouroboros.peer_link_store import message_receipt, record_reply, reply_receipt
     from ouroboros.task_pacing import recorded_producer_ceiling
 
     root, letter_id, place_id = request_drive_root(request), letter["letter_id"], caller["place_id"]
@@ -463,7 +465,7 @@ def _accept_reply(request: Request, caller: dict, letter: dict, sha: str, facts:
 
 # --- Ordinary messages: a linked Ouroboros's words in its place's conversation, never a work assignment ------------
 # One logical message is one letter id on its link (``peer_replies.message_letter_id``): the same words of the same
-# producer travel again under it and ``peer_links.message_receipt`` answers that repeat without a second row. An
+# producer travel again under it and ``peer_link_store.message_receipt`` answers that repeat without a second row. An
 # arrival takes the Host's one intake (``host_service_places.presence_intake``, version 2) and its answer waits for
 # the same typed start ``/presence/turn`` returns. Outgoing sends and automatic replies live in
 # ``ouroboros.peer_replies`` (decoupled from this inbound HTTP gateway).
@@ -578,7 +580,7 @@ def _owed_key(root: pathlib.Path, link_id: str, turn: str) -> str:
 
 class _PendingIntake:
     """A started or joined Presence turn whose exact ``initial`` Future is awaited on the async loop; ``owed_seen`` the
-    owed record this intake's own dispatch wrote, as it wrote it (``peer_links.owed_version``)."""
+    owed record this intake's own dispatch wrote, as it wrote it (``peer_link_store.owed_version``)."""
 
     __slots__ = ("letter_id", "root", "link_id", "conversation_key", "facts", "initial", "turn", "identity",
                  "owed_seen")
@@ -622,7 +624,7 @@ def _prestart_unowed(root: pathlib.Path, link_id: str, turn: str, conversation_k
     approved speech, and either wrote no task row at all or ended with a canonical ``presence_retry_proof``."""
     from ouroboros.conversation_lease import live_author
     from ouroboros.gateway.host_service_places import host_context
-    from ouroboros.peer_links import owed_record
+    from ouroboros.peer_link_store import owed_record
     from ouroboros.presence_recovery import CUSTODY_HOLDS, attempt_ended, queue_custody
     from ouroboros.presence_runner import (
         _retry_reset, _retry_target, _stored_turn, _terminal_refusal, presence_turn_is_live,
@@ -657,7 +659,7 @@ def _settle_prestart_owed(root: pathlib.Path, link_id: str, turn: str, conversat
     as a clean pre-start refusal/heard outcome, including after an HTTP waiter already timed out, and only the record
     its own dispatch wrote (``seen``): another attempt's rewrite stays."""
     from ouroboros.install_identity import acting_as
-    from ouroboros.peer_links import settle_owed
+    from ouroboros.peer_link_store import settle_owed
 
     if _OWED_SEEN.get(key := _owed_key(root, link_id, turn)) == seen:
         _OWED_SEEN.pop(key, None)
@@ -725,7 +727,7 @@ def _start_intake(letter_id: str, root: pathlib.Path, place: Any, admission: Any
     speech only on actual new turn dispatch, binds pre-start owed cleanup to the execution's settlement, and hands the
     exact ``initial`` Future to the async route handler so waiting never holds a worker thread."""
     from ouroboros.gateway.host_service_places import host_context, presence_intake
-    from ouroboros.peer_links import PeerLinkError, owed_version, record_owed
+    from ouroboros.peer_link_store import PeerLinkError, owed_version, record_owed
     from ouroboros.presence_executions import PresenceTurnInterrupted, PresenceTurnNotStarted
     from ouroboros.presence_runner import presence_event_identity, presence_turn_task_id
 
@@ -775,7 +777,7 @@ def _settle_failed_intake(pending: _PendingIntake, exc: Exception, *, timed_out:
     """A waited turn's typed failure as its answer. A clean pre-start one first clears the owed record that turn's
     dispatch wrote, only as it wrote it (its settlement callback does the same, whichever comes first); a waiter that
     knows no such record, or whose wait ran out, touches none."""
-    from ouroboros.peer_links import PeerLinkError, settle_owed
+    from ouroboros.peer_link_store import PeerLinkError, settle_owed
     from ouroboros.presence_executions import PresenceTurnInterrupted, PresenceTurnNotStarted
 
     if not timed_out and pending.owed_seen is not _UNWRITTEN and _is_typed_prestart_exc(exc):
@@ -816,7 +818,7 @@ def _accept_message(request: Request, caller: dict, letter: dict, sha: str,
     their exact ``initial`` Future and already-settled/retained outcomes replay directly, while any path capable of
     starting new work checks current link/place permissions once before admission."""
     from ouroboros.peer_letters import audit, letter_task_id
-    from ouroboros.peer_links import message_receipt, record_message, reply_receipt
+    from ouroboros.peer_link_store import message_receipt, record_message, reply_receipt
     from ouroboros.presence_admission import PresenceAdmissionError, admit_presence_turn
     from ouroboros.presence_events import PresenceEventInvalid, PresenceTurnError, parse_event_wire, presence_turn_event
     from ouroboros.presence_runner import capture_presence_event
@@ -881,7 +883,7 @@ def _accept_message(request: Request, caller: dict, letter: dict, sha: str,
 def _letter(request: Request, caller: dict, body: Any) -> JSONResponse | _PendingIntake:
     from ouroboros import peer_channel_queue
     from ouroboros.peer_letters import content_sha256
-    from ouroboros.peer_links import PeerLinkError
+    from ouroboros.peer_link_store import PeerLinkError
 
     root = request_drive_root(request)
     facts: dict = {"link_id": caller["link_id"], "place_id": caller["place_id"]}
@@ -921,7 +923,7 @@ async def api_letters_create(request: Request) -> JSONResponse:
 
 def _read_letter(request: Request, caller: dict, letter_id: str, view: str) -> JSONResponse:
     from ouroboros import peer_letters
-    from ouroboros.peer_links import PeerLinkError
+    from ouroboros.peer_link_store import PeerLinkError
 
     root = request_drive_root(request)
     try:
@@ -979,7 +981,7 @@ def _cancel_letter(request: Request, caller: dict, letter_id: str) -> JSONRespon
     from ouroboros import peer_channel_queue
     from ouroboros.gateway.tasks import _drive_stop, _record_stop
     from ouroboros.peer_letters import audit
-    from ouroboros.peer_links import PeerLinkError
+    from ouroboros.peer_link_store import PeerLinkError
 
     root = request_drive_root(request)
     facts = {"link_id": caller["link_id"], "place_id": caller["place_id"], "letter_id": letter_id}
@@ -1024,7 +1026,7 @@ def _owner_door(request: Request) -> JSONResponse | None:
 
 
 async def _owner_call(request: Request, operation: Any) -> JSONResponse:
-    from ouroboros.peer_links import PeerLinkError
+    from ouroboros.peer_link_store import PeerLinkError
     from ouroboros.places import PlaceError
 
     if (refused := _owner_door(request)) is not None:
@@ -1054,7 +1056,7 @@ def _own_url(request: Request, body: dict) -> str:
 
 def _announce_channel(request: Request, caller: dict, body: Any) -> JSONResponse:
     from ouroboros import peer_channel, peer_channel_queue
-    from ouroboros.peer_links import PeerLinkError
+    from ouroboros.peer_link_store import PeerLinkError
 
     root = request_drive_root(request)
     facts = {"link_id": caller["link_id"], "place_id": caller["place_id"]}
@@ -1074,18 +1076,49 @@ def _announce_channel(request: Request, caller: dict, body: Any) -> JSONResponse
     return JSONResponse(result, headers=_NO_STORE)
 
 
+CHANNEL_MAX_BYTES = 4096  # {session}, {check} and a v3 proposal are each under 64 bytes
+
+
+async def _propose_return(request: Request, caller: dict, body: dict) -> JSONResponse:
+    """A v3 opener's ``{session, return_port}`` at its host (``peer_channel_tls.propose``), after the link as it stands
+    now; no lock or sync worker is held while the check crosses the return port."""
+    from ouroboros import peer_channel_tls
+    from ouroboros.peer_link_store import PeerLinkError
+
+    root, fields = request_drive_root(request), None
+    try:
+        refusal = await run_sync_to_completion(_link_refusal, request, caller)
+        if refusal is None:
+            return JSONResponse(await peer_channel_tls.propose(root, caller["link_id"], body,
+                                                               run_sync=run_sync_to_completion), headers=_NO_STORE)
+    except (LetterRefused, PeerLinkError) as exc:
+        refusal = exc.code, str(exc)
+        if isinstance(exc, peer_channel_tls.ReturnUnproven):
+            fields = {"return_check": exc.return_check}
+    return await asyncio.to_thread(_refuse, root, *refusal, fields=fields, link_id=caller["link_id"],
+                                   place_id=caller["place_id"])
+
+
 async def api_letters_channel(request: Request) -> JSONResponse:
-    """Dedicated letters-door route ``POST /api/letters/channel`` (R6): never mounted on the main port."""
-    from ouroboros import peer_channel
-    from ouroboros.peer_links import PeerLinkError
+    """Dedicated letters-door route ``POST /api/letters/channel`` (R6): never mounted on the main port. A body over
+    ``CHANNEL_MAX_BYTES`` is refused unread; a v3 opener's proposal at its host takes ``_propose_return``."""
+    from ouroboros import peer_channel, peer_channel_tls
+    from ouroboros.peer_link_store import PeerLinkError
 
     caller = _peer(request)
     if caller is None:
         return await asyncio.to_thread(_refuse, request_drive_root(request), "link_unknown", "a link key is required")
-    body = await request_json_or(request, None)
+    try:
+        body = await _bounded_json(request, CHANNEL_MAX_BYTES, "a channel body")
+    except ValueError as exc:
+        return await asyncio.to_thread(_refuse, request_drive_root(request), "invalid_request", str(exc),
+                                       link_id=caller["link_id"], place_id=caller["place_id"])
+    if peer_channel_tls.is_proposal(caller, body):
+        return await _propose_return(request, caller, body)
     response = await run_sync_to_completion(_announce_channel, request, caller, body)
     if (response.status_code != 200 or not isinstance(body, dict) or set(body) != {"check"}
-            or request.headers.get(peer_channel.RETURN_CHECK_HEADER) != "1"):
+            or request.headers.get(peer_channel.RETURN_CHECK_HEADER) != "1"
+            or caller.get("admission") == peer_channel_tls.V3_OPENER):  # a v3 opener has no return port to check
         return response
     root, link_id, session = request_drive_root(request), caller["link_id"], body["check"]
     try:
@@ -1104,7 +1137,8 @@ async def api_letters_channel(request: Request) -> JSONResponse:
 
 
 def _invite(request: Request, body: dict) -> dict:
-    from ouroboros.peer_links import PeerLinkError, create_invite
+    from ouroboros.peer_link_store import PeerLinkError
+    from ouroboros.peer_links import create_invite
 
     if set(body) - {"own_url", "label", "own_label", "note", "may_start", "remote"}:
         raise PeerLinkError("unexpected_fields", "invite takes own_url, label, own_label, note, may_start and remote")
@@ -1117,7 +1151,8 @@ def _invite(request: Request, body: dict) -> dict:
 
 def _accept(request: Request, body: dict) -> dict:
     from ouroboros import peer_ssh_manager
-    from ouroboros.peer_links import PeerLinkError, accept_invite, preview_invite
+    from ouroboros.peer_link_store import PeerLinkError
+    from ouroboros.peer_links import accept_invite, preview_invite
 
     allowed = {"invite", "preview", "own_url", "label", "own_label", "note", "may_start", "session", "ssh_alias"}
     if set(body) - allowed:
@@ -1143,7 +1178,7 @@ def _accept(request: Request, body: dict) -> dict:
 
 def _connect_ssh(request: Request, body: dict) -> dict:
     from ouroboros import peer_ssh_manager
-    from ouroboros.peer_links import PeerLinkError
+    from ouroboros.peer_link_store import PeerLinkError
 
     allowed = {"ssh_alias", "label", "own_label", "note", "may_start", "remote_may_start", "attempt_id"}
     if set(body) - allowed:
@@ -1162,7 +1197,7 @@ def _connect_ssh(request: Request, body: dict) -> dict:
 
 def _remote_code(request: Request, body: dict) -> dict:
     from ouroboros import peer_ssh_manager
-    from ouroboros.peer_links import PeerLinkError
+    from ouroboros.peer_link_store import PeerLinkError
 
     if body:
         raise PeerLinkError("unexpected_fields", "remote-code takes no fields")
@@ -1171,7 +1206,7 @@ def _remote_code(request: Request, body: dict) -> dict:
 
 def _reconnect(request: Request, body: dict) -> dict:
     from ouroboros import peer_ssh_manager
-    from ouroboros.peer_links import PeerLinkError
+    from ouroboros.peer_link_store import PeerLinkError
 
     if body:
         raise PeerLinkError("unexpected_fields", "reconnect takes no fields")
@@ -1201,6 +1236,24 @@ async def api_peer_link_reconnect(request: Request) -> JSONResponse:
     return await _owner_call(request, _reconnect)
 
 
+def _door(request: Request, body: dict) -> dict:
+    from ouroboros import peer_channel
+    from ouroboros.peer_link_store import PeerLinkError
+
+    if body:
+        raise PeerLinkError("unexpected_fields", "door takes no fields")
+    tls = peer_channel.door_status(request_drive_root(request)).get("tls") or {}
+    if not tls.get("listening"):
+        code = str(tls.get("error_code") or "peer_door_not_running")
+        raise PeerLinkError(code, str(tls.get("error") or code), REFUSAL_STATUS.get(code, 503))
+    return {key: tls.get(key) for key in ("transport", "door_port", "socket_path", "door_cert_sha256")}
+
+
+async def api_peer_link_door(request: Request) -> JSONResponse:
+    """Owner-only read of the running TLS letters door: port or socket and certificate pin. Starts nothing."""
+    return await _owner_call(request, _door)
+
+
 async def api_peer_link_read(request: Request) -> JSONResponse:
     """Owner-only local read while an invitation is open; no place or letter history."""
     from ouroboros.peer_links import introduction_view, is_ssh_connect_attempt, read_ssh_connect_attempt
@@ -1217,7 +1270,8 @@ async def api_peer_link_read(request: Request) -> JSONResponse:
 
 def _revoke(request: Request, body: dict) -> dict:
     from ouroboros import peer_ssh_manager
-    from ouroboros.peer_links import PeerLinkError, revoke
+    from ouroboros.peer_link_store import PeerLinkError
+    from ouroboros.peer_links import revoke
 
     if set(body) - {"revoke_remote", "expect_pending"}:
         raise PeerLinkError("unexpected_fields", "revoke takes only optional revoke_remote and expect_pending")
@@ -1240,7 +1294,7 @@ async def api_peer_link_revoke(request: Request) -> JSONResponse:
 
 def _confirm(request: Request, body: dict) -> dict:
     from ouroboros import peer_ssh_manager
-    from ouroboros.peer_links import PeerLinkError
+    from ouroboros.peer_link_store import PeerLinkError
 
     if set(body) - {"confirm_remote"}:
         raise PeerLinkError("unexpected_fields", "confirm takes no fields or optional confirm_remote")
@@ -1256,20 +1310,47 @@ async def api_peer_link_confirm(request: Request) -> JSONResponse:
     return await _owner_call(request, _confirm)
 
 
+INTRODUCE_MAX_BYTES = 16384  # an introduction body is far smaller
+
+
+async def _bounded_json(request: Request, limit: int, what: str) -> Any:
+    """``request_json_or(request, None)`` for a body of at most ``limit`` bytes; a longer one (declared or streamed)
+    raises ``ValueError`` before any of it is decoded."""
+    declared = request.headers.get("content-length", "")
+    if declared and (not declared.isdigit() or int(declared) > limit):
+        raise ValueError(f"{what} is at most {limit} bytes")
+    chunks, size = [], 0
+    async for chunk in request.stream():
+        size += len(chunk)
+        if size > limit:
+            raise ValueError(f"{what} is at most {limit} bytes")
+        chunks.append(chunk)
+    try:
+        value = json.loads(b"".join(chunks))
+    except (ValueError, RecursionError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
 async def api_peer_link_introduce(request: Request) -> JSONResponse:
     """The accepting side's call under a one-time invitation: the token in ``X-Ouroboros-Invite`` is the whole
-    authority, checked and claimed by ``peer_links.introduce``."""
-    from ouroboros.peer_links import PeerLinkError, introduce
+    authority, checked and claimed by ``peer_links.introduce`` for the door it arrived at."""
+    from ouroboros.peer_link_store import PeerLinkError
+    from ouroboros.peer_links import introduce
     from ouroboros.places import PlaceError
 
     root = request_drive_root(request)
-    body = await request_json_or(request, None)
+    try:
+        body = await _bounded_json(request, INTRODUCE_MAX_BYTES, "an introduction body")
+    except ValueError as exc:
+        return await asyncio.to_thread(_refuse, root, "invalid_request", str(exc))
     caller = request.scope.get("ouroboros_caller")
-    expected_remote = bool(caller.get("door_only")) if isinstance(caller, dict) and "door_only" in caller else None
+    caller = caller if isinstance(caller, dict) else {}
+    expected_remote = bool(caller["door_only"]) if "door_only" in caller else None
     try:
         answer = await run_sync_to_completion(
             introduce, root, request.headers.get("x-ouroboros-invite", ""), body,
-            expected_remote=expected_remote,
+            expected_remote=expected_remote, door=str(caller.get("door") or ""),
         )
     except PeerLinkError as exc:
         return await asyncio.to_thread(_refuse, root, exc.code, str(exc))
@@ -1295,6 +1376,7 @@ def peer_owner_routes() -> list[Route]:
     return [Route("/api/peer-links/invite", api_peer_link_invite, methods=["POST"]),
             Route("/api/peer-links/accept", api_peer_link_accept, methods=["POST"]),
             Route("/api/peer-links/connect-ssh", api_peer_link_connect_ssh, methods=["POST"]),
+            Route("/api/peer-links/door", api_peer_link_door, methods=["GET"]),
             Route("/api/peer-links/{link_id}", api_peer_link_read, methods=["GET"]),
             Route("/api/peer-links/{link_id}/remote-code", api_peer_link_remote_code, methods=["POST"]),
             Route("/api/peer-links/{link_id}/confirm", api_peer_link_confirm, methods=["POST"]),

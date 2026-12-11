@@ -5,7 +5,7 @@
 // invitation reads a pasted one (who sent it, from where) and connects. Both sides then check the same six digits:
 // the link starts only after the owner says they match here (`confirm`); they differ removes the link (`revoke`),
 // over which nothing has gone yet. The other Ouroboros's name here is the owner's (the place's label), prefilled from
-// the invitation. With an SSH name this Mac makes the invitation there itself (`ssh_auto`): its check shows the code read
+// the invitation. With an SSH name this computer makes the invitation there itself (`ssh_auto`): its check shows the code read
 // there beside this one, They match confirms both only while the two agree, and an unread one holds confirmation; one
 // already confirmed there is confirmed here alone, one withdrawn there is removed here or introduced again (which removes
 // it here first). An introduction to that SSH name still waiting is resumed only on the terms it was made with: other
@@ -50,7 +50,9 @@ const WITHDRAWN = new Set(['remote_link_missing', 'remote_link_revoked']);
 // unreadable reply, and an explicit interrupted response are not evidence that the Connect did nothing.
 const CONNECT_REFUSED = new Set(['auth_required', 'host_key_failed', 'host_unreachable', 'forwarding_refused',
     'ssh_not_found', 'socket_path_too_long', 'peer_door_not_running', 'peer_door_unsupported',
-    'remote_cli_not_found', 'remote_server_unreachable', 'remote_door_not_running', 'remote_door_unreachable']);
+    'remote_cli_not_found', 'remote_server_unreachable', 'remote_door_not_running', 'remote_door_unreachable',
+    'ssh_config_forwards', 'ssh_containment_failed', 'ssh_too_old', 'peer_door_unshareable', 'peer_cert_mismatch',
+    'peer_door_tls_invalid', 'peer_door_bind_failed']);
 function connectUnconfirmed(error) {
     const code = error?.body?.refusal_code, status = error?.status;
     if (typeof code !== 'string' || !code || !Number.isInteger(status)) return true;
@@ -80,9 +82,9 @@ function refusalWords(code, error, alias) {
         same_install: tr('peer.invite.same', 'This invitation comes from this same Ouroboros.'),
         introduce_unreachable: tr('peer.invite.unreachable', 'The other Ouroboros did not answer. Is it running?'),
         introduce_refused: fmt('The other Ouroboros refused: {detail}', { detail: error?.body?.detail || code }),
-        auth_required: detail || tr('peer.ssh.auth_required', 'SSH needs your sign-in. Unlock your SSH key in Terminal, then try again.'),
-        host_key_failed: detail || tr('peer.ssh.host_key', 'SSH could not verify that computer’s host key. Check ~/.ssh/known_hosts in Terminal.'),
-        forwarding_refused: detail || tr('peer.ssh.forwarding', 'That computer refused Unix-socket forwarding (AllowStreamLocalForwarding).'),
+        auth_required: detail || tr('peer.ssh.auth_required', 'SSH needs your sign-in. Unlock your SSH key (ssh-agent), then try again.'),
+        host_key_failed: detail || tr('peer.ssh.host_key', 'SSH could not verify that computer’s host key. Check your SSH known_hosts file.'),
+        forwarding_refused: detail || tr('peer.ssh.forwarding', 'That computer refused SSH forwarding (AllowTcpForwarding or AllowStreamLocalForwarding).'),
         remote_door_unreachable: detail || tr('peer.ssh.door_unreachable', 'The other Ouroboros is not running or its letters door is closed.'),
         host_unreachable: detail || tr('peer.ssh.unreachable', 'Cannot reach that computer over SSH.'),
         remote_cli_not_found: detail || tr('peer.ssh.cli_missing', 'Ouroboros CLI was not found on that computer; install it on PATH or use I have an invitation.'),
@@ -99,13 +101,22 @@ function refusalWords(code, error, alias) {
         pairing_terms_unconfirmed: detail || tr('peer.pair.terms', 'Could not verify this link and both permissions.'),
         remote_confirm_unconfirmed: detail || tr('peer.confirm.unconfirmed', 'Could not confirm whether the link started.'),
         not_ssh_auto: tr('peer.code.no_auto_check', 'This link does not have an automatic code check on this computer.'),
-        place_gone: 'The place for this link was disconnected on this Mac.',
+        place_gone: 'The place for this link was disconnected on this computer.',
         link_not_pending: tr('peer.code.not_pending', 'This link is no longer waiting for its code check.'),
-        ssh_not_found: tr('peer.ssh.missing', 'The ssh command was not found on this computer.'),
+        ssh_not_found: tr('peer.ssh.missing', 'The ssh command (OpenSSH Client) was not found on this computer.'),
         socket_path_too_long: detail || tr('peer.ssh.socket_long', 'The data folder path is too long for an SSH Unix socket.'),
-        invalid_ssh_alias: detail || tr('peer.ssh.alias_invalid', 'Enter a valid SSH host name from ~/.ssh/config.'),
+        invalid_ssh_alias: detail || tr('peer.ssh.alias_invalid', 'Enter a valid SSH host name from your SSH config.'),
         peer_door_not_running: tr('peer.door.down', 'The local letters door is not running.'),
-        peer_door_unsupported: tr('peer.door.unsupported', 'Cross-machine links require macOS or Linux.'),
+        peer_door_bind_failed: tr('peer.door.down', 'The local letters door is not running.'),
+        peer_door_tls_invalid: detail || tr('peer.door.tls_invalid', 'The key of this computer’s letters door cannot be used, so the link was not opened.'),
+        peer_door_unsupported: detail || tr('peer.door.unsupported', 'This system cannot carry a link to another computer.'),
+        ssh_config_forwards: detail || tr('peer.ssh.config_forwards', 'Your SSH config adds port forwards for this host; use a host entry without LocalForward, RemoteForward or DynamicForward.'),
+        remote_shell_unsupported: detail || fmt('SSH on {alias} opens Git Bash, which changes the arguments of Windows programs. Set the OpenSSH DefaultShell there to cmd.exe or PowerShell, or create an invitation there and paste it here.', { alias: there }),
+        peer_cert_mismatch: detail || fmt('The letters door on {alias} has another certificate than its invitation named. Introduce that Ouroboros again.', { alias: there }),
+        ssh_containment_failed: detail || tr('peer.ssh.containment', 'Windows could not contain ssh.exe, so it was not started.'),
+        peer_door_unshareable: detail || tr('peer.ssh.door_unshareable', 'Windows networking on this computer will not let ssh.exe keep the letters door open, so it was not started. A network add-on (an older VPN, firewall or antivirus layer) can cause this: update or remove it, then try again.'),
+        ssh_too_old: detail || tr('peer.ssh.too_old', 'This computer’s OpenSSH Client is older than 7.7. Update Windows (Windows Update) or install the current Win32-OpenSSH release, then try again.'),
+        gateway_ports_exposed: detail || fmt('The return port on {alias} may be open to the network, so SSH was stopped. Set GatewayPorts no for the SSH server on {alias}, then try again.', { alias: there }),
     }[code] || '';
 }
 
@@ -144,10 +155,10 @@ const thereWords = (alias, name) => (alias
     : tr('peer.intro.there', 'The other side decides whether you can ask for work there.'));
 
 const sshFieldHelp = (inviting, alias) => {
-    if (!inviting) return tr('peer.ssh.accept.help', 'Enter the host from ~/.ssh/config for the computer that created this invitation.');
+    if (!inviting) return tr('peer.ssh.accept.help', 'Enter the host from your SSH config for the computer that created this invitation.');
     return alias
         ? fmt('Uses your SSH config for {alias}. Runs over your own ssh, no keys copied.', { alias })
-        : tr('peer.ssh.invite.help', 'Optional. Leave empty for this computer, or enter a host from ~/.ssh/config to connect another computer.');
+        : tr('peer.ssh.invite.help', 'Optional. Leave empty for this computer, or enter a host from your SSH config to connect another computer.');
 };
 
 function composeHtml(form) {
@@ -419,7 +430,7 @@ export function openIntroduction({ returnFocus = document.activeElement, link = 
         if (caret) body.querySelector('[data-intro-paste]')?.setSelectionRange(...caret);
     }
 
-    // The other computer's code for a link this Mac made with an SSH name, read there after this link's record here
+    // The other computer's code for a link this computer made with an SSH name, read there after this link's record here
     // (settleConfirm) each time the check opens and on Retry, never kept from an earlier sheet: only a code read now can be
     // compared. Focus stays on the control the owner holds; a failed read gives it to Retry.
     const heldKey = () => ['[data-intro-differ]', '[data-intro-match]', '[data-intro-retry]']
@@ -556,6 +567,7 @@ export function openIntroduction({ returnFocus = document.activeElement, link = 
             state.connectAttempt = '';  // that Connect did not run; the earlier row is the only available address
         } else if (!connectUnconfirmed(error)) {
             state.error = introFailure(error, { alias: sshAlias }); state.errorDetail = introFailureDetail(error);
+            if (refusalCode(error) === 'gateway_ports_exposed') void refresh();
             return;
         }
         state.step = 'connect-unconfirmed';
@@ -600,6 +612,7 @@ export function openIntroduction({ returnFocus = document.activeElement, link = 
             }
             state.error = introFailure(error, { alias: sshAlias });
             state.errorDetail = introFailureDetail(error);
+            if (code === 'gateway_ports_exposed') void refresh();
         } finally {
             end(state.step === 'invited' ? '[data-intro-copy]' : state.step === 'compose' && !inviting && !form.preview ? '[data-intro-paste]'
                 : state.step === 'code' && matchHeld(codeStanding(state)) ? '[data-intro-retry]' : '');
@@ -720,7 +733,7 @@ export function openIntroduction({ returnFocus = document.activeElement, link = 
         return removed;
     }
 
-    // Remove the link after the app's confirmation: on this side, and on the other computer too when `remote` (this Mac
+    // Remove the link after the app's confirmation: on this side, and on the other computer too when `remote` (this computer
     // made it there). Removed here while the other computer did not confirm its removal, the sheet says so.
     async function removeLink({ title, body: words, unconfirmed, remote, back }) {
         if (state.busy) return;
@@ -896,7 +909,7 @@ export function openIntroduction({ returnFocus = document.activeElement, link = 
     return { close, get closed() { return closed; } };
 }
 
-/** A row waiting for its check opens the sheet at the code: the same six digits both installations show. A link this Mac
+/** A row waiting for its check opens the sheet at the code: the same six digits both installations show. A link this computer
  *  made with an SSH name (`sshAuto`, never inferred from an alias) reads its record here and then the other computer's code
  *  again; the step the row drew earlier is not carried, so only that read says whether a confirmation is in flight. */
 export function openCodeCheck(place, options = {}) {

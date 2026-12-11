@@ -72,7 +72,7 @@ LEGACY_FILE = "memory/dialogue_blocks.json"
 TYPED_HOST_FACTS: Mapping[str, str] = MappingProxyType({
     "acceptance_late_settlement": "late review evidence", "presence_delivery": "delivery",
     "cancel_receipt": "cancel receipt", "custody_notice": "custody notice", "terminal_incident": "terminal incident"})
-_TERMINAL = frozenset({"terminal_root_projection", "terminal_result_projection"})
+TERMINAL_SUMMARY_KINDS = frozenset({"terminal_root_projection", "terminal_result_projection"})
 # The host's facts row; a ``task_summary`` without a kind is the old writer's model prose, never a status.
 _HOST_FACTS, _KINDLESS = frozenset({"host_task_facts"}), frozenset({"", None})
 # The delegated child's role text, carried verbatim, then its draft right: it publishes only drafts in its own name.
@@ -670,7 +670,7 @@ def _task_line(root_id: str, group: List[Tuple[Entry, Dict[str, Any]]], texts: M
 
     # The terminal projection, else a Project's completion row pinned to Main (the host writes it
     # without a kind), else the host's facts row; a helper's retelling is never a status.
-    chosen = (summary(_TERMINAL, root_id) or summary(_KINDLESS, root_id, "project_completion_summary")
+    chosen = (summary(TERMINAL_SUMMARY_KINDS, root_id) or summary(_KINDLESS, root_id, "project_completion_summary")
               or summary(_HOST_FACTS, root_id))
     if chosen is not None:
         status = _indented(render_row_text(texts.get(chosen[0]["row_sha256"]) or chosen[1])).lstrip()
@@ -913,7 +913,7 @@ def _capture_live(store: ChronicleStore, root: pathlib.Path, spec: ViewSpec, lab
     warm_lineage(lineage, ((meta, pos) for entries in by_room.values() for _address, meta, pos in entries))
     warm_lineage(lineage, ((meta, pos) for entries in quiet.values() for _address, meta, pos in entries))
     from ouroboros.memory_view_work import bind, gists
-    summaries = gists(by_room, chat_chain.format_address, quiet, sealed)
+    summaries, proofs = gists(by_room, chat_chain.format_address, quiet, sealed)
     room = (_capture_room(store, root, spec, label, by_room.get(spec.room_id, []), notes, lineage, story, gaps, summaries=summaries)
             if spec.room_id is not None else None)
     marks = store.active_marks(None) if spec.marks != "none" or integrating else None
@@ -930,7 +930,7 @@ def _capture_live(store: ChronicleStore, root: pathlib.Path, spec: ViewSpec, lab
             log.warning("memory view: project census unavailable (%s)", registry)
     groups = (conversations.capture(store, root, spec, label, by_room, notes, lineage, quiet=quiet, sealed=sealed,
                                     gaps=gaps, projects=projects or [], summaries=summaries) if spec.other_conversations else [])
-    bind(room, groups, summaries)
+    bind(room, groups, summaries, proofs)
     if integrating:
         from ouroboros.memory_waiting import measure
 
@@ -970,25 +970,12 @@ def capture_memory_view(drive_root: Any, task: Mapping[str, Any], spec: ViewSpec
             room, groups, marks, waiting, acting, registry = _capture_live(store, root, spec, label, story)
         owner_words = words(acting)
         if room:
-            from ouroboros.owner_words import task_governing_words
+            from ouroboros.memory_forms import mark_reply_protection
 
             if room.get("origin_gaps") and word_sources.get("gaps"):
                 # Only fold gaps the host already rendered, never similar text inside an owner's message.
                 room["origin_gaps"] = [g for g in room["origin_gaps"] if f"[Host fact: {g}]" not in word_sources["gaps"]]
-
-            # Governing words bind by identity: their ref, or (without one) the row's own exact text.
-            governing, _absence = task_governing_words(task)
-            ids = {g.get("ref") or sha256_text(g.get("text") or "") for g in governing if g.get("ref") or g.get("text")}
-            last_reply = max((item["pos"] for item in room["lane1"] if item["kind"] == "ouroboros" and item.get("via") != "own_account"), default=-1)
-            targets = {item.get("reply_to") for item in room["lane1"]
-                       if item.get("owner_side") and item["pos"] > last_reply}
-            for item in room["lane1"]:
-                item["protected_reply"] = item["kind"] == "ouroboros" and (
-                    item["pos"] == last_reply or item["address"] in targets)
-                item["immune"] = item.get("owner_side", False) and (
-                    item["pos"] > last_reply or bool({item.get("ref"), item.get("text_sha256")} & ids))
-                # Open rows have no page coverage. A reply alone is not proof of carried commitments.
-                item["carried"] = False
+            mark_reply_protection(room["lane1"], task)  # what stays whole, by identity
     except Exception as exc:  # a journal that turns unreadable mid-capture still leaves a view with its reason
         log.warning("memory view: the chronicle could not be read", exc_info=True)
         return MemoryViewSnapshot(spec=spec, store_status={"state": "journal_unreadable",

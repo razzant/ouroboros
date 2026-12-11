@@ -814,7 +814,7 @@ def _reseal_same_route(candidate, *, target, previous_source, source, physical):
 
 
 def rebind_clock_candidate(candidate: WireCandidateManifest, *, target: Mapping[str, Any],
-                           source_payload: Mapping[str, Any], alternating: bool = False,
+                           source_payload: Mapping[str, Any], alternating: Any = False,
                            joined: bool = False) -> Tuple[WireCandidateManifest, Dict[str, Any]]:
     """Stamp the canonical source and its bound physical twin with one clock sample; ``alternating``, ``joined``: the
     line's place in the copy a strict chat template accepts or a paged form's last message (``stamp_clock_note``)."""
