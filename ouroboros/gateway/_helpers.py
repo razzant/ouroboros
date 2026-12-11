@@ -189,14 +189,14 @@ def migrating_error(drive_root: Any) -> JSONResponse | None:
     return json_error("the task store is importing; retry shortly", 503, reason_code="migrating")
 
 
-def json_exception(exc: BaseException, status: int | None = None, *, context: str = "") -> JSONResponse:
+def json_exception(exc: BaseException, status: int | None = None, *, context: str = "", **extra: Any) -> JSONResponse:
     """Answer an exception as JSON. Without an explicit status it is an unexpected
     failure, recorded here once with its stack (#1138); a caller that chooses a status
     is giving a deliberate answer, which is not a crash report."""
     if status is None:
         logging.getLogger(__name__).error(context or "Unhandled gateway request failure", exc_info=exc)
         status = 500
-    return json_error(str(exc), status)
+    return json_error(str(exc), status, **extra)
 
 
 def stage_initial_task_attachments(

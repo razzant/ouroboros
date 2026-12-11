@@ -266,6 +266,10 @@ def test_other_nul_listing_errors_do_not_start_a_second_read(tmp_path, answer):
 
 def _diverged(tmp_path, monkeypatch):
     repo = _make_repo(tmp_path, {"a.txt": "a\n"})
+    # A managed checkout carries a repository-local identity (``git_ops._ensure_git_identity``); the planner's merge
+    # needs one, and a CI host cannot auto-detect an e-mail address. This fixture's is fictional.
+    git(repo, "config", "user.name", "Fixture Author")
+    git(repo, "config", "user.email", "fixture@example.invalid")
     git(repo, "branch", "-M", "ouroboros")
     git(repo, "checkout", "-q", "-b", "official")
     (repo / "official.txt").write_text("o\n", encoding="utf-8")

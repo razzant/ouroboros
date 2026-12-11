@@ -315,7 +315,8 @@ def test_git_remove_timeout_preserves_completed_gate_and_raw_evidence(tmp_path, 
     remove = ["git", "worktree", "remove", "--force", str(root / "repo")]
     real_run = subprocess.run
     timeout = subprocess.TimeoutExpired(remove, 30)
-    reason = f"scratch release failed: {timeout}"
+    # The exact removal keeps its own words; a timeout is never read as success and is not asked for again.
+    reason = f"git worktree removal failed: TimeoutExpired: {timeout}"
 
     def timeout_on_remove(command, *args, **kwargs):
         if command == remove and kwargs.get("cwd") == str(repo) and kwargs.get("timeout") is not None:
