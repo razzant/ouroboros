@@ -292,6 +292,32 @@ test('hung preferences never stall initial open, reconnect recovery, or read rec
     ]);
 });
 
+// A hidden window keeps its own send's routing receipt and hands it over at the return itself, before any read answers
+// (room_retire `createHeldAdmission`: `own && routingSend`). A frame the host placed on no row, on another row or in
+// another room is not kept, so it cannot retire `Sending…` there. (chat_send_custody.test.js holds the live cases.)
+test('a hidden window keeps only its own send\'s routing receipt, and it retires Sending at the return before any read', async (t) => {
+    const r = makeReconnectRoom(t, { chatId: 2 });
+    await until(() => r.instance.hasPaintedHistory());
+    const cmid = r.send('Route me');
+    const bubble = r.messages.querySelectorAll('.chat-bubble.user').find((n) => n.dataset.clientMessageId === cmid);
+    const address = 'row:2@' + ts(1) + '#aaaaaaaaaaaa';
+    r.rawWs.emit('chat', { role: 'user', chat_id: 2, source: 'web', content: 'Route me', text: 'Route me', client_message_id: cmid,
+        sender_session_id: bubble.dataset.senderSessionId, row_address: address, ingress_accepted: true, ingress_pending: true, ts: ts(1) });
+    await quiet();
+    assert.equal(r.status(), 'Sending');
+    const ack = (extra = {}) => r.rawWs.emit('message_annotation', { annotation_type: 'routing_ack', chat_id: 2,
+        client_message_id: cmid, status: 'routed', action: 'new_task', source_row_address: address, ...extra });
+    r.setHidden(true);
+    for (const extra of [{ source_row_address: '' }, { source_row_address: 'row:2@' + ts(2) + '#bbbbbbbbbbbb' }, { chat_id: 99 },
+        { client_message_id: 'cm-other' }]) ack(extra);
+    r.setHidden(false);
+    assert.equal(r.status(), 'Sending', 'a receipt that is not ours settles nothing at the return');
+    r.setHidden(true);
+    ack();
+    r.setHidden(false);
+    assert.equal(r.status(), 'Online', 'our receipt, kept while hidden, retires Sending before the return read answers');
+});
+
 test('ordinary close/open requests one fresh newest even with a usable cursor, then resumes on-connected after', async (t) => {
     const r = makeReconnectRoom(t);
     await until(() => r.reads.length === 1);
@@ -808,7 +834,7 @@ function quizRoom(t, chatId, { asked = true, live = false, projectMirror = false
     // `live`: history draws the question as its owner holds it now (gateway/history.py `current_quiz`), as the detail
     // read does; else as it was asked, a read that cannot know the phone's answer.
     const rows = asked ? [{ ...frame, history_id: 'chat:1', history_position: { source: 'chat', offset: 1 } }] : undefined;
-    if (rows && live) Object.defineProperty(rows[0], 'quiz', { enumerable: true, get: () => ({ ...host.quiz }) });
+    if (rows && live) Object.defineProperty(rows[0], 'quiz', { enumerable: true, get: () => ({ ...host.quiz, state_verified: true }) });
     const answer = (index) => {  // the owner of the action, its own state: the first answer wins
         if (host.quiz.state !== 'open') return false;
         host.quiz = { ...host.quiz, state: 'answered', answered_index: index };
@@ -1136,23 +1162,36 @@ for (const [room, chatId] of [['Main', 1], ['a Project', 2]]) {
         assert.equal(host.detailReads, 1);
     });
 
-    // Away, the room hears nothing; back, it reads what it missed, and its question's first press reads that question.
-    for (const elsewhere of [true, false]) test(`${room}: a room back from away reads its question at the first press (${
-        elsewhere ? 'answered on the phone meanwhile' : 'still open'})`, async (t) => {
-        const { r, host, answer, press, hold, settles } = quizRoom(t, chatId);
-        await until(() => r.reads.length === 1);
-        await quiet();
+    // Finish the new history read before pressing. Its request is newer than leaving either way, but only a page
+    // that read the current quiz block can confirm an open form; rereading the stored ask is not confirmation.
+    for (const outcome of ['stored open', 'closed on the phone', 'current open']) test(`${room}: away and back with ${outcome}`, async (t) => {
+        let now = Date.now();
+        t.mock.method(Date, 'now', () => ++now);
+        const current = outcome === 'current open', closed = outcome === 'closed on the phone';
+        const { r, host, card, press, hold, settles } = quizRoom(t, chatId, { live: current });
+        await until(() => r.instance.hasPaintedHistory());
+        const field = card().querySelector('.chat-quiz-comment');
+        field.value = 'Ship it';
         r.instance.leave(); r.ws.pause();
-        if (elsewhere) answer(1);
+        if (closed) host.quiz = { ...host.quiz, state: 'closed', closed_reason: 'Closed on the phone.' };
+        const marker = 'The return history reached this window';
+        r.rows.push({ role: 'assistant', chat_id: chatId, text: marker, content: marker, ts: ts(2),
+            history_id: 'chat:2', history_position: { source: 'chat', offset: 2 } });
         r.instance.stay(); r.ws.resume();
-        await quiet();
-        assert.equal(host.detailReads, 0, 'no question is read before a press');
+        await until(() => r.shown().includes('chat:2'));
+        assert.deepEqual([host.detailReads, host.posts.length, card().dataset.state, field.value], [0, 0, 'open', 'Ship it']);
         const open = hold();
         await press(0);
-        assert.deepEqual([host.detailReads, host.posts.length], [1, 0], 'the press waits for its question\'s read');
+        assert.deepEqual([host.detailReads, host.posts.length], current ? [0, 1] : [1, 0], 'only a current open record lets the press skip the detail read');
+        if (!current) assert.equal(field.value, 'Ship it', 'the draft survives while the press is being checked');
         open(); host.gate = null;
-        await settles(elsewhere);
-        assert.equal(host.detailReads, 1);
+        if (closed) {
+            await until(() => card().dataset.state === 'closed');
+            assert.equal(host.posts.length, 0, 'a closed question sends nothing');
+        } else {
+            await settles(false);
+            assert.equal(host.posts[0].comment, 'Ship it');
+        }
     });
 }
 
@@ -1305,7 +1344,7 @@ for (const [room, chatId] of [['Main', 1], ['a Project', 2]]) test(`${room}: a c
     const { r, host, frame, card, press, settles } = quizRoom(t, chatId, { asked: false });
     await until(() => r.reads.length === 1);
     await quiet();
-    r.rows.push({ ...frame, history_id: 'chat:2', history_position: { source: 'chat', offset: 2 } });
+    r.rows.push({ ...frame, quiz: { ...frame.quiz, state_verified: true }, history_id: 'chat:2', history_position: { source: 'chat', offset: 2 } });
     const release = r.hold('after');
     const reading = r.instance.refreshHistory({ revision: 2 });
     r.setFocused(false); r.setFocused(true);

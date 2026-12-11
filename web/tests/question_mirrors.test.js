@@ -836,6 +836,43 @@ test('a canonical answer removes the copy in its own viewport transaction, never
     } finally { fx.decision.destroy(); fx.restore(); }
 }));
 
+for (const [projection, state, expected] of [
+    ['unknown', 'closed', [1, 0, 'closed']],
+    ['unknown', 'open', [1, 1, 'answered']],
+    ['open', 'open', [0, 1, 'answered']],
+]) test(`remounted Project question trusts only a verified open (${projection}/${state})`, async (t) => {
+    let now = Date.now();
+    t.mock.method(Date, 'now', () => now);
+    const reads = [];
+    const fx = mainFixture({ fetchDetail: (taskId) => {
+        reads.push(taskId);
+        return { task_id: taskId, project_id: 'p1', owner_quiz: {
+            'qz-1': { quiz_id: 'qz-1', state, ...(state === 'closed' ? { closed_reason: 'Closed on the phone.' } : {}) },
+        } };
+    }, fetchImpl: async () => ({ ok: state === 'open', status: state === 'open' ? 200 : 409,
+        json: async () => state === 'open' ? { ok: true, state: 'answered', answered_index: 0 } : { state: 'closed' } }) });
+    try {
+        fx.decision.appendQuestionPointer(ROW, { requestedAt: now });
+        const [old] = fx.column.children;
+        // The same release hook chat.js calls for a pointer evicted with its history page.
+        fx.decision.releaseViews(old); old.remove();
+        fx.decision.look();  // hide / blur
+        now += 1;
+        fx.decision.look();  // show / focus
+        fx.decision.appendQuestionPointer({ ...ROW, quiz_state: projection,
+            ...(projection === 'unknown' ? { source_status: 'unavailable' } : {}) }, { requestedAt: ++now });
+        const [card] = fx.cards();
+        assert.notEqual(card.parentNode, old);
+        assert.equal(card.dataset.state, 'open', 'the saved question stays readable on return');
+        assert.deepEqual([reads.length, fx.calls.length], [0, 0], 'nothing is read or sent before the press');
+        options(card)[0].click();
+        await turn();
+        assert.deepEqual([reads.length, fx.calls.length, card.dataset.state], expected);
+        assert.ok(reads.every(taskId => taskId === ROW.task_id));
+        assert.ok(fx.calls.every(({ url, init }) => url === '/api/decisions' && init.method === 'POST'));
+    } finally { fx.restore(); }
+});
+
 test('history retirement cancels pending revalidation and an old response cannot change a replacement copy', () => withTimers(async () => {
     const pending = [], queued = [];
     let queueNext = false;

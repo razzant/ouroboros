@@ -1074,12 +1074,6 @@
     "value": "if (finished?.clientMessageId) {"
   },
   {
-    "id": "test_inflight_routing_receipt_retires_pending",
-    "path": "web/modules/chat.js",
-    "kind": "contains",
-    "value": "if (own && receiptCid && Number(msg.chat_id ?? 1) === chatId &&\n                (msg.source_row_address ? msg.source_row_address === pendingSubmissions.get(receiptCid)?.rowAddress : msg.source_row_address !== '') &&\n                pendingSubmissions.delete(receiptCid)) {"
-  },
-  {
     "id": "test_inflight_history_annotation_retires_pending",
     "path": "web/modules/chat.js",
     "kind": "contains",

@@ -849,18 +849,39 @@ for (const [name, close] of [['closed', (r) => r.instance.destroy()], ['hidden',
 
 test('a window hidden during the reach ends it as a hidden room does: shown again, no page, jump or read', async (t) => {
     const { r, open, hold, arrivals } = deepRoom(t, chain(3));
+    const feed = r.messages;
+    feed.clientHeight = 40;
+    r.chrome({ viewport: [0, 40], below: [40, 80] });
+    // This feed actually scrolls. Like the browser, assigning scrollHeight goes only as far as the live edge.
+    const end = () => feed.scrollHeight - feed.clientHeight;
+    let top = 0;
+    Object.defineProperties(feed, {
+        scrollHeight: { get: () => Math.max(feed.clientHeight, feed.children.length * 20), set() {} },
+        scrollTop: { get: () => Math.min(top, end()), set: value => { top = Math.max(0, Math.min(value, end())); } },
+    });
     const release = hold(2);
     await open();
     await until(() => r.pageReads.length === 2);
+    assert.ok(end() > 0, 'the live edge is distinct from the top throughout the reach');
+    assert.equal(feed.scrollTop, end(), 'the opening is still at the live edge');
+    const before = feed.scrollTop;
     r.setHidden(true);
+    const recentReads = r.reads.length;
+    const hidden = await r.instance.refreshHistory({ revision: 4 });
+    assert.equal(Boolean(hidden.read), false);
+    assert.equal(r.reads.length, recentReads, 'no new recent read while hidden');
     release();
     await quiet();
     assert.deepEqual(r.pageReads, [1, 2], 'the page already asked for is drawn; nothing more is asked');
+    assert.ok(r.shown().includes('chat:199'), 'the in-flight page is applied');
+    assert.equal(feed.scrollTop, before, 'the hidden page does not move the feed');
     r.setHidden(false);
     const later = await r.instance.refreshHistory({ revision: 4 });
     await quiet();
-    assert.deepEqual([r.pageReads, r.messages.scrollTop, later.read, arrivals()], [[1, 2], r.messages.scrollHeight, false, 0],
-        'the spent opening neither pages nor lands; the dot stays');
+    assert.ok(end() > 0);
+    assert.ok(!r.shown().includes('chat:9'), 'the requested row remains outside the loaded pages');
+    assert.deepEqual([r.pageReads, feed.scrollTop, later.read, arrivals()], [[1, 2], end(), false, 0],
+        'the spent opening neither pages nor lands; it follows the live edge and the dot stays');
 });
 
 test('a failed page ends the reach at the bottom; its repair later moves no one', async (t) => {
