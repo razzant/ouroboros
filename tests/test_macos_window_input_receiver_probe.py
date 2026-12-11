@@ -1175,6 +1175,29 @@ def test_owner_typing_counts_only_with_owner_keys_inside_the_call():
     assert demo_summary([typed] * 2, "owner", True)["demo_passed"] is False, "the custom view step is required"
 
 
+def test_a_covered_pointer_passes_only_where_its_placement_and_the_pixels_before_the_effect_show_it():
+    canary = [{"event": "key", "uptime_ns": t} for t in [90] + [150] * (COUNT - 2) + [210]]
+    common = {"effect": {"uptime_ns": 150}, "listed": {"placed": True, "covered_by": [3]},
+              "pixels": {"pixel_before_effect": True}, "state": {"key": True, "active": True, "text_responder": True},
+              "t_log": [], "a_log": canary, "typed": {"exact": True}, "pointer_during": {"unchanged": True, "samples": 9},
+              "started": 100, "returned": 200}
+
+    def step(pointer, **changes):
+        return demo_verdict("button_act", "synthetic", **{**common, "receipt": {"ok": True, "pointer": pointer},
+                                                          **changes})
+
+    for status in ("shown", "covered"):
+        seen = step({"status": status, "evidence": "window_list"})
+        assert seen["pointer_receipt"] == status and seen["pointer_and_action_passed"] and seen["passed"]
+        for pixels in ({"pixel_before_effect": False}, {"pixel_before_effect": None, "reason": "no pixel witness"}, {}):
+            assert not step({"status": status}, pixels=pixels)["passed"], "pixels before the effect must show it"
+        assert not step({"status": status}, listed={"ids": [17], "placed": False})["passed"], "the list must place it"
+    assert demo_summary([step({"status": "covered"})] * 3, "synthetic", True)["demo_passed"] is True
+    for pointer in ({"status": "hidden", "reason": "occluded", "by": 3}, {"status": "unavailable"}, None):
+        lost = step(pointer)
+        assert not lost["pointer_and_action_passed"] and not lost["passed"], "placement and pixels never revive it"
+
+
 @pytest.mark.skipif(sys.platform != "darwin", reason="macOS bundled skill manifest")
 def test_probe_install_resolves_click_without_opening_a_window(tmp_path, monkeypatch, record_property):
     from ouroboros import mcp_task_session
@@ -1539,7 +1562,9 @@ def demo_verdict(name, typist_mode, *, receipt, effect, listed, pixels, state, t
     """One demo step, its observations kept apart: the action, the pointer (receipt, window list, pixels), window A's
     focus and the owner's hardware pointer, and typing. Typing is proved only by keys that window A received
     during this very call: the synthetic canary's exact run spanning it, or with ``owner`` at least one of the
-    owner's own keys between the call's start and its answer; otherwise it is ``unverified`` and the step fails."""
+    owner's own keys between the call's start and its answer; otherwise it is ``unverified`` and the step fails.
+    A ``covered`` receipt is geometry, not opacity (a drawn window above the marker crosses its frame): like ``shown``
+    it passes only with the marker placed in the window list and crimson in the frame displayed before the effect."""
     stolen = [r for r in t_log if r["event"] == "key_at_target"]
     focus = [r for r in t_log + a_log if r["event"] in ("activated", "deactivated", "key_window")]
     if typist_mode == "synthetic":
@@ -1564,7 +1589,7 @@ def demo_verdict(name, typist_mode, *, receipt, effect, listed, pixels, state, t
                "a_kept_focus": bool(state.get("key") and state.get("active") and state.get("text_responder")
                                     and not stolen and not focus),
                "hardware_pointer_unchanged": bool(pointer_during.get("unchanged") and pointer_during.get("samples"))}
-    verdict["pointer_and_action_passed"] = (verdict["action_ok"] and verdict["pointer_receipt"] == "shown"
+    verdict["pointer_and_action_passed"] = (verdict["action_ok"] and verdict["pointer_receipt"] in ("shown", "covered")
                                             and verdict["pointer_placed"] and verdict["pointer_before_effect"])
     verdict["passed"] = bool(verdict["pointer_and_action_passed"] and verdict["a_kept_focus"]
                              and verdict["hardware_pointer_unchanged"] and typing["proved"])
