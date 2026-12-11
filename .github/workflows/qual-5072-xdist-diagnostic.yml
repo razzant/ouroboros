@@ -1,0 +1,120 @@
+# One-shot QA for #5072/#5284, never merged: the failing line of one xdist-driving test on two exact versions.
+name: qual-5072-xdist-diagnostic
+on:
+  push:
+    branches: ['qual/5072-xdist-diagnostic']
+permissions:
+  contents: read
+jobs:
+  diag:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 3 # QA commit, product 689339c, its predecessor 845859b
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+      - uses: ./.github/actions/setup-python-env
+        id: setup_python
+        with:
+          install-project: 'false'
+          interpreter: shipped
+      - name: One test on both versions, private tmpfs /tmp over a disk /var/tmp
+        timeout-minutes: 25
+        shell: bash
+        run: |
+          set +e # the runner's bash starts with -e: no leg may stop the other; any red leg still fails this step
+          python="$(python -c 'import sys; print(sys.executable)')"
+          node_bin="$(command -v node)"
+          [ -x "$python" ] && [[ "$(node --version)" == v22.* ]] || { echo "python or node not as required"; exit 1; }
+          base="$RUNNER_TEMP/q5072d"
+          sha_new=689339c284e9ebb1952a7efb741937b5a2d70b15
+          sha_old=845859bf60e167b2748ee9662dc86dd277d4a4b4
+          [ "$(git rev-parse HEAD^ 2>/dev/null)" = "$sha_new" ] && [ "$(git rev-parse HEAD^^ 2>/dev/null)" = "$sha_old" ] || { echo "unexpected QA ancestry"; exit 1; }
+          mkdir -p "$base" 2>/dev/null || { echo 'no diagnostic directory'; exit 1; }
+          for pair in "old $sha_old" "new $sha_new"; do
+            read -r v sha <<< "$pair"
+            git worktree add --detach "$base/$v" "$sha" > /dev/null 2>&1 || { echo "no worktree: $v"; exit 1; }
+            mkdir -p "$base/disk-$v" "$base/home-$v" "$base/app-$v/data" "$base/ev-$v" 2>/dev/null &&
+              chmod 1777 "$base/disk-$v" 2>/dev/null || { echo "no scratch: $v"; exit 1; }
+          done
+          cat > "$base/run.sh" <<'RUN'
+          v=$1 python=$2 base=$3 nodedir=$4
+          disk=$(findmnt -T /var/tmp -no FSTYPE) || exit 91
+          [[ "$(findmnt -T /tmp -no FSTYPE)" == tmpfs && -n "$disk" && "$disk" != tmpfs && "$disk" != ramfs ]] || exit 91
+          cd "$base/$v" || exit 97
+          exec env -i HOME="$base/home-$v" LANG=C.UTF-8 OUROBOROS_PREFLIGHT_REQUIRE_NODE=1 OUROBOROS_PREFLIGHT_REQUIRE_PLUGINS=1 \
+            PATH="$(dirname "$python"):$nodedir:/usr/local/bin:/usr/bin:/bin" OUROBOROS_AGENT_PYTHON="$python" \
+            OUROBOROS_APP_ROOT="$base/app-$v" OUROBOROS_DATA_DIR="$base/app-$v/data" OUROBOROS_TEST_EVIDENCE_ROOT="$base/ev-$v" \
+            "$python" -I -S scripts/safe_test.py --evidence-dir "$base/ev-$v" -- \
+            "$python" -m pytest -o addopts= -v -rs -p no:cacheprovider --junitxml="$base/$v.xml" \
+            "tests/test_test_environment.py::test_every_pytest_process_takes_a_short_sibling_session_root[launcher]" > "$base/$v.log" 2>&1
+          RUN
+          echo "old=$sha_old new=$sha_new"
+          bad=0
+          for v in old new; do
+            sudo unshare --mount --propagation private -- bash -euc '
+              mount -t tmpfs -o mode=1777,size=2g tmpfs /tmp
+              mount --bind "$1" /var/tmp
+              shift
+              exec setpriv --reuid="$1" --regid="$2" --clear-groups -- "${@:3}"
+            ' x "$base/disk-$v" "$(id -u)" "$(id -g)" bash "$base/run.sh" "$v" "$python" "$base" "$(dirname "$node_bin")" >/dev/null 2>&1
+            code=$?
+            # Only fixed words, numbers and this one test file's line numbers leave the runner: no log, XML or name is printed.
+            "$python" -I -S - "$v" "$code" "$base/$v.xml" "$base/$v.log" <<'PY' || bad=1
+          import re
+          import sys
+          import xml.etree.ElementTree as ET
+
+          v, code, xml_path, log_path = sys.argv[1:]
+          want = ("tests.test_test_environment", "test_every_pytest_process_takes_a_short_sibling_session_root[launcher]")
+          cases, junit = [], "ok"
+          try:
+              cases = list(ET.parse(xml_path).getroot().iter("testcase"))
+          except OSError:
+              junit = "missing"
+          except ET.ParseError:
+              junit = "unreadable"
+          bad = sum(any(c.find(t) is not None for t in ("failure", "error", "skipped")) for c in cases)
+          chosen = len(cases) == 1 and (cases[0].get("classname"), cases[0].get("name")) == want
+          ok = code == "0" and junit == "ok" and chosen and bad == 0
+          hint = {"91": "tmp_not_private_tmpfs_or_var_tmp_not_disk", "97": "no_worktree"}.get(code, "none")
+          print(f"## {v}: {'PASS' if ok else 'FAIL'} exit={code} junit={junit} testcases={len(cases)} "
+                f"selected={'yes' if chosen else 'no'} not_passed={bad} hint={hint}")
+          try:
+              log = open(log_path, encoding="utf-8", errors="replace").read()
+          except OSError:
+              log = ""
+          log += "\n" + "\n".join("".join(row.itertext()) for case in cases for row in case
+                                    if row.tag in {"failure", "error"})
+          known = {"AssertionError", "OSError", "FileNotFoundError", "PermissionError", "TimeoutExpired",
+                   "TimeoutError", "KeyError", "ValueError", "RuntimeError", "JSONDecodeError"}
+          found = {(int(n), "skipped" if s else w if w in known or w == "in" else "other")
+                   for s, n, w in re.findall(r"(?m)(?:^(SKIPPED \[[0-9]+\] )?\s*|/)tests/test_test_environment\.py:([0-9]{1,6}): (\w+)", log)}
+          for n, w in sorted(found)[:8]:
+              print(f"tests/test_test_environment.py:{n}: {w}")
+          sys.exit(0 if ok else 1)
+          PY
+          done
+          exit $bad
+      - name: Ruff F on both versions (own status, apart from the xdist leg)
+        if: ${{ !cancelled() && steps.setup_python.outcome == 'success' }}
+        shell: bash
+        run: |
+          set +e
+          python="$(python -c 'import sys; print(sys.executable)')"
+          base="$RUNNER_TEMP/q5072d"
+          bad=0
+          for v in old new; do
+            (cd "$base/$v" && "$python" -m ruff check ouroboros/gateway/control.py tests/test_update_check_duty.py \
+              --select F --no-cache --output-format json) 2>/dev/null >"$base/$v.ruff.json"
+            rc=$?
+            n="$("$python" -I -S -c 'import json, sys; d = json.load(open(sys.argv[1])); assert isinstance(d, list); print(len(d))' "$base/$v.ruff.json" 2> /dev/null)" || n=unreadable
+            state=clean
+            if [ "$rc" != 0 ] || [ "$n" != 0 ]; then state=RED; bad=1; fi
+            echo "## ruff-F $v: $state exit=$rc findings=$n"
+          done
+          exit $bad
