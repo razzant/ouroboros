@@ -1084,7 +1084,7 @@ class _ModelInvocation:
             # ordinary call admission reads this (``loop_output_exhaustion``). The finish stays unstated, as before.
             usage["claudexor"]["stateless_completed"] = True
         from ouroboros.llm_substitution import clear_avoided_profiles
-        clear_avoided_profiles(self.target, self.parameters)
+        clear_avoided_profiles(self.target, {"cache_affinity": (self.payload.get("options") or {}).get("cacheKey")})
         message = copy.deepcopy(message)
         bind_continuation_engine(message, turn_engine_identity(self.gateway))
         return message, usage
