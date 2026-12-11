@@ -7,7 +7,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createChatInstance } from '../modules/chat.js';
-import { ElementStub, PREVIEW_SCOPE, installDom, restoreDom, toastMessages, walkCard } from './chat_dom_fixture.js';
+import { ElementStub, PREVIEW_SCOPE, installDom, nextFrame, restoreDom, toastMessages, walkCard } from './chat_dom_fixture.js';
 import { projection, room, SERVER_CASES, work } from './work_fixture.js';
 import { resumeAttemptWords, workLine } from '../modules/work_status.js';
 
@@ -151,6 +151,7 @@ for (const chatId of [1, 7]) {
             fx.state.census = { active_chat_activities: [], active_chat_activities_complete: true, supervisor_ready: true,
                 ...served, works: served.works.map((item) => ({ ...item, room: chatId })), rooms: { [chatId]: served.rooms[1] } };
             fx.instance.hydrateStateSnapshot(fx.state.census, Infinity);
+            nextFrame();  // the room's control takes the badge's words on its frame
             const badge = fx.mount.querySelector('.status-badge');
             return [badge.textContent, badge.dataset.step, fx.mount.querySelector('.rw-trigger')?.title];
         };

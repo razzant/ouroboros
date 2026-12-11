@@ -1,7 +1,7 @@
 // Shared real createChatInstance consumer and geometry for project-read tests.
 import assert from 'node:assert/strict';
 import { createChatInstance } from '../modules/chat.js';
-import { ElementStub, installDom, PREVIEW_SCOPE, restoreDom } from './chat_dom_fixture.js';
+import { ElementStub, installDom, nextFrame, PREVIEW_SCOPE, restoreDom } from './chat_dom_fixture.js';
 
 export const TS = '2026-09-28T12:00:00.000Z';
 export const row = (n) => ({
@@ -81,9 +81,11 @@ export function room(t, { onReadingLatest, projectId, fetchHistory } = {}) {
     const emit = (type, frame) => { for (const fn of socket.get(type) || []) fn(frame); };
     const gate = () => { let open; server.gates.push(new Promise((resolve) => { open = resolve; })); return open; };
     const shown = () => messages.children.map((node) => node.dataset?.historyId).filter(Boolean);
+    // Each event the reader makes is followed by the frame it asks for, so a test reads what that frame read.
     const scroll = (top) => {
         messages.scrollTop = top;
         for (const handler of messages.listeners.get('scroll') || []) handler({});
+        nextFrame();
     };
     // A short viewport over the rows: scrollTop 0 is "reading further up". The
     // reader's own gesture (a wheel up) moved it there; only a gesture pages history.
@@ -92,12 +94,14 @@ export function room(t, { onReadingLatest, projectId, fetchHistory } = {}) {
         for (const handler of messages.listeners.get('wheel') || []) {
             handler({ type: 'wheel', deltaY: -1, target: messages, timeStamp: 0 });
         }
+        nextFrame();
     };
     const readLatest = () => scroll(messages.scrollHeight);
     const setHidden = (hidden) => {
         globalThis.document.hidden = hidden;
         globalThis.document.visibilityState = hidden ? 'hidden' : 'visible';
         for (const fn of documentListeners.get('visibilitychange') || []) fn({ type: 'visibilitychange' });
+        nextFrame();
     };
     return { instance, server, reads, pageReads, messages, gate, shown, readUp, readLatest, scroll, setHidden, chrome, box, reconnect, emit };
 }

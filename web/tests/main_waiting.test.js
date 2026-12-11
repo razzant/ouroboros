@@ -3,7 +3,7 @@
 // and one amber pill in the composer row reaches whichever of them is off screen.
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { ElementStub, installDom, restoreDom } from './chat_dom_fixture.js';
+import { ElementStub, installDom, nextFrame, restoreDom } from './chat_dom_fixture.js';
 import { stampNodeTimestamp } from '../modules/chat_activity.js';
 import { createMainWaiting } from '../modules/main_waiting.js';
 import { createTaskResumeButton, resumeEligible, taskControlBusy } from '../modules/task_control_menu.js';
@@ -104,10 +104,12 @@ function mainPage(t, { fetchImpl, observedQuestion = () => null, ...options } = 
         insert(bubble);
         return bubble;
     };
-    const calls = { sync: [], connect: [], inserted: [], stamps: [], mounted: [], authority: [], revealed: [], addressed: [], reading: 0 };
+    const calls = { sync: [], connect: [], inserted: [], stamps: [], mounted: [], authority: [], revealed: [], addressed: [],
+        reading: 0, scrolled: [] };
     // The reading owner's rest (chat_reading_position.js): its tasks run on `rest()`; a node is unseen outside 60..560.
+    // `scroll`: the app's own move reported, with where the feed stands then.
     const rests = new Set();
-    const reading = { claim: () => { calls.reading += 1; }, stick: true,
+    const reading = { claim: () => { calls.reading += 1; }, stick: true, scroll: () => { calls.scrolled.push(feed.scrollTop); },
         whenResting: task => { rests.add(task); return () => rests.delete(task); },
         unseen: node => { const rect = node.getBoundingClientRect(); return rect.bottom <= 60 || rect.top >= 560; } };
     const rest = () => { for (const task of [...rests]) { rests.delete(task); if (task() === false) rests.add(task); } };
@@ -625,6 +627,10 @@ test('the pill goes to the oldest target off screen, then onward past what is on
         'each lands just under the header with focus on the question text (the action\'s own Resume door)');
     assert.equal(paused.tabIndex, -1, 'the action message is a programmatic focus target, not a tab stop');
     assert.equal(main.calls.reading, 4, 'every landing claims the reading position');
+    // The feed's scroll is read on its frame, so a landing not reported was once read as the reader's own scroll there,
+    // and growth before it taken back over it.
+    assert.equal(main.calls.scrolled.length, 4, 'every landing reports its own move, once it is made');
+    assert.ok(main.calls.scrolled.every(top => top !== 2 * ROW - 72), 'after the write, not before it');
     assert.deepEqual([main.calls.mounted, main.calls.revealed], [[], []], 'loaded cards need no mounting');
 });
 
@@ -1021,8 +1027,10 @@ test('the pill hides while every target is on screen, and the feed\'s own change
     main.waiting.snapshot(census({ questions: [question('seen')] }));
     assert.equal(main.shown(), null, 'the one question is on screen');
     main.scrollTo(0);
+    nextFrame();  // a scroll recounts on its frame
     assert.deepEqual(main.shown(), { text: '1 question', label: '1 unanswered: show the next question', down: true });
     main.scrollTo(ROW - 200);
+    nextFrame();
     assert.equal(main.shown(), null);
     // A copy the feed mounts on screen (chat_decision's onQuestionsChanged) hides the pill at the next recount.
     main.waiting.snapshot(census({ questions: [question('seen'), question('arriving', { ts: '2020-01-01T09:30:00Z' })] }));
