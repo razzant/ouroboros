@@ -388,7 +388,7 @@ def test_a_tool_less_packet_delivers_at_least_its_measured_delivery(tmp_path, mo
         (subject / "web" / "modules" / "fixture.js").write_bytes(_fixture_js(touched))
         _git(subject, "add", "-A")
         _git(subject, "commit", "-qm", "fixture source")
-        with (subject / "web" / "modules" / "fixture.js").open("a", encoding="utf-8") as stream:
+        with (subject / "web" / "modules" / "fixture.js").open("a", encoding="utf-8", newline="\n") as stream:
             stream.write("// Review one trailing comment.\n")
         if added:
             (subject / "web" / "tests").mkdir(parents=True)
