@@ -353,7 +353,7 @@ def defer_packed_parts():
 
 
 def expand_working(root: Any, wrapper: Dict[str, Any], task_id: Optional[str] = None) -> Dict[str, Any]:
-    """Expand a ``working_shared_v1`` file from CAS; ``task_id`` is only a lookup hint.
+    """Expand a ``working_shared_v1`` file from CAS; ``task_id`` (else the task its state names) is a lookup hint.
 
     ``SharedValueMissing`` keeps the original-prompt or terminal path. ``EvidenceUnavailable``
     propagates so recovery keeps the exact locator. Neither yields a partial continuation.
@@ -363,6 +363,9 @@ def expand_working(root: Any, wrapper: Dict[str, Any], task_id: Optional[str] = 
 
     from ouroboros.evidence_packs import SidecarCorrupt, blob_bytes
     from ouroboros.shared_values import SharedValueMissing, expand
+
+    state = wrapper.get("state")
+    task_id = task_id or (state.get("task_id") if isinstance(state, dict) else None)  # its parts' call container
 
     def part(digest: str) -> Any:
         try:
@@ -375,7 +378,7 @@ def expand_working(root: Any, wrapper: Dict[str, Any], task_id: Optional[str] = 
         except (gzip.BadGzipFile, EOFError, zlib.error) as exc:
             raise ValueError(f"damaged working checkpoint part {digest}") from exc
 
-    return expand(wrapper.get("state"), part)
+    return expand(state, part)
 
 
 def read_working(root: Any, task_id: str, attempt: int, *, expected_sha256: str = "",
@@ -930,6 +933,8 @@ def resume_from_working(tools: Any, state: Dict[str, Any], messages: list, trace
     ctx.working_recovery = None
     plan, mode = rebind_restored_route(tools, state, messages)
     pending = close_unanswered_calls(messages, "interruption")
+    from ouroboros.review_owner_custody import held_review_notice
+    from ouroboros.tool_access_paths import canonical_data_root
     try:
         from ouroboros import delegate_custody as custody
 
@@ -958,7 +963,8 @@ def resume_from_working(tools: Any, state: Dict[str, Any], messages: list, trace
            "re-executed (host rows above); their execution state is unknown." if pending else "")
         + (f" Live-only objects ({', '.join(opaque)}) could not be saved with it." if opaque else "") + question
         + f"\nDelegated runs of this task:{run_lines}\nAn unknown or merely requested stop is not proof of "
-        "termination: never start a second writer over such a run; the host never continues one by itself.")})
+        "termination: never start a second writer over such a run; the host never continues one by itself."
+        + held_review_notice((canonical_data_root(ctx), ctx.drive_root), str(getattr(ctx, "task_id", "") or "")))})
     # A batch rejoins its tool tail; a no-tool post_batch advances to the next
     # round's no-tool tail; ready state repeats its logical round. A candidate
     # rejoins finalization; a Resume handover rejoins its pause's tail under the

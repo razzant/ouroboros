@@ -704,12 +704,14 @@ export const apiClient = {
     setDesktopBackground: (enabled) => jsonPost('/api/desktop/background', { enabled: Boolean(enabled) }),
     /** Windows hosting readiness on Settings → Host computer; `{supported: false}` off Windows. */
     windowsHostingStatus: (init = {}) => fetchJson('/api/windows-hosting/status', { cache: 'no-store', ...init }),
-    setWindowsHosting: (enabled, force = false) => jsonPost('/api/windows-hosting/enable',
-        force ? { enabled: Boolean(enabled), force: true } : { enabled: Boolean(enabled) }),
+    /** Changes name `approval`: the preview (`windowsHostingPreview`, passive) the owner approved (desktop app on that PC, or a passkey). */
+    setWindowsHosting: (enabled, force = false, approval = '') => jsonPost('/api/windows-hosting/enable', { enabled: Boolean(enabled), ...(force ? { force: true } : {}), approval: String(approval || '') }),
     /** 202 `{operation_id}`: one UAC prompt runs in the background; poll `windowsHostingStatus().operation`. */
     windowsHostingSetup: (payload = {}) => jsonPost('/api/windows-hosting/setup', payload),
-    windowsHostingUndo: () => jsonPost('/api/windows-hosting/undo', {}),
-    windowsHostingAuthorizeKey: (key) => jsonPost('/api/windows-hosting/authorize-key', { key: String(key || '') }),
+    windowsHostingUndo: (approval = '') => jsonPost('/api/windows-hosting/undo', { approval: String(approval || '') }),
+    windowsHostingAuthorizeKey: (key, approval = '') => jsonPost('/api/windows-hosting/authorize-key', { key: String(key || ''), approval: String(approval || '') }),
+    windowsHostingPreview: (payload = {}) => jsonPost('/api/windows-hosting/preview', payload),
+    windowsHostingPreviewState: (id) => fetchJson(`/api/windows-hosting/preview/${encodeURIComponent(String(id || ''))}`, { cache: 'no-store' }),
     windowsHostingCommands: (payload = {}) => jsonPost('/api/windows-hosting/commands', payload),
     githubOrigin: () => fetchJson('/api/settings/github-origin', { cache: 'no-store' }),
     githubOriginChange: (payload) => jsonPost('/api/settings/github-origin', payload, { headers: APP_SETTINGS_ORIGIN }),

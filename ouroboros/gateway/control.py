@@ -19,6 +19,7 @@ from ouroboros.gateway.ws import broadcast_ws_sync
 from ouroboros.gateway import update_progress
 from ouroboros.server_control import request_owner_restart, restart_consumer_is_live
 from ouroboros.utils import utc_now_iso
+from supervisor.git_ops_updates import fetching_update_check
 
 if TYPE_CHECKING:
     from ouroboros.update_letter import CheckedReplacement
@@ -43,6 +44,7 @@ def _runtime_branch_defaults(request: Request) -> tuple[str, str]:
 def _managed_update_payload(*, fetch: bool, include_tags: bool,
                             on_replacement: Callable[[CheckedReplacement], None] | None = None) -> dict[str, Any]:
     from ouroboros.contracts.schema_versions import read_schema_version
+    from supervisor import update_source as _update_source
     from supervisor.git_ops import compute_managed_update_status, git_capture
     from supervisor.update_merge import UPDATE_TX_SCHEMA_VERSION, active_update_tx
 
@@ -85,7 +87,10 @@ def _managed_update_payload(*, fetch: bool, include_tags: bool,
     latest_version = ""
     latest_sha = status.get("latest_sha") or ""
     if latest_sha:
-        rc, version_text, _ = git_capture(["git", "show", f"{latest_sha}:VERSION"])
+        # A target the background update probe discovered may exist only in the probe's own Git:
+        # this one read also sees it. Passive status must not fetch even without a probe store.
+        rc, version_text, _ = _update_source.read_serving_git(
+            ["git", "show", f"{latest_sha}:VERSION"], extra_objects=_update_source.probe_objects_dir(), no_fetch=not fetch)
         if rc == 0:
             latest_version = version_text.strip()
     official_tags = []
@@ -398,29 +403,28 @@ async def api_git_rollback(request: Request) -> JSONResponse:
 
 
 async def api_git_promote(request: Request) -> JSONResponse:
-    """Promote the current dev branch to the runtime's stable branch."""
+    """Promote the current dev branch to the runtime's stable branch off the event loop."""
     if managed := _body_refusal():
         return JSONResponse(managed, status_code=403)
-    try:
+    branch_dev, branch_stable = _runtime_branch_defaults(request)
+
+    def _promote() -> JSONResponse:
         lock_fh, lock_error = _acquire_repo_mutation_lock()
         if lock_error is not None:
             return lock_error
         try:
             from supervisor.git_ops import promote_branch_exact
 
-            branch_dev, branch_stable = _runtime_branch_defaults(request)
-            ok, result = promote_branch_exact(
-                branch_dev, branch_stable, push_remote=False
-            )
+            ok, result = promote_branch_exact(branch_dev, branch_stable, push_remote=False)
             if not ok:
                 return json_error(str(result.get("error") or "promotion failed"), 400)
-            return JSONResponse({
-                "status": "ok",
-                "sha": result["sha"],
-                "message": f"{branch_stable} updated to {result['sha'][:8]}",
-            })
+            return JSONResponse({"status": "ok", "sha": result["sha"],
+                                 "message": f"{branch_stable} updated to {result['sha'][:8]}"})
         finally:
             _release_repo_mutation_lock(lock_fh)
+
+    try:
+        return await asyncio.to_thread(_promote)
     except Exception as exc:
         return json_exception(exc)
 
@@ -437,7 +441,8 @@ async def api_update_status(_request: Request) -> JSONResponse:
 
 def _checked_payload(on_replacement: Callable[[CheckedReplacement], None] | None = None) -> dict[str, Any]:
     """One fetching check; a completed one changes availability for every client, never the retained attempt (#1818)."""
-    payload = _managed_update_payload(fetch=True, include_tags=True, on_replacement=on_replacement)
+    with fetching_update_check():
+        payload = _managed_update_payload(fetch=True, include_tags=True, on_replacement=on_replacement)
     if payload.get("check_ok") is True:
         update_progress.notify_changed()
     return payload
@@ -1541,11 +1546,10 @@ async def api_update_apply(request: Request) -> JSONResponse:
 
         plan = await asyncio.to_thread(plan_managed_update_merge, fetch=True)
         return JSONResponse({"status": "manual", "merge_plan": plan})
-    if strategy != "manual":
-        from supervisor.update_merge import active_update_tx
+    from supervisor.update_merge import active_update_tx
 
-        if active_update_tx():
-            return JSONResponse({"error": "a managed update is already in progress"}, status_code=409)
+    if active_update_tx():
+        return JSONResponse({"error": "a managed update is already in progress"}, status_code=409)
     if not expected_base_sha or not expected_target_sha:
         return json_error("fresh preflight base and target SHA are required", 400)
     if strategy == "replace":

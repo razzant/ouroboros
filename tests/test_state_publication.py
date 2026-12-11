@@ -660,9 +660,9 @@ def test_an_unprovable_source_is_never_reused(serving, monkeypatch):
 def test_health_answers_without_an_executor_hop_or_a_store_read(serving, monkeypatch):
     from ouroboros import maintenance_jobs, server_liveness
 
-    maintenance_jobs.record(serving.root, "evidence_packing", state="done", done=3, total=3)
+    maintenance_jobs.record(serving.root, "evidence_index", state="done", done=3, total=3)
     state_answer = _payload(_get(serving.app))
-    assert state_answer["boot"]["jobs"]["evidence_packing"] == {"state": "done", "done": 3, "total": 3}
+    assert state_answer["boot"]["jobs"]["evidence_index"] == {"state": "done", "done": 3, "total": 3}
 
     def forbidden(*_args, **_kwargs):
         raise AssertionError("the health path left the loop or read the store")

@@ -199,10 +199,10 @@ def user_files_path_block_reason(
     # confinement is lifted. The safe Deliverables container is an intended output
     # root wherever APP_ROOT put it (#1239) — only that subtree, and never past a
     # user-files jail, whose own Deliverables default lives inside it.
-    from ouroboros.tool_access_reads import read_allows_outside_home
+    from ouroboros.tool_access_reads import outside_home_allowed, read_allows_outside_home
     if outside_home and not (in_deliverables and not (os.environ.get("OUROBOROS_USER_FILES_ROOT") or "").strip()):
-        outside_home_allowed = read_allows_outside_home(ctx) if read_only else _tool_access().is_external_workspace(ctx)
-        if not outside_home_allowed:
+        allow_outside = read_allows_outside_home(ctx) if read_only else outside_home_allowed(ctx)
+        if not allow_outside:
             return f"path is outside user home {home}"
     if not in_deliverables:
         for protected in protected_roots:
@@ -270,6 +270,19 @@ class UserFilesPathBlockedError(ValueError):
     ``tool_failure``."""
 
 
+def user_files_container_base(target: pathlib.Path, home_base: pathlib.Path) -> pathlib.Path | None:
+    """Physical container base for a Deliverables user_files target outside home (None for other paths so
+    Presence ceilings and Safety Supervisor write fast-paths keep home as the physical base)."""
+    access = _tool_access()
+    try:
+        deliverables = access._deliverables_root()
+        if access.path_is_relative_to(target, deliverables) or access._path_is_relative_to_casefold(target, deliverables):
+            return deliverables
+    except (OSError, TypeError, ValueError, RuntimeError):
+        pass
+    return None
+
+
 def resolve_user_file_path(
     ctx: Any,
     path: str,
@@ -278,18 +291,11 @@ def resolve_user_file_path(
     allow_outside_home: bool = False,
     operation: str = "",
 ) -> pathlib.Path:
-    """Resolve a user_files path under the user's home and outside Ouroboros control-plane roots.
+    """Resolve a user_files path under the user's home, Deliverables, or an admitted outside-home host path.
 
-    Absolute paths OUTSIDE the user_files home (and the Deliverables container) are
-    rejected EARLY with an actionable error instead of resolving to a foreign root
-    and failing later with an opaque ``relative_to`` crash (v6.54.3 — the TB2.1
-    ``'/app' is not in the subpath of '/root'`` class). ``allow_outside_home=True``
-    (the ``query_code`` external-target caller) skips only this EARLY actionable
-    check; ``user_files_path_block_reason`` below remains the outside-home
-    AUTHORITY, and it permits outside-home only for external-workspace contexts —
-    the mode the documented query_code contract (benchmark ``/app``) runs in.
-    Neither flag expands authority: a non-external context could not reach
-    outside-home before this check existed either."""
+    Absolute paths outside home/Deliverables are rejected early unless ``read_allows_outside_home`` (reads)
+    or ``outside_home_allowed`` (external workspace or unjailed host-shell top-level principal) admits them,
+    and ``user_files_path_block_reason`` below enforces runtime-root and credential-mutation guards."""
 
     raw_text = str(path or ".").strip() or "."
     try:
@@ -315,7 +321,7 @@ def resolve_user_file_path(
 
         read_only = operation in _tool_access()._READ_OPS
         cyber = mode_has_unrestricted_agency(get_runtime_mode()) and (read_only or active_tool_profile(ctx) != "local_readonly_subagent")
-        from ouroboros.tool_access_reads import read_allows_outside_home
+        from ouroboros.tool_access_reads import outside_home_allowed, read_allows_outside_home
         if not allow_outside_home and not cyber:
             home_resolved = home.resolve(strict=False)
             # Case-insensitive-platform parity with the user_files_path_block_reason
@@ -333,10 +339,10 @@ def resolve_user_file_path(
                     ) or _tool_access()._path_is_relative_to_casefold(candidate, deliverables_resolved)
                 except (OSError, ValueError):
                     inside_deliverables = False
-            outside_home_allowed = True
+            allow_outside = True
             if not inside_home and not inside_deliverables:
-                outside_home_allowed = read_allows_outside_home(ctx) if read_only else _tool_access().is_external_workspace(ctx)
-            if not outside_home_allowed:
+                allow_outside = read_allows_outside_home(ctx) if read_only else outside_home_allowed(ctx)
+            if not allow_outside:
                 raise UserFilesPathBlockedError(
                     "user_files path blocked: absolute path "
                     f"{raw_text!r} is outside the user_files home ({home_resolved}). "

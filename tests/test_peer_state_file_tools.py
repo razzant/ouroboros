@@ -1,8 +1,8 @@
 """The model's own file tools and the runtime secret-target check name peer state as Files does.
 
-Peer link and Windows hosting state is what ``peer_link_store.is_secret_file`` names. Below Cyber Pro the file tools
-on ``runtime_data`` never read, list, search, write or append to it, under any spelling (a link into it, a hard link
-of the hosting state), while ordinary state stays listed, readable and writable; Cyber Pro keeps the exemption the
+Peer link and Windows hosting state (with its list of trusted passkeys) is what ``peer_link_store.is_secret_file``
+names. Below Cyber Pro the file tools on ``runtime_data`` never read, list, search, write or append to it, under any
+spelling (a link into it, a hard link of the hosting state or the passkey list, another case), while ordinary state stays listed, readable and writable; Cyber Pro keeps the exemption the
 skill owner-state and ``settings.json`` guards have. The runtime secret-target check names it in every mode. Files'
 own exclusion is ``tests/test_peer_state_files.py``.
 """
@@ -17,11 +17,14 @@ from tests.test_file_resource_consistency import environment as environment
 
 LINK = "0123456789abcdef"
 HELD = "fictional-peer-state"
-# The door key, a link's sending key, the links registry, the hosting state and a file of the elevated step's stage.
+# The door key, a link's sending key, the links registry, the hosting state, its trusted passkeys and a file of the
+# elevated step's stage.
 PEER_STATE = ("state/peer_tls/door.pem", f"state/peer_links/{LINK}/token.json", "state/peer_links.json",
-              "state/win_hosting.json", "state/win_hosting_stage/op-1/result.json")
-# Beside them directly in ``state``: a copy of the hosting state set aside as unreadable and a channel descriptor.
-SIBLINGS = ("state/win_hosting.json.unreadable-17", f"state/c-{LINK}.json")
+              "state/win_hosting.json", "state/win_hosting_passkeys.json", "state/win_hosting_stage/op-1/result.json")
+# Beside them directly in ``state``: a copy of the hosting state set aside as unreadable, a channel descriptor and the
+# passkey list's landing file and lock.
+SIBLINGS = ("state/win_hosting.json.unreadable-17", f"state/c-{LINK}.json",
+            "state/.win_hosting_passkeys.json.tmp.1.2.abcd1234", "state/win_hosting_passkeys.json.lock")
 
 
 def _hold(data) -> dict:
@@ -33,7 +36,8 @@ def _hold(data) -> dict:
 
 
 def _peer_rows(rows) -> list:
-    return [row for row in rows if row.startswith(("state/peer", "state/win_hosting", "state/c-"))]
+    return [row for row in rows if row.startswith(("state/peer", "state/win_hosting", "state/.win_hosting",
+                                                    "state/c-"))]
 
 
 @pytest.mark.parametrize("rel", PEER_STATE)
@@ -66,12 +70,14 @@ def test_listings_and_search_omit_peer_state_and_keep_ordinary_state(environment
 
 
 def test_every_spelling_of_peer_state_is_refused(environment):
-    """A hard link of the hosting state and a link into a peer state folder are judged as given and resolved."""
+    """A hard link of the hosting state or the passkey list, another case and a link into a peer state folder are
+    judged as given and resolved."""
     reg, _ctx, _home, _work, data = environment
     held = _hold(data)
     (data / "notes").mkdir()
     (data / "notes" / "hosting-copy.json").hardlink_to(data / "state" / "win_hosting.json")
-    spellings = ["notes/hosting-copy.json"]
+    (data / "notes" / "passkeys-copy.json").hardlink_to(data / "state" / "win_hosting_passkeys.json")
+    spellings = ["notes/hosting-copy.json", "notes/passkeys-copy.json", "state/Win_Hosting_Passkeys.JSON"]
     try:
         (data / "notes" / "to-tls").symlink_to(data / "state" / "peer_tls", target_is_directory=True)
         spellings.append("notes/to-tls/door.pem")
@@ -176,7 +182,8 @@ def test_editors_refuse_every_spelling_of_peer_state(environment):
     line = json.dumps({"held": HELD})
     (data / "notes").mkdir()
     (data / "notes" / "hosting-copy.json").hardlink_to(data / "state" / "win_hosting.json")
-    spellings = ["notes/hosting-copy.json"]
+    (data / "notes" / "passkeys-copy.json").hardlink_to(data / "state" / "win_hosting_passkeys.json")
+    spellings = ["notes/hosting-copy.json", "notes/passkeys-copy.json", "state/WIN_HOSTING_PASSKEYS.json"]
     try:
         (data / "notes" / "to-tls").symlink_to(data / "state" / "peer_tls", target_is_directory=True)
         spellings.append("notes/to-tls/door.pem")

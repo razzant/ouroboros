@@ -83,6 +83,7 @@ def windows_paths(system_root: str | None = None, program_data: str | None = Non
     return {"powershell": _join(system, "WindowsPowerShell", "v1.0", "powershell.exe"),
             "sshd": _join(system, "OpenSSH", "sshd.exe"),
             "sshd_config_default": _join(system, "OpenSSH", "sshd_config_default"),
+            "ssh_keygen": _join(system, "OpenSSH", "ssh-keygen.exe"),
             "icacls": _join(system, "icacls.exe"), "ssh_dir": ssh_dir,
             "sshd_config": _join(ssh_dir, "sshd_config"), "admin_keys": _join(ssh_dir, "administrators_authorized_keys")}
 
@@ -131,8 +132,35 @@ def validate_key(text: Any) -> dict:
 
 
 def line_sha256(line: str) -> str:
-    """The SHA-256 of one key line as the PowerShell writer hashes it (ASCII, ``?`` for anything else)."""
+    """The SHA-256 of one key line Ouroboros writes (ASCII), as ``key_line_shas`` and the PowerShell ``Get-ByteSha``
+    hash a stored line: its bytes without surrounding blanks and line end."""
     return hashlib.sha256(line.encode("ascii", "replace")).hexdigest()
+
+
+# A key file edit keeps every line it does not add or remove as its exact bytes. Bytes UTF-8 text never holds (NUL,
+# 0xFE, 0xFF; UTF-16 text has them) could not be kept line by line, so such a file is refused, never rewritten.
+UNPRESERVABLE = ("the key file holds bytes UTF-8 text never does (it may be UTF-16), and sshd reads UTF-8 only: save it "
+                 "as UTF-8, then run this again")
+_NOT_UTF8 = re.compile(rb"[\x00\xfe\xff]")
+_BLANK = b" \t\r\n"
+
+
+def key_file_lines(data: bytes | None) -> list[bytes]:
+    """Every line of an authorized_keys file as its own bytes, line end included (the PowerShell
+    ``Split-KeyBytes``). ``ValueError`` (``UNPRESERVABLE``, or over the read limit) when no edit could keep them."""
+    if not data:
+        return []
+    if len(data) > _READ_LIMIT:
+        raise ValueError("the key file is over 1 MiB, so it stays as it is")
+    if _NOT_UTF8.search(data):
+        raise ValueError(UNPRESERVABLE)
+    parts = data.split(b"\n")
+    return [part + b"\n" for part in parts[:-1]] + ([parts[-1]] if parts[-1] else [])
+
+
+def key_line_shas(data: bytes | None) -> list[str]:
+    """The SHA-256 of each non-blank line of ``data`` (``ValueError`` as ``key_file_lines``)."""
+    return [hashlib.sha256(core).hexdigest() for core in (line.strip(_BLANK) for line in key_file_lines(data)) if core]
 
 
 def decode_key_lines(data: bytes | None) -> list[str]:
@@ -184,22 +212,50 @@ def _key_id(line: str) -> str:
 
 
 def normalise_keys(data: bytes | None, *, add: str = "", remove_sha: Any = ()) -> dict:
-    """The rewritten file: lines whose SHA-256 is in ``remove_sha`` dropped, ``add`` appended unless an active entry
-    with the same type and blob is present, ASCII with CRLF and a final newline. ``data`` is ``None`` when nothing
-    changes."""
-    keep, removed, added = [], 0, ""
-    for line in decode_key_lines(data):
-        if remove_sha and line_sha256(line) in remove_sha:
-            removed += 1
-        else:
-            keep.append(line)
-    if add and not any(_key_id(line) == _key_id(add) != "" for line in keep):
-        keep.append(add)
+    """The edited file (the PowerShell ``Update-KeysFile``): for each SHA-256 in ``remove_sha`` one line with that
+    SHA dropped (``_owned_lines``: a record owns one line per SHA, so another line with the same text stays), and
+    ``add`` appended with CRLF unless an active entry with the same type and blob is present; every other line keeps
+    its bytes and line end, and a last line without one gets a CRLF before ``add``. ``data`` is ``None`` when nothing
+    changes; ``empty`` when no non-blank line is left. ``ValueError`` when the file cannot be kept (``key_file_lines``),
+    the edited file would be over the read limit (it could not be read back, so not undone) or ``add`` is not one line
+    of printable ASCII."""
+    if add and not re.fullmatch(r"[ -~]+", add):
+        raise ValueError("a key line Ouroboros adds is printable ASCII")
+    lines = key_file_lines(data)
+    drop = _owned_lines(lines, remove_sha)
+    ident, keep, added, found = _key_id(add) if add else "", [], "", False
+    for index, line in enumerate(lines):
+        if index in drop:
+            continue
+        core = line.strip(_BLANK)
+        found = found or bool(ident and core and _key_id(core.decode("utf-8", "replace").lstrip("\ufeff")) == ident)
+        keep.append(line)
+    if add and not found:
+        if keep and not keep[-1].endswith(b"\n"):
+            keep.append(b"\r\n")
+        keep.append(add.encode("ascii") + b"\r\n")
         added = line_sha256(add)
-    changed = bool(added or removed)
-    out = "".join(f"{line}\r\n" for line in keep).encode("ascii", "replace") if changed else None
-    return {"changed": changed, "data": out, "added_sha": added, "removed": removed,
-            "created": bool(added) and data is None}
+    changed = bool(added or drop)
+    if changed and sum(map(len, keep)) > _READ_LIMIT:  # a file this reader would refuse could not be undone later
+        raise ValueError("the key file would grow over 1 MiB, so it stays as it is")
+    return {"changed": changed, "data": b"".join(keep) if changed else None, "added_sha": added, "removed": len(drop),
+            "created": bool(added) and data is None, "empty": not any(line.strip(_BLANK) for line in keep)}
+
+
+def _owned_lines(lines: list[bytes], shas: Any) -> set[int]:
+    """The indexes of the lines a record of ``shas`` owns: for each SHA-256 one line whose stripped bytes have it, the
+    last one written exactly as Ouroboros writes a line (those bytes and CRLF) or else the last one. Ouroboros adds a
+    line only while no entry with its key is there, so a record owns at most one line per SHA; a copy made since is
+    someone else's and stays (the PowerShell ``Get-OwnedLines``)."""
+    cores = [line.strip(_BLANK) for line in lines]
+    digests = [hashlib.sha256(core).hexdigest() if core else "" for core in cores]
+    owned: set[int] = set()
+    for sha in dict.fromkeys(shas or ()):
+        found = [index for index, digest in enumerate(digests) if digest and digest == sha]
+        exact = [index for index in found if lines[index] == cores[index] + b"\r\n"]
+        if found:
+            owned.add((exact or found)[-1])
+    return owned
 
 
 def fingerprint(text: str) -> str:
@@ -254,7 +310,10 @@ def parse_sshd_access(text: str) -> dict:
     ``Match Group administrators`` and groups beyond the stock pair make the result ``unknown_needs_admin``.
     ``admin_keys_file`` is ``administrators`` when the stock Match block names the stock file and no other Match
     block names one; ``user_keys_file`` is ``own`` when the top-level AuthorizedKeysFile includes
-    ``.ssh/authorized_keys`` (the default does); otherwise ``custom``, and ``unknown`` with an ``Include``."""
+    ``.ssh/authorized_keys`` (the default does); otherwise ``custom``, and ``unknown`` with an ``Include``. The
+    ``*_keys_value`` name the configured file only where it applies to that account whatever its Match criteria; when
+    another Match block sets AuthorizedKeysFile, which file sshd reads depends on that block, so they are ``""`` and
+    ``keys_by_match`` is true (the effective file is what ``sshd -T`` reports for the account)."""
     result = {"state": "known", "code": "parsed", "allow_groups": [], "allow_users": [],
               "password_authentication": None, "kbd_interactive_authentication": None,
               "challenge_response_authentication": None, "password_code": ""}
@@ -299,8 +358,9 @@ def parse_sshd_access(text: str) -> dict:
     stock = [value.replace("\\", "/").lower() for value in keys["stock"] or []] == [_ADMIN_KEYS_VALUE]
     result.update(admin_keys_file="unknown" if included else "administrators" if stock and not keys["other"] else "custom",
                   user_keys_file="unknown" if included else "own" if own and not keys["other"] else "custom",
-                  admin_keys_value=_keys_value(keys["other"] or keys["stock"] or top),
-                  user_keys_value=_keys_value(keys["other"] or top))
+                  keys_by_match=bool(keys["other"]),
+                  admin_keys_value="" if keys["other"] else _keys_value(keys["stock"] or top),
+                  user_keys_value="" if keys["other"] else _keys_value(top))
     return result
 
 
@@ -759,11 +819,13 @@ def readiness(facts: dict, state: dict) -> dict:
             "account": {"sid": account.get("sid", ""), "name": _login_name(account, computer),
                         "is_admin_target": admin, "uac_admin": filtered,
                         "elevation_type": int(account.get("elevation_type") or 0), "key_file": key_file,
-                        "key_file_value": (access or {}).get("admin_keys_value" if admin else "user_keys_value", "")},
+                        "key_file_value": (access or {}).get("admin_keys_value" if admin else "user_keys_value", ""),
+                        "key_file_by_match": bool((access or {}).get("keys_by_match"))},
             # What the elevated step checks again before it changes anything (``None``: the file was not read).
             "server": {"ownership": ownership, "own_install": own_install,
                        "service_exists": bool(service.get("exists")) if "error" not in service else None,
-                       "config_sha256": "" if config.get("absent") else config.get("sha256")}}
+                       "config_sha256": "" if config.get("absent") else config.get("sha256"),
+                       "admin_keys_exists": facts.get("admin_keys")}}
 
 
 def pending_items(view: dict) -> list[dict]:
@@ -796,30 +858,43 @@ def _read_private(path: pathlib.Path) -> bytes:
         return handle.read(1 << 20)
 
 
+_STEP_NAME = re.compile(r"[A-Za-z0-9_-]{1,64}")
+
+
 def load_state(root: Any) -> dict:
-    """``{"version", "hosting", "receipt", "installed_by_ouroboros", "readable"}``; an absent file is hosting off
-    with no receipt. ``installed_by_ouroboros`` says this Ouroboros installed the OpenSSH Server once; Undo keeps it."""
-    empty = {"version": 1, "hosting": False, "receipt": None, "installed_by_ouroboros": False, "readable": True}
+    """``{"version", "hosting", "receipt", "installed_by_ouroboros", "recorded_steps", "readable"}``; an absent file
+    is hosting off with no receipt. ``installed_by_ouroboros`` says this Ouroboros installed the OpenSSH Server once;
+    Undo keeps it. ``recorded_steps`` names the stage folders whose elevated result is already in the receipt and that
+    may still be on disk, so a folder that could not be removed never applies its result twice. A present file that
+    could not be read is ``readable: False`` with ``read_failed``; one whose bytes are no state document, without."""
+    empty = {"version": 1, "hosting": False, "receipt": None, "installed_by_ouroboros": False, "recorded_steps": [],
+             "readable": True}
     try:
         document = json.loads(_read_private(_state_path(root)))
     except OSError as exc:
         if isinstance(exc, FileNotFoundError) or exc.errno in (errno.ENOENT, errno.ENOTDIR):
             return empty
-        return {**empty, "readable": False, "error": str(exc) or "unreadable"}
+        return {**empty, "readable": False, "read_failed": True, "error": str(exc) or "unreadable"}
     except ValueError as exc:
         return {**empty, "readable": False, "error": f"not JSON: {exc}"}
     if not (isinstance(document, dict) and document.get("version") == 1 and isinstance(document.get("hosting"), bool)
             and (document.get("receipt") is None or isinstance(document.get("receipt"), dict))
-            and isinstance(document.get("installed_by_ouroboros", False), bool)):
+            and isinstance(document.get("installed_by_ouroboros", False), bool)
+            and isinstance(steps := document.get("recorded_steps", []), list) and len(steps) <= 256
+            and all(isinstance(step, str) and _STEP_NAME.fullmatch(step) for step in steps)):
         return {**empty, "readable": False, "error": "not a hosting state document"}
     return {"version": 1, "hosting": document["hosting"], "receipt": document.get("receipt"),
-            "installed_by_ouroboros": document.get("installed_by_ouroboros", False), "readable": True}
+            "installed_by_ouroboros": document.get("installed_by_ouroboros", False), "recorded_steps": list(steps),
+            "readable": True}
 
 
-def save_state(root: Any, *, hosting: bool, receipt: dict | None, installed_by_ouroboros: bool = False) -> None:
-    document = {"version": 1, "hosting": bool(hosting), "receipt": receipt}
+def save_state(root: Any, *, hosting: bool, receipt: dict | None, installed_by_ouroboros: bool = False,
+               recorded_steps: list[str] | None = None) -> None:
+    document: dict[str, Any] = {"version": 1, "hosting": bool(hosting), "receipt": receipt}
     if installed_by_ouroboros:  # absent means False, so a file written before this field reads the same
         document["installed_by_ouroboros"] = True
+    if recorded_steps:  # absent means none, likewise
+        document["recorded_steps"] = list(recorded_steps)
     write_owner_only_bytes(_state_path(root), (json.dumps(document, sort_keys=True) + "\n").encode("utf-8"))
 
 
@@ -849,24 +924,30 @@ def hosting_enabled(root: Any) -> bool:
     return bool(state["hosting"]) and state["readable"]
 
 
-def update_state(root: Any, change: Callable[[dict], dict | None]) -> None:
-    """Read, change and write the state file under one lock; an unreadable file is kept aside first.
-    ``change`` returns the fields it changes (``hosting``, ``receipt``, ``installed_by_ouroboros``), or ``None`` to
-    write nothing; the others keep their stored values."""
+def update_state(root: Any, change: Callable[[dict], dict | None], *, refuse_unreadable: bool = False) -> None:
+    """Read, change and write the state file under one lock. A file whose bytes are no state document is kept aside
+    first; one that could not be read at all (``read_failed``: its access, owner or a passing Windows lock), or any
+    unreadable one with ``refuse_unreadable`` (a record of changes), is left as it is and ``OSError`` raised, so a
+    fresh record never stands over changes an unreadable one names. ``change`` returns the fields it changes
+    (``hosting``, ``receipt``, ``installed_by_ouroboros``, ``recorded_steps``), or ``None`` to write nothing; the
+    others keep their stored values."""
     with _STATE_LOCK:
         state = load_state(root)
+        if not state["readable"] and (refuse_unreadable or state.get("read_failed")):
+            _note_unreadable(root, state.get("error", ""))
+            raise OSError(f"the hosting state file could not be read: {state.get('error', '')}")
         if not state["readable"]:
             _note_unreadable(root, state.get("error", ""))
             path = _state_path(root)
             os.replace(path, path.with_name(f"{STATE_NAME}.unreadable-{time.time_ns()}"))
             state = {"version": 1, "hosting": False, "receipt": None, "installed_by_ouroboros": False,
-                     "readable": True}
+                     "recorded_steps": [], "readable": True}
         changed = change(state)
         if changed is not None:
-            fields = {name: state[name] for name in ("hosting", "receipt", "installed_by_ouroboros")}
+            fields = {name: state[name] for name in ("hosting", "receipt", "installed_by_ouroboros", "recorded_steps")}
             save_state(root, **{**fields, **changed})
 
 
 def set_hosting(root: Any, on: bool) -> None:
-    """Persist the owner's switch; the receipt stays as it is."""
+    """Persist the owner's switch; the receipt stays as it is. ``OSError``: the file could not be read or written."""
     update_state(root, lambda state: {"hosting": bool(on)})

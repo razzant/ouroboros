@@ -1038,6 +1038,10 @@ def _compact_context(ctx, keep_last_n: object = _UNSET, *, inspect: bool = False
         return _REQUESTED + _MAX_ASKED.format(" with it, only if it applies")
     if isinstance(queued, dict) and queued.get("max_return") is not None:
         return _REQUESTED + " This replaces the queued fold without its Max ask."
+    if (keep_unit_ids is None and not named and not forms and not restore_unit_refs
+            and schema_names is None and not review_notes and not review_transfers and working_note):
+        return (f"{_REQUESTED} Note-only call: no selector (keep_last_n, fold_last_n, or keep_unit_ids) was given, "
+                "so no older tool units will be folded. Pass keep_last_n=N (e.g. keep_last_n=4) to fold older units.")
     return _REQUESTED
 
 
@@ -1049,17 +1053,17 @@ def get_tools() -> List[ToolEntry]:
                 "name": "compact_context",
                 "description": (
                     (
-                        'Fold context under your working_note; no helper summarizes for you. Inspect needs no note; native '
-                        'restoration takes an empty one. Core, assignment, owner words, typed owner-directed dialogue and '
-                        'newer tail stay whole. Older call/result pairs are atomic. Exact bytes are checkpointed with CAS '
-                        'provenance before replacement so raw evidence remains retrievable. Notes stay unless '
-                        'replace_note_ids names them; restored sources and emergency records follow keep selection. A '
-                        'rewrite loses signed reasoning from the earliest change. Through folds on Main stand first-request '
-                        "host rows and each clean fold's call, result, receipt, facts and clock, unless a handed-over "
-                        'account or roster note arrived; a typed mark-change arrival ends what stands where it lands; later '
-                        'clean folds can still stand. Replacing a note releases its rows. Native review keeps no fold rows '
-                        'of its own and ignores schema_names, review_notes and review_transfers; it reports window evidence, '
-                        'serialized chars and previous input, never free tokens.'
+                        'Fold older units via compact_context(working_note=..., keep_last_n=N) (or keep_unit_ids; omit selectors -> '
+                        'no fold; inspect=true lists units); no helper summarizes for you. Inspect needs no note; native restore '
+                        'allows empty. Core, assignment, owner words, owner-directed dialogue and kept tail stay whole. Older '
+                        'call/result pairs are atomic; exact bytes checkpoint before replacement so raw evidence remains retrievable. '
+                        'Notes stay unless replace_note_ids names them; restored sources and emergency records follow selection. A '
+                        'rewrite loses signed reasoning from the earliest change. Through Main folds stand first-request host '
+                        "rows and each clean fold's call, result, receipt, facts and clock unless a handed-over account or roster "
+                        'note arrived; a typed mark-change ends standing where it lands; later clean folds still stand. '
+                        'Replaced notes release their rows. Native review keeps no fold rows, ignores '
+                        'schema_names/review_notes/review_transfers, reports window evidence, serialized chars and prior '
+                        'input, never free tokens.'
                     )
                 ),
                 "parameters": {
@@ -1069,7 +1073,7 @@ def get_tools() -> List[ToolEntry]:
                         "inspect": {"type": "boolean", "description": "Pin view_revision; counts/tokens by kind, one page of unit IDs/eligibility, restore_checkpoint, schema names; no mutation."},
                         "offset": {"type": "integer", "minimum": 0, "description": "Inspection page's zero-based start; next_offset has more."},
                         "expected_view_revision": {"type": "string", "description": "Exact inspected revision; omitted binds this call's send."},
-                        "working_note": {"type": "string", "description": "For a future reader without sources: keep situation/purpose, who decided what and its status within those sources, scope, changes, corrections, open work; label inference and gaps, invent no detail. Later grants/cancellations supersede only their scope, not unaffected branches; proposals are not approvals; superseded restrictions do not survive scoped approval."},
+                        "working_note": {"type": "string", "description": "Comes back into your window, signed as your note; no card or chat shows it as your words. For a future reader without sources: keep situation/purpose, who decided what and its status within those sources, scope, changes, corrections, open work; label inference and gaps, invent no detail. Later grants/cancellations supersede only their scope, not unaffected branches; proposals are not approvals; superseded restrictions do not survive scoped approval."},
                         "keep_unit_ids": {"type": "array", "items": {"type": "string"}, "description": "Exact raw units override keep_last_n; nonempty is literal; empty folds eligible exposed units outside standing rows; no selector keeps all."},
                         "replace_note_ids": {"type": "array", "items": {"type": "string"}, "description": "Capsule IDs this working_note replaces; the new note keeps their source addresses, the receipt names their first lines; an ID in keep_unit_ids is refused."},
                         "restore_unit_refs": {"type": "array", "items": {"type": "object", "properties": {

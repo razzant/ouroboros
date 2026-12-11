@@ -196,6 +196,42 @@ def _bound_write_targets(tool_name, binding):
             for item in items if isinstance(item, ResolvedResourceBinding)]
 
 
+OWN_REPOSITORY = "ouroboros_repository"  # the bundle's ``work`` key that prompts/SAFETY.md rule 4 reads
+
+
+def own_repository(ctx) -> dict:
+    """The ``work`` fact naming the folders that are Ouroboros's own repository for this work, or nothing where the
+    context holds none: the system repo (the bound candidate while one is bound) and the checkout the server runs
+    from, as ``tool_access_user_files.runtime_owned_roots`` owns them, and an acting child's admitted copy of the
+    body, on the dispatch's own condition for its protected-path gate (``tools.registry_core``: an acting
+    ``self_worktree`` child and ``workspace_copies.is_system_copy``). A project folder is none of them, a clone of
+    Ouroboros opened as a project included. Each folder stands as the host spells it and as it resolves, so a path
+    typed either way is found under one. A displayed fact: no path is opened or created, and no digest reads it."""
+    from ouroboros.contracts.task_constraint import normalize_task_constraint
+    from ouroboros.tool_capabilities import ACTING_SUBAGENT_MODE
+    from ouroboros.tools.tool_resolution import _coerce_real_path
+    from ouroboros.workspace_copies import is_system_copy
+
+    def folder(value):  # an unset or empty value, and a test double's, is no folder
+        return _coerce_real_path(value or None)
+
+    def spellings(place):
+        try:
+            return str(place), str(place.resolve(strict=False))
+        except (OSError, RuntimeError):  # a folder that cannot be resolved is still named as the host spells it
+            return (str(place),)
+
+    places = [folder(getattr(ctx, "system_repo_dir", None)) or folder(getattr(ctx, "repo_dir", None)),
+              folder(getattr(ctx, "serving_repo_dir", None))]
+    if places[0] is None:
+        return {}
+    child = normalize_task_constraint(getattr(ctx, "task_constraint", None))
+    acting = child is not None and child.mode == ACTING_SUBAGENT_MODE and child.surface == "self_worktree"
+    if acting and is_system_copy(ctx):
+        places.append(folder(child.write_root or getattr(ctx, "workspace_root", None)))
+    return {OWN_REPOSITORY: list(dict.fromkeys(s for place in places if place is not None for s in spellings(place)))}
+
+
 def call_subject(tool_name, arguments, binding, document=None):
     """Bind arguments to the checked editor targets, cost-cap decision or held browser document, as applicable.
 

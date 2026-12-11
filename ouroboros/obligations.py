@@ -9,7 +9,7 @@ sets, ``unknowns``, witnesses) are rows of the ``obligations`` table. ``members`
 reads both halves in one transaction; no set is a file any more (the importer
 reads the old set files once, the exporter writes them back for an older body).
 Each set is owed to, and retired by, its own owner; no reader derives a global
-settlement from them (the evidence packer packs a task once its row is terminal).
+settlement from them.
 
 A periodic duty passes over its members through ``DutyRest``: a member it cannot
 progress now gets a typed outcome in the ``duty_rest`` record set, and the next pass
@@ -70,8 +70,7 @@ def terminal_written(txn, task_id, status):
 def review_collection_pending(row: dict) -> bool:
     """The ``tasks.review_collection_pending`` column's predicate, kept with the store schema: the
     task holds an open review operation pointer (a malformed one counts). Its agent-session reader may
-    hold a retained handle's absolute path, so the packer keeps the task's loose files
-    (``evidence_packs.row_packable``), and the maintenance pass removes the pointer once its controller
+    hold a retained handle's absolute path, and the maintenance pass removes the pointer once its controller
     is proven dead (``review_operation.retire_dead_review_pointers``). What the retired task acceptance
     left (closed pointers, panels, ``acceptance-late:`` receipts) is history, never open work."""
     operations = row.get("review_operations", {})

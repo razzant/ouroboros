@@ -88,9 +88,9 @@ def lost_reply(session_wave, monkeypatch):
     monkeypatch.setattr(claudexor_daemon, "ensure_owned_gateway", ensure)
     real_left_seats = review_pause._left_seats
 
-    def after_release(record):  # the incident's order: the cold read follows the worker's release
+    def after_release(record, **kw):  # the incident's order: the cold read follows the worker's release
         until(lambda: not review_custody._ACTIVE)
-        return real_left_seats(record)
+        return real_left_seats(record, **kw)
     monkeypatch.setattr(review_pause, "_left_seats", after_release)
     return session_wave, engine
 
@@ -150,17 +150,25 @@ def test_a_lost_start_reply_stays_owed_until_its_living_author_binds_the_accepte
 
 
 def test_an_ended_author_settles_the_same_unbound_start_as_unknown_under_that_true_cause(lost_reply):
+    from ouroboros.review_state import _attempt_has_active_review_custody
+
     a, engine = lost_reply
     reference = _leave(a)
-    # The author's task ends after the seat's start was sent and before its notifier reads it: nobody collects it.
-    engine.on_lost_reply = lambda: write_task_result(a.data, TASK, "completed", chat_id=7, result="Finished.")
+    tokens = []
+
+    def the_author_ends():  # after the seat's start was sent and before its notifier reads it: nobody collects it
+        tokens.append(_session_row(a).get("pending_invocation_id"))  # the seat's start, taken before its author ends
+        write_task_result(a.data, TASK, "completed", chat_id=7, result="Finished.")
+    engine.on_lost_reply = the_author_ends
     a.reviewer.release()
     a.release.set()
     until(lambda: _seat(a, reference)[0]["state"] == "settled")
     record, seat = _seat(a, reference)
-    assert seat["operation_state"] == "custody_lost" and seat["reported_cause"] == AUTHOR_ENDED
+    assert seat["operation_state"] == "custody_lost" and seat["reported_cause"].endswith(AUTHOR_ENDED)
     assert {row["seat_id"]: row["status"] for row in record["rows"]}["first"] == "responded"
-    assert [key for key, _body in engine.posts] == [_session_row(a)["pending_invocation_id"]], "nothing re-sent"
+    until(lambda: not _attempt_has_active_review_custody(load_state(a.data).attempts[-1]))  # the after-end close
+    assert tokens[0] and [key for key, _body in engine.posts] == tokens, "nothing re-sent against that start"
+    assert not _session_row(a).get("pending_invocation_id"), "the seat released its pending custody"
 
 
 def _producer(a):
@@ -212,7 +220,7 @@ def test_an_author_ending_after_its_custody_notice_settles_the_unbound_start_onc
     token = _noticed_and_ended(a, reference)
     worker = _operation_elsewhere(a) if rejoin else None
     try:
-        write_task_result(a.data, TASK, "completed", chat_id=7, result="Finished without collecting.")
+        write_task_result(a.data, TASK, "completed", chat_id=1, result="Finished without collecting.")  # a proven room (Main)
         if worker is not None:
             assert review_operation.task_has_live_review_operation(a.data, TASK)
             assert replay_owed_late_reviews(a.data) == WAITING
@@ -224,8 +232,8 @@ def test_an_author_ending_after_its_custody_notice_settles_the_unbound_start_onc
             worker.wait()
     assert replay_owed_late_reviews(a.data) == SETTLED
     record, seat = _seat(a, reference)
-    assert record["state"] == "settled" and (seat["operation_state"], seat["reported_cause"]) == (
-        "custody_lost", AUTHOR_ENDED)
+    assert record["state"] == "settled" and seat["operation_state"] == "custody_lost"
+    assert seat["reported_cause"].endswith(AUTHOR_ENDED)
     assert {row["seat_id"]: row["status"] for row in record["rows"]}["first"] == "responded"
     assert [key for key, _body in engine.posts] == [token], "the one accepted start, never re-posted"
     assert custody.invocation_record(a.data, token)["state"] == "pending", "nothing bound it"
@@ -250,7 +258,7 @@ def test_a_bound_run_still_running_keeps_the_ended_authors_record_owed_until_its
     monkeypatch.setattr(claudexor_daemon, "read_owned_gateway",
                         lambda **_kw: readers.append(FakeGateway()) or readers[-1])
     FakeGateway.nonterminal = True
-    write_task_result(a.data, TASK, "completed", chat_id=7, result="Finished without collecting.")
+    write_task_result(a.data, TASK, "completed", chat_id=1, result="Finished without collecting.")  # a proven room (Main)
     assert replay_owed_late_reviews(a.data) == WAITING
     record, seat = _seat(a, reference)
     assert record["state"] == "pending" and not seat.get("reported_cause"), seat
@@ -436,7 +444,7 @@ def test_a_lost_seat_names_the_author_ended_cause_only_after_its_author_ended(tm
         assert not rows["b"].get("reported_cause")
         return
     assert settled["state"] == "settled" and rows["b"]["operation_state"] == "custody_lost"
-    assert rows["b"]["reported_cause"] == (AUTHOR_ENDED if final else UNBOUND)
+    assert rows["b"]["reported_cause"] == (f"{UNBOUND}; {AUTHOR_ENDED}" if final else UNBOUND)  # its own cause kept
 
 
 @pytest.mark.parametrize("row_names", ["nothing", "its_start", "a_start_without_its_body"])

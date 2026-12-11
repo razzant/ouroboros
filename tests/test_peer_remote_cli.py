@@ -68,7 +68,7 @@ def _b64(label: str) -> str:
 
 _ANSWERS = [
     ("sh, bash, zsh, dash, fish", _POSIX, 0, "posix"),
-    ("after a login banner", "Welcome to train31\n\n" + _POSIX, 0, "posix"),
+    ("after a login banner", "Welcome to lab-peer\n\n" + _POSIX, 0, "posix"),
     ("OS exported on a POSIX host", "OURO_SHELL %COMSPEC% Linux\n", 0, "posix"),
     ("pwsh on Linux", "OURO_SHELL\n%COMSPEC%\n/opt/microsoft/powershell/7\n", 0, "posix"),
     ("csh without the variables", "", 1, "posix"),

@@ -486,9 +486,11 @@ def ensure_windows_owner_only_dir(path: Any, *,
                                   owner_check: Callable[[pathlib.Path], bool] | None = None) -> pathlib.Path:
     """Create ``path`` and its ``state`` parent if needed; both must be real directories owned by this account.
 
-    Only ``path`` gets the owner-only DACL: the shared ``state`` parent is verified, never rewritten.
+    Only ``path`` gets the owner-only DACL: the shared ``state`` parent is verified, never rewritten. A missing
+    data root above ``state`` is created first (ordinary folders, inherited ACL), as on POSIX.
     """
     target = pathlib.Path(path)
+    target.parent.parent.mkdir(parents=True, exist_ok=True)
     for directory, verify in ((target.parent, verify_windows_owned_path), (target, verify_windows_owner_only_path)):
         try:
             directory.mkdir(exist_ok=True)

@@ -480,7 +480,7 @@ def test_a_v2_forward_keeps_its_exact_arguments() -> None:
                                                 listener=listener, target=target) == [
             "ssh", *common, flag, f"{listener}:{target}", "box"]
     windows = peer_ssh_argv.build_windows_tunnel_argv(
-        "ssh.exe", alias="train31", local_port=50111, remote_door_sock="/run/o/door.sock",
+        "ssh.exe", alias="lab-peer", local_port=50111, remote_door_sock="/run/o/door.sock",
         remote_return_sock="/run/o/r-0123456789abcdef-0000000000a1.sock", local_door_port=50222, client_version=(9, 5))
     assert [arg for arg in windows if arg != "-o"] == [
         "ssh.exe", "-N", "-T", "-v", "ForkAfterAuthentication=no", "SessionType=none", "RemoteCommand=none",
@@ -488,7 +488,7 @@ def test_a_v2_forward_keeps_its_exact_arguments() -> None:
         "ClearAllForwardings=no", "ForwardAgent=no", "ForwardX11=no", "Tunnel=no", "PermitLocalCommand=no",
         "BatchMode=yes", "StrictHostKeyChecking=yes", "ExitOnForwardFailure=no", "ConnectTimeout=10",
         "ServerAliveInterval=15", "ServerAliveCountMax=3", "-L", "127.0.0.1:50111:/run/o/door.sock", "-R",
-        "/run/o/r-0123456789abcdef-0000000000a1.sock:127.0.0.1:50222", "train31"]
+        "/run/o/r-0123456789abcdef-0000000000a1.sock:127.0.0.1:50222", "lab-peer"]
 
 
 def test_a_v3_windows_tunnel_names_only_the_literal_loopback_address() -> None:
@@ -636,6 +636,48 @@ def test_gateway_ports_exposed_on_first_return_stops_only_that_holder_and_refuse
         manager._propose_first_return(LINK, entry, "win-pc", opened)
     assert (refused.value.code, refused.value.status) == ("gateway_ports_exposed", 409)
     assert "win-pc" in str(refused.value) and "GatewayPorts no" in str(refused.value)
-    assert "40123" in refused.value.raw_detail
+    assert "40123" in refused.value.raw_detail and "so SSH was stopped" in str(refused.value)
     assert pairing_holder.stopped and LINK not in manager._holders
     assert not other_holder.stopped and manager._holders.get(other_id) is other
+
+
+def test_an_exposed_return_port_whose_ssh_has_not_ended_says_it_was_asked_to_stop(tmp_path, monkeypatch) -> None:
+    """RR2: when the refused holder's SSH process does not confirm its end within the wait, the refusal says SSH was
+    asked to stop (never that it stopped), and the holder keeps its reservation until that process has ended."""
+    import threading
+
+    manager = peer_ssh_manager._PeerSshManager(tmp_path)
+    monkeypatch.setattr(manager, "sync_link", lambda _link_id: None)
+
+    class _SlowHolder:
+        def __init__(self) -> None:
+            self.requested, self.ended = False, threading.Event()
+
+        def request_stop(self) -> None:
+            self.requested = True
+
+        def stop(self, timeout_sec: float = 3.0) -> None:
+            return None  # the wait ran out before the process ended
+
+        def is_stopped(self) -> bool:
+            return self.ended.is_set()
+
+        def wait_for_stop(self) -> None:
+            self.ended.wait(10)
+
+    holder = _SlowHolder()
+    entry = peer_ssh_manager._ManagedHolder(LINK, "win-pc", _opener().HostDoor("c" * 64, 41000), holder, pairing=True)
+    manager._holders[LINK] = entry
+    opened = _opener().OpenedChannel(session="00000000000a", return_port=40123, door_cert_sha256="d" * 64)
+
+    def exposed(*_a, **_k):
+        raise PeerLinkError("gateway_ports_exposed", "port 40123 is not proven to listen on loopback only", 409)
+
+    monkeypatch.setattr(_opener(), "propose_return", exposed)
+    with pytest.raises(PeerLinkError) as refused:
+        manager._propose_first_return(LINK, entry, "win-pc", opened)
+    text = str(refused.value)
+    assert refused.value.code == "gateway_ports_exposed" and "asked to stop" in text and "SSH was stopped" not in text
+    assert holder.requested and manager._holders.get(LINK) is entry
+    holder.ended.set()
+    assert wait_until(lambda: LINK not in manager._holders, "the holder kept its reservation after it ended")

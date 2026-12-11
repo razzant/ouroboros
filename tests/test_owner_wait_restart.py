@@ -26,6 +26,7 @@ from ouroboros.task_results import load_task_result, write_task_result
 from ouroboros.utils import atomic_write_json
 from supervisor import queue, workers
 from tests._store_shared import result_signature, unreadable_result
+from tests._source_store_helpers import delete_source
 
 
 class InertProcess:
@@ -374,7 +375,7 @@ def test_old_snapshot_never_revives_unproven_or_spent_wait(restart_case, monkeyp
     elif refusal == "bad_source":
         from ouroboros import task_source_store as tss
         rel = str(case.wait["source_ref"]["path"])
-        tss.delete_source(case.root, case.task_id, rel)
+        delete_source(case.root, case.task_id, rel)
         tss.put_source(case.root, case.task_id, rel, b"broken source", category="context_checkpoints", source_id="bad")
     restored = restore_stale_snapshot(case)
     if refusal == "spent_wait":
@@ -580,7 +581,7 @@ def test_project_wait_unreadable_authority_stays_same_id_then_recovers(restart_c
         from ouroboros import task_source_store as tss
         rel = str(case.wait["source_ref"]["path"])
         original = tss.get_source_bytes(case.root, case.task_id, rel)
-        tss.delete_source(case.root, case.task_id, rel)
+        delete_source(case.root, case.task_id, rel)
         tss.put_source(case.root, case.task_id, rel, b"{torn", category="context_checkpoints", source_id="torn")
     sent = worker(SimpleNamespace(root=case.root), monkeypatch)
     workers.assign_tasks()
@@ -593,7 +594,7 @@ def test_project_wait_unreadable_authority_stays_same_id_then_recovers(restart_c
     elif fault == "transaction":
         path.write_bytes(original)
     else:
-        tss.delete_source(case.root, case.task_id, rel)
+        delete_source(case.root, case.task_id, rel)
         tss.put_source(case.root, case.task_id, rel, original, category="context_checkpoints", source_id="restored")
     assert result_signature(case.root, case.task_id) == signature  # the hold wrote nothing over the authority
     workers.assign_tasks()
@@ -682,7 +683,7 @@ def test_project_wait_deadline_keeps_custody_while_its_authority_is_unreadable(r
     if unknown == "transaction":
         transaction.write_bytes(b"{torn")
     elif unknown == "source":
-        tss.delete_source(case.root, case.task_id, rel)
+        delete_source(case.root, case.task_id, rel)
         tss.put_source(case.root, case.task_id, rel, b"{torn", category="context_checkpoints", source_id="torn")
     sent = worker(SimpleNamespace(root=case.root), monkeypatch)
     for _ in range(2):
@@ -695,7 +696,7 @@ def test_project_wait_deadline_keeps_custody_while_its_authority_is_unreadable(r
     elif unknown == "transaction":
         transaction.write_bytes(saved["transaction"])
     else:
-        tss.delete_source(case.root, case.task_id, rel)
+        delete_source(case.root, case.task_id, rel)
         tss.put_source(case.root, case.task_id, rel, saved["source"], category="context_checkpoints", source_id="restored")
     assert load_task_result(case.root, case.task_id)["status"] == "running"
     workers.assign_tasks()

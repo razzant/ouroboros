@@ -13,7 +13,7 @@ import hashlib
 import json
 import pathlib
 
-from ouroboros.tools import core, core_artifacts, core_file_tools
+from ouroboros.tools import core, core_artifacts, core_file_tools, core_task_mail
 from ouroboros.tools.registry import ToolContext
 
 
@@ -55,7 +55,7 @@ _MOVED_NAMES = frozenset({
 
 
 def test_core_leaves_are_non_catalog_owners_without_core_backedges():
-    for module in (core_file_tools, core_artifacts):
+    for module in (core_file_tools, core_artifacts, core_task_mail):
         source_path = pathlib.Path(module.__file__)
         tree = ast.parse(source_path.read_text(encoding="utf-8"))
         assert not any(
@@ -193,8 +193,10 @@ def test_core_catalog_schema_bytes_and_handler_owners_are_stable():
     # Rolled for #4538 (lanes are shared folders only): escalate's wait_for_answer description says a waiting work
     # keeps its folder's lane, no longer its project's; nothing else changed (bc2d3c0e... before).
     # Rolled for #5201 (static-prefix prose trim across built-in core schemas; d5662d98... before).
+    # Rolled for repeat-only deduplication in core file tools (read_file.root stays SSOT for sibling root descriptions;
+    # top-level repeats of root/max_lines/start_line/skill_payload removed; 0 structure drift; 6193b54b... before).
     assert hashlib.sha256(schema_bytes).hexdigest() == (
-        "6193b54b891229fe36a7d4da2f3ad6bd432d3c4913003b68ab376a3d207ad5e3"
+        "22e795045dd90d45d120285384dfb34faeb786ddca430b5fce3a36ff05028cef"
     )
     assert {
         entry.name: (entry.handler.__module__, entry.handler.__name__)
@@ -211,7 +213,7 @@ def test_core_catalog_schema_bytes_and_handler_owners_are_stable():
         "show_card": ("ouroboros.tools.cards", "_show_card"),
         "search_code": ("ouroboros.tools.core", "_code_search"),
         "escalate": ("ouroboros.tools.core_artifacts", "_escalate"),
-        "forward_to_worker": ("ouroboros.tools.core", "_forward_to_worker"),
+        "forward_to_worker": ("ouroboros.tools.core_task_mail", "_forward_to_worker"),
     }
     artifact_names = {
         name for name in _MOVED_NAMES

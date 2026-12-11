@@ -1,9 +1,9 @@
-"""Windows hosting: the pasted-key validator and the normalising authorized_keys writer.
+"""Windows hosting: the pasted-key validator and the authorized_keys writer.
 
-The writer runs in Python for the account's own key file and in PowerShell for the administrators' file; both read
-UTF-8 (with or without BOM) and UTF-16 (with or without BOM), drop blank lines, compare keys by (type, blob), append
-a missing key, and write ASCII with CRLF line ends and a final newline. The PowerShell half of the comparison runs
-on Windows only.
+The writer runs in Python for the account's own key file and in PowerShell for the administrators' file; both add one
+ASCII line with CRLF unless a key with the same type and blob is present, remove exactly the listed lines, keep every
+other line as its exact bytes and line end, and refuse a file with bytes UTF-8 text never holds (UTF-16). The
+PowerShell half of the comparison runs on Windows only.
 """
 
 from __future__ import annotations
@@ -87,48 +87,59 @@ def _crlf(*lines: str) -> bytes:
     return "".join(f"{line}\r\n" for line in lines).encode("ascii")
 
 
-def test_normalising_writer_handles_utf8_bom_utf16_bomless_utf16_crlf_lf():
-    first, second = CLIENT_KEYS[0], CLIENT_KEYS[1]
-    text_lf = f"{first}\n\n{second}\n"
-    variants = {
-        "utf8_lf": text_lf.encode("ascii"),
-        "utf8_crlf": text_lf.replace("\n", "\r\n").encode("ascii"),
-        "utf8_bom": b"\xef\xbb\xbf" + text_lf.encode("ascii"),
-        "utf16le_bom": b"\xff\xfe" + text_lf.encode("utf-16-le"),
-        "utf16be_bom": b"\xfe\xff" + text_lf.encode("utf-16-be"),
-        "utf16le_bomless": text_lf.encode("utf-16-le"),
-        "no_final_newline": text_lf.rstrip("\n").encode("ascii"),
-    }
-    for name, data in variants.items():
-        assert win_hosting.decode_key_lines(data) == [first, second], name
-        written = win_hosting.normalise_keys(data, add=CLIENT_KEYS[2])
-        assert written["changed"] and written["data"] == _crlf(first, second, CLIENT_KEYS[2]), name
-        assert written["added_sha"] == hashlib.sha256(CLIENT_KEYS[2].encode("ascii")).hexdigest()
-        assert written["data"][:1] != b"\x00" and written["data"].endswith(b"\r\n")
-    assert win_hosting.decode_key_lines(None) == [] and win_hosting.decode_key_lines(b"") == []
-    created = win_hosting.normalise_keys(None, add=first)
-    assert created["data"] == _crlf(first) and created["created"] is True
+_OTHERS = ('no-pty,command="echo \\"hi\\"" ' + CLIENT_KEYS[0] + " ноутбук Антона\n\n  \t\r\n# коммент\r\n"
+           + CLIENT_KEYS[1] + "  ").encode("utf-8")
 
 
-def test_normalising_writer_dedupes_by_type_and_blob_and_ends_with_newline():
+def test_writer_keeps_every_other_line_byte_for_byte():
+    """RR2 fix 3: options, a non-ASCII comment, blank lines, mixed line ends, a UTF-8 BOM and a last line without a
+    line end all stay exactly as they were; the added key follows on its own CRLF line."""
+    new = CLIENT_KEYS[2]
+    for data in (_OTHERS, b"\xef\xbb\xbf" + _OTHERS, _OTHERS + b"\n", b"\n\n"):
+        written = win_hosting.normalise_keys(data, add=new)
+        tail = b"" if data.endswith(b"\n") else b"\r\n"
+        assert written["changed"] and written["data"] == data + tail + new.encode("ascii") + b"\r\n", data
+        assert written["added_sha"] == hashlib.sha256(new.encode("ascii")).hexdigest() and not written["created"]
+        back = win_hosting.normalise_keys(written["data"], remove_sha={written["added_sha"]})
+        assert back["data"] == data + tail and back["removed"] == 1
+    created = win_hosting.normalise_keys(None, add=new)
+    assert created["data"] == _crlf(new) and created["created"] is True
+    assert win_hosting.key_file_lines(b"a\r\nb\nc") == [b"a\r\n", b"b\n", b"c"]
+
+
+@pytest.mark.parametrize("data", [b"\xff\xfe" + _crlf(ED25519).decode().encode("utf-16-le"),
+                                  b"\xfe\xff" + _crlf(ED25519).decode().encode("utf-16-be"),
+                                  _crlf(ED25519).decode().encode("utf-16-le"),
+                                  b"\xff\xfe" + "ключ".encode("utf-16-le"), b"x" * ((1 << 20) + 1)],
+                         ids=["utf16le-bom", "utf16be-bom", "utf16le-bomless", "utf16-no-nul", "over-limit"])
+def test_writer_refuses_a_file_it_could_not_keep(data):
+    """RR2 fix 3: a file whose lines cannot be kept as bytes is refused, never re-encoded; the add and the remove
+    alike."""
+    with pytest.raises(ValueError):
+        win_hosting.normalise_keys(data, add=CLIENT_KEYS[2])
+    with pytest.raises(ValueError):
+        win_hosting.normalise_keys(data, remove_sha={win_hosting.line_sha256(ED25519)})
+    with pytest.raises(ValueError):
+        win_hosting.normalise_keys(None, add="ssh-ed25519 AAAA ключ")
+
+
+def test_writer_dedupes_by_type_and_blob_and_removes_only_the_listed_lines():
     kind, blob = CLIENT_KEYS[0].split()[:2]
     existing = f"{kind} {blob} old-label\n".encode("ascii")
     same_key = win_hosting.normalise_keys(existing, add=f"{kind} {blob} new-label")
     assert same_key["changed"] is False and same_key["data"] is None and same_key["added_sha"] == ""
-    # A key already present is not rewritten, whatever its encoding: a foreign file stays byte-identical.
-    utf16 = b"\xff\xfe" + f"{kind} {blob}\r\n".encode("utf-16-le")
-    assert win_hosting.normalise_keys(utf16, add=f"{kind} {blob}")["data"] is None
     removal = win_hosting.normalise_keys(_crlf(CLIENT_KEYS[0], CLIENT_KEYS[1]),
                                          remove_sha={win_hosting.line_sha256(CLIENT_KEYS[1])})
     assert removal["changed"] and removal["data"] == _crlf(CLIENT_KEYS[0]) and removal["removed"] == 1
     emptied = win_hosting.normalise_keys(_crlf(CLIENT_KEYS[1]), remove_sha={win_hosting.line_sha256(CLIENT_KEYS[1])})
-    assert emptied["data"] == b"" and emptied["changed"]
+    assert emptied["data"] == b"" and emptied["changed"] and emptied["empty"]
     # Case matters for the type, as in sshd: an upper-case type is another line.
     upper = win_hosting.normalise_keys(f"SSH-ED25519 {blob}\n".encode("ascii"), add=f"{kind} {blob}")
-    assert upper["data"] == _crlf(f"SSH-ED25519 {blob}", f"{kind} {blob}")
+    assert upper["data"] == f"SSH-ED25519 {blob}\n".encode("ascii") + _crlf(f"{kind} {blob}")
 
 
 _WRITER_CASES = {
+    "others": _OTHERS,
     "utf8_bom_lf": b"\xef\xbb\xbf" + f"{CLIENT_KEYS[0]}\n\n".encode("ascii"),
     "utf16le_bom": b"\xff\xfe" + f"{CLIENT_KEYS[0]}\r\n".encode("utf-16-le"),
     "utf16le_bomless": f"{CLIENT_KEYS[0]}\r\n{CLIENT_KEYS[1]}".encode("utf-16-le"),
@@ -137,35 +148,81 @@ _WRITER_CASES = {
 }
 
 
-def _ps_writer(path: pathlib.Path, add: str) -> None:
+def _ps_writer(path: pathlib.Path, add: str) -> int:
     exe = win_hosting.windows_paths()["powershell"]
     script = (win_hosting_script.KEYS_PS + "\n"
               + f"$r = Update-KeysFile {win_hosting_script.ps_quote(str(path))} {win_hosting_script.ps_quote(add)} @()\n")
-    subprocess.run([exe, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand",
-                    win_hosting_script.ps_encoded(script)], check=True, capture_output=True, timeout=60,
-                   stdin=subprocess.DEVNULL)
+    return subprocess.run([exe, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand",
+                           win_hosting_script.ps_encoded(script)], capture_output=True, timeout=60,
+                          stdin=subprocess.DEVNULL).returncode
+
+
+def _python_writer(data: bytes | None, add: str) -> bytes | None:
+    """What the Python writer leaves on disk; the file as it was when it refuses."""
+    try:
+        written = win_hosting.normalise_keys(data, add=add)
+    except ValueError:
+        return data
+    return written["data"] if written["changed"] else data
 
 
 @pytest.mark.skipif(os.name != "nt", reason="the PowerShell writer runs on Windows only; the Python half runs everywhere")
 def test_python_and_ps_writer_agree_on_fixtures(tmp_path):
     for name, data in _WRITER_CASES.items():
-        add = CLIENT_KEYS[2]
-        expected = win_hosting.normalise_keys(data, add=add)
-        target = tmp_path / f"{name}.keys"
+        target = tmp_path / name / "authorized_keys"
+        target.parent.mkdir()
         if data is not None:
             target.write_bytes(data)
-        _ps_writer(target, add)
+        code = _ps_writer(target, CLIENT_KEYS[2])
         on_disk = target.read_bytes() if target.exists() else None
-        assert on_disk == (expected["data"] if expected["changed"] else data), name
+        assert on_disk == _python_writer(data, CLIENT_KEYS[2]), name
+        assert (code != 0) == name.startswith("utf16"), (name, code)
+        assert not (target.parent / ".ouroboros-keys.lock").exists(), name  # the lock goes with its holder
+
+
+@pytest.mark.skipif(os.name != "nt", reason="the PowerShell lock runs on Windows only")
+def test_one_key_file_writer_at_a_time_across_python_and_powershell(tmp_path):
+    """RR2 fix 3: while another writer holds the lock file beside a key file open, ``Lock-KeysFile`` waits and then
+    refuses; once it is free the lock is taken, and the lock file goes when its holder closes it."""
+    lock = tmp_path / ".ouroboros-keys.lock"
+    take = (win_hosting_script.KEYS_PS + f"\n$l = Lock-KeysFile {win_hosting_script.ps_quote(str(tmp_path / 'authorized_keys'))} 1"
+            "\n$l.Dispose()\n[Console]::Out.Write('taken')\n")
+    argv = [win_hosting.windows_paths()["powershell"], "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+            "-EncodedCommand", win_hosting_script.ps_encoded(take)]
+    with open(lock, "a+b"):  # as the Python writer's lock holds it: shared for reading and writing, never deleting
+        busy = subprocess.run(argv, capture_output=True, timeout=60, stdin=subprocess.DEVNULL)
+    assert busy.returncode != 0 and b"another Ouroboros" in busy.stderr
+    free = subprocess.run(argv, capture_output=True, timeout=60, stdin=subprocess.DEVNULL)
+    assert free.returncode == 0 and free.stdout == b"taken" and not lock.exists()
+
+
+def test_the_python_lock_waits_while_another_writer_holds_its_file(tmp_path, monkeypatch):
+    """RR2 fix 3: an open of the lock file refused while PowerShell holds it unshared is waited out like a held lock,
+    within the same 30 seconds."""
+    from ouroboros import win_hosting_setup as hosting_setup
+
+    real, refused = os.open, []
+
+    def open_(path, *args, **kwargs):
+        if str(path).endswith(".ouroboros-keys.lock") and len(refused) < 2:
+            refused.append(path)
+            raise PermissionError(13, "sharing violation")
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(hosting_setup.os, "open", open_)
+    with hosting_setup._keys_file_lock({"sid": "S-1-5-21-11-22-33-1104", "profile": str(tmp_path)}):
+        held = True
+    assert held and len(refused) == 2
 
 
 def test_python_writer_cases_are_stable():
     # The cases the PowerShell comparison uses, fixed here on every platform.
-    outcomes = {name: win_hosting.normalise_keys(data, add=CLIENT_KEYS[2]) for name, data in _WRITER_CASES.items()}
-    assert outcomes["duplicate"]["data"] is None
-    assert outcomes["absent"]["data"] == _crlf(CLIENT_KEYS[2])
-    assert outcomes["utf16le_bomless"]["data"] == _crlf(CLIENT_KEYS[0], CLIENT_KEYS[1], CLIENT_KEYS[2])
-    assert json.dumps({name: bool(result["changed"]) for name, result in outcomes.items()}, sort_keys=True)
+    outcomes = {name: _python_writer(data, CLIENT_KEYS[2]) for name, data in _WRITER_CASES.items()}
+    assert outcomes["duplicate"] == _WRITER_CASES["duplicate"]
+    assert outcomes["absent"] == _crlf(CLIENT_KEYS[2])
+    assert outcomes["utf16le_bomless"] == _WRITER_CASES["utf16le_bomless"]  # refused, as it was
+    assert outcomes["others"] == _OTHERS + b"\r\n" + _crlf(CLIENT_KEYS[2])
+    assert json.dumps({name: value is None for name, value in outcomes.items()}, sort_keys=True)
 
 
 def test_host_key_fingerprints_read_from_pub_files(tmp_path):
@@ -262,7 +319,7 @@ def test_a_key_file_over_the_read_limit_is_refused_not_rewritten(tmp_path):
     with pytest.raises(win_hosting.HostingError) as refused:
         hosting_setup._write_user_key(account, ED25519)
     assert refused.value.code == "keys_unreadable" and "1 MiB" in refused.value.message
-    assert hosting_setup._remove_user_keys(account, [win_hosting.line_sha256(CLIENT_KEYS[1])]) is False
+    assert "1 MiB" in hosting_setup._remove_user_keys(account, [win_hosting.line_sha256(CLIENT_KEYS[1])])
     assert (folder / "authorized_keys").read_bytes() == big
 
 

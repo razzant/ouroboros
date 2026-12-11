@@ -278,15 +278,16 @@ def test_a_released_mark_stays_released_across_replay_restart_and_index_loss(tmp
 
 
 def test_the_marks_source_reader_survives_retention_packing_its_bytes(tmp_path):
-    from ouroboros import evidence_packer
     from ouroboros.artifacts import task_artifact_dir_path
+    from tests import _legacy_packs as legacy
 
     shared.world(tmp_path)
     seed_result(tmp_path, "main1", {"status": "completed", "chat_id": 1})
     record = _record(tmp_path, "main1", 1, "PACKED-CRITIQUE")
     assert publish_late_review(tmp_path, record).status == "saved"
     loose = task_artifact_dir_path(tmp_path, "main1") / record["source_ref"]["path"]
-    report = evidence_packer.run_pass(tmp_path)
+    report = legacy.pack_settled(tmp_path)
+    assert report["packed"] == 1, report
     assert not loose.exists(), report  # retention moved the exact bytes into the task's evidence pack
     shown = re.search(r"memory_read\(source_ref=(\{.*?\})\)", room_text(tmp_path)).group(1)
     source = _memory_read(_ctx(tmp_path, "root0001"), source_ref=json.loads(shown))
@@ -297,14 +298,14 @@ def test_a_foreign_focus_reads_the_marks_source_by_the_named_reader_never_the_au
     """The producer's ``read_file(root='artifact_store')`` recipe resolves in the author's drive only (the
     26.10 consciousness wake tried it and the digest as a CAS blob); the full mark names the reader every
     focus has, for marks already stored with that recipe too, and the packed bytes read through it."""
-    from ouroboros import evidence_packer
+    from tests import _legacy_packs as legacy
 
     shared.world(tmp_path)
     seed_result(tmp_path, "main1", {"status": "completed", "chat_id": 1})
     record = _record(tmp_path, "main1", 1, "FOREIGN-CRITIQUE")
     assert '"tool": "read_file"' in json.dumps(record["source_ref"])  # the author-relative recipe stays stored
     mark_id = publish_late_review(tmp_path, record).mark_id
-    evidence_packer.run_pass(tmp_path)  # no loose file is left at the author-relative path either
+    legacy.pack_settled(tmp_path)  # no loose file is left at the author-relative path either
     node = _memory_read(_ctx(tmp_path, "wake1", meta=WAKE), node_id=mark_id)
     assert '"tool": "read_file"' not in node, "the author's recipe never reaches another focus"
     shown = json.loads(re.search(r"\nsource: memory_read\(source_ref=(\{.*?\})\)", node).group(1))
@@ -831,6 +832,113 @@ def test_a_failed_publication_stays_owed_and_one_replay_after_restart_places_it_
         txn.put_row(OWED_SET, failed.mark_id, {"record": record})
     assert replay_owed_late_reviews(tmp_path)["settled"] == 1 and _owed_rows(tmp_path) == {}
     assert _late_marks(tmp_path) == [], "a replay never resurrects a released mark"
+
+
+# --- K04 late: who can no longer collect a held wave, and publications no mark holds yet -------------------------
+
+def _held_world(tmp_path, monkeypatch, task_id, *, pid=2_000_000_001, tool="commit_reviewed", state="dead"):
+    """A paid commit wave with no panel record, held by its reserving process, of ``task_id``; that process reads
+    ``state`` and every seat answered."""
+    from ouroboros import review_operation, review_pause
+    from ouroboros.review_state import update_state
+    from tests.test_unwaited_review_settlement import _commit_world, _saved, _seat
+
+    world = _commit_world(tmp_path, monkeypatch)
+
+    def own(current):
+        row = current.attempts[-1]
+        row.task_id, row.tool_name, row.review_record_id = task_id, tool, ""
+        row.review_owner_pid, row.review_owner_session_id = pid, "earlier-server" if pid else ""
+    update_state(world.data, own)
+    monkeypatch.setattr(review_operation, "controller_state", lambda identity, **_kw: state)
+    monkeypatch.setattr(review_pause, "_left_seats", lambda _record, **_: (_saved(world), [_seat("s1"), _seat("s2")], ""))
+    world.held = lambda: _saved(world).late_result_pending or _saved(world).status == "reviewing"
+    return world
+
+
+@pytest.mark.parametrize("owner", ["alive", "unknown", "no_pid", "dead"])
+def test_a_pseudo_owners_wave_is_judged_by_its_owner_process_alone_and_its_unplaced_mark_stays_owed(
+        tmp_path, monkeypatch, owner):
+    """The Skills API buys under a literal task id whose row reads ``failed``: that row proves nothing. Only its owner
+    process gone frees the wave; its room is not proven, so the publication stays owed as a frozen row (never placed
+    in another room, not rewritten by a later pass) while the attempt closes as infrastructure."""
+    from ouroboros.late_review_marks import replay_owed_late_reviews
+    from ouroboros.task_results import write_task_result
+    from tests.test_unwaited_review_settlement import _saved
+
+    world = _held_world(tmp_path, monkeypatch, "api_skill_review", tool="review_skill",
+                        pid=0 if owner == "no_pid" else 2_000_000_001, state="alive" if owner == "no_pid" else owner)
+    write_task_result(world.data, "api_skill_review", "failed")
+    report = replay_owed_late_reviews(world.data)
+    if owner != "dead":
+        assert report["waiting"] == report["settled"] == 0 and world.held() and _owed_rows(world.data) == {}
+        return
+    assert report == {"settled": 0, "waiting": 1, "retired": 0, "failed": 0} and not world.held()
+    assert _saved(world).phase == "infra" and "its publication stays owed" in _saved(world).block_details
+    assert "in room" not in _saved(world).block_details, "a mark is said to be in a room only once it was placed"
+    [(mark_id, row)] = _owed_rows(world.data).items()
+    assert row["status"] == "not_activated" and "the process that bought it ended" in row["record"]["lines"][0]
+    assert "finishes requested setup" not in row["record"]["lines"][0], "the job that would have died with its process"
+    assert _late_marks(world.data) == [] and mark_id in _saved(world).block_details
+    with monkeypatch.context() as writes:
+        writes.setattr("ouroboros.late_review_marks._owed", lambda *_a, **_k: pytest.fail("an unchanged row was rewritten"))
+        assert replay_owed_late_reviews(world.data)["waiting"] == 1
+    assert list(_owed_rows(world.data)) == [mark_id]
+
+
+@pytest.mark.parametrize("owner", ["unknown", "dead"])
+def test_a_wave_with_no_task_row_waits_until_the_process_that_bought_it_is_gone(tmp_path, monkeypatch, owner):
+    from ouroboros.late_review_marks import replay_owed_late_reviews
+
+    world = _held_world(tmp_path, monkeypatch, "no-task-row", state=owner)
+    replay_owed_late_reviews(world.data)
+    assert world.held() is (owner == "unknown")
+    rows = _owed_rows(world.data)
+    assert (rows == {}) is (owner == "unknown")
+    if owner == "dead":
+        [row] = rows.values()
+        assert "the process that bought it ended and no task holds it" in row["record"]["lines"][0]
+        assert "none can be formed from these answers now; a new review is a new purchase" in row["record"]["lines"][0]
+
+
+def test_a_publication_waiting_for_memory_is_placed_once_memory_is_activated(tmp_path, monkeypatch, caplog):
+    """Kept owed as its frozen row, warned once when that row is written and not on the passes that find it unchanged,
+    then placed once memory is activated."""
+    import logging
+
+    from ouroboros.late_review_marks import replay_owed_late_reviews
+
+    shared.world(tmp_path)
+    seed_result(tmp_path, "main1", {"status": "completed", "chat_id": 1})
+    record = _record(tmp_path, "main1", 1, "WAITING-FOR-MEMORY")
+
+    def warned():
+        return sum("kept no mark in view" in entry.getMessage() for entry in caplog.records)
+    with monkeypatch.context() as inactive, caplog.at_level(logging.WARNING, logger="ouroboros.late_review_marks"):
+        inactive.setattr(ChronicleStore, "ensure_activated", lambda self: {"kind": "import_failed", "reason": "x"})
+        first = publish_late_review(tmp_path, record)
+        assert first.status == "memory_not_activated" and warned() == 1
+        assert _owed_rows(tmp_path)[first.mark_id]["status"] == "memory_not_activated"
+        assert replay_owed_late_reviews(tmp_path)["waiting"] == 1 and list(_owed_rows(tmp_path)) == [first.mark_id]
+        assert replay_owed_late_reviews(tmp_path)["waiting"] == 1 and warned() == 1
+    assert replay_owed_late_reviews(tmp_path)["settled"] == 1 and _owed_rows(tmp_path) == {}
+    assert [mark["id"] for mark in _late_marks(tmp_path)] == [first.mark_id]
+
+
+def test_a_mark_id_held_by_another_kind_of_mark_deletes_no_owed_row(tmp_path, monkeypatch):
+    from ouroboros import late_review_marks as late
+
+    shared.world(tmp_path)
+    seed_result(tmp_path, "main1", {"status": "completed", "chat_id": 1})
+    record = _record(tmp_path, "main1", 1, "COLLIDING")
+    mark_id = late_review_mark_id(record["surface"], "main1", record["publication_id"])
+    assert late.owe_after_end(tmp_path, mark_id, {"left_review": {"task_id": "main1", "surface": "change"}})
+    foreign = {"id": mark_id, "kind": "mark", "room_id": "1", "author": {"kind": "mind"}}
+    monkeypatch.setattr(ChronicleStore, "get", lambda self, wanted: foreign if wanted == mark_id else None)
+    assert late.replay_settled_late_review(tmp_path, mark_id).status == "conflict"
+    monkeypatch.setattr(late, "_publish", lambda root, wanted, facts: late.LateReviewMark("conflict", wanted, "1"))
+    assert publish_late_review(tmp_path, record).status == "conflict"
+    assert list(_owed_rows(tmp_path)) == [mark_id], "the colliding wave keeps its only durable address"
 
 
 # --- real publisher: a plan council reply that settles after its task ended (the planning organ) ---------

@@ -46,12 +46,44 @@ def prepare_process_scope(root: pathlib.Path) -> None:
         log.warning("Local remote-engine cleanup after Panic is not confirmed", exc_info=True)
 
 
+def warm_skill_source_caches(root: pathlib.Path) -> Optional[threading.Thread]:
+    """Refresh absent or stale hub/git source snapshots off the boot path so Turn-0 catalogs stay warm."""
+    if os.environ.get("OUROBOROS_PYTEST_ACTIVE") == "1":
+        return None
+    from ouroboros.installation_stop import installation_panic
+
+    try:
+        if installation_panic(root, strict=True):
+            return None
+    except Exception:
+        return None
+
+    def _warm() -> None:
+        try:
+            from ouroboros.skill_source_catalog import _stale, read_snapshot, refresh_source
+            from ouroboros.skill_source_git import read_meta, refresh_in_background
+            from ouroboros.skill_sources import load_sources
+
+            for row in load_sources():
+                if row.get("kind") not in {"hub", "git"}:
+                    continue
+                if read_snapshot(root, row) is None or _stale(read_meta(root, row)):
+                    refresh_in_background(root, row, refresh_source)
+        except Exception:
+            log.debug("Background skill source cache warm failed", exc_info=True)
+
+    thread = threading.Thread(target=_warm, daemon=True, name="skill-sources-warm")
+    thread.start()
+    return thread
+
+
 def seed_skills(root: pathlib.Path, settings: dict, *, provider_ready: bool) -> None:
     """The skills part of startup: the built-in source's work on this data root, then the starter
     installer for a new install that skips onboarding (``skill_starter.skills_startup``)."""
     from ouroboros.skill_starter import skills_startup
 
     skills_startup(root, settings, provider_ready=provider_ready)
+    warm_skill_source_caches(root)
 
 
 def reconcile_projects(root: pathlib.Path) -> None:
@@ -175,13 +207,13 @@ def requeue_waiting_extensions(root: pathlib.Path) -> None:
 
 
 def start_background_services(settings: dict, *, local_model: bool, boot_managed_update: Callable[[], Any],
-                              warm_daemon: bool) -> None:
+                              warm_daemon: bool, update_check: Optional[tuple] = None) -> None:
     """P2: finalize a pending managed merge update (post-boot smoke / boot-loop rollback) and run a
     one-shot boot-time update check (check-on-restart) so the main-screen Update badge reflects
-    availability; both fail-soft. Local autostart goes FIRST: a local-only install's boot check
-    may write its update letter through the local model, and the git fetch ahead of that call is
-    the head start the model server gets (no readiness wait — a letter that still finds the model
-    loading fails typed and is rewritten by the next check). The owned daemon is warmed, and an
+    availability, then — where the lifespan passes ``update_check`` (``(stop, *restart_events)``) — keep
+    checking every six hours on one thread of the serving lifespan (``update_check_cadence``); the
+    boot check and timer discover builds without requesting a description or running a model.
+    Local autostart goes first. The owned daemon is warmed, and an
     OpenRouter install's model catalogue observed unless a process recorded a current one with prices, for
     provisioned homes only (``warm_daemon``): background work off the startup path, so a request
     reads the catalogue and never waits for it. The warm-up starts at once unless this boot inherited a
@@ -200,6 +232,10 @@ def start_background_services(settings: dict, *, local_model: bool, boot_managed
     pending = pending_transition() if warm_daemon else ""
     threading.Thread(target=_finish_boot_update, args=(boot_managed_update, pending == "update"), daemon=True,
                      name="boot-managed-update").start()
+    if update_check is not None:  # one thread per serving lifespan, with or without a provider (owner 8.12)
+        stop, *restart_events = update_check
+        restarting = lambda: stop.is_set() or any(e.is_set() for e in restart_events)  # noqa: E731
+        threading.Thread(target=update_check_cadence, args=(stop, restarting), daemon=True, name="update-check").start()
     if warm_daemon:
         from ouroboros.claudexor_daemon import warm_owned_daemon
 
@@ -252,6 +288,73 @@ def _finish_boot_update(boot_managed_update: Callable[[], Any], warm_after: bool
     except Exception:
         log.warning("The boot's update finalization raised; the engine warm-up is left to the first caller",
                     exc_info=True)
+
+
+UPDATE_CHECK_SEC = 6 * 3600  # the host's own update check; the boot's check stands for the first
+
+
+def update_check_cadence(stop: threading.Event, restarting: Callable[[], bool], *, interval: float = UPDATE_CHECK_SEC,
+                         check: Callable[[Callable[[], bool]], Any] = None) -> None:
+    """The background update check's loop, on its own thread of the serving lifespan: the first check comes one
+    cadence after the thread starts (the boot's own check stands for the first), each later one a cadence after
+    the previous returned. A failed check is quiet (DEBUG) and ends no cadence. ``stop`` ends the loop at once and
+    is never held on a network call: a check in flight runs to its own bounded timeouts and holds nothing the
+    teardown waits for, so Stop and Panic stay immediate."""
+    check = check or background_update_check
+    while not stop.wait(interval):
+        try:
+            check(restarting)
+        except Exception:
+            log.debug("background update check failed", exc_info=True)
+
+
+def _owner_update_busy(restarting: Callable[[], bool], repo: pathlib.Path) -> bool:
+    """True whenever an owner update, rollback, store switch, or pending restart owns this generation."""
+    from ouroboros.deployment_policy import body_replacement_refusal
+    from ouroboros.gateway import update_progress
+    from supervisor import git_ops, update_merge
+    from supervisor.git_ops_updates import colab_checkout_kind, colab_update_pending
+
+    if (restarting() or body_replacement_refusal()
+            or (colab_checkout_kind(repo) and colab_update_pending(repo))
+            or str(os.environ.get("OUROBOROS_DISABLE_MANAGED_UPDATES", "") or "").strip() == "1"
+            or bool(update_merge._UPDATE_LOCK_HELD)):
+        return True
+    tx = update_merge.active_update_tx()
+    if tx:
+        return True
+    progress = update_progress.snapshot(tx)
+    if progress.get("current_generation") is True and (
+        bool(progress.get("active"))
+        or bool(progress.get("restart_required"))
+        or str(progress.get("result") or "") in ("restart_requested", "restart_required")
+    ):
+        return True
+    return os.path.lexists(git_ops.current_drive_root() / store_switch.INTENT_REL)
+
+
+def background_update_check(restarting: Callable[[], bool], *, repo: Optional[pathlib.Path] = None) -> str:
+    """The host's periodic 6 h update probe fetches the selected feed into its own bare Git under the
+    installation's data. It writes no serving Git data or ``update_letter.json`` and uses no GitHub HTTP,
+    remote tag-list request, or model. It yields immediately while an owner update, rollback, store switch, or
+    current-generation pending restart is active, managed updates are disabled, or the deployment owns the
+    program (``"owner"``), and while a manual/boot check is mid-flight (``"press"``). A skipped, aborted,
+    failed or unpublished probe publishes nothing; each probe whose record the state store commits
+    publishes one ``update_progress_changed``, so a connected page reads the fresh ``checked_at`` even
+    when the feed's tip did not change. An empty answer is one completed probe, found or not."""
+    from ouroboros.gateway import update_progress
+    from supervisor import git_ops
+    from supervisor.git_ops_updates import probe_managed_update_status
+
+    repo_path = pathlib.Path(repo or git_ops.current_repo_dir())
+    _status, aborted, published = probe_managed_update_status(
+        owner_busy=lambda: _owner_update_busy(restarting, repo_path),
+    )
+    if aborted:
+        return aborted
+    if published:
+        update_progress.notify_changed()
+    return ""
 
 
 async def serve_host_service(root: pathlib.Path, boot: Any) -> None:
@@ -509,6 +612,19 @@ def publish_boot_update_status(update_status: dict, broadcast_ws_sync: Callable[
         log.debug("boot update letter refresh failed", exc_info=True)
     broadcast_ws_sync({"type": "update_status_ready", "available": bool(update_status.get("available")),
                        "check_ok": update_status.get("check_ok")})
+
+
+def run_boot_update_check(fetch: bool, broadcast_ws_sync: Callable[[dict], Any]) -> None:
+    """Run the one-shot boot update check, marking a fetching check in flight for the 6 h probe."""
+    from supervisor import git_ops
+    from supervisor.git_ops_updates import fetching_update_check
+
+    if fetch:
+        with fetching_update_check():
+            status = git_ops.compute_managed_update_status(fetch=True)
+            publish_boot_update_status(status, broadcast_ws_sync)
+        return
+    publish_boot_update_status(git_ops.compute_managed_update_status(fetch=False), broadcast_ws_sync)
 
 
 _head_start: Optional[Future] = None  # the latest provider-ready lifespan's (prepare_event_queue); a done one is inert

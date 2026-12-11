@@ -818,10 +818,12 @@ def test_live_a_windows_openers_verified_end_carries_pinned_tls(v3, dials):
 
     sock = tcp.bind_windows_exclusive_loopback(0)  # stands in for ssh.exe's -L listener, held by this process
     port = sock.getsockname()[1]
-    endpoint = peer_win_endpoint.WindowsChannelEndpoint(link_id=v3.link, generation="g1", session=S1, port=port,
+    # A rise's generation is its own 12-hex session (``peer_win_endpoint._parse``); QUAL-18's "g1" was refused.
+    endpoint = peer_win_endpoint.WindowsChannelEndpoint(link_id=v3.link, generation=S1, session=S1, port=port,
                                                         ssh_pid=os.getpid(), ssh_birth=process_start_time(os.getpid()))
     with acting_as(v3.root_a):
         peer_win_endpoint.write_descriptor(v3.root_a, endpoint)
+        assert peer_win_endpoint.live_endpoint(v3.root_a, v3.link) == endpoint
     with _Door(v3.root_b, v3.ident_b, sock, door="win_tls") as door_b, acting_as(v3.root_a):
         link = peer_links.outgoing_link(v3.pair.place_a, drive_root=v3.root_a)
         with PeerGateway(link, timeout_sec=10) as gateway, pytest.raises(Exception) as unknown:

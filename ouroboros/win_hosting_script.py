@@ -1,4 +1,4 @@
-"""Windows hosting: the elevated setup and undo PowerShell, its bootstrap, the D7 quoting helpers and Copy commands.
+"""Windows hosting: the elevated setup and undo PowerShell, its bootstrap and the D7 quoting helpers.
 
 The setup and undo scripts are fixed text. What varies (the actions, the target account's SID, a base64 key, the
 networks by profile identity, the validated undo record) travels in ``params.json``; every path is derived inside the
@@ -6,9 +6,7 @@ script from the system's own folders and that SID, so no path, command or direct
 bootstrap is the only text built per launch: it resets ``PSModulePath``, keeps both staged files open while it reads
 them, refuses links, creates the result file itself (owned by Administrators, readable by the account), compares the
 SHA-256 of both files to the values the medium-integrity process computed, and runs the script only when both match.
-Copy commands perform the same steps: system paths in a block for an administrator PowerShell window, the account's
-own key file in a block for its own normal window, with no double quote, SIDs instead of localized group names, and
-keys written as ASCII by ``Set-Content``.
+``win_hosting_copy`` builds the Copy commands from the same functions.
 """
 
 from __future__ import annotations
@@ -36,7 +34,8 @@ ELEVATED_ACTIONS = ("install_capability", "service", "firewall", "network_privat
 SETUP_PARAM_KEYS = frozenset({"version", "kind", "operation", "actions", "target_sid", "is_admin_target", "key_b64",
                               "networks", "own_install", "expect"})
 UNDO_PARAM_KEYS = frozenset({"version", "kind", "operation", "target_sid", "installed", "service_before", "rule_created",
-                             "rule_before", "networks", "group_added", "key_sha_admin", "admin_keys_existed",
+                             "rule_before", "rule_scope_sha256", "rule_after", "networks", "group_added", "key_sha_admin",
+                             "admin_keys_existed",
                              "remove_config_block", "sshd_config_sha256_after"})
 MODULE_PATH = ("[Environment]::SystemDirectory + '\\WindowsPowerShell\\v1.0\\Modules;' + "
                "[Environment]::GetFolderPath('ProgramFiles') + '\\WindowsPowerShell\\Modules'")
@@ -96,27 +95,81 @@ def cmd_template(ps_text: str) -> str:
 
 _BLOCK = "$Block = @(" + ", ".join(ps_quote(line) for line in CONFIG_BLOCK) + ")"
 
-# The normalising writer: UTF-8 (BOM or none) or UTF-16 (BOM or none) in, ASCII with CRLF and a final newline out;
-# blank lines dropped; a key compared by its type and blob, whatever its comment. ``ouroboros.win_hosting`` holds the
-# same algorithm in Python. No double quote and no ``>``: Copy commands include it verbatim.
+# The one way the scripts and Copy commands rewrite an existing file (a key file, sshd_config): the new bytes go to a
+# temporary file beside it, which then takes its place (``File.Replace`` keeps the replaced file's access list and
+# attributes), and the result is read back. A failure before the replace leaves the file's bytes and rights as they
+# were and removes the temporary file; ``$script:Written`` names the file once its new bytes are in place. No double
+# quote and no ``>``: Copy commands include it verbatim.
+WRITE_PS = r"""
+function Write-FileBytes([string]$Path, [byte[]]$Bytes) {
+    $tmp = Join-Path (Split-Path -Parent $Path) ('.' + (Split-Path -Leaf $Path) + '.ouroboros-' + [Guid]::NewGuid().ToString('N').Substring(0, 8))
+    try {
+        [IO.File]::WriteAllBytes($tmp, $Bytes)
+        if (Test-Path -LiteralPath $Path -PathType Leaf) { [IO.File]::Replace($tmp, $Path, [NullString]::Value) }
+        else { [IO.File]::Move($tmp, $Path) }
+        $script:Written = $Path  # the new bytes are in place: a failure from here on is of the reading back only
+    } finally {
+        if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
+    }
+    if ([Convert]::ToBase64String([IO.File]::ReadAllBytes($Path)) -cne [Convert]::ToBase64String($Bytes)) { throw 'the file did not read back as written' }
+}
+"""
+
+# The key file writer: one ASCII line added or the listed lines removed, every other line kept as its exact bytes and
+# line end; a file with bytes UTF-8 text never holds (UTF-16) or over 1 MiB is refused, never rewritten. A key is
+# compared by its type and blob, whatever its options and comment. One writer at a time across every installation and
+# window: ``Lock-KeysFile``. ``ouroboros.win_hosting`` holds the same algorithm in Python (``normalise_keys``). No double
+# quote and no ``>``: Copy commands include it verbatim.
 KEYS_PS = r"""
-function Read-KeyLines([string]$Path) {
-    $text = ''
-    if (Test-Path -LiteralPath $Path -PathType Leaf) {
-        $b = [IO.File]::ReadAllBytes($Path)
-        if ($b.Length -ge 3 -and $b[0] -eq 239 -and $b[1] -eq 187 -and $b[2] -eq 191) { $text = [Text.Encoding]::UTF8.GetString($b, 3, $b.Length - 3) }
-        elseif ($b.Length -ge 2 -and $b[0] -eq 255 -and $b[1] -eq 254) { $text = [Text.Encoding]::Unicode.GetString($b, 2, $b.Length - 2) }
-        elseif ($b.Length -ge 2 -and $b[0] -eq 254 -and $b[1] -eq 255) { $text = [Text.Encoding]::BigEndianUnicode.GetString($b, 2, $b.Length - 2) }
-        elseif ($b.Length -ge 2 -and $b[0] -ne 0 -and $b[1] -eq 0) { $text = [Text.Encoding]::Unicode.GetString($b) }
-        elseif ($b.Length -ge 2 -and $b[0] -eq 0 -and $b[1] -ne 0) { $text = [Text.Encoding]::BigEndianUnicode.GetString($b) }
-        else { $text = [Text.Encoding]::UTF8.GetString($b) }
+function Read-KeyBytes([string]$Path) {
+    if (Test-Path -LiteralPath $Path -PathType Leaf) { return ,[IO.File]::ReadAllBytes($Path) }
+    return ,([byte[]]@())
+}
+function Split-KeyBytes([byte[]]$Bytes) {
+    if ($Bytes.Length -gt 1048576) { throw 'the key file is over 1 MiB, so it stays as it is' }
+    foreach ($b in @(0, 254, 255)) {
+        if ([Array]::IndexOf($Bytes, [byte]$b) -ge 0) { throw 'the key file holds bytes UTF-8 text never does (it may be UTF-16), and sshd reads UTF-8 only: save it as UTF-8, then run this again' }
     }
-    $out = @()
-    foreach ($l in [regex]::Split($text, '\r?\n')) {
-        $t = $l.Trim([char[]]@(32, 9, 13))
-        if ($t -ne '') { $out += $t }
+    $lines = New-Object Collections.Generic.List[object]
+    $start = 0
+    while ($start -lt $Bytes.Length) {
+        $end = [Array]::IndexOf($Bytes, [byte]10, $start)
+        if ($end -lt 0) { $end = $Bytes.Length - 1 }
+        $line = New-Object byte[] ($end - $start + 1)
+        [Array]::Copy($Bytes, $start, $line, 0, $line.Length)
+        $lines.Add($line)
+        $start = $end + 1
     }
-    return $out
+    return ,$lines
+}
+function Get-LineCore([byte[]]$Line) {
+    $a, $z = 0, $Line.Length
+    while ($z -gt $a -and @(9, 10, 13, 32) -contains $Line[$z - 1]) { $z-- }
+    while ($a -lt $z -and @(9, 10, 13, 32) -contains $Line[$a]) { $a++ }
+    $core = New-Object byte[] ($z - $a)
+    [Array]::Copy($Line, $a, $core, 0, $core.Length)
+    return ,$core
+}
+function Get-ByteSha([byte[]]$Bytes) {
+    $h = [Security.Cryptography.SHA256]::Create().ComputeHash($Bytes)
+    return ([BitConverter]::ToString($h) -replace '-', '').ToLowerInvariant()
+}
+function Get-KeyShas([string]$Path) {
+    foreach ($l in (Split-KeyBytes (Read-KeyBytes $Path))) {
+        $c = Get-LineCore $l
+        if ($c.Length) { Get-ByteSha $c }
+    }
+}
+function Lock-KeysFile([string]$Path, [int]$Seconds = 30) {
+    $lock = Join-Path (Split-Path -Parent $Path) '.ouroboros-keys.lock'
+    $until = [DateTime]::UtcNow.AddSeconds($Seconds)
+    while ($true) {
+        try { return [IO.FileStream]::new($lock, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None, 1, [IO.FileOptions]::DeleteOnClose) }
+        catch [IO.IOException], [UnauthorizedAccessException] {
+            if ([DateTime]::UtcNow -gt $until) { throw 'another Ouroboros is changing this key file, or its lock file cannot be opened: run this again in a minute' }
+            Start-Sleep -Milliseconds 100
+        }
+    }
 }
 function Get-KeyId([string]$Line) {
     $t = $Line.Trim([char[]]@(32, 9, 13))
@@ -137,32 +190,68 @@ function Get-KeyId([string]$Line) {
     if ($p.Count -lt 2 -or $p[0] -cnotmatch $type -or $p[1] -cnotmatch '^[A-Za-z0-9+/]+={0,3}$') { return '' }
     return $p[0] + ' ' + $p[1]
 }
-function Get-LineSha([string]$Line) {
-    $h = [Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::ASCII.GetBytes($Line))
-    return ([BitConverter]::ToString($h) -replace '-', '').ToLowerInvariant()
+function Get-KeysFileProblem([string]$Path, [string[]]$Trusted) {
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return '' }
+    $acl = Get-Acl -LiteralPath $Path
+    if ($Trusted -cnotcontains [string]$acl.GetOwner([Security.Principal.SecurityIdentifier]).Value) { return 'the key file is owned by another account' }
+    foreach ($r in $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
+        $who = [string]$r.IdentityReference.Value
+        if ([string]$r.AccessControlType -ceq 'Allow' -and ([int64]$r.FileSystemRights -band 0x500D0116) -and $who -cne 'S-1-3-4' -and $Trusted -cnotcontains $who) { return 'another account may write the key file' }
+    }
+    return ''
 }
-function Update-KeysFile([string]$Path, [string]$Add, [string[]]$RemoveSha) {
-    $existed = Test-Path -LiteralPath $Path -PathType Leaf
-    $keep = @()
-    $removed = 0
-    foreach ($l in (Read-KeyLines $Path)) {
-        if ($RemoveSha -and ($RemoveSha -ccontains (Get-LineSha $l))) { $removed++ } else { $keep += $l }
-    }
-    $added = ''
-    if ($Add) {
-        $id = Get-KeyId $Add
-        if (-not $id -or @($keep | Where-Object { (Get-KeyId $_) -ceq $id }).Count -eq 0) { $keep += $Add; $added = Get-LineSha $Add }
-    }
-    if (($added -or $removed) -and $keep.Count) { Set-Content -LiteralPath $Path -Value $keep -Encoding ascii }
-    elseif ($removed) { [IO.File]::WriteAllBytes($Path, [byte[]]@()) }
-    if ($added) {
-        $check = Read-KeyLines $Path
-        $first = [IO.File]::ReadAllBytes($Path)
-        if (@($check | Where-Object { (Get-KeyId $_) -ceq $id }).Count -eq 0 -or $first.Length -eq 0 -or $first[0] -eq 0) {
-            throw 'the key file did not read back as written'
+# The lines a record of $Shas owns: per SHA one line with it, the last written exactly as Ouroboros writes one (its
+# bytes and CRLF) or else the last; another line with the same text stays (win_hosting._owned_lines).
+function Get-OwnedLines($Lines, [string[]]$Shas) {
+    $owned = @{}
+    if (-not $Shas) { return $owned }
+    $digests = @(foreach ($l in $Lines) { $c = Get-LineCore $l; if ($c.Length) { Get-ByteSha $c } else { '' } })
+    foreach ($s in @($Shas | Select-Object -Unique)) {
+        $pick, $exact = -1, -1
+        for ($i = 0; $i -lt $digests.Count; $i++) {
+            if (-not $digests[$i] -or $digests[$i] -cne $s) { continue }
+            $pick = $i
+            $l = $Lines[$i]
+            if ($l.Length -eq (Get-LineCore $l).Length + 2 -and $l[$l.Length - 2] -eq 13 -and $l[$l.Length - 1] -eq 10) { $exact = $i }
         }
+        if ($exact -ge 0) { $owned[$exact] = $true } elseif ($pick -ge 0) { $owned[$pick] = $true }
     }
-    return [ordered]@{ added = $added; removed = $removed; created = [bool]($added -and -not $existed) }
+    return $owned
+}
+function Update-KeysFile([string]$Path, [string]$Add, [string[]]$RemoveSha, [switch]$DropEmpty) {
+    if ($Add -cnotmatch '^[ -~]*$') { throw 'a key line Ouroboros adds is printable ASCII' }
+    $lock = Lock-KeysFile $Path
+    try {
+        $existed = Test-Path -LiteralPath $Path -PathType Leaf
+        $id = $(if ($Add) { Get-KeyId $Add } else { '' })
+        $keep = New-Object IO.MemoryStream
+        $removed, $found, $left, $last, $same = 0, $false, 0, 10, 0
+        $lines = Split-KeyBytes (Read-KeyBytes $Path)
+        $owned = Get-OwnedLines $lines $RemoveSha
+        for ($i = 0; $i -lt $lines.Count; $i++) {
+            $l = $lines[$i]
+            if ($owned.ContainsKey($i)) { $removed++; continue }
+            $c = Get-LineCore $l
+            if ($c.Length) { $left++ }
+            if ($c.Length -and $RemoveSha -and $RemoveSha -ccontains (Get-ByteSha $c)) { $same++ }
+            if ($id -and $c.Length -and (Get-KeyId ([Text.Encoding]::UTF8.GetString($c).TrimStart([char]0xFEFF))) -ceq $id) { $found = $true }
+            $keep.Write($l, 0, $l.Length)
+            $last = $l[$l.Length - 1]
+        }
+        $added = ''
+        if ($Add -and -not $found) {
+            if ($keep.Length -and $last -ne 10) { $keep.Write([byte[]]@(13, 10), 0, 2) }
+            $b = [Text.Encoding]::ASCII.GetBytes($Add + [char]13 + [char]10)
+            $keep.Write($b, 0, $b.Length)
+            $added = Get-ByteSha ([Text.Encoding]::ASCII.GetBytes($Add))
+        }
+        if (($added -or $removed) -and $keep.Length -gt 1048576) { throw 'the key file would grow over 1 MiB, so it stays as it is' }
+        $dropped = [bool]($DropEmpty -and $existed -and -not $added -and $left -eq 0)
+        if ($dropped) { Remove-Item -LiteralPath $Path -Force }
+        elseif ($added -or $removed) { Write-FileBytes $Path $keep.ToArray() }
+        # same_left: the lines with a removed line's text that stay (copies another writer put there), for Undo's check.
+        return [ordered]@{ added = $added; removed = $removed; created = [bool]($added -and -not $existed); dropped = $dropped; same_left = $same }
+    } finally { $lock.Dispose() }
 }
 """
 
@@ -191,7 +280,7 @@ function Add-ConfigBlock([string]$Path) {
     [Array]::Copy($old, 0, $out, 0, $skip)
     [Array]::Copy($head, 0, $out, $skip, $head.Length)
     [Array]::Copy($old, $skip, $out, $skip + $head.Length, $old.Length - $skip)
-    [IO.File]::WriteAllBytes($Path, $out)
+    Write-FileBytes $Path $out
     return $true
 }
 function Remove-ConfigBlock([string]$Path) {
@@ -205,7 +294,7 @@ function Remove-ConfigBlock([string]$Path) {
             $out = New-Object byte[] ($old.Length - $needle.Length)
             [Array]::Copy($old, 0, $out, 0, $at)
             [Array]::Copy($old, $at + $needle.Length, $out, $at, $old.Length - $at - $needle.Length)
-            [IO.File]::WriteAllBytes($Path, $out)
+            Write-FileBytes $Path $out
             return $true
         }
     }
@@ -216,6 +305,10 @@ function Remove-ConfigBlock([string]$Path) {
 # The one firewall implementation, for Setup and Copy commands. A rule named OpenSSH-Server-In-TCP is changed only when
 # it is an inbound allow rule for TCP port 22 exactly, and then only its Enabled and Profile fields, whose earlier
 # values ``Get-RuleBefore`` returns (the profiles as a list, also when there is one). Readiness applies the same test.
+# ``Get-RuleScope`` is the SHA-256 of everything else Windows reports for the rule (its direction, action and owner and
+# its address, port, program, service, interface and security filters): Setup records it with the Enabled and Profile
+# it left (``Get-RuleBefore`` read after the change), and Undo changes or removes the rule only while all of them are
+# the same (``Test-RuleState``), so a rule an administrator changed since, even only its profiles, stays as it is.
 RULE_PS = r"""
 function Get-SshRule { Get-NetFirewallRule -Name '""" + RULE_NAME + r"""' -ErrorAction SilentlyContinue }
 function Get-RuleBefore($Rule) {
@@ -242,12 +335,109 @@ function Set-SshRule {
     Set-NetFirewallRule -Name '""" + RULE_NAME + r"""' -Enabled True -Profile Domain,Private
     return [ordered]@{ result = 'applied'; created = $false; before = $before }
 }
-function Close-SshRule {
-    $rule = Get-SshRule
-    if (-not $rule -or [string]$rule.Enabled -ne 'True' -or -not (Test-SshRule $rule)) { return $null }
-    $before = Get-RuleBefore $rule
-    Set-NetFirewallRule -Name '""" + RULE_NAME + r"""' -Enabled False
-    return $before
+function Get-RuleScope($Rule) {
+    $facts = [ordered]@{}
+    foreach ($n in @('Direction', 'Action', 'EdgeTraversalPolicy', 'Owner')) { $facts[$n] = $Rule.$n }
+    $f = $Rule | Get-NetFirewallAddressFilter
+    foreach ($n in @('LocalAddress', 'RemoteAddress')) { $facts[$n] = $f.$n }
+    $f = $Rule | Get-NetFirewallPortFilter
+    foreach ($n in @('Protocol', 'LocalPort', 'RemotePort', 'IcmpType', 'DynamicTarget')) { $facts[$n] = $f.$n }
+    $f = $Rule | Get-NetFirewallApplicationFilter
+    foreach ($n in @('Program', 'Package')) { $facts[$n] = $f.$n }
+    $facts.Service = ($Rule | Get-NetFirewallServiceFilter).Service
+    $facts.InterfaceType = ($Rule | Get-NetFirewallInterfaceTypeFilter).InterfaceType
+    $facts.InterfaceAlias = ($Rule | Get-NetFirewallInterfaceFilter).InterfaceAlias
+    $f = $Rule | Get-NetFirewallSecurityFilter
+    foreach ($n in @('Authentication', 'Encryption', 'OverrideBlockRules', 'LocalUser', 'RemoteUser', 'RemoteMachine')) { $facts[$n] = $f.$n }
+    $text = (@($facts.Keys | ForEach-Object { $_ + '=' + ((@($facts[$_]) | ForEach-Object { [string]$_ }) -join ',') }) -join [string][char]10)
+    $h = [Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes($text))
+    return ([BitConverter]::ToString($h) -replace '-', '').ToLowerInvariant()
+}
+function Test-RuleState($Rule, $State) {
+    if (-not $Rule -or -not $State) { return $false }
+    $profiles = (@(([string]$Rule.Profile) -split ',\s*') | Sort-Object) -join ','
+    return ((([string]$Rule.Enabled -eq 'True') -eq [bool]$State.enabled) -and $profiles -ceq ((@($State.profile) | Sort-Object) -join ','))
+}
+function Get-SshPorts([string]$Sshd) {
+    $lines = @(& $Sshd -T)
+    if ($LASTEXITCODE -ne 0) { throw ('sshd -T exited with code ' + $LASTEXITCODE) }
+    return @($lines | Where-Object { $_ -cmatch '^port \d+$' } | ForEach-Object { $_.Substring(5) })
+}
+function Find-Port22([string[]]$Ports) {
+    foreach ($p in $Ports) {
+        if ($p -ceq 'Any' -or $p -ceq '22') { return 'yes' }
+        if ($p -cmatch '^(\d{1,5})-(\d{1,5})$') { if ([int]$Matches[1] -le 22 -and [int]$Matches[2] -ge 22) { return 'yes' } }
+        elseif ($p -cnotmatch '^\d{1,5}$') { return $p }
+    }
+    return ''
+}
+function Get-WindowsPublicDefault {
+    # What the firewall service applies on public networks (NET_FW_PROFILE2_PUBLIC = 4) for a setting the effective
+    # policy leaves NotConfigured, so that neither local nor Group Policy set it and Windows' own default applies.
+    $fw = New-Object -ComObject HNetCfg.FwPolicy2 -ErrorAction Stop
+    return [pscustomobject]@{ Enabled = $fw.FirewallEnabled(4); DefaultInboundAction = $fw.DefaultInboundAction(4) }
+}
+function Get-SshExposure([string]$Sshd) {
+    # Why the server Ouroboros installed, starting now, could answer on a public network, with what to do; '' when
+    # nothing does (RR2 A7). It reads the server's effective ports (sshd -T) and the firewall's effective policy
+    # (ActiveStore: local and Group Policy rules) once, before the first start; a reading it cannot complete or a
+    # port entry it cannot evaluate is a reason too. It sees neither another firewall product, nor rules added later,
+    # nor address translation in front of this computer.
+    $again = ', then run Setup again'
+    try {
+        $ports = @(Get-SshPorts $Sshd)
+        if ($ports.Count -eq 0 -or @($ports | Where-Object { $_ -cne '22' }).Count) { return ('the SSH server is set to listen on port ' + ($ports -join ', ') + ' and Setup opens port 22 only: set Port 22 in sshd_config' + $again) }
+        $public = Get-NetFirewallProfile -Name Public -PolicyStore ActiveStore -ErrorAction Stop
+        $enabled, $inbound = [string]$public.Enabled, [string]$public.DefaultInboundAction
+        if ($enabled -ceq 'NotConfigured' -or $inbound -ceq 'NotConfigured') {
+            $applied = Get-WindowsPublicDefault
+            if ($enabled -ceq 'NotConfigured') { $enabled = $(if ($applied.Enabled -is [bool]) { [string]$applied.Enabled } else { 'unknown' }) }
+            if ($inbound -ceq 'NotConfigured') {
+                $v = $applied.DefaultInboundAction
+                $inbound = $(if ($null -eq $v -or $v -is [string]) { 'unknown' } elseif ([int]$v -eq 0) { 'Block' } elseif ([int]$v -eq 1) { 'Allow' } else { 'unknown' })
+            }
+        }
+        if ($enabled -ceq 'unknown' -or $inbound -ceq 'unknown') { return ('Windows does not report whether its firewall is on and blocks incoming connections on public networks, so the server stays stopped: turn the firewall on for public networks with inbound connections set to Block' + $again) }
+        if ($enabled -cne 'True') { return ('the Windows Firewall is off for public networks: turn it on' + $again) }
+        if ($inbound -cne 'Block') { return ('the Windows Firewall lets connections in on public networks unless a rule blocks them: set it to block them' + $again) }
+        # Every enabled inbound allow rule is read alike, the one Setup sets included: a rule kept to Domain or Private
+        # networks passes, whatever narrower set of them it holds.
+        foreach ($r in @(Get-NetFirewallRule -PolicyStore ActiveStore -ErrorAction Stop)) {
+            $profiles = @(([string]$r.Profile) -split ',\s*')
+            if ([string]$r.Direction -cne 'Inbound' -or [string]$r.Action -cne 'Allow' -or [string]$r.Enabled -cne 'True' -or -not (($profiles -ccontains 'Public') -or ($profiles -ccontains 'Any'))) { continue }
+            $f = $r | Get-NetFirewallPortFilter -ErrorAction Stop
+            if (@('TCP', '6', 'Any') -cnotcontains [string]$f.Protocol) { continue }
+            $port = Find-Port22 @($f.LocalPort | ForEach-Object { [string]$_ })
+            $program = [Environment]::ExpandEnvironmentVariables([string]($r | Get-NetFirewallApplicationFilter -ErrorAction Stop).Program)
+            if (-not $port -or ($program -cne 'Any' -and $program -ne $Sshd)) { continue }
+            $what = $(if ($port -ceq 'yes') { 'admits SSH' } else { 'admits ports this check cannot read (' + $port + ')' })
+            return ('the firewall rule ' + [string]$r.DisplayName + ' ' + $what + ' on public networks: make it apply to Domain or Private networks only, or turn it off' + $again)
+        }
+    } catch { return ('the firewall or the SSH server configuration could not be read (' + [string]$_.Exception.Message + '), so the server stays stopped: run Setup again') }
+    return ''
+}
+"""
+
+# A new server has no sshd_config and no host keys until something writes them. Ouroboros writes both before the server
+# first starts (RR2 A7), so it never listens with a configuration nobody checked; an existing configuration is kept.
+INIT_PS = r"""
+function Initialize-SshServer([string]$Dir, [string]$Config, [string]$Default, [string]$Keygen, [string]$Icacls) {
+    if (-not (Test-Path -LiteralPath $Dir)) {
+        $sec = New-Object Security.AccessControl.DirectorySecurity
+        $sec.SetSecurityDescriptorSddlForm('O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;AU)')
+        $null = [IO.Directory]::CreateDirectory($Dir, $sec)
+    }
+    if (-not (Test-Path -LiteralPath $Config -PathType Leaf)) { Copy-Item -LiteralPath $Default -Destination $Config }
+    $null = & $Keygen -A
+    if ($LASTEXITCODE -ne 0) { throw ('ssh-keygen -A exited with code ' + $LASTEXITCODE) }
+    $keys = @(Get-ChildItem -LiteralPath $Dir -Filter 'ssh_host_*_key' -File)
+    if ($keys.Count -eq 0) { throw 'ssh-keygen -A wrote no host key' }
+    foreach ($key in $keys) {
+        $null = & $Icacls $key.FullName /setowner '*""" + SID_ADMINS + r"""'
+        if ($LASTEXITCODE -ne 0) { throw ('icacls could not set the owner of ' + $key.Name) }
+        $null = & $Icacls $key.FullName /inheritance:r /grant:r '*""" + SID_ADMINS + r""":F' /grant:r '*""" + SID_SYSTEM + r""":F'
+        if ($LASTEXITCODE -ne 0) { throw ('icacls could not limit access to ' + $key.Name) }
+    }
 }
 """
 
@@ -281,9 +471,9 @@ function Set-NetworkPrivate($Want, $Record) {
     }
     return $(if ($changed) { 'applied' } else { 'already' })
 }
-function Set-NetworkPublic([string]$Id) {
-    $rows = @(Get-NetworkRows $Id)
-    if ($rows.Count -eq 0) { return 'skipped:network_absent' }
+function Set-NetworkPublic([string]$Id, $Name) {
+    $rows = @(Get-NetworkRows $Id $Name)
+    if ($rows.Count -eq 0) { return 'skipped:network_changed' }
     $changed = $false
     foreach ($row in $rows) {
         if ([string]$row.NetworkCategory -cne 'Public') {
@@ -293,8 +483,10 @@ function Set-NetworkPublic([string]$Id) {
     }
     return $(if ($changed) { 'applied' } else { 'already' })
 }
-function Get-NetworkDifference([string]$Id, [string]$Expected) {
-    $bad = @(Get-NetworkRows $Id | Where-Object { [string]$_.NetworkCategory -cne $Expected })
+function Get-NetworkDifference([string]$Id, [string]$Expected, $Name = $null) {
+    $rows = @(Get-NetworkRows $Id $Name)
+    if ($null -ne $Name -and $rows.Count -eq 0) { return [ordered]@{ expected = $Expected; observed = 'absent_or_renamed' } }
+    $bad = @($rows | Where-Object { [string]$_.NetworkCategory -cne $Expected })
     if ($bad.Count -gt 0) { return [ordered]@{ expected = $Expected; observed = [string]$bad[0].NetworkCategory } }
     return $null
 }
@@ -338,6 +530,22 @@ $json = ConvertTo-Json -InputObject $out -Depth 6 -Compress
 [Console]::Out.Write([Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($json)))
 """
 
+# What a Setup plan was made from, read again before its first change, by the elevated Setup and by both blocks of the
+# Copy commands alike: whether the sshd service exists, the SHA-256 of sshd_config ('' when absent; it decides which
+# key file sshd reads for the account) and whether the administrators' key file exists (it alone makes a stock server
+# one set up by hand). These decide the server's ownership and so what a plan may change. ``$null`` was not read.
+EXPECT_PS = r"""
+function Get-FileSha([string]$Path) {
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return '' }
+    $h = [Security.Cryptography.SHA256]::Create().ComputeHash([IO.File]::ReadAllBytes($Path))
+    return ([BitConverter]::ToString($h) -replace '-', '').ToLowerInvariant()
+}
+function Test-ChangedSinceCheck($ServiceExists, $ConfigSha, [string]$Config, $AdminKeysExist, [string]$AdminKeys) {
+    $svc = Get-Service -Name sshd -ErrorAction SilentlyContinue
+    return (($null -ne $ServiceExists -and [bool]$ServiceExists -ne [bool]$svc) -or ($null -ne $ConfigSha -and [string]$ConfigSha -cne (Get-FileSha $Config)) -or ($null -ne $AdminKeysExist -and [bool]$AdminKeysExist -ne (Test-Path -LiteralPath $AdminKeys)))
+}
+"""
+
 # Shared by the setup and undo scripts: the params check, the target account and every path, derived here.
 # ``$Result`` is the file the bootstrap created and holds open: the answer is written through that one handle.
 _PRELUDE = r"""param([string]$ParamsJson, [string]$ParamsSha, [IO.FileStream]$Result)
@@ -351,12 +559,7 @@ function Save-Result {
     $Result.Write($bytes, 0, $bytes.Length)
     $Result.Flush()
 }
-function Get-FileSha([string]$Path) {
-    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return '' }
-    $h = [Security.Cryptography.SHA256]::Create().ComputeHash([IO.File]::ReadAllBytes($Path))
-    return ([BitConverter]::ToString($h) -replace '-', '').ToLowerInvariant()
-}
-function Invoke-Native([string]$Exe, [string[]]$Arguments) {
+""" + EXPECT_PS.lstrip("\n") + WRITE_PS.lstrip("\n") + r"""function Invoke-Native([string]$Exe, [string[]]$Arguments) {
     $old = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
     try { $lines = @(& $Exe @Arguments 2>&1 | ForEach-Object { [string]$_ }); $code = $LASTEXITCODE }
@@ -375,14 +578,17 @@ $System32 = [Environment]::SystemDirectory
 $SshDir = Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'ssh'
 $Sshd = Join-Path $System32 'OpenSSH\sshd.exe'
 $Config = Join-Path $SshDir 'sshd_config'
+$ConfigDefault = Join-Path $System32 'OpenSSH\sshd_config_default'
+$Keygen = Join-Path $System32 'OpenSSH\ssh-keygen.exe'
 $AdminKeys = Join-Path $SshDir 'administrators_authorized_keys'
 $Icacls = Join-Path $System32 'icacls.exe'
 """
 
-SETUP_PS = _PRELUDE + KEYS_PS + CONFIG_PS + r"""
+SETUP_PS = _PRELUDE + KEYS_PS + CONFIG_PS + INIT_PS + r"""
 $R = [ordered]@{ version = 2; kind = 'setup'; complete = $false; outcome = 'error'; error = ''; actions = [ordered]@{};
     errors = [ordered]@{}; changes = [ordered]@{ installed = $false; service_before = $null; rule_created = $false;
-    rule_before = $null; network_before = @(); group_added = $false; admin_keys_existed = $null };
+    rule_before = $null; rule_scope_sha256 = ''; rule_after = $null; network_before = @(); group_added = $false;
+    admin_keys_existed = $null };
     key_lines_added = @(); config_lines_added = @(); sshd_config_sha256_before = ''; sshd_config_sha256_after = '';
     sshd_T = ''; admin_keys_sddl = '' }
 try {
@@ -392,8 +598,7 @@ try {
     # The service and sshd_config the plan was made from, read again here: when they differ, nothing changes.
     $svc = Get-Service -Name sshd -ErrorAction SilentlyContinue
     $R.sshd_config_sha256_before = Get-FileSha $Config
-    $expect = $P.expect
-    if (($null -ne $expect.service_exists -and [bool]$expect.service_exists -ne [bool]$svc) -or ($null -ne $expect.config_sha256 -and [string]$expect.config_sha256 -cne $R.sshd_config_sha256_before)) {
+    if (Test-ChangedSinceCheck $P.expect.service_exists $P.expect.config_sha256 $Config $P.expect.admin_keys_exists $AdminKeys) {
         $R.outcome = 'changed_since_check'
         $R.complete = $true
         Save-Result
@@ -419,17 +624,9 @@ try {
                 Save-Result
                 exit 1
             }
-            # A new server writes its sshd_config and host keys on its first start: it starts once with its rule
-            # closed, so it listens on no network before the steps below; the firewall step opens the rule.
-            if (-not (Test-Path -LiteralPath $Config -PathType Leaf)) {
-                try {
-                    $closed = Close-SshRule
-                    if ($closed -and -not $B.rule_created -and -not $B.rule_before) { $B.rule_before = $closed }
-                    Start-Service -Name sshd
-                    Stop-Service -Name sshd -Force
-                    if (-not (Test-Path -LiteralPath $Config -PathType Leaf)) { throw 'the new server did not write its sshd_config' }
-                } catch { $R.errors.first_start = [string]$_.Exception.Message }
-            }
+            # The new server does not start to write its configuration: Ouroboros writes it (INIT_PS).
+            try { Initialize-SshServer $SshDir $Config $ConfigDefault $Keygen $Icacls }
+            catch { $R.errors.first_start = [string]$_.Exception.Message }
         }
     }
     if ($Actions -ccontains 'password_off') {
@@ -445,8 +642,13 @@ try {
     if ($Actions -ccontains 'admin_key') {
         try {
             $key = [Text.Encoding]::ASCII.GetString([Convert]::FromBase64String([string]$P.key_b64))
+            $bad = Get-KeysFileProblem $AdminKeys @('""" + SID_SYSTEM + "', '" + SID_ADMINS + r"""', $TargetSid.Value)
+            if ($bad) { throw ('the administrators key file stays as it is: ' + $bad) }
             if (-not (Test-Path -LiteralPath $SshDir)) { New-Item -ItemType Directory -Path $SshDir | Out-Null }
-            $w = Update-KeysFile $AdminKeys $key @()
+            $script:Written = ''
+            try { $w = Update-KeysFile $AdminKeys $key @() }
+            catch { if ($script:Written -ceq $AdminKeys) { $R.key_lines_added += Get-ByteSha ([Text.Encoding]::ASCII.GetBytes($key)) }; throw }
+            if ($w.added) { $R.key_lines_added += $w.added }  # in the file now: recorded whatever fails below
             $owner = Invoke-Native $Icacls @($AdminKeys, '/setowner', '*""" + SID_ADMINS + r"""')
             $acl = Invoke-Native $Icacls @($AdminKeys, '/inheritance:r', '/grant:r', '*""" + SID_ADMINS + r""":F', '/grant:r', '*""" + SID_SYSTEM + r""":F')
             if ($owner.code -ne 0 -or $acl.code -ne 0) { throw ('icacls failed: ' + $owner.output + ' ' + $acl.output) }
@@ -454,7 +656,7 @@ try {
             $R.admin_keys_sddl = $sddl
             $aces = (@([regex]::Matches($sddl, '\(([^)]*)\)') | ForEach-Object { $_.Groups[1].Value }) | Sort-Object) -join '|'
             if (-not $sddl.StartsWith('O:BAD:P') -or $aces -cne 'A;;FA;;;BA|A;;FA;;;SY') { throw ('unexpected access on the administrators key file: ' + $sddl) }
-            if ($w.added) { $R.key_lines_added += $w.added; $R.actions.admin_key = 'applied' } else { $R.actions.admin_key = 'already' }
+            $R.actions.admin_key = $(if ($w.added) { 'applied' } else { 'already' })
         } catch { Set-Failed 'admin_key' $_ }
     }
     if ($Actions -ccontains 'add_585') {
@@ -485,6 +687,12 @@ try {
             elseif ($fw.before -and -not $B.rule_created -and -not $B.rule_before) { $B.rule_before = $fw.before }
         } catch { Set-Failed 'firewall' $_ }
     }
+    # The rule as this run leaves it, its scope and its Enabled and Profile, for Undo to recognise (none recorded:
+    # Undo keeps the rule).
+    if ($B.rule_created -or $B.rule_before) {
+        try { $rule = Get-SshRule; if ($rule) { $B.rule_scope_sha256 = Get-RuleScope $rule; $B.rule_after = Get-RuleBefore $rule } }
+        catch { $R.errors.rule_scope = [string]$_.Exception.Message; $B.rule_scope_sha256 = ''; $B.rule_after = $null }
+    }
     # The effective configuration for this account. It must show password login off when the block is in effect;
     # otherwise it is only recorded (a server that never started has no host keys for sshd -T yet).
     $R.sshd_config_sha256_after = Get-FileSha $Config
@@ -502,11 +710,21 @@ try {
     } catch { $R.errors.verify = [string]$_.Exception.Message }
     if ($R.errors.verify -and $R.actions.password_off -ceq 'applied') {
         try {
-            [IO.File]::WriteAllBytes($Config, $PreEdit)
+            Write-FileBytes $Config $PreEdit
             $R.actions.password_off = 'failed'
             $R.config_lines_added = @()
             $R.sshd_config_sha256_after = Get-FileSha $Config
         } catch { $R.errors.restore = [string]$_.Exception.Message }
+    }
+    # A server Ouroboros installed starts only when its configuration checks and nothing found lets it answer on a
+    # public network; otherwise it stays stopped and the step that is left is named (RR2 A7).
+    if ($P.own_install -and $Actions -ccontains 'service' -and -not $R.errors.Count) {
+        try {
+            $check = Invoke-Native $Sshd @('-t')
+            if ($check.code -ne 0) { throw ('sshd -t exited ' + $check.code + ': ' + $check.output) }
+            $open = Get-SshExposure $Sshd
+            if ($open) { throw $open }
+        } catch { $R.errors.exposure = [string]$_.Exception.Message; $R.actions.service = 'skipped:unresolved' }
     }
     # The server starts, or restarts after our edit, only now: a failure above leaves a stopped server stopped.
     $restart = $R.actions.password_off -ceq 'applied' -and -not $R.errors.verify
@@ -522,7 +740,7 @@ try {
             } else { $R.actions.service = 'already' }
         } catch { Set-Failed 'service' $_ }
     } else {
-        if ($Actions -ccontains 'service') { $R.actions.service = 'skipped:earlier_failure' }
+        if ($Actions -ccontains 'service' -and -not $R.actions.Contains('service')) { $R.actions.service = 'skipped:earlier_failure' }
         try { if ($restart -and [string](Get-Service -Name sshd).Status -ceq 'Running') { Restart-Service -Name sshd } }
         catch { $R.errors.restart = [string]$_.Exception.Message }
     }
@@ -548,13 +766,20 @@ try {
     if ($P.version -ne 2 -or [string]$P.kind -cne 'undo') { throw 'these params are not an undo request' }
     $D = $R.differences
     $shas = @($P.key_sha_admin | ForEach-Object { [string]$_ })
+    $sameLeft = $null
     if ($shas.Count -and (Test-Path -LiteralPath $AdminKeys -PathType Leaf)) {
+        $script:Written = ''
         try {
-            $w = Update-KeysFile $AdminKeys '' $shas
-            if (-not $P.admin_keys_existed -and @(Read-KeyLines $AdminKeys).Count -eq 0) { Remove-Item -LiteralPath $AdminKeys -Force }
+            $w = Update-KeysFile $AdminKeys '' $shas -DropEmpty:(-not $P.admin_keys_existed)
+            $sameLeft = [int]$w.same_left
             $R.actions.admin_key = $(if ($w.removed) { 'applied' } else { 'already' })
-        } catch { Set-Failed 'admin_key' $_ }
-    }
+        } catch {
+            # The file took the one edit (a line per recorded SHA out) and only its reading back failed: the lines are
+            # out of the record, so a retry never takes a copy, and the unread file is a difference, never success.
+            if ($script:Written -ceq $AdminKeys) { $R.actions.admin_key = 'applied'; $D.key_lines = [ordered]@{ expected = 'read back as written'; observed = [string]$_.Exception.Message } }
+            else { Set-Failed 'admin_key' $_ }
+        }
+    } elseif ($shas.Count) { $R.actions.admin_key = 'already'; $sameLeft = 0 }
     $configChanged = $false
     if ($P.remove_config_block -and (Test-Path -LiteralPath $Config -PathType Leaf)) {
         try {
@@ -562,7 +787,7 @@ try {
             $configChanged = Remove-ConfigBlock $Config
             $R.actions.password_off = $(if ($configChanged) { 'applied' } else { 'already' })
         } catch { Set-Failed 'password_off' $_ }
-    }
+    } elseif ($P.remove_config_block) { $R.actions.password_off = 'already' }
     if ($P.group_added) {
         try { Remove-LocalGroupMember -SID '""" + SID_OPENSSH_USERS + r"""' -Member $TargetSid.Value; $R.actions.add_585 = 'applied' }
         catch { if ([string]$_.FullyQualifiedErrorId -like 'MemberNotFound*') { $R.actions.add_585 = 'already' } else { Set-Failed 'add_585' $_ } }
@@ -571,19 +796,27 @@ try {
         $name = 'network_' + [string]$n.id
         try {
             if ([string]$n.category -cne 'Public') { throw 'a network category Undo does not set' }
-            $R.actions[$name] = Set-NetworkPublic ([string]$n.id)
+            $R.actions[$name] = Set-NetworkPublic ([string]$n.id) ([string]$n.name)
         } catch { Set-Failed $name $_ }
     }
     if ($P.rule_created -or $P.rule_before) {
         try {
             $rule = Get-SshRule
-            if ($P.rule_created) {
+            # Only the rule Setup left, recognised by the scope, Enabled and Profile it recorded; a rule changed since
+            # in any of them, or one a record does not describe whole (an earlier version's), stays as it is. A rule
+            # already as it was before is back, whoever put it back: nothing runs.
+            $same = [bool]($rule -and [string]$P.rule_scope_sha256 -and $P.rule_after -and (Get-RuleScope $rule) -ceq [string]$P.rule_scope_sha256)
+            $ours = $same -and (Test-SshRule $rule) -and (Test-RuleState $rule $P.rule_after)
+            $back = $rule -and $P.rule_before -and (Test-RuleState $rule $P.rule_before)
+            if ($back) { $R.actions.firewall = 'already' }
+            elseif ($rule -and -not $ours) { $R.actions.firewall = 'skipped:rule_changed'; $D.rule_changed = [ordered]@{ expected = 'the rule Setup left'; observed = (Get-RuleBefore $rule) } }
+            elseif ($P.rule_created) {
                 if ($rule) { Remove-NetFirewallRule -Name '""" + RULE_NAME + r"""'; $R.actions.firewall = 'applied' } else { $R.actions.firewall = 'already' }
             } elseif ($rule) {
                 $enabled = $(if ($P.rule_before.enabled) { 'True' } else { 'False' })
                 Set-NetFirewallRule -Name '""" + RULE_NAME + r"""' -Enabled $enabled -Profile (@($P.rule_before.profile) -join ',')
                 $R.actions.firewall = 'applied'
-            } else { $R.actions.firewall = 'skipped:rule_absent' }
+            } else { $R.actions.firewall = 'skipped:rule_absent'; $D.rule = [ordered]@{ expected = 'present'; observed = 'absent' } }
         } catch { Set-Failed 'firewall' $_ }
     }
     $wantType, $wantStatus = $null, $null
@@ -605,21 +838,22 @@ try {
         } catch { Set-Failed 'service' $_ }
     } elseif ($svc -and $configChanged -and [string]$svc.Status -ceq 'Running') {
         try { Restart-Service -Name sshd; $R.actions.service = 'applied' } catch { Set-Failed 'service' $_ }
-    }
+    } elseif (-not $svc -and $P.installed) { $R.actions.service = 'already' }
     $svc = Get-Service -Name sshd -ErrorAction SilentlyContinue
+    if (-not $svc -and $P.service_before) { $D.service = [ordered]@{ expected = 'present'; observed = 'absent' } }
     if ($svc -and @('Automatic', 'Manual', 'Disabled') -ccontains $wantType -and [string]$svc.StartType -cne $wantType) { $D.service_start_type = [ordered]@{ expected = $wantType; observed = [string]$svc.StartType } }
     if ($svc -and $wantStatus -and [string]$svc.Status -cne $wantStatus) { $D.service_status = [ordered]@{ expected = $wantStatus; observed = [string]$svc.Status } }
     if ($P.rule_created -or $P.rule_before) {
         $rule = Get-SshRule
-        if ($P.rule_created -and $rule) { $D.rule = [ordered]@{ expected = 'absent'; observed = 'present' } }
-        if (-not $P.rule_created -and $rule) {
+        if ($P.rule_created -and $rule -and -not $D.rule_changed) { $D.rule = [ordered]@{ expected = 'absent'; observed = 'present' } }
+        if (-not $P.rule_created -and $rule -and -not $D.rule_changed) {
             $profiles = @(([string]$rule.Profile) -split ',\s*')
             if ((($profiles | Sort-Object) -join ',') -cne ((@($P.rule_before.profile) | Sort-Object) -join ',')) { $D.rule_profile = [ordered]@{ expected = @($P.rule_before.profile); observed = $profiles } }
             if (([string]$rule.Enabled -eq 'True') -ne [bool]$P.rule_before.enabled) { $D.rule_enabled = [ordered]@{ expected = [bool]$P.rule_before.enabled; observed = ([string]$rule.Enabled -eq 'True') } }
         }
     }
     foreach ($n in $P.networks) {
-        $diff = Get-NetworkDifference ([string]$n.id) ([string]$n.category)
+        $diff = Get-NetworkDifference ([string]$n.id) ([string]$n.category) ([string]$n.name)
         if ($diff) { $D['network_' + [string]$n.id] = $diff }
     }
     if ($P.group_added) {
@@ -627,9 +861,15 @@ try {
         if ($members -ccontains $TargetSid.Value) { $D.group = [ordered]@{ expected = 'not_member'; observed = 'member' } }
     }
     if ($shas.Count) {
-        $left = @(Read-KeyLines $AdminKeys | Where-Object { $shas -ccontains (Get-LineSha $_) })
-        if ($left.Count) { $D.key_lines = [ordered]@{ expected = 0; observed = $left.Count } }
-        if (-not $P.admin_keys_existed -and (Test-Path -LiteralPath $AdminKeys -PathType Leaf) -and @(Read-KeyLines $AdminKeys).Count -eq 0) { $D.admin_keys_file = [ordered]@{ expected = 'absent'; observed = 'present' } }
+        try {
+            # Undo takes out one line per recorded SHA; another line with the same text stays, so the check is the count
+            # the removal left (same_left), never that no line with that text remains.
+            $all = @(Get-KeyShas $AdminKeys)
+            $left = @($all | Where-Object { $shas -ccontains $_ })
+            $want = $(if ($null -ne $sameLeft) { $sameLeft } else { 0 })
+            if ($left.Count -ne $want) { $D.key_lines = [ordered]@{ expected = $want; observed = $left.Count } }
+            if (-not $P.admin_keys_existed -and (Test-Path -LiteralPath $AdminKeys -PathType Leaf) -and $all.Count -eq 0) { $D.admin_keys_file = [ordered]@{ expected = 'absent'; observed = 'present' } }
+        } catch { $D.key_lines = [ordered]@{ expected = 0; observed = 'unreadable' } }
     }
     if ($P.remove_config_block -and (Test-Path -LiteralPath $Config -PathType Leaf)) {
         $text = [Text.Encoding]::UTF8.GetString([IO.File]::ReadAllBytes($Config))
@@ -702,152 +942,3 @@ def bootstrap(stage_dir: str, script_sha256: str, params_sha256: str, user_sid: 
         "    exit $LASTEXITCODE",
         "} catch { exit 3 }",
     ))
-
-
-def _comment(text: str) -> str:
-    return "# " + text
-
-
-def _key_lines(plan: dict, target: str) -> list[str]:
-    return [f"$k = [Text.Encoding]::ASCII.GetString([Convert]::FromBase64String({ps_quote(plan['key_b64'])}))",
-            f"$f = {target}",
-            "$null = Update-KeysFile $f $k @()"]
-
-
-def _checked(path: str, args: str, what: str) -> str:
-    """One native call in the Copy block (fixed arguments); a non-zero exit code stops the block, where ``exit``
-    would close the administrator window."""
-    return f"& {ps_quote(path)} {args}; if ($LASTEXITCODE) {{ throw ('{what} exited with code ' + $LASTEXITCODE) }}"
-
-
-def _icacls(paths: dict, *args: str) -> str:
-    return _checked(paths["icacls"], " ".join(args), "icacls")
-
-
-_SERVICE_LINES = ["Set-Service -Name sshd -StartupType Automatic", "Start-Service -Name sshd"]
-_WRITER = "# The key file writer Ouroboros uses: one key per line, ASCII, never UTF-16."
-
-
-def _admin_lines(plan: dict) -> list[str]:
-    """The elevated steps of ``plan`` in the setup script's order, on system paths only."""
-    paths, sid, actions = plan["paths"], plan["target_sid"], list(plan["actions"])
-    lines: list[str] = []
-    if "admin_key" in actions:
-        lines += [_WRITER, *KEYS_PS.strip().splitlines()]
-    if "password_off" in actions:
-        lines += CONFIG_PS.strip().splitlines()
-    if "firewall" in actions or "install_capability" in actions:
-        lines += RULE_PS.strip().splitlines()
-    if "install_capability" in actions:
-        lines += [_comment("Install the OpenSSH Server that comes with Windows. On its first start it writes its"),
-                  _comment("configuration and host keys; it starts once with its firewall rule closed."),
-                  f"if (-not (Test-Path -LiteralPath {ps_quote(paths['sshd'])})) "
-                  f"{{ Add-WindowsCapability -Online -Name {ps_quote(CAPABILITY)} | Out-Null }}",
-                  f"if (-not (Test-Path -LiteralPath {ps_quote(paths['sshd_config'])})) {{ $null = Close-SshRule; "
-                  "Start-Service -Name sshd; Stop-Service -Name sshd -Force }"]
-    if "password_off" in actions:
-        lines += [_comment("Turn off password login on the SSH server Ouroboros installed."),
-                  f"$edited = Add-ConfigBlock {ps_quote(paths['sshd_config'])}"]
-    if "admin_key" in actions:
-        lines += [_comment("Authorize the other computer's key for every administrator account on this computer."),
-                  *_key_lines(plan, ps_quote(paths["admin_keys"])),
-                  _icacls(paths, "$f", "/setowner", f"*{SID_ADMINS}"),
-                  _icacls(paths, "$f", "/inheritance:r", "/grant:r", f"*{SID_ADMINS}:F", "/grant:r", f"*{SID_SYSTEM}:F")]
-    if "add_585" in actions:
-        lines += [_comment("Let this account sign in over SSH: add it to the OpenSSH Users group, by SID."),
-                  f"try {{ Add-LocalGroupMember -SID {ps_quote(SID_OPENSSH_USERS)} -Member {ps_quote(sid)} }} "
-                  "catch { if ([string]$_.FullyQualifiedErrorId -notlike 'MemberExists*') { throw } }"]
-    if "network_private" in actions:
-        for network in plan["networks"]:
-            ident = network.get("id") if isinstance(network, dict) else None
-            if not (isinstance(ident, str) and NETWORK_ID.fullmatch(ident)):
-                raise ValueError("a network is named by its connection profile id")
-            lines += [_comment("Mark a network you ticked as a home or work (Private) network."),
-                      f"Get-NetConnectionProfile | Where-Object {{ [string]$_.InstanceID -ceq {ps_quote(ident)} -and "
-                      "[string]$_.NetworkCategory -ceq 'Public' } | Set-NetConnectionProfile -NetworkCategory Private"]
-    if "firewall" in actions:
-        lines += [_comment("Open TCP port 22 on home and work networks only, never on public ones."),
-                  "$fw = Set-SshRule",
-                  "if ($fw.result -like 'skipped*') { Write-Warning ('the firewall rule ' + "
-                  f"{ps_quote(RULE_NAME)} + ' is not an inbound rule for TCP port 22 only, so it stays as it is') }}"]
-    if "password_off" in actions:
-        lines += [_comment("Check the configuration before the server runs with it."),
-                  _checked(paths["sshd"], "-t", "sshd -t")]
-    if "service" in actions:
-        restart = " elseif ($edited) { Restart-Service -Name sshd }" if "password_off" in actions else ""
-        lines += [_comment("Start the SSH server now and whenever Windows starts."), _SERVICE_LINES[0],
-                  "if ([string](Get-Service -Name sshd).Status -cne 'Running') { Start-Service -Name sshd }" + restart]
-    elif "password_off" in actions:
-        lines.append("if ($edited -and [string](Get-Service -Name sshd).Status -ceq 'Running') "
-                     "{ Restart-Service -Name sshd }")
-    return lines
-
-
-def _user_lines(plan: dict) -> list[str]:
-    """The account's own key file, written by that account in its own unelevated window."""
-    paths, sid = plan["paths"], plan["target_sid"]
-    if not USER_SID.fullmatch(sid):
-        raise ValueError("the target account is not a user SID")
-    return ["$ErrorActionPreference = 'Stop'",
-            f"if ([Security.Principal.WindowsIdentity]::GetCurrent().User.Value -cne {ps_quote(sid)}) "
-            "{ throw 'this block is for the account Ouroboros sets up: open PowerShell as that account' }",
-            "if (([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole("
-            "[Security.Principal.SecurityIdentifier]'S-1-5-32-544')) "
-            "{ throw 'this block runs in a normal PowerShell window, without Run as administrator' }",
-            _WRITER, *KEYS_PS.strip().splitlines(),
-            "$sshDir = Join-Path $HOME '.ssh'",
-            "if (-not (Test-Path -LiteralPath $sshDir)) { New-Item -ItemType Directory -Path $sshDir | Out-Null }",
-            *_key_lines(plan, "Join-Path $sshDir 'authorized_keys'"),
-            _icacls(paths, "$f", "/inheritance:r", "/grant:r", f"*{sid}:F", "/grant:r", f"*{SID_SYSTEM}:F",
-                    "/grant:r", f"*{SID_ADMINS}:F")]
-
-
-def _note_lines(plan: dict) -> list[str]:
-    """Comment lines for what Copy commands leave to the owner: a server set up outside Ouroboros, password login
-    on a server it adopted, and a key file Ouroboros does not write."""
-    paths, lines = plan["paths"], []
-    manual = [item for item in plan.get("manual", ()) if item in ("service_running_auto", "firewall_rule")]
-    if manual:
-        lines += [_comment("This SSH server was set up outside Ouroboros, which leaves it as it is."),
-                  _comment("To change it yourself, in a PowerShell window opened with Run as administrator:")]
-        if "service_running_auto" in manual:
-            lines += [_comment("  " + line) for line in _SERVICE_LINES]
-        if "firewall_rule" in manual:
-            lines.append(_comment(f"  let the firewall rule {RULE_NAME} admit inbound TCP port 22 on Domain and "
-                                  "Private networks only."))
-    if plan.get("ownership") in ("adoptable", "ours") and not plan.get("own_install"):
-        lines += [_comment("Password login on this SSH server stays as it was. To turn it off, add these lines"),
-                  _comment(f"at the top of {paths['sshd_config']} and restart the sshd service:"),
-                  *(_comment("  " + line) for line in PASSWORD_LINES)]
-    if plan.get("key_by_hand"):
-        if plan.get("key_file") != "unknown":  # a custom file, or an administrator's own file without the Match block
-            lines += [_comment(f"sshd reads this account's keys from {plan.get('key_file_value') or 'another file'},"
-                               " a file Ouroboros does not write."),
-                      _comment("To let the other computer sign in, add this line to that file:")]
-        else:
-            lines += [_comment("Ouroboros could not read which key file sshd uses for this account, so it writes no"
-                               " key."),
-                      _comment("The AuthorizedKeysFile lines of sshd_config name it; add this line to that file:")]
-        lines.append(_comment("  " + " ".join(str(plan.get("key_line", "")).split()[:2])))
-    return lines
-
-
-def copy_commands(plan: dict) -> str:
-    """The Copy commands for ``plan``: the elevated steps in a block for a PowerShell window opened with Run as
-    administrator (system paths only, in the setup script's order), then the account's own key file in a block for a
-    normal window of that account. Each block runs as one script block, so a failed step stops the rest and leaves the
-    window open; neither holds a blank line, which would end a pasted block early."""
-    admin = _admin_lines(plan)
-    lines = [_comment("Ouroboros: let your other computers connect to this one over SSH.")]
-    if admin:
-        lines += [_comment("Open PowerShell with Run as administrator, paste this block and press Enter."),
-                  _comment("Each step checks what is already in place and can run again; a failed step stops the rest."),
-                  "& {", "$ErrorActionPreference = 'Stop'", *admin, "}"]
-    lines += _note_lines(plan)
-    if plan.get("user_key"):
-        lines += [_comment(("Then open" if admin else "Open") + " a normal PowerShell window as this account, without"
-                           " Run as administrator,"),
-                  _comment("paste this block and press Enter: it writes the key file in this account's own profile."),
-                  "& {", *_user_lines(plan), "}"]
-    lines.append(_comment("Then open Ouroboros, Settings, Host computer: the card reads this computer again."))
-    return "\n".join(lines) + "\n"

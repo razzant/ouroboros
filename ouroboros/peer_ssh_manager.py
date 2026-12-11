@@ -233,15 +233,17 @@ class _PeerSshManager:
         timer.start()
 
     def _stop_entry(self, link_id: str, *, timeout_sec: float = 3.0, expired_entry: _ManagedHolder | None = None,
-                    expected_entry: _ManagedHolder | None = None) -> None:
+                    expected_entry: _ManagedHolder | None = None) -> bool:
+        """Ask the link's holder to stop and wait up to ``timeout_sec``: whether its SSH process is confirmed ended.
+        ``False`` also when this call stopped nothing (no such holder, another one, or one already retiring)."""
         with self._lock:
             entry = self._holders.get(link_id)
             if entry is None or entry.retiring:
-                return
+                return False
             if expected_entry is not None and entry is not expected_entry:
-                return
+                return False
             if expired_entry is not None and (entry is not expired_entry or not entry.pairing):
-                return
+                return False
             entry.retiring = True
             self._owner_reconnected.discard(link_id)
             if entry.pairing_timer is not None:
@@ -251,10 +253,11 @@ class _PeerSshManager:
             entry.holder.stop(timeout_sec=timeout_sec)
         if entry.holder.is_stopped():
             self._finish_retirement(entry)
-        else:
-            # Keep the reservation until this particular supervision thread is done with its sockets.
-            threading.Thread(target=self._finish_retirement, args=(entry,), daemon=True,
-                             name=f"peer-ssh-retire-{link_id[:12]}").start()
+            return True
+        # Keep the reservation until this particular supervision thread is done with its sockets.
+        threading.Thread(target=self._finish_retirement, args=(entry,), daemon=True,
+                         name=f"peer-ssh-retire-{link_id[:12]}").start()
+        return False
 
     def _finish_retirement(self, entry: _ManagedHolder) -> None:
         if not entry.holder.is_stopped():

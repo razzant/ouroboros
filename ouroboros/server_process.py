@@ -457,7 +457,7 @@ def server_stop_cause(restart_requested: bool | None = None) -> str:
     return "restart_requested" if restart else _stop_source
 
 
-def _consume_launcher_pipe(private: Any, on_panic_start: Callable[[str], Any]) -> str:
+def _consume_launcher_pipe(private: Any, on_panic_start: Callable[[str], Any], on_hosting: Any = None) -> str:
     """Read lines from the private launcher control pipe until ``quit\\n``, EOF or pipe failure."""
     source = "launcher_gone"
     with private:
@@ -474,6 +474,8 @@ def _consume_launcher_pipe(private: Any, on_panic_start: Callable[[str], Any]) -
                     parts = line.decode("ascii", "ignore").split()
                     if len(parts) == 2:
                         on_panic_start(parts[1])
+                if line.startswith(b"hosting_approve ") and on_hosting is not None:
+                    on_hosting(*line.decode("ascii", "ignore").split()[1:])
         except (OSError, ValueError):
             log.warning("Launcher stop pipe failed; treating it as the launcher's end", exc_info=True)
     return source
@@ -549,9 +551,10 @@ class _SignalStopServer(uvicorn.Server):
             raise
 
         def receive() -> None:
+            from ouroboros.win_hosting_consent import receive_pipe_approval
             from supervisor.panic_choice import receive_launcher_start
 
-            source = _consume_launcher_pipe(private, receive_launcher_start)
+            source = _consume_launcher_pipe(private, receive_launcher_start, receive_pipe_approval)
             self.request_shutdown(source)
             _arm_stop_backstop(source)
 

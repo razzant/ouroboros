@@ -213,7 +213,8 @@ def test_bytes_equal_receipt_uses_both_exact_names(tmp_path):
     text = _verify_and_record(ctx, contract_kind="explicit_command",
                               check=[sys.executable, "-c", "print('ready')"],
                               expected_match="bytes_equal", artifact_paths=[*names, ""])
-    assert "PASS" in text and f"{names[0]} == {names[1]} (7 bytes)" in text
+    assert "recorded: exit=0 (files_equal=true)" in text and "PASS" not in text and "Host-attested" not in text
+    assert f"{names[0]} == {names[1]} (7 bytes)" in text
     text.encode("utf-8")
     [receipt] = read_verification_receipts(ctx.drive_root, ctx.task_id)
     assert (receipt["status"], receipt["matched"]) == ("pass", True)
@@ -271,16 +272,18 @@ def test_probe_traversal_is_unavailable_not_probed(tmp_path):
 # --- v6.57.0 (1.2): refused_out_of_scope + observation on read-only roots -------
 
 
-def test_observe_refused_out_of_scope_is_not_failure(tmp_path):
+def test_observe_refused_out_of_scope_is_not_failure(tmp_path, monkeypatch):
     """An artifact_observation on a path outside the observable roots is a POLICY
     refusal (refused_out_of_scope), NOT a fail — it must not raise has_failures."""
     from ouroboros.outcomes import build_verification_ledger
     from ouroboros.tools.verify import _observe_artifacts
 
     ctx, _work = _ctx(tmp_path)
-    status, detail = _observe_artifacts(ctx, ["/etc/shadow"])
-    assert status == "refused_out_of_scope"
-    assert "refused" in detail
+    status, detail = _observe_artifacts(ctx, [str(ctx.drive_root / "settings.json")])
+    assert status == "refused_out_of_scope" and "refused" in detail
+    monkeypatch.setenv("OUROBOROS_USER_FILES_ROOT", str(tmp_path / "home"))
+    jailed_status, jailed_detail = _observe_artifacts(ctx, ["/etc/shadow"])
+    assert jailed_status == "refused_out_of_scope" and "refused" in jailed_detail
 
     led = build_verification_ledger(
         task={"id": "t", "task_contract": {}},
@@ -412,3 +415,70 @@ def test_verify_description_names_the_task_and_the_human_not_a_benchmark():
         "I verify the exact asked behavior rather than a proxy or adjacent symptom, "
         "and report what remains unverified instead of fitting the criterion to what I already have."
     ) in system
+
+
+def test_verify_json_equals_distinguishes_bool_from_int_and_keeps_numeric_and_key_order_parity(tmp_path):
+    from ouroboros.tools.verify import _expected_matches
+
+    assert _expected_matches('{"a": 1, "b": 2}', '{"b": 2, "a": 1.0}', "json_equals") is True
+    assert _expected_matches('{"valid": true}', '{"valid": 1}', "json_equals") is False
+    assert _expected_matches('{"valid": false}', '{"valid": 0}', "json_equals") is False
+    assert _expected_matches('[true, {"x": 0}]', '[1, {"x": false}]', "json_equals") is False
+    assert _expected_matches('{"ok": true, "n": [0, 1]}', '{"n": [0.0, 1], "ok": true}', "json_equals") is True
+
+
+def test_explicit_metric_requires_expected_before_execution_unless_bytes_equal(tmp_path):
+    from ouroboros.outcomes import read_verification_receipts
+    from ouroboros.tools.verify import _verify_and_record, verify_command_argument_error
+
+    ctx, work = _ctx(tmp_path)
+    marker = work / "ran.txt"
+    cmd = [sys.executable, "-c", f"import pathlib; pathlib.Path({str(marker)!r}).write_text('ran'); print('123')"]
+
+    pre_err = verify_command_argument_error(ctx, {"contract_kind": "explicit_metric", "check": cmd, "expected": ""})
+    assert "TOOL_ARG_ERROR" in pre_err and "explicit_command" in pre_err
+
+    direct_err = _verify_and_record(ctx, contract_kind="explicit_metric", check=cmd, expected="   ")
+    assert "TOOL_ARG_ERROR" in direct_err and "explicit_command" in direct_err
+    assert not marker.exists(), "command must not execute when explicit_metric lacks expected"
+    assert read_verification_receipts(ctx.drive_root, ctx.task_id) == []
+
+    # bytes_equal still works on explicit_metric without expected.
+    (work / "a.bin").write_bytes(b"abc")
+    (work / "b.bin").write_bytes(b"abc")
+    assert verify_command_argument_error(
+        ctx, {"contract_kind": "explicit_metric", "check": cmd, "expected": "", "expected_match": "bytes_equal"},
+    ) == ""
+    ok_bytes = _verify_and_record(
+        ctx, contract_kind="explicit_metric", check=cmd, expected="",
+        expected_match="bytes_equal", artifact_paths=["a.bin", "b.bin"],
+    )
+    assert "recorded: exit=0 (files_equal=true)" in ok_bytes and marker.exists()
+
+
+def test_verify_surfaces_missing_artifacts_in_live_reply_and_keeps_neutral_pass_format(tmp_path):
+    from ouroboros.outcomes import read_verification_receipts
+    from ouroboros.tools.verify import _verify_and_record
+
+    ctx, work = _ctx(tmp_path)
+    (work / "present.txt").write_text("ok", encoding="utf-8")
+    reply = _verify_and_record(
+        ctx,
+        contract_kind="explicit_command",
+        check=[sys.executable, "-c", "print('hello')"],
+        artifact_paths=["present.txt", "vanished.bin"],
+    )
+    assert "verify_and_record [explicit_command] recorded: exit=0 (no output comparison)" in reply
+    assert "PASS" not in reply and "Host-attested" not in reply
+    assert "absent after check: vanished.bin" in reply
+    assert reply.split("\n\n", 1)[0].endswith(". Receipt recorded.")
+    [receipt] = read_verification_receipts(ctx.drive_root, ctx.task_id)
+    assert receipt["status"] == "pass" and receipt["artifacts_missing_after"] == ["vanished.bin"]
+
+    # Loud FAIL stays loud on failure.
+    fail_reply = _verify_and_record(
+        ctx,
+        contract_kind="explicit_command",
+        check=[sys.executable, "-c", "import sys; sys.exit(2)"],
+    )
+    assert "FAIL: exit=2" in fail_reply and ". Receipt recorded." in fail_reply

@@ -181,10 +181,12 @@ def _read_secret(root: Any, link_id: str) -> str:
 # directly in it, and the siblings their writers stage beside such a file: ``.<name>.tmp.*`` (the atomic writers
 # in ``utils``), ``<name>.lock`` (``utils.json_update_lock``), ``.<name>.editing`` and ``.<name>.uploading`` (Files),
 # ``<name>.unreadable-<digits>`` (a copy ``win_hosting.update_state`` set aside). Windows hosting keeps its state
-# file and the elevated step's stage folder here too. A file of such a name deeper in ``state`` is no peer state.
+# file, its list of trusted passkeys and the elevated step's stage folder here too. A file of such a name deeper in
+# ``state`` is no peer state.
 _PEER_FOLDERS = ("peer_links", "peer_tls", "peer", "win_hosting_stage")
-_PEER_FILES = ("peer_links.json", "server_port.bindings.json", "win_hosting.json", "token.json", "door.pem")
-_IDENTIFIED = 3  # the first files of _PEER_FILES, also known by (device, inode) when reached under another name
+_PEER_FILES = ("peer_links.json", "server_port.bindings.json", "win_hosting.json", "win_hosting_passkeys.json",
+               "token.json", "door.pem")
+_IDENTIFIED = 4  # the first files of _PEER_FILES, also known by (device, inode) when reached under another name
 _STAGED = re.compile(r"\.?(.*?)(?:\.tmp\..+|\.lock|\.editing|\.uploading|\.unreadable-\d+)?")
 
 
@@ -211,8 +213,8 @@ def is_secret_file(path: Any, data_root: Any) -> bool:
     reads, serves or writes (``_PEER_FOLDERS`` and what they hold, ``_PEER_FILES``, ``c-*.json`` and their staging
     siblings directly in ``state``). ``path`` is judged as given and resolved; on each, ``state`` is found by name
     without case or by identity and a peer state folder by identity, so a link, another case on a case-insensitive
-    disk and a hard link of the registry, the bindings record or the hosting state name peer state too. A disk that
-    reports no file id (``st_ino`` 0) proves no identity: there names alone decide."""
+    disk and a hard link of the registry, the bindings record, the hosting state or its passkey list name peer state
+    too. A disk that reports no file id (``st_ino`` 0) proves no identity: there names alone decide."""
     state, marks = pathlib.Path(data_root).resolve(strict=False) / "state", {}
     for name in ("", *_PEER_FOLDERS, *_PEER_FILES[:_IDENTIFIED]):  # what each existing one is, by (device, inode)
         with contextlib.suppress(OSError):
@@ -225,8 +227,8 @@ def is_secret_file(path: Any, data_root: Any) -> bool:
 
 def _below_peer_state(path: pathlib.Path, state: pathlib.Path, marks: dict) -> bool:
     """``is_secret_file`` for one spelling of a path: its folders from the deepest up, until one is ``state`` (by
-    name or identity), a peer state folder (by identity), or the path itself is the registry or the bindings record
-    (by identity). Below ``state`` the file names count for its own entries only."""
+    name or identity), a peer state folder (by identity), or the path itself is one of the identified files (by
+    identity). Below ``state`` the file names count for its own entries only."""
     parts, home = path.parts, [part.lower() for part in state.parts]
     for depth in range(len(parts), 0, -1):
         if [part.lower() for part in parts[:depth]] == home:

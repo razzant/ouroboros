@@ -398,7 +398,8 @@ RED_CHECK_NOTICE = "red_check_notice"  # the hold cause of the red check stated 
 
 
 def _pre_delivery_facts(tools: ToolRegistry, drive_root: Any, task_id: str, llm_trace: Dict[str, Any],
-                        receipt_rows: List[Dict[str, Any]], told: bool = False, red_told: bool = False) -> tuple:
+                        receipt_rows: List[Dict[str, Any]], told: bool = False, red_told: bool = False,
+                        ask_already_shown: bool = False) -> tuple:
     """The finish-door notice and the two parts it states, ``(text, facts, red)``: never a gate, typed facts only,
     never parsed prose (P5). ``facts`` (owner 12.11: keep the pushback at the exit and make acceptance and quality
     more precise): a result nothing examined since it last changed (``outcomes.result_unexamined``; not where
@@ -422,17 +423,22 @@ def _pre_delivery_facts(tools: ToolRegistry, drive_root: Any, task_id: str, llm_
     unexamined = (not told and result_unexamined(llm_trace) and not required_root_wave(tools._ctx)
                   and not _zero_run_closed(tools._ctx, receipt_rows)
                   and review_deadline_reserve_exhausted(tools._ctx) is None)
+    from ouroboros.delivery_facts import ask_as_given_with_digest
+    ask, ask_sha = (ask_as_given_with_digest(tools._ctx, prev_ask_sha256=ask_already_shown if isinstance(ask_already_shown, str) else "")
+                    if (unexamined or red_due) else ([], ""))
+    if ask_sha:
+        tools._ctx._pre_delivery_ask_digest = ask_sha
     if unexamined:
         mode = get_task_review_mode()  # Off refuses a result review; Required reviews only a root at delivery
         can_review = mode != "off" and (callable_tools is None or "review_change" in callable_tools)
-        paths = (["check the result against what was asked (verify_and_record runs the check and records what it "
-                  "showed)"] if can_check else [])
+        paths = (["run a discriminating check (verify_and_record) if a plausible failure mode remains untested"]
+                 if can_check else [])
         paths += (["ask for a result review (review_change with subject=\"result\" and the seats you choose; its "
                    "verdict comes back before delivery)"] if can_review else [])
-        deliver = "deliver it as it is and say in the answer what was not checked, which the record then shows"
+        deliver = ("deliver your complete answer now citing what you already verified on the real surface "
+                   "(commands, browser/vision, files or skills) and naming anything unchecked")
         lines += [
-            "Before delivery: no recorded check (verify_and_record) or result review has examined this result since it "
-            "last changed.",
+            "Before delivery: no recorded check or result review followed the last tracked change.", *ask,
             f"Changed: {_changed_fact(llm_trace)}.",
             f"Recorded about it: {_recorded_fact(receipt_rows, red)}.",
             f"This answer is read by: {_reader_fact(tools._ctx)}.",
@@ -440,11 +446,11 @@ def _pre_delivery_facts(tools: ToolRegistry, drive_root: Any, task_id: str, llm_
             "Result review: none for this answer; this actor has no review_change." if not can_review else
             f"Result review: none for this answer; under {mode.capitalize()} a result review "
             f"{'of a child ' if mode == 'required' else ''}runs only when you ask for one.",
-            "Ways forward: " + "; ".join([*paths, f"or {deliver}" if paths else deliver]) + ".",
+            "Ways forward, in no order: " + "; ".join([deliver, *paths]) + ".",
         ]
     elif red_due:  # beside an unexamined result the red check is said once, in "Recorded about it"
         lines += [
-            "Before delivery: the last recorded check did not pass, and no recorded check has passed since.",
+            "Before delivery: the last recorded check did not pass, and no recorded check has passed since.", *ask,
             f"Check: {_named_red_check(red)}.",
             f"This answer is read by: {_reader_fact(tools._ctx)}; if you finish now, a clean ending's details will say: "
             f"\"{red_check_phrase({'verification_red': red})}\"",
@@ -497,9 +503,12 @@ def _claim_pre_delivery_notice(tools: ToolRegistry, drive_root: Any, task_id: st
         from ouroboros.outcomes import read_context_verification_receipts
 
         receipt_rows = read_context_verification_receipts(ctx, task_id, fallback_root=drive_root)
-    notice, facts, red = _pre_delivery_facts(tools, drive_root, task_id, llm_trace, receipt_rows, told, red_told)
+    notice, facts, red = _pre_delivery_facts(tools, drive_root, task_id, llm_trace, receipt_rows, told, red_told,
+                                             ask_already_shown=v if isinstance(v := getattr(ctx, "_pre_delivery_ask_shown", ""), str) else "")
     if notice:
         ctx._pre_delivery_noticed, ctx._red_check_noticed = told or facts, red_told or red
+        if "The ask this answer must meet, as given:" in notice:
+            ctx._pre_delivery_ask_shown = str(getattr(ctx, "_pre_delivery_ask_digest", "") or "")
         ctx._completion_hold_cause = "pre_delivery_notice" if facts else RED_CHECK_NOTICE
     return notice
 

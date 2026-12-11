@@ -674,5 +674,9 @@ def test_the_windows_hosting_setup_request_is_what_the_card_sends():
     assert validate_ingress({"interfaces": [7]}, shape)
     published = DOCUMENT["schemas"]["WindowsHostingSetupRequest"]["properties"]["interfaces"]
     assert published["items"] == {"type": "string"}
-    for token in ("POST /api/windows-hosting/setup", "POST /api/windows-hosting/commands"):
-        assert BY_TOKEN[token]["request"]["schemas"] == ["WindowsHostingSetupRequest"]
+    assert BY_TOKEN["POST /api/windows-hosting/commands"]["request"]["schemas"] == ["WindowsHostingSetupRequest"]
+    # Setup sends the same fields and the owner's approved preview of exactly them (an empty one is no approval).
+    assert BY_TOKEN["POST /api/windows-hosting/setup"]["request"]["schemas"] == ["WindowsHostingSetupPressRequest"]
+    press = contract_typed_dict("WindowsHostingSetupPressRequest")
+    assert not validate_ingress({**card, "approval": "ab" * 16}, press)
+    assert validate_ingress(card, press)

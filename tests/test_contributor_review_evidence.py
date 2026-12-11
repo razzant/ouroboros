@@ -185,6 +185,7 @@ def test_a_packed_reviews_receipts_are_read_from_its_own_packs(tmp_path, catalog
     from ouroboros import evidence_packs, store
     from ouroboros.observability import persist_call
     from scripts.contributor_review_evidence import bind_execution_receipts
+    from tests import _legacy_packs as legacy
 
     config = {"pool_slots": [{"slot_id": "slot_1", "route": {"kind": "api_chat", "target_id": "model-a"}}]}
     prompt_ref = persist_call(tmp_path, task_id="review", call_id="prompt-1", call_type="prompt",
@@ -194,12 +195,11 @@ def test_a_packed_reviews_receipts_are_read_from_its_own_packs(tmp_path, catalog
                                          "usage": {"provider": "openrouter", "resolved_model": "model-a"}})
     actors = [("pool", {"slot_id": "slot_1", "status": "responded",
                         "prompt_ref": prompt_ref, "response_ref": response_ref})]
-    members = evidence_packs.loose_members(tmp_path, "review")
-    pack, sidecar = evidence_packs.write_pack(tmp_path, "review", 1, members)
-    evidence_packs.ensure_index(tmp_path)  # the pass's one rebuild, before its writer (``index_upsert``)
-    evidence_packs.index_upsert(tmp_path, pack, sidecar)
+    members = legacy.task_members(tmp_path, "review")
+    pack, sidecar = legacy.write_pack(tmp_path, "review", 1, members)
+    legacy.index(tmp_path, pack, sidecar)
     for member in members:
-        member["source"].unlink()
+        member["loose"][0].unlink()  # the copy the old writer read: the gzip, else the placement
     held, release = threading.Event(), threading.Event()
 
     def hold():

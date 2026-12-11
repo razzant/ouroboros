@@ -233,6 +233,9 @@ def test_shared_state_parent_is_verified_but_its_dacl_is_left_alone(tmp_path: pa
     with pytest.raises(OSError, match="not owned"):
         tcp.ensure_windows_owner_only_dir(target, owner_check=lambda path: path != target.parent)
     assert applied == []
+    fresh = tmp_path / "new-root" / "data" / "state" / "win_hosting_stage"  # QUAL-18: no data root yet
+    assert tcp.ensure_windows_owner_only_dir(fresh, owner_check=lambda _p: True) == fresh and fresh.is_dir()
+    assert applied == [str(fresh)]
 
 
 def test_owner_only_directory_refuses_links_and_foreign_owners(tmp_path: pathlib.Path,

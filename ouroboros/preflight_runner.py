@@ -19,7 +19,7 @@ from ouroboros.preflight_diagnosis import (
     _PYTEST_EXIT_NO_TESTS as _PYTEST_EXIT_NO_TESTS,
     _TIMEOUT_CALLBACK_LINE, _WORKER_CRASH_PATTERNS, _classify_pass_result as _render_pass_result,
     _containment_failed, _diagnosis as _diagnosis, _plugin_missing_remediation, _prepend_reading,
-    _strip_decoration, _with_timeout_excerpt as _with_timeout_excerpt,
+    _strip_decoration, _with_timeout_excerpt as _with_timeout_excerpt, gate_command_timeout,
 )
 from ouroboros.preflight_probe import (  # the gate's plugin in the candidate run and the admission beside it: its public contract
     MIN_PREFLIGHT_WORKERS, WORKER_PROBE_MODULE, allocated_worker_count, install_worker_probe, observed_worker_ids,
@@ -967,24 +967,10 @@ def _release_hermetic_tree(repo, temp_root, worktree, worktree_added: bool, unpr
         retain_tree(temp_root, f"hermetic preflight: {unproven or 'retention marker or unreadable subtree'}")
         return
     if worktree_added and worktree not in kept:
-        from ouroboros.workspace_residual import is_initializing_worktree_lock
-        removed = subprocess.run(
-            ["git", "worktree", "remove", "--force", str(worktree)],
-            cwd=str(repo),
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
-        if removed.returncode and is_initializing_worktree_lock(worktree, removed.stderr):
-            removed = subprocess.run(["git", "worktree", "remove", "--force", "--force", str(worktree)],
-                                     cwd=str(repo), capture_output=True, text=True, timeout=30)
-            if removed.returncode:
-                subprocess.run(["git", "worktree", "unlock", str(worktree)],
-                               cwd=str(repo), capture_output=True, text=True, timeout=15)
-                removed = subprocess.run(["git", "worktree", "remove", "--force", "--force", str(worktree)],
-                                         cwd=str(repo), capture_output=True, text=True, timeout=30)
-        if removed.returncode:
-            retain_tree(temp_root, f"git worktree removal failed: {removed.stderr}")
+        from ouroboros.worktree_removal import remove_worktree
+        code, error = remove_worktree(worktree, cwd=repo, timeout=30)
+        if code:
+            retain_tree(temp_root, f"git worktree removal failed: {error}")
             return
     if kept:
         release_except_retained(temp_root, kept, remove_scratch_tree)
@@ -1150,7 +1136,7 @@ def _with_reading(evidence, message, result, label, cause, inventory, max_output
 
 def _open_preflight_root(evidence) -> pathlib.Path:
     temp_root = gate_root(evidence=evidence)
-    from ouroboros.workspace_residual import stamp_preflight_owner
+    from ouroboros.test_evidence import stamp_preflight_owner
 
     with contextlib.suppress(OSError):
         stamp_preflight_owner(temp_root.parent)
@@ -1441,7 +1427,7 @@ def _run_hermetic_pytest(
         return None
     except subprocess.TimeoutExpired as exc:  # a command of the gate's own; the lanes report their budget themselves
         evidence["block_cause"] = "gate_command_timeout"
-        failure = f"⚠️ PRE_PUSH_TEST_ERROR: pytest timed out after {exc.timeout:g} seconds"
+        failure = gate_command_timeout(exc)
     except FileNotFoundError:
         evidence["block_cause"] = "unavailable_file"
         failure = f"⚠️ PRE_PUSH_TEST_ERROR: pytest not available via interpreter: {agent_python}"
@@ -1471,7 +1457,7 @@ def run_hermetic_pytest(repo_dir, *, timeout=None, pytest_args=None,
 
     repo = pathlib.Path(repo_dir).resolve()
     try:
-        from ouroboros.workspace_residual import sweep_abandoned_preflight_trees
+        from ouroboros.test_evidence import sweep_abandoned_preflight_trees
         sweep_abandoned_preflight_trees(repo)
     except Exception:
         pass

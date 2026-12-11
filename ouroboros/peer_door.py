@@ -395,7 +395,7 @@ def set_tls_hosting(root: Any, on: bool) -> None:
         (_HOSTING.add if on else _HOSTING.discard)(key)
 
 
-def _v3_rows(root: Any, shapes: set, *, unreadable: bool = False) -> bool:
+def _v3_rows(root: Any, shapes: set, *, unreadable: bool | None = False) -> bool | None:
     """Whether ``root`` holds an unrevoked link of one of ``shapes`` or, for a receiver shape, a live unused v3
     invitation (which creates one). An unreadable registry holds none, or answers ``unreadable`` when asked to."""
     from ouroboros.peer_link_store import PeerLinkError, _live, read_registry
@@ -424,10 +424,16 @@ def tls_hosting(root: Any) -> bool:
     return win_hosting.hosting_enabled(root) or _v3_rows(root, {(3, "channel", "receiver")})
 
 
+def tls_door_need(root: Any) -> bool | None:
+    """Whether ``root`` needs its TLS door: it hosts, or an unrevoked v3 link of either role exists; ``None`` while the
+    link registry cannot be read and nothing else says it hosts (unknown, never proof that no v3 link exists)."""
+    return tls_hosting(root) or _v3_rows(root, {(3, "channel", "opener")}, unreadable=None)
+
+
 def tls_door_wanted(root: Any, *, unreadable: bool = False) -> bool:
-    """Whether ``root`` needs its TLS door: it hosts, or an unrevoked v3 link of either role exists. ``unreadable`` is
-    the answer while the registry cannot be read (a door started before keeps being tried, ``_TlsDoor.retry_later``)."""
-    return tls_hosting(root) or _v3_rows(root, {(3, "channel", "opener")}, unreadable=unreadable)
+    """:func:`tls_door_need` with ``unreadable`` as the answer while the registry cannot be read."""
+    need = tls_door_need(root)
+    return unreadable if need is None else need
 
 
 def _bind_tls_listener() -> socket.socket:
@@ -535,9 +541,20 @@ class _TlsDoor:
             self._loop.run_in_executor(None, self._retry_now)
 
     def _retry_now(self) -> None:
+        """A planned start, while this installation needs the door. An unreadable link registry keeps a door that ran
+        before being tried; for one that never ran (the registry was unreadable at boot) the need is read again at the
+        next planned start instead. A Panic in progress starts nothing; ``stop`` ends the plans."""
+        from ouroboros import peer_ssh
+
         started = False
         try:
-            if not self._stopped and tls_door_wanted(self.root, unreadable=True):
+            if self._stopped or peer_ssh._MODULE_PANIC_REQUESTED:
+                return
+            need = tls_door_need(self.root)
+            if need is None and not self._generation:
+                self.retry_later()  # it never ran and the registry is still unread: read it again later
+                return
+            if need is not False:
                 self.ensure_running()  # a failure is published and planned again (``_failed``)
                 started = True
         except Exception:  # noqa: BLE001 - planned again: one plan at a time, so never twice
@@ -647,11 +664,14 @@ async def arm_tls_door(root: Any, boot: Any, *, supervisor_ready_event: Any = No
         _TLS_DOORS[door.key] = door
     boot.peer_tls_door = door
     try:
-        wanted = await asyncio.to_thread(tls_door_wanted, root)
+        wanted = await asyncio.to_thread(tls_door_need, root)
     except Exception as exc:  # noqa: BLE001 - the main server and the plain door stay up
         door._failed(exc)
         return
-    if wanted:
+    if wanted is None:  # the link registry could not be read: not proof of no v3 link, so it is read again later
+        log.warning("Peer TLS letters door: the link registry is unreadable at boot; its need is read again later")
+        door.retry_later()
+    elif wanted:
         with contextlib.suppress(Exception):  # published and planned again by the door (``_TlsDoor._failed``)
             await asyncio.to_thread(door.ensure_running)
 

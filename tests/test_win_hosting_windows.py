@@ -104,11 +104,16 @@ pathlib.Path(args["result"]).write_text(json.dumps(out), encoding="utf-8")
 # --- helpers ----------------------------------------------------------------------------------------------------------
 
 def _ps(text: str, *, env: dict | None = None, timeout: int = 900):
-    """Run Windows PowerShell 5.1 (module path reset, errors stop it); the JSON value ``text`` leaves in ``$out``."""
+    """Run Windows PowerShell 5.1 (module path reset, errors stop it); the JSON value ``text`` leaves in ``$out``.
+
+    PowerShell 5.1 turns ``$null`` into no JSON at all (QUAL-18: GetBytes on null), so a script that sets no
+    ``$out`` returns ``None`` through the literal ``null``.
+    """
     body = "\n".join(("$env:PSModulePath = " + script.MODULE_PATH, "$ErrorActionPreference = 'Stop'",
                       "$ProgressPreference = 'SilentlyContinue'", "$out = $null", text,
-                      "[Console]::Out.Write([Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes("
-                      "(ConvertTo-Json -InputObject $out -Depth 6 -Compress))))"))
+                      "$json = [string](ConvertTo-Json -InputObject $out -Depth 6 -Compress)",
+                      "if ($json.Length -eq 0) { $json = 'null' }",
+                      "[Console]::Out.Write([Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($json)))"))
     argv = [win_hosting.windows_paths()["powershell"], "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
             "-EncodedCommand", script.ps_encoded(body)]
     base = {name: value for name, value in os.environ.items() if name.upper() != "PSMODULEPATH"}
@@ -179,13 +184,18 @@ def _finish() -> dict:
     return hosting_setup.operation_view()
 
 
+def _approved(subject: dict) -> None:
+    """The ``consent`` of these direct core calls: the qualifying owner approved each change (the approval itself is
+    tests/test_win_hosting_consent.py)."""
+
+
 def _setup(root, **kw) -> dict:
-    hosting_setup.start_setup(root, **kw)
+    hosting_setup.start_setup(root, **kw, consent=_approved)
     return _finish()
 
 
 def _undo(root) -> dict:
-    hosting_setup.start_undo(root)
+    hosting_setup.start_undo(root, consent=_approved)
     return _finish()
 
 
@@ -352,39 +362,54 @@ def test_uac_admin_reads_real_token(tmp_path):
 
 # --- the elevated steps (changes the computer, then puts it back) -----------------------------------------------------
 
+# A stand-in for the elevated launch (``_launch_elevated``): nothing is started, elevated or not. It answers as the
+# bootstrap's checks before the script promise to, from the SHA-256 values pinned in the bootstrap text: a staged file
+# that no longer matches them, or a result.json already in the folder (``CreateNew`` fails), ends with exit code 3 and
+# no script runs. Whether the real elevated bootstrap keeps that promise is read from its text in
+# tests/test_win_hosting_script.py (test_staging_writes_no_result_and_the_bootstrap_creates_it_new); it is not run here.
+_PINS = re.compile(r"\$scriptHash -ne '([0-9a-f]{64})' -or \$paramsHash -ne '([0-9a-f]{64})'")
+
+
+def _bootstrap_refusal(seen: list):
+    def launch(stage, bootstrap):
+        stage = pathlib.Path(stage)
+        script_sha, params_sha = _PINS.search(bootstrap).groups()
+        staged = tuple(hashlib.sha256((stage / name).read_bytes()).hexdigest() for name in ("script.ps1", "params.json"))
+        seen.append({"pinned": staged == (script_sha, params_sha), "result_there": (stage / "result.json").exists()})
+        assert not seen[-1]["pinned"] or seen[-1]["result_there"], "the stand-in never runs a staged script"
+        return {"error": 0, "exit_code": 3}
+    return launch
+
+
 @mutating
 def test_bootstrap_tampered_script_fails_before_any_setup_command(tmp_path, monkeypatch):
-    """A staged script or params changed after staging is refused by the elevated bootstrap before any command: the
-    outcome is script_tampered, the marker a line added after the script's param block would create never appears, no
-    receipt is kept and the server is exactly as it was."""
+    """Staged bytes changed after staging (an inert comment line in the script, one more action in the params) no
+    longer match what the bootstrap pins, so its refusal (exit code 3, nothing run) is what the app sees: the outcome
+    is script_tampered, no receipt is kept and the server reads exactly as it did. No elevated step runs."""
     before = _snapshot()
     _, line = _keypair(tmp_path, "admin_ed25519")  # an administrator key keeps one elevated action in every plan
-    marker, real = tmp_path / "tampered-script-ran", hosting_setup._launch_elevated
+    seen: list = []
+    refusal = _bootstrap_refusal(seen)
 
     def tampered(name: str):
         def launch(stage, bootstrap):
             staged = pathlib.Path(stage) / name
-            if name == "script.ps1":  # BOM, the param line, then a command the script would run first
-                head, rest = staged.read_bytes()[3:].split(b"\n", 1)
-                added = f"New-Item -ItemType File -Path {script.ps_quote(str(marker))} | Out-Null"
-                staged.write_bytes(b"\xef\xbb\xbf" + head + b"\n" + added.encode("utf-8") + b"\r\n" + rest)
+            if name == "script.ps1":
+                staged.write_bytes(staged.read_bytes() + b"# changed after staging\r\n")
             else:
                 params = json.loads(staged.read_bytes())
                 staged.write_bytes(json.dumps({**params, "actions": [*params["actions"], "password_off"]}).encode())
-            return real(stage, bootstrap)
+            return refusal(stage, bootstrap)
         return launch
 
-    try:
-        for name in ("script.ps1", "params.json"):
-            monkeypatch.setattr(hosting_setup, "_launch_elevated", tampered(name))
-            root = tmp_path / f"tampered-{name.split('.')[0]}"
-            op = _setup(root, key=line)
-            assert (op["state"], op["outcome"]) == ("failed", "script_tampered"), (name, op)
-            assert win_hosting.load_state(root)["receipt"] is None
-            assert not marker.exists()
-            assert _snapshot() == before, name
-    finally:
-        _restore(before)
+    for name in ("script.ps1", "params.json"):
+        monkeypatch.setattr(hosting_setup, "_launch_elevated", tampered(name))
+        root = tmp_path / f"tampered-{name.split('.')[0]}"
+        op = _setup(root, key=line)
+        assert (op["state"], op["outcome"]) == ("failed", "script_tampered"), (name, op)
+        assert win_hosting.load_state(root)["receipt"] is None
+        assert _snapshot() == before, name
+    assert seen == [{"pinned": False, "result_there": False}] * 2
 
 
 @pytest.fixture(scope="module")
@@ -586,7 +611,7 @@ def test_undo_restores_baseline_differences_empty(hosted):
     # A server this Ouroboros installed stays its own after Undo (Carbon C4), so a later Setup turns password login off.
     assert view["server"]["ownership"] == ("ours" if installed else hosted["ownership_before"])
     with pytest.raises(win_hosting.HostingError) as again:
-        hosting_setup.start_undo(hosted["root"])
+        hosting_setup.start_undo(hosted["root"], consent=_approved)
     assert again.value.code == "receipt_missing"
 
 
@@ -679,12 +704,14 @@ def test_a_single_firewall_profile_serializes_as_a_list():
 
 @mutating
 def test_a_result_file_the_account_created_first_is_never_read(tmp_path, monkeypatch):
-    """Astra A2, Neon N2: a result.json this account put in the stage folder before the prompt (bound to the right
-    params, saying applied) is never read as the answer: the bootstrap cannot create its own and stops (3), and the
-    file this account owns fails custody. Nothing on the computer changes."""
+    """Astra A2, Neon N2: a result.json this account put in the stage folder before the launch (made-up data bound to
+    the right params, saying applied) is never read as the answer: the bootstrap could not create its own (the
+    stand-in ends with 3, nothing run), and the real custody check refuses the file this account owns. No receipt is
+    kept and nothing on the computer changes. No elevated step runs."""
     before = _snapshot()
     _, line = _keypair(tmp_path, "admin_ed25519")
-    real = hosting_setup._launch_elevated
+    seen: list = []
+    refusal = _bootstrap_refusal(seen)
 
     def launch(stage, bootstrap):
         stage = pathlib.Path(stage)
@@ -692,17 +719,15 @@ def test_a_result_file_the_account_created_first_is_never_read(tmp_path, monkeyp
         planted = {"version": 2, "kind": "setup", "complete": True, "outcome": "applied", "error": "", "errors": {},
                    "params_sha256": sha, "actions": {"admin_key": "applied"}}
         (stage / "result.json").write_bytes(json.dumps(planted).encode("utf-8"))
-        return real(stage, bootstrap)
+        return refusal(stage, bootstrap)
 
     monkeypatch.setattr(hosting_setup, "_launch_elevated", launch)
-    try:
-        root = tmp_path / "data"
-        op = _setup(root, key=line)
-        assert (op["state"], op["outcome"]) == ("failed", "script_tampered"), op
-        assert win_hosting.load_state(root)["receipt"] is None
-        assert _snapshot() == before
-    finally:
-        _restore(before)
+    root = tmp_path / "data"
+    op = _setup(root, key=line)
+    assert (op["state"], op["outcome"]) == ("failed", "script_tampered"), op
+    assert seen == [{"pinned": True, "result_there": True}]
+    assert win_hosting.load_state(root)["receipt"] is None
+    assert _snapshot() == before
 
 
 # Stand-ins for the network and firewall cmdlets: a function shadows the cmdlet of its name, so the shared PowerShell
@@ -728,39 +753,95 @@ $gone = Set-NetworkPrivate ([pscustomobject]@{ id = '{42}'; name = 'Gone' }) $re
 $after = Get-Categories
 $script:Rows[1].NetworkCategory = 'Public'
 $half = Get-NetworkDifference '{7}' 'Public'
-$back = Set-NetworkPublic '{7}'
+$renamed = [ordered]@{ set = (Set-NetworkPublic '{7}' 'Other LAN'); diff = (Get-NetworkDifference '{7}' 'Public' 'Other LAN') }
+$back = Set-NetworkPublic '{7}' 'Home LAN'
 $out = [ordered]@{ set = $set; gone = $gone; record = $record.network_before; after = $after; half = $half; back = $back;
-    clean = (Get-NetworkDifference '{7}' 'Public'); absent = (Set-NetworkPublic '{42}'); final = (Get-Categories) }
+    clean = (Get-NetworkDifference '{7}' 'Public' 'Home LAN'); absent = (Set-NetworkPublic '{42}' 'Gone');
+    renamed = $renamed; final = (Get-Categories) }
 """)
     assert (out["set"], out["gone"]) == ("applied", "skipped:network_changed")
     assert out["record"] == [{"id": "{7}", "name": "Home LAN", "category": "Public"}]
     assert out["after"] == ["Private", "Private", "Public"]
     assert out["half"] == {"expected": "Public", "observed": "Private"}
-    assert (out["back"], out["clean"], out["absent"]) == ("applied", None, "skipped:network_absent")
+    assert (out["back"], out["clean"], out["absent"]) == ("applied", None, "skipped:network_changed")
+    # RR2 A12: Undo names a network by its identity and name; a profile renamed since Setup is not changed back and
+    # reads as a difference, so its record stays for the owner.
+    assert out["renamed"] == {"set": "skipped:network_changed",
+                              "diff": {"expected": "Public", "observed": "absent_or_renamed"}}
     assert out["final"] == ["Public", "Public", "Public"]
 
 
-_RULE_STUBS = r"""
-$script:Changed = @()
-function Get-NetFirewallRule { $script:Rule }
-function Get-NetFirewallPortFilter { param([Parameter(ValueFromPipeline = $true)]$InputObject) process { $InputObject.Filter } }
-function Set-NetFirewallRule($Name, $Enabled, $Profile) { $script:Changed += [string]$Enabled; $script:Rule.Enabled = [string]$Enabled }
+# Stand-ins for the firewall cmdlets, the firewall service's own Public default and the server's ports, as
+# Get-SshExposure reads them: only these rows exist. RULE_PS defines Get-SshPorts (a real sshd -T) and
+# Get-WindowsPublicDefault (the firewall service), and a later function of the same name replaces an earlier one, so
+# these stand-ins are defined after RULE_PS; the cmdlet stand-ins would shadow the cmdlets in either order.
+_EXPOSURE_STUBS = r"""
+function Get-NetFirewallProfile { [CmdletBinding()] param($Name, $PolicyStore) if ($script:Broken -ceq 'profile') { throw 'access denied' }; $script:Public }
+function Get-NetFirewallRule { [CmdletBinding()] param($Name, $PolicyStore)
+    if ($script:Broken -ceq 'rules' -and -not $Name) { throw 'the policy store could not be read' }
+    $script:Rules | Where-Object { -not $Name -or $_.Name -ceq $Name } }
+function Get-NetFirewallPortFilter { [CmdletBinding()] param([Parameter(ValueFromPipeline = $true)]$InputObject) process { $InputObject.Filter } }
+function Get-NetFirewallApplicationFilter { [CmdletBinding()] param([Parameter(ValueFromPipeline = $true)]$InputObject) process { [pscustomobject]@{ Program = $InputObject.Program } } }
+function Get-SshPorts([string]$Sshd) { if ($script:Broken -ceq 'ports') { throw 'sshd -T exited with code 1' }; $script:Ports }
+function Get-WindowsPublicDefault { if ($script:Broken -ceq 'service') { throw 'the firewall service did not answer' }; $script:Applied }
+function New-Rule($Name, $Profile, $Protocol, $Port, $Program = 'Any', $Action = 'Allow') {
+    [pscustomobject]@{ Name = $Name; DisplayName = $Name; Enabled = 'True'; Direction = 'Inbound'; Action = $Action;
+        Profile = $Profile; Program = $Program; Filter = [pscustomobject]@{ Protocol = $Protocol; LocalPort = @($Port) } }
+}
 """
+_SSHD = r"C:\Windows\System32\OpenSSH\sshd.exe"
+_UNKNOWN = "Windows does not report whether its firewall is on and blocks incoming connections on public networks"
 
 
-@pytest.mark.parametrize("protocol,port,direction,closed", [
-    ("TCP", "22", "Inbound", True), ("UDP", "22", "Inbound", False), ("TCP", "2222", "Inbound", False),
-    ("TCP", "22", "Outbound", False)])
-def test_a_new_servers_first_start_closes_only_its_tcp_22_rule(protocol, port, direction, closed):
-    """Neon RR1 N2: Close-SshRule turns off the rule named OpenSSH-Server-In-TCP only when it is the inbound allow
-    rule for TCP port 22, and returns its earlier state only then; any other rule of that name stays as it was."""
-    out = _ps(_RULE_STUBS + script.RULE_PS + f"""
-$script:Rule = [pscustomobject]@{{ Enabled = 'True'; Direction = '{direction}'; Action = 'Allow'; Profile = 'Any';
-    Filter = [pscustomobject]@{{ Protocol = '{protocol}'; LocalPort = '{port}' }} }}
-$before = Close-SshRule
-$out = [ordered]@{{ before = $before; changed = $script:Changed; enabled = [string]$script:Rule.Enabled }}
+@pytest.mark.parametrize("other,setting,found", [
+    (None, None, ""),
+    (("Wide", "Public", "TCP", "20-25"), None, "admits SSH on public networks"),
+    (("Every port", "Any", "6", "Any"), None, "admits SSH on public networks"),
+    (("Only sshd", "Domain, Private, Public", "TCP", "22", _SSHD), None, "admits SSH on public networks"),
+    (("Keyword", "Public", "TCP", "RPC"), None, "admits ports this check cannot read (RPC)"),
+    (("Datagrams", "Public", "UDP", "22"), None, ""),
+    (("Below", "Public", "TCP", "1-21"), None, ""),
+    (("Home", "Private", "TCP", "22"), None, ""),
+    (("Another program", "Public", "TCP", "22", r"C:\Tools\other.exe"), None, ""),
+    (("Blocked", "Public", "TCP", "22", "Any", "Block"), None, ""),
+    ((script.RULE_NAME, "Private", "TCP", "22"), None, ""),
+    ((script.RULE_NAME, "Domain, Private, Public", "TCP", "22"), None, "admits SSH on public networks"),
+    (None, "$script:Ports = @('2222')", "listen on port 2222"),
+    (None, "$script:Public.Enabled = 'False'", "off for public networks"),
+    (None, "$script:Public.DefaultInboundAction = 'Allow'", "lets connections in on public networks"),
+    (None, "$script:Public.DefaultInboundAction = 'Block'; $script:Broken = 'service'", ""),
+    (None, "$script:Applied.DefaultInboundAction = 1", "lets connections in on public networks"),
+    (None, "$script:Applied.DefaultInboundAction = $null", _UNKNOWN),
+    (None, "$script:Applied.DefaultInboundAction = 2", _UNKNOWN),
+    (None, "$script:Public.Enabled = 'NotConfigured'", ""),
+    (None, "$script:Public.Enabled = 'NotConfigured'; $script:Applied.Enabled = $false", "off for public networks"),
+    (None, "$script:Public.Enabled = 'NotConfigured'; $script:Applied.Enabled = 'True'", _UNKNOWN),
+    (None, "$script:Broken = 'service'", "could not be read (the firewall service did not answer)"),
+    (None, "$script:Broken = 'ports'", "could not be read (sshd -T exited with code 1)"),
+    (None, "$script:Broken = 'rules'", "could not be read (the policy store could not be read)"),
+    (None, "$script:Broken = 'profile'", "could not be read (access denied)"),
+], ids=["clean", "range", "any-port", "program", "keyword", "udp", "range-below", "private", "other-program",
+        "block-rule", "own-rule-private-only", "own-rule-public", "port-2222", "firewall-off", "default-allow",
+        "default-block-set", "default-unset-allow", "default-unset-unreported", "default-unset-unexpected",
+        "enabled-unset-on", "enabled-unset-off", "enabled-unset-unreported", "service-unreadable",
+        "ports-unreadable", "rules-unreadable", "profile-unreadable"])
+def test_a_new_server_starts_only_when_nothing_admits_it_on_a_public_network(other, setting, found):
+    """RR2 A7 and fix 3 (replaces Neon RR1 N2's Close-SshRule): Get-SshExposure reads the server's ports, the Public
+    profile's policy and every enabled inbound allow rule of the effective policy, port ranges and Any included; a
+    port entry it cannot evaluate, and a reading that fails, are reasons to stay stopped. A Public setting the
+    effective policy leaves NotConfigured is read from the firewall service; one it does not report keeps the server
+    stopped. The rule Setup sets is read like any other, so a narrower Private-only one passes. Stand-in cmdlets
+    only: nothing on this computer is read or changed."""
+    rows = [] if other and other[0] == script.RULE_NAME else ["(New-Rule '" + script.RULE_NAME + "' 'Domain, Private' 'TCP' '22')"]
+    if other:
+        rows.append("(New-Rule " + " ".join(script.ps_quote(value) for value in other) + ")")
+    out = _ps(script.RULE_PS + _EXPOSURE_STUBS + f"""
+$script:Public = [pscustomobject]@{{ Enabled = 'True'; DefaultInboundAction = 'NotConfigured' }}
+$script:Applied = [pscustomobject]@{{ Enabled = $true; DefaultInboundAction = 0 }}
+$script:Rules = @({", ".join(rows)})
+$script:Ports = @('22')
+$script:Broken = ''
+{setting or ""}
+$out = Get-SshExposure {script.ps_quote(_SSHD)}
 """)
-    if closed:
-        assert out == {"before": {"enabled": True, "profile": ["Any"]}, "changed": ["False"], "enabled": "False"}
-    else:
-        assert out["before"] is None and out["changed"] in (None, []) and out["enabled"] == "True"
+    assert (found in out) if found else out == "", out

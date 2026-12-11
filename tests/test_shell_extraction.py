@@ -136,8 +136,11 @@ def test_shell_catalog_schema_bytes_and_handler_owners_are_stable():
     # `secret_files_from_settings` alongside `env_from_settings`: private 0600 files for a local macOS/Linux
     # foreground command. The full pin includes run_script's Node module format and the compact Settings help.
     # Rolled for #5201 (static-prefix prose trim across shell schemas; 643cacce... / 5a787f4e... before).
+    # Rolled for repeat-only deduplication on run_script (points shared outputs/scratch/timeout_sec/env_from_settings/
+    # bucket/skill_name to co-resident run_command and removes top-level module_format repeat while preserving the
+    # override trigger) and RESULT_VIEW_PARAMS tightening (0 structure drift; 72b81900... before).
     assert hashlib.sha256(schema_bytes).hexdigest() == (
-        "72b81900b73d57b3208b8093bef2b10d1223bd439b82fe56d8fec20c733924bf"
+        "b8004568bd66be107a96b872a242c2f7896b93b35ae69baa10cb33ebc2216c32"
     )
     original = json.loads(schema_bytes)
     for schema in original:
@@ -158,7 +161,7 @@ def test_shell_catalog_schema_bytes_and_handler_owners_are_stable():
     # derived digest rolled with the one above.
     assert hashlib.sha256(json.dumps(original, sort_keys=True, ensure_ascii=False,
                                     separators=(",", ":")).encode()).hexdigest() == (
-        "07523126cfa778f5d80f09abb5a691da60d115bd77fd02685bb59ca4bd73d60c"
+        "f861e920f8e8c7e0a9ba1c565c1d56b6a0052f087ad3979db4ff0a3eac9d48f7"
     )
     assert {
         entry.name: (entry.handler.__module__, entry.handler.__name__)

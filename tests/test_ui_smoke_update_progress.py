@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -201,8 +202,6 @@ _NOTICE = """() => {
     const pill = document.getElementById('update-pill');
     const close = document.querySelector('.update-notice-close');
     const sidebar = document.getElementById('primary-sidebar').getBoundingClientRect();
-    const token = (name, property) => { const p = close.appendChild(document.createElement('i')); p.style[property] = `var(${name})`;
-        const v = getComputedStyle(p)[property]; p.remove(); return v; };
     const c = getComputedStyle(close);
     // A control's scroll size counts its touch reach: under a coarse pointer the shared hit area (ui.css .ui-hit-area,
     // .btn::after) is an absolute pseudo-element out to 44 px, so a 28 px capsule reads scrollWidth 35 over clientWidth
@@ -231,20 +230,21 @@ _NOTICE = """() => {
              clipped, overflow: document.documentElement.scrollWidth - innerWidth,
              active: document.activeElement?.id || String(document.activeElement?.className || ''),
              closeColor: c.color, pillColor: getComputedStyle(pill).color,
-             // The close is the shared neutral capsule (ui.css .btn.btn-default), never a copy of its paint.
-             closePart: close.classList.contains('btn') && close.classList.contains('btn-default'),
-             closePaint: [c.backgroundColor === token('--surface-capsule', 'backgroundColor'),
-                          c.boxShadow === token('--elev-rest', 'boxShadow'), c.borderTopLeftRadius] };
+             // The close lies inside the capsule (owner 8.12, B): a shared bodiless button on the capsule's own fill.
+             body: box(pill.parentElement),
+             closePart: close.classList.contains('btn') && close.parentElement === pill.parentElement
+                 && pill.parentElement.classList.contains('update-notice'),
+             closePaint: [c.backgroundColor, c.boxShadow, c.borderTopLeftRadius] };
 }"""
 
-# The footer's capsule glyph (its words are its name, read but not drawn): which state it says, its
-# geometry inside the capsule, its ink and its picture.
+# The footer's capsule glyph beside its line word (owner 8.12, B): which state it says, its geometry inside the
+# capsule, its ink and its picture.
 _GLYPH = """() => { const pill = document.getElementById('update-pill'), g = pill.querySelector('.update-pill-glyph');
     const svg = g.querySelector('svg'), s = svg.getBoundingClientRect(), p = pill.getBoundingClientRect();
     const w = pill.querySelector('.update-pill-words').getBoundingClientRect();
     return { says: g.dataset.says, picture: svg.innerHTML, color: getComputedStyle(g).color, w: s.width, h: s.height,
              inside: s.left >= p.left - 0.5 && s.right <= p.right + 0.5 && s.top >= p.top - 0.5 && s.bottom <= p.bottom + 0.5,
-             centred: Math.abs((s.left + s.right - p.left - p.right) / 2) <= 0.5 && Math.abs((s.top + s.bottom - p.top - p.bottom) / 2) <= 0.5,
+             centred: Math.abs((s.top + s.bottom - p.top - p.bottom) / 2) <= 0.5 && s.right <= w.left + 0.5,
              words: w.width * w.height }; }"""
 
 
@@ -253,7 +253,7 @@ _GLYPH_SLACK = 0.05   # an engine's rectangle is float-rounded: Chromium reports
 
 
 def _drawn(page, says):
-    """The capsule draws the glyph of `says`, whole and centred in it, its words unseen. Only the capsule's own
+    """The capsule draws the glyph of `says`, whole and on its middle line, beside its line word. Only the capsule's own
     transitions are waited on (bounded): a page behind it, as the Updates panel in WebKit, may hold one that never ends."""
     page.wait_for_function("() => (document.getElementById('update-pill')?.getAnimations({subtree: true}) || [])"
                            ".every((a) => a.playState !== 'running')")
@@ -264,7 +264,7 @@ def _drawn(page, says):
     assert glyph["w"] == pytest.approx(_GLYPH_SIDE, abs=_GLYPH_SLACK), glyph
     assert glyph["h"] == pytest.approx(_GLYPH_SIDE, abs=_GLYPH_SLACK), glyph
     assert abs(glyph["w"] - glyph["h"]) <= _GLYPH_SLACK, glyph
-    assert glyph["inside"] and glyph["centred"] and glyph["words"] <= 1, glyph
+    assert glyph["inside"] and glyph["centred"] and glyph["words"] > 1, glyph
     return glyph
 
 
@@ -291,8 +291,8 @@ def _rested(page, selector):
                              new Promise((resolve) => setTimeout(resolve, 2000))]); }""", selector)
 
 
-# The close's focus ring against its capsule: the close stands beside the capsule on the version's own line (the
-# column's foot, owner 25.11), and the ring's outer edge stays clear of the capsule it stands beside.
+# The close's focus ring against the capsule's word: the close lies inside the capsule after its word (owner 8.12, B),
+# and the ring's outer edge stays clear of the word's button before it.
 _RING = """() => { const c = document.querySelector('.update-notice-close'), s = getComputedStyle(c);
     const p = document.getElementById('update-pill').getBoundingClientRect();
     const r = c.getBoundingClientRect(), out = parseFloat(s.outlineOffset) + parseFloat(s.outlineWidth);
@@ -304,7 +304,7 @@ _RING = """() => { const c = document.querySelector('.update-notice-close'), s =
 @pytest.mark.parametrize("engine", ["chromium", "webkit"])
 def test_update_indicator_failure_closes_on_its_notice_and_success_stays_in_the_panel(direct_server, tmp_path, width, engine):
     """Owners 3A and 1B (#1818): a running stage and a failed or unconfirmed outcome stay on the existing capsule, the
-    last until the close beside it hides it (this browser, this attempt); a confirmed success never wears it and never
+    last until the close inside it hides it (this browser, this attempt); a confirmed success never wears it and never
     masks a newer version, its record being the Dashboard panel's alone; a needed restart keeps its words and draws its
     own glyph, never the stage's (the foot shows the capsule's glyph alone). A reviewed resolution at work is a stage;
     stopped short (its gate blocked, its local work awaiting recovery) it draws the bell in the stage's neutral ink and
@@ -366,13 +366,15 @@ def test_update_indicator_failure_closes_on_its_notice_and_success_stays_in_the_
             check, settings = page.locator("#nav-version-check"), page.locator('.nav-rail [data-nav-page="settings"]')
             foot = page.locator("#primary-sidebar .sidebar-foot-meta")
             # A stage names itself and has no close: it ends by itself, with the attempt.
-            expect(pill).to_have_text("Stopping work…")
+            expect(pill).to_have_text("Updating…")  # the line word (owner 8.12, B); the sentence is its title
+            expect(pill).to_have_attribute("title", "Stopping worker processes…")
             expect(close).to_be_hidden()
             stage = _drawn(page, "stage")
             page.locator("#primary-sidebar .sidebar-foot-meta").screenshot(path=str(evidence / f"update-foot-{engine}-{width}-stage.png"))
-            # A failure stays, with its own close beside the capsule on the version's one line, in the capsule's ink.
+            # A failure stays, with its own close inside the capsule at the version line's end, in the capsule's ink.
             conclude(page)
-            expect(pill).to_have_text("Update not applied")
+            expect(pill).to_have_text("Failed")
+            expect(pill).to_have_attribute("title", re.compile(r"^No update was applied\."))
             expect(pill).to_have_attribute("data-tone", "error")
             expect(close).to_be_visible()
             _settled(page)
@@ -380,22 +382,24 @@ def test_update_indicator_failure_closes_on_its_notice_and_success_stays_in_the_
             assert failure["color"] == page.evaluate(_NOTICE)["pillColor"], ("the warning in the failure's ink", failure)
             notice = page.evaluate(_NOTICE)
             middle = lambda box: box["y"] + box["h"] / 2
-            assert notice["close"]["x"] >= notice["pill"]["r"] - 0.5, ("the close stands beside the capsule", notice)
+            assert notice["close"]["x"] >= notice["pill"]["r"] - 0.5, ("the close follows the capsule's word", notice)
+            inside = lambda q, o: q["x"] >= o["x"] - 0.5 and q["r"] <= o["r"] + 0.5 and q["y"] >= o["y"] - 0.5 and q["b"] <= o["b"] + 0.5
+            assert inside(notice["close"], notice["body"]) and inside(notice["pill"], notice["body"]), ("inside the capsule", notice)
             assert abs(middle(notice["close"]) - middle(notice["pill"])) <= 0.5, ("on its line", notice)
             assert notice["close"]["w"] >= 24 and notice["close"]["h"] >= 24, ("a real pointer target", notice)
             assert notice["pill"]["r"] <= notice["sidebar"]["r"] and not notice["clipped"] and notice["overflow"] <= 0, notice
             # Each one's touch reach and focus ring stay inside the column's clip: the scroller would cut them there.
             assert notice["reachInside"], ("a finger's reach and the ring are never cut by the column", notice)
             assert notice["closeColor"] == notice["pillColor"], ("the close takes the capsule's ink", notice)
-            assert notice["closePart"] and notice["closePaint"] == [True, True, "999px"], ("the shared capsule", notice)
-            # Under a coarse pointer the drawn 24 px circle gains the shared 44 px hit area (`.ui-hit-area`).
+            assert notice["closePart"] and notice["closePaint"] == ["rgba(0, 0, 0, 0)", "none", "999px"], ("bodiless, inside", notice)
+            # Under a coarse pointer the drawn circle (the foot line's own height) gains the shared 44 px hit area (`.ui-hit-area`).
             coarse = page.evaluate("matchMedia('(pointer: coarse)').matches")
             if coarse:
                 hit = page.evaluate("""() => { const c = document.querySelector('.update-notice-close'), s = getComputedStyle(c, '::after');
                     const p = document.getElementById('update-pill'), ps = getComputedStyle(p, '::after');
                     return [parseFloat(s.width), parseFloat(s.height),
-                            c.getBoundingClientRect().left + parseFloat(s.left)
-                            - (p.getBoundingClientRect().right - parseFloat(ps.right))]; }""")
+                            c.getBoundingClientRect().left + c.clientLeft + parseFloat(s.left)
+                            - (p.getBoundingClientRect().right - p.clientLeft - parseFloat(ps.right))]; }""")
                 assert hit[0] >= 44 and hit[1] >= 44, ("a touch target of at least 44 px", hit)
                 assert hit[2] >= -0.5, ("its reach stops short of the capsule's beside it", hit)
                 # The capsule's own scroll size counts that reach (the old reading); set aside, nothing it draws is cut.
@@ -446,7 +450,8 @@ def test_update_indicator_failure_closes_on_its_notice_and_success_stays_in_the_
             # The next attempt is a new notice, closable; an unconfirmed outcome stays beside a newer version, and
             # pressing the close with a pointer hides it the same way.
             conclude(page, operation_id="attempt-b", outcome="unknown", reason="no_completion_record", work_stop="", blockers=[])
-            expect(pill).to_have_text("Update outcome unconfirmed")
+            expect(pill).to_have_text("Unclear")
+            expect(pill).to_have_attribute("title", re.compile(r"^The last update outcome is unconfirmed\."))
             expect(pill).to_have_attribute("data-tone", "neutral")
             expect(close).to_be_visible()
             box = pill.bounding_box()
@@ -461,7 +466,8 @@ def test_update_indicator_failure_closes_on_its_notice_and_success_stays_in_the_
                 second.route("**/api/update/status**", lambda route: route.fulfill(json=status))
                 second.goto(direct_server, wait_until="domcontentloaded")
                 second.wait_for_function("window.__testSockets?.some(s => s.readyState === 1)")
-                expect(second.locator("#update-pill")).to_have_text("Update outcome unconfirmed")
+                expect(second.locator("#update-pill")).to_have_text("Unclear")
+                expect(second.locator("#update-pill")).to_have_attribute("title", re.compile(r"^The last update outcome is unconfirmed\."))
             finally:
                 other.close()
             close.click()
@@ -510,11 +516,12 @@ def test_update_indicator_failure_closes_on_its_notice_and_success_stays_in_the_
             _sidebar(page, width)
             conclude(page, operation_id="attempt-d", active=False, outcome="", result="restart_required", restart_required=True,
                      stage="stopping_services", blockers=["service:mcp"], work_stop="invoked")
-            expect(pill).to_have_text("Restart needed")
+            expect(pill).to_have_text("Restart")
+            expect(pill).to_have_attribute("title", "The update needs a restart to finish.")
             expect(close).to_be_hidden()
-            # The capsule's glyph must distinguish a needed step from work still in progress.
+            # Both are neutral (owner 8.12, B): the glyph and the visible word tell a needed step from work in progress.
             restart = _drawn(page, "restart")
-            assert restart["picture"] != stage["picture"] and restart["color"] != stage["color"], (restart, stage)
+            assert restart["picture"] != stage["picture"], (restart, stage)
             page.locator("#primary-sidebar .sidebar-foot-meta").screenshot(path=str(evidence / f"update-foot-{engine}-{width}-restart.png"))
             # A failed retention write remains visible in the preserved Dashboard record, including after restart is needed.
             if width < 720:
@@ -537,10 +544,12 @@ def test_update_indicator_failure_closes_on_its_notice_and_success_stays_in_the_
             # neutral ink, with no close and the version plain.
             _sidebar(page, width)
             show(page, update_progress=resolver, update_tx=tx("assisted_resolution"))
-            expect(pill).to_have_text("Resolving update…")
+            expect(pill).to_have_text("Updating…")
+            expect(pill).to_have_attribute("title", "A reviewed resolution owns this update.")
             expect(close).to_be_hidden()
             show(page, update_tx=tx("gate_blocked"))
-            expect(pill).to_have_text("Update not concluded")
+            expect(pill).to_have_text("Unfinished")
+            expect(pill).to_have_attribute("title", "This update has not concluded yet.")
             expect(pill).to_have_attribute("data-tone", "neutral")
             blocked = _drawn(page, "unresolved")
             assert blocked["picture"] != stage["picture"] and blocked["color"] == stage["color"], (blocked, stage)
@@ -568,12 +577,14 @@ def test_update_indicator_failure_closes_on_its_notice_and_success_stays_in_the_
             # was, still with no close; its press opens the panel's Restart now, which says the state once.
             _sidebar(page, width)
             show(page, update_tx=tx("pending_boot_smoke", pre_restart_smoke="pending"))
-            expect(pill).to_have_text("Checking update…")
+            expect(pill).to_have_text("Updating…")
+            expect(pill).to_have_attribute("title", "Checking the update and dependencies…")
             checking = _drawn(page, "stage")
             assert (checking["picture"], checking["color"]) == (stage["picture"], stage["color"]), checking
             expect(close).to_be_hidden()
             show(page, update_tx=tx("pending_boot_smoke", pre_restart_smoke="passed"))
-            expect(pill).to_have_text("Restart needed")
+            expect(pill).to_have_text("Restart")
+            expect(pill).to_have_attribute("title", "An update is waiting for a restart to finish.")
             ready = _drawn(page, "restart")
             assert (ready["picture"], ready["color"]) == (restart["picture"], restart["color"]), ("one look", ready, restart)
             page.wait_for_timeout(300)
@@ -588,7 +599,8 @@ def test_update_indicator_failure_closes_on_its_notice_and_success_stays_in_the_
             # Its local work awaiting recovery defers that restart: the bell again, no close.
             _sidebar(page, width)
             show(page, update_tx=tx("pending_boot_smoke", pre_restart_smoke="passed", local_work_recovery=True))
-            expect(pill).to_have_text("Update not concluded")
+            expect(pill).to_have_text("Unfinished")
+            expect(pill).to_have_attribute("title", "This update has not concluded yet.")
             _drawn(page, "unresolved")
             expect(close).to_be_hidden()
 
@@ -596,7 +608,8 @@ def test_update_indicator_failure_closes_on_its_notice_and_success_stays_in_the_
             # focus and goes with no check to take it: the focus lands on the rail's Settings, never on Main's card.
             show(page, event="update_status_ready", managed=False, update_tx={"active": False},
                  update_progress={**refusal, "operation_id": "attempt-u", "outcome_at": stamp(2)})
-            expect(pill).to_have_text("Update not applied")
+            expect(pill).to_have_text("Failed")
+            expect(pill).to_have_attribute("title", re.compile(r"^No update was applied\."))
             expect(close).to_be_visible()
             pill.focus()
             page.keyboard.press(tab)
@@ -606,7 +619,8 @@ def test_update_indicator_failure_closes_on_its_notice_and_success_stays_in_the_
             assert page.evaluate(_FOCUS) == _BESIDE, page.evaluate(_FOCUS)
             show(page, update_progress={"operation_id": "attempt-s", "current_generation": True, "active": True,
                                         "stage": "applying", "started_at": stamp(3)})
-            expect(pill).to_have_text("Applying update…")
+            expect(pill).to_have_text("Updating…")
+            expect(pill).to_have_attribute("title", "Applying the update…")
             pill.focus()
             assert page.evaluate(_FOCUS)["id"] == "update-pill", page.evaluate(_FOCUS)
             show(page, update_progress={"operation_id": "attempt-s", "current_generation": True, "active": False,

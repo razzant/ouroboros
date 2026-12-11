@@ -82,8 +82,9 @@ def _unattributed(capsule: dict) -> dict:
 
 
 def _undated(capsule: dict) -> dict:
-    """The same note as a release before notes carried their write time wrote it: its old label, no ``written_at``."""
-    legacy = copy.deepcopy(capsule)
+    """The same note as a release before notes carried their write time wrote it: its old label, no ``written_at``,
+    returned as the mind's own turn (``assistant``), as notes were until they returned as host rows."""
+    legacy = {**copy.deepcopy(capsule), "role": "assistant"}
     block = legacy["content"][0]
     block["text"] = "[Actor-authored working view; exact source retained by checkpoint]\n" + block["text"].partition("\n")[2]
     del block["_context_capsule"]["written_at"]

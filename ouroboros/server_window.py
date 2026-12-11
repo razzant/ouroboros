@@ -242,10 +242,9 @@ def read_root_window(base_url: str, model: str, headers: Optional[Dict[str, str]
     import httpx
 
     if get is None:
-        from ouroboros.net_transport import verify_kwargs
+        from ouroboros.net_transport import model_read_get
 
-        def get(url, **kwargs):
-            return httpx.get(url, **kwargs, **verify_kwargs())
+        get = model_read_get
 
     root, wanted = server_root(base_url), wanted_ids(model)
     if not root:
@@ -292,16 +291,14 @@ def read_metadata_window(model: str, base_url: str, api_key: str, *, provider: s
     The caller supplies the route key and evidence root; this reader never resolves another connection.
     """
     try:
-        import httpx
-
         headers = dict(headers or {})
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
-        from ouroboros.net_transport import verify_kwargs
+        from ouroboros.net_transport import model_read_get
         from ouroboros.opencode_go import compatible_models_url, go_client_headers, go_model_limits, is_go_chat_route
 
         headers.update(go_client_headers(provider, base_url))
-        resp = httpx.get(compatible_models_url(provider, base_url), headers=headers, timeout=5.0, **verify_kwargs())
+        resp = model_read_get(compatible_models_url(provider, base_url), headers=headers, timeout=5.0)
         resp.raise_for_status()
         payload = resp.json()
         items = payload.get("data") if isinstance(payload, dict) else payload

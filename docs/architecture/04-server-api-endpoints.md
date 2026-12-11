@@ -162,11 +162,21 @@ Files routes (`/api/files/*`, `gateway/files.py::file_browser_routes()`; parity:
 | GET | `/api/desktop/background` | |
 | POST | `/api/desktop/background` | persists `OUROBOROS_DESKTOP_KEEP_RUNNING`; `owner_audit` |
 | GET | `/api/windows-hosting/status` | Windows hosting (§12; CLIENT_CONTRACT §11) |
-| POST | `/api/windows-hosting/enable` | `owner_audit` |
-| POST | `/api/windows-hosting/setup` | 202 |
-| POST | `/api/windows-hosting/undo` | 202 |
-| POST | `/api/windows-hosting/authorize-key` | 200/202 |
+| POST | `/api/windows-hosting/enable` | `owner_audit`; approved preview |
+| POST | `/api/windows-hosting/setup` | 202; approved preview |
+| POST | `/api/windows-hosting/undo` | 202; approved preview |
+| POST | `/api/windows-hosting/authorize-key` | 200/202; approved preview |
 | POST | `/api/windows-hosting/commands` | |
+| POST | `/api/windows-hosting/revoke-key` | one managed key; approved preview |
+| POST | `/api/windows-hosting/preview` | passive; approved by the desktop app's private channel or, when `remote`, a passkey |
+| GET | `/api/windows-hosting/preview/{preview_id}` | |
+| GET | `/api/windows-hosting/passkeys` | passkeys that approve own-key and passkey changes (python-fido2) |
+| POST | `/api/windows-hosting/passkeys/register/begin` | https origin |
+| POST | `/api/windows-hosting/passkeys/register/finish` | pending until added |
+| POST | `/api/windows-hosting/passkeys/add` | approved preview (desktop app first) |
+| POST | `/api/windows-hosting/passkeys/remove` | approved preview; withdraws unused approvals |
+| POST | `/api/windows-hosting/passkeys/approve/begin` | `remote` preview only |
+| POST | `/api/windows-hosting/passkeys/approve/finish` | user verification, counter |
 | GET | `/api/model-catalog` | scopes/batch: CLIENT_CONTRACT §14 |
 | POST | `/api/openai-compatible/models` | |
 | POST | `/api/providers/test` | |
@@ -203,9 +213,9 @@ Files routes (`/api/files/*`, `gateway/files.py::file_browser_routes()`; parity:
 | POST | `/api/reset/v1` | confirmed intent (CLIENT_CONTRACT §15) |
 | GET | `/api/git/log` | |
 | POST | `/api/git/rollback` | |
-| POST | `/api/git/promote` | |
+| POST | `/api/git/promote` | off-loop recovery-point promotion under the managed update lock |
 | GET | `/api/update/status` | passive, no network/prose |
-| POST | `/api/update/check` | |
+| POST | `/api/update/check` | fetching check, unchanged by the 6 h background probe (`03`, `05`) |
 | POST | `/api/update/preflight` | |
 | POST | `/api/update/description` | |
 | POST | `/api/update/apply` | |

@@ -2,8 +2,8 @@
 
 ``state/peer_links.json`` and ``state/server_port.bindings.json`` are written so that only this account may read or
 replace them. Files never lists, reads, serves or writes them, the folders ``state/peer_links``, ``state/peer_tls`` and
-``state/peer`` with everything in them, the Windows hosting state (``state/win_hosting.json``, copies of it set aside
-as unreadable, ``state/win_hosting_stage``), the siblings their writers stage beside them, or another spelling of any
+``state/peer`` with everything in them, the Windows hosting state (``state/win_hosting.json``, its trusted passkeys
+``state/win_hosting_passkeys.json``, copies set aside as unreadable, ``state/win_hosting_stage``), the siblings their writers stage beside them, or another spelling of any
 of them (a link to it, another case, a hard link). A client about to trust the recorded server port reads it through
 ``server_process.read_verified_service_binding``.
 """
@@ -252,13 +252,16 @@ def test_peer_state_is_recognised_by_both_predicates(tmp_path):
 
 
 def _hosting_state(data: pathlib.Path) -> dict[str, pathlib.Path]:
-    """The Windows hosting state: its state file, a copy of it set aside as unreadable, and an elevated step's stage
-    folder, each file holding ``HELD``, beside ordinary state."""
+    """The Windows hosting state: its state file, its list of trusted passkeys, copies set aside as unreadable, the
+    writers' landing files and an elevated step's stage folder, each file holding ``HELD``, beside ordinary state."""
     state = data / "state"
     made = {
         "hosting state": state / "win_hosting.json",
         "set aside": state / "win_hosting.json.unreadable-1796700000000000000",
         "state landing": state / ".win_hosting.json.tmp.1.2.abcd1234",
+        "passkey list": state / "win_hosting_passkeys.json",
+        "passkey landing": state / ".win_hosting_passkeys.json.tmp.1.2.abcd1234",
+        "passkey set aside": state / "win_hosting_passkeys.json.unreadable-1796700000000000000",
         "stage result": state / "win_hosting_stage" / "op-1" / "result.json",
         "stage params": state / "win_hosting_stage" / "op-1" / "params.json",
         "stage script": state / "win_hosting_stage" / "op-1" / "script.ps1",
@@ -299,10 +302,12 @@ def test_files_never_reach_windows_hosting_state(tmp_path, monkeypatch):
                 moved = client.post("/api/files/transfer",
                                     json={"source_path": rel, "destination_dir": "data/notes", "mode": mode})
                 assert moved.status_code == 403, (mode, rel, moved.status_code)
-        for rel in ("data/state/win_hosting.json.unreadable-5", "data/state/win_hosting_stage/op-2/result.json"):
+        for rel in ("data/state/win_hosting.json.unreadable-5", "data/state/win_hosting_stage/op-2/result.json",
+                    "data/state/.win_hosting_passkeys.json.editing", "data/state/WIN_HOSTING_PASSKEYS.JSON"):
             created = client.post("/api/files/write", json={"path": rel, "content": "new", "create": True})
             assert created.status_code == 403, (rel, created.status_code)
         for folder, name in (("data/state", "win_hosting.json"), ("data/state", "win_hosting.json.unreadable-7"),
+                             ("data/state", "win_hosting_passkeys.json"), ("data/state", "Win_Hosting_Passkeys.JSON"),
                              ("data/state/win_hosting_stage/op-1", "result.json")):
             sent = client.post("/api/files/upload", data={"path": folder}, files={"file": (name, b"new")})
             assert sent.status_code == 403, (folder, name, sent.status_code)
@@ -319,8 +324,8 @@ def test_files_never_reach_windows_hosting_state(tmp_path, monkeypatch):
 
 
 def test_hosting_state_is_recognised_by_both_predicates(tmp_path):
-    """The hosting state file (and a hard link of it), a copy set aside with a numeric suffix and anything in the
-    stage folder are protected; another suffix, the same names elsewhere and ordinary state are not."""
+    """The hosting state file and its passkey list (with hard links of them, in any case, and their writers' and
+    Files' staging siblings), a copy set aside with a numeric suffix and anything in the stage folder are protected; another suffix, the same names elsewhere and ordinary state are not."""
     from ouroboros.peer_link_store import is_secret_file, may_be_secret_file
 
     data = tmp_path / "data"
@@ -328,13 +333,19 @@ def test_hosting_state_is_recognised_by_both_predicates(tmp_path):
     for path in made.values():
         assert may_be_secret_file(path) and is_secret_file(path, data), path
     for name in ("WIN_HOSTING.JSON", "win_hosting.json.unreadable-12", "win_hosting_stage/new/result.json",
-                 "win_hosting_stage", "win_hosting.json.lock"):
+                 "win_hosting_stage", "win_hosting.json.lock", "Win_Hosting_Passkeys.Json",
+                 "win_hosting_passkeys.json.lock", ".win_hosting_passkeys.json.uploading",
+                 ".win_hosting_passkeys.json.editing", "win_hosting_passkeys.json.unreadable-3"):
         assert may_be_secret_file(state / name) and is_secret_file(state / name, data), name
     for ordinary in (state / "win_hosting.json.unreadable-x", state / "win_hosting.json.bak",
-                     data / "win_hosting.json", state / "skills" / "x" / "win_hosting.json"):
+                     data / "win_hosting.json", state / "skills" / "x" / "win_hosting.json",
+                     state / "win_hosting_passkeys.json.bak", data / "win_hosting_passkeys.json"):
         assert not is_secret_file(ordinary, data), ordinary
     os.link(made["hosting state"], data / "notes" / "hosting-copy")
     assert is_secret_file(data / "notes" / "hosting-copy", data)
+    os.link(made["passkey list"], data / "notes" / "passkeys-copy")
+    assert is_secret_file(data / "notes" / "passkeys-copy", data), "the passkey list under another name"
+    assert is_secret_file(data / "state" / ".." / "state" / "win_hosting_passkeys.json", data), "another path spelling"
 
 
 def test_identity_proves_nothing_on_a_disk_without_file_ids(tmp_path, monkeypatch):
@@ -447,8 +458,10 @@ def test_verified_service_binding_is_a_live_regular_record(tmp_path):
         server_process.read_verified_service_binding(tmp_path, "host_service")
     ended = int(subprocess.run([sys.executable, "-c", "import os; print(os.getpid())"], capture_output=True,
                                text=True, check=True, timeout=60).stdout)
+    # The process identity the platform records: Windows names its creation time, POSIX its start time (QUAL-18).
+    started = "creation_time" if main["fingerprint"].get("source") == "windows_creation_time" else "start_time"
     for record in ({"main": {**main, "pid": ended}},
-                   {"main": {**main, "fingerprint": {**main["fingerprint"], "start_time": "another-start"}}}):
+                   {"main": {**main, "fingerprint": {**main["fingerprint"], started: "another-start"}}}):
         path.write_text(json.dumps(record), encoding="utf-8")
         with pytest.raises(ConnectionCLIError):
             server_process.read_verified_service_binding(tmp_path)

@@ -343,7 +343,9 @@ class _LiveHost(LinkStand):
         super().__init__(base, monkeypatch)
         self.alias, self._door_file = alias, base / "door.json"
         # The shim goes where this account's SSH sessions look: the test session has a LOCALAPPDATA of its own.
-        told = peer_ssh.run_ssh_command(alias, "cmd /c echo %LOCALAPPDATA%", drive_root=self.root, timeout_sec=60.0)
+        # Straight to sshd's cmd.exe, as the product's own commands go: a nested ``cmd /c`` came back with a stray
+        # closing quote (QUAL-18 ``C:\...\Local"``).
+        told = peer_ssh.run_ssh_command(alias, "echo %LOCALAPPDATA%", drive_root=self.root, timeout_sec=60.0)
         local = pathlib.Path(told.stdout.strip())
         assert told.ok and local.is_absolute() and local.is_dir(), f"ssh {alias} named no LOCALAPPDATA: {told}"
         self.shim = local / "Ouroboros" / "bin" / "ouroboros.cmd"

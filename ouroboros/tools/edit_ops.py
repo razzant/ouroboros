@@ -124,6 +124,8 @@ _FILE_ROOT_DESCRIPTION = (
     "When omitted, relative paths use active_workspace; absolute paths select the permitted "
     "physical root (including user_files for home paths). Explicit roots remain explicit."
 )
+# Reference for sibling file tools co-resident with read_file (standing in every mode, Nano included).
+_FILE_ROOT_REF = "Resource root (same rules when omitted as read_file.root)."
 
 
 # ---------------------------------------------------------------------------
@@ -248,12 +250,14 @@ def _resolve_edit_target(
         )
     target = pathlib.Path(binding.target_path)
     try:
-        rel = target.relative_to(binding.base_path).as_posix()
+        rel = safe_relpath(target.relative_to(binding.base_path).as_posix())
     except ValueError:
-        return None, "", None, f"⚠️ {error_tag}: selected target escapes its repository root."
+        if binding.root != "user_files" or not target.is_absolute():
+            return None, "", None, f"⚠️ {error_tag}: selected target escapes its repository root."
+        rel = str(target)
     if reason := _edit_mutation_block(ctx, binding, path):
         return None, "", None, f"⚠️ {error_tag}: {reason}"
-    return target, safe_relpath(rel), binding, ""
+    return target, rel, binding, ""
 
 
 def _runtime_mode() -> str:
@@ -1565,7 +1569,7 @@ def get_tools() -> List[ToolEntry]:
             ),
             "parameters": {"type": "object", "properties": {
                 "patch": {"type": "string", "description": "The full patch text (envelope lines optional)."},
-                "root": {"type": "string", "enum": ["active_workspace", "system_repo", "runtime_data", "task_drive", "artifact_store", "user_files", "skill_payload"], "description": _FILE_ROOT_DESCRIPTION},
+                "root": {"type": "string", "enum": ["active_workspace", "system_repo", "runtime_data", "task_drive", "artifact_store", "user_files", "skill_payload"], "description": _FILE_ROOT_REF},
                 "bucket": {"type": "string", "description": "Skill payload bucket for root=skill_payload."},
                 "skill_name": {"type": "string", "description": "Skill slug for root=skill_payload."},
                 "force": {"type": "boolean", "default": False, "description": "Confirm an intentional shrink (>30% smaller); required to delete a file outside the repo roots."},
@@ -1587,7 +1591,7 @@ def get_tools() -> List[ToolEntry]:
                 "edits": {"type": "array", "items": {"type": "object",
                     "properties": {k: dict(v) for k, v in _EDIT_BATCH_ITEM_PROPERTIES.items()},
                     "required": list(_EDIT_BATCH_ITEM_REQUIRED)}},
-                "root": {"type": "string", "enum": ["active_workspace", "system_repo", "runtime_data", "task_drive", "artifact_store", "user_files", "skill_payload"], "description": _FILE_ROOT_DESCRIPTION},
+                "root": {"type": "string", "enum": ["active_workspace", "system_repo", "runtime_data", "task_drive", "artifact_store", "user_files", "skill_payload"], "description": _FILE_ROOT_REF},
                 "bucket": {"type": "string", "description": "Skill payload bucket for root=skill_payload."},
                 "skill_name": {"type": "string", "description": "Skill slug for root=skill_payload."},
                 "force": {"type": "boolean", "default": False, "description": "Confirm an intentional shrink (>30% smaller)."},

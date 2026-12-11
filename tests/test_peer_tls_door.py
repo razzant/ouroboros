@@ -483,6 +483,90 @@ def test_hosting_means_the_switch_a_receiver_v3_link_or_a_live_v3_invitation(tmp
     assert not peer_door.tls_hosting(third)
 
 
+def _unreadable_registry(monkeypatch) -> None:
+    def refuse(_root):
+        raise OSError("the link registry could not be read")
+
+    monkeypatch.setattr(peer_link_store, "read_registry", refuse)
+
+
+def _door_spy(root: pathlib.Path, *, generation: int = 0):
+    """A ``_TlsDoor`` whose start and planning are recorded instead of run (no loop, no listener)."""
+    door = peer_door._TlsDoor(root, loop=SimpleNamespace())
+    door._generation, calls = generation, []
+    door.ensure_running = lambda: calls.append("start") or {}
+    door.retry_later = lambda: calls.append("plan")
+    return door, calls
+
+
+def test_an_unreadable_link_registry_is_unknown_never_proof_of_no_v3_link(tmp_path, monkeypatch):
+    """RR2 A6: the need for the TLS door is unknown (``None``) while the registry cannot be read and nothing else
+    says this installation hosts; the switch alone still answers yes."""
+    root = _root(tmp_path)
+    _unreadable_registry(monkeypatch)
+    assert peer_door.tls_door_need(root) is None
+    assert peer_door.tls_door_wanted(root) is False and peer_door.tls_door_wanted(root, unreadable=True) is True
+    peer_door.set_tls_hosting(root, True)
+    try:
+        assert peer_door.tls_door_need(root) is True
+    finally:
+        peer_door.set_tls_hosting(root, False)
+
+
+def test_boot_with_an_unreadable_registry_reads_the_need_again_later(tmp_path, monkeypatch):
+    """RR2 A6: at boot an unreadable registry starts no door and plans the existing retry, which reads the need
+    again: still unknown plans once more; readable with a v3 link starts the door; readable without one stops."""
+    root = _root(tmp_path)
+    monkeypatch.setattr(peer_channel, "is_channel_supported", lambda: True)
+    planned, started = [], []
+    monkeypatch.setattr(peer_door._TlsDoor, "retry_later", lambda self: planned.append(self))
+    monkeypatch.setattr(peer_door._TlsDoor, "ensure_running", lambda self: started.append(self) or {})
+    _unreadable_registry(monkeypatch)
+    boot = SimpleNamespace()
+    try:
+        asyncio.run(peer_door.arm_tls_door(root, boot))
+    finally:
+        with peer_door._TLS_DOORS_LOCK:
+            peer_door._TLS_DOORS.pop(peer_door.peer_channel._canonical_root(root), None)
+    assert len(planned) == 1 and started == []
+
+    door, calls = _door_spy(root)
+    door._retry_now()
+    assert calls == ["plan"]
+    monkeypatch.undo()
+    door, calls = _door_spy(root)
+    door._retry_now()
+    assert calls == []  # readable and nothing needs the door: no start, no further plan
+    from ouroboros import peer_ssh_manager
+
+    _seed(root, links={"b" * 32: _v3_link("opener")})
+    synced = []
+    monkeypatch.setattr(peer_ssh_manager, "sync_all", lambda root_arg: synced.append(root_arg))  # no SSH here
+    door, calls = _door_spy(root)
+    door._retry_now()
+    assert calls == ["start"] and synced == [root]
+
+
+def test_a_planned_start_keeps_trying_a_door_that_ran_and_respects_stop_and_panic(tmp_path, monkeypatch):
+    """RR2 A6: a door that ran before keeps being started while the registry is unreadable; a stopped door or a
+    Panic in progress starts nothing and plans nothing."""
+    from ouroboros import peer_ssh
+
+    root = _root(tmp_path)
+    _unreadable_registry(monkeypatch)
+    door, calls = _door_spy(root, generation=1)
+    door._retry_now()
+    assert calls == ["start"]
+    door, calls = _door_spy(root, generation=1)
+    door._stopped = True
+    door._retry_now()
+    assert calls == []
+    monkeypatch.setattr(peer_ssh, "_MODULE_PANIC_REQUESTED", True)
+    door, calls = _door_spy(root, generation=1)
+    door._retry_now()
+    assert calls == []
+
+
 # ── door tags and the closed admission table ──────────────────────────────────────────────────────────────────────
 
 
@@ -639,7 +723,9 @@ def test_a_v3_invitation_with_another_shape_is_refused(override):
 
 
 _WRONG_TYPES = [{"install_id": 7}, {"install_id": ""}, {"token": None}, {"token": ""}, {"key_sha256": ["0" * 64]},
-                {"key_sha256": ""}, {"label": 1}, {"link_id": 12345678}, {"may_start": "true"}, {"may_start": 1},
+                {"key_sha256": ""}, {"key_sha256": "0" * 63}, {"key_sha256": "A" * 64}, {"key_sha256": "z" * 64},
+                {"key_sha256": " " + "0" * 64}, {"label": 1}, {"link_id": 12345678}, {"may_start": "true"},
+                {"may_start": 1},
                 {"expires_at": 4102444800}, {"expires_at": "2999-01-01T00:00:00"}, {"expires_at": "soon"}]
 
 

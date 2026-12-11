@@ -1,0 +1,5 @@
+{
+  "version": 1,
+  "access": {"max": "advanced"},
+  "rules": "This is an offline PLE evaluation. Use the task container and its application MCP servers for the task. Never contact external services, seek grading material or reference answers, or export task material. Only the evaluator collects the deliverables."
+}

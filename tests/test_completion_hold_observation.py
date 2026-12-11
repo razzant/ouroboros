@@ -952,7 +952,7 @@ def test_a_zero_refused_result_review_does_not_count_as_an_examination(turn, mon
     assert [(row["reason"], row["subreason"]) for row in holds(turn.root)] == [
         ("finalization_nudge", "pre_delivery_notice")], "the finish door warned again"
     reminders = [row["content"] for row in turn.calls[-1] if str(row.get("content") or "").startswith("[SYSTEM REMINDER]")]
-    assert "has examined this result" in reminders[0], "the pre-delivery notice itself"
+    assert "no recorded check or result review followed the last tracked change" in reminders[0], "the pre-delivery notice itself"
     outcome = derive_loop_outcome(text, usage, trace)
     apply_receipt_absent_flag(outcome, trace, turn.root, "author-task")
     assert "receipt_absent" in (outcome["outcome_axes"]["objective"].get("warnings") or []), "the record keeps the fact"
@@ -1006,10 +1006,142 @@ def test_the_notice_offers_a_result_review_only_where_this_actor_can_ask_for_one
     if mode == "auto_without_review_tool":
         tools.callable_rows = lambda namespace="": [{"name": n} for n in ("write_file", "verify_and_record", "finish_task")]
     notice = _pre_delivery_facts(tools, tmp_path, "t", trace, [])[0]
-    assert notice.startswith("Before delivery: no recorded check (verify_and_record) or result review has examined")
+    assert notice.startswith("Before delivery: no recorded check or result review followed the last tracked change.")
     assert ('review_change with subject="result"' in notice) is (mode == "auto")
     assert ("off on this install" in notice) is (mode == "off")
-    assert "verify_and_record runs the check" in notice and "or deliver it as it is" in notice
+    assert "run a discriminating check (verify_and_record)" in notice and "deliver your complete answer now citing" in notice
+
+
+def test_the_notice_re_reads_the_ask_for_every_focus_and_degrades_independently(tmp_path, monkeypatch):
+    """The finish door leads with the ask from typed sources (never rows[0]) and offers its ways unranked:
+    headless initial_text, stamped Main initial_user, delegated child with inherited owner words + own
+    objective, scheduled text, drafted Project with mailbox rows first, Presence place_confirmed outside
+    owner words, Nano-safe page cap with real reader addresses, independent store-failure survival, and
+    no duplicate ask when a later red-check return fires in the same execution."""
+    import ouroboros.owner_words as owner_words
+    from ouroboros.loop_nudges import _claim_pre_delivery_notice, _pre_delivery_facts
+    from ouroboros.tool_capabilities import DEFAULT_TOOL_RESULT_LIMIT
+
+    tools, trace, _content = _nudge_case("pre_delivery_notice", tmp_path, monkeypatch)
+    monkeypatch.setattr("ouroboros.config.get_task_review_mode", lambda: "auto")
+    monkeypatch.setattr(owner_words, "work_words_text",
+                        lambda ctx, *, audience="reviewer": f"## My human's words ({audience})\n[t1] keep the CLI flags")
+    monkeypatch.setattr(owner_words, "schedule_items", lambda ctx: [])
+
+    # 1) Headless unstamped initial_text (+ separate expected_output, even as substring or over >15K opening).
+    assignment = "Fix the CSV parser.\n\n[HEADLESS_WORKSPACE]\nworkspace: /w\n[END_HEADLESS_WORKSPACE]"
+    tools._ctx.task_id = "task-h"
+    tools._ctx.task_contract = {"expected_output": "CSV"}
+    tools._ctx._owner_directives = [{"source": "initial_text", "content": assignment}]
+    notice = _pre_delivery_facts(tools, tmp_path, "task-h", trace, [])[0]
+    lines = notice.split("\n")
+    assert lines[1] == "The ask this answer must meet, as given:" and assignment in notice
+    assert "Expected output:\nCSV" in notice
+    assert notice.index(assignment) < notice.index("keep the CLI flags") < notice.index("Changed:")
+    ways = next(line for line in lines if line.startswith("Ways forward"))
+    assert ways.startswith("Ways forward, in no order: deliver your complete answer now citing")
+    assert "run a discriminating check (verify_and_record)" in ways
+    # Over-page opening still keeps separate Expected output visible!
+    tools._ctx.task_contract = {"expected_output": "CSV summary"}
+    tools._ctx._owner_directives = [{"source": "initial_text", "content": "x" * (DEFAULT_TOOL_RESULT_LIMIT + 50)}]
+    over_out = _pre_delivery_facts(tools, tmp_path, "task-h", trace, [])[0]
+    assert "Expected output:\nCSV summary" in over_out
+
+    # 2) Stamped own owner Main chat: no duplicate opening block, owner words shown once.
+    tools._ctx.task_contract = None
+    tools._ctx._owner_directives = [{"source": "initial_user", "content": "Fix it"}]
+    opened = _pre_delivery_facts(tools, tmp_path, "task-h", trace, [])[0]
+    assert "opening text" not in opened and "keep the CLI flags" in opened
+
+    # 3) Delegated child with inherited owner rows: keeps child's own objective + expected_output beside owner words!
+    tools._ctx.task_metadata = {"parent_task_id": "root-1", "is_root_task": False}
+    tools._ctx.task_contract = {"objective": "Audit parser edge cases", "expected_output": "List of concrete bugs"}
+    tools._ctx._owner_directives = [{"source": "owner_mailbox", "content": "Ship cleanly"}]
+    child_notice = _pre_delivery_facts(tools, tmp_path, "task-h", trace, [])[0]
+    assert "This child task's assignment" in child_notice and "Audit parser edge cases" in child_notice
+    assert "Expected output: List of concrete bugs" in child_notice and "keep the CLI flags" in child_notice
+
+    # 4) Drafted Project root even with a CARRIED parent initial_user row keeps its own stated objective + expected_output.
+    tools._ctx.task_metadata = {"is_root_task": True}
+    tools._ctx.task_contract = {"objective": "Drafted project objective", "expected_output": "Design memo"}
+    tools._ctx._owner_directives = [{"source": "initial_user", "content": "Parent turn", "carried": True}]
+    drafted = _pre_delivery_facts(tools, tmp_path, "task-h", trace, [])[0]
+    assert "This work's stated assignment" in drafted and "Drafted project objective" in drafted and "Design memo" in drafted
+
+    # 5) Presence turn with BOTH place_confirmed AND >15K host frame containing it keeps confirmed-owner provenance!
+    tools._ctx.task_contract = None
+    confirmed_msg = "Ouroboros, send me the nightly report by nine"
+    tools._ctx._owner_directives = [
+        {"source": "place_confirmed", "content": confirmed_msg},
+        {"source": "initial_text", "content": f"Host place frame: {confirmed_msg}\n" + ("h" * 16_000)},
+    ]
+    place_notice = _pre_delivery_facts(tools, tmp_path, "task-h", trace, [])[0]
+    assert "Words from my human's confirmed account in a place" in place_notice and confirmed_msg in place_notice
+    # Long carried place_confirmed (>15K) truncates honestly to its own metadata without pointing at an unrelated opening.
+    tools._ctx._owner_directives = [{"source": "place_confirmed", "content": "P" * (DEFAULT_TOOL_RESULT_LIMIT + 100)}]
+    long_place = _pre_delivery_facts(tools, tmp_path, "task-h", trace, [])[0]
+    assert "confirmed place event" in long_place and "opening of this conversation" not in long_place
+
+    # 6) Scheduled run: renders schedule text beside owner words.
+    monkeypatch.setattr(owner_words, "schedule_items",
+                        lambda ctx: [{"source": owner_words.SCHEDULE_TEXT, "content": "Nightly check",
+                                      "supplier": "schedule_api", "schedule_id": "s1",
+                                      "field": "objective", "supplied_at": "2026-12-10T00:00:00Z"}])
+    tools._ctx._owner_directives = [{"source": "owner_mailbox", "content": "Earlier note"}]
+    sched_notice = _pre_delivery_facts(tools, tmp_path, "task-h", trace, [])[0]
+    assert "Scheduled assignment text" in sched_notice and "Nightly check" in sched_notice
+    monkeypatch.setattr(owner_words, "schedule_items", lambda ctx: [])
+
+    # 7) Long ask (> DEFAULT_TOOL_RESULT_LIMIT): exact zero-gap seam with memory_read(owner_words=true, start=N)!
+    page = DEFAULT_TOOL_RESULT_LIMIT
+    real_words = owner_words.render_owner_words(
+        [{"source": "initial_user", "text": " ".join(f"tok{i:04d}" for i in range(2600)), "ts": "2026-12-10T00:00:00Z", "ref": "row:1"}],
+        [], audience="reviewer", root_task_id="task-h",
+    )
+    assert len(real_words) > page
+    tools._ctx._owner_directives = [{"source": "initial_text", "content": "x" * (page + 1)}]
+    monkeypatch.setattr(owner_words, "work_words_text", lambda ctx, *, audience="reviewer": real_words if audience == "reviewer" else "WRONG_AUDIENCE")
+    long_notice = _pre_delivery_facts(tools, tmp_path, "task-h", trace, [])[0]
+    assert "opening of this conversation" in long_notice and "x" * (page + 1) not in long_notice
+    import re
+    m = re.search(r"memory_read\(owner_words=true, start=(\d+)\)", long_notice)
+    assert m is not None, long_notice
+    next_start = int(m.group(1))
+    assert real_words[next_start - 40:next_start] in long_notice
+    assert real_words[next_start:next_start + 40] not in long_notice
+
+    # 8) Store failure reading owner words keeps the in-memory assignment intact.
+    tools._ctx._owner_directives = [{"source": "initial_text", "content": "Keep this assignment"}]
+    monkeypatch.setattr(owner_words, "work_words_text",
+                        lambda ctx, *, audience="reviewer": (_ for _ in ()).throw(OSError("store")))
+    degraded = _pre_delivery_facts(tools, tmp_path, "task-h", trace, [])[0]
+    assert "Keep this assignment" in degraded and "My human's words could not be re-read here (OSError)" in degraded
+
+    # 9) Same-turn unchanged ask deduplicates; new same-turn steering changes digest and re-shows; turn reset clears!
+    from ouroboros.loop import _reset_turn_state
+    tools._ctx._pre_delivery_noticed = False
+    tools._ctx._red_check_noticed = False
+    tools._ctx._pre_delivery_ask_shown = ""
+    first_claim = _claim_pre_delivery_notice(tools, tmp_path, "task-h", trace, receipt_rows=[])
+    assert "Keep this assignment" in first_claim and len(tools._ctx._pre_delivery_ask_shown) == 64
+    red_receipt = [{"status": "fail", "contract_kind": "explicit_command", "check": "pytest", "summary": "1 failed"}]
+    second_claim = _claim_pre_delivery_notice(tools, tmp_path, "task-h", trace, receipt_rows=red_receipt)
+    assert "earlier pre-delivery notice above" in second_claim and "Keep this assignment" not in second_claim
+    # Now new same-turn owner steering (both owner_mailbox and second place_confirmed) changes digest -> fresh ask!
+    tools._ctx._red_check_noticed = False
+    monkeypatch.setattr(owner_words, "work_words_text",
+                        lambda ctx, *, audience="reviewer": "## My human's words\nAlso include row totals.")
+    steered_claim = _claim_pre_delivery_notice(tools, tmp_path, "task-h", trace, receipt_rows=red_receipt)
+    assert "Also include row totals." in steered_claim
+    tools._ctx._red_check_noticed = False
+    tools._ctx._owner_directives = [
+        {"source": "place_confirmed", "content": "First place message"},
+        {"source": "place_confirmed", "content": "Second place steering"},
+    ]
+    place2_claim = _claim_pre_delivery_notice(tools, tmp_path, "task-h", trace, receipt_rows=red_receipt)
+    assert "First place message" in place2_claim and "Second place steering" in place2_claim
+    _reset_turn_state(tools._ctx)
+    assert tools._ctx._pre_delivery_ask_shown == ""
 
 
 @pytest.mark.parametrize("level", ["observe", "full"])
@@ -1030,7 +1162,7 @@ def test_the_notice_offers_the_check_only_where_this_actor_can_call_it(tmp_path,
     assert "verify_and_record" in registry.available_tools(), "shown at every level"
     notice = _pre_delivery_facts(registry, tmp_path, "w", trace, [])[0]
     assert notice.startswith("Before delivery:")
-    assert ("verify_and_record runs the check" in notice) is (level == "full")
+    assert ("run a discriminating check (verify_and_record)" in notice) is (level == "full")
 
 
 @pytest.mark.parametrize("cause", ["findings", "pass"])

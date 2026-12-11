@@ -10,6 +10,8 @@ I map my launcher, server, client, supervisor and agent core across desktop, sys
 
 `devtools/` stays outside runtime imports and package discovery; review applies and outputs stay external. Throwaway benchmarks stamp `.ouroboros_isolated_benchmark` in their data root to disable JSONL rotation (`supervisor/state.py`). Each devtool's README keeps its module map and methodology: `devtools/benchmarks/cybergym/` pauses dispatch on typed gates (`cybergym_dispatch.py`); `devtools/benchmarks/cowork_bench/` keeps scoring authority in its audit (`METHODOLOGY.md`); `devtools/benchmarks/osworld/` splits runners from their owner leaves; `devtools/macos_wkwebview/` is the optional system-WKWebView composer check. `devtools/e2e_live/` is the live E2E stand (DEVELOPMENT "Live E2E stand").
 
+The [PLE adapter](../../devtools/benchmarks/ple/README.md) runs the same server and native task tree in an evaluator container, with fresh trial state, one injected model route and task-side MCP tools. Its entry builder exports a pinned source snapshot; runtime code never imports the adapter.
+
 ### Gateway Boundary v1
 
 `ouroboros/gateway/` is the sole inbound browser/CLI boundary and `ouroboros/gateways/` holds thin outbound adapters without business logic; `files.py` and `host_service.py` stay separate trust boundaries. Handlers call runtime owners and never duplicate queue/review/settings/lifecycle policy, keeping UI free of agent-body imports and runtime free of ad-hoc browser contracts. `GET /api/contract` publishes endpoint/shape indexes (`docs/CLIENT_CONTRACT.md`) so replacement UIs need no core source. Owner settings writes go through `gateway/owner_settings.py::_owner_update_settings` (lock acquisition is a precondition; timeout refuses before writing) and `CommitBoundary` marks `saved` on both sides so post-commit failures name their step (§7). Frontend: `web/modules/api_client.js` (§11); extensions: `/api/extensions/<skill>/…` and namespaced WS.
@@ -149,7 +151,7 @@ Default root (overrides: §7). This tree orients; `docs/PERSISTENCE.md` register
 │   │   ├── registry.md ← optional hand-written source registry (`memory_map`); absent means nothing was recorded
 │   │   └── owner_mailbox/
 │   ├── projects/<id>/knowledge/
-│   ├── observability/ ← private CAS: `blobs/`, `calls/<task_id>/`, `packs/<task>.xz`
+│   ├── observability/ ← private CAS: `blobs/` (taskless), `call_containers/<task>.sqlite`, `calls/<task_id>/`, `packs/<task>.xz`
 │   ├── services/<task_id>/ ← `<service>.log`, `kept_outputs/` (§9)
 │   ├── logs/
 │   │   ├── chat.jsonl ← frozen at cutover

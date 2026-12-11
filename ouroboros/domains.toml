@@ -73,9 +73,9 @@ D20 = "Presence"
 # the body is read or changed (`body_candidate.read_contact`, the diff pulse's
 # ownership rows); `scripts/check_domains.py` requires a row per domain and existing
 # files. `--write` leaves it untouched. A path with no row gets no address.
-D01 = ["docs/architecture/06-1-loop-tools-and-safety.md"]
+D01 = ["docs/architecture/06-1-loop-tools-and-safety.md", "docs/architecture/06-6-context-fitting-and-caching.md"]
 D02 = ["docs/architecture/06-2-model-calls-and-budget.md", "docs/MODEL_SEND_OBSERVABILITY.md", "docs/IMAGE_GENERATION.md"]
-D03 = ["docs/architecture/06-1-loop-tools-and-safety.md", "docs/architecture/06-5-planning-memory-and-skills.md"]
+D03 = ["docs/architecture/06-6-context-fitting-and-caching.md", "docs/architecture/06-5-planning-memory-and-skills.md"]
 D04 = ["docs/architecture/06-1-loop-tools-and-safety.md"]
 D05 = ["docs/architecture/06-1-loop-tools-and-safety.md", "docs/architecture/06-5-planning-memory-and-skills.md", "docs/code-navigation.md"]
 D06 = ["docs/architecture/06-4-self-change-and-review.md", "docs/CHECKLISTS.md"]
@@ -221,6 +221,10 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/win_hosting.py" = "D18"  # Windows hosting readiness, the hosting switch and the setup receipt
 "ouroboros/win_hosting_setup.py" = "D18"  # Windows hosting Setup/Undo: plan, elevated launch, result custody, keys
 "ouroboros/win_hosting_script.py" = "D18"  # the elevated setup/undo PowerShell text and D7 quoting
+"ouroboros/win_hosting_copy.py" = "D18"  # the Copy commands: a Setup plan as PowerShell the owner pastes
+"ouroboros/win_hosting_consent.py" = "D18"  # the owner's one-use approval of one exact hosting change
+"ouroboros/win_hosting_keys.py" = "D18"  # the keys Ouroboros added to an account's own file; removing one
+"ouroboros/win_hosting_passkeys.py" = "D18"  # passkeys that approve a non-elevated hosting change remotely
 "ouroboros/__init__.py" = "D18"
 "ouroboros/_outcome_receipts.py" = "D01"
 "ouroboros/_outcome_tool_errors.py" = "D01"
@@ -510,7 +514,8 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/gateway/owner_effort.py" = "D11"
 "ouroboros/gateway/owner_settings.py" = "D11"
 "ouroboros/gateway/desktop_autostart.py" = "D11"
-"ouroboros/gateway/win_hosting.py" = "D11"  # /api/windows-hosting: readiness, enable, setup, undo, key, commands
+"ouroboros/gateway/win_hosting.py" = "D11"  # /api/windows-hosting: readiness, enable, setup, undo, key, commands, preview
+"ouroboros/gateway/win_hosting_passkeys.py" = "D11"  # /api/windows-hosting/passkeys: add, list, remove, approve
 "ouroboros/gateway/projects.py" = "D11"
 "ouroboros/gateway/router.py" = "D11"
 "ouroboros/gateway/recall.py" = "D11"  # GET /api/recall: the neighbour door over the words reader
@@ -578,6 +583,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/git_observation.py" = "D18"
 "ouroboros/headless.py" = "D17"
 "ouroboros/headless_status.py" = "D17"
+"ouroboros/drive_pruning.py" = "D17"
 "ouroboros/history_retention.py" = "D17"
 "ouroboros/i18n_memory.py" = "D12"
 "ouroboros/workspace_patch_capture.py" = "D17"
@@ -686,15 +692,14 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/finalization_timing.py" = "D16"
 "ouroboros/process_logging.py" = "D16"
 "ouroboros/source_retention.py" = "D16"
+"ouroboros/child_promotion_retry.py" = "D16"  # the promotion retry's durable observations and problem-fact de-duplication
 "ouroboros/evidence_index_retry.py" = "D16"
-"ouroboros/evidence_pack_publication.py" = "D16"
 "ouroboros/evidence_packs.py" = "D16"
 "ouroboros/task_source_store.py" = "D16"
 "ouroboros/task_source_views.py" = "D16"
 "ouroboros/task_source_export.py" = "D16"
 "ouroboros/evidence_part_cache.py" = "D16"
 "ouroboros/evidence_xz.py" = "D16"
-"ouroboros/evidence_packer.py" = "D16"
 "ouroboros/unpack_evidence.py" = "D16"  # the standalone restore script written beside the packs
 "ouroboros/onboarding_wizard.py" = "D12"
 "ouroboros/openai_chat_custom.py" = "D02"
@@ -931,6 +936,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/skill_source_catalog.py" = "D14"
 "ouroboros/skill_source_git.py" = "D14"
 "ouroboros/skill_source_install.py" = "D14"
+"ouroboros/skill_source_search.py" = "D14"
 "ouroboros/skill_sources.py" = "D14"
 "ouroboros/skill_starter.py" = "D14"
 "ouroboros/onboarding_connections.py" = "D14"  # a built-in skill's setup card: its check, its keys at Finish, its one post
@@ -947,7 +953,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/subagent_work_order.py" = "D07"
 "ouroboros/delegated_owner_projection.py" = "D07"
 "ouroboros/subagent_worktrees.py" = "D07"
-"ouroboros/worktree_removal.py" = "D07"  # checkout deletion failure evidence and process-local retries
+"ouroboros/worktree_removal.py" = "D07"  # checkout deletion failure evidence and process-local retries; the initializing-lock removal ladder
 "ouroboros/private_copy_read.py" = "D07"  # passive private-copy record reads: no import, no event row
 "ouroboros/genesis_project.py" = "D07"  # durable standalone genesis projects, re-exported by subagent_worktrees
 "ouroboros/copy_environments.py" = "D07"  # declared temporary environments beside a copy: the one rule of Free and the custody pass
@@ -955,14 +961,13 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/review_thread_retention.py" = "D07"  # a finished reviewer thread: export kept here, then engine retirement
 "ouroboros/delegate_result_taken.py" = "D07"  # a held delegated Git result: the engine told `taken` once its tree ends
 "ouroboros/historical_retirement.py" = "D07"  # one walk: old reviewer threads archived/released, minted registrations retired
-"ouroboros/workspace_residual.py" = "D07"  # finished copy/seat auto-capture into sources.sqlite, then release with its Git-ignored content
-"ouroboros/workspace_residual_git.py" = "D07"  # host-isolated residual/seat Git inspection, patch verification, bundle capture
-"ouroboros/workspace_residual_seat.py" = "D07"  # review-seat release verification, remote/ordinary checks, and auto-capture
+"ouroboros/workspace_residual.py" = "D07"  # finished copy/candidate/seat: isolated Git inventory, capture into sources.sqlite, release with its Git-ignored content
 "ouroboros/workspace_copies.py" = "D07"
 "ouroboros/body_candidate.py" = "D07"  # own-body authoring candidate: one more kind of task-owned isolated copy
 "ouroboros/body_adoption.py" = "D10"  # restart-bound adoption of one exact candidate commit (authorize/arm/finalize)
 "ouroboros/body_switch.py" = "D10"  # the captured stdlib helper that moves an armed adoption into the checkout
 "ouroboros/delegate_directory.py" = "D07"
+"ouroboros/delegate_folder_delivery.py" = "D07"  # a folder copy's apply and discard through the engine's journaled delivery
 "ouroboros/delegate_folder_results.py" = "D07"  # an investigation's folder results: gaps, debts, task files
 "ouroboros/subagents.py" = "D07"
 "ouroboros/subagent_route_health.py" = "D07"
@@ -1050,6 +1055,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/tools/secret_hitl.py" = "D05"
 "ouroboros/tools/core_file_tools.py" = "D05"
 "ouroboros/tools/core_secret_paths.py" = "D05"
+"ouroboros/tools/core_task_mail.py" = "D05"
 "ouroboros/tools/delegate.py" = "D07"
 "ouroboros/tools/peer_delegate.py" = "D07"
 "ouroboros/tools/delegate_terminal_evidence.py" = "D07"
@@ -1666,6 +1672,7 @@ lazy_only = [
   "D13->D11",
   "D13->D14",
   "D13->D16",
+  "D13->D19",
   "D14->D01",
   "D14->D07",
   "D14->D08",

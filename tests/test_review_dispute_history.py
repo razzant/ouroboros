@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 from tests.test_review_change_end_to_end import staged_body as _staged_body
+from tests._source_store_helpers import delete_source
 
 staged_body = _staged_body
 
@@ -1277,9 +1278,8 @@ def test_a_rejoin_names_only_what_its_dispatched_seats_were_given_and_keeps_its_
     mixed = wave("mixed", [_raw("ran", "m")], rows=[_plan("ran", "m"), _plan("never-sent", "n", parts=("change", "coupling"))])
     paid = rejoin("mixed", mixed)
     assert [b["seat_id"] for b in paid["paid_briefs"]] == ["ran"] and paid["status"] == "complete"
-    from ouroboros import task_source_store as tss
     prompt = next(s for s in ledger.load_record(tmp_path, mixed)["rows"][0]["source_refs"] if s["role"] == "prompt")
-    tss.delete_source(tmp_path, "mixed", prompt["ref"]["path"])
+    delete_source(tmp_path, "mixed", prompt["ref"]["path"])
     gone = rejoin("mixed", mixed)
     assert gone["status"] == "source_unavailable" and not gone.get("paid_briefs")
     assert any(g["source"].get("seat_id") == "ran" for g in gone["gaps"])
@@ -1344,11 +1344,11 @@ def test_a_rejoin_counts_the_ledgers_dispatch_fact_and_the_whole_brief_a_paged_l
     raw_page = tss.get_source_bytes(tmp_path, "paged", page["path"])
     assert isinstance(raw_page, bytes)
     tss.put_source(retained, "paged", page["path"], raw_page, category="context_checkpoints", source_id=COMPLETE_BRIEF_SOURCE)
-    tss.delete_source(tmp_path, "paged", page["path"])
+    delete_source(tmp_path, "paged", page["path"])
     moved = rejoin()
     assert moved["paid_briefs"][0]["complete_brief"]["sha256"] == page["sha256"]
     assert [g["source"].get("seat_id") for g in moved["gaps"]] == ["older"]
-    tss.delete_source(retained, "paged", page["path"])  # gone everywhere now; the landing stays byte-exact
+    delete_source(retained, "paged", page["path"])  # gone everywhere now; the landing stays byte-exact
     gone = rejoin()
     assert gone["status"] == "source_unavailable" and [b["seat_id"] for b in gone.get("paid_briefs") or []] == ["running"]
     assert sorted(g["source"].get("seat_id") for g in gone["gaps"] if g["source"].get("seat_id")) == ["older", "ran"]
@@ -2092,6 +2092,54 @@ def test_the_packet_ladder_shortens_other_checkouts_first_and_sizes_for_its_smal
     assert len(prompt) == 4 * final
     notes = " ".join(ctx._review_degraded_reasons)
     assert [f"s{i}" for i in range(len(windows)) if f"s{i} (" in notes] == exceeded, notes
+
+
+@pytest.mark.parametrize("whole,named", [(570_000, ["count", "shorten", "reset", "count"]),
+                                         (566_000, ["shorten", "reset"])], ids=["over by the runs", "fits whole"])
+def test_the_ladder_counts_the_recorded_runs_again_after_it_undoes_a_history_cut(monkeypatch, whole, named):
+    """The history step's undo returns to the whole reading, the tests exhibit whole with it (opus c7 H1, carbon c7
+    H1), both directions: where that reading is over the quorum's limit (566,341) by less than counting the runs
+    saves, the ladder takes its first step again and cuts no optional evidence; where it fits whole, nothing is
+    counted. The small voter is held by neither reading, so the history cut serves nobody and is undone."""
+    from types import SimpleNamespace
+
+    from ouroboros.review_records import ReviewSlot
+    from ouroboros.tools import review as review_tool
+    from ouroboros.tools.review_admission import fit_triad_prompt
+
+    windows = (ROOMY, ROOMY, SMALL)
+    models = [f"fake/m{i}" for i in range(len(windows))]
+    monkeypatch.setattr(review_tool, "reviewer_context_window", lambda model, **_k: windows[models.index(model)])
+    calls, state = [], {"history": "whole", "counted": False, "compact": False}
+
+    def assemble(files, diff):
+        size = (whole if state["history"] == "whole" else 100_000) - 10_000 * (state["counted"] + state["compact"])
+        return ("x" * (4 * size), 0)
+
+    def count():
+        calls.append("count")
+        state["counted"] = True
+
+    def shorten(_reason):
+        calls.append("shorten")
+        state["history"], assemble.shorten_history = "short", None
+
+    def compact():
+        calls.append("compact")
+        state["compact"] = True
+
+    def reset():
+        calls.append("reset")
+        state.update(history="whole", counted=False, compact=False)
+        assemble.shorten_history = shorten
+    assemble.compact_tests_exhibit, assemble.shorten_history = count, shorten
+    assemble.compact_optional_evidence, assemble.reset = compact, reset
+    slots = [ReviewSlot(slot_id=f"s{i}", model=m) for i, m in enumerate(models)]
+    prompt, _stable, error = fit_triad_prompt(models, assemble, "files", "diff", "changed", ".",
+                                              ctx=SimpleNamespace(_review_degraded_reasons=[]), slots=slots,
+                                              compact_diff=lambda: "")
+    assert calls == named and not error
+    assert len(prompt) == 4 * (whole - 10_000 * ("count" in named))
 
 
 def _change_records(tmp_path, task):

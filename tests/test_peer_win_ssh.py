@@ -44,7 +44,7 @@ _WINDOWS = pytest.mark.skipif(sys.platform != "win32", reason="live Win32 OpenSS
 
 
 def _argv(**kw: Any) -> list[str]:
-    args = {"alias": "train31", "local_port": 50111, "remote_door_sock": f"{DOOR}/door.sock",
+    args = {"alias": "lab-peer", "local_port": 50111, "remote_door_sock": f"{DOOR}/door.sock",
             "remote_return_sock": f"{DOOR}/r-0123456789abcdef-0000000000a1.sock", "local_door_port": 50222, **kw}
     return build_windows_tunnel_argv(r"C:\Windows\System32\OpenSSH\ssh.exe", **args)
 
@@ -55,7 +55,7 @@ def _opts(argv: list[str]) -> list[str]:
 
 def test_tunnel_argv_carries_exactly_the_two_forwards() -> None:
     argv = _argv()
-    assert argv[:4] == [r"C:\Windows\System32\OpenSSH\ssh.exe", "-N", "-T", "-v"] and argv[-1] == "train31"
+    assert argv[:4] == [r"C:\Windows\System32\OpenSSH\ssh.exe", "-N", "-T", "-v"] and argv[-1] == "lab-peer"
     opts = _opts(argv)
     for required in ("ClearAllForwardings=no", "ExitOnForwardFailure=no", "ControlMaster=no", "ControlPath=none",
                      "ForwardAgent=no", "ForwardX11=no", "Tunnel=no", "PermitLocalCommand=no", "BatchMode=yes",
@@ -83,8 +83,8 @@ def test_tunnel_argv_allows_spaces_and_refuses_colons_and_shared_ports() -> None
 def test_config_dump_uses_the_tunnel_options() -> None:
     """C3: ``ssh -G`` must see the forwards the tunnel would open, so it runs with the tunnel's own options."""
     for agent in (True, False):
-        dump = build_ssh_config_dump_argv("ssh.exe", alias="train31", allow_identity_agent=agent)
-        assert dump[:2] == ["ssh.exe", "-G"] and dump[-1] == "train31" and not {"-L", "-R", "-v"} & set(dump)
+        dump = build_ssh_config_dump_argv("ssh.exe", alias="lab-peer", allow_identity_agent=agent)
+        assert dump[:2] == ["ssh.exe", "-G"] and dump[-1] == "lab-peer" and not {"-L", "-R", "-v"} & set(dump)
         assert _opts(dump) == _opts(_argv(allow_identity_agent=agent)) and "ClearAllForwardings=no" in _opts(dump)
 
 
@@ -113,7 +113,7 @@ def test_f2_the_tunnel_and_its_config_dump_switch_off_an_owner_log_verbose() -> 
     """F2: a command-line ``LogVerbose=none`` wins over the owner's file (readconf.c: the first value obtained;
     ssh.c adds no pattern for ``none``). A client older than 8.5 does not know the option: it is in the
     ``IgnoreUnknown`` guard, which must come first. POSIX commands keep their own options."""
-    for argv in (_argv(), build_ssh_config_dump_argv("ssh.exe", alias="train31")):
+    for argv in (_argv(), build_ssh_config_dump_argv("ssh.exe", alias="lab-peer")):
         opts = _opts(argv)
         guard = next(o for o in opts if o.startswith("IgnoreUnknown="))
         assert "LogVerbose" in guard.removeprefix("IgnoreUnknown=").split(",")
@@ -458,7 +458,7 @@ def test_door_client_check_is_always_on(monkeypatch: pytest.MonkeyPatch) -> None
 def _holder(tmp_path: pathlib.Path, sessions: list[str]) -> peer_win_ssh.WindowsPeerSshHolder:
     issued = iter(sessions)
     return peer_win_ssh.WindowsPeerSshHolder(
-        link_id="link_win_rise", alias="train31", local_dir=tmp_path / "peer", remote_door_dir=DOOR,
+        link_id="link_win_rise", alias="lab-peer", local_dir=tmp_path / "peer", remote_door_dir=DOOR,
         next_session=lambda: next(issued), drive_root=tmp_path / "data", door_port=lambda: 50222,
         main_port=lambda: 8765, ssh_executable=sys.executable,
     )
@@ -498,7 +498,7 @@ def test_rise_refuses_when_the_door_would_share_the_main_port(tmp_path: pathlib.
 
 def test_config_forwards_refuse_before_spawn(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
     holder = _holder(tmp_path, [])
-    holder._raw_alias = "train31"
+    holder._raw_alias = "lab-peer"
     monkeypatch.setattr(peer_win_ssh, "_run_helper", lambda *_a, **_k: peer_ssh_exec.PeerSshCommandResult(
         0, "hostname h\nremoteforward /x.sock /y.sock\n", ""))
     failure = holder._config_forwards_failure("ssh.exe")
@@ -1116,7 +1116,7 @@ def test_windows_sleep_recovery_needs_no_clock_drift(tmp_path: pathlib.Path, mon
     """R8: Windows' monotonic clock counts sleep, so wall/monotonic drift stays zero there. The periodic
     channel check and the ``ServerAlive`` exit still end a dead session (and the holder rises again)."""
     holder = peer_win_ssh.WindowsPeerSshHolder(
-        link_id="link_win_sleep", alias="train31", local_dir=tmp_path / "peer", remote_door_dir=DOOR,
+        link_id="link_win_sleep", alias="lab-peer", local_dir=tmp_path / "peer", remote_door_dir=DOOR,
         next_session=lambda: "0000000000a1", drive_root=tmp_path / "data", door_port=lambda: 50222,
         main_port=lambda: 8765, check_interval_sec=0.05, clock_fn=lambda: (time.monotonic(), time.monotonic()))
     session = SimpleNamespace(local_end="127.0.0.1:50111")
@@ -1136,7 +1136,7 @@ def test_windows_sleep_recovery_needs_no_clock_drift(tmp_path: pathlib.Path, mon
     monkeypatch.setattr(peer_win_ssh.peer_win_endpoint, "ensure_descriptor_dir", lambda _root: tmp_path)
     issued = iter(f"{n:012x}" for n in range(0xa1, 0x100))
     rising = peer_win_ssh.WindowsPeerSshHolder(
-        link_id="link_win_sleep", alias="train31", local_dir=tmp_path / "peer", remote_door_dir=DOOR,
+        link_id="link_win_sleep", alias="lab-peer", local_dir=tmp_path / "peer", remote_door_dir=DOOR,
         next_session=lambda: next(issued), drive_root=tmp_path, door_port=lambda: 50222, main_port=lambda: 8765,
         ssh_executable=sys.executable, check_interval_sec=0.05, initial_backoff_sec=0.05, max_backoff_sec=0.1)
     sessions: list[str] = []
@@ -1148,7 +1148,7 @@ def test_windows_sleep_recovery_needs_no_clock_drift(tmp_path: pathlib.Path, mon
             rose_again.set()
             return rising._fail(REASON_SESSION_CLOSED, "test_done", "")
         rising._current_proc = proc = _exited()
-        up = peer_ssh_exec.PeerSshSession("link_win_sleep", rising._link16, sess, "train31", "127.0.0.1:50111",
+        up = peer_ssh_exec.PeerSshSession("link_win_sleep", rising._link16, sess, "lab-peer", "127.0.0.1:50111",
                                           f"{DOOR}/r-{rising._link16}-{sess}.sock", f"127.0.0.1:{door_port}",
                                           f"{DOOR}/door.sock", "", proc.pid, "2026-12-06T00:00:00Z")
         return up, proc, (lambda: "Timeout, server 10.0.0.5 not responding."), reader, None
@@ -1449,7 +1449,7 @@ def test_r5_f5_an_older_win32_openssh_is_refused_before_any_connection(
     assert "7.7" in failure.detail and "Win32-OpenSSH" in failure.detail and "Windows Update" in failure.detail
     assert banner.split(",")[0] in failure.detail
     link_error = __import__("ouroboros.peer_ssh_manager", fromlist=["x"])._ssh_failure_to_link_error(
-        failure.reason, failure.subreason, failure.detail, alias="train31")
+        failure.reason, failure.subreason, failure.detail, alias="lab-peer")
     assert (link_error.code, link_error.status) == ("ssh_too_old", 503) and str(link_error) == failure.detail
 
 
@@ -1485,7 +1485,7 @@ def test_r5_opus3_a_windows_one_shot_command_keeps_the_owner_s_ignore_unknown(tm
     ran: list[list[str]] = []
     monkeypatch.setattr(peer_ssh_exec, "run_bounded_command",
                         lambda argv, **_k: ran.append(argv) or PeerSshCommandResult(0, "ok", ""))
-    done = peer_ssh.run_ssh_command("train31", ["ouroboros", "link", "show"], drive_root=tmp_path,
+    done = peer_ssh.run_ssh_command("lab-peer", ["ouroboros", "link", "show"], drive_root=tmp_path,
                                     ssh_executable=sys.executable)
     assert done.ok and len(ran) == 1
     opts = _opts(ran[0])
@@ -1506,12 +1506,12 @@ def test_r5_f5_a_windows_one_shot_command_refuses_an_older_client_in_the_same_wo
     monkeypatch.setattr(peer_win_ssh, "_VERSION_CACHE", {})
     monkeypatch.setattr(peer_ssh, "IS_WINDOWS", True)
     monkeypatch.setattr(peer_ssh_exec, "run_bounded_command", lambda *_a, **_k: pytest.fail("no ssh.exe may connect"))
-    done = peer_ssh.run_ssh_command("train31", ["ouroboros", "link", "show"], drive_root=tmp_path,
+    done = peer_ssh.run_ssh_command("lab-peer", ["ouroboros", "link", "show"], drive_root=tmp_path,
                                     ssh_executable=sys.executable)
     assert (done.ok, done.reason) == (False, peer_ssh_exec.REASON_SSH_TOO_OLD)
     assert done.stderr == peer_win_ssh.windows_ssh_too_old("OpenSSH_for_Windows_7.6p1, LibreSSL 2.6.4")
     with pytest.raises(PeerLinkError) as refused:
-        peer_ssh_manager._parse_remote_cli_result(done, alias="train31")
+        peer_ssh_manager._parse_remote_cli_result(done, alias="lab-peer")
     assert (refused.value.code, refused.value.status, str(refused.value)) == ("ssh_too_old", 503, done.stderr)
     assert "OpenSSH_for_Windows_7.6p1" in done.stderr and "7.7 or later" in done.stderr
 
@@ -1918,7 +1918,7 @@ def test_r6_g4_a_one_shot_command_after_a_timed_out_probe_is_retryable(tmp_path:
     monkeypatch.setattr(peer_win_ssh, "_VERSION_CACHE", {})
     monkeypatch.setattr(peer_ssh, "IS_WINDOWS", True)
     monkeypatch.setattr(peer_ssh_exec, "run_bounded_command", lambda *_a, **_k: pytest.fail("no ssh.exe may connect"))
-    done = peer_ssh.run_ssh_command("train31", ["ouroboros", "link", "show"], drive_root=tmp_path,
+    done = peer_ssh.run_ssh_command("lab-peer", ["ouroboros", "link", "show"], drive_root=tmp_path,
                                     ssh_executable=sys.executable)
     assert (done.ok, done.reason) == (False, REASON_SESSION_CLOSED) and "ssh.exe -V" in done.stderr
 
@@ -2405,7 +2405,7 @@ def test_r8_g3_a_provider_refusal_is_lasting_and_named_for_the_owner(
     status = holder.status()
     assert (status.state, status.reason, status.next_retry_at) == (STATE_FAILED, "peer_door_unshareable", None)
     error = peer_ssh_manager._ssh_failure_to_link_error(failure.reason, failure.subreason, failure.detail,
-                                                       alias="train31")
+                                                       alias="lab-peer")
     assert (error.code, error.status) == ("peer_door_unshareable", 503)
     assert all(words in str(error) for words in ("ssh.exe", "letters door", "network add-on", "try again"))
 
@@ -2524,7 +2524,7 @@ def test_r8_g2_an_ssh_g_dump_one_block_over_its_limit_is_refused(tmp_path: pathl
 # process is signalled; an audit that met their end in that gap refused for good as ssh_config_forwards.
 _SIGNED_IN = ("debug1: Authentications that can continue: publickey,keyboard-interactive\r\n"
               "debug1: Next authentication method: publickey\r\n"
-              'Authenticated to train31 ([10.0.0.5]:22) using "publickey".\r\n')
+              'Authenticated to lab-peer ([10.0.0.5]:22) using "publickey".\r\n')
 _DOOR_GONE = "channel 2: open failed: connect failed: open failed\r\n"
 _CLASSIFIERS = {"shared": peer_ssh_exec.classify_ssh_failure, "windows": peer_win_ssh.classify_windows_ssh_failure}
 
@@ -2544,7 +2544,7 @@ def test_r14_p1_a_successful_sign_in_s_words_never_classify_a_later_failure(clas
     classify = _CLASSIFIERS[classifier]
     probe = classify(f"the peer's door did not answer\n{_SIGNED_IN}{_DOOR_GONE}", returncode=255, stage="probe")
     assert (probe.reason, probe.subreason) == (REASON_REMOTE_DOOR_UNREACHABLE, "open_failed")
-    drop = classify(_SIGNED_IN + "Connection to train31 closed by remote host.\r\n", returncode=255, was_up=True)
+    drop = classify(_SIGNED_IN + "Connection to lab-peer closed by remote host.\r\n", returncode=255, was_up=True)
     assert drop.reason == REASON_SESSION_CLOSED
     scrolled = classify("debug1: Authentications that can continue: publickey,keyboard-interactive\r\n" + _DOOR_GONE,
                         returncode=255, stage="probe")  # the sign-in line left the 32 KiB tail, the offer did not
@@ -2552,13 +2552,13 @@ def test_r14_p1_a_successful_sign_in_s_words_never_classify_a_later_failure(clas
     old = classify("debug1: Authentications that can continue: publickey,keyboard-interactive\r\n"
                    "debug1: Authentication succeeded (publickey).\r\n" + _DOOR_GONE, returncode=255, stage="probe")
     assert old.reason == REASON_REMOTE_DOOR_UNREACHABLE  # Win32-OpenSSH 7.7 reports the sign-in at debug1
-    interactive = classify('Authenticated to train31 ([10.0.0.5]:22) using "keyboard-interactive".\r\n'
-                           "Connection to train31 closed by remote host.\r\n", returncode=255, was_up=True)
+    interactive = classify('Authenticated to lab-peer ([10.0.0.5]:22) using "keyboard-interactive".\r\n'
+                           "Connection to lab-peer closed by remote host.\r\n", returncode=255, was_up=True)
     assert interactive.reason == REASON_SESSION_CLOSED
     denied = classify("debug1: Authentications that can continue: publickey,keyboard-interactive\r\n"
-                      "train31: Permission denied (publickey,keyboard-interactive).\r\n", returncode=255)
+                      "lab-peer: Permission denied (publickey,keyboard-interactive).\r\n", returncode=255)
     assert (denied.reason, denied.subreason) == (REASON_AUTH_REQUIRED, "password_or_code")
-    assert classify("train31: Permission denied (publickey).\r\n", returncode=255).subreason == "publickey"
+    assert classify("lab-peer: Permission denied (publickey).\r\n", returncode=255).subreason == "publickey"
     disabled = classify(_SIGNED_IN + "debug1: Remote: Server has disabled streamlocal forwarding.\r\n", stage="forward")
     assert (disabled.reason, disabled.subreason) == (REASON_FORWARDING_REFUSED, "disabled")
 
@@ -2569,13 +2569,13 @@ def test_r14_p1_a_jump_host_s_sign_in_leaves_the_target_s_refusal_its_cause(clas
     after that line still names the sign-in and waits for the owner; only words after the last sign-in count."""
     classify, hop = _CLASSIFIERS[classifier], 'Authenticated to jump ([10.0.0.9]:22) using "publickey".\r\n'
     denied = classify(hop + "debug1: Authentications that can continue: publickey,keyboard-interactive\r\n"
-                      "train31: Permission denied (publickey,keyboard-interactive).\r\n", returncode=255)
+                      "lab-peer: Permission denied (publickey,keyboard-interactive).\r\n", returncode=255)
     assert (denied.reason, denied.subreason) == (REASON_AUTH_REQUIRED, "password_or_code")
     probe = classify(hop + _SIGNED_IN + _DOOR_GONE, returncode=255, stage="probe")
     assert probe.reason == REASON_REMOTE_DOOR_UNREACHABLE
     if classifier == "windows":
         agent = classify(hop + "Error connecting to agent: No such file or directory\r\n"
-                         "train31: Permission denied (publickey).\r\n", returncode=255)
+                         "lab-peer: Permission denied (publickey).\r\n", returncode=255)
         assert (agent.reason, agent.subreason) == (REASON_AUTH_REQUIRED, "agent_unavailable")
         reset = classify("Error connecting to agent: No such file or directory\r\n"
                          "kex_exchange_identification: read: Connection reset by peer\r\n", returncode=255)
@@ -2623,7 +2623,7 @@ def test_r14_p2_stderr_that_ends_before_ssh_exe_is_signalled_is_a_failed_attempt
     def await_reverse(self: Any, proc: Any, snapshot: Any, audit: Any) -> Any:
         if end == "read_error":
             monkeypatch.setattr(peer_win_ssh, "_read_ready", closing)
-        proc.stderr.write("Connection to train31 closed by remote host.\r\n")
+        proc.stderr.write("Connection to lab-peer closed by remote host.\r\n")
         proc.stderr.end()
         assert proc.stderr.closed.wait(5.0)  # the drain met the end; ssh.exe is not signalled yet
         timers.append(threading.Timer(0.2, setattr, args=(proc, "returncode", 255)))
@@ -2828,7 +2828,7 @@ def _registry_rise(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch,
     peer_link_store.update_registry(
         root, lambda doc: doc["links"].update({"link_win_rise": {"channel_session": "a1a1"}}))
     holder = peer_win_ssh.WindowsPeerSshHolder(
-        link_id="link_win_rise", alias="train31", local_dir=tmp_path / "peer", remote_door_dir=DOOR,
+        link_id="link_win_rise", alias="lab-peer", local_dir=tmp_path / "peer", remote_door_dir=DOOR,
         next_session=lambda: peer_channel.allocate_channel_session(root, "link_win_rise"), drive_root=root,
         door_port=lambda: 50222, main_port=lambda: 8765, ssh_executable=sys.executable)
     _quiet_rise(monkeypatch, holder)
@@ -2969,7 +2969,8 @@ def _restart_state(state: str, tmp_path: pathlib.Path, monkeypatch: pytest.Monke
         return failure, holders[0]
     timers: list[threading.Timer] = []
     if state == "stderr_ended_before_exit":  # round 14, P2
-        timers = _cut_at_the_end(monkeypatch, "Connection to train31 closed by remote host.\r\n", "eof", exit_after=0.2)
+        timers = _cut_at_the_end(monkeypatch, "Connection to lab-peer closed by remote host.\r\n", "eof",
+                                 exit_after=0.2)
     elif state == "stderr_ended_inside_a_line":  # R13, P2
         _cut_at_the_end(monkeypatch, ours["success"][:len(ours["success"]) // 2], "eof")
         confirmed = _rise_setup(ours)
@@ -3087,7 +3088,7 @@ def test_r16_b1_the_manager_creates_a_windows_holder_whose_own_attempts_check_st
     monkeypatch.setattr(peer_channel, "IS_WINDOWS", True)
     monkeypatch.setattr(platform_layer.windows_tcp_owner, "ensure_windows_owner_only_dir", ensure)
     (tmp_path / "data").mkdir()
-    holder = peer_ssh_manager._PeerSshManager(tmp_path / "data")._new_holder("link_win_rise", "train31", DOOR)
+    holder = peer_ssh_manager._PeerSshManager(tmp_path / "data")._new_holder("link_win_rise", "lab-peer", DOOR)
     assert isinstance(holder, peer_win_ssh.WindowsPeerSshHolder)
     started = holder._validate_configuration()
     if check == "io":

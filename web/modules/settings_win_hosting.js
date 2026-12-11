@@ -1,5 +1,7 @@
 import { apiClient } from './api_client.js';
 import { errorWords, escapeHtmlAttr as escapeHtml, setInlineStatus, setResult } from './ui_primitives.js';
+import { shellBridgeApi } from './ui_helpers.js';
+import { approveWithPasskey, bindPasskeyBlocks, managedKeysHtml, passkeysApi, passkeysHtml } from './settings_win_hosting_passkeys.js';
 
 /* Host computer › Connections from your other computers (Windows only). One card reads the host's readiness
    (`/api/windows-hosting/status`) and lists only what is still missing or unreadable; with nothing left it says so in
@@ -7,9 +9,20 @@ import { errorWords, escapeHtmlAttr as escapeHtml, setInlineStatus, setResult } 
    paste), then the host runs one elevated step that Windows shows as Windows PowerShell; the card follows that
    operation until it ends and words its outcome. Copy commands gives the same steps for an administrator PowerShell
    window. Notes are muted, states the owner can change warn, failures danger (docs/DESIGN.md). The card is read again
-   whenever the page is shown and lets go of everything on pagehide. */
+   whenever the page is shown and lets go of everything on pagehide. Every change (the switch, Set up, Undo, a key added
+   or removed, a passkey added) is approved first. In the desktop app on this PC its own dialog shows the host's words
+   for exactly that change (a preview, `/api/windows-hosting/preview`) and answers over its private channel; in a
+   browser on another device the same words are shown and a passkey the owner added approves them, unless the change
+   needs Windows administrator rights (settings_win_hosting_passkeys.js). Reading the card and Copy commands need no
+   approval. */
 
 const POLL_MS = 2000;
+const APPROVAL_POLL_MS = 150;
+const APPROVAL_READS = 40;
+const APPROVING = 'Approve this change in the Ouroboros dialog on this computer…';
+const OLDER_APP = 'This Ouroboros app window is older than the running version and cannot approve this change. Update the app, then try again; nothing was changed.';
+const NOT_APPROVED = 'Not approved, so nothing was changed.';
+const LOST_APPROVAL = 'The approval did not reach Ouroboros, so nothing was changed. Try again.';
 const MAX_MISSED_READS = 30;
 const READY_SUMMARY = 'This computer accepts connections from your other Ouroboros.';
 const PENDING_SUMMARY = 'Before your other computers can connect to this one:';
@@ -22,8 +35,7 @@ const WHERE = 'in a window titled Windows PowerShell (not Ouroboros). If no wind
 const KEY_HINT = 'ssh-ed25519 AAAA… (one line, for example from ~/.ssh/id_ed25519.pub on that computer)';
 const STAYS_INSTALLED = 'The OpenSSH Server it installed stays installed, stopped and turned off; to remove it, open Windows Settings → System → Optional features.';
 const DROPPED = 'The label after the key was left out: it held characters other than plain ASCII.';
-const SET_ASIDE = 'Your earlier key file, which the SSH server ignored because other accounts could change it, is kept beside the new one as authorized_keys.set-aside-… in your .ssh folder.';
-const STEP_NAMES = { cli: 'the ouroboros command', starts_at_sign_in: 'start at sign-in', keeps_running: 'keep running', door: 'listening for linked computers' };
+const STEP_NAMES = { cli: 'the ouroboros command', starts_at_sign_in: 'start at sign-in', keeps_running: 'keep running', hosting: 'the saved switch', door: 'listening for linked computers' };
 
 // Each item: its title, then per code [what is so, what Set up or the switch does about it]; '' covers other codes.
 const NO_KEY = ['No other computer’s key may sign in yet.', 'Paste one in Set up.'];
@@ -40,7 +52,7 @@ const ITEMS = {
         rule_not_tcp22: ['The SSH server’s rule does not let TCP port 22 in.', 'Set up corrects it.'],
         open_on_public: ['The SSH server’s rule is open on public networks too.', 'Set up keeps it to home and work networks.'],
         private_closed: ['The SSH server’s rule is closed on home and work networks.', 'Set up opens it there.'], '': ['Could not read the SSH server’s firewall rule.'] }],
-    network_category: ['Network', { public_network: [(item) => `Windows treats ${networkNames(item)} as a public network, where the SSH server stays closed.`,
+    network_category: ['Network', { public_network: [(item) => `Windows treats ${networkNames(item)} as a public network, where the firewall rule Set up adds does not let SSH in.`,
         'Set up can mark it as a home or work network.'], no_network: ['This computer is not connected to a network.'], '': ['Could not read which networks this computer is on.'] }],
     account_allowed: ['Your account', { not_in_openssh_users: ['Not in the OpenSSH Users group, which this SSH server lets sign in.', 'Set up adds it.'],
         group_not_allowed: ['This SSH server’s settings do not let your account sign in.', 'Ouroboros leaves them as they are.'],
@@ -48,7 +60,7 @@ const ITEMS = {
         config_unreadable: ['Only an administrator can read this SSH server’s settings, so whether your account may sign in is not known.'],
         '': ['This SSH server’s settings use rules Ouroboros does not read; an administrator can check whether your account may sign in.'] }],
     key_authorized: ['Key from your other computer', { admin_keys_absent: NO_KEY, keys_absent: NO_KEY, no_keys: NO_KEY,
-        keys_file_custody: ['Your key file can be changed by other accounts, so the SSH server ignores it.', 'Adding a key in Set up keeps that file aside and starts a new one for your account only.'],
+        keys_file_custody: ['Your key file can be changed by other accounts, so the SSH server ignores it.', 'Ouroboros adds no key to it: make the file owned by your account and changeable only by you, SYSTEM and Administrators, then add the key.'],
         admin_keys_unreadable: ['Only an administrator can read which keys may sign in to this administrator account.', 'Keys added through Set up show here as allowed.'],
         custom_key_file: [(item, view) => `The SSH server reads this account’s keys from ${view?.account?.key_file_value || 'another file'}, which Set up does not write.`,
             'Copy commands names it and the line to add.'],
@@ -70,7 +82,7 @@ const ACTIONS = {
     network_private: ['Network', 'Mark the network you tick as a home or work network.'],
     add_585: ['Your account', 'Add it to the OpenSSH Users group, which the SSH server lets sign in.'],
     admin_key: ['Key', 'Let the key you paste sign in to every administrator account on this computer (Windows keeps one key list for all of them).'],
-    user_key: ['Key', 'Add the key you paste to your account’s own key file (no approval needed).'],
+    user_key: ['Key', 'Add the key you paste to your account’s own key file (needs no Windows administrator rights).'],
     password_off: ['Password login', 'Turn off password login on the SSH server Ouroboros installs.'],
 };
 
@@ -146,7 +158,7 @@ export function setupDialogText(view, plan = {}) {
     const who = admin ? 'administrator approval' : 'an administrator’s password';
     const elevated = steps.some((name) => name !== 'user_key');
     const notice = elevated || admin ? `Windows will ask for ${who} ${WHERE}`
-        : `Adding a key needs no approval. Marking a network as home or work asks Windows for ${who} ${WHERE}`;
+        : `Adding a key needs no Windows administrator rights. Marking a network as home or work asks Windows for ${who} ${WHERE}`;
     const opens = steps.includes('firewall') || steps.includes('install_capability');
     return {
         notice,
@@ -154,6 +166,15 @@ export function setupDialogText(view, plan = {}) {
         actions: steps.filter((name) => ACTIONS[name]).map((name) => ({ label: ACTIONS[name][0], value: ACTIONS[name][1] })),
         note: view?.server?.ownership === 'foreign' ? `${FOREIGN} Set up handles only the key, the group and the network you choose.` : '',
     };
+}
+
+/** The owner's words for a key added to this account's own key file (`{written, comment_dropped, needs_setup}`). */
+export function keyAddedLine(answer = {}) {
+    const text = [answer.written ? 'Key added to your own key file; it needed no Windows administrator rights.'
+        : 'This key was already in your own key file, so nothing was changed.'];
+    if (answer.needs_setup) text.push('The SSH server is not ready yet: Set up on the Windows computer finishes it.');
+    if (answer.comment_dropped) text.push(DROPPED);
+    return { tone: 'ok', text: text.join(' ') };
 }
 
 /** The owner's words for an operation (`{state, kind, outcome, error, error_code, differences}`): `{tone, text, copy}`,
@@ -167,9 +188,8 @@ export function outcomeLine(op, { ownership = '', installed = false } = {}) {
         if (op.outcome === 'nothing_to_do') {
             return { tone: 'muted', copy: false, text: 'Nothing to change: everything Set up handles is already in place.' };
         }
-        const aside = (op.actions || []).some((row) => row?.result === 'applied:set_aside') ? ` ${SET_ASIDE}` : '';
-        return { tone: 'ok', copy: false, text: (ownership === 'foreign'
-            ? `Done. ${FOREIGN} Only the key, the group and the network you chose were handled.` : 'Done. Windows applied every step.') + aside };
+        return { tone: 'ok', copy: false, text: ownership === 'foreign'
+            ? `Done. ${FOREIGN} Only the key, the group and the network you chose were handled.` : 'Done. Windows applied every step.' };
     }
     const line = OUTCOMES[op?.outcome]?.(op || {});
     return { copy: false, ...(line || { tone: 'danger', text: op?.error ? `The step did not finish: ${op.error}` : 'The step did not finish.' }) };
@@ -197,6 +217,7 @@ export function windowsHostingCardHtml() {
         + '<span class="ui-switch-track" aria-hidden="true"><span class="ui-switch-thumb"></span></span></label></div></div></div>'
         + `<div class="ui-action-row">${button('setup', 'Set up…')}${button('copy', 'Copy commands')}${button('undo', 'Undo setup', ' hidden')}`
         + '<span class="ui-result" data-win-hosting-status role="status" aria-live="polite"></span></div>'
+        + '<div class="settings-rows" data-win-hosting-keys></div><div class="settings-rows" data-win-hosting-passkeys></div>'
         + `<div data-win-hosting-first-connect hidden></div><p class="settings-card-note" data-win-hosting-manual>${escapeHtml(MANUAL)}</p></section>`;
 }
 
@@ -208,7 +229,7 @@ function setupContent(view, picked) {
     const help = !keyWritable(view)
         ? `Set up does not write it: the SSH server reads this account’s keys from ${view.account?.key_file_value || 'a file Ouroboros could not read'}. Copy commands then shows the line to add there.`
         : admin ? 'A key here can sign in to every administrator account on this computer, since Windows keeps one key list for all of them. Each further key needs one more Windows approval.'
-            : 'It is written into your own key file, which needs no approval.';
+            : 'It is written into your own key file, which needs no Windows administrator rights.';
     return { label: 'Set up choices', mount(container) {
         const doc = container.ownerDocument;
         const make = (tag, className, text = '') => Object.assign(doc.createElement(tag), className ? { className } : {}, text ? { textContent: text } : {});
@@ -255,7 +276,7 @@ export function bindWindowsHosting(page, { ask = async () => false, copy = async
     const section = page?.querySelector?.('[data-win-hosting]');
     if (!section) return () => {};
     const node = Object.fromEntries(['summary', 'list', 'toggle', 'toggle-note', 'setup', 'copy', 'undo', 'status',
-        'first-connect', 'manual'].map((name) => [name, section.querySelector(`[data-win-hosting-${name}]`)]));
+        'first-connect', 'manual', 'keys', 'passkeys'].map((name) => [name, section.querySelector(`[data-win-hosting-${name}]`)]));
     const win = globalThis.window;
     const bound = [];
     let destroyed = false, busy = false, switching = false, generation = 0, view = null, timer = null;  // busy: a Setup or Undo is followed
@@ -283,6 +304,7 @@ export function bindWindowsHosting(page, { ask = async () => false, copy = async
         const password = (next.items || []).find((item) => item.id === 'password_login_off');
         const extra = next.server?.ownership === 'foreign' ? FOREIGN : password?.code === 'adopted_server' ? ADOPTED : '';
         if (node.manual) node.manual.textContent = extra ? `${MANUAL} ${extra}` : MANUAL;
+        if (node.keys) node.keys.innerHTML = managedKeysHtml(next.managed_keys);
         paintBusy();
     };
 
@@ -315,17 +337,68 @@ export function bindWindowsHosting(page, { ask = async () => false, copy = async
         }
     };
 
-    const start = async (send, context) => {
+    // The owner's approval of one change, as the preview's id: the desktop app's dialog on this PC, else a passkey in
+    // this browser. Throws (nothing changed) when it is not given here.
+    const approve = async (operation, fields) => {
+        const preview = await apiClient.windowsHostingPreview({ operation, ...fields });
+        const api = shellBridgeApi(win);
+        if (!api) return approveWithPasskey(preview, { ask, win });
+        if (typeof api.request_windows_hosting_approval !== 'function') {
+            throw Object.assign(new Error(OLDER_APP), { approval: 'unavailable', lines: preview?.lines || [] });
+        }
+        show({ tone: 'muted', text: APPROVING });
+        let result;
+        try {
+            result = await api.request_windows_hosting_approval(preview?.preview_id || '');
+        } catch (error) {
+            result = { submitted: false, error: error?.message || String(error || '') };
+        }
+        if (result?.cancelled) throw Object.assign(new Error(NOT_APPROVED), { approval: 'cancelled' });
+        if (result?.submitted !== true) throw Object.assign(new Error(result?.error || LOST_APPROVAL), { approval: 'failed' });
+        for (let reads = 0; reads < APPROVAL_READS && !destroyed; reads += 1) {  // the host reads it from that channel
+            const state = (await apiClient.windowsHostingPreviewState(preview.preview_id))?.state;
+            if (state === 'approved') return preview.preview_id;
+            if (state !== 'pending') break;
+            await sleep(APPROVAL_POLL_MS);
+        }
+        throw Object.assign(new Error(LOST_APPROVAL), { approval: 'failed' });
+    };
+    const refusal = (error) => (error?.approval
+        ? { tone: error.approval === 'failed' ? 'danger' : 'warn', text: error.message, details: (error.lines || []).join('\n') }
+        : errorWords(error));
+
+    const start = async (operation, fields, send, context) => {
         if (busy || destroyed) return;
         busy = true;
         paintBusy();
-        show(outcomeLine({ state: 'running' }));
         try {
-            const answer = await send();
+            const approval = await approve(operation, fields);
+            if (destroyed) return;
+            show(outcomeLine({ state: 'running' }));
+            const answer = await send(approval);
             if (!destroyed) await follow(answer?.operation_id, { ...context, dropped: Boolean(answer?.comment_dropped) });
         } catch (error) {
             busy = false;
-            if (!destroyed) { paintBusy(); show(errorWords(error)); }
+            if (!destroyed) { paintBusy(); show(refusal(error)); }
+        }
+    };
+
+    // A key alone for a standard account's own key file is the host's `authorize_key` change: no administrator step,
+    // and the one a passkey may approve from another device (Set up itself is approved only on that PC).
+    const addKey = async (key) => {
+        if (busy || destroyed) return;
+        busy = true;
+        paintBusy();
+        try {
+            const approval = await approve('authorize_key', { key });
+            if (destroyed) return;
+            const answer = await apiClient.windowsHostingAuthorizeKey(key, approval);
+            if (!destroyed) show(keyAddedLine(answer));
+        } catch (error) {
+            if (!destroyed) show(refusal(error));
+        } finally {
+            busy = false;
+            if (!destroyed) { paintBusy(); void refresh(); }
         }
     };
 
@@ -337,6 +410,10 @@ export function bindWindowsHosting(page, { ask = async () => false, copy = async
             if (destroyed || busy || current !== generation) return;
             if (!next?.supported) { section.hidden = true; return; }
             paint(next);
+            const listed = await passkeysApi.view().catch(() => null);
+            if (node.passkeys && !destroyed && current === generation) {
+                node.passkeys.innerHTML = passkeysHtml(listed, { desktop: Boolean(shellBridgeApi(win)), win });
+            }
             if (next.operation?.state === 'running') {  // one pressed before this page was shown is still waiting
                 show(outcomeLine(next.operation));
                 void follow(next.operation.id, { ownership: next.server?.ownership });
@@ -363,7 +440,12 @@ export function bindWindowsHosting(page, { ask = async () => false, copy = async
                 : outcomeLine({ state: 'done', kind: 'setup', outcome: 'nothing_to_do', actions: [] }));
             return;
         }
-        await start(() => apiClient.windowsHostingSetup(requestBody(request)), { ownership: view.server?.ownership });
+        if (actions.length === 1 && actions[0] === 'user_key') {  // only a key into this account's own file
+            await addKey(request.key);
+            return;
+        }
+        const fields = requestBody(request);
+        await start('setup', fields, (approval) => apiClient.windowsHostingSetup({ ...fields, approval }), { ownership: view.server?.ownership });
     };
 
     const onUndo = async () => {
@@ -375,28 +457,31 @@ export function bindWindowsHosting(page, { ask = async () => false, copy = async
                 + `lines it added. Your other computers may then no longer reach this one.\n\nWindows will ask for ${who} ${WHERE}`
                 + (installed ? `\n\n${STAYS_INSTALLED}` : '') });
         if (!confirmed || destroyed) return;
-        await start(() => apiClient.windowsHostingUndo(), { installed });
+        await start('undo', {}, (approval) => apiClient.windowsHostingUndo(approval), { installed });
     };
 
     const onCopy = async () => {
         try {
             const answer = await apiClient.windowsHostingCommands(requestBody(request));
-            if (!destroyed) await copy(answer?.text || '', { okMessage: 'Commands copied. Paste them into PowerShell opened with Run as administrator.' });
+            if (!destroyed) await copy(answer?.text || '', { okMessage: 'Commands copied for this computer as it is now. Paste them into PowerShell opened with Run as administrator; if the SSH server or its settings change before you run them, they leave it as it is.' });
         } catch (error) {
             if (!destroyed) show(errorWords(error));
         }
     };
 
-    // The switch writes at once. A different program installed as `ouroboros` is replaced only after the owner agrees.
+    // The switch writes once its change is approved. A different program installed as `ouroboros` is replaced only
+    // after the owner agrees, which is a change of its own.
     const enable = async (wanted) => {
+        const approved = async (force) => apiClient.setWindowsHosting(wanted, force,
+            await approve('enable', { enabled: wanted, ...(force ? { force: true } : {}) }));
         try {
-            return await apiClient.setWindowsHosting(wanted);
+            return await approved(false);
         } catch (error) {
             if (!wanted || error?.body?.code !== 'cli_foreign' || destroyed) throw error;
             const replace = await ask({ title: 'Replace the ouroboros command?', danger: true, confirmLabel: 'Replace',
                 body: `${error.body.error || ''}\n\nA different program is installed under the name ouroboros. Your other computers use this command to connect.` });
             if (!replace) throw Object.assign(new Error(''), { kept: true });
-            return apiClient.setWindowsHosting(true, true);
+            return approved(true);
         }
     };
     const onToggle = async () => {
@@ -411,12 +496,17 @@ export function bindWindowsHosting(page, { ask = async () => false, copy = async
             paint({ ...view, ...next });  // its answer carries no door or operation: the reread below brings them
             const failed = Object.entries(next?.steps || {}).filter(([, step]) => step?.state === 'failed')
                 .map(([name, step]) => `${STEP_NAMES[name] || name}: ${step.error || step.code || 'failed'}`);
-            show(failed.length ? { tone: 'warn', text: `Turned on, but not every part: ${failed.join('; ')}.` }
+            // An unread state file is left as it is: neither press saved anything, and the switch it holds counts again
+            // once the file reads, so an off press says only that and asks for a repeat.
+            const unsaved = next?.steps?.hosting?.state === 'failed';
+            show(unsaved && wanted ? { tone: 'warn', text: `Not turned on: ${failed.join('; ')}.` }
+                : unsaved ? { tone: 'warn', text: `Not turned off: ${failed.join('; ')}. Turning off was not saved; once that file can be read again, turn this off again.` }
+                : failed.length ? { tone: 'warn', text: `Turned ${wanted ? 'on' : 'off'}, but not every part: ${failed.join('; ')}.` }
                 : { tone: 'ok', ends: true, text: wanted ? 'Turned on.' : 'Turned off. Computers already linked keep connecting until you remove them in Circles.' });
         } catch (error) {
             if (destroyed) return;
             node.toggle.checked = !wanted;
-            show(error?.kept ? { tone: 'warn', text: 'Not turned on: the other program named ouroboros was kept.' } : errorWords(error));
+            show(error?.kept ? { tone: 'warn', text: 'Not turned on: the other program named ouroboros was kept.' } : refusal(error));
         } finally {
             switching = false;
             if (!destroyed) node.toggle.disabled = false;
@@ -429,9 +519,11 @@ export function bindWindowsHosting(page, { ask = async () => false, copy = async
         target.addEventListener(type, handler);
         bound.push([target, type, handler]);
     };
+    const unbindBlocks = bindPasskeyBlocks(section, { approve, show, win, refresh: () => refresh() });
     const dispose = () => {
         destroyed = true;
         clearTimeout(timer);
+        unbindBlocks();
         bound.splice(0).forEach(([target, type, handler]) => target.removeEventListener(type, handler));
     };
     [[node.setup, 'click', onSetup], [node.undo, 'click', onUndo], [node.copy, 'click', onCopy], [node.toggle, 'change', onToggle],

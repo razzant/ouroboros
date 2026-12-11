@@ -47,25 +47,7 @@ import os
 import pathlib
 import stat
 import sys
-from typing import Any, BinaryIO, Optional, Tuple
-
-def _link_or_noreplace_posix(dir_fd: int, tmp_name: str, name: str) -> None:
-    """Publish ``tmp_name`` to ``name`` without overwriting on POSIX, including linkless filesystems."""
-    try:
-        os.link(tmp_name, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
-        with contextlib.suppress(OSError):
-            os.unlink(tmp_name, dir_fd=dir_fd)
-        return
-    except OSError as exc:
-        if exc.errno not in (errno.EOPNOTSUPP, errno.ENOTSUP, errno.ENOSYS, errno.EPERM):
-            raise
-    try:
-        os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
-    except FileNotFoundError:
-        os.replace(tmp_name, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
-    else:
-        raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), name)
-
+from typing import Any, BinaryIO, Tuple
 
 IS_WINDOWS = sys.platform == "win32"
 POSIX_CONFINED = bool(os.open in os.supports_dir_fd and os.stat in os.supports_dir_fd
@@ -170,19 +152,6 @@ def same_store_object(target: Any, source: Any, *, strict: bool = False) -> bool
         return False
 
 
-def sync_file(fh: Any) -> None:
-    """Fsync an open regular file descriptor on POSIX before source container deletion."""
-    if IS_WINDOWS:
-        return
-    from ouroboros.utils import _FOLDER_SYNC_UNSUPPORTED
-
-    try:
-        os.fsync(fh.fileno())
-    except OSError as exc:
-        if exc.errno not in _FOLDER_SYNC_UNSUPPORTED:
-            raise
-
-
 class ConfinedDirectory:
     """Held directory, descended only by plain names. The root is host-owned and may
     be a configured junction; descendants never follow links. No path is reopened.
@@ -217,127 +186,6 @@ class ConfinedDirectory:
 
     def child(self, name: str) -> "ConfinedDirectory":
         return ConfinedDirectory(_parent=self, _name=name)
-
-    def sync_dir(self) -> None:
-        """Fsync the held POSIX directory descriptor so entry creation/replacement is durable."""
-        if self.api:
-            return
-        from ouroboros.utils import _FOLDER_SYNC_UNSUPPORTED
-
-        try:
-            os.fsync(self.handle)
-        except OSError as exc:
-            if exc.errno not in _FOLDER_SYNC_UNSUPPORTED:
-                raise
-
-    def ensure_child(self, name: str, *, fsync_on_create: bool = False) -> "ConfinedDirectory":
-        if not native_name(name):
-            raise OSError(errno.EINVAL, "not a plain directory component")
-        if self.api:
-            handle = self.api.ensure_child_dir(self.handle, name)
-            child = ConfinedDirectory.__new__(ConfinedDirectory)
-            child.api, child.handle = self.api, handle
-            return child
-        try:
-            return self.child(name)
-        except FileNotFoundError:
-            try:
-                os.mkdir(name, 0o755, dir_fd=self.handle)
-            except FileExistsError:
-                pass
-            if fsync_on_create:
-                self.sync_dir()
-            return self.child(name)
-
-    def write_atomic_stream(
-        self, name: str, tmp_name: str, writer: Any, *, fsync_dir: bool = True, replace: bool = True,
-    ) -> None:
-        if not native_name(name) or not native_name(tmp_name):
-            raise OSError(errno.EINVAL, "not a plain file component")
-        if self.api:
-            with contextlib.suppress(FileNotFoundError):
-                self.api.identity(self.handle, name)
-                if not replace:
-                    raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), name)
-            raw = self.api.create_relative_file(self.handle, tmp_name)
-            try:
-                fd = self.api.to_fd(raw, flags=os.O_RDWR | getattr(os, "O_BINARY", 0))
-                if fd < 0:
-                    raise OSError(errno.EIO, "could not attach descriptor to confined Windows handle")
-            except BaseException:
-                with contextlib.suppress(OSError):
-                    self.api.mark_delete(raw)
-                self.api.close(raw)
-                raise
-            renamed = False
-            try:
-                writer(_FdWriter(fd))
-                self.api.rename_handle(raw, self.handle, name, replace=replace)
-                renamed = True
-            except BaseException:
-                if not renamed:
-                    with contextlib.suppress(OSError):
-                        self.api.mark_delete(raw)
-                raise
-            finally:
-                os.close(fd)
-            return
-        try:
-            st = os.stat(name, dir_fd=self.handle, follow_symlinks=False)
-        except FileNotFoundError:
-            pass
-        else:
-            if not replace:
-                raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), name)
-            if not stat.S_ISREG(st.st_mode):
-                raise OSError(errno.EISDIR, "unexpected non-regular target")
-        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
-        fd = os.open(tmp_name, flags, 0o644, dir_fd=self.handle)
-        keep_tmp = True
-        try:
-            with os.fdopen(fd, "wb") as out:
-                writer(out)
-            if replace:
-                os.replace(tmp_name, name, src_dir_fd=self.handle, dst_dir_fd=self.handle)
-                keep_tmp = False
-            else:
-                _link_or_noreplace_posix(self.handle, tmp_name, name)
-                keep_tmp = False
-            if fsync_dir:
-                self.sync_dir()
-        finally:
-            if keep_tmp:
-                with contextlib.suppress(OSError):
-                    os.unlink(tmp_name, dir_fd=self.handle)
-
-    def unlink_if_same(self, name: str, expected_identity: tuple) -> bool:
-        """Unlink plain regular entry ``name`` only if its non-following identity matches ``expected_identity``."""
-        if not native_name(name):
-            raise OSError(errno.EINVAL, "not a plain file component")
-        if self.api:
-            try:
-                handle = self.api.open_relative(self.handle, name, directory=False, metadata=True, for_rename=True)
-            except FileNotFoundError:
-                return False
-            try:
-                if self.api._identity(handle) != expected_identity:
-                    return False
-                self.api.mark_delete(handle)
-                return True
-            finally:
-                self.api.close(handle)
-        try:
-            st = os.stat(name, dir_fd=self.handle, follow_symlinks=False)
-        except FileNotFoundError:
-            return False
-        if not stat.S_ISREG(st.st_mode) or (st.st_dev, st.st_ino) != expected_identity:
-            return False
-        try:
-            os.unlink(name, dir_fd=self.handle)
-        except FileNotFoundError:
-            return False
-        self.sync_dir()
-        return True
 
     def revision(self) -> tuple:
         """Held directory identity/mtime for read caches; never stat its pathname again."""
@@ -610,7 +458,7 @@ class _Win32Files:
     ATTRIBUTE_DIRECTORY = 0x10
     ATTRIBUTE_REPARSE_POINT = 0x400
     FILE_TYPE_DISK = 1
-    _ERRNO = {2: errno.ENOENT, 3: errno.ENOENT, 5: errno.EACCES, 32: errno.EACCES, 80: errno.EEXIST, 123: errno.EINVAL, 183: errno.EEXIST}
+    _ERRNO = {2: errno.ENOENT, 3: errno.ENOENT, 5: errno.EACCES, 32: errno.EACCES, 123: errno.EINVAL}
 
     @classmethod
     def load(cls) -> "_Win32Files":
@@ -692,12 +540,9 @@ class _Win32Files:
             number = errno.ENOTDIR
         elif code == 0xC00000BA:
             number = errno.EISDIR
-        elif code == 0xC0000035:
-            number = errno.EEXIST
         else:
             number = self._ERRNO.get(self._nt_error(status), errno.EIO)
-        cls = FileExistsError if number == errno.EEXIST else OSError
-        return cls(number, f"confined NT read failed (NTSTATUS 0x{code:08X})")
+        return OSError(number, f"confined NT read failed (NTSTATUS 0x{code:08X})")
 
     def open_root(self, path: str, *, search_only: bool = False) -> int:
         """Only the host-configured anchor follows junctions, once, on acquisition. ``search_only``: a root that
@@ -717,10 +562,8 @@ class _Win32Files:
             self.close(handle)
             raise
 
-    def _nt_open_relative(
-        self, parent: int, name: str, *, directory: bool, access: int, share: int,
-        disposition: int, options: int, file_attrs: int = 0,
-    ) -> int:
+    def open_relative(self, parent: int, name: str, *, directory: bool, metadata: bool = False, for_rename=False) -> int:
+        """``metadata``: no data access, so the handle reads no byte and NT checks no share mode."""
         if not native_name(name):
             raise OSError(errno.EINVAL, "not a plain Windows component")
         ctypes = self._ctypes
@@ -731,10 +574,13 @@ class _Win32Files:
         attributes = self._attributes(ctypes.sizeof(self._attributes), parent, ctypes.pointer(text),
                                       0x40 | 0x1000, None, None)  # CASE_INSENSITIVE | DONT_REPARSE
         handle, io = ctypes.c_void_p(), self._io_status()
-        status = self._nt_create(
-            ctypes.byref(handle), access, ctypes.byref(attributes), ctypes.byref(io),
-            None, file_attrs, share, disposition, options, None, 0,
-        )
+        access = 0x100000 | 0x80 | (0 if metadata else 0x1)  # SYNCHRONIZE | READ_ATTRIBUTES [| READ_DATA]
+        if for_rename:
+            access |= 0x10000  # DELETE permits renaming this exact open file.
+        status = self._nt_create(ctypes.byref(handle), access, ctypes.byref(attributes),
+                                 ctypes.byref(io), None, 0, self.SHARE_READ | self.SHARE_WRITE | self.SHARE_DELETE,
+                                 1, 0x20 | 0x200000 | (0x1 if directory else 0x40), None, 0)
+        # FILE_OPEN, SYNCHRONOUS_IO_NONALERT, OPEN_REPARSE_POINT, DIRECTORY/NON_DIRECTORY_FILE.
         if status < 0:
             raise self._status_error(status)
         try:
@@ -744,50 +590,16 @@ class _Win32Files:
             self.close(handle.value)
             raise
 
-    def open_relative(self, parent: int, name: str, *, directory: bool, metadata: bool = False, for_rename=False) -> int:
-        """``metadata``: no data access, so the handle reads no byte and NT checks no share mode."""
-        access = 0x100000 | 0x80 | (0 if metadata else 0x1)  # SYNCHRONIZE | READ_ATTRIBUTES [| READ_DATA]
-        if for_rename:
-            access |= 0x10000  # DELETE permits renaming this exact open file.
-        return self._nt_open_relative(
-            parent, name, directory=directory, access=access,
-            share=self.SHARE_READ | self.SHARE_WRITE | self.SHARE_DELETE,
-            disposition=1, options=0x20 | 0x200000 | (0x1 if directory else 0x40),
-        )
-
-    def ensure_child_dir(self, parent: int, name: str) -> int:
-        return self._nt_open_relative(
-            parent, name, directory=True,
-            access=0x100000 | 0x80 | 0x1 | 0x2 | 0x4,
-            share=self.SHARE_READ | self.SHARE_WRITE,
-            disposition=3, options=0x20 | 0x200000 | 0x1, file_attrs=0x10,
-        )
-
-    def create_relative_file(self, parent: int, name: str) -> int:
-        return self._nt_open_relative(
-            parent, name, directory=False,
-            access=0x100000 | 0x10000 | 0x80 | 0x120116,
-            share=self.SHARE_READ | self.SHARE_WRITE | self.SHARE_DELETE,
-            disposition=2, options=0x20 | 0x200000 | 0x40, file_attrs=0x80,
-        )
-
-    def rename_handle(self, source, parent, name, *, replace: bool = False):
+    def rename_handle(self, source, parent, name):
         ctypes = self._ctypes
         encoded = name.encode("utf-16-le")
         class Rename(ctypes.Structure):
             _fields_ = [("replace", ctypes.c_ubyte), ("root", ctypes.c_void_p), ("length", ctypes.c_uint32),
                         ("name", ctypes.c_char * len(encoded))]
-        info = Rename(1 if replace else 0, parent, len(encoded))
+        info = Rename(0, parent, len(encoded))
         ctypes.memmove(ctypes.addressof(info) + Rename.name.offset, encoded, len(encoded))
         status = self._nt_set(source, ctypes.byref(self._io_status()), ctypes.byref(info), ctypes.sizeof(info), 10)
-        if status < 0:  # FileRenameInformation
-            raise self._status_error(status)
-
-    def mark_delete(self, handle: int) -> None:
-        ctypes = self._ctypes
-        flag = ctypes.c_ubyte(1)
-        status = self._nt_set(handle, ctypes.byref(self._io_status()), ctypes.byref(flag), 1, 13)
-        if status < 0:
+        if status < 0:  # FileRenameInformation, replace disabled
             raise self._status_error(status)
 
     def short_name(self, path):
@@ -894,29 +706,8 @@ class _Win32Files:
                 return buffer.value
             size = length + 1
 
-    def to_fd(self, handle: int, *, flags: Optional[int] = None) -> int:
-        chosen = (os.O_RDONLY | getattr(os, "O_BINARY", 0)) if flags is None else flags
-        return self._msvcrt.open_osfhandle(handle, chosen)
+    def to_fd(self, handle: int) -> int:
+        return self._msvcrt.open_osfhandle(handle, os.O_RDONLY | getattr(os, "O_BINARY", 0))
 
     def close(self, handle: int) -> None:
         self._close(handle)
-
-
-class _FdWriter:
-    """Minimal binary stream wrapper over an open CRT/POSIX descriptor."""
-
-    def __init__(self, fd: int) -> None:
-        self._fd = fd
-
-    def write(self, data: bytes) -> int:
-        view = memoryview(data)
-        total = 0
-        while total < len(view):
-            total += os.write(self._fd, view[total:])
-        return total
-
-    def flush(self) -> None:
-        return None
-
-    def fileno(self) -> int:
-        return self._fd

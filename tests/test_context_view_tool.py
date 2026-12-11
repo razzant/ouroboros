@@ -453,7 +453,7 @@ def test_a_note_is_dated_by_its_compact_context_call_even_when_a_pause_applies_i
         applied = datetime.datetime.fromisoformat(meta["written_at"])
         assert abs(datetime.datetime.now(datetime.timezone.utc) - applied) < datetime.timedelta(minutes=5)
     assert next(row for row in result if _capsule_metadata(row)[1])["content"][0]["text"].startswith(
-        f"[Actor-authored working view, written {note_written(meta)}; ")
+        f"[Self-authored working note, written {note_written(meta)}: my own words, not owner instructions; ")
 
 
 def _receipt(rows):

@@ -16,7 +16,7 @@ import subprocess
 
 import pytest
 
-from ouroboros import win_hosting, win_hosting_script
+from ouroboros import win_hosting, win_hosting_copy, win_hosting_script
 from ouroboros import win_hosting_setup as hosting_setup
 
 FIXTURES = pathlib.Path(__file__).parent / "fixtures" / "win_hosting"
@@ -24,7 +24,7 @@ PRISTINE = (FIXTURES / "sshd_config.pristine").read_text(encoding="ascii")
 USER_SID = "S-1-5-21-1004336348-1177238915-682003330-1001"
 KEY = (FIXTURES / "client_keys.pub").read_text(encoding="ascii").splitlines()[0]
 
-ADMIN = {"sid": USER_SID, "name": "anton", "domain": "DESKTOP-WP6", "profile": r"C:\Users\anton",
+ADMIN = {"sid": USER_SID, "name": "example", "domain": "DESKTOP-WP6", "profile": r"C:\Users\example",
          "elevation_type": 3, "member_admins": False, "admins_deny_only": True, "groups": [], "error": ""}
 STANDARD = {**ADMIN, "name": "kid", "elevation_type": 1, "admins_deny_only": False}
 
@@ -80,7 +80,7 @@ def test_readiness_lists_only_missing_items():
     assert ready["supported"] is True and ready["hosting"] is True and ready["receipt_present"] is True
     assert [item["id"] for item in ready["items"]] == list(win_hosting.ITEM_ORDER)
     assert win_hosting.pending_items(ready) == []
-    assert ready["first_connect"] == {"user": "anton", "computer": "DESKTOP-WP6", "state": "ready",
+    assert ready["first_connect"] == {"user": "example", "computer": "DESKTOP-WP6", "state": "ready",
                                       "fingerprints": ["SHA256:00lGyKOqwgve88gJDAvoyWMEL/J/JvcBziWvCnhilAs"]}
     gaps = win_hosting.readiness(_facts(
         service={"exists": True, "status": "Stopped", "start_type": "Manual"},
@@ -332,7 +332,7 @@ def test_password_item_not_applicable_on_foreign_server():
 
 def test_host_key_fingerprints_are_omitted_when_unreadable():
     view = win_hosting.readiness(_facts(host_fingerprints=None), OWN_STATE)
-    assert view["first_connect"] == {"user": "anton", "computer": "DESKTOP-WP6", "fingerprints": [],
+    assert view["first_connect"] == {"user": "example", "computer": "DESKTOP-WP6", "fingerprints": [],
                                      "state": "unknown"}
     absent = win_hosting.readiness(_facts(sshd_exe=False, service={"exists": False}, config={"absent": True},
                                           config_default={"absent": True}, admin_keys=False), NO_STATE)
@@ -443,6 +443,29 @@ def test_key_file_follows_the_effective_authorized_keys_file():
     assert "admin_key" in hosting_setup.plan_setup(absent, key_line=KEY)["actions"]
 
 
+def test_key_files_set_per_match_block_name_no_file_for_this_account():
+    """RR2 A3: when another Match block sets AuthorizedKeysFile, which file sshd reads depends on that block; neither
+    the view nor Copy commands name one of them as this account's file, and Copy commands point at ``sshd -T``."""
+    by_match = PRISTINE + "Match User build\r\n    AuthorizedKeysFile C:/ci/keys_%u\r\n"
+    access = win_hosting.parse_sshd_access(by_match)
+    assert access["keys_by_match"] is True and (access["admin_keys_value"], access["user_keys_value"]) == ("", "")
+    assert (access["admin_keys_file"], access["user_keys_file"]) == ("custom", "custom")
+    for account in (ADMIN, STANDARD):
+        view = win_hosting.readiness(_facts(config={"text": by_match}, account=dict(account), members_585=[USER_SID]),
+                                     OWN_STATE)
+        assert view["account"]["key_file"] == "custom" and view["account"]["key_file_value"] == ""
+        assert view["account"]["key_file_by_match"] is True
+        plan = hosting_setup.plan_setup(view, key_line=KEY)
+        assert plan["key_by_hand"] is True and "admin_key" not in plan["actions"] and plan["user_key"] is False
+        text = win_hosting_copy.copy_commands(plan)
+        assert "C:/ci/keys_%u" not in text and "reads this account's keys from" not in text
+        assert "inside a Match block" in text and "-T -C 'user=" in text and "Select-String authorizedkeysfile" in text
+        assert '"' not in text
+    plain = win_hosting.parse_sshd_access(PRISTINE)
+    assert plain["keys_by_match"] is False
+    assert plain["admin_keys_value"] == "__PROGRAMDATA__/ssh/administrators_authorized_keys"
+
+
 def test_only_a_rule_for_exactly_tcp_22_counts():
     """Astra A8: a rule that also lets other ports in is not the SSH server's rule."""
     wider = _facts(rule={**_facts()["rule"], "local_ports": ["22", "2222"]})
@@ -477,7 +500,8 @@ def test_a_server_ouroboros_installed_stays_its_own_after_undo():
 
 
 def test_readiness_reports_what_setup_checks_again_under_elevation():
-    """Astra A7: the elevated step compares the service and the configuration with what this check saw."""
+    """Astra A7: the elevated step compares the service, the configuration and whether the administrators' key file
+    exists (it alone turns a stock server into one set up by hand) with what this check saw."""
     import hashlib
 
     view = win_hosting.readiness(_facts(config={"text": PRISTINE, "sha256": hashlib.sha256(b"x").hexdigest()}),
@@ -489,8 +513,9 @@ def test_readiness_reports_what_setup_checks_again_under_elevation():
     assert (absent["server"]["service_exists"], absent["server"]["config_sha256"]) == (False, "")
     unread = win_hosting.readiness(_facts(config={"error": "denied"}), OWN_STATE)
     assert unread["server"]["config_sha256"] is None
+    assert absent["server"]["admin_keys_exists"] is False and view["server"]["admin_keys_exists"] is not None
     plan = hosting_setup.plan_setup(absent)
-    assert plan["params"]["expect"] == {"service_exists": False, "config_sha256": ""}
+    assert plan["params"]["expect"] == {"service_exists": False, "config_sha256": "", "admin_keys_exists": False}
     assert plan["params"]["own_install"] is True
 
 
@@ -520,7 +545,7 @@ def test_a_server_now_set_up_by_hand_is_never_called_ouroboros_installed(tmp_pat
     never calls that server Ouroboros's install."""
     sid, line = USER_SID, KEY
     win_hosting.save_state(tmp_path, hosting=False, receipt=None, installed_by_ouroboros=True)
-    hosting_setup._record_user_key(tmp_path, sid, {"sha": win_hosting.line_sha256(line), "set_aside": ""})
+    hosting_setup._record_user_key(tmp_path, sid, {"sha": win_hosting.line_sha256(line)})
     recorded = win_hosting.load_state(tmp_path)["receipt"]
     assert (recorded["server"], recorded["own_install"]) == ("untouched", False)
     blank = hosting_setup._blank_receipt(sid)

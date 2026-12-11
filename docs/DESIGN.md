@@ -829,7 +829,11 @@ door): one `supervisor_failure` Main row, then the startup notice. `Online` mean
 ready and idle; known queued, active or finalizing work keeps its label.
 Acceptance proves neither task start nor model receipt.
 
-The Update indicator, a neutral capsule beside the version, distinguishes an offer, the real stage, a needed restart and a stopped resolution (a neutral bell with no close). A failed or unconfirmed outcome stays till the owner closes it (this browser, that attempt; the record is untouched). Glyph and tone distinguish states: amber for local changes, error triple if failed, refused or rolled back, else neutral. Its words are its name, its detail a tooltip. A press or tap opens the Updates panel, which says it all, never a second apply flow. A confirmed success never wears the indicator (owner 1B): the panel retains it until the next admitted attempt, with actual saved-local-work references and accessible diagnostics, and it never masks a newer available version. A pre-admission refusal stays with the request. A busy-work refusal offers explicit retry, never a delayed automatic restart. Connection or version alone proves no successful update. The Update and Replace confirmations say in fixed words, before the engine and interpreter facts, what the restart does to this installation's tasks (what returns by itself, what stays paused or held, what is not continued); the engine's admission count is labelled engine work, never tasks. Above the description, in the panel for the update on offer and at the top of that confirmation, one host line counts what the range brings over a review FAIL or no verdict (`Went in over a review FAIL or no verdict: 2 merges, 3 commits Ouroboros made on this computer.`): merges whose receipt observed one and this install's own commits it recorded so, shown with or without a description and only from that range's check facts; the items are named in Details, a PASS on earlier code and a commit without a receipt are not counted, a range whose older receipts were not read says how many (`The review receipts of 41 older commits were not read.`), and when nothing is named there is no line (unknown, never clean). The Restart confirmation's Details name what that door does differently: sleeping tasks wait for Resume and the runs its tasks started in Claudexor end. After a start that restored queue rows, the startup notice says how many of them continue by themselves, wait for Resume or stay paused, read as the work projection reads them; when a row cannot be read it keeps the count alone.
+The Update indicator sits at the trailing edge of the version row, centred on the Settings gear. Its capsule is flat: a shadow made the old control look lower than the version beside it. Use green for an offer, amber for local changes, the error tone for a failed, refused or rolled-back update, and neutral for other states, including a needed restart. Pair the glyph with a short word (`Update`, `Updating…`, `Restoring…`, `Restart`, `Unfinished`, `Failed`, `Unclear`). The word names the control; its tooltip describes the state in full. A stopped resolution has a bell with no close. A failed or unconfirmed outcome has a separate × inside the capsule: dismissing it hides this attempt in this browser and reveals any waiting offer. The record stays in Updates.
+
+Announce a new build, including Development, once per browser profile and address, when its message and action are visible. The toast stays until dismissed or superseded. If shared storage fails, only the open page remembers; another window or a reload may announce the build again. Both the toast action and the capsule open Dashboard › Updates; installation is a separate choice. With the phone drawer closed, the dot on Ouroboros’s picture signals an update only when the shell has no owner question or unread message to show (§10).
+
+A confirmed success never wears the indicator: the panel retains it until the next admitted attempt, with actual saved-local-work references and accessible diagnostics, and it never masks a newer available version. A pre-admission refusal stays with the request. A busy-work refusal offers explicit retry, never a delayed automatic restart. Connection or version alone proves no successful update. The Update and Replace confirmations say in fixed words, before the engine and interpreter facts, what the restart does to this installation's tasks (what returns by itself, what stays paused or held, what is not continued); the engine's admission count is labelled engine work, never tasks. Above the description, in the panel for the update on offer and at the top of that confirmation, one host line counts what the range brings over a review FAIL or no verdict (`Went in over a review FAIL or no verdict: 2 merges, 3 commits Ouroboros made on this computer.`): merges whose receipt observed one and this install's own commits it recorded so, shown with or without a description and only from that range's check facts; the items are named in Details, a PASS on earlier code and a commit without a receipt are not counted, a range whose older receipts were not read says how many (`The review receipts of 41 older commits were not read.`), and when nothing is named there is no line (unknown, never clean). The Restart confirmation's Details name what that door does differently: sleeping tasks wait for Resume and the runs its tasks started in Claudexor end. After a start that restored queue rows, the startup notice says how many of them continue by themselves, wait for Resume or stay paused, read as the work projection reads them; when a row cannot be read it keeps the count alone.
 
 Status, owner action, and urgent notification are separate product concepts:
 
@@ -866,7 +870,7 @@ material without a rim; its tone is its words' ink; its × is small and plain, n
 words centred on it, and under a finger the ×'s reach and the action's never meet.
 The problem, needed restart or unconfirmed outcome stays in its authoritative view (a card, Updates record or
 in-feed history edge) until it changes or the owner resolves it. Dismissing a notice hides it per browser,
-never its record (the Update indicator, owner 1B, 25.10). A plain acknowledgement in
+never its record (the Update indicator). A plain acknowledgement in
 place may end by itself, but where the line is its fact's only home (a setting's row) an error, a warning or a
 needed restart stays until the row's next result, an edit or leaving its page. A current fact ends with its fact; unread ends when the message
 is shown; a retained record (Updates, history, `Input saved`) lives with its record, with
@@ -1092,7 +1096,9 @@ status sentence's or a composer chip's dot is its tone, §4).
   owner's move comes first, then an outcome beside its word, then new messages,
   then the work's shape in ink. A lone dot in a list is only new messages or the
   owner's move where nothing moves; Ouroboros's picture, which stands for many rooms
-  where it opens the drawer (Main and the Projects), shows the owner's move as the dot.
+  where it opens the drawer (Main and the Projects), shows the owner's move as the dot,
+  and only when no room waits and none is unread does the same dot signal an update
+  instead, its own green or failed red (the drawer's fallback, §10).
   On his card the trailing mark is Main's own, so the picture's dot there stands for the
   Projects: one request, one mark.
 - **Words carry the meaning.** A mark is decorative (`aria-hidden`); the word
@@ -1138,7 +1144,8 @@ another destination is (a Project open over Main included, which reads none of M
 messages meanwhile), a crimson pill just before the card's mark. A Project row says it
 with its mark's crimson tint (its work's shape, or a dot where nothing works), never a
 count, and the Projects have no total; where it opens the drawer, Ouroboros's picture carries a
-crimson dot while Main or a Project hidden in the drawer has some, and on his card it never does:
+crimson dot while Main or a Project hidden in the drawer has some (the owner's amber still outranks
+it, and only when neither shows does the dot pass to the update, §10), and on his card it never does:
 Main's count and each row's own mark say it. Project names keep one ink, read or not. Main's count is kept as a Project's
 is, its room's revision against a shared read cursor read the same way (below), so
 every window and device shows the same number; a cursor no client has set yet starts
@@ -1315,7 +1322,8 @@ signed `Safety Supervisor · not Ouroboros's words` names the call, the flag's r
 quote, the work and the owner's brakes, and claims no delivery. An external program's note
 signs its own name the same way: its row shows the program's literal words under
 `agent "<label>" (declared, not verified)` — an author the host recorded but never verified,
-never the owner's or Ouroboros's name (`agent_note_received`).
+never the owner's or Ouroboros's name (`agent_note_received`). The mind's own window keeps the
+same time axis (ARCHITECTURE §10 invariant 33).
 
 Formatting is asymmetric: assistant text always uses the sanitized chat markdown
 renderer regardless of `markdown`; ordinary System text is escaped unless
@@ -1748,12 +1756,11 @@ live work shows its authored focus (`update_focus`: stage · done · left), led 
 quiet, at most two lines. A finished row shows the author’s closing sentence (past its abbreviations, never
 into the next paragraph), once: an unauthored name that is its first sentence shows it in its place; a held cause wins, else
 nothing, never old focus.
-The name opens the work's message, even when finished: its loaded card or
-owner message, else the room reads history around the work's first message and
-lands there with the list open. Until then a row claims nothing
-about where its message is; when the room's history holds none (`No message yet.`,
-or `No message saved in this chat.` once ended), belongs to another room, or cannot
-be checked, its details say so. `View question`,
+The name opens the work's message, even when finished. The visible card or owner
+message needs no read. Otherwise a Project looks up its current episode, then the
+original work only if no message is saved for that episode. Main looks up the original
+work. A landing closes the list; it stays open during the lookup and describes any
+absence, move to another room or failed read in Details. `View question`,
 at its row's end or under its words in a narrow list, goes to the exact question and answers nothing; every question of the room's turn is reachable: a confirmed work's
 row links one, and each further one, one whose work is unconfirmed, or one no listed work holds, has its own row,
 named by the question's first words (`Question` when its row carries none, as Main's own does) under its card's status word; that row's name goes to the question too. A row offers exactly the
@@ -2101,8 +2108,11 @@ At the end, show the closing sentence unless it repeats the title; a held cause
 wins, else nothing. The chip reads typed final outcome
 or durable detail. An undurable Main receipt keeps
 a dashed border and plain warning; its binding holds. The owner's routing line under his message hides while its portal is in the
-feed; later words passed to the work keep theirs. A Continue is the same card: the
-admitted successor takes the work's place and first name (its subject, if unnamed).
+feed; later words passed to the work keep theirs. After Continue, one card keeps the work's first name
+(its subject, if unnamed). In the Project the card stands at the current attempt's known start without moving other messages,
+and its episode line shows that start even before it speaks. If only a retry's ending is known, older rows cannot move
+its card back or turn that ending into a start.
+In Main it stays at its original place by the request.
 Each episode keeps its name, time, outcome and sentence; only the current one owns chip and controls.
 Expanded ordinary cards disclose earlier Files, timeline, Reviews, children
 in collapsible original-content sections, never duplicate cards.
@@ -2271,7 +2281,8 @@ author ink. Whole-row replies show the host preview. Passages label the sender�
 the source author, including for screen readers. Show all expands the text. Photos lead with a thumbnail. Pressing a quote loads the exact row’s
 bounded page here if present, otherwise in its home. Timelines open and scroll to the focused row
 below the header. A passage also highlights its saved range; if it changed, a notice explains why
-only the row is marked. Cards, portals and retained copies cannot substitute. A failed jump keeps
+only the row is marked. Cards, portals and retained copies cannot substitute for a row. A work-card quote
+lands on that work’s shown card in this room, including its portal in Main. A failed jump keeps
 the view and newest-following intent; its toast offers Try again only for retryable failures.
 New gestures or navigation cancel the read. Only the quoted stream loads: its sibling stays
 unloaded down that chain until `Scroll to latest message`. Reading an old source reads no newer
@@ -3135,10 +3146,9 @@ role and loss, and what stays. **Kept** names concrete causes, each item accessi
 An unanswered Remove/Free holds its flow; a lost POST never replays. A refused
 plan offers Check again. Results put problems first and keep every item reachable.
 **Folders** lists every measured place in two columns (one on phones), each opening
-to its reason, removers and parts. Evidence packing says running only of a process
-seen alive, with when it was seen; while it says so the open page reads again without
-measuring. Not learned is said as such, never as done; unfinished work says how much is
-left and whether it still waits for disk space or the archive index. Free disk space is
+to its reason, removers and parts; a place nothing removes, such as model calls, names
+no remover. Not learned is said as such, never as done; unfinished work says it is in
+progress. Free disk space is
 secondary, with its own reading date: counted size never promises free space. An
 environment goes whole.
 `Folders of deleted projects` is one read-only fold under the groups: no key, share, headline or action. A folder lists
@@ -3848,8 +3858,9 @@ Ouroboros voice: the strong crimson while Main is where you are, else the voice'
 the column's only scroller, down to the version
 (no heading, collapse or unread total). Outside the column, at its start, the rail (the room or the drawer's column
 gives its width): Circles, Files and Widgets at its top, Dashboard and Settings at its foot, each a glyph whose word
-is its accessible name, chosen in the strong crimson. The version is the column's one-line foot under the Projects
-in the meta ink, the number on the Project names' line, and the update check (no Check button): beside it the check's
+is its accessible name, chosen in the strong crimson. The version is the column's foot line under the Projects, a
+rail row tall so its centre is Settings', in the meta ink, the number on the Project names' line, the
+Update indicator (§4) ending it, and the update check (no Check button): beside it the check's
 glyph turns as it checks, its answer a tick or a warning in that glyph's place, a failure's reason its tooltip and
 description (on touch Updates' check); the Update indicator (§4) or an install with no check leaves it plain. A version too long for
 the column ellipsizes, the check's name whole. Where the rail's controls do not fit, the rail scrolls with the sidebar
@@ -3921,7 +3932,8 @@ steps aside with the others while an open capsule has the line alone; at a secti
 (on a section's page Back leads instead). While the drawer is
 closed the picture carries one 7 px dot for Main and the Projects, the room on screen
 included: amber while one of them waits for the owner, else crimson while one has
-unread messages; its accessible name says which. The picture on his card carries the amber
+unread messages, else the update's green, red after a failed one (§4); its accessible
+name says which. The picture on his card carries the amber
 dot for the Projects in both layouts, never the crimson one. The
 drawer's × caps its rail, on a page header's leading line. The room's quarter,
 ×, Escape, Back and choosing a place close it. A drag only speeds this up: a

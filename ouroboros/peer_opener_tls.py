@@ -177,12 +177,14 @@ def _refusal(root: Any, link_id: str, status: int, answer: Mapping[str, Any]) ->
     return PeerLinkError(known, str(answer.get("detail") or known), status if 400 <= status < 500 else 502)
 
 
-def gateway_ports_exposed_error(alias: str, detail: str = "") -> PeerLinkError:
-    """Owner-readable refusal when a host reports that the return port may be open beyond loopback."""
+def gateway_ports_exposed_error(alias: str, detail: str = "", *, stopped: bool = True) -> PeerLinkError:
+    """Owner-readable refusal when a host reports that the return port may be open beyond loopback. ``stopped``:
+    whether that SSH process was confirmed ended; otherwise the refusal says it was asked to stop."""
     who = alias or "the other computer"
+    ended = "SSH was stopped" if stopped else "SSH was asked to stop and has not yet confirmed that it ended"
     return PeerLinkError(
         "gateway_ports_exposed",
-        f"The return port on {who} may be open to the network, so SSH was stopped. "
+        f"The return port on {who} may be open to the network, so {ended}. "
         f"Set GatewayPorts no for the SSH server on {who}, then try again.",
         409,
         raw_detail=detail,
@@ -190,10 +192,10 @@ def gateway_ports_exposed_error(alias: str, detail: str = "") -> PeerLinkError:
 
 
 def propose_first_return(root: Any, link_id: str, alias: str, opened: OpenedChannel, *,
-                         on_exposed: Callable[[], None]) -> None:
+                         on_exposed: Callable[[], bool]) -> None:
     """Let a v3 host check the way back while my human compares the codes. An exposed return port calls
-    ``on_exposed`` to stop that SSH process at once and refuses the introduction; any other refusal stays until the
-    holder proposes again once the code is confirmed."""
+    ``on_exposed`` to stop that SSH process at once (it answers whether the process is confirmed ended) and refuses
+    the introduction; any other refusal stays until the holder proposes again once the code is confirmed."""
     from ouroboros.install_identity import acting_as
 
     try:
@@ -201,8 +203,8 @@ def propose_first_return(root: Any, link_id: str, alias: str, opened: OpenedChan
             propose_return(root, link_id, opened.session, opened.return_port)
     except PeerLinkError as exc:
         if exc.code == "gateway_ports_exposed":
-            on_exposed()
-            raise gateway_ports_exposed_error(alias, str(exc)) from exc
+            stopped = on_exposed() is True
+            raise gateway_ports_exposed_error(alias, str(exc), stopped=stopped) from exc
         log.info("the host of link %s did not take its first return port: %s", link_id, exc.code)
     except Exception as exc:  # noqa: BLE001
         log.info("the host of link %s did not take its first return port: %s", link_id, type(exc).__name__)

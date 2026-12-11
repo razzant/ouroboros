@@ -1128,4 +1128,3 @@ class WindowsPeerSshHolder(PeerSshHolder):
             return PeerSshFailure(REASON_SESSION_HUNG, "forward_timeout", "the reverse letter forward was not "
                                   "confirmed", occurred_at=utc_now_iso())
         return None
-

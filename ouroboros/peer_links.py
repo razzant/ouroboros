@@ -36,6 +36,7 @@ from typing import Any, Mapping
 
 from ouroboros.peer_link_store import (PeerLinkError, _drop_attempt_files, _drop_link_files, _live, _read_secret,
                                        _sha256, _valid_link_id, _write_secret, read_registry, update_registry)
+from ouroboros.peer_tls import CERT_SHA256 as _KEY_SHA256  # one SHA-256 hex shape
 from ouroboros.utils import utc_now_iso
 
 PROTOCOL = 1
@@ -297,6 +298,8 @@ def parse_invite(text: Any) -> dict:
     if (not all(isinstance(payload[key], str) and payload[key].strip() for key in _INVITE_TEXT)
             or not isinstance(payload["label"], str) or type(payload["may_start"]) is not bool):
         raise PeerLinkError("invite_invalid", "the invitation has an empty field or one of another type")
+    if not _KEY_SHA256.fullmatch(payload["key_sha256"]):
+        raise PeerLinkError("invite_invalid", "the invitation's key_sha256 is not 64 lowercase hex digits")
     if prefix == INVITE_V2_PREFIX and (not isinstance(payload.get("door_dir"), str) or not payload["door_dir"].strip()):
         raise PeerLinkError("invite_invalid", "the invitation has an invalid door_dir")
     if prefix == INVITE_V3_PREFIX and named_door(payload["door_port"], payload["door_cert_sha256"]) is None:
@@ -619,6 +622,8 @@ def introduce(root: Any, token: Any, body: Any, *, expected_remote: bool | None 
     peer_url = "" if is_channel else _url(body["url"], "url")
     label = _label(body.get("label"), "label")
     key = _text(body["key_sha256"], "key_sha256", limit=64)
+    if not _KEY_SHA256.fullmatch(key):
+        raise PeerLinkError("invalid_request", "key_sha256 must be 64 lowercase hex digits")
     remote_may_start = body.get("may_start") if type(body.get("may_start")) is bool else None
     digest, own, attempt = _sha256(token), _current_install_id(root), uuid.uuid4().hex
     found = _invite_by_token(read_registry(root), digest, live=False)

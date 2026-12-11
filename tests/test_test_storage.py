@@ -55,14 +55,17 @@ def test_safe_test_registered_private_copy_routes_implicit_evidence_to_task_stor
     assert b"TASK_OWNED_EVIDENCE" in next(evidence.glob("command-*/stdout.bin")).read_bytes()
 
 
-def test_safe_test_routes_private_copy_evidence_via_owner_locator_without_data_dir(tmp_path, monkeypatch):
-    """When claudexord strips OUROBOROS_DATA_DIR and supplies OUROBOROS_OWNER_DATA_ROOT,
-    implicit safe_test private-copy evidence routing still reaches the task store."""
+@pytest.mark.parametrize("locator", ["owner_data_root", "default_data_root"])
+def test_safe_test_routes_private_copy_evidence_without_data_dir(tmp_path, monkeypatch, locator):
+    """When claudexord strips OUROBOROS_DATA_DIR and supplies OUROBOROS_OWNER_DATA_ROOT, or a shell sets
+    neither and the data root is the launchers' default, implicit safe_test private-copy evidence routing
+    still reaches the task store."""
     from ouroboros import artifacts, subagent_worktrees
 
-    data = tmp_path / "owner_data"
+    home = tmp_path / "home"
+    data = tmp_path / "owner_data" if locator == "owner_data_root" else home / "Ouroboros" / "data"
     temp_parent = tmp_path / "temp"
-    data.mkdir()
+    data.mkdir(parents=True)
     temp_parent.mkdir()
     task_id = "safe-test-owner-locator-task"
     subagent_worktrees._put_record({"path": str(REPO), "task_id": task_id}, data)
@@ -70,7 +73,11 @@ def test_safe_test_routes_private_copy_evidence_via_owner_locator_without_data_d
     env.pop("OUROBOROS_DATA_DIR", None)
     env.pop("OUROBOROS_APP_ROOT", None)
     env.pop("OUROBOROS_TEST_EVIDENCE_ROOT", None)
-    env["OUROBOROS_OWNER_DATA_ROOT"] = str(data)
+    env.pop("OUROBOROS_OWNER_DATA_ROOT", None)
+    if locator == "owner_data_root":
+        env["OUROBOROS_OWNER_DATA_ROOT"] = str(data)
+    else:
+        env["HOME"] = env["USERPROFILE"] = str(home)
     monkeypatch.delenv("OUROBOROS_TEST_EVIDENCE_ROOT", raising=False)
     # Run safe_test.py from a subprocess that unsets OUROBOROS_DATA_DIR itself, bypassing
     # conftest._isolated_child_env's automatic injection of the outer pytest data root.
@@ -619,7 +626,12 @@ def test_a_lost_final_record_leaves_every_observed_fact_in_the_pending_one(tmp_p
 
 
 def test_unwritable_default_evidence_falls_back_but_an_explicit_destination_never_moves(tmp_path, monkeypatch, capsys):
+    """The implicit default and the parent a bound candidate's shell is handed as the host's default (the pair
+    ``body_candidate.process_environment`` sets, both naming that parent) fall back into retained scratch; a
+    destination the author chose, by argument or by overriding ``OUROBOROS_TEST_EVIDENCE_ROOT`` in that shell, is
+    never redirected."""
     from ouroboros import safe_test_supervisor as owner
+    from ouroboros.test_evidence import EVIDENCE_DEFAULT_ENV
     from ouroboros.test_environment import RETENTION_MARKER
     from tests._shared import retire_synthetic_retention
     checkout = tmp_path / 'checkout'
@@ -627,12 +639,18 @@ def test_unwritable_default_evidence_falls_back_but_an_explicit_destination_neve
     # The real default parent (`<checkout>/../.test-evidence`) cannot become a directory.
     (tmp_path / '.test-evidence').write_text('a file occupies the default evidence parent')
     root, explicit_root = tmp_path / 'scratch', tmp_path / 'explicit-scratch'
-    root.mkdir()
-    explicit_root.mkdir()
+    host_root, chosen_root = tmp_path / 'host-scratch', tmp_path / 'chosen-scratch'
+    for scratch in (root, explicit_root, host_root, chosen_root):
+        scratch.mkdir()
     try:
         (tmp_path / '.test-evidence').resolve().mkdir(parents=True, exist_ok=True)
     except OSError as exc:  # the exact fault the owner meets below
         fallback = f'default evidence parent unwritable ({exc}); evidence kept inside retained scratch'
+    unwritable = tmp_path / '.test-evidence' / 'task-store'  # a host-chosen task store that cannot be created
+    try:
+        unwritable.resolve().mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        host_fallback = f'default evidence parent unwritable ({exc}); evidence kept inside retained scratch'
     monkeypatch.delenv('OUROBOROS_TEST_EVIDENCE_ROOT', raising=False)
     monkeypatch.setenv('OUROBOROS_TEST_TEMP_ROOT', str(root))  # stage two's own root, as safe_test sets it
     try:
@@ -652,8 +670,27 @@ def test_unwritable_default_evidence_falls_back_but_an_explicit_destination_neve
         err = capsys.readouterr().err
         assert code == 2 and not ran.exists() and 'SAFE_TEST_EVIDENCE_FALLBACK' not in err
         assert 'SAFE_TEST_ERROR' in err and not (explicit_root / 'evidence').exists()
+        # The bound shell's host-chosen parent that cannot be created: the command runs, evidence in scratch.
+        monkeypatch.setenv('OUROBOROS_TEST_EVIDENCE_ROOT', str(unwritable))
+        monkeypatch.setenv(EVIDENCE_DEFAULT_ENV, str(unwritable))
+        monkeypatch.setenv('OUROBOROS_TEST_TEMP_ROOT', str(host_root))
+        assert owner.main(host_root, checkout, [sys.executable, '-c', 'raise SystemExit(6)']) == 6
+        err = capsys.readouterr().err
+        assert 'SAFE_TEST_EVIDENCE_FALLBACK default evidence parent unwritable' in err
+        assert json.loads(next((host_root / 'evidence').glob('run-*/result.json')).read_text(
+            encoding='utf-8'))['returncode'] == 6
+        # The same shell with only the path overridden is the author's choice: refused before the command.
+        monkeypatch.setenv('OUROBOROS_TEST_EVIDENCE_ROOT', str(tmp_path / '.test-evidence' / 'chosen-store'))
+        monkeypatch.setenv('OUROBOROS_TEST_TEMP_ROOT', str(chosen_root))
+        chosen = tmp_path / 'chosen-ran'
+        assert owner.main(chosen_root, checkout, [sys.executable, '-c', f'open({str(chosen)!r}, "w")']) == 2
+        assert not chosen.exists() and 'SAFE_TEST_EVIDENCE_FALLBACK' not in capsys.readouterr().err
     finally:
         # Both faults were manufactured above and no command outlived its reap.
         retire_synthetic_retention(root, fallback, f"persistent test evidence selected inside scratch: {(root / 'evidence').resolve()}",
                                    f'retention marker or unreadable subtree: {root / RETENTION_MARKER}')
         retire_synthetic_retention(explicit_root, 'command not started')
+        retire_synthetic_retention(host_root, host_fallback,
+                                   f"persistent test evidence selected inside scratch: {(host_root / 'evidence').resolve()}",
+                                   f'retention marker or unreadable subtree: {host_root / RETENTION_MARKER}')
+        retire_synthetic_retention(chosen_root, 'command not started')

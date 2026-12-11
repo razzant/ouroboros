@@ -742,6 +742,7 @@ def _reset_turn_state(ctx: Any) -> None:
     ctx._pending_task_wait = None  # nor owes an earlier turn's native task wait (``native_task_wait``)
     ctx._child_resumes_before_sleep = {}  # belongs to the live turn, never to a restored grant
     ctx._pre_delivery_noticed = ctx._red_check_noticed = False  # each notice part is told once per turn (a continuation restores its own)
+    ctx._pre_delivery_ask_shown = ""
 
 
 def _resume_continuation(tools: Any, carriers: tuple, messages: list, trace: dict, usage: dict, seen: set,
@@ -994,6 +995,8 @@ def run_llm_loop(
                             emit_progress=emit_progress, tool_schemas=tool_schemas))
                     tools._ctx.messages = messages
                     limit_ctx.messages = messages  # WA2: provider-death finalize must salvage the COMPACTED transcript
+                    from ouroboros.context_renewal import notes_as_input
+                    notes_as_input(limit_ctx)  # a note a work saved before notes returned as host rows: after the fold
 
                     prepare_acceptance_observation(ctx, llm_trace, incoming_messages, messages)
                     seal_task_transcript(messages)
