@@ -147,6 +147,7 @@ PRE_ADMISSION_CONTINUATION_PRODUCERS: frozenset[Tuple[str, str]] = frozenset({
     ("6.6.0", "b610ff1ff7be4a09c117913d179b083c07333a67"),
     ("6.6.3", "61f319c73431224c210a4472251395159d9e1e69"),
     ("6.6.4", "ebd7b77fe14946363a13786070c5209d7274d7a5"),
+    ("6.6.5", "a30d70ac4fa66f610988179533877a8495ec6d46"),
 })
 
 
