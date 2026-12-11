@@ -257,7 +257,35 @@ def _miss(key: str, tag: str, context: Dict[str, Any], drive_root: Optional[path
 # --- standalone System rows & lossless machine-repeat coalescing ------------------------------
 
 # Signed/authored System rows whose words belong to their author/signer and never coalesce.
-SIGNED_HOST_TYPES = frozenset({"reminder", "safety_notice", "skill_notice"})
+SIGNED_HOST_TYPES = frozenset({"reminder", "safety_notice", "skill_notice", "project_notice"})
+
+
+def project_notice_skill(row: Mapping[str, Any]) -> str:
+    """Issuer from the Project notice writer's row stamp, never the displayed words."""
+    return (str(row.get("source") or "").strip() if row.get("direction") == "system" and row.get("type") == "project_notice"
+            and str(row.get("client_message_id") or "").startswith("project-notice:") else "")
+
+
+def project_notice_receipt(skill: str) -> str:
+    return f"Notice · {skill}"
+
+
+def project_notice_words(row: Mapping[str, Any]) -> str:
+    """The program's exact words. Only the earlier draft stored them after its receipt in ``text``."""
+    if "agent_note_text" in row:
+        body = row["agent_note_text"]
+        return body if isinstance(body, str) else ""
+    receipt, separator, words = str(row.get("text") or "").partition("\n")
+    return words if separator and receipt == project_notice_receipt(project_notice_skill(row)) else ""
+
+
+def project_notice_display(row: Mapping[str, Any]) -> str:
+    """The ordinary signed System bubble (not the canonical text old readers see); empty for other rows."""
+    if not (skill := project_notice_skill(row)):
+        return ""
+    receipt = project_notice_receipt(skill)
+    return f"{receipt}\n{body}" if (body := project_notice_words(row)) else receipt
+
 
 # System/host row types that already have a dedicated task, card, portal, quiz or transport carrier.
 _NON_STANDALONE_HOST_TYPES = frozenset({

@@ -437,6 +437,7 @@ class LocalChatBridge:
         system_type: str = "",
         *,
         local_only: bool = False,
+        committed_project_chat_id: Optional[int] = None,
     ) -> Tuple[bool, str]:
         """Send text to UI, A2A subscribers, and host event stream.
 
@@ -444,6 +445,8 @@ class LocalChatBridge:
         carries its typed role end to end — live WebSocket frame, CHAT_OUTBOUND
         skill event — so it can never be rendered as Ouroboros's own speech
         (Q4 non-mimicry). Absent = the historical assistant framing.
+        A local-only publisher may pass its Project admission bound to the committed chat id;
+        a live frame for that same room need not read the registry again.
         """
         # Text rides VERBATIM end to end: the live frame carries the same
         # bytes as the durable chat.jsonl row, and plain-vs-rich presentation
@@ -492,7 +495,10 @@ class LocalChatBridge:
                 payload.update(meta)
             # Last writer on the FINAL chat_id: meta cannot spoof/erase the stamp.
             payload.pop("project_thread", None)
-            stamp_project_thread(DATA_DIR, payload)
+            if local_only and committed_project_chat_id == chat_id == payload["chat_id"]:
+                payload["project_thread"] = True
+            else:
+                stamp_project_thread(DATA_DIR, payload)
             self._broadcast_fn(payload)
         if not local_only and not is_a2a_chat_id(chat_id):
             event = {
@@ -1022,8 +1028,7 @@ class LocalChatBridge:
         stored = log_chat(
             "out", int(chat_id or 0), _owner_id(), payload["question"], ts=ts,
             task_id=str(task_id or ""), record_type="quiz", feed=True,
-            client_message_id=f"quiz_publication:{task_id}:{qid}",
-            require_write=True,
+            client_message_id=f"quiz_publication:{task_id}:{qid}", require_write=True,
             quiz={
                 "quiz_id": qid,
                 **lifecycle,
@@ -1032,6 +1037,7 @@ class LocalChatBridge:
                 **{key: payload[key] for key in ("options", "stake", "assumption")},
                 "state": str(state or "open"),
                 **({"host_facts": str(host_facts)} if host_facts else {}),
+                "computer_offer": bool(block.get("computer_offer")),  # row-only provenance; no fingerprint
             },
         )
         from ouroboros.chat_references import delivery_transport, projection_fields

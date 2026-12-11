@@ -29,6 +29,7 @@ import uuid
 from typing import Any, Callable, Dict, Iterable, Iterator, List, NamedTuple, Optional, Tuple
 
 from ouroboros import room_messages, shared_values, store, store_empty, store_timing
+from ouroboros.host_notice import project_notice_words
 from ouroboros.store import StoreBusy, StoreError, StoreLost, StoreMigrating, TIER_ENFORCED, TIER_NAME
 from ouroboros.store_capture import capture
 from ouroboros.utils import json_dumps_utf8, utc_now_iso
@@ -135,6 +136,10 @@ class Receipt(NamedTuple):
     @property
     def end(self) -> int:
         return self.seq + self.length
+
+
+class ProjectNoticeConflict(ValueError):
+    """The existing notice with this delivery identity has different text."""
 
 
 # --- the file, its tier and its transactions -------------------------------------------------
@@ -464,19 +469,16 @@ def touch_room(conn: sqlite3.Connection, chat_id: int, last_seq: Optional[int], 
         (chat_id, revision, last_seq, activity_at))
 
 
-def _existing_named(conn: sqlite3.Connection, chat_id: Optional[int], client_message_id: str) -> Optional[sqlite3.Row]:
-    """The newest inbound row the id names in this chat: the answer a full chain scan gave."""
+def _existing_named(conn, chat_id, client_message_id, direction="in", kind=None):
+    """The newest matching named row of this direction in the chat."""
     return conn.execute(
         f"{_SELECT} INDEXED BY dialogue_named WHERE stream='chat' AND client_message_id=? AND chat_id IS ? "
-        "AND direction='in' ORDER BY seq DESC LIMIT 1", (client_message_id, chat_id)).fetchone()
+        "AND direction=? AND (? IS NULL OR kind=?) ORDER BY seq DESC LIMIT 1",
+        (client_message_id, chat_id, direction, kind, kind)).fetchone()
 
 
-# The derived appearance index: a chat row some room shows outside its written chat, by the key
-# ``room_membership.appearance_keys`` names (``room:<chat>``, ``task:<id>``). A candidate superset
-# the room readers probe (``_probe``'s ``appearance`` column); ``room_membership.row_rooms`` decides.
-# Created on first use; an older body ignores it. ``room_appearances`` (a maintenance job) derives
-# the rows below its mark, which an append moves only from exactly its own start: rows an older
-# body appended (it never moves the mark) stay below it for the job.
+# Appearance keys (room:<chat>, task:<id>) propose extra rooms; room_membership decides.
+# The index is lazy. Appends advance only a contiguous mark, leaving older-body rows to maintenance.
 APPEARANCES_DDL = ("CREATE TABLE IF NOT EXISTS room_appearances (key TEXT NOT NULL, stream TEXT NOT NULL, "
                    "seq INTEGER NOT NULL, PRIMARY KEY (key, stream, seq)) WITHOUT ROWID")
 APPEARANCES_MARK = "room_appearances_mark"
@@ -649,20 +651,12 @@ def append(root: Any, stream: str, row: Dict[str, Any], *, dispatch: Optional[Di
            feed: bool = False, wait_sec: float = WAIT_SEC, idempotent: bool = False,
            emit_live: bool = True, also_feed: Iterable[int] = (), room_revisions: bool = False,
            appearances: Optional[Iterable[str]] = (), shown_in: Iterable[int] = ()) -> Receipt:
-    """Store exact JSON, room facts and named dispatch in one transaction.
-
-    Named inbound duplicates return the existing receipt (the UNIQUE index also
-    settles concurrent writers). Dispatch input is JSON without bytes; presence
-    means pending, absence means none. Feed advances the unread revision; ``also_feed``
-    advances the revision of each other room that shows the row (one message, unread
-    where it is shown), and ``room_revisions`` stamps the row with the revision it took in
-    every fed room, so one read can be recorded wherever it counted. ``appearances`` are
-    its derived index keys (``None``: unknown, left to the job); a message dates its room and
-    the other rooms that show it (``shown_in``, ``room_messages``). Optional idempotence
-    compares content identity under the room/time index, stamps and a reply's attempt aside. A provider
-    thread in ``transport.conversation`` is stored once (``_by_reference``); ``length``, the
-    identity and the receipt's row stay the whole row's.
-    Store failures propagate; append_quietly owns best-effort retry and live fallback.
+    """Atomically store dialogue and its room facts. Named inbound rows replay their unique receipt;
+    dispatch JSON marks them pending. A named Project notice replays only identical text, else
+    ``ProjectNoticeConflict``. Other idempotent writes compare content by room/time, excluding revision stamps and the reply's attempt.
+    Feed advances each shown unread revision (``also_feed``); ``room_revisions`` records those on the row.
+    ``appearances`` are index keys (None delegates to maintenance); ``shown_in`` dates other rooms.
+    Provider threads share storage; identity stays whole. ``append_quietly`` owns best-effort fallback.
     """
     if stream not in STREAMS:
         raise ValueError(f"unknown dialogue stream: {stream!r}")
@@ -670,6 +664,7 @@ def append(root: Any, stream: str, row: Dict[str, Any], *, dispatch: Optional[Di
     body = encode(row)
     columns = facts(row)
     named = columns["direction"] == "in" and bool(columns["client_message_id"])
+    notice = columns["kind"] == "project_notice" and bool(columns["client_message_id"])
     state = None if not named else ("pending" if dispatch is not None else "none")
     root = pathlib.Path(root)
     length = len(body.encode("utf-8")) + 1
@@ -695,10 +690,14 @@ def append(root: Any, stream: str, row: Dict[str, Any], *, dispatch: Optional[Di
                 (stream, columns["chat_id"], columns["ts"])):
                 if source_row_id(_unstamped(whole_body(conn, existing["body"]), "reply_attempt")) == digest:
                     return _receipt(conn, existing)
-        if named:
-            existing = _existing_named(conn, columns["chat_id"], columns["client_message_id"])
+        if named or notice:
+            notice_scope = (columns["direction"], "project_notice") if notice else ()
+            existing = _existing_named(conn, columns["chat_id"], columns["client_message_id"], *notice_scope)
             if existing is not None:
-                return _receipt(conn, existing)
+                receipt = _receipt(conn, existing)
+                if notice_scope and project_notice_words(receipt.row) != project_notice_words(row):
+                    raise ProjectNoticeConflict
+                return receipt
         marks = conn.execute("SELECT next_seq, live, next_ordinal, next_pos FROM streams WHERE stream=?", (stream,)).fetchone()
         seq = int(marks["next_seq"])
         others = [int(chat) for chat in dict.fromkeys(also_feed) if feed and int(chat) != columns["chat_id"]]

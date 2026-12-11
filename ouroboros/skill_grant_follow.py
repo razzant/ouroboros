@@ -15,11 +15,11 @@ local or Hub payload), the digest the grant was saved for and the key names. A s
 write extends its chain once the observed digest equals the predicted one; only the ordinary clean/warnings review of
 the chain's last digest rebinds the keys the earlier decision still grants and the manifest still requests (no
 permission, no new key). For an extension the receipt then holds each requested permission the host checks at every
-use that was granted to the earlier files (``notify_owner``): it stays ungranted, so the extension loads with its keys
-and the host refuses that use until the owner grants it for these files. A new landing of the name (Replace,
-reinstall, another source), a local delete or an uninstall ends the receipt; Keep is no landing. Any other write
-leaves the ordinary grant. This guards the host's own grant and Repair paths; it is no OS boundary for code that runs
-as this user.
+use that was granted to the earlier files (``notify_owner``, ``project_notice``): it stays ungranted, so the extension
+loads with its keys and the host refuses that use until the owner grants it for these files. A new landing of the
+name (Replace, reinstall, another source), a local delete or an uninstall ends the receipt; Keep is no landing. Any
+other write leaves the ordinary grant. This guards the host's own grant and Repair paths; it is no OS boundary for code
+that runs as this user.
 
 The same document keeps the owner's consent still waiting for its files (``consents``): the secret form's explicit
 "Save and allow" for files not admitted yet records the known installation (``allow_installation``), the exact digest
@@ -82,14 +82,15 @@ def requested_core_setting_keys(env_keys: List[str], settings: Optional[Dict[str
 
 
 # The privileged permissions an owner grants, in the order a request lists them; subscribe_event is granted by topic.
-_GRANTABLE_PERMISSIONS = ("inject_chat", "presence", "notify_owner", "page_module", "context_snapshot",
-                          "live_conversation", "call_peer")
+_GRANTABLE_PERMISSIONS = ("inject_chat", "presence", "notify_owner", "project_notice", "page_module",
+                          "context_snapshot", "live_conversation", "call_peer")
 _GRANTABLE_SKILL_PERMISSIONS = frozenset({*_GRANTABLE_PERMISSIONS, *(
     f"subscribe_event:chat.{topic}" for topic in ("outbound", "typing", "photo", "video"))})
-# Checked by the host at each use against the grant for the current files (``POST /notify``: ``require_permission``),
-# not only before a load; a Repair receipt may hold one for an extension, never grant it. Any other missing permission,
-# and any for a script, still blocks as before (for several the load gate is the only check).
-_USE_CHECKED_PERMISSIONS = frozenset({"notify_owner"})
+# Checked by the host at each use against the grant for the current files (``require_permission`` in ``POST /notify``
+# and ``POST /project-notice``), not only before a load; a Repair receipt may hold one for an extension, never grant
+# it. Any other missing permission, and any for a script, still blocks as before (for several the load gate is the only
+# check).
+_USE_CHECKED_PERMISSIONS = frozenset({"notify_owner", "project_notice"})
 
 
 def requested_skill_permissions(

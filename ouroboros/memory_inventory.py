@@ -65,6 +65,7 @@ from ouroboros.chronicle_store import ChronicleStore, capture, capture_memo, dra
 from ouroboros.context_timing import counted, timed_section
 from ouroboros.dialogue_provenance import (agent_note_text, declared_author, in_reading_order, place_message_facts,
                                            recorded_person, rooms_read_by_time, row_class, row_provenance)
+from ouroboros.host_notice import project_notice_skill
 
 # The key of the memory view's last-capture fact in a task's ``llm_trace``.
 VIEW_TRACE_KEY = "memory_view"
@@ -140,7 +141,9 @@ def row_meta(row: Mapping[str, Any]) -> Dict[str, Any]:
         meta["transport"] = _transport_facts(meta["transport"])
     # An agent's note is compared and sized by its literal body as program data (the one projection every reader
     # shares, ``agent_note_text``), never the neutral receipt fact its ``text`` keeps for older readers.
-    note = declared_author(row)
+    # A tail cached by an older kernel can still count a Project notice's receipt in metadata-only totals;
+    # the model view prices every shown program body from its original row (``memory_view._spoken``).
+    note = declared_author(row) or project_notice_skill(row)
     words = agent_note_text(row) if note else str(row.get("text") or "")
     meta["text_chars"] = len(words)
     if row.get("wake_silent") is True:
