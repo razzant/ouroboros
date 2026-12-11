@@ -114,7 +114,7 @@ def _write_release_files(repo, *, version, pyproject_version=None, minor_rows=1)
     (repo / "VERSION").write_text(version + "\n", encoding="utf-8")
     (repo / "pyproject.toml").write_text(
         '[project]\nname = "ouroboros"\nversion = "' + (pyproject_version or version.replace("-rc.", "rc")) + '"\n',
-        encoding="utf-8",
+        encoding="utf-8", newline="\n",
     )
     rows = [f"| 5.{idx}.0 | 2026-05-15 | row {idx} |" for idx in range(30, 30 - minor_rows, -1)]
     if not any(row.startswith(f"| {version} |") for row in rows):
@@ -1940,6 +1940,8 @@ def test_a_real_release_after_a_failed_wave_reviews_and_commits_only_the_version
     _init_git_repo(repo)
     subprocess.run(["git", "config", "core.autocrlf", "false"], cwd=repo, check=True)
     _write_release_files(repo, version="5.99.0")
+    lock = b'version = 1\r\n\r\n[[package]]\r\nname = "ouroboros"\r\nversion = "5.99.0"\r\nsource = { editable = "." }\r\n'
+    (repo / "uv.lock").write_bytes(lock)
     subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
     subprocess.run(["git", "commit", "-qm", "base"], cwd=repo, check=True)
     ctx = ToolContext(repo_dir=repo, drive_root=tmp_path / "data", task_id="t-release", emit_progress_fn=lambda *a: None)
@@ -1947,26 +1949,28 @@ def test_a_real_release_after_a_failed_wave_reviews_and_commits_only_the_version
                                     text=True).stdout.strip()
     monkeypatch.setattr(review_helpers, "check_worktree_readiness", lambda *a, **kw: [])
     monkeypatch.setattr(git, "_managed_candidate_needs_proof", lambda ctx: False)
-    staged = (repo / "pyproject.toml").read_bytes() + b'dependencies = []\n'
+    # One author-added CRLF beside LF is outside the version span and must survive both write paths.
+    staged = (repo / "pyproject.toml").read_bytes() + b'dependencies = []\r\n'
     projected = staged.replace(b'"5.99.0"', b'"5.99.1"')
     (repo / "pyproject.toml").write_bytes(staged)
     subprocess.run(["git", "add", "pyproject.toml"], cwd=repo, check=True)
-    (repo / "VERSION").write_text("5.99.1\n", encoding="utf-8")
+    _write(repo / "VERSION", "5.99.1\n")
     readme = (repo / "README.md").read_text(encoding="utf-8")
     (repo / "README.md").write_text(readme.replace("|---------|------|-------------|\n",
                                                    "|---------|------|-------------|\n| 5.99.1 | 2026-12-09 | fix |\n"),
                                     encoding="utf-8")
-    paths, seen = ["VERSION", "README.md", "pyproject.toml", "docs/ARCHITECTURE.md"], []
+    paths, seen = ["VERSION", "README.md", "pyproject.toml", "docs/ARCHITECTURE.md", "uv.lock"], []
+    expected = {"VERSION": b"5.99.1\n", "pyproject.toml": projected, "uv.lock": lock.replace(b"5.99.0", b"5.99.1")}
 
     def gate(*_a, **_kw):
-        seen.append({name: _blob(repo, name) for name in ("VERSION", "pyproject.toml")})
+        seen.append({name: _blob(repo, name) for name in expected})
 
     failed = _commit(ctx, monkeypatch, paths, verdict="FAIL", tests=gate, land=False)
-    assert seen == [{"VERSION": b"5.99.1\n", "pyproject.toml": projected}], failed
+    assert seen == [expected], failed
     assert _blob(repo, "pyproject.toml") == staged and (repo / "pyproject.toml").read_bytes() == projected, failed
     again = _commit(ctx, monkeypatch, paths, tests=gate, land=False, review_rebuttal="The finding is answered.")
     assert again.startswith("Review outcome returned before commit"), again
-    assert seen[-1] == {"VERSION": b"5.99.1\n", "pyproject.toml": projected}, again
+    assert seen[-1] == expected, again
     if extra:
         (repo / "pyproject.toml").write_bytes(projected + b"# a later remark\n")
     head = _git(repo, "rev-parse", "HEAD")
@@ -1981,5 +1985,5 @@ def test_a_real_release_after_a_failed_wave_reviews_and_commits_only_the_version
         assert (repo / "pyproject.toml").read_bytes() == projected + b"# a later remark\n", landed
         return
     assert "OK: committed" in landed, landed
-    assert _blob(repo, "pyproject.toml", "HEAD") == projected and _blob(repo, "VERSION", "HEAD") == b"5.99.1\n"
+    assert {name: _blob(repo, name, "HEAD") for name in expected} == expected
     assert b"version-5.99.1" in _blob(repo, "README.md", "HEAD") and b"v5.99.1" in _blob(repo, "docs/ARCHITECTURE.md", "HEAD")

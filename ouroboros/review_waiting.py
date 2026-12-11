@@ -272,6 +272,21 @@ def wake_reason(ctx, state, *, entries=()):
         return ""
 
 
+def left_wake_message(ctx, retry_key):
+    """Describe only this call's wait-only exit, not historical wait state or a nested wave."""
+    from ouroboros.review_pause import ADDRESSED_EVENT, HELPER_EVENT, PROGRESS_EVENT, REVIEW_EVENT, TIME_EVENT
+
+    reasons = {row.get("reason") for row in (getattr(ctx, "_review_detached_operations", None) or ())
+               if retry_key and row.get("retry_key") == retry_key}
+    if reasons & {HELPER_EVENT, REVIEW_EVENT, TIME_EVENT}:
+        return "A selected outcome or wake time was ready"
+    if ADDRESSED_EVENT in reasons:
+        return "An addressed message reached you"
+    if PROGRESS_EVENT in reasons:
+        return "A progress update was due"
+    return ""  # Pause (or no observation) does not prove a wait-only exit.
+
+
 def wake_on_schema():
     return {"type": "object", "additionalProperties": False,
             "description": "End only this wait on a selected task's letter or terminal, run terminals, counted reviewer outcomes or wake_at. "

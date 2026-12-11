@@ -88,8 +88,8 @@ _WEB_LOCK_VERSION_RE = re.compile(
     re.MULTILINE,
 )
 _UV_LOCK_ROOT_RE = re.compile(
-    r'^(\[\[package\]\]\nname = "ouroboros"\nversion = ")([^"]+)'
-    r'("\nsource = \{ editable = "\." \})',
+    r'^(\[\[package\]\]\r?\nname = "ouroboros"\r?\nversion = ")([^"]+)'
+    r'("\r?\nsource = \{ editable = "\." \})',
     re.MULTILINE,
 )
 
@@ -1089,6 +1089,7 @@ def sync_release_metadata(
     """Sync VERSION into generated and author-facing release carriers.
 
     ``write=False`` changes nothing and names the carriers this sync would rewrite now.
+    Disk rewrites keep the carrier's line endings, as does the in-memory projection.
     A development marker leaves the direct-download links alone unless the caller names
     the published release they must carry (``published_version``); a release derives them
     from VERSION and ignores it. When ``windows_installer`` is omitted, a marker resolves
@@ -1133,11 +1134,11 @@ def sync_release_metadata(
         path = root / rel
         if not path.exists():
             return
-        text = path.read_text(encoding="utf-8")
+        text = path.read_bytes().decode("utf-8")
         new_text = transform(text)
         if new_text != text:
             if write:
-                path.write_text(new_text, encoding="utf-8")
+                path.write_bytes(new_text.encode("utf-8"))
             changed.append(rel)
 
     def sync_uv_lock(text: str) -> str:
