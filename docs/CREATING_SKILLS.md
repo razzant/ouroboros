@@ -2091,11 +2091,11 @@ The host writes one System row (`system_type: "project_notice"`) signed
 its words as program data. Older kernels see only the receipt line. No mirror,
 task or model turn starts on delivery.
 
-The token authenticates the skill on entry. After reading the body, the host
-rechecks enablement, executable acceptance, the token's content hash and the
-current files' grant before looking up the Project (`403` on refusal). It holds
-no grant lock: a later Off or update does not retract an admitted write. A
-Project close before commit refuses the write; a later close leaves it intact.
+The token authenticates the skill on entry. After reading the body and waiting
+for the writer, the host rechecks enablement, executable acceptance, content
+hash and current grant (`403` on refusal). A started write settles even if
+the client leaves. No grant lock: later Off or update does not retract admission.
+A Project close before commit refuses the write; a later close leaves it intact.
 
 Only `200 {ok, chat_id, ts, notice_ref}` confirms the row; then drop the queue
 entry. After a timeout, disconnect, `429` or `503`, retry the same key and text.

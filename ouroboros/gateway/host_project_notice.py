@@ -90,7 +90,9 @@ async def api_project_notice(request: Request) -> JSONResponse:
                 or text.splitlines() != [text]
                 or any(ord(char) < 32 or 0xD800 <= ord(char) <= 0xDFFF for char in text)):
             return _json_error("expected a canonical Project ID, delivery key and one short line of text", 400)
-        result = await run_sync_to_completion(_deliver, ctx, skill_name, token_payload, project_id, key, text)
+        # Queue on the ASGI loop before taking a worker. Keep the slot until an already started write settles.
+        async with request.app.state.project_notice_writer:
+            result = await run_sync_to_completion(_deliver, ctx, skill_name, token_payload, project_id, key, text)
     except HostServiceAuthError as exc:
         return _json_error(str(exc), 403)
     except dialogue_store.ProjectNoticeConflict:

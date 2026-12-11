@@ -1544,6 +1544,7 @@ def create_host_service_app(
     app.state.host_service_context = host_service_context(
         data_dir, bridge_getter=bridge_getter, tool_schemas_getter=tool_schemas_getter,
         ws_broadcaster_getter=ws_broadcaster_getter, presence_runner=presence_runner, managed_queue=managed_queue)
+    app.state.project_notice_writer = asyncio.Lock()  # per serving loop, separate from authentication capacity
     return app
 
 

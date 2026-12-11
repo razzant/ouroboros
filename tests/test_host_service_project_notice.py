@@ -312,16 +312,76 @@ def test_notify_owner_is_unchanged_beside_project_notices(mailbox):
 
 def test_concurrent_retries_publish_once(mailbox):
     _grant(mailbox)
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        first, second = [
-            pool.submit(SyntheticMailbox("mail").deliver, mailbox.host)
-            for _ in range(2)
-        ]
-        responses = [call.result(timeout=10) for call in (first, second)]
+
+    async def deliver():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=mailbox.host), base_url="http://testserver") as client:
+            return await asyncio.gather(*(client.post("/project-notice", headers={"X-Skill-Token": "mailbox-token"},
+                                                     json=SyntheticMailbox("mail").pending) for _ in range(2)))
+
+    responses = asyncio.run(deliver())
     assert [response.status_code for response in responses] == [200, 200]
     assert responses[0].json() == responses[1].json()
     assert len(_history(mailbox, mailbox.project["chat_id"])) == 1
     assert len([frame for frame in mailbox.frames if frame.get("system_type") == "project_notice"]) == 1
+
+
+def test_notice_waiters_use_no_worker_and_cancelled_write_keeps_custody(mailbox, monkeypatch):
+    from ouroboros.gateway import host_project_notice
+
+    _grant(mailbox)
+    release = threading.Event()
+    original_append = host_project_notice.dialogue_store.append
+    original_sanitize = host_project_notice.sanitize_project_id
+    original_worker = host_project_notice.run_sync_to_completion
+
+    async def exercise():
+        loop = asyncio.get_running_loop()
+        loop.set_default_executor(ThreadPoolExecutor(max_workers=2))
+        writing, validated = asyncio.Event(), asyncio.Event()
+        dispatched = []
+
+        def hold_first(root, stream, row, **kwargs):
+            if row.get("chat_id") == mailbox.project["chat_id"]:
+                loop.call_soon_threadsafe(writing.set)
+                assert release.wait(20), "test did not release its writer"
+            return original_append(root, stream, row, **kwargs)
+
+        def observe_validation(project_id):
+            if project_id == "other":
+                validated.set()
+            return original_sanitize(project_id)
+
+        async def observe_dispatch(deliver, ctx, skill, token, project_id, key, text):
+            dispatched.append(project_id)
+            return await original_worker(deliver, ctx, skill, token, project_id, key, text)
+
+        monkeypatch.setattr(host_project_notice.dialogue_store, "append", hold_first)
+        monkeypatch.setattr(host_project_notice, "sanitize_project_id", observe_validation)
+        monkeypatch.setattr(host_project_notice, "run_sync_to_completion", observe_dispatch)
+        headers = {"X-Skill-Token": "mailbox-token"}
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=mailbox.host), base_url="http://testserver") as client:
+            first = asyncio.create_task(client.post("/project-notice", headers=headers, json=SyntheticMailbox("mail").pending))
+            second = None
+            try:
+                await asyncio.wait_for(writing.wait(), 5)
+                second = asyncio.create_task(client.post("/project-notice", headers=headers,
+                                                         json=SyntheticMailbox("other").pending))
+                await asyncio.wait_for(validated.wait(), 5)
+                assert dispatched == ["mail"], "the queued notice must not claim a worker"
+                first.cancel()
+                identity = await asyncio.wait_for(client.get("/identity", headers=headers), 5)
+                assert identity.status_code == 200 and identity.json()["project_notice_version"] == 1
+                assert not first.done() and not second.done() and dispatched == ["mail"]
+            finally:
+                release.set()
+                await asyncio.gather(first, *([second] if second else []), return_exceptions=True)
+            with pytest.raises(asyncio.CancelledError):
+                first.result()
+            assert second.result().status_code == 200 and dispatched == ["mail", "other"]
+
+    asyncio.run(exercise())
+    assert len(_history(mailbox, mailbox.project["chat_id"])) == len(_history(mailbox, mailbox.other["chat_id"])) == 1
+    assert [frame["chat_id"] for frame in mailbox.frames] == [mailbox.project["chat_id"], mailbox.other["chat_id"]]
 
 
 def test_project_close_and_delivery_have_one_commit_order(mailbox, monkeypatch):

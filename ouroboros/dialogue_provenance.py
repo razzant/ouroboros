@@ -96,10 +96,9 @@ def agent_note_heading(author: Mapping[str, Any], *, ts: str = "", address: str 
 
 
 def agent_note_text(row: Mapping[str, Any]) -> str:
-    """Exact program data for history, Reply and the model; ``row_author`` labels the author. A typed
-    ``agent_note_received`` with a valid ``declared_author`` keeps its body in ``agent_note_text``,
-    with missing or invalid body reading empty (never the neutral receipt ``text`` old readers see).
-    Only the pre-release declared format reads its body from ``text``; Project notices use their signed stamp."""
+    """Literal program data shared by history, Reply and model readers; ``row_author`` names the author.
+    Typed received notes and signed Project notices read ``agent_note_text`` or empty if invalid, never
+    their neutral receipt in ``text``. Only a valid pre-release declaration reads its body from ``text``."""
     if project_notice_skill(row):
         return project_notice_words(row)
     if not declared_author(row):
@@ -920,7 +919,8 @@ def program_reply_text(target: Mapping[str, Any], *, root: Any = None,
 
 
 def relation_text(entry: Mapping[str, Any], *, model: bool = False) -> str:
-    """Show addressed replies and relayed inputs beside the row, keeping card facts and owner words apart."""
+    """Show Reply targets and relayed inputs at their original addresses; keep form fields and card
+    frames separate from entered words."""
     from ouroboros.answer_facts import OWNER_CARD_INPUT, OWNER_PRESS, entry_unrecorded, shown_words, submitted_fields_line
 
     def reference(ref: Mapping[str, Any]) -> str:
@@ -1265,8 +1265,9 @@ def render_row_text(row: Mapping[str, Any], *, model_reply: bool = False, reacti
 
 
 def quote_parts(row: Mapping[str, Any], root: Any = None) -> tuple[str, ...]:
-    """Exact quote sources for ``chronicle_quotes`` and ``memory_mark``: accepted card words, literal words
-    where rendering adds provenance (like a Project note locator), or the ordinary rendered text."""
+    """Exact sources for ``chronicle_quotes`` and ``memory_mark``: accepted card fields, literal words of
+    a program, Reply, relay, inbound Place row or reaction, and otherwise the ordinary rendered text.
+    References, relayed words, connector facts and delivery details are not the containing author's words."""
     from ouroboros.answer_facts import carried_form_reading, living_card_input, word_spans
     if declared_author(row) or project_notice_skill(row):  # a program's literal body alone, even when it quotes another row
         return (agent_note_text(row),)
@@ -1282,13 +1283,13 @@ def quote_parts(row: Mapping[str, Any], root: Any = None) -> tuple[str, ...]:
         quiz, _ = answered_card_source(row, row.get("_owner_source_root") or root)
         quiz = _mapping(quiz)
         return () if quiz.get("secret_request") else (str(quiz.get("comment") or ""),)
+    reply = _mapping(row.get("reply_to"))
     if row.get("source") == "skill:telegram":
         from ouroboros.chat_uploads import delivery_failures
 
-        if delivery_failures(row.get("attachments")) or _mapping(row.get("reply_to")).get("attachment_failures"):
+        if delivery_failures(row.get("attachments")) or reply.get("attachment_failures"):
             return () if row.get("text_placeholder") else (str(row.get("text") or ""),)
-    if ((reply := _mapping(row.get("reply_to"))).get("project_notice") is True or reply.get("excerpt")
-            or any(_mapping(quote.get("reply_to")).get("excerpt") for quote in relay_quotes(row))
+    if (reply or relay_quotes(row)
             or row.get("direction") == "in" and row_provenance(row) == "place"
             or reaction_fact(_mapping(row.get("transport")).get("message"))):
         return (str(row.get("text") or ""),)
