@@ -13,7 +13,7 @@ from starlette.testclient import TestClient
 
 from ouroboros import (
     delegate_custody, peer_channel, peer_channel_queue, peer_door, peer_link_store, peer_links, peer_ssh,
-    peer_ssh_manager, place_projection, places,
+    peer_ssh_manager, peer_win_endpoint, place_projection, places,
 )
 from ouroboros.gateway import tasks
 from ouroboros.gateways.claudexor import ClaudexorUnavailable
@@ -38,6 +38,9 @@ def test_pause_keeps_the_same_holder_for_stop_only(tmp_path, monkeypatch, end):
     monkeypatch.setattr(peer_ssh_manager, "_wake_server_for_reconcile", lambda *_: None)
     monkeypatch.setattr(peer_channel_queue, "note_verified_exchange", lambda *_: None)
     monkeypatch.setattr(peer_channel, "channel_socket_for_link", lambda _: socket_witness)
+    # On Windows the opener's end is its ssh.exe descriptor, present exactly while the same witness is.
+    monkeypatch.setattr(peer_win_endpoint, "live_endpoint",
+                        lambda _root, _id: socket_witness if socket_witness.exists() else None)
     monkeypatch.setattr(peer_channel, "verify_channel_socket", lambda *_a, **_k: None)  # no socket lstat in this double
     for root, role in [(pair.root_a, peer_channel.ROLE_OPENER), (pair.root_b, peer_channel.ROLE_RECEIVER)]:
         peer_link_store.update_registry(root, lambda doc: doc["links"][pair.link_id].update(
@@ -393,6 +396,7 @@ def test_pause_keeps_the_channel_and_an_ordinary_start_opens_it_but_a_held_panic
     pair = introduce(tmp_path, monkeypatch)
     monkeypatch.setattr(peer_channel, "door_status", lambda _: {"listening": True, "registered": True})
     monkeypatch.setattr(peer_channel, "require_door_running", lambda _root: ("", ""))  # no door socket in this double
+    monkeypatch.setattr(peer_channel, "require_local_door_running", lambda _root: ("", ""))  # nor a Windows door port
     monkeypatch.setattr(peer_ssh_manager, "_door_ready_for_holder", lambda root, _row=None: root == pair.root_a)
     monkeypatch.setattr(peer_ssh_manager, "_wake_server_for_reconcile", lambda *_: None)
     for root, role in [(pair.root_a, peer_channel.ROLE_OPENER), (pair.root_b, peer_channel.ROLE_RECEIVER)]:

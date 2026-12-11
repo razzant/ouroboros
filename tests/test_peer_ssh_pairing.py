@@ -35,11 +35,15 @@ def _pending(stand, link_id):
 
 @pytest.fixture
 def synthetic_pairing(tmp_path, monkeypatch):
-    """Both registries and places are real; only the pairing transport and its receipt are doubled."""
+    """Both registries and places are real; only the pairing transport and its receipt are doubled. The doubled
+    door is a v2 host's, so the invitation stays v2 on every platform (Windows would otherwise write v3), and the
+    opener's end is the doubled path on every platform (Windows would otherwise look for its ssh.exe descriptor)."""
     here, there = tmp_path / "here", tmp_path / "there"
     here.mkdir()
     there.mkdir()
+    monkeypatch.setattr(peer_links, "remote_invite_version", lambda: 2)
     monkeypatch.setattr(peer_channel, "require_door_running", lambda _root: ("/synthetic/peer", "/synthetic/peer/door.sock"))
+    monkeypatch.setattr(peer_channel, "verify_opener_endpoint", lambda _root, _id: Path("/synthetic/peer/open.sock"))
     monkeypatch.setattr(peer_channel, "verify_channel_socket", lambda _root, path, **_kw: path)
     monkeypatch.setattr(peer_channel, "opener_socket_path", lambda _root, _id: Path("/synthetic/peer/open.sock"))
     monkeypatch.setattr(peer_channel, "receiver_socket_path", lambda *_args: Path("/synthetic/peer/return.sock"))
@@ -762,12 +766,14 @@ def test_remote_code_rejects_fields_and_is_absent_from_the_letters_door(two_node
     _pending(stand, link_id)
 
 
-@pytest.mark.parametrize("windows,status,code", [(False, 503, "peer_door_not_running"),
-                                                (True, 501, "peer_door_unsupported")])
-def test_pairing_manager_unavailable_is_a_typed_refusal(monkeypatch, tmp_path, windows, status, code):
-    # Exercise the E1a get_manager seam locally without starting a holder or real SSH.
+@pytest.mark.parametrize("unsupported,status,code", [(False, 503, "peer_door_not_running"),
+                                                    (True, 501, "peer_door_unsupported")])
+def test_pairing_manager_unavailable_is_a_typed_refusal(monkeypatch, tmp_path, unsupported, status, code):
+    # Exercise the E1a get_manager seam locally without starting a holder or real SSH. ``unsupported``: a platform
+    # with neither the POSIX door nor a Windows opener (native Windows itself now opens channels).
     monkeypatch.setattr(peer_ssh_manager, "get_manager", lambda *_args, **_kwargs: None)
-    monkeypatch.setattr(peer_channel, "is_door_supported", lambda: not windows)
+    monkeypatch.setattr(peer_channel, "is_door_supported", lambda: not unsupported)
+    monkeypatch.setattr(peer_channel, "is_channel_supported", lambda: not unsupported)
     app = Starlette(routes=peer_owner_routes())
     app.state.drive_root = tmp_path
     with TestClient(app, raise_server_exceptions=False) as client:

@@ -27,6 +27,7 @@ import ouroboros.peer_remote_cli as peer_remote_cli
 import ouroboros.peer_replies as peer_replies
 import ouroboros.peer_ssh as peer_ssh
 import ouroboros.peer_ssh_manager as peer_ssh_manager
+import ouroboros.peer_win_ssh as peer_win_ssh
 from ouroboros import install_identity, places
 from ouroboros.gateway.peer_letters_api import peer_owner_routes
 from ouroboros.install_identity import acting_as
@@ -932,6 +933,7 @@ def test_simultaneous_reconcile_reserves_one_holder(tmp_path, monkeypatch) -> No
     mgr = peer_ssh_manager._PeerSshManager(tmp_path)
     monkeypatch.setattr(peer_ssh_manager, "_door_ready_for_holder", lambda _root, _row=None: True)
     monkeypatch.setattr(peer_ssh_manager, "PeerSshHolder", construct)
+    monkeypatch.setattr(peer_win_ssh, "WindowsPeerSshHolder", construct)  # the class _new_holder picks on Windows
     monkeypatch.setattr(peer_channel, "ensure_door_dir", lambda _root, **kwargs: tmp_path)
     row = {"ssh_alias": "box-dev", "remote_door_dir": "/tmp/peer-door"}
     start = threading.Barrier(2)
