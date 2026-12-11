@@ -342,10 +342,12 @@ def test_author_decides_on_current_bytes(stopped_wave, monkeypatch, same_bytes, 
 
 
 @pytest.mark.parametrize("separate", [True, False])
-def test_a_decision_with_the_reviewed_bytes_still_staged_lands_them_not_the_later_disk_edit(
+def test_a_continuation_over_a_later_disk_edit_is_refused_until_the_working_file_matches_the_staged_bytes(
         stopped_wave, monkeypatch, separate):  # noqa: F811
-    """#4987: the reviewed bytes the hand staged stay staged through the handback; a later unstaged edit on disk is
-    not the decision's subject. The decision lands exactly the reviewed tree, keeps the verdict, sends nothing."""
+    """#5180 after the owner's decision: the reviewed bytes the hand staged stay staged through the handback, but a later
+    unstaged edit on disk makes the unflagged continuation refuse at $0 (HEAD, index and files unchanged, nothing sent).
+    With the working file back at the reviewed bytes the same continuation lands exactly the reviewed tree and keeps the
+    verdict; the later edit, restored afterwards, stays unstaged."""
     a = stopped_wave
     _critical_finding(a, monkeypatch)
     canonical, predecessor, root, first = _start(a, "child" if separate else "pooled")
@@ -353,15 +355,26 @@ def test_a_decision_with_the_reviewed_bytes_still_staged_lands_them_not_the_late
     before = load_record(canonical, ref["review_record_id"])["verdict"]
     _successor(a, canonical, predecessor, root, separate=separate)
     assert _git(a.repo, "show", ":change.py") == "value = 2", "the handback kept the hand-staged reviewed bytes"
+    head = _git(a.repo, "rev-parse", "HEAD")
     (a.repo / "change.py").write_text("value = 3\n", encoding="utf-8")
-    landed = _commit_call(a, review_reference=ref, author_disposition={
-        "disposition": "accepted", "rationale": "I read the feedback and checked the current bytes."})
+    decision = {"disposition": "accepted", "rationale": "I read the feedback and checked the current bytes."}
+
+    refused = _commit_call(a, review_reference=ref, author_disposition=decision)
+
+    assert "GIT_UNSTAGED_WORKTREE_EDITS_BLOCKED" in refused, refused
+    assert _git(a.repo, "rev-parse", "HEAD") == head and _git(a.repo, "show", ":change.py") == "value = 2", refused
+    assert (a.repo / "change.py").read_text(encoding="utf-8") == "value = 3\n", refused
+    (a.repo / "change.py").write_text("value = 2\n", encoding="utf-8")
+
+    landed = _commit_call(a, review_reference=ref, author_disposition=decision)
+
     assert _git(a.repo, "show", "HEAD:change.py") == "value = 2", landed
-    assert (a.repo / "change.py").read_text(encoding="utf-8") == "value = 3\n", "the unstaged edit stays the hand's"
     record = load_record(canonical, ref["review_record_id"])
     delta = record["author_decision"]["subject_delta"]
     assert delta["reviewed_tree"] == delta["staged_tree"] == record["subject"]["tree_sha"]
     assert record["verdict"] == before and before["aggregate"] == "FAIL" and record["verdict"]["critical_findings"]
+    (a.repo / "change.py").write_text("value = 3\n", encoding="utf-8")
+    assert _git(a.repo, "show", ":change.py") == "value = 2" and _git(a.repo, "show", "HEAD:change.py") == "value = 2"
     assert len(a.engine.posts) == 1
 
 

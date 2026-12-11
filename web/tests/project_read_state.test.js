@@ -60,20 +60,43 @@ test('a room read further up is painted but not read until the reader reaches th
     assert.equal(arrivals, 2, 'leaving and returning is a new arrival');
 });
 
-test('a hidden document paints but does not read; showing it again reports the reader once', async (t) => {
+test('a hidden document neither paints nor reads; showing it again reports the reader once', async (t) => {
     let arrivals = 0;
     const r = room(t, { onReadingLatest: () => { arrivals += 1; } });
     r.server.rows = [row(1)];
     await r.instance.refreshHistory({ revision: 1 });
+    const before = r.reads.length;
     r.setHidden(true);
     r.server.rows = [row(1), row(2)];
     const hidden = await r.instance.refreshHistory({ revision: 2 });
-    assert.equal(hidden.read, false, 'nobody can see a hidden window');
+    assert.deepEqual(hidden, { painted: false, revision: 2 }, 'without paint there is no read credit');
+    assert.deepEqual([r.reads.length, r.shown()], [before, ['chat:1']], 'no history HTTP or new row while hidden');
     r.scroll(r.messages.scrollHeight);
     assert.equal(arrivals, 0, 'scrolling a hidden window is not arriving');
     r.setHidden(false);
     nextFrame();  // the place is put back over two frames (chat_reading_position.js position), then read
     assert.equal(arrivals, 1, 'the window shown at the newest messages retries the acknowledgement');
+    const shown = await r.instance.refreshHistory({ revision: 2 });
+    assert.deepEqual(shown, { painted: true, read: true, revision: 2 });
+    assert.deepEqual(r.reads.at(-1), ['chat:1', 'chat:2'], 'the shown receipt covers the new arrival');
+    assert.ok(r.shown().includes('chat:2'));
+});
+
+// Owner 2026-12-10: a window on screen beside another app's shows what comes at once; read credit is the owner's own.
+test('an unfocused window paints but does not read; focused again it reports the reader once', async (t) => {
+    let arrivals = 0;
+    const r = room(t, { onReadingLatest: () => { arrivals += 1; } });
+    r.server.rows = [row(1)];
+    await r.instance.refreshHistory({ revision: 1 });
+    r.setFocused(false);
+    r.server.rows = [row(1), row(2)];
+    const beside = await r.instance.refreshHistory({ revision: 2 });
+    assert.deepEqual([beside.painted, beside.read], [true, false], 'shown beside another app, read by no one yet');
+    assert.ok(r.shown().includes('chat:2'));
+    r.scroll(r.messages.scrollHeight);
+    assert.equal(arrivals, 0, 'nor is a scroll there arriving');
+    r.setFocused(true);
+    assert.equal(arrivals, 1, 'focused at the newest messages, the acknowledgement is retried');
     assert.equal((await r.instance.refreshHistory({ revision: 2 })).read, true);
 });
 

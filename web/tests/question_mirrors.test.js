@@ -508,6 +508,185 @@ test('a pointer from an older read mounts withheld until its canonical read; a c
     } finally { fx.decision.destroy(); fx.restore(); }
 });
 
+// Main's copies after the owner looked away (chat.js -> `look`: the window hidden or blurred, a socket break): nothing is
+// read before a press, and the forms keep their words and focus. A press reads its own question first: one answered
+// elsewhere (a phone) with no frame here shows that answer and sends nothing; one still open sends the press once. The
+// chat instance's own wiring is covered in chat_reconnect_history.
+const QUESTION = (quizId, state) => ({ quiz_id: quizId, state, ...(state === 'answered' ? { answered_index: 1 } : {}),
+    question: 'Merge now?', options: ['Yes', 'No'] });
+const DETAIL = (...blocks) => ({ task_id: 't-1', project_id: 'p1', owner_quiz: Object.fromEntries(blocks.map(block => [block.quiz_id, block])) });
+
+test('after a look, a Main copy\'s press reads its question first: answered elsewhere sends nothing, open sends once', () => withTimers(async () => {
+    const reads = [];
+    const fx = mainFixture({ fetchDetail: () => new Promise(resolve => reads.push(resolve)) });
+    const detail = DETAIL(QUESTION('qz-1', 'answered'), QUESTION('qz-2', 'open'));
+    try {
+        fx.decision.appendQuestionPointer({ ...WAITING }, { canonical: true });
+        fx.decision.appendQuestionPointer({ ...WAITING, quiz_id: 'qz-2', ts: ASKED[1] }, { canonical: true });
+        const [first, second] = fx.cards();
+        const field = second.querySelector('.chat-quiz-comment');
+        field.focus();
+        field.value = 'Ship it';
+        fx.decision.look();
+        await turn();
+        assert.deepEqual([reads.length, field.disabled, field.readOnly === true, field.value, document.activeElement === field],
+            [0, false, false, 'Ship it', true], 'nothing is read before a press; the words and their focus stay');
+        options(first)[0].click();
+        await turn();
+        assert.deepEqual([reads.length, fx.calls.length, first.dataset.submission], [1, 0, 'sending'], 'the press waits for its read');
+        reads[0](detail);
+        await turn();
+        assert.deepEqual([first.dataset.state, fx.calls.length, fx.toasts.map(toast => toast.text)], ['answered', 0, ['Already answered.']]);
+        options(second)[0].click();
+        await turn();
+        assert.deepEqual([reads.length, fx.calls.length], [2, 0]);
+        reads[1](detail);
+        await turn();
+        assert.equal(fx.calls.length, 1, 'the open question takes the press once');
+        const sent = JSON.parse(fx.calls[0].init.body);
+        assert.deepEqual([sent.decision_id, sent.option_index, sent.comment], ['quiz:t-1:qz-2', 0, 'Ship it']);
+        assert.equal(second.dataset.state, 'answered');
+    } finally { fx.decision.destroy(); fx.restore(); }
+}));
+
+// A card built or read open in the current look is trusted as it shows: no read before its press.
+test('a copy the current look built or read open takes its press with no read', () => withTimers(async () => {
+    const reads = [];
+    const fx = mainFixture({ fetchDetail: () => new Promise(resolve => reads.push(resolve)) });
+    try {
+        const observed = { canonical: true, requestedAt: Date.now() };
+        fx.decision.appendQuestionPointer({ ...WAITING }, observed);
+        fx.decision.appendQuestionPointer({ ...WAITING, quiz_id: 'qz-2', ts: ASKED[1] }, observed);
+        const [first, second] = fx.cards();
+        options(first)[0].click();
+        await turn();
+        assert.deepEqual([reads.length, fx.calls.length], [0, 1], 'built in this look: sent at once');
+        fx.decision.look();
+        second.querySelector('.chat-quiz-comment').value = 'Later';
+        options(second)[1].click();
+        await turn();
+        reads[0](DETAIL(QUESTION('qz-2', 'open')));
+        await turn();
+        assert.deepEqual([reads.length, fx.calls.length], [1, 2]);
+    } finally { fx.decision.destroy(); fx.restore(); }
+}));
+
+// A timed-out press does not send, even if its check later finds the question open. The late open can confirm a new press.
+test('a stalled question read sends nothing; a late open only confirms the next explicit press', () => withTimers(async () => {
+    const reads = [];
+    const fx = mainFixture({ fetchDetail: () => new Promise(resolve => reads.push(resolve)) });
+    const open = DETAIL(QUESTION('qz-1', 'open'));
+    try {
+        fx.decision.appendQuestionPointer({ ...WAITING }, { canonical: true });
+        const [card] = fx.cards();
+        const field = card.querySelector('.chat-quiz-comment');
+        field.value = 'Ship it';
+        fx.decision.look();
+        options(card)[1].click();
+        await turn();
+        assert.deepEqual([reads.length, fx.calls.length, card.dataset.submission, field.readOnly], [1, 0, 'sending', true]);
+        mock.timers.tick(15000);
+        await turn();
+        assert.deepEqual([fx.calls.length, card.dataset.state, card.dataset.submission, field.readOnly, field.value],
+            [0, 'open', '', false, 'Ship it'], 'past its bound nothing is sent; the words stay editable');
+        assert.match(text(card, 'chat-quiz-submission-note'), /^Not sent: the question could not be checked/);
+        reads[0](open);
+        await turn();
+        assert.deepEqual([reads.length, fx.calls.length, field.readOnly, field.value], [1, 0, false, 'Ship it'],
+            'its late open record sends nothing and the draft is still editable');
+        options(card)[1].click();
+        await turn();
+        assert.deepEqual([reads.length, fx.calls.length], [1, 1], 'a new explicit press sends once without another GET');
+        const sent = JSON.parse(fx.calls[0].init.body);
+        assert.deepEqual([sent.decision_id, sent.option_index, sent.comment], ['quiz:t-1:qz-1', 1, 'Ship it']);
+        assert.equal(text(card, 'chat-quiz-submission-note'), '', 'its note goes with the send');
+    } finally { fx.decision.destroy(); fx.restore(); }
+}));
+
+test('a failed fresh question read sends nothing; its words stay and the next press reads again', () => withTimers(async () => {
+    const reads = [];
+    const fx = mainFixture({ fetchDetail: () => new Promise((resolve, reject) => reads.push({ resolve, reject })) });
+    try {
+        fx.decision.appendQuestionPointer({ ...WAITING }, { canonical: true });
+        const [card] = fx.cards();
+        const field = card.querySelector('.chat-quiz-comment');
+        field.value = 'Ship it';
+        fx.decision.look();
+        options(card)[1].click();
+        await turn();
+        assert.deepEqual([reads.length, fx.calls.length, field.readOnly], [1, 0, true]);
+        reads[0].reject(new Error('offline'));
+        await turn();
+        assert.deepEqual([reads.length, fx.calls.length, card.dataset.state, card.dataset.submission, field.readOnly, field.value],
+            [1, 0, 'open', '', false, 'Ship it'], 'a failed read sends nothing and the words stay editable');
+        assert.match(text(card, 'chat-quiz-submission-note'), /^Not sent: the question could not be checked/);
+        options(card)[1].click();
+        await turn();
+        assert.deepEqual([reads.length, fx.calls.length], [2, 0], 'without confirmation the new press must read first');
+        reads[1].resolve(DETAIL(QUESTION('qz-1', 'open')));
+        await turn();
+        assert.equal(fx.calls.length, 1, 'a read that finds it open sends the press once');
+        assert.deepEqual(JSON.parse(fx.calls[0].init.body).comment, 'Ship it');
+        assert.equal(text(card, 'chat-quiz-submission-note'), '', 'its note goes with the send');
+    } finally { fx.decision.destroy(); fx.restore(); }
+}));
+
+// A socket break or a leave while its press's read waits (`look(true)`) confirms nothing: nothing is sent, whatever the
+// read then finds, and the next press reads again. A mere glance away meanwhile (a hide or blur: `look()`) cancels nothing:
+// the read began after the press, the host keeps the first answer, so an open question is sent once.
+test('a press whose read outlives its socket sends nothing, the next press reads again; a glance away keeps it', () => withTimers(async () => {
+    const reads = [];
+    const fx = mainFixture({ fetchDetail: () => new Promise(resolve => reads.push(resolve)) });
+    const open = DETAIL(QUESTION('qz-1', 'open'));
+    try {
+        fx.decision.appendQuestionPointer({ ...WAITING }, { canonical: true });
+        const [card] = fx.cards();
+        fx.decision.look();
+        options(card)[0].click();
+        await turn();
+        fx.decision.look(true);
+        reads[0](open);
+        await turn();
+        assert.deepEqual([fx.calls.length, card.dataset.state, card.dataset.submission], [0, 'open', '']);
+        options(card)[0].click();
+        await turn();
+        assert.equal(reads.length, 2, 'a lost check is not kept');
+        fx.decision.look();
+        reads[1](open);
+        await turn();
+        assert.equal(fx.calls.length, 1, 'a glance away during the check sends the press once');
+    } finally { fx.decision.destroy(); fx.restore(); }
+}));
+
+// Closing commits too: after a look it reads its question first. Unread or answered elsewhere, it closes nothing and says
+// so; still open, the close is sent once.
+test('a close after a look reads its question first: unread or answered elsewhere, nothing is sent', () => withTimers(async () => {
+    const reads = [];
+    const fx = mainFixture({ fetchDetail: () => new Promise((resolve, reject) => reads.push({ resolve, reject })) });
+    try {
+        fx.decision.appendQuestionPointer({ ...WAITING }, { canonical: true });
+        fx.decision.appendQuestionPointer({ ...WAITING, quiz_id: 'qz-2', ts: ASKED[1] }, { canonical: true });
+        const [first, second] = fx.cards();
+        fx.decision.look();
+        first.querySelector('.chat-quiz-close').click();
+        await turn();
+        reads[0].reject(new Error('offline'));
+        await turn();
+        assert.deepEqual([fx.calls.length, first.dataset.state, fx.toasts.at(-1)?.text],
+            [0, 'open', 'Not closed: the question could not be checked. Try again.']);
+        first.querySelector('.chat-quiz-close').click();
+        await turn();
+        reads[1].resolve(DETAIL(QUESTION('qz-1', 'answered')));
+        await turn();
+        assert.deepEqual([fx.calls.length, first.dataset.state, fx.toasts.at(-1)?.text], [0, 'answered', 'Already answered.']);
+        second.querySelector('.chat-quiz-close').click();
+        await turn();
+        reads[2].resolve(DETAIL(QUESTION('qz-2', 'open')));
+        await turn();
+        assert.deepEqual([fx.calls.length, JSON.parse(fx.calls[0].init.body).action], [1, 'close']);
+    } finally { fx.decision.destroy(); fx.restore(); }
+}));
+
 test('an answered pointer settles a pending safe copy for five seconds', () => withTimers(async () => {
     const pending = [];
     const fx = mainFixture({ fetchDetail: () => new Promise(resolve => pending.push(resolve)) });

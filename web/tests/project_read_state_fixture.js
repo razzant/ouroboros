@@ -54,6 +54,11 @@ export function room(t, { onReadingLatest, projectId, fetchHistory } = {}) {
     globalThis.document.addEventListener = (type, fn) => {
         documentListeners.set(type, [...(documentListeners.get(type) || []), fn]);
     };
+    // And the window's own, so a test can focus it.
+    const windowListeners = new Map();
+    globalThis.window.addEventListener = (type, fn) => {
+        windowListeners.set(type, [...(windowListeners.get(type) || []), fn]);
+    };
     const priorSocket = globalThis.WebSocket;
     globalThis.WebSocket = { OPEN: 1 };
     const socket = new Map();
@@ -103,7 +108,12 @@ export function room(t, { onReadingLatest, projectId, fetchHistory } = {}) {
         for (const fn of documentListeners.get('visibilitychange') || []) fn({ type: 'visibilitychange' });
         nextFrame();
     };
-    return { instance, server, reads, pageReads, messages, gate, shown, readUp, readLatest, scroll, setHidden, chrome, box, reconnect, emit };
+    const setFocused = (focused) => {
+        globalThis.document.hasFocus = () => focused;
+        if (focused) for (const fn of windowListeners.get('focus') || []) fn({ type: 'focus' });
+    };
+    return { instance, server, reads, pageReads, messages, gate, shown, readUp, readLatest, scroll, setHidden, setFocused, chrome, box,
+        reconnect, emit };
 }
 
 export function placeAtTop(t, r, id) {

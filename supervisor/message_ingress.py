@@ -438,7 +438,8 @@ def reopen_for_owner_message(drive_root, row: dict) -> None:
 
 
 def log_chat(direction: str, chat_id: int, user_id: int, text: str, *, feed: bool = False,
-             require_write: bool = False, ensure_record_boundary: bool = False, **fields: Any) -> Optional[dict]:
+             require_write: bool = False, ensure_record_boundary: bool = False,
+             on_stored: Optional[Callable[[dialogue_store.Receipt], None]] = None, **fields: Any) -> Optional[dict]:
     """Store one chat row (``dialogue_store.append``): the stored row, or None on a best-effort
     failure; ``require_write`` raises instead. ``feed`` moves the room's revision in the same
     transaction (a standalone message the owner has not read). A named inbound row is a named
@@ -462,6 +463,8 @@ def log_chat(direction: str, chat_id: int, user_id: int, text: str, *, feed: boo
     record_notice_receipt(root, record)  # idempotent: a duplicate also repairs a receipt its first write lost
     if not receipt.duplicate:
         reopen_for_owner_message(root, receipt.row)
+    if on_stored:
+        on_stored(receipt)
     return receipt.row
 
 

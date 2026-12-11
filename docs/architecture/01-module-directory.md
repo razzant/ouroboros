@@ -563,7 +563,8 @@ ouroboros/ — agent core and shared runtime (§6)
     shell_audit.py — post-exec custody audit
     process_facts.py — per-call env, egress masking, `check_output_views`, `run_script` ref
     write_shape.py — Python AST, Node/Ruby write targets (observation, not permission) (§6 Safety and runtime mode)
-    git.py, git_plumbing.py, git_repo_edit.py, git_vcs_ops.py, vcs_read.py, git_review_cycle.py, git_managed_postcommit.py, git_evolution.py — Git tools, reviewed commits, post-commit gates, evolution (§6 Git and commit review)
+    git.py, git_plumbing.py, git_repo_edit.py, git_vcs_ops.py, vcs_read.py, git_review_cycle.py, git_managed_postcommit.py, git_evolution.py — Git (§6)
+    ouroboros/tools/kept_staging.py — replaced index entries
     git_rollback.py — emits `rollback_request` (§2; §8)
     release_sync.py — `sync_release_metadata`, `VERSION_CARRIER_SPANS` SSOT (§10.2)
     search.py — `web_search` (`search_routes.py`) (§6 Web access mechanisms)
