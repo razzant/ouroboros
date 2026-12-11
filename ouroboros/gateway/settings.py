@@ -964,7 +964,7 @@ async def api_settings_get(request: Request) -> JSONResponse:
         from ouroboros.pricing import spend_coverage
         # No valid catalog is no helper: the runtime refuses an invalid one whole.
         meta["known_spend_gaps"], meta["partly_counted_spend"] = spend_coverage(
-            settings, meta["available_subagents"]["candidate"] or {})
+            settings, meta["available_subagents"]["candidate"] or {}, live=True)  # this installation's own read
     except Exception:
         log.warning("Could not build the known-spend gaps; Costs says nothing of them", exc_info=True)
     safe["_meta"] = meta

@@ -23,6 +23,8 @@ import uuid
 from dataclasses import asdict, dataclass, field, replace
 from typing import Any, Callable, Dict, Iterator, Literal, Optional, Tuple, get_args
 
+from ouroboros._usage_settlement import pinned_reply_price
+from ouroboros.manual_pricing import pinned_bound
 from ouroboros.physical_attempt_context import PhysicalAttemptContext, dispatched as _observe_dispatched, with_dispatch_stamp
 from ouroboros.pricing import estimate_cost_optional, openrouter_has_conditional_media
 from ouroboros._usage_response import (
@@ -34,21 +36,13 @@ from ouroboros.transport_custody import (
     ProcessingNotStarted, YieldedToOwnerTurn, release_pre_dispatch_attempt, report_attempt_end, single_send_claim)
 from ouroboros.usage_ledger import (  # noqa: F401 — re-exported substrate
     QUARANTINE_REL, BillingAuthorityUnavailable, ControlAuthorityUnavailable, UsageAccountingError,
-    UsageLedgerCorrupt, UsageLockUnavailable, _drive_root, _named_lock, _number, _TERMINAL,
+    UsageLedgerCorrupt, UsageLockUnavailable, _drive_root, _number,
 )
 from ouroboros import usage_store
 from ouroboros.usage_origin import UsageScope
 from ouroboros.usage_store import hold as _locked  # noqa: F401 — the money acquisition primitive
-from ouroboros.utils import append_jsonl, atomic_write_json, utc_now_iso  # noqa: F401 -- the accounting module keeps its historical import surface for the L-C2 leaf
 from ouroboros._usage_rows import (  # noqa: F401  (re-exported substrate vocabulary)
-    REVIEW_ATTRIBUTION_KEYS,
-    _breakdown_bucket,
-    _physical_call_count,
-    breakdown_view,
-    _summary,
-    _with_integrity,
-    _with_limit,
-)
+    REVIEW_ATTRIBUTION_KEYS, _summary, _with_integrity, _with_limit)
 log = logging.getLogger(__name__)
 __all__ = (
     "AttemptRequest", "AttemptReservation", "BillingAuthorityUnavailable", "BudgetExceeded", "ControlAuthorityUnavailable", "PhysicalAttemptCapture",
@@ -291,8 +285,11 @@ class AttemptRequest:
     sealed_layout: Optional[Dict[str, Any]] = None  # the send copy's layout facts for the sealed manifest (``llm_attempt._SEALED_LAYOUT``)
     connection: str = ""
     connection_revision: str = ""
-    def settlement_policy(self) -> dict:
-        return {k: True for k in ("provider_reported_cost_only", "unpriced_add_on", "has_nontext_input") if getattr(self, k)}
+    def settlement_policy(self) -> dict:  # what its settlement reads: pricing flags, the owner's tariff it pinned
+        flags = {k: True for k in ("provider_reported_cost_only", "unpriced_add_on", "has_nontext_input")
+                 if getattr(self, k)}
+        pin = (self.cost_evidence or {}).get("manual_tariff")  # ``manual_pricing.attempt_fields``
+        return {**flags, **({"manual_tariff": copy.deepcopy(pin)} if pin is not None else {})}
 @dataclass(frozen=True)
 class AttemptReservation:
     attempt_id: str
@@ -310,6 +307,7 @@ class AttemptReservation:
     opencode_go: bool = False
     connection: str = ""
     connection_revision: str = ""
+    manual_tariff: Optional[Dict[str, Any]] = None
 PhysicalAttemptState = Literal["reserved", "released", "dispatched", "settled", "unresolved"]
 PHYSICAL_ATTEMPT_STATES = frozenset(get_args(PhysicalAttemptState))
 POSITIVE_PHYSICAL_ATTEMPT_STATES = frozenset({"settled", "dispatched", "unresolved"})
@@ -342,6 +340,7 @@ class PhysicalAttemptCapture:
     provider_reported_cost_only: bool = False
     candidate_image_digests: Optional[tuple[str, ...]] = None
     api_surface: str = ""  # the dispatched request's receipt binding, not the fit plan
+    settled_price: Optional[Dict[str, Any]] = None  # the amount a pinned tariff settled (``pinned_reply_price``)
 
 @contextlib.contextmanager
 def usage_scope(scope: UsageScope) -> Iterator[UsageScope]:
@@ -460,9 +459,7 @@ def _merge_scope(request: AttemptRequest) -> Tuple[AttemptRequest, UsageScope]:
         non_task_operation=bound.non_task_operation and same_root,
         consciousness_cause=bound.consciousness_cause if same_root else "",
         **{key: str(getattr(bound, key, "") or "") for key in REVIEW_ATTRIBUTION_KEYS},
-        global_limit_usd=(
-            request.global_limit_usd if request.global_limit_usd is not None else bound.global_limit_usd
-        ),
+        global_limit_usd=limit_owner.global_limit_usd,
         root_limit_usd=bound.root_limit_usd if same_root else None,
         root_limit_source=bound.root_limit_source if same_root else "",
         root_limit_revision=bound.root_limit_revision if same_root else None,
@@ -474,8 +471,6 @@ def _merge_scope(request: AttemptRequest) -> Tuple[AttemptRequest, UsageScope]:
         billing_group_limit_source=bound.billing_group_limit_source if same_root else "",
         billing_group_limit_revision=bound.billing_group_limit_revision if same_root else None,
     )
-    if not scope.root_task_id and scope.task_id:
-        scope = replace(scope, root_task_id=scope.task_id)
     # Bare AttemptRequest is the ledger primitive; task consumers bind a UsageScope.
     # Only task-bound execution resolves durable lineage here (a synthetic raw
     # ledger request does not manufacture a task result).
@@ -497,7 +492,7 @@ def _merge_scope(request: AttemptRequest) -> Tuple[AttemptRequest, UsageScope]:
         request = replace(request, task_id=scope.task_id, root_task_id=scope.root_task_id)
     return request, scope
 from ouroboros._usage_cache_splits import (  # noqa: F401,E402  (re-exported seam)
-    invalidate_task_cache_splits, last_task_cache_split, reservation_cache_ttl, reservation_cache_usage,
+    invalidate_task_cache_splits, last_task_cache_split, reservation_cache_usage,
     reset_task_cache_splits as _reset_task_cache_splits, stash_task_cache_split)
 
 
@@ -582,7 +577,7 @@ def _reservation_cost(request: AttemptRequest, *, allow_ordinary_lookup: bool = 
     explicit = request.max_budget_usd if request.max_budget_usd is not None else request.reservation_usd
     if explicit is not None:
         return _number(explicit)
-    if request.force_unknown_reservation or request.provider_reported_cost_only:
+    if request.force_unknown_reservation:
         return None
     provider = str(request.provider or "").strip().lower()
     if provider == "local":
@@ -597,11 +592,11 @@ def _reservation_cost(request: AttemptRequest, *, allow_ordinary_lookup: bool = 
     normalized_model = normalize_model_identity(str(request.model or "").lstrip("~"))
     if provider in {"openai", "openrouter"} and normalized_model.startswith("openai/"):
         prompt_tokens = (prompt_tokens * 11 + 9) // 10
+    completion_tokens = max(0, int(request.max_completion_tokens or 0))
     pricing_mode = "ordinary" if request.estimate_ordinary_pool else request.submitted_processing_mode
-    return estimate_cost_optional(
-        request.model,
-        prompt_tokens,
-        max(0, int(request.max_completion_tokens or 0)),
+    # A compatible endpoint shares no public tariff: only the owner's tariff its candidate pinned can bound it.
+    estimate = None if request.provider_reported_cost_only else estimate_cost_optional(
+        request.model, prompt_tokens, completion_tokens,
         cache_usage=reservation_cache_usage(request, prompt_tokens),
         allow_live_fetch=request.allow_live_fetch and (not request.estimate_ordinary_pool or allow_ordinary_lookup),
         provider=request.provider, has_nontext_input=request.has_nontext_input,
@@ -609,6 +604,7 @@ def _reservation_cost(request: AttemptRequest, *, allow_ordinary_lookup: bool = 
         **({"routing_pinned": request.provider_routing_pinned} if request.provider_routing_pinned is not None else {}),
         **({"require_fresh": True} if request.require_fresh_pricing else {}),
     )
+    return estimate if estimate is not None else pinned_bound(request.cost_evidence, prompt_tokens, completion_tokens)
 
 
 def _global_limit(request: AttemptRequest) -> float:
@@ -1153,10 +1149,10 @@ def settle_attempt(
     expected_revision: Optional[int] = None,
     estimate_cache_ttl: Optional[str] = None,
     token_source: Any = None,
-) -> None:
+) -> Dict[str, Any]:  # the row as stored: a receipt that won the race stays the row
     fields = _settlement_fields(reservation, usage, cost_usd, cost_final,
                                 estimate_cache_ttl=estimate_cache_ttl, token_source=token_source)
-    _transition(reservation, "settled", _expected_revision=expected_revision, **fields)
+    row = _transition(reservation, "settled", _expected_revision=expected_revision, **fields)
     if not reservation.provider_reported_cost_only:
         stash_task_cache_split(
             (_CURRENT_SCOPE.get() or UsageScope()).task_id, reservation.model,
@@ -1164,6 +1160,7 @@ def settle_attempt(
             ttl_seconds=3600.0 if fields["prompt_cache_ttl"] == "1h" else 300.0,
             processing_mode=observed_processing_mode(reservation.provider, fields),
         )
+    return row
 
 
 def apply_provider_price_receipt(drive_root, attempt_id: str, receipt: dict, *, expected_revision=None) -> dict:
@@ -1381,6 +1378,7 @@ def _record_attempt_capture(
     *,
     candidate_manifest_ref: Optional[Dict[str, Any]] = None,
     exc: Optional[BaseException] = None, response_payload: Any = None,
+    settled_price: Optional[Dict[str, Any]] = None,
 ) -> PhysicalAttemptCapture:
     status, code, error_type, error = _provider_exception_facts(exc) if exc is not None else (None, "", "", "")
     capture = PhysicalAttemptCapture(
@@ -1403,6 +1401,7 @@ def _record_attempt_capture(
         provider_error_type=error_type,
         provider_error=error,
         route_is_loopback=bool(request.route_is_loopback),
+        settled_price=settled_price,
         provider_reported_cost_only=request.provider_reported_cost_only,
         processing_preference=request.processing_preference,
         submitted_processing_mode=request.submitted_processing_mode,
@@ -1503,7 +1502,7 @@ def execute_physical_attempt(
 def _account_response(reservation, request, response, extractor, manifest_ref):
     """Complete received-response accounting once, preserving its open bound on failure."""
     payload = _retain_physical_failure(reservation, response=response)
-    terminal_state = "settled"
+    terminal_state, settled = "settled", None
     try:
         reported_only = (request.provider_reported_cost_only or request.unpriced_add_on
                          or (request.has_nontext_input and openrouter_has_conditional_media(request.model)))
@@ -1512,7 +1511,7 @@ def _account_response(reservation, request, response, extractor, manifest_ref):
         usage = dict(usage or {})
         if request.prompt_cache_ttl and not usage.get("prompt_cache_ttl"):
             usage["prompt_cache_ttl"] = request.prompt_cache_ttl
-        settle_attempt(reservation, usage, cost_usd=cost, cost_final=final, token_source=response)
+        settled = settle_attempt(reservation, usage, cost_usd=cost, cost_final=final, token_source=response)
         _observe_token_density(request, usage)
     except Exception as exc:
         # Preserve a paid/useful response; accounting failure leaves an open bound.
@@ -1523,7 +1522,9 @@ def _account_response(reservation, request, response, extractor, manifest_ref):
             terminal_state = "unresolved"
         except Exception:
             log.exception("Failed to mark post-response accounting failure unresolved")
-    _record_attempt_capture(reservation, request, terminal_state, candidate_manifest_ref=manifest_ref, response_payload=payload)
+    _record_attempt_capture(reservation, request, terminal_state, candidate_manifest_ref=manifest_ref,
+                            response_payload=payload,
+                            settled_price=pinned_reply_price(settled))  # the reply shows the row, read no more
     return response
 
 

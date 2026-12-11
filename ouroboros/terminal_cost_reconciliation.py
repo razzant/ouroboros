@@ -473,7 +473,7 @@ def reconcile_abandoned_usage(drive_root: pathlib.Path) -> None:
                 row.get("processing_basis"),
                 provider_reported_cost_only=bool(row.get("provider_reported_cost_only")),
                 unpriced_add_on=bool(row.get("unpriced_add_on")),
-                has_nontext_input=bool(row.get("has_nontext_input")),
+                has_nontext_input=bool(row.get("has_nontext_input")), manual_tariff=row.get("manual_tariff"),
             )
             try:
                 recovered = None
