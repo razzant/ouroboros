@@ -143,12 +143,14 @@ def sealed_owner_rows(room: Mapping[str, Any]) -> List[Dict[str, Any]]:
 
 
 class _Elements:
-    """One snapshot's floor elements, listed once (``_elements``): each step's ids in ladder order and the
-    ``step:id`` addresses, so a level is one pass over its own steps; their token prices on first need."""
+    """One snapshot's floor elements, listed once (``_elements``): each step's ids in ladder order, the ``step:id``
+    addresses and every element's token prices, so a level is one pass over its own steps. The texts priced here are
+    not kept (the snapshot holds what they are drawn from): ``floor_elements`` draws them again."""
 
     def __init__(self, listed: List[Tuple[str, str, str, str]], stages):
-        self.listed, self.ids, self.stages = tuple(listed), {}, stages
-        for step, ident, _whole, _short in self.listed:
+        self.priced = tuple((step, ident, view_tokens(whole), view_tokens(short)) for step, ident, whole, short in listed)
+        self.listed, self.ids, self.stages = tuple((step, ident) for step, ident, *_ in listed), {}, stages
+        for step, ident in self.listed:
             self.ids.setdefault(step, []).append(ident)
         self.ids = {s: tuple(ids) for s, ids in self.ids.items()}
 
@@ -168,10 +170,6 @@ class _Elements:
             for b in below:
                 lower.setdefault(b, []).append(p)
         return upper, lower
-
-    @cached_property
-    def priced(self) -> Tuple[Tuple[str, str, int, int], ...]:
-        return tuple((step, ident, view_tokens(whole), view_tokens(short)) for step, ident, whole, short in self.listed)
 
     @cached_property
     def order(self) -> str:
@@ -199,7 +197,7 @@ class _Elements:
 
 def _elements(snapshot: mv.MemoryViewSnapshot) -> _Elements:
     """The snapshot's element table: a non-field attribute (``snapshot_json`` and equality never see it) that
-    lives as long as the snapshot object (``memory_view._parsed_view``); a replaced snapshot lists its own, and a
+    lives as long as the snapshot object (the plan's one instance of its view); a replaced snapshot lists its own, and a
     different ``LADDER`` (the steps a table lists) lists anew rather than reading a table it never built."""
     ladder, table = snapshot.__dict__.get("_floor_elements") or ((), None)
     if ladder != LADDER:
@@ -212,8 +210,10 @@ def _elements(snapshot: mv.MemoryViewSnapshot) -> _Elements:
 def floor_elements(snapshot: mv.MemoryViewSnapshot) -> Tuple[Tuple[str, str, str, str], ...]:
     """Ordered addressable forms, oldest first; F5 by covered-period start then sequence, across kinds.
     Display order is independent. Core and governing words have no rung. F7 holds a project root's
-    sealed rows of its human before the open ones: dated addresses, never a retelling."""
-    return _elements(snapshot).listed
+    sealed rows of its human before the open ones: dated addresses, never a retelling. The elements are the
+    snapshot's table's (``_elements``, listed once); their texts, which the table does not keep, are drawn here."""
+    held = set(_elements(snapshot).listed)
+    return tuple(element for element in _list_elements(snapshot) if element[:2] in held)
 
 
 def degradable_elements(snapshot: mv.MemoryViewSnapshot) -> Tuple[Tuple[str, str, int, int], ...]:
@@ -736,10 +736,10 @@ def story_floor_of(plan: Any, mode: Optional[str]) -> Dict[str, Any]:
     (``inherited_pairs``). Places and ids only, no text or revision. ``{}`` where I hold my story whole, hold none,
     or no captured view of mine says how I hold it (that child then starts whole, as before)."""
     core = getattr(plan, "core", None)
-    if core is None or not core.memory_view_json or str(mode or "") not in MODES:
+    if core is None or core.memory_view is None or str(mode or "") not in MODES:
         return {}
     plan = own_view(plan)
-    sequence, snapshot = plan.core.memory_view_sequence, mv.snapshot_from_json(plan.core.memory_view_json)
+    sequence, snapshot = plan.core.memory_view_sequence, plan.core.memory_view
     if type(sequence) is not int:
         return {}
     table, places, chosen = _elements(snapshot), _story_places(snapshot), {}
@@ -822,7 +822,7 @@ def story_tokens_held(plan: Any, mode: Optional[str]) -> Optional[int]:
     core = getattr(plan, "core", None)
     if core is None or str(mode or "") not in MODES:
         return None
-    if not core.memory_view_json:
+    if core.memory_view is None:
         return 0
     plan = own_view(plan)
     tokens = ((plan.projection(mode).memory_facts or {}).get("blocks") or {}).get("story_tokens")
@@ -873,10 +873,10 @@ def select_view(plan, mode: str, addresses: Iterable[str], *, owner_note: bool =
     from ouroboros.context_fit import _governance_blocks, _request_tokens
     from ouroboros.context_measurement import BOOK_NOTE_KEY
 
-    if plan is None or getattr(plan, "core", None) is None or not plan.core.memory_view_json:
+    if plan is None or getattr(plan, "core", None) is None or plan.core.memory_view is None:
         raise ValueError("This actor has no captured memory view")
     plan = own_view(plan)
-    snapshot = mv.snapshot_from_json(plan.core.memory_view_json)
+    snapshot = plan.core.memory_view
     shown = plan.projection(mode)
     level = level_with(snapshot, kept_level(snapshot, shown.memory_facts), addresses, owner_note=owner_note, refused=refused)
     old = shown.memory_facts.get("floor") or {}
@@ -928,10 +928,9 @@ def capsule_rows(plan, addresses, mode="max") -> Dict[str, str]:
     the open rows the selected range actually groups, the window's cut included. Sealed words stand outside the range."""
     wanted = {address[3:] for address in addresses if address.startswith("F7:")}
     ranged = any(address.startswith("F7a:") for address in addresses)
-    memory = getattr(getattr(plan, "core", None), "memory_view_json", "")
-    if not memory or not (wanted or ranged):
+    snap = getattr(getattr(plan, "core", None), "memory_view", None)
+    if snap is None or not (wanted or ranged):
         return {}
-    snap = mv.snapshot_from_json(memory)
     if ranged and f"F7a:{(snap.room or {}).get('room_id')}" in addresses:
         shown = set(dict(kept_level(snap, own_view(plan).projection(mode).memory_facts).addressed).get("F7", ()))
         wanted.update(row["address"] for row in (snap.room or {}).get("lane1", ())
@@ -966,9 +965,9 @@ def view_inventory(plan, mode: str, *, memory_facts=None) -> List[Dict[str, Any]
     from ouroboros.section_floor import section_inventory
     facts = plan.projection(mode).memory_facts if memory_facts is None else memory_facts
     host_rows = section_inventory(plan, mode, facts)
-    if not plan.core.memory_view_json:
+    snapshot = plan.core.memory_view
+    if snapshot is None:
         return host_rows
-    snapshot = mv.snapshot_from_json(plan.core.memory_view_json)
     level = kept_level(snapshot, plan.projection(mode).memory_facts if memory_facts is None else memory_facts)
     chosen = {(step, ident) for step, ids in level.addressed for ident in ids}
     return [{"view_address": f"{step}:{ident}", "kind": "memory", "tokens": whole,

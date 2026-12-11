@@ -4,6 +4,7 @@ Run through scripts/safe_test.py. Echoes prove our consumers, not vendor accepta
 Raw wire/ledger receipts are exported even when assertions fail.
 """
 from __future__ import annotations
+from ouroboros.memory_view_job import canonical_view
 import asyncio
 import base64
 import copy
@@ -626,7 +627,7 @@ def test_primary_voice_start_room_policy_pays_its_frames_keeps_opened_sessions_u
     kept) is paid by the old pages' written beginnings and the Body Map stays whole; the same preparation without the
     ``unsent_start`` that ``session_candidate`` hands its floor rung keeps the Map whole too, while this window holds
     my tellings beside it. An opened session whose request fits asks no start room and is not touched."""
-    from ouroboros import context_fit as fit, memory_view
+    from ouroboros import context_fit as fit
     from ouroboros.contracts.live_conversation import LiveOptions
     from ouroboros.realtime_setup import measure_session_wire, session_candidate
     from tests import _memory_view_synthetic as syn
@@ -637,7 +638,7 @@ def test_primary_voice_start_room_policy_pays_its_frames_keeps_opened_sessions_u
              for n, page in enumerate(syn.pages(80, 0))]
     real = host.plan.core
     assert real.body_map_parts and real.section_root and real.section_task_id  # the Map can step to its parts here
-    core = replace(real, memory_view_json=memory_view.snapshot_json(syn.snapshot(story=story)))
+    core = replace(real, memory_view=canonical_view(syn.snapshot(story=story)))
     base = fit.build_context_fit_plan(host_world.env, core, host_world.task, preferred_mode='max', tool_schemas=host.schemas,
                                       nano_base=host.plan.start_nano_base, route_resolver=host.turn.resolve_route)
     options = LiveOptions(instructions='Call feature instructions. ' * 20, languages=('en-US',))

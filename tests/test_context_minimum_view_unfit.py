@@ -1,4 +1,5 @@
 """Both early refusal sites retain the ordinary fitter's numeric evidence."""
+from ouroboros.memory_view_job import canonical_view
 from dataclasses import asdict
 import json
 import math
@@ -6,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from ouroboros import context_fit as fit, memory_view
+from ouroboros import context_fit as fit
 from ouroboros.contracts.realtime import RouteFacts
 from tests import _memory_view_synthetic as syn
 
@@ -25,7 +26,7 @@ def build_minimum_view(root, monkeypatch, shape, *, ratio=1.0, task=None, held=(
         development_md="# Development",
         semi_stable_text="IDENTITY " + "x" * {"fixed": 400_000, "work_room": 300_000}.get(shape, 0),
         dynamic_text="", user_content_json=json.dumps("Open the call."), dynamic_sections=tuple(held),
-        memory_view_json=memory_view.snapshot_json(snapshot), section_root=str(root))
+        memory_view=canonical_view(snapshot), section_root=str(root))
     monkeypatch.setattr(fit, "main_output_reserve_tokens", lambda **_kw: 16_384)
     monkeypatch.setattr(fit, "_route_calibration_ratio", lambda *_a, **_kw: ratio)
     evidence = SimpleNamespace(route_fp="synthetic-account", status="confirmed", stale=False,

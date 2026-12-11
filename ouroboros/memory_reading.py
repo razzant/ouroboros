@@ -279,7 +279,6 @@ def note_view(ctx: Any, usage: Optional[Dict[str, Any]] = None, messages: Option
     stamp in ``usage`` (the terminal fields carry it to the finish row). A failure leaves an empty stamp (it counts
     nothing) and a warning, never the positional rule."""
     from ouroboros.memory_floor import kept_level
-    from ouroboros.memory_view import snapshot_from_json
     from ouroboros.section_floor import own_view
 
     holder = usage if isinstance(usage, dict) else getattr(ctx, "_accumulated_usage", None)
@@ -289,8 +288,7 @@ def note_view(ctx: Any, usage: Optional[Dict[str, Any]] = None, messages: Option
             _promote(record, messages or ())
             plan = getattr(ctx, "context_fit_plan", None)
             core = getattr(plan, "core", None)
-            json_text = getattr(core, "memory_view_json", "") if core is not None else ""
-            snapshot = snapshot_from_json(json_text) if json_text else None
+            snapshot = getattr(core, "memory_view", None)
             if snapshot is not None and snapshot.active:  # the waking thread and covered arrivals are the request's
                 events, keys = _arrivals(ctx)  # own rows, whichever start it went with and whether or not lanes are
                 _add(record, events=events, messages=keys)

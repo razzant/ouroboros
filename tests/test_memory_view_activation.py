@@ -181,7 +181,7 @@ def test_snapshot_json_excludes_local_attributes_and_keeps_payload_unchanged():
     expected, before = _old_snapshot_json(snapshot), dataclasses.asdict(snapshot)
     story, room, groups = snapshot.story, snapshot.room, snapshot.conversations
     snapshot.piece(("probe",), lambda: "not canonical")
-    memory_floor.floor_elements(snapshot)
+    memory_floor.degradable_elements(snapshot)
     object.__setattr__(snapshot.spec, "_not_a_field", object())
     assert "_pieces" in snapshot.__dict__ and "_floor_elements" in snapshot.__dict__
     assert mv.snapshot_json(snapshot) == expected

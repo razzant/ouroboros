@@ -364,6 +364,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/context_layout.py" = "D03"
 "ouroboros/context_mode_compat.py" = "D03"
 "ouroboros/memory_view.py" = "D03"  # the acting mind's resident memory view: roles, capture, story and live part
+"ouroboros/memory_view_job.py" = "D03"  # a plan's one held view and the short job that captures it
 "ouroboros/memory_room_activity.py" = "D03"  # captured room liveness, without page coverage
 "ouroboros/memory_reading.py" = "D03"  # what an actor was shown whole or read, and what its acts count as read
 "ouroboros/memory_coverage.py" = "D03"  # a delegated writer covers only what it was shown whole or read

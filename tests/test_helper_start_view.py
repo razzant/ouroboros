@@ -244,7 +244,7 @@ def test_a_child_widened_to_other_conversations_is_told_only_an_unread_project_r
                                active_context_mode=plan.initial_mode, active_model="test", tool_schemas=[])
         first = lm.context_facts_line(loop, money={}, measured=False, subagents_fact="")
         loop.messages, loop.round_idx = [*messages, bound_host_row(lm.CONTEXT_FACTS_NAME, first)], 2
-        return (mv.snapshot_from_json(plan.core.memory_view_json), memory_facts(plan, plan.initial_mode, messages),
+        return (plan.core.memory_view, memory_facts(plan, plan.initial_mode, messages),
                 first, lm.context_facts_line(loop, money={}, measured=False, subagents_fact=""))
 
     def lost(*_args, **_kwargs):

@@ -157,11 +157,11 @@ def _words(core: Any) -> Optional[list[str]]:
     (``_row_id``); ``None`` when the view cannot tell: a store's gap, or a Project whose journal it could not read
     (an unread source never means nothing new). A work in Main has no room of its own (``owner_words``), and a marked
     row is told with its mark."""
-    from ouroboros.memory_view import MAIN_ROOM, snapshot_from_json
+    from ouroboros.memory_view import MAIN_ROOM
 
-    if not core.memory_view_json:
+    view = core.memory_view
+    if view is None:
         return []
-    view = snapshot_from_json(core.memory_view_json)
     room, own = view.room or {}, view.owner_words_sources
     rows, gaps = [row for row in own.get("rows") or () if row.get("carrier") != "marked"], [*(own.get("gaps") or ())]
     if str(room.get("room_id") or MAIN_ROOM) != MAIN_ROOM:

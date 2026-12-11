@@ -95,7 +95,6 @@ def helper_owner_rows_in_system(ctx, messages, system=None, notice=None, parts=N
     from ouroboros.chat_chain import _FULL_DIGEST
     from ouroboros.context_compaction import WIRE_TEXT_TYPES
     from ouroboros.llm_messages import whole_system_blocks
-    from ouroboros.memory_view import snapshot_from_json
     from ouroboros.owner_words import REPLY_TARGET, SCHEDULE_TEXT
     from ouroboros.section_floor import render_sections, section_views
 
@@ -194,10 +193,10 @@ def helper_owner_rows_in_system(ctx, messages, system=None, notice=None, parts=N
 
     plan = getattr(ctx, "context_fit_plan", None)
     core = getattr(plan, "core", None)
-    if not getattr(core, "memory_view_json", "") or core.section_task_id != getattr(ctx, "task_id", None):
+    if getattr(core, "memory_view", None) is None or core.section_task_id != getattr(ctx, "task_id", None):
         return {}
     try:
-        snapshot = snapshot_from_json(core.memory_view_json)
+        snapshot = core.memory_view
         if snapshot.spec.role != "child" or not snapshot.owner_words or not snapshot.owner_words_sources.get("rows"):
             return {}
         projection = plan.projection(getattr(ctx, "active_context_mode", None) or plan.initial_mode)
@@ -708,14 +707,13 @@ def wake_interruption_notes(task: Dict[str, Any]) -> List[str]:
 def opening_owner_turn(env: Any, core: Any, task: Dict[str, Any]) -> bool:
     """Require a first physical row and no earlier history in its captured logical room, not the Main fallback."""
     from ouroboros import dialogue_store
-    from ouroboros.memory_view import snapshot_from_json
     from ouroboros.owner_relay import owner_row_source
     from ouroboros.project_dialogue import owner_message_ref_is_valid
 
     origin = task.get("origin_message_ref") or (task.get("metadata") or {}).get("origin_message_ref")
     if not owner_message_ref_is_valid(origin) or origin["chat_id"] != task.get("chat_id") or origin["chat_id"] <= 0:
         return False
-    view = snapshot_from_json(core.memory_view_json)
+    view = core.memory_view
     room = view.room or {}
     facts = room.get("facts", {})
     if not view.active or view.frontier.get("status") != "exact" or (room.get("room_id") == str(origin["chat_id"]) and (

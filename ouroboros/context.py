@@ -1037,8 +1037,8 @@ def _capture_context_core(
 
         seen = reach(canonical_root)
     owner_rows: List[Dict[str, Any]] = []  # the rows its block of my human's words prints, for the brief beside it
-    view_spec, view, view_json = _capture_memory_view(task, canonical_root, ctx, declared=declared, rendered=owner_rows,
-                                                    budget_capture=budget_capture)
+    view_spec, view = _capture_memory_view(task, canonical_root, ctx, declared=declared, rendered=owner_rows,
+                                           budget_capture=budget_capture)
 
     transport = task_metadata.get("execution_transport")
     live_call = isinstance(transport, dict) and transport.get("kind") == "live_conversation"
@@ -1257,7 +1257,7 @@ def _capture_context_core(
         reference_book_errors=book_gaps,
         delegated_focus=is_child,
         dynamic_head_text="\n\n".join(head_parts),
-        memory_view_json=view_json, memory_view_sequence=view.chronicle_sequence,
+        memory_view=view if budget_capture is None else None, memory_view_sequence=view.chronicle_sequence,
         supplementary_messages_json=json.dumps(supplementary_messages, ensure_ascii=False, sort_keys=True),
         opening_program_address=admission_note(task).get("row_address", ""),
         connections=connections,
@@ -1328,8 +1328,10 @@ def _deep_review_pointer(path: pathlib.Path, reader: Callable[[], str]) -> str:
 @timed_section("memory_view")
 def _capture_memory_view(task: Dict[str, Any], canonical_root: pathlib.Path, ctx: Any, *,
                          declared: bool = False, rendered: Optional[list] = None,
-                         budget_capture: Optional[dict] = None) -> Tuple[Any, Any, str]:
-    """``(ViewSpec, MemoryViewSnapshot, its canonical JSON)``, captured once from the canonical root.
+                         budget_capture: Optional[dict] = None) -> Tuple[Any, Any]:
+    """``(ViewSpec, the captured view)``, captured once from the canonical root: the capture as its canonical JSON
+    gives it back (``memory_view_job.canonical_view``), the one instance every reader of this plan reads; a budget
+    read's own passive capture as it is (the meter holds it, the core none).
 
     A declared request's spec is the role's with its omissions (``_declared_omissions``). ``rendered`` receives the
     rows of my human's words the view printed (``capture_memory_view``). A default child's view holds the story level
@@ -1337,7 +1339,8 @@ def _capture_memory_view(task: Dict[str, Any], canonical_root: pathlib.Path, ctx
     (``memory_floor.inherited_pairs``)."""
     from dataclasses import replace
     from ouroboros.memory_floor import carried_story_floor
-    from ouroboros.memory_view import capture_memory_view, snapshot_json
+    from ouroboros.memory_view import capture_memory_view
+    from ouroboros.memory_view_job import canonical_view
 
     spec = _view_spec(task, canonical_root, ctx)
     if declared:
@@ -1348,11 +1351,11 @@ def _capture_memory_view(task: Dict[str, Any], canonical_root: pathlib.Path, ctx
         spec = replace(spec, room_page=False, room_lanes=False, origin_words=False, other_conversations=False, owner_words=False)
         snapshot = capture_memory_view(canonical_root, task, spec, activate=False)
         budget_capture["memory_view"] = snapshot
-        return spec, snapshot, ""  # the meter already holds the object; no larger serialized copy
+        return spec, snapshot  # the meter holds this object; the core holds none (below)
     snapshot = capture_memory_view(canonical_root, task, spec, rendered=rendered)
     if spec.role == "child" and spec.story and task.get("story_floor"):  # an integrating focus holds the whole (P1)
         snapshot = replace(snapshot, story_floor=carried_story_floor(task["story_floor"]))
-    return spec, snapshot, snapshot_json(snapshot)
+    return spec, canonical_view(snapshot)
 
 
 def _view_spec(task: Dict[str, Any], canonical_root: pathlib.Path, ctx: Any) -> Any:

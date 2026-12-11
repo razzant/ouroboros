@@ -190,7 +190,7 @@ def _forms(text, *, preferred="nano"):
     def rows(_mode, texts):
         return [{"role": "system", "content": text + "".join(texts)}, {"role": "user", "content": work}]
 
-    core = SimpleNamespace(memory_view_json="", held_note_resume=None, user_content_json=json.dumps(work))
+    core = SimpleNamespace(memory_view=None, held_note_resume=None, user_content_json=json.dumps(work))
     return SimpleNamespace(core=core, preferred=preferred, effort="", rows=rows, schemas=lambda _mode: [])
 
 

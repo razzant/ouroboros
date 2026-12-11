@@ -1,5 +1,6 @@
 """DESIGN reaches real author/API projections: its design bible whole, the rest by headings, with source identity."""
 
+from ouroboros.memory_view_job import canonical_view
 import json
 from types import SimpleNamespace
 
@@ -298,7 +299,7 @@ BIG_BIBLE = BIBLE + "\n" + "A principle of the room and its objects, told for bo
 
 def _fitting(tmp_path, monkeypatch, *, section_root=None, required_words=0, others=True, authored=False):
     """Exercise the context assembly/first request with pinned route facts and no provider send."""
-    from ouroboros import context_fit as fit, memory_view
+    from ouroboros import context_fit as fit
     from ouroboros.reference_books import body_map, compose_book, load_reference_book
     from ouroboros.section_floor import HostSection, capture_sections
     from tests import _memory_view_synthetic as syn
@@ -351,7 +352,7 @@ def _fitting(tmp_path, monkeypatch, *, section_root=None, required_words=0, othe
         dynamic_sections=capture_sections(dynamic, prefix="dynamic"),
         dynamic_head_sections=capture_sections(head, prefix="head"),
         section_root=str(tmp_path) if section_root is None else section_root, section_task_id="task-1",
-        memory_view_json=memory_view.snapshot_json(snapshot))
+        memory_view=canonical_view(snapshot))
 
     def fitted(window, preferred, known=True, *, core=core, provider="test", metadata=None, instance=""):
         evidence = SimpleNamespace(route_fp="route", status="confirmed" if known else "unprobeable", stale=False,
@@ -440,7 +441,7 @@ def test_nano_prices_design_after_the_cuts_the_map_needs_anyway(tmp_path, monkey
     """In both rooms the ordinary tellings overstate the physical need. Only one needs the map, for the target."""
     from dataclasses import replace
 
-    from ouroboros import context_budget, context_fit as fit, memory_floor as floor, memory_view as mv
+    from ouroboros import context_budget, context_fit as fit, memory_floor as floor
     from ouroboros.section_floor import HostSection, predicted_section, relocated_text
     from tests import _memory_view_synthetic as syn
 
@@ -451,9 +452,9 @@ def test_nano_prices_design_after_the_cuts_the_map_needs_anyway(tmp_path, monkey
     for conversation in conversations:
         for n, word in enumerate(conversation["rooms"][0]["words"]):
             word.update(rank=1, kind="ouroboros" if n < words // 2 else "human")  # considered, not retold
-    snapshot = replace(mv.snapshot_from_json(fitted.core.memory_view_json), conversations=tuple(conversations),
+    snapshot = replace(fitted.core.memory_view, conversations=tuple(conversations),
                        owner_words="OPERATIVE_OWNER_WORDS")
-    core = replace(fitted.core, memory_view_json=mv.snapshot_json(snapshot))
+    core = replace(fitted.core, memory_view=canonical_view(snapshot))
     map_text = relocated_text(design, predicted_section(design)["reader"], start_room="nano")
 
     def start(part):
@@ -576,12 +577,10 @@ def _root_sized_fitting(tmp_path, monkeypatch):
     """A root's work room (two eighths) beside the fixture's ordinary Body Map and a complete assignment."""
     from dataclasses import replace
 
-    from ouroboros import memory_view as mv
 
     design, fitted = _fitting(tmp_path, monkeypatch, authored=True, others=False)
-    memory = mv.snapshot_from_json(fitted.core.memory_view_json)
-    memory = replace(memory, spec=replace(memory.spec, work_room_levels=2))
-    core = replace(fitted.core, memory_view_json=mv.snapshot_json(memory))
+    memory = replace(fitted.core.memory_view, spec=replace(fitted.core.memory_view.spec, work_room_levels=2))
+    core = replace(fitted.core, memory_view=canonical_view(memory))
     return design, fitted, core
 
 
@@ -848,14 +847,14 @@ def test_running_max_keeps_the_body_map_at_both_sides_of_the_design_boundary(tmp
     from tests._memory_view_synthetic import pages
 
     design, fitted = _fitting(tmp_path, monkeypatch, others=False, authored=True)
-    memory = mv.snapshot_from_json(fitted.core.memory_view_json)
+    memory = fitted.core.memory_view
     story = tuple({**page, "lead_rule": 2, "text": f"{page['id']} MY_OWN_RECAP.\n\n{page['text']} SEALED_PAGE_TAIL"}
                   for page in pages(6, 12_000))
     memory = replace(memory, story=story, owner_words="Governing owner words: keep the lamp blue.")
     # Only the authored pages or DESIGN can pay before the Map steps. Stimulus: a Map as large as the whole Architecture
     # composition (whole books once weighed on Max so) whose parts and addresses its books render.
     core = replace(fitted.core, dynamic_head_sections=(design,), dynamic_sections=(),
-                   body_map=compose_book(fitted.core.reference_books[0]), memory_view_json=mv.snapshot_json(memory))
+                   body_map=compose_book(fitted.core.reference_books[0]), memory_view=canonical_view(memory))
     initial, *_ = fitted(2_000_000, "max", core=core)
     sent = initial.messages_for("max") + [{"role": "assistant", "content": "Exact earlier reply."},
                                            {"role": "user", "content": "Exact latest words 🧪."}]

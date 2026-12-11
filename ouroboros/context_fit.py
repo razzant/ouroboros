@@ -10,7 +10,6 @@ only the handle of the fit's own route question (``RouteQuestion``), asked besid
 from __future__ import annotations
 
 import contextvars
-import hashlib
 import json
 import logging
 import math
@@ -248,7 +247,6 @@ class ContextFitPlan:
         if self.core is not None:
             from ouroboros import memory_floor
             from ouroboros.held_notes import HeldNoteSection
-            from ouroboros.memory_view import snapshot_from_json
             from ouroboros.tool_policy import select_tool_schemas
 
             shown = self.projection(start)
@@ -279,7 +277,7 @@ class ContextFitPlan:
             if walk or refit:
                 sent_plan = self  # what a rejected trial below leaves in place
                 self, ordinary, excess, deficit = redrawn(self, start, current_messages, ordinary, excess, deficit, units)
-                snapshot = snapshot_from_json(self.core.memory_view_json) if self.core.memory_view_json and not refit else None
+                snapshot = None if refit else self.core.memory_view
                 contents, start = _view_projections(
                     self.core, {form: _governance_blocks(None, self.core, mode=form) for form in ("max", "low")},
                     self.user_content_json, preferred=self.preferred_mode, start=start_mode, select=select_mode,
@@ -421,9 +419,9 @@ class ContextCore:
     reference_book_errors: Tuple[str, ...] = ()
     # Knowledge (overview, index, project journal) leading the changing block.
     dynamic_head_text: str = ""
-    # The captured memory view (``memory_view.snapshot_json``); each projection renders
-    # it for its own mode and window. Empty: no memory view was captured.
-    memory_view_json: str = ""
+    # The captured memory view, the one instance this plan's readers share (``memory_view_job.canonical_view``);
+    # each projection renders it for its own mode and window. None: no memory view was captured.
+    memory_view: Optional[Any] = field(default=None, hash=False)
     # That capture's journal boundary (``MemoryViewSnapshot.chronicle_sequence``), beside the view and not hashed.
     memory_view_sequence: Optional[int] = None
     supplementary_messages_json: str = "[]"
@@ -914,7 +912,7 @@ def _view_projections(core: ContextCore, governance: Mapping[str, Tuple[Any, ...
     from ouroboros import memory_floor as floor
     from ouroboros.held_notes import HeldNoteSection, can_replay_frame, frame_key, head_steps
     from ouroboros.local_index_form import offer_design, view_texts
-    from ouroboros.memory_view import room_chars, snapshot_from_json, story_chars
+    from ouroboros.memory_view import room_chars, story_chars
 
     shown_mode = start or preferred
     mode = select or shown_mode
@@ -926,7 +924,7 @@ def _view_projections(core: ContextCore, governance: Mapping[str, Tuple[Any, ...
         governance = {name: _governance_blocks(None, core, mode=name) for name in governance}
     form = {m: "low" if core.delegated_focus or m == "nano" else m for m in floor.MODES}  # held notes and receipts
     shape = {m: "low" if m == "nano" else m for m in floor.MODES}  # governance: the Body Map steps only below Max
-    snapshot = snapshot_from_json(core.memory_view_json) if core.memory_view_json else None
+    snapshot = core.memory_view
     levels = snapshot.spec.work_room_levels if snapshot else work_room_levels
     held_heads = any(isinstance(part, HeldNoteSection) for part in core.dynamic_sections)
     cold_resume, saved = core.held_note_resume is not None, core.held_note_resume or {}
@@ -1192,10 +1190,10 @@ def _whole_request(core, governance, mode, current_messages=None, texts=None):
     """Uncut selected request for a route's comparable density witness, before any floor step: the request with
     one-letter memory texts (``texts``: the story and room to stand there instead) and the characters the whole
     story (a child's at its parent's level, where its start begins) and room add beyond those letters."""
-    from ouroboros.memory_view import room_chars, snapshot_from_json, story_chars
+    from ouroboros.memory_view import room_chars, story_chars
     from ouroboros.memory_floor import inherited_level, program_history_head
 
-    snapshot = snapshot_from_json(core.memory_view_json) if core.memory_view_json else None
+    snapshot = core.memory_view
     story, room = (story_chars(snapshot, inherited_level(snapshot)), room_chars(snapshot)) if snapshot else (0, 0)
     form = "low" if mode == "nano" else mode  # the governance a frame carries: the Body Map steps only below Max
     blocks = governance[form] if governance is not None else _governance_blocks(None, core, mode=form)
@@ -1480,7 +1478,7 @@ def build_context_fit_plan(
 
         first_contact, cap = first_contact_route_scope(route)
         target = route.get("_resolved_target")
-        if (first_contact and schemas and core.memory_view_json and cap == state.output_reserve
+        if (first_contact and schemas and core.memory_view is not None and cap == state.output_reserve
                 and (limits := first_contact_limits(target, cap, scope=first_contact))[2] and opening_owner_turn(env, core, task)):
             ordinary = contents, initial_mode
             chosen = _prefer_first_contact(core, preferred, ordinary, lambda **options: project(state, core.user_content_json, **options),
@@ -1533,35 +1531,32 @@ def build_context_fit_plan(
     normal_start = (*(_projection(mode, normal[0]) for mode in ("max", "low", "nano")), normal[1], started(*normal)
                     ) if normal is not None else None
 
-    core_payload = json.dumps(
-        {
-            "base_prompt": core.base_prompt,
-            "bible_md": core.bible_md,
-            "body_map": core.body_map,
-            "body_map_parts": core.body_map_parts,
-            **({"development_md": core.development_md} if core.development_required else {}),
-            "semi_stable_text": core.semi_stable_text,
-            "host_sections": [part.__getnewargs__()
-                              for part in (*core.semi_stable_sections, *core.dynamic_head_sections, *core.dynamic_sections)],
-            "dynamic_head_text": core.dynamic_head_text,
-            "dynamic_text": core.dynamic_text,
-            "memory_view_json": core.memory_view_json,
-            **({"connections": list(core.connections)} if any(core.connections) else {}),
-            **({"supplementary_messages": json.loads(core.supplementary_messages_json)}
-               if json.loads(core.supplementary_messages_json) else {}),
-            "user_content": user_content,
-            **({"development_required": True} if core.development_required else {}),
-            "delegated_focus": core.delegated_focus,
-            "reference_book_errors": core.reference_book_errors,
-            "reference_sources": [(book.book_id, source.source_path, source.sha256)
-                                  for book in core.reference_books for source in (book.entrypoint, *book.chapters)],
-        },
-        ensure_ascii=False,
-        sort_keys=True,
-    )
+    from ouroboros.memory_view_job import core_fingerprint
+
+    core_payload = {
+        "base_prompt": core.base_prompt,
+        "bible_md": core.bible_md,
+        "body_map": core.body_map,
+        "body_map_parts": core.body_map_parts,
+        **({"development_md": core.development_md} if core.development_required else {}),
+        "semi_stable_text": core.semi_stable_text,
+        "host_sections": [part.__getnewargs__()
+                          for part in (*core.semi_stable_sections, *core.dynamic_head_sections, *core.dynamic_sections)],
+        "dynamic_head_text": core.dynamic_head_text,
+        "dynamic_text": core.dynamic_text,
+        **({"connections": list(core.connections)} if any(core.connections) else {}),
+        **({"supplementary_messages": json.loads(core.supplementary_messages_json)}
+           if json.loads(core.supplementary_messages_json) else {}),
+        "user_content": user_content,
+        **({"development_required": True} if core.development_required else {}),
+        "delegated_focus": core.delegated_focus,
+        "reference_book_errors": core.reference_book_errors,
+        "reference_sources": [(book.book_id, source.source_path, source.sha256)
+                              for book in core.reference_books for source in (book.entrypoint, *book.chapters)],
+    }
     return ContextFitPlan(
         view_kind=view_kind, cold_sample=getattr(forms, "cold_sample", None),  # carried to this start's first send
-        core_sha256=hashlib.sha256(core_payload.encode("utf-8")).hexdigest(),
+        core_sha256=core_fingerprint(core_payload, core.memory_view),
         preferred_mode=preferred,
         initial_mode=initial_mode,
         model=str(route["model"] or ""),

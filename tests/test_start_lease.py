@@ -6,6 +6,7 @@ process restores it from that source with a fresh capture. The stub provider kee
 
 from __future__ import annotations
 
+from ouroboros.memory_view_job import canonical_view
 import copy
 import dataclasses
 import datetime
@@ -476,7 +477,6 @@ def test_words_the_work_has_not_heard_are_met_by_a_new_start(main_call, monkeypa
     however the view places them now, leave the start as it is. A new one does not, nor one whose delivery names it
     only by a room and client id another row can share, nor a store or a Project's journal that cannot say. What my
     human told another turn of Main is not this work's, and a marked row is told with its mark."""
-    from ouroboros.memory_view import snapshot_from_json, snapshot_json
     from tests._memory_view_synthetic import said
 
     def row(i, client=None):
@@ -490,10 +490,10 @@ def test_words_the_work_has_not_heard_are_met_by_a_new_start(main_call, monkeypa
         return {"address": told["address"], "ref": told["ref"], "line": told["line"], "short": told["head"]}
 
     def seen(plan, room=None, status=None, **own):
-        view = snapshot_from_json(plan.core.memory_view_json)
+        view = plan.core.memory_view
         view = dataclasses.replace(view, room={**view.room, **(room or {})}, owner_words_sources=own,
                                    store_status=status or view.store_status)
-        return dataclasses.replace(plan, core=dataclasses.replace(plan.core, memory_view_json=snapshot_json(view)))
+        return dataclasses.replace(plan, core=dataclasses.replace(plan.core, memory_view=canonical_view(view)))
 
     opened, old, heard, new, told, legacy = map(row, range(6))
     unnamed, aliased, again = {**row(6), "ref": "chat 54 / "}, row(7, client=4), row(8, client=5)
@@ -664,7 +664,6 @@ def test_a_reordered_list_keeps_the_start_only_where_its_sender_sorts_it(monkeyp
 def test_a_mark_changed_during_the_sleep_is_told_once_at_the_end(main_call, monkeypatch, tmp_path):
     """The new capture's block holds it, but that block is not shown: the kept start's own boundary decides."""
     from ouroboros.chronicle_store import ChronicleStore
-    from ouroboros.memory_view import snapshot_from_json, snapshot_json
     from tests.test_mark_anchors import ctx_for, mark
 
     work = Sleeper(main_call, monkeypatch, tmp_path, parts=4)
@@ -672,11 +671,11 @@ def test_a_mark_changed_during_the_sleep_is_told_once_at_the_end(main_call, monk
 
     def plan(**options):  # the capture as production makes it: its marks and its journal's end, from the work's own store
         built = captured(**options)
-        view = snapshot_from_json(built.core.memory_view_json)
+        view = built.core.memory_view
         view = dataclasses.replace(view, marks=tuple({**entry, "scope": "global", "room": "Main", "by": "root", "quote": "",
                                                       "target": "a note", "anchor": "", "date": "2026-12-03"} for entry in held))
         return dataclasses.replace(built, core=dataclasses.replace(
-            built.core, memory_view_json=snapshot_json(view), memory_view_sequence=ChronicleStore(work.root).mark_changes(0)[1]))
+            built.core, memory_view=canonical_view(view), memory_view_sequence=ChronicleStore(work.root).mark_changes(0)[1]))
 
     monkeypatch.setattr(work.world, "plan", plan)
     assert mark(peer, "EARLY_LESSON: read the diff.", {"tool": "edit_text"}, scope="global")["ok"]
