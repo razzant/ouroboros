@@ -156,8 +156,26 @@ def publish_pending_owner_dialogue(ctx: Any, messages: list) -> None:
     acknowledge_owner_dialogue(ctx, rows)
 
 
-def stamp_lineage(ctx: Any, evt: Dict[str, Any]) -> Dict[str, Any]:
+# The field of a send-family event whose words its chat row stores (a send_message's ``text`` otherwise).
+_SHOWN_WORDS = {"send_photo": "caption", "send_video": "caption", "send_document": "caption", "send_links": "title"}
+
+
+def own_words(ctx: Any, tool: str, argument: str, words: Any) -> str | None:
+    """``words`` as the call's own, for ``stamp_lineage``'s ``said``: none when empty, or when the frozen ceiling fixes
+    ``tool``'s ``argument`` (a host value applied at dispatch is no one's act: ``loop_completion_schema.fixed_arguments``)."""
+    from ouroboros.loop_completion_schema import fixed_arguments
+
+    return words if isinstance(words, str) and words and not fixed_arguments(ctx, tool, {argument}) else None
+
+
+def stamp_lineage(ctx: Any, evt: Dict[str, Any], *, said: str | None = None) -> Dict[str, Any]:
     """Stamp task lineage and origin before any owner-delivery snapshot is taken.
+
+    ``said``: the words this call wrote now (``own_words``). While the event shows exactly them (its text, caption or
+    title), it also names their author, the attempt running these tools (``reply_attempt``,
+    ``ToolContext.authoring_attempt``); words the host supplied or changed name none (a host default label, a cut, a
+    diagram repair, a bound argument). A rejoin, a replay or another carrier passes no ``said``: it keeps the frozen
+    event's fact, or its absence, as written.
 
     The origin is deliberately stamped here, rather than only in
     ``deliver_owner_event``: relay and Presence Main-contact events register
@@ -174,6 +192,9 @@ def stamp_lineage(ctx: Any, evt: Dict[str, Any]) -> Dict[str, Any]:
     evt.setdefault("task_id", str(getattr(ctx, "task_id", "") or ""))
     evt.setdefault("parent_task_id", str(meta.get("parent_task_id") or ""))
     evt.setdefault("root_task_id", str(meta.get("root_task_id") or ""))
+    if (said and said == evt.get(_SHOWN_WORDS.get(str(evt.get("type")), "text"))
+            and type(attempt := getattr(ctx, "authoring_attempt", None)) is int):
+        evt["reply_attempt"] = attempt
 
     progress_meta = evt.get("progress_meta") if isinstance(evt.get("progress_meta"), dict) else {}
     explicit = str(evt.get("initiator") or progress_meta.get("initiator") or "").strip()

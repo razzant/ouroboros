@@ -986,7 +986,7 @@ def emit_task_results(
         # on a nearby progress row that may age out independently.
         send_event["progress_meta"] = dict(_message_meta)
     send_event = prepare_terminal_send_event(env.drive_root, task, text if legacy_schedule else published, usage, send_event,
-                                             presence=not (_ordinary or _room_owed), custody_audit=custody_audit)
+                                             presence=not (_ordinary or _room_owed), custody_audit=custody_audit, ctx=ctx)
     if notice:  # the host's words, never the model's: a System row with its own delivery identity
         from supervisor.terminal_delivery import project_terminal_result_event
 

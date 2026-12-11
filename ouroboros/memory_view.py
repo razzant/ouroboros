@@ -72,7 +72,7 @@ LEGACY_FILE = "memory/dialogue_blocks.json"
 TYPED_HOST_FACTS: Mapping[str, str] = MappingProxyType({
     "acceptance_late_settlement": "late review evidence", "presence_delivery": "delivery",
     "cancel_receipt": "cancel receipt", "custody_notice": "custody notice", "terminal_incident": "terminal incident"})
-_TERMINAL = frozenset({"terminal_root_projection", "terminal_result_projection"})
+TERMINAL_SUMMARY_KINDS = frozenset({"terminal_root_projection", "terminal_result_projection"})
 # The host's facts row; a ``task_summary`` without a kind is the old writer's model prose, never a status.
 _HOST_FACTS, _KINDLESS = frozenset({"host_task_facts"}), frozenset({"", None})
 # The delegated child's role text, carried verbatim, then its draft right: it publishes only drafts in its own name.
@@ -670,7 +670,7 @@ def _task_line(root_id: str, group: List[Tuple[Entry, Dict[str, Any]]], texts: M
 
     # The terminal projection, else a Project's completion row pinned to Main (the host writes it
     # without a kind), else the host's facts row; a helper's retelling is never a status.
-    chosen = (summary(_TERMINAL, root_id) or summary(_KINDLESS, root_id, "project_completion_summary")
+    chosen = (summary(TERMINAL_SUMMARY_KINDS, root_id) or summary(_KINDLESS, root_id, "project_completion_summary")
               or summary(_HOST_FACTS, root_id))
     if chosen is not None:
         status = _indented(render_row_text(texts.get(chosen[0]["row_sha256"]) or chosen[1])).lstrip()
@@ -913,7 +913,7 @@ def _capture_live(store: ChronicleStore, root: pathlib.Path, spec: ViewSpec, lab
     warm_lineage(lineage, ((meta, pos) for entries in by_room.values() for _address, meta, pos in entries))
     warm_lineage(lineage, ((meta, pos) for entries in quiet.values() for _address, meta, pos in entries))
     from ouroboros.memory_view_work import bind, gists
-    summaries = gists(by_room, chat_chain.format_address, quiet, sealed)
+    summaries, proofs = gists(by_room, chat_chain.format_address, quiet, sealed)
     room = (_capture_room(store, root, spec, label, by_room.get(spec.room_id, []), notes, lineage, story, gaps, summaries=summaries)
             if spec.room_id is not None else None)
     marks = store.active_marks(None) if spec.marks != "none" or integrating else None
@@ -930,7 +930,7 @@ def _capture_live(store: ChronicleStore, root: pathlib.Path, spec: ViewSpec, lab
             log.warning("memory view: project census unavailable (%s)", registry)
     groups = (conversations.capture(store, root, spec, label, by_room, notes, lineage, quiet=quiet, sealed=sealed,
                                     gaps=gaps, projects=projects or [], summaries=summaries) if spec.other_conversations else [])
-    bind(room, groups, summaries)
+    bind(room, groups, summaries, proofs)
     if integrating:
         from ouroboros.memory_waiting import measure
 

@@ -195,6 +195,43 @@ def test_what_the_start_printed_is_not_said_again_and_the_next_message_is(tmp_pa
     assert work.live(by, "next") == {}  # delivered once
 
 
+@pytest.mark.parametrize("fail_match", [False, True], ids=["normal", "match-error"])
+def test_live_reply_is_delivered_even_if_start_matching_fails(tmp_path, monkeypatch, caplog, fail_match):
+    from ouroboros import delegated_owner_projection
+
+    draft = dialogue_store.append(tmp_path, "chat", {"chat_id": 1, "direction": "out",
+        "ts": "2026-10-04T05:30:00+00:00", "text": DRAFT}).row
+    source_address = format_address(row_address(draft))
+    work = _Work(tmp_path, monkeypatch)
+    _, result = work.start()
+    assert result["status"] == "started", result
+    later = _said(tmp_path, LATER, "later", 6, reply_to={"address": source_address, "chat_id": 1, "role": "assistant"})
+    address = format_address(row_address(later))
+    _mailed(tmp_path, later)
+    _drain(work.ctx)
+
+    with_card_facts = delegated_owner_projection.with_card_facts
+
+    def match(target, root):
+        if fail_match and target and target[0]["ref"] == source_address:
+            raise StoreError("synthetic START comparison read failed")
+        return with_card_facts(target, root)
+
+    monkeypatch.setattr(delegated_owner_projection, "with_card_facts", match)
+    caplog.clear()
+    frame = _one(work.live())
+    assert frame.count(LATER) == frame.count(DRAFT) == 1
+    assert source_address in frame and address in frame and ASKED not in frame
+    assert work.live() == {}  # the same run never receives another frame for it
+    warnings = [record for record in caplog.records if record.name == "ouroboros.delegate_message_store"]
+    if fail_match:
+        warning, = warnings
+        assert warning.levelname == "WARNING" and address in warning.getMessage()
+        assert warning.exc_info and warning.exc_info[0] is StoreError
+    else:
+        assert not warnings
+
+
 @pytest.mark.parametrize("moment", ["never", "between_the_print_and_the_fact", "after_the_fact"])
 @pytest.mark.parametrize("how", ["history_answers_again", "a_carried_letter"])
 def test_a_reply_whose_source_arrives_after_its_start_was_printed_is_framed_with_it(tmp_path, monkeypatch, how, moment):
