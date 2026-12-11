@@ -257,6 +257,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/capability_evidence.py" = "D03"
 "ouroboros/density_probe.py" = "D03"
 "ouroboros/response_limits.py" = "D03"
+"ouroboros/reply_source.py" = "D03"  # the row a Reply answers, beside the words that reply: one path for every Reply
 "ouroboros/claudexor_daemon.py" = "D07"
 "ouroboros/remote_engines.py" = "D07"  # named remote Claudexor engines: attach-only SSH tunnel, gateway, binding
 "ouroboros/remote_fact_mirror.py" = "D07"  # a remote run's fact files: one return allowance per read, snapshots the run readers open

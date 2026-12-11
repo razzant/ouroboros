@@ -5,7 +5,7 @@ import copy
 import logging
 
 from ouroboros.chat_chain import row_address
-from ouroboros.context_budget import OWNER_INPUT_STAMP_KEY
+from ouroboros.context_budget import HOST_TEXT_SHA_KEY, OWNER_INPUT_STAMP_KEY, REPLY_SOURCE_SHA_KEY
 
 log = logging.getLogger(__name__)
 _MAPS = ("held_owner_messages", "open_relays")
@@ -232,8 +232,12 @@ def _join_read_rows(held: dict, own: dict, *, live_newer: bool = False) -> None:
     held.update(merged)
 
 
-def stamp_input(ctx, message: dict, row, *, addressed: bool) -> None:
-    """Bind a rendered occurrence to the full physical owner source at its producer, before saving the transcript."""
+def stamp_input(ctx, message: dict, row, *, addressed: bool, source=None) -> None:
+    """Bind a rendered occurrence to the full physical owner source at its producer, before saving the transcript, and
+    to the Reply source row its words name (``source``, ``reply_source.append_reply_source``'s row, perhaps delivered
+    turns ago), as a direct Reply's reference row names it: a physical cut keeps that row while this one stands."""
+    if isinstance(source, dict) and source.get(HOST_TEXT_SHA_KEY):
+        message[REPLY_SOURCE_SHA_KEY] = source[HOST_TEXT_SHA_KEY]
     if row:
         digest = owner_row_identity(row)["row_sha256"]
         message[OWNER_INPUT_STAMP_KEY] = [digest, addressed]

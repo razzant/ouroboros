@@ -505,17 +505,18 @@ def build_runtime_section(env: Any, task: Dict[str, Any], *, ctx: Any = None, sc
         notes = [] if declared else [row for row in (predecessor_notes_message(task, drive_root=canonical_root),
                                                      late_answer_notes_message(task, drive_root=canonical_root)) if row]
         supplementary_messages_out.extend([*notes, *supplemental])
-        from ouroboros.chat_uploads import attachment_reply_context
-        from ouroboros.context_budget import REPLY_CITATION_KIND, bound_host_row
+        from ouroboros.context_budget import OWNER_REPLY_CITATION_KEY, REPLY_CITATION_KIND, bound_host_row
         from ouroboros.dialogue_provenance import program_reply_text
+        from ouroboros.reply_source import owner_opening, reply_source_text, source_reader
 
         source = program_reply_text(target, root=canonical_root, room=task.get("chat_id"),
                                     owner_row=_fresh_reply_owner(task, _meta, canonical_root)
                                     if target.get("program_source") == "late_result" else None)
         if not source and isinstance(reply, dict) and reply.get("attachment_failures") and not reply.get("excerpt"):
-            source = attachment_reply_context(target)
-        if source:
-            supplementary_messages_out.append(bound_host_row(REPLY_CITATION_KIND, source))
+            source = reply_source_text(target, reader=source_reader(ctx, target, getattr(ctx, "current_chat_id", None)))
+        if source:  # my human's opening keeps it through folds (``reply_source``)
+            supplementary_messages_out.append(bound_host_row(REPLY_CITATION_KIND, source, extra={
+                OWNER_REPLY_CITATION_KEY: owner_opening(ctx, _meta)}))
     if declared:
         runtime_data["task_constraint"] = task.get("task_constraint") or getattr(ctx, "task_constraint", {})
     runtime_data["operational_reality_rule"] = (

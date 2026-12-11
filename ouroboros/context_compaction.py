@@ -28,7 +28,7 @@ from ouroboros.context_budget import (
     HOST_TEXT_SHA_KEY,
     NATIVE_TOOL_FOLD_HOLD_KEY,
     NATIVE_VISIBLE_SOURCE_KEY,
-    PROGRAM_HISTORY_KIND,
+    OWNER_REPLY_CITATION_KEY, PROGRAM_HISTORY_KIND, REPLY_SOURCE_SHA_KEY,
     ROW_ONLY_HOST_KEYS,
     ContextReclaimReceipt,
     ContextReclaimRequest,
@@ -373,7 +373,7 @@ def _atomic_units(
 
 
 # Complete prose carries only recognized keys; other host-typed rows stay raw.
-_PLAIN_ROW_KEYS = frozenset({"role", "content", "name", "cache_control", HOST_CONTEXT_KIND_KEY, HOST_TEXT_SHA_KEY})
+_PLAIN_ROW_KEYS = frozenset({"role", "content", "name", "cache_control", HOST_CONTEXT_KIND_KEY, HOST_TEXT_SHA_KEY, REPLY_SOURCE_SHA_KEY, OWNER_REPLY_CITATION_KEY})
 # Assistant rows carry a Responses receipt, or the mark of a discarded one, and a route's reasoning; a fold retires all.
 _ASSISTANT_PROSE_KEYS = _PLAIN_ROW_KEYS | {"reasoning", "reasoning_content", "reasoning_details", "refusal",
                                           "annotations", NATIVE_TOOL_FOLD_HOLD_KEY, NATIVE_VISIBLE_SOURCE_KEY,
@@ -464,15 +464,15 @@ def unit_kind(messages: Sequence[Mapping[str, Any]], unit: _AtomicUnit) -> UnitK
 
 
 def owner_protected_unit_ids(messages: Sequence[Mapping[str, Any]], units: Sequence[_AtomicUnit]) -> frozenset:
-    """Keep the owner's and principals' inbound words and the outward dialogue whole.
+    """Keep the owner's and principals' inbound words, the outward dialogue and what those words cite whole.
 
-    Provenance is the row's kind, typed at delivery (``context_budget.OWNER_ROW_KINDS``),
-    never a text match: a short owner answer is a substring of most host rows. A row
-    delivered before typing is ordinary prose the mind may fold by its own choice.
-    """
-    from ouroboros.context_budget import OWNER_ROW_KINDS
+    Provenance is the row's kind, typed at delivery (``context_budget.OWNER_ROW_KINDS``; the rows beside them that
+    carry what they cite, ``owner_context_rows``), never a text match: a short owner answer is a substring of most
+    host rows. A row delivered before typing is ordinary prose the mind may fold by its own choice."""
+    from ouroboros.context_budget import OWNER_ROW_KINDS, owner_context_rows
 
-    return frozenset(unit.unit_id for unit in units if messages[unit.start].get(HOST_CONTEXT_KIND_KEY) in OWNER_ROW_KINDS)
+    beside = owner_context_rows(messages)  # one walk for all units
+    return frozenset(u.unit_id for u in units if u.start in beside or messages[u.start].get(HOST_CONTEXT_KIND_KEY) in OWNER_ROW_KINDS)
 
 
 # An argument representation or atom encoding was lost; never a SHA-256 digest or evidence.

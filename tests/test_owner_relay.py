@@ -10,6 +10,7 @@ from ouroboros import dialogue_store
 from ouroboros.loop_round_limits import _drain_incoming_messages
 from ouroboros.owner_mailbox import drain_owner_entries
 from tests import _dialogue as dialogue_test
+from tests._owner_relay_shared import context
 
 
 def source(tmp_path):
@@ -17,15 +18,6 @@ def source(tmp_path):
            "client_message_id": "owner-1", "attachments": []}
     dialogue_store.append(tmp_path, "chat", row)
     return row, format_address(row_address(row))
-
-
-def context(tmp_path, row=None):
-    from ouroboros.project_dialogue import build_owner_message_ref
-    metadata = {} if row is None else {"origin_message_ref": build_owner_message_ref(
-        chat_id=row["chat_id"], client_message_id=row["client_message_id"], ts=row["ts"], text=row["text"])}
-    return SimpleNamespace(task_id="teller", drive_root=tmp_path, budget_drive_root=tmp_path,
-                           current_chat_id=1, task_metadata=metadata, pending_events=[], event_queue=None,
-                           drive_logs=lambda: tmp_path / "logs")
 
 
 def test_only_held_rows_can_be_quoted_and_note_is_never_substituted(tmp_path, monkeypatch):
@@ -631,10 +623,12 @@ def test_a_carried_row_told_on_keeps_the_address_its_store_answers_to(tmp_path, 
         assert list(held) == [address] and "carried" not in held[address]
         assert [row["msg_id"] for row in holder._owner_directives] == [address]
         assert resolve_row(tmp_path, next(iter(held)))[0] == stored, "the address is the stored row's own"
-        assert f"handle {address}]" in frames[0]["content"]
+        quote = frames[int(selected)]["content"]  # a passage's source stands in its own row before the quote
+        assert f"handle {address}]" in quote
         if selected:
             assert holder._owner_directives[0]["reply_to"]["excerpt"] == excerpt
-            assert f"Sender-selected passage of You at {replied}" in frames[0]["content"]
+            assert f"Sender-selected passage of You at {replied}" in quote
+            assert frames[0]["content"].startswith("[Full source from ") and f" at {replied}]\n" in frames[0]["content"]
 
 
 def test_one_address_is_one_entry_and_a_row_held_under_the_same_fact_renders_nothing(tmp_path):

@@ -303,9 +303,12 @@ def renew_after_refusal(limit_ctx: Any, tools: Any) -> bool:
                                 drive_root=root, task_id=limit_ctx.task_id, measure=measure, usable_input=usable,
                                 density=density, hand_over=lambda rows: materialize_change_parts(tools._ctx, rows))
     if capacity is not None and ordinary_measure(seed) + reserve > capacity:
+        from ouroboros.context_input_selection import helper_owner_rows_in_system
+
         view, cut = physical_window_cut(current_accounts(tools._ctx, seed), drive_root=root, task_id=limit_ctx.task_id,
                                         measure=ordinary_measure, usable=usable, density=density,
-                                        readers=actor_readers(tools._ctx), fine=ordinary_fine)
+                                        readers=actor_readers(tools._ctx), fine=ordinary_fine,
+                                        standing=helper_owner_rows_in_system(tools._ctx, seed))
         if cut:
             seed, record = view, {**(record or {}), "physical_cut": cut}
     if measure(seed) >= measure(messages):
@@ -618,7 +621,7 @@ def preserve_native_fold_holds(messages, prepared, *, source_target=None, trial=
     return prepared
 
 
-def _cut_units(messages, *, usable_input=None, density=1.0):
+def _cut_units(messages, *, usable_input=None, density=1.0, standing=()):
     """Eligible whole units in the order a physical cut spends them (``_cut_tier``), oldest first within a tier.
 
     Protected: the core and assignment, the mind's and a predecessor's notes, chosen reads with their whole exchange
@@ -636,7 +639,7 @@ def _cut_units(messages, *, usable_input=None, density=1.0):
     exchange, is a unit of its own that never leaves: spent, it is shown as its decision list; the third value maps
     each such unit to its record and how it ended."""
     from ouroboros.anthropic_native_custody import native_tool_unit_active
-    from ouroboros.context_budget import (HOST_TEXT_SHA_KEY, OWNER_WORDS_KIND, REPLY_CITATION_KIND,
+    from ouroboros.context_budget import (HOST_TEXT_SHA_KEY, OWNER_INPUT_STAMP_KEY, OWNER_WORDS_KIND, REPLY_CITATION_KIND,
                                          REPLY_SOURCE_SHA_KEY, RETURN_FACTS_KIND, host_row_intact)
     from ouroboros.context_source_view import _obsolete_host_rows, chosen_read_rows
     from ouroboros.main_context_authority import LATE_ANSWER_NOTES_NAME, PREDECESSOR_NOTES_NAME
@@ -703,9 +706,19 @@ def _cut_units(messages, *, usable_input=None, density=1.0):
     protected.update(i for start, end in spans.items() if native_tool_unit_active(messages, start, end)
                      for i in range(start, end + 1))
     protected.update(chosen_read_rows(messages, spans, usable_input=usable_input, density=density))
-    # A fresh selection may reuse a source delivered many turns ago. Its digest, rather than adjacency,
-    # keeps that exact reading (including its files) beside the protected turn.
-    needed = {messages[i][REPLY_SOURCE_SHA_KEY] for i in protected if messages[i].get(REPLY_SOURCE_SHA_KEY)}
+    # A fresh selection may reuse a source delivered many turns ago. Its digest, rather than adjacency, keeps that
+    # exact reading (including its files) beside the protected turn; so does a later Host fact naming it for words that
+    # stand protected, by their row's digest in its stamp (``owner_relay.inject_carried``'s promotion): a protected row
+    # stamps them, or they stand in a helper's system slot, which no row stamps (``standing``, its caller's proof).
+    # That fact binds those words to the source and to this work, so it stands while they do.
+    def stamped(row):
+        stamp = row.get(OWNER_INPUT_STAMP_KEY)
+        return stamp[0] if isinstance(stamp, list) and stamp and isinstance(stamp[0], str) else None
+    standing_words = ({stamped(messages[i]) for i in protected} | set(standing)) - {None}
+    protected.update(i for i, row in enumerate(messages) if row.get(REPLY_SOURCE_SHA_KEY)
+                     and row.get(HOST_CONTEXT_KIND_KEY) != OWNER_WORDS_KIND and stamped(row) in standing_words)
+    needed = {row[REPLY_SOURCE_SHA_KEY] for i, row in enumerate(messages)
+              if row.get(REPLY_SOURCE_SHA_KEY) and (i in protected or stamped(row) in standing_words)}
     protected.update(i for i, row in enumerate(messages) if row.get(HOST_CONTEXT_KIND_KEY) == REPLY_CITATION_KIND
                      and row.get(HOST_TEXT_SHA_KEY) in needed and host_row_intact(row))
     prior = {i for i, row in enumerate(messages) if i > first
@@ -787,12 +800,15 @@ def actor_readers(ctx):
         return frozenset()
 
 
-def physical_window_cut(messages, *, drive_root, task_id, measure, usable, density=1.0, readers=None, fine=None):
+def physical_window_cut(messages, *, drive_root, task_id, measure, usable, density=1.0, readers=None, fine=None,
+                        standing=()):
     """Cut whole units in ``_cut_units`` order under physical pressure, never protected judgment; a concluded record's
     review part is not cut but shown in its place as its decision list (``review_resident_rows.decision_list_row``),
     offered only where that list is smaller than the part and this actor (``readers``: ``actor_readers``; ``None`` for
     a call with no actor to ask) can open its words again: the checkpoint or the ledger record, else every listed
-    answer's own reader.
+    answer's own reader. ``standing``: the row digests of my human's words a helper's system slot holds, as its reader
+    proves them (``context_input_selection.helper_owner_rows_in_system``); a Host fact naming a source for those words
+    keeps it, as for words a protected row holds.
 
     Search prefixes in order, bisecting only intervals with unchanged images.
     Batched image floors can raise the price when an image leaves. An expensive
@@ -815,7 +831,7 @@ def physical_window_cut(messages, *, drive_root, task_id, measure, usable, densi
     before = measure(messages)
     if before <= usable:
         return messages, None
-    groups, prior, listable = _cut_units(messages, usable_input=usable, density=density)
+    groups, prior, listable = _cut_units(messages, usable_input=usable, density=density, standing=standing)
     if not groups:
         return messages, None
     raw = json.dumps(messages, ensure_ascii=False, sort_keys=True, default=str).encode('utf-8')

@@ -43,18 +43,25 @@ def test_fitting_view_and_irreducible_tail_never_cut(tmp_path):
         assert receipt is None and kept == rows == before
 
 
-def test_a_fresh_selection_keeps_its_earlier_shared_full_source_during_a_physical_cut(tmp_path):
+@pytest.mark.parametrize("reply", ["passage", "whole_row"])
+def test_a_fresh_reply_keeps_its_earlier_shared_source_during_a_physical_cut(tmp_path, reply):
+    """A fresh selection of an earlier source, or a fresh Reply to a whole row whose words stand above, names that
+    source by its digest: a physical cut keeps the source beside it."""
     from ouroboros.context_budget import HOST_TEXT_SHA_KEY, REPLY_SOURCE_SHA_KEY
-    from ouroboros.loop_round_limits import _append_reply_context
+    from ouroboros.reply_source import append_reply_source
 
-    rows = conversation()[:2]
+    rows, owner = conversation()[:2], SimpleNamespace(_owner_directives=[])
     source = {"address": "row:1@source#0123456789ab", "author": "Ouroboros", "text": "North trail. South gate.",
               "attachments": [{"name": "map.pdf", "mime": "application/pdf", "size": 55}]}
-    _append_reply_context(rows, {**source, "excerpt": {"text": "North trail", "start_utf16": 0}}, None)
+
+    def replied(text, start):
+        return {**source, "excerpt": {"text": text, "start_utf16": start}} if reply == "passage" else source
+
+    append_reply_source(rows, owner, replied("North trail", 0), owner=True)
     full = rows[2]
     rows.append(bound_host_row("owner_words", "First question."))
     rows.extend(conversation()[2:-2])
-    _append_reply_context(rows, {**source, "excerpt": {"text": "South gate", "start_utf16": 13}}, None)
+    append_reply_source(rows, owner, replied("South gate", 13), owner=True)
     rows.append(bound_host_row("owner_words", "Second question."))
     rows.append({"role": "assistant", "content": "Current tail."})
     assert rows[-3][REPLY_SOURCE_SHA_KEY] == full[HOST_TEXT_SHA_KEY]
@@ -101,6 +108,9 @@ def test_physical_cut_takes_an_older_full_source_alone_and_keeps_the_fresh_sourc
                                        measure=estimate_context_prompt_tokens, usable=total - (source - 400))
     assert receipt['positions'] == [2, 5], 'the earlier answer, then the older source alone'
     assert old_quote in kept and old_words in kept and kept[-4:] == rows[-4:]
+    # The departed source stays readable exactly: the surviving cut record names the checkpoint that holds it.
+    assert any(json.dumps(receipt['source'], sort_keys=True) in str(row.get('content')) for row in kept)
+    assert json.loads(read_actor_source_bytes(tmp_path, 'source-cut', receipt['source']))[2] == old_source
     kept, receipt = physical_window_cut(rows, drive_root=tmp_path, task_id='source-cut-more',
                                        measure=estimate_context_prompt_tokens, usable=total - (source + 20))
     assert receipt['positions'] == [2, 3, 4, 5], 'the older selection leaves only with its words'

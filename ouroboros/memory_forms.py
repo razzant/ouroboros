@@ -469,3 +469,35 @@ def list_elements(snapshot):
     object.__setattr__(snapshot, "_form_stages", stages)
     order = {stage: n for n, stage in enumerate(STAGES)}
     return sorted(listed, key=lambda e: order[stages[e[0], e[1]]])
+
+
+def mark_reply_protection(lane1, task):
+    """Mark this room's rows a view keeps whole by identity, never by position alone: my human's words that govern this
+    work (their ref, or without one their exact text), the message that opened it, and their words after my last reply
+    are ``immune``; my last reply and every reply of mine those words answer is a ``protected_reply`` (its own stage),
+    so a later row of mine never takes that mark off a row of mine my human answered by a Reply."""
+    from ouroboros.chat_chain import format_address
+    from ouroboros.owner_words import REPLY_TARGET, task_governing_words
+    from ouroboros.task_carrier import ADMITTED_OPENING_REF
+    from ouroboros.utils import sha256_text
+
+    governing, _absence = task_governing_words(task)  # a Reply's target rides there by its address (``REPLY_TARGET``)
+    owner_ids = {g.get("ref") or sha256_text(g.get("text") or "") for g in governing
+                 if g.get("source") != REPLY_TARGET and (g.get("ref") or g.get("text"))}
+    targets = {g["ref"] for g in governing if g.get("source") == REPLY_TARGET and g.get("ref")}
+    meta = task.get("metadata") if isinstance(task.get("metadata"), dict) else {}
+    for ref in (task.get("origin_message_ref"), meta.get("origin_message_ref"),
+                task.get(ADMITTED_OPENING_REF), meta.get(ADMITTED_OPENING_REF)):
+        if isinstance(ref, dict):
+            if ref.get("client_message_id"):
+                owner_ids.add(f"chat {ref.get('chat_id')} / {ref.get('client_message_id')}")
+            if ref.get("row_sha256") and ref.get("ts") and ref.get("chat_id") is not None:
+                owner_ids.add(format_address(ref))
+    last = max((r["pos"] for r in lane1 if r["kind"] == "ouroboros" and r.get("via") != "own_account"), default=-1)
+    for r in lane1:
+        keys = {k for k in (r.get("ref"), r.get("address"), r.get("text_sha256")) if k}
+        r["immune"] = r.get("owner_side", False) and (r["pos"] > last or bool(keys & owner_ids))
+        r["carried"] = False  # open rows have no page coverage; a reply alone is not proof of carried commitments
+    targets |= {r["reply_to"] for r in lane1 if r["immune"] and r.get("reply_to")}
+    for r in lane1:
+        r["protected_reply"] = r["kind"] == "ouroboros" and (r["pos"] == last or r["address"] in targets)
