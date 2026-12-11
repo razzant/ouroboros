@@ -2422,7 +2422,8 @@ def test_a_submodule_set_to_ignore_all_still_shows_its_staged_gitlink(task, monk
     _git(repo, "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(lib), name)
     _git(repo, "-C", name, "checkout", "-q", old)
     _git(repo, "config", "-f", ".gitmodules", f"submodule.{name}.ignore", "all")
-    _git(repo, "add", ".gitmodules")
+    (repo / ".gitignore").write_bytes(b"*.ignored\n")
+    _git(repo, "add", ".gitmodules", ".gitignore")
     # Submodule add staged the newest commit. Establish the old baseline entry even on Git that honours ignore=all at add.
     _git(repo, "update-index", "--cacheinfo", f"160000,{old},{name}")
     _git(repo, "commit", "-qm", "submodule")
@@ -2433,7 +2434,24 @@ def test_a_submodule_set_to_ignore_all_still_shows_its_staged_gitlink(task, monk
     assert _git(repo, "rev-parse", f":{name}").strip() == new
     assert _git(repo, "diff", "--cached", "--name-only") == "", "Git's own diff hides it"
     (repo / "own.txt").write_bytes(b"task change\n")
+    (repo / "deps/neighbor.ignored").write_bytes(b"excluded\n")
     head, calls = _git(repo, "rev-parse", "HEAD"), []
+
+    def worktree_gitlink(index_gitlink):
+        # This is the optional preflight's real subject builder, without sending to a reviewer.
+        index_tree = freeze_subject(task, ReviewSubjectSpec("system_repo", str(repo), "index")).tree_sha
+        index_path = repo / ".git/index"
+        index = index_path.read_bytes()
+        worktree = freeze_subject(task, ReviewSubjectSpec("system_repo", str(repo), "worktree"))
+        assert _git(repo, "rev-parse", f"{index_tree}:{name}").strip() == index_gitlink
+        assert _blob(repo, "own.txt", worktree.tree_sha) == b"task change\n"
+        assert "deps/neighbor.ignored" not in _git(repo, "ls-tree", "-r", "--name-only", worktree.tree_sha).splitlines()
+        assert index_path.read_bytes() == index
+        actual = _git(repo, "rev-parse", f"{worktree.tree_sha}:{name}").strip()
+        assert actual == new, f"HEAD={old}; index={index_gitlink}; worktree snapshot={actual}; checked-out={new}"
+        assert name in worktree.diff_text and any(row[1] == name for row in worktree.name_status)
+
+    worktree_gitlink(new)
 
     refused = _commit(task, monkeypatch, ["own.txt"], calls=calls)
     assert "GIT_INDEX_OUTSIDE_SELECTION_BLOCKED" in refused and name in refused and calls == [], refused
@@ -2444,7 +2462,14 @@ def test_a_submodule_set_to_ignore_all_still_shows_its_staged_gitlink(task, monk
         assert name in subject.diff_text and name in subject.render_prompt_diff(unified=0)
         assert any(row[1] == name for row in subject.name_status)
     _git(repo, "restore", "--staged", name)  # this wave stages the move itself and returns the previous link
-    shown = _commit(task, monkeypatch, ["own.txt", name], land=False)
+    worktree_gitlink(old)  # the worktree subject takes the live commit, not the real index
+    at_gate = []  # Git 2.54+ ``add`` skips an ignore=all submodule unless forced, exit 0
+
+    def gate(*_a, **_kw):
+        at_gate.append(_git(repo, "rev-parse", f":{name}").strip())
+
+    shown = _commit(task, monkeypatch, ["own.txt", name], land=False, tests=gate)
+    assert at_gate == [new], shown
     assert _git(repo, "ls-files", "-s", name).split()[:2] == ["160000", old]
     landed = git._repo_commit_push(task, "candidate", skip_advisory_review=True,
                                     review_reference=returned_reference(shown), author_disposition=LANDING_DECISION)
