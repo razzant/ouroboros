@@ -319,6 +319,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/chat_chain.py" = "D15"
 "ouroboros/chronicle_store.py" = "D15"
 "ouroboros/chronicle_quotes.py" = "D15"
+"ouroboros/chronicle_rules.py" = "D15"
 "ouroboros/chronicle_task_coverage.py" = "D15"
 "ouroboros/memory_reader.py" = "D15"  # the extensions' supported memory read (PluginAPI read_memory)
 "ouroboros/chronicle_import.py" = "D15"

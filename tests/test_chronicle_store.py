@@ -1010,15 +1010,21 @@ def test_a_journal_of_old_kinds_reads_exactly_as_before_the_telling(tmp_path, mo
     assert hashlib.sha256(canonical).hexdigest() == OLD_KINDS_SHA256, len(canonical)
 
 
-def test_store_imports_no_writer_view_or_model_code():
-    tree = ast.parse((REPO / "ouroboros" / "chronicle_store.py").read_text(encoding="utf-8"))
+def _imports(module):
     imported = set()
-    for node in ast.walk(tree):
+    for node in ast.walk(ast.parse((REPO / "ouroboros" / module).read_text(encoding="utf-8"))):
         if isinstance(node, ast.Import):
             imported.update(alias.name for alias in node.names)
         elif isinstance(node, ast.ImportFrom):
             imported.add(node.module or "")
             imported.update(f"{node.module}.{alias.name}" for alias in node.names)
+    return imported
+
+
+def test_store_imports_no_writer_view_or_model_code():
+    store, rules = _imports("chronicle_store.py"), _imports("chronicle_rules.py")
     forbidden = ("ouroboros.consolidator", "ouroboros.room_consolidation", "ouroboros.chronicle_view", "ouroboros.llm")
-    assert not [name for name in imported if name.startswith(forbidden)]
-    assert {"ouroboros.platform_layer", "ouroboros.utils"} <= imported
+    assert not [name for name in store | rules if name.startswith(forbidden)]
+    assert {"ouroboros.platform_layer", "ouroboros.utils", "ouroboros.chronicle_rules"} <= store
+    # The rules read the projection only through the store that inherits them: they never import it.
+    assert not [name for name in rules if name.startswith("ouroboros.chronicle_store")]

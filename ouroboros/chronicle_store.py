@@ -37,7 +37,7 @@ corrected like any record; neither is rewritten. What changed in a source since 
 account was written is read at interpretation time (``_source_state``), never written
 back into the account.
 
-Every precondition is checked inside the same publication lock, and a refusal
+Every precondition (``chronicle_rules.RecordRules``) is checked inside the same publication lock, and a refusal
 is a typed ``PublishResult`` (not an exception) carrying the current revision
 or room head and the conflicting ids, never their text. The room head is the
 newest sequence of the records that change what a room's story says; marks and
@@ -54,28 +54,24 @@ import sqlite3
 import uuid
 from contextlib import contextmanager
 from contextvars import ContextVar
-from typing import Any, Callable, Dict, Iterable, List, Mapping, NamedTuple, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Tuple
 
 from ouroboros import store, store_timing
 from ouroboros.chronicle_quotes import QuoteResolver, quote_refusal
+from ouroboros.chronicle_rules import (AUTHOR_KINDS, CORRECTABLE, DELEGATED_FOCUS_ROLES,  # noqa: F401  (the store's import surface)
+                                       KINDS, LATE_REVIEW_OPERATION, PublishResult, RecordRules,
+                                       is_late_review_mark, mapping, refuse)
 from ouroboros.context_timing import counted, timed
 from ouroboros.platform_layer import (acquire_exclusive_file_lock, kernel_file_locks_enforced,
                                       release_exclusive_file_lock)
 from ouroboros.utils import append_jsonl, assert_test_data_path, utc_now_iso
 
 SCHEMA_VERSION = 3
-KINDS = frozenset({"page", "part", "note", "correction", "decision", "mark", "mark_view", "mark_release",
-                   "legacy", "gap", "activation", "account", "selection"})
-AUTHOR_KINDS = frozenset({"mind", "helper", "host", "legacy_helper", "source_author"})
 STORY_KINDS = ("page", "part", "note", "legacy", "gap", "account")
 # An account or its selection changes the common view, not what one room's story says: neither moves a room head.
 HEAD_KINDS = ("page", "part", "note", "correction", "decision", "legacy", "gap")
-_CORRECTABLE = frozenset({"page", "part", "note", "legacy", "gap", "account"})
-_FOLDABLE = frozenset({"page", "part", "legacy"})
-_TEXT_KINDS = frozenset({"page", "part", "note", "correction", "mark", "account"})
 _SOURCE_FIELDS = ("id", "kind", "room_id", "revision", "sha256")  # what an account freezes of each source
 _NO_BLOCK = float("inf")
-_CHUNK = 500
 
 # A schema change bumps SCHEMA_VERSION: a reader on the lock-free path (``_current``) checks only the version.
 _SCHEMA = """
@@ -107,37 +103,8 @@ _RESET = ("DELETE FROM records; DELETE FROM state; DELETE FROM active_marks; DEL
           f"PRAGMA user_version={SCHEMA_VERSION};")
 
 
-class PublishResult(NamedTuple):
-    """Outcome of one publication; ``reason`` is ``saved``, ``unchanged`` or a typed refusal.
-
-    Refusals: ``revision_required``, ``revision_conflict``, ``already_sealed``,
-    ``already_folded``, ``quote_mismatch``, ``target_missing``, ``not_integrator``, ``invalid``. A
-    refusal names ids (``conflict_ids``), the current revision or room head, and
-    a short ``detail``; it never carries record text.
-    """
-    ok: bool
-    reason: str
-    record: Optional[Dict[str, Any]] = None
-    current_revision: Optional[str] = None
-    current_head: Optional[int] = None
-    conflict_ids: Tuple[str, ...] = ()
-    detail: str = ""
-
-
-def _refuse(reason: str, detail: str = "", **fields: Any) -> PublishResult:
-    return PublishResult(False, reason, detail=detail, **fields)
-
-
 def _json(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-
-
-def _mapping(value: Any) -> Mapping[str, Any]:
-    return value if isinstance(value, Mapping) else {}
-
-
-def _nonblank(value: Any) -> bool:
-    return isinstance(value, str) and bool(value.strip())
 
 
 def body_sha256(record: Mapping[str, Any]) -> str:
@@ -155,30 +122,6 @@ def source_time_span(timestamps: Iterable[Any], *, incomplete: bool = False) -> 
     return {"start": min(known).isoformat() if known else None,
             "end": max(known).isoformat() if known else None,
             "incomplete": bool(incomplete or not known or len(known) != len(parsed))}
-
-
-# A host-signed mark that keeps late reviewer feedback in view in its room (``late_review_marks``). The
-# feedback waits for the integrating mind: a delegated child or nanny is a helper, so only another
-# focus releases it, with a reason (``_rule_mark_release``); a first show, a page seal or a read never does.
-LATE_REVIEW_OPERATION = "late_review"
-DELEGATED_FOCUS_ROLES = frozenset({"child", "nanny"})
-
-
-def is_late_review_mark(mark: Any) -> bool:
-    author = mark.get("author") if isinstance(mark, Mapping) else None
-    return isinstance(author, Mapping) and author.get("kind") == "host" and author.get("operation") == LATE_REVIEW_OPERATION
-
-
-def _author_problem(author: Any, kind: Any = None) -> str:
-    if not isinstance(author, dict) or author.get("kind") not in AUTHOR_KINDS:
-        return "author.kind is one of " + ", ".join(sorted(AUTHOR_KINDS))
-    if author["kind"] == "source_author" and kind != "legacy":
-        return "a source_author signs only legacy records: the words of a transfer (chronicle_import)"
-    if author["kind"] == "mind":
-        focus = author.get("focus")
-        if not isinstance(focus, dict) or not _nonblank(focus.get("role")) or not _nonblank(author.get("task_id")):
-            return "a mind author carries focus.role and task_id"
-    return ""
 
 
 # The one sentence a delegated child's or nanny's role line adds about the chronicle: a helper is not
@@ -215,7 +158,7 @@ def verify_quotes(quotes: Any, resolver: Optional[QuoteResolver]) -> Optional[Pu
     """Each quote is the words of the row at its address, spoken by the named class (``chronicle_quotes``): a
     typed refusal, or None. ``resolver`` reads chat rows, so it runs before the publication lock is taken."""
     refusal = quote_refusal(quotes, resolver)
-    return None if refusal is None else _refuse(*refusal)
+    return None if refusal is None else refuse(*refusal)
 
 
 class _IndexLookups:
@@ -394,7 +337,7 @@ class _Snapshot:
     def rows(self, room=None, kinds=(), after=0, limit=-1, author_kind=None, unfolded=False):
         rows = self.records if room is None else self.by_room.get(str(room), ())
         return [(row[0], self.body(row)) for row in rows if row[0] > int(after) and (not kinds or row[2] in kinds) and not (
-            unfolded and row[1] in self.folded) and (author_kind is None or _mapping(self.body(row).get("author")).get(
+            unfolded and row[1] in self.folded) and (author_kind is None or mapping(self.body(row).get("author")).get(
                 "kind") == author_kind)][:None if limit < 0 else limit]
 
     def sealed(self, room):
@@ -480,7 +423,7 @@ def capture_memo(data_root: Any, key: str, compute: Callable[[], Any]) -> Any:
     return snapshot.memo[key]
 
 
-class ChronicleStore:
+class ChronicleStore(RecordRules):
     """One installation's derived pages, parts, notes, corrections, decisions and marks."""
 
     def __init__(self, data_root: Any):
@@ -733,8 +676,8 @@ class ChronicleStore:
             return refusal
         with self._publishing() as db:
             if expected_sequence is None:
-                return _refuse("revision_required", "a part folds revisable records: pass expected_sequence, "
-                               "the room head its text is based on", current_head=self._head(db, room))
+                return refuse("revision_required", "a part folds revisable records: pass expected_sequence, "
+                              "the room head its text is based on", current_head=self._head(db, room))
             record = {"kind": "part", "room_id": room, "text": text, "author": author,
                       "covers": self._part_covers(db, member_ids), "metadata": metadata or {}}
             if quotes:
@@ -782,7 +725,7 @@ class ChronicleStore:
         with self._publishing() as db:
             target = self._get(db, account_id)
             if target is None:
-                return _refuse("target_missing", conflict_ids=(str(account_id),))
+                return refuse("target_missing", conflict_ids=(str(account_id),))
             record = {"kind": "selection", "room_id": target["room_id"], "target_id": target["id"],
                       "replaces": [str(r) for r in (replaces or ())], "shown": shown, "reason": reason, "author": author}
             return self._commit(db, [record])
@@ -791,23 +734,23 @@ class ChronicleStore:
                 expected_revision: Optional[str] = None, expected_sequence: Optional[int] = None) -> PublishResult:
         """The mind's correction beside the original; it acts at once and moves the target room's head."""
         if not isinstance(author, dict) or author.get("kind") != "mind":
-            return _refuse("invalid", "only the mind corrects a record")
+            return refuse("invalid", "only the mind corrects a record")
         with self._publishing() as db:
             target = self._get(db, target_id)
             if target is None:
-                return _refuse("target_missing", conflict_ids=(str(target_id),))
+                return refuse("target_missing", conflict_ids=(str(target_id),))
             room = target["room_id"]
 
             def pre():
                 refusal = self._head_refusal(db, room, expected_sequence)
-                if refusal is not None or target["kind"] not in _CORRECTABLE:
+                if refusal is not None or target["kind"] not in CORRECTABLE:
                     return refusal
                 current = self._revisions(db, target["id"])[-1]
                 if expected_revision is None and current != target["id"]:
-                    return _refuse("revision_required", "the target already has a correction: pass "
-                                   "expected_revision", current_revision=current)
+                    return refuse("revision_required", "the target already has a correction: pass "
+                                  "expected_revision", current_revision=current)
                 if expected_revision is not None and expected_revision != current:
-                    return _refuse("revision_conflict", current_revision=current)
+                    return refuse("revision_conflict", current_revision=current)
                 return None
 
             return self._commit(db, [{"kind": "correction", "room_id": room, "target_id": target["id"],
@@ -818,7 +761,7 @@ class ChronicleStore:
         with self._publishing() as db:
             target = self._get(db, draft_id)
             if target is None:
-                return _refuse("target_missing", conflict_ids=(str(draft_id),))
+                return refuse("target_missing", conflict_ids=(str(draft_id),))
             return self._commit(db, [{"kind": "decision", "room_id": target["room_id"], "target_id": target["id"],
                                       "accepted": bool(accepted), "reason": reason, "author": author}])
 
@@ -848,9 +791,9 @@ class ChronicleStore:
 
     def _commit(self, db, records, scan_state=None, *, quotes_verified=False, pre=None) -> PublishResult:
         if scan_state is not None and not isinstance(scan_state, dict):
-            return _refuse("invalid", "scan_state is an object merged by top-level key")
+            return refuse("invalid", "scan_state is an object merged by top-level key")
         if not isinstance(records, (list, tuple)) or not all(isinstance(r, dict) for r in records):
-            return _refuse("invalid", "records is a list of objects")
+            return refuse("invalid", "records is a list of objects")
         if any(r.get("kind") == "activation" for r in records):
             active = self._state(db, "activation")
             if active:
@@ -862,12 +805,12 @@ class ChronicleStore:
             record["room_id"] = str(record.get("room_id", ""))
             old = db.execute("SELECT body FROM records WHERE id=?", (record["id"],)).fetchone()
             old_record = json.loads(old[0]) if old else identities.get(record["id"])
-            if old_record is None and "ts" in record and _mapping(record.get("metadata")).get("transfer") is not None:
-                return _refuse("invalid", "the store dates a transfer's publication; its source's date is legacy_written_at")
+            if old_record is None and "ts" in record and mapping(record.get("metadata")).get("transfer") is not None:
+                return refuse("invalid", "the store dates a transfer's publication; its source's date is legacy_written_at")
             record.setdefault("ts", old_record["ts"] if old_record else utc_now_iso())
             if old_record is not None and old_record != record:
-                return _refuse("invalid", "identity collision: this id already holds a different record",
-                               conflict_ids=(record["id"],))
+                return refuse("invalid", "identity collision: this id already holds a different record",
+                              conflict_ids=(record["id"],))
             if record["id"] not in identities:
                 prepared.append(record)
                 identities[record["id"]] = record
@@ -894,7 +837,7 @@ class ChronicleStore:
         db.commit()
         saved = self._get(db, last["id"]) if last else None
         head = self._head(db, saved["room_id"]) if saved and saved["kind"] in HEAD_KINDS else None
-        revision = saved["id"] if saved and saved["kind"] in _CORRECTABLE | {"correction"} else None
+        revision = saved["id"] if saved and saved["kind"] in CORRECTABLE | {"correction"} else None
         return PublishResult(True, "saved", saved, current_revision=revision, current_head=head)
 
     def _trial(self, db, records, quotes_verified) -> Optional[PublishResult]:
@@ -908,133 +851,11 @@ class ChronicleStore:
                 try:
                     self._apply(db, record)
                 except (ValueError, KeyError, TypeError, AttributeError, IndexError) as exc:
-                    return _refuse("invalid", f"{record.get('kind')} {record['id']}: {exc}")
+                    return refuse("invalid", f"{record.get('kind')} {record['id']}: {exc}")
             return None
         finally:
             db.execute("ROLLBACK TO chronicle_trial")
             db.execute("RELEASE chronicle_trial")
-
-    # --- preconditions -----------------------------------------------------------------------------
-
-    def _rules(self, db, record, quotes_verified) -> Optional[PublishResult]:
-        kind = record.get("kind")
-        if kind not in KINDS:
-            return _refuse("invalid", f"unknown record kind {kind!r}")
-        problem = _author_problem(record.get("author"), kind)
-        if problem:
-            return _refuse("invalid", problem)
-        if kind != "legacy" and _mapping(record.get("metadata")).get("transfer") is not None:
-            return _refuse("invalid", "metadata.transfer is only valid on legacy records")
-        if kind in _TEXT_KINDS and not _nonblank(record.get("text")):
-            return _refuse("invalid", f"a {kind} needs text")
-        if kind in ("page", "part") and record["author"]["kind"] not in ("mind", "helper"):
-            return _refuse("invalid", f"a {kind} is written by the mind, or drafted by a helper")
-        if kind in ("page", "part", "account") and record.get("quotes") and not quotes_verified:
-            return _refuse("quote_mismatch", "quotes are verified by publish_page/publish_part/publish_account")
-        rule = getattr(self, "_rule_" + kind, None)
-        return rule(db, record) if rule else None
-
-    def _rule_page(self, db, record):
-        if record.get("metadata", {}).get("candidate") and record.get("author", {}).get("kind") != "helper":
-            return _refuse("invalid", "a candidate is a signed helper draft awaiting the mind's decision")
-        covers, room = record.get("covers"), record["room_id"]
-        rows = covers.get("rows") if isinstance(covers, dict) else None
-        if (not isinstance(rows, list) or not rows or not all(_nonblank(r) for r in rows)
-                or len(set(rows)) != len(rows)):
-            return _refuse("invalid", "covers.rows is the page's non-empty set of distinct row refs")
-        if str(covers.get("room_id", room)) != room:
-            return _refuse("invalid", "covers.room_id is the page's room")
-        span = covers.get("stream_span")
-        if not (isinstance(span, list) and len(span) == 2 and all(type(v) is int for v in span)):
-            return _refuse("invalid", "covers.stream_span is [first, last] stream position; it orders pages")
-        rooms = covers.get("rooms")
-        if rooms is not None and not (isinstance(rooms, dict) and rooms and all(
-                isinstance(refs, list) and refs and all(_nonblank(ref) for ref in refs) for refs in rooms.values())
-                and {ref for refs in rooms.values() for ref in refs} == set(rows)):
-            return _refuse("invalid", "covers.rooms maps each room of a conversation page to its refs, together its rows")
-        sealed = set()
-        for each, refs in (rooms or {room: rows}).items():
-            for start in range(0, len(refs), _CHUNK):
-                chunk = refs[start:start + _CHUNK]
-                sealed.update(page for (page,) in db.execute(
-                    "SELECT DISTINCT page_id FROM page_rows WHERE room=? AND row_ref IN (%s)" % ",".join("?" * len(chunk)),
-                    (str(each), *chunk)))
-        if sealed:
-            return _refuse("already_sealed", "the page's set intersects rows another page of this room seals",
-                           conflict_ids=self._by_sequence(db, sealed))
-        return None
-
-    def _rule_part(self, db, record):
-        covers, room = record.get("covers"), record["room_id"]
-        ids = covers.get("member_ids") if isinstance(covers, dict) else None
-        if not isinstance(ids, list) or not ids or not all(_nonblank(i) for i in ids) or len(set(ids)) != len(ids):
-            return _refuse("invalid", "member_ids is a non-empty list of distinct record ids")
-        members = [self._get(db, i) for i in ids]
-        missing = tuple(i for i, m in zip(ids, members) if m is None)
-        if missing:
-            return _refuse("target_missing", conflict_ids=missing)
-        kinds = {m["kind"] for m in members}
-        if len(kinds) != 1 or not kinds <= _FOLDABLE or any(m["room_id"] != room for m in members):
-            return _refuse("invalid", "members are all pages, all legacy sections or all parts of the part's room")
-        if any(self._status(db, m) in ("rejected", "candidate") for m in members):
-            return _refuse("invalid", "a rejected or pending candidate draft does not act and cannot be folded")
-        holders = {part for (part,) in db.execute(
-            "SELECT part_id FROM folded WHERE member_id IN (%s)" % ",".join("?" * len(ids)), ids)}
-        if holders:
-            return _refuse("already_folded", "a member is already folded into a part",
-                           conflict_ids=self._by_sequence(db, holders))
-        run = self._unfolded(db, room, kinds.pop())
-        places = sorted(run.index(i) for i in ids)
-        if places != list(range(places[0], places[0] + len(places))):
-            between = [i for i in run[places[0]:places[-1] + 1] if i not in ids]  # the count and its ends, not the list
-            return _refuse("invalid", "members are adjacent in their room's order of unfolded records; "
-                           f"records of that kind between them: {len(between)}, from {between[0]} to {between[-1]}")
-        return None
-
-    def _rule_legacy(self, db, record):
-        from ouroboros.chronicle_import import transfer_problem  # the legacy format's owner (lazy: it imports this)
-        return _refuse("invalid", problem) if (problem := transfer_problem(record)) else None
-
-    def _rule_note(self, db, record):
-        if record["author"]["kind"] != "mind" or not _nonblank(record.get("task_id")):
-            return _refuse("invalid", "a note is the mind's, with its task_id")
-        return None
-
-    def _rule_correction(self, db, record):
-        if record["author"]["kind"] != "mind":
-            return _refuse("invalid", "only the mind corrects a record")
-        target = self._get(db, record.get("target_id", ""))
-        if target is None:
-            return _refuse("target_missing", conflict_ids=(str(record.get("target_id", "")),))
-        if target["kind"] not in _CORRECTABLE or target["room_id"] != record["room_id"]:
-            return _refuse("invalid", "a correction targets a page, part, note, legacy or gap record of its room")
-        return None
-
-    def _rule_decision(self, db, record):
-        if _mapping(record["author"].get("focus")).get("role") in DELEGATED_FOCUS_ROLES:
-            return _refuse("not_integrator", "only the integrating mind decides or withdraws a page or part")
-        if record["author"]["kind"] != "mind" or not _nonblank(record.get("reason")):
-            return _refuse("invalid", "a decision is the mind's, with a reason")
-        if not isinstance(record.get("accepted"), bool):
-            return _refuse("invalid", "accepted is true or false")
-        target = self._get(db, record.get("target_id", ""))
-        if target is None:
-            return _refuse("target_missing", conflict_ids=(str(record.get("target_id", "")),))
-        if (target["kind"] not in ("page", "part") or target.get("author", {}).get("kind") not in ("mind", "helper")
-                or target["room_id"] != record["room_id"]):
-            return _refuse("invalid", "a decision targets a mind's or helper's page or part of its room")
-        status = self._status(db, target)
-        if status == "rejected" or record["accepted"] and status not in ("draft", "candidate"):
-            prior = _lookups(db).targeting(target["id"], ("decision",))
-            return _refuse("invalid", "only an undecided draft can be accepted; a withdrawn record stays withdrawn",
-                           conflict_ids=(prior[-1][1]["id"],) if prior else ())
-        if record["accepted"] and target.get("metadata", {}).get("candidate"):
-            return self._rule_page(db, target)  # adoption must still have exclusive coverage
-        holder = db.execute("SELECT part_id FROM folded WHERE member_id=?", (target["id"],)).fetchone()
-        if holder and not record["accepted"]:
-            return _refuse("already_folded", "the record is folded into a part: withdraw that part first",
-                           conflict_ids=(holder[0],))
-        return None
 
     def _source_version(self, db, given) -> Tuple[Optional[Dict[str, Any]], Optional[PublishResult]]:
         """The frozen form of one source reference (``{id, revision?}`` or an id), or a typed refusal.
@@ -1042,93 +863,19 @@ class ChronicleStore:
         The revision is the one named (the record's own id or one of its corrections'; unnamed, the
         current one); the body's sha256 and a draft's status are the record's as they are now.
         """
-        ref = _mapping(given) if isinstance(given, Mapping) else {"id": given}
+        ref = mapping(given) if isinstance(given, Mapping) else {"id": given}
         found = self._get(db, ref.get("id", ""))
         if found is None:
-            return None, _refuse("target_missing", "a source is a record of this chronicle", conflict_ids=(str(ref.get("id")),))
+            return None, refuse("target_missing", "a source is a record of this chronicle", conflict_ids=(str(ref.get("id")),))
         revisions = self._revisions(db, found["id"])
         cited = ref.get("revision") or revisions[-1]
         if cited not in revisions:
-            return None, _refuse("revision_conflict", f"{cited} is not a revision of {found['id']}",
-                                 current_revision=revisions[-1], conflict_ids=(found["id"],))
+            return None, refuse("revision_conflict", f"{cited} is not a revision of {found['id']}",
+                                current_revision=revisions[-1], conflict_ids=(found["id"],))
         frozen = {"id": found["id"], "kind": found["kind"], "room_id": found["room_id"], "revision": cited,
                   "sha256": body_sha256(found)}
         status = self._status(db, found)
         return ({**frozen, "status": status} if status else frozen), None
-
-    def _rule_account(self, db, record):
-        if record["author"]["kind"] != "mind":
-            return _refuse("invalid", "an account is the mind's own text")
-        refs = record.get("sources")
-        if not isinstance(refs, list) or not refs or len({str(_mapping(r).get("id")) for r in refs}) != len(refs):
-            return _refuse("invalid", "sources is a non-empty list of distinct source versions (publish_account fills them)")
-        for ref in refs:
-            frozen, refusal = self._source_version(db, ref)
-            if refusal is not None:
-                return refusal
-            if {key: _mapping(ref).get(key) for key in frozen} != frozen:  # a hand-made reference is checked, never trusted
-                return _refuse("invalid", f"source {frozen['id']}: kind, room, sha256 and status are the record's own")
-        return None
-
-    def _rule_selection(self, db, record):
-        if record["author"]["kind"] != "mind" or not _nonblank(record.get("reason")):
-            return _refuse("invalid", "a selection is the mind's, with a reason")
-        if not isinstance(record.get("shown"), bool):
-            return _refuse("invalid", "shown is true or false")
-        target = self._get(db, record.get("target_id", ""))
-        if target is None:
-            return _refuse("target_missing", conflict_ids=(str(record.get("target_id", "")),))
-        if target["kind"] != "account":
-            return _refuse("invalid", "a selection chooses the common view of an account")
-        ids = record.get("replaces")
-        if not isinstance(ids, list) or len(set(map(str, ids))) != len(ids) or target["id"] in map(str, ids):
-            return _refuse("invalid", "replaces is a list of distinct record ids other than the account itself")
-        missing = tuple(str(i) for i in ids if self._get(db, i) is None)
-        if missing:
-            return _refuse("target_missing", "replaces names records of this chronicle", conflict_ids=missing)
-        return None
-
-    def _rule_mark(self, db, record):
-        if record.get("scope", "room") not in ("room", "global"):
-            return _refuse("invalid", "scope is room or global")
-        if "anchor" in record:
-            from ouroboros.mark_anchors import anchor_problem
-
-            if problem := anchor_problem(record["anchor"]):
-                return _refuse("invalid", problem)
-        target = record.get("target_ref")
-        if not isinstance(target, dict) or not target:
-            return _refuse("invalid", "target_ref names a chronicle record, chat row, task or retained source")
-        if target.get("kind") == "chronicle":
-            found = self._get(db, target.get("id", ""))
-            if found is None:
-                return _refuse("target_missing", conflict_ids=(str(target.get("id", "")),))
-            quote = record.get("quote")
-            texts = (found.get("text", ""), self._interpret(db, found)["current_text"])
-            if quote and not any(quote in str(text) for text in texts):
-                return _refuse("quote_mismatch", "the quote is not an exact substring of the marked record")
-        return None
-
-    def _rule_mark_view(self, db, record):
-        if db.execute("SELECT 1 FROM active_marks WHERE id=?", (record.get("target_id", ""),)).fetchone() is None:
-            return _refuse("target_missing", "no active mark has this id", conflict_ids=(str(record.get("target_id")),))
-        if record.get("visibility") not in ("full", "meaning") or not _nonblank(record.get("reason")):
-            return _refuse("invalid", "a mark view is full or meaning, with a reason")
-        return None
-
-    def _rule_mark_release(self, db, record):
-        active = db.execute("SELECT body FROM active_marks WHERE id=?", (record.get("target_id", ""),)).fetchone()
-        if active is None:
-            return _refuse("target_missing", "no active mark has this id", conflict_ids=(str(record.get("target_id")),))
-        if not _nonblank(record.get("reason")):
-            return _refuse("invalid", "a mark release needs an explicit reason")
-        author = record["author"]
-        if is_late_review_mark(json.loads(active[0])) and (
-                author["kind"] != "mind" or author["focus"]["role"] in DELEGATED_FOCUS_ROLES):
-            return _refuse("not_integrator", "late review feedback the host keeps in view is released by the "
-                           "integrating mind with its reason; a delegated helper reports it instead",
-                           conflict_ids=(str(record["target_id"]),))
-        return None
 
     def _head(self, db, room) -> int:
         return _lookups(db).head(room)
@@ -1138,14 +885,14 @@ class ChronicleStore:
             return None
         head = self._head(db, room)
         if type(expected) is not int or expected < 0:
-            return _refuse("invalid", "expected_sequence is the room head (an integer) the text is based on",
-                           current_head=head)
+            return refuse("invalid", "expected_sequence is the room head (an integer) the text is based on",
+                          current_head=head)
         if expected == head:
             return None
         newer = tuple(rid for (rid,) in db.execute(
             "SELECT id FROM records WHERE room=? AND sequence>? AND kind IN (%s) ORDER BY sequence"
             % ",".join("?" * len(HEAD_KINDS)), (room, expected, *HEAD_KINDS)))
-        return _refuse("revision_conflict", "the room changed since that head", current_head=head, conflict_ids=newer)
+        return refuse("revision_conflict", "the room changed since that head", current_head=head, conflict_ids=newer)
 
     def _revisions(self, db, record_id) -> List[str]:
         """The record's own id, then each correction's, in publication order: every revision it ever had."""
@@ -1263,7 +1010,7 @@ class ChronicleStore:
         draft's), ``folded_into`` now, and ``missing`` when the record is not in this chronicle;
         ``revision_known`` is false when the cited revision is not one this journal holds.
         """
-        state, db = {key: _mapping(ref).get(key) for key in (*_SOURCE_FIELDS, "status")}, _lookups(db)
+        state, db = {key: mapping(ref).get(key) for key in (*_SOURCE_FIELDS, "status")}, _lookups(db)
         found = self._get(db, state["id"] or "")
         if found is None:
             return {**state, "missing": True, "revision_known": False, "later_corrections": [], "current_revision": None,

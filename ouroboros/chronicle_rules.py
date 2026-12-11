@@ -1,0 +1,275 @@
+"""What each chronicle record must satisfy before it is appended: typed refusals, never exceptions.
+
+``RecordRules._rules`` checks one record against the index as it stands inside the publication transaction (the
+batch's earlier records included) and answers a ``PublishResult`` refusal or None. A refusal names ids
+(``conflict_ids``), the current revision or room head and a short ``detail``; it never carries record text.
+
+The class holds no state and reads the journal's projection only through the store that inherits it, which
+supplies ``_get``, ``_status``, ``_revisions``, ``_unfolded``, ``_by_sequence``, ``_interpret`` and
+``_source_version`` over the same connection. The vocabulary the rules check lives here: the record kinds, the
+author kinds, which focus roles are delegated, and what marks a late review.
+"""
+from __future__ import annotations
+
+import json
+from typing import Any, Dict, Mapping, NamedTuple, Optional, Tuple
+
+KINDS = frozenset({"page", "part", "note", "correction", "decision", "mark", "mark_view", "mark_release",
+                   "legacy", "gap", "activation", "account", "selection"})
+AUTHOR_KINDS = frozenset({"mind", "helper", "host", "legacy_helper", "source_author"})
+CORRECTABLE = frozenset({"page", "part", "note", "legacy", "gap", "account"})
+_FOLDABLE = frozenset({"page", "part", "legacy"})
+_TEXT_KINDS = frozenset({"page", "part", "note", "correction", "mark", "account"})
+_CHUNK = 500
+
+
+class PublishResult(NamedTuple):
+    """Outcome of one publication; ``reason`` is ``saved``, ``unchanged`` or a typed refusal.
+
+    Refusals: ``revision_required``, ``revision_conflict``, ``already_sealed``,
+    ``already_folded``, ``quote_mismatch``, ``target_missing``, ``not_integrator``, ``invalid``. A
+    refusal names ids (``conflict_ids``), the current revision or room head, and
+    a short ``detail``; it never carries record text.
+    """
+    ok: bool
+    reason: str
+    record: Optional[Dict[str, Any]] = None
+    current_revision: Optional[str] = None
+    current_head: Optional[int] = None
+    conflict_ids: Tuple[str, ...] = ()
+    detail: str = ""
+
+
+def refuse(reason: str, detail: str = "", **fields: Any) -> PublishResult:
+    return PublishResult(False, reason, detail=detail, **fields)
+
+
+def mapping(value: Any) -> Mapping[str, Any]:
+    return value if isinstance(value, Mapping) else {}
+
+
+def nonblank(value: Any) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+# A host-signed mark that keeps late reviewer feedback in view in its room (``late_review_marks``). The
+# feedback waits for the integrating mind: a delegated child or nanny is a helper, so only another
+# focus releases it, with a reason (``_rule_mark_release``); a first show, a page seal or a read never does.
+LATE_REVIEW_OPERATION = "late_review"
+DELEGATED_FOCUS_ROLES = frozenset({"child", "nanny"})
+
+
+def is_late_review_mark(mark: Any) -> bool:
+    author = mark.get("author") if isinstance(mark, Mapping) else None
+    return isinstance(author, Mapping) and author.get("kind") == "host" and author.get("operation") == LATE_REVIEW_OPERATION
+
+
+def _author_problem(author: Any, kind: Any = None) -> str:
+    if not isinstance(author, dict) or author.get("kind") not in AUTHOR_KINDS:
+        return "author.kind is one of " + ", ".join(sorted(AUTHOR_KINDS))
+    if author["kind"] == "source_author" and kind != "legacy":
+        return "a source_author signs only legacy records: the words of a transfer (chronicle_import)"
+    if author["kind"] == "mind":
+        focus = author.get("focus")
+        if not isinstance(focus, dict) or not nonblank(focus.get("role")) or not nonblank(author.get("task_id")):
+            return "a mind author carries focus.role and task_id"
+    return ""
+
+
+class RecordRules:
+    """The preconditions of every record kind, dispatched by kind (``_rule_<kind>``)."""
+
+    def _rules(self, db, record, quotes_verified) -> Optional[PublishResult]:
+        kind = record.get("kind")
+        if kind not in KINDS:
+            return refuse("invalid", f"unknown record kind {kind!r}")
+        problem = _author_problem(record.get("author"), kind)
+        if problem:
+            return refuse("invalid", problem)
+        if kind != "legacy" and mapping(record.get("metadata")).get("transfer") is not None:
+            return refuse("invalid", "metadata.transfer is only valid on legacy records")
+        if kind in _TEXT_KINDS and not nonblank(record.get("text")):
+            return refuse("invalid", f"a {kind} needs text")
+        if kind in ("page", "part") and record["author"]["kind"] not in ("mind", "helper"):
+            return refuse("invalid", f"a {kind} is written by the mind, or drafted by a helper")
+        if kind in ("page", "part", "account") and record.get("quotes") and not quotes_verified:
+            return refuse("quote_mismatch", "quotes are verified by publish_page/publish_part/publish_account")
+        rule = getattr(self, "_rule_" + kind, None)
+        return rule(db, record) if rule else None
+
+    def _rule_page(self, db, record):
+        if record.get("metadata", {}).get("candidate") and record.get("author", {}).get("kind") != "helper":
+            return refuse("invalid", "a candidate is a signed helper draft awaiting the mind's decision")
+        covers, room = record.get("covers"), record["room_id"]
+        rows = covers.get("rows") if isinstance(covers, dict) else None
+        if (not isinstance(rows, list) or not rows or not all(nonblank(r) for r in rows)
+                or len(set(rows)) != len(rows)):
+            return refuse("invalid", "covers.rows is the page's non-empty set of distinct row refs")
+        if str(covers.get("room_id", room)) != room:
+            return refuse("invalid", "covers.room_id is the page's room")
+        span = covers.get("stream_span")
+        if not (isinstance(span, list) and len(span) == 2 and all(type(v) is int for v in span)):
+            return refuse("invalid", "covers.stream_span is [first, last] stream position; it orders pages")
+        rooms = covers.get("rooms")
+        if rooms is not None and not (isinstance(rooms, dict) and rooms and all(
+                isinstance(refs, list) and refs and all(nonblank(ref) for ref in refs) for refs in rooms.values())
+                and {ref for refs in rooms.values() for ref in refs} == set(rows)):
+            return refuse("invalid", "covers.rooms maps each room of a conversation page to its refs, together its rows")
+        sealed = set()
+        for each, refs in (rooms or {room: rows}).items():
+            for start in range(0, len(refs), _CHUNK):
+                chunk = refs[start:start + _CHUNK]
+                sealed.update(page for (page,) in db.execute(
+                    "SELECT DISTINCT page_id FROM page_rows WHERE room=? AND row_ref IN (%s)" % ",".join("?" * len(chunk)),
+                    (str(each), *chunk)))
+        if sealed:
+            return refuse("already_sealed", "the page's set intersects rows another page of this room seals",
+                          conflict_ids=self._by_sequence(db, sealed))
+        return None
+
+    def _rule_part(self, db, record):
+        covers, room = record.get("covers"), record["room_id"]
+        ids = covers.get("member_ids") if isinstance(covers, dict) else None
+        if not isinstance(ids, list) or not ids or not all(nonblank(i) for i in ids) or len(set(ids)) != len(ids):
+            return refuse("invalid", "member_ids is a non-empty list of distinct record ids")
+        members = [self._get(db, i) for i in ids]
+        missing = tuple(i for i, m in zip(ids, members) if m is None)
+        if missing:
+            return refuse("target_missing", conflict_ids=missing)
+        kinds = {m["kind"] for m in members}
+        if len(kinds) != 1 or not kinds <= _FOLDABLE or any(m["room_id"] != room for m in members):
+            return refuse("invalid", "members are all pages, all legacy sections or all parts of the part's room")
+        if any(self._status(db, m) in ("rejected", "candidate") for m in members):
+            return refuse("invalid", "a rejected or pending candidate draft does not act and cannot be folded")
+        holders = {part for (part,) in db.execute(
+            "SELECT part_id FROM folded WHERE member_id IN (%s)" % ",".join("?" * len(ids)), ids)}
+        if holders:
+            return refuse("already_folded", "a member is already folded into a part",
+                          conflict_ids=self._by_sequence(db, holders))
+        run = self._unfolded(db, room, kinds.pop())
+        places = sorted(run.index(i) for i in ids)
+        if places != list(range(places[0], places[0] + len(places))):
+            between = [i for i in run[places[0]:places[-1] + 1] if i not in ids]  # the count and its ends, not the list
+            return refuse("invalid", "members are adjacent in their room's order of unfolded records; "
+                          f"records of that kind between them: {len(between)}, from {between[0]} to {between[-1]}")
+        return None
+
+    def _rule_legacy(self, db, record):
+        from ouroboros.chronicle_import import transfer_problem  # the legacy format's owner (lazy: it imports this)
+        return refuse("invalid", problem) if (problem := transfer_problem(record)) else None
+
+    def _rule_note(self, db, record):
+        if record["author"]["kind"] != "mind" or not nonblank(record.get("task_id")):
+            return refuse("invalid", "a note is the mind's, with its task_id")
+        return None
+
+    def _rule_correction(self, db, record):
+        if record["author"]["kind"] != "mind":
+            return refuse("invalid", "only the mind corrects a record")
+        target = self._get(db, record.get("target_id", ""))
+        if target is None:
+            return refuse("target_missing", conflict_ids=(str(record.get("target_id", "")),))
+        if target["kind"] not in CORRECTABLE or target["room_id"] != record["room_id"]:
+            return refuse("invalid", "a correction targets a page, part, note, legacy or gap record of its room")
+        return None
+
+    def _rule_decision(self, db, record):
+        if mapping(record["author"].get("focus")).get("role") in DELEGATED_FOCUS_ROLES:
+            return refuse("not_integrator", "only the integrating mind decides or withdraws a page or part")
+        if record["author"]["kind"] != "mind" or not nonblank(record.get("reason")):
+            return refuse("invalid", "a decision is the mind's, with a reason")
+        if not isinstance(record.get("accepted"), bool):
+            return refuse("invalid", "accepted is true or false")
+        target = self._get(db, record.get("target_id", ""))
+        if target is None:
+            return refuse("target_missing", conflict_ids=(str(record.get("target_id", "")),))
+        if (target["kind"] not in ("page", "part") or target.get("author", {}).get("kind") not in ("mind", "helper")
+                or target["room_id"] != record["room_id"]):
+            return refuse("invalid", "a decision targets a mind's or helper's page or part of its room")
+        status = self._status(db, target)
+        if status == "rejected" or record["accepted"] and status not in ("draft", "candidate"):
+            prior = db.execute("SELECT id FROM records WHERE target=? AND kind='decision' ORDER BY sequence DESC LIMIT 1",
+                               (target["id"],)).fetchone()
+            return refuse("invalid", "only an undecided draft can be accepted; a withdrawn record stays withdrawn",
+                          conflict_ids=(prior[0],) if prior else ())
+        if record["accepted"] and target.get("metadata", {}).get("candidate"):
+            return self._rule_page(db, target)  # adoption must still have exclusive coverage
+        holder = db.execute("SELECT part_id FROM folded WHERE member_id=?", (target["id"],)).fetchone()
+        if holder and not record["accepted"]:
+            return refuse("already_folded", "the record is folded into a part: withdraw that part first",
+                          conflict_ids=(holder[0],))
+        return None
+
+    def _rule_account(self, db, record):
+        if record["author"]["kind"] != "mind":
+            return refuse("invalid", "an account is the mind's own text")
+        refs = record.get("sources")
+        if not isinstance(refs, list) or not refs or len({str(mapping(r).get("id")) for r in refs}) != len(refs):
+            return refuse("invalid", "sources is a non-empty list of distinct source versions (publish_account fills them)")
+        for ref in refs:
+            frozen, refusal = self._source_version(db, ref)
+            if refusal is not None:
+                return refusal
+            if {key: mapping(ref).get(key) for key in frozen} != frozen:  # a hand-made reference is checked, never trusted
+                return refuse("invalid", f"source {frozen['id']}: kind, room, sha256 and status are the record's own")
+        return None
+
+    def _rule_selection(self, db, record):
+        if record["author"]["kind"] != "mind" or not nonblank(record.get("reason")):
+            return refuse("invalid", "a selection is the mind's, with a reason")
+        if not isinstance(record.get("shown"), bool):
+            return refuse("invalid", "shown is true or false")
+        target = self._get(db, record.get("target_id", ""))
+        if target is None:
+            return refuse("target_missing", conflict_ids=(str(record.get("target_id", "")),))
+        if target["kind"] != "account":
+            return refuse("invalid", "a selection chooses the common view of an account")
+        ids = record.get("replaces")
+        if not isinstance(ids, list) or len(set(map(str, ids))) != len(ids) or target["id"] in map(str, ids):
+            return refuse("invalid", "replaces is a list of distinct record ids other than the account itself")
+        missing = tuple(str(i) for i in ids if self._get(db, i) is None)
+        if missing:
+            return refuse("target_missing", "replaces names records of this chronicle", conflict_ids=missing)
+        return None
+
+    def _rule_mark(self, db, record):
+        if record.get("scope", "room") not in ("room", "global"):
+            return refuse("invalid", "scope is room or global")
+        if "anchor" in record:
+            from ouroboros.mark_anchors import anchor_problem
+
+            if problem := anchor_problem(record["anchor"]):
+                return refuse("invalid", problem)
+        target = record.get("target_ref")
+        if not isinstance(target, dict) or not target:
+            return refuse("invalid", "target_ref names a chronicle record, chat row, task or retained source")
+        if target.get("kind") == "chronicle":
+            found = self._get(db, target.get("id", ""))
+            if found is None:
+                return refuse("target_missing", conflict_ids=(str(target.get("id", "")),))
+            quote = record.get("quote")
+            texts = (found.get("text", ""), self._interpret(db, found)["current_text"])
+            if quote and not any(quote in str(text) for text in texts):
+                return refuse("quote_mismatch", "the quote is not an exact substring of the marked record")
+        return None
+
+    def _rule_mark_view(self, db, record):
+        if db.execute("SELECT 1 FROM active_marks WHERE id=?", (record.get("target_id", ""),)).fetchone() is None:
+            return refuse("target_missing", "no active mark has this id", conflict_ids=(str(record.get("target_id")),))
+        if record.get("visibility") not in ("full", "meaning") or not nonblank(record.get("reason")):
+            return refuse("invalid", "a mark view is full or meaning, with a reason")
+        return None
+
+    def _rule_mark_release(self, db, record):
+        active = db.execute("SELECT body FROM active_marks WHERE id=?", (record.get("target_id", ""),)).fetchone()
+        if active is None:
+            return refuse("target_missing", "no active mark has this id", conflict_ids=(str(record.get("target_id")),))
+        if not nonblank(record.get("reason")):
+            return refuse("invalid", "a mark release needs an explicit reason")
+        author = record["author"]
+        if is_late_review_mark(json.loads(active[0])) and (
+                author["kind"] != "mind" or author["focus"]["role"] in DELEGATED_FOCUS_ROLES):
+            return refuse("not_integrator", "late review feedback the host keeps in view is released by the "
+                          "integrating mind with its reason; a delegated helper reports it instead",
+                          conflict_ids=(str(record["target_id"]),))
+        return None
