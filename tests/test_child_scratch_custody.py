@@ -7,7 +7,9 @@ import tempfile
 
 import pytest
 
-from ouroboros import delegate_custody, headless, owner_keep, session_scratch, task_custody, test_environment
+from ouroboros import (
+    delegate_custody, headless, maintenance_retirement, owner_keep, session_scratch, task_custody, test_environment,
+)
 from ouroboros.workspace_preflight import SESSION_SCRATCH_DIRNAME, release_finished_scratch, session_service_directories
 from tests._shared import retire_synthetic_retention
 from tests._store_shared import read_result, seed_result
@@ -846,7 +848,7 @@ def test_a_failed_folder_sync_after_the_acceptance_rename_retries_and_completes(
         return original(path)
 
     monkeypatch.setattr(utils, "fsync_folder", flaky)
-    real_remove = task_custody._remove_entry
+    real_remove = maintenance_retirement._remove_entry
 
     def removing(what):
         # the real remover boundary: the acceptance bit is read from the record BEFORE the
@@ -855,7 +857,7 @@ def test_a_failed_folder_sync_after_the_acceptance_rename_retries_and_completes(
         seen["bit"] = True
         return real_remove(what)
 
-    monkeypatch.setattr(task_custody, "_remove_entry", removing)
+    monkeypatch.setattr(maintenance_retirement, "_remove_entry", removing)
     report = task_custody.remove_custody_trash(data)
     assert report["removed"] == 1 and len(calls) == 3 and not scratch.exists()
     assert seen["bit"] and not record.exists() and not entry.exists()

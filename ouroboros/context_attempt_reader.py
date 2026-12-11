@@ -210,7 +210,8 @@ def read_attempt(root: Path, task_id: str, attempt_id: str, *, max_bytes: int | 
                     "retry_max_bytes": _allowance(recorded_size, len(record)),
                     "redacted_ref": _portable(projection, root)}, None
         # The immutable ref binds the reconstructed size (a shared skeleton may be larger than the request it holds);
-        # the task's own pack answers first, and the shared index is only read, never rebuilt (its packing pass does).
+        # the task's own call container and pack answer first, and the shared index is only read, never rebuilt (the
+        # ``evidence_index`` maintenance job does).
         raw = observability.read_blob_ref(root, projection, max_bytes=body_limit, raw_bytes=True, task_id=task_id)
     except _RecordTooLarge as exc:
         return {**facts, "body": "manifest_over_limit", "recorded_bytes": exc.size, "max_bytes": record_limit,

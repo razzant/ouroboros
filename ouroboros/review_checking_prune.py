@@ -322,15 +322,12 @@ def _remove_checkout(entry: pathlib.Path) -> str:
             if not _checkout_registration_gone(repo):
                 return f"{entry.name}: Git common directory unavailable: {err.strip()}"
         else:
-            rc, _out, err = _git_bytes(common, ["--git-dir", str(common), "worktree", "remove", "--force", str(repo)])
-            err_text = err.decode("utf-8", "replace") if isinstance(err, (bytes, bytearray)) else str(err)
-            from ouroboros.workspace_residual import is_initializing_worktree_lock
-            # An add Git never finished is forced out, unless the marker says a preparation may still be writing.
-            if rc and is_initializing_worktree_lock(repo, err_text) and not _preparation_left(entry):
-                rc, _out, err = _git_bytes(common, ["--git-dir", str(common), "worktree", "remove", "--force", "--force", str(repo)])
-                if rc:
-                    _git_bytes(common, ["--git-dir", str(common), "worktree", "unlock", str(repo)])
-                    rc, _out, err = _git_bytes(common, ["--git-dir", str(common), "worktree", "remove", "--force", "--force", str(repo)])
+            from ouroboros.worktree_removal import remove_worktree
+            git = lambda *args: _git_bytes(common, ["--git-dir", str(common), *args])  # noqa: E731
+            if _preparation_left(entry):  # a preparation may still be writing: Git's plain removal, never forced out
+                rc, _out, err = git("worktree", "remove", "--force", str(repo))
+            else:
+                rc, err = remove_worktree(repo, git=git)
             if rc:
                 return f"{entry.name}: Git worktree removal failed: {err.strip()}"
     elif left := _preparation_left(entry):
@@ -597,44 +594,33 @@ def prune_review_checkouts(data_root: Any, live_task_ids: Any, *, views_since: O
                     report["capture_failed"] += 1
                     holds.note("capture_failed", home.name)
                     return True
-            if receipt.get("status") in _RECEIPTED:
+            receipted = receipt.get("status") in _RECEIPTED
+            if receipted or over and local_git:
+                if not receipted and _last_use(area) >= cutoff:
+                    report["kept"] += 1
+                    holds.note("younger_than_retention", home.name)
+                    return True
                 with gate(data_root, task_id, timeout_sec=0) as held:  # the owner's keep holds a captured copy too
                     if held:
                         report["kept"] += 1
                         holds.note(held, home.name)
                         return True
+                    if local_git:  # its residual capture first: what its own receipt's patch rules left out, or all
+                        from ouroboros.workspace_residual import prepare_review_seat_release
+
+                        auto = prepare_review_seat_release(pathlib.Path(data_root), task_id, area, home, marker=marker,
+                                                           receipt=receipt if receipted else None)
+                        if not (receipted or auto.get("ok")):  # an unreceipted seat's capture is its only one
+                            report["kept"] += 1
+                            holds.note(str(auto.get("reason") or "capture_unproven"), home.name)
+                            return True
+                        receipt = auto.get("receipt") or receipt  # a receipted seat goes whatever its second capture saved
                     receipt = _release_area(area, receipt, marker.get("git"))
                     if not receipt.get("cleanup_error"):
                         from ouroboros.review_checking import _clear_kept_summary
 
                         receipt = _clear_kept_summary(data_root, receipt)
                         scratch(home, task_id)  # the seat's scratch goes with its copy (#2706, #2707)
-                if receipt.get("cleanup_error"):
-                    report["errors"].append(receipt["cleanup_error"])
-                    holds.note("removal_failed", home.name)
-                    return True
-                report["released"] += 1
-                return False
-            if over and local_git and receipt.get("status") not in _RECEIPTED:
-                if _last_use(area) >= cutoff:
-                    report["kept"] += 1
-                    holds.note("younger_than_retention", home.name)
-                    return True
-                with gate(data_root, task_id, timeout_sec=0) as held:
-                    if held:
-                        report["kept"] += 1
-                        holds.note(held, home.name)
-                        return True
-                    from ouroboros.workspace_residual_seat import prepare_review_seat_release
-
-                    auto = prepare_review_seat_release(pathlib.Path(data_root), task_id, area, home, marker=marker)
-                    if not auto.get("ok"):
-                        report["kept"] += 1
-                        holds.note(str(auto.get("reason") or "capture_unproven"), home.name)
-                        return True
-                    receipt = _release_area(area, auto["receipt"], marker.get("git"))
-                    if not receipt.get("cleanup_error"):
-                        scratch(home, task_id)
                 if receipt.get("cleanup_error"):
                     report["errors"].append(receipt["cleanup_error"])
                     holds.note("removal_failed", home.name)

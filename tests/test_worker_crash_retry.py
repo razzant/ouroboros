@@ -19,6 +19,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from tests._worker_recovery_helpers import _make_worker
+from tests._source_store_helpers import delete_source
 
 
 @pytest.fixture(autouse=True)
@@ -1410,8 +1411,7 @@ def test_a_refused_exact_continuation_load_parks_the_same_id_again(tmp_path, mon
     assert queue.resume_budget_paused_task("f4")["ok"] is True
     granted = budget_pause.budget_pause_row(tmp_path, "f4")
     if refusal == "source_removed":
-        from ouroboros import task_source_store as tss
-        tss.delete_source(tmp_path, "f4", granted["source_ref"]["path"])
+        delete_source(tmp_path, "f4", granted["source_ref"]["path"])
     else:  # a newer writer revoked the grant before the worker could load it
         budget_pause.set_budget_pause(
             tmp_path, "f4", {**granted, "state": budget_pause.STATE_PAUSED,

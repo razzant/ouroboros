@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 from ouroboros.delegate_shared import _fail, delegate_result
+from tests import _legacy_packs as legacy
 
 
 def _session_snapshot() -> dict:
@@ -270,7 +271,11 @@ def test_a_pending_body_that_cannot_be_located_now_defers_the_holder(monkeypatch
     )
     [ref] = [row["request_ref"] for row in custody._iter_rows(custody.event_log_path(tmp_path))
              if row["type"] == custody.START_REQUESTED]
-    evidence_packs.write_pack(tmp_path, "other", 1, [ref])
+    from tests._legacy_packs import as_an_earlier_body_wrote_it
+
+    as_an_earlier_body_wrote_it(tmp_path)  # only a pack can then hold the body
+    raw = evidence_packs.blob_bytes(tmp_path, {**ref, "encoding": "gzip"})
+    legacy.write_pack(tmp_path, "other", 1, [{**{key: ref[key] for key in ("sha256", "kind", "size")}, "data": raw}])
     evidence_packs.ensure_index(tmp_path)
     (tmp_path / "observability" / "blobs" / f"{ref['sha256']}.{ref['kind']}.gz").unlink()
     starts = []

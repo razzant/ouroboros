@@ -9,9 +9,7 @@ import logging
 import os
 import pathlib
 import re
-import shutil
 import sqlite3
-import tempfile
 import time
 from datetime import datetime
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -21,9 +19,6 @@ from ouroboros.task_results import validate_task_id
 
 CHECKPOINT_CATEGORY = tss.CHECKPOINT_CATEGORY
 log = logging.getLogger(__name__)
-_UNREADABLE_LOGGED: set = set()
-
-
 class ContainerEntryStat:
     """Minimal stat-compatible descriptor for a worked copy inside ``sources.sqlite``."""
 
@@ -61,20 +56,26 @@ def _artifact_path_parts(target: pathlib.Path) -> Optional[Tuple[pathlib.Path, s
 def logical_virtual_path(ctx: Any, binding: Any, path: Any) -> pathlib.Path:
     """``path`` (inside a file tool's settled base) at the address its root was given: a task's container and packs
     are found by the ``task_results/artifacts/<task>`` components that a directory link on the layout settles away.
-    Any other path, root or inherited base is returned as it is."""
+    An inherited (lineage) base maps to the lineage task folder it settles from, on this drive or the canonical one.
+    Any other path or root, or a base that maps to none, is returned as it is."""
     path = pathlib.Path(path)
-    if (binding.root not in ("artifact_store", "runtime_data") or binding.logical_base_path is not None
-            or _artifact_path_parts(path) is not None):
+    if binding.root not in ("artifact_store", "runtime_data") or _artifact_path_parts(path) is not None:
         return path
     try:
         rel = path.relative_to(binding.base_path)
     except ValueError:
         return path
     from ouroboros.artifacts import task_artifact_dir_path, task_id_for_artifacts
+    from ouroboros.tool_access import canonical_data_root, lineage_task_ids
 
     drive = pathlib.Path(ctx.drive_root)
-    base = drive if binding.root == "runtime_data" else task_artifact_dir_path(drive, task_id_for_artifacts(ctx))
-    return base.joinpath(*rel.parts)
+    if binding.logical_base_path is None:
+        base = drive if binding.root == "runtime_data" else task_artifact_dir_path(drive, task_id_for_artifacts(ctx))
+        return base.joinpath(*rel.parts)
+    lineage = (task_artifact_dir_path(root, task_id, create=False) for root in dict.fromkeys(
+        (drive, pathlib.Path(canonical_data_root(ctx)))) for task_id in lineage_task_ids(ctx))
+    base = next((folder for folder in lineage if folder.resolve(strict=False) == binding.base_path), None)
+    return path if base is None else base.joinpath(*rel.parts)
 
 
 def _physical_matches(matches: List[Any], logical_root: Optional[pathlib.Path], search_root: pathlib.Path) -> List[Any]:
@@ -102,7 +103,7 @@ def _translate_container_error(exc: BaseException, label: str) -> BaseException:
 
     if isinstance(exc, (EvidenceCorrupt, EvidenceUnavailable)):
         return exc
-    if isinstance(exc, (tss.ContainerLockBusy, tss.SourceContainerBusy)):
+    if isinstance(exc, tss.ContainerLockBusy):
         return EvidenceUnavailable(f"evidence_unavailable: container busy ({label}): {exc}", reason="busy")
     if isinstance(exc, (OSError, tss.SourceContainerUnreadable)):
         return EvidenceUnavailable(f"evidence_unavailable: container unreadable ({label}): {exc}", reason="unreadable")
@@ -158,86 +159,18 @@ def container_handle_info(root: Any, task_id: str, rel_path: str) -> Optional[Di
 
 
 def container_handle_bytes(root: Any, task_id: str, rel_path: str, *, max_bytes: Optional[int] = None) -> Optional[bytes]:
+    """Verified bytes of an active row the ledger does not retire, read in one open and one snapshot."""
     try:
-        info = tss.get_source_info(root, task_id, rel_path)
-        if info is None or row_retired(retired_keys(root, task_id), rel_path, info["sha256"]):
-            return None
-        return tss.get_source_bytes(root, task_id, rel_path, max_bytes=max_bytes)
+        retired = retired_keys(root, task_id)
+        with tss._ro_conn(root, task_id, None, rel_path, txn=True) as (conn, _db, norm_rel):
+            snap = None if conn is None else tss._read_snapshot_chunks(conn, norm_rel, include_retired=False)
+            if snap is None or row_retired(retired, rel_path, snap[1]):
+                return None
+            return tss._snapshot_bytes(snap, norm_rel, max_bytes=max_bytes)
     except tss.SourceSizeExceeded:
         raise
     except (OSError, sqlite3.Error, ValueError) as exc:
         raise _translate_container_error(exc, rel_path) from exc
-
-
-def container_member_bytes(root: Any, task_id: str, member: Dict[str, Any]) -> bytes:
-    """Read verified checkpoint bytes for a packed-candidate member from ``sources.sqlite``."""
-    from ouroboros.evidence_packs import EvidenceCorrupt
-
-    try:
-        raw = tss.get_source_bytes(root, task_id, member["path"], container_path=member["source"])
-    except (OSError, sqlite3.Error, ValueError) as exc:
-        raise _translate_container_error(exc, member["path"]) from exc
-    if raw is None:
-        raise EvidenceCorrupt(f"evidence_corrupt: container member missing: {member['path']}")
-    return raw
-
-
-def container_loose_checkpoints(
-    root: Any, task_id: str, worked_copy_fn: Callable[[str, str], Optional[str]], saved_states: bool, seen: set,
-) -> List[Dict[str, Any]]:
-    """Return packable/saved-state checkpoint descriptors from ``sources.sqlite`` excluding ``seen`` basenames."""
-    db_path = tss.container_path_for_task(root, task_id)
-    if not db_path.is_file():
-        return []
-    retired = retired_keys(root, task_id)
-    out: List[Dict[str, Any]] = []
-    for row in tss.list_sources(root, task_id, category=CHECKPOINT_CATEGORY, container_path=db_path):
-        parts = pathlib.PurePosixPath(row["path"]).parts
-        if len(parts) != 3 or row_retired(retired, row["path"], row["sha256"]):
-            continue
-        name = parts[2]
-        if name in seen or (worked_copy_fn(CHECKPOINT_CATEGORY, name) is not None) != saved_states:
-            continue
-        out.append({"sha256": row["sha256"], "kind": "checkpoint", "size": int(row["size"]), "path": row["path"],
-                    "source": db_path, "container": True})
-    return out
-
-
-def _log_unreadable_once(key: Any, exc: BaseException) -> None:
-    if str(key) not in _UNREADABLE_LOGGED:
-        _UNREADABLE_LOGGED.add(str(key))
-        log.warning("Source container %s is unreadable; the packer skips it until it reads: %s", key, exc)
-
-
-def container_has_packable_rows(root: Any, task_id: str) -> bool:
-    """True when ``sources.sqlite`` for ``task_id`` has active non-saved-state checkpoint rows or pending cleanup.
-
-    An unreadable container is not packable (logged once per container per process); the next readable pass
-    picks it up.
-    """
-    from ouroboros.saved_state_retirement import worked_copy
-
-    db_path = tss.container_path_for_task(root, task_id)
-    try:
-        if container_loose_checkpoints(root, task_id, worked_copy, False, set()):
-            return True
-        with tss._ro_conn(root, task_id, db_path) as (conn, _db, _rel):
-            if conn is None:
-                return False
-            return bool(conn.execute("SELECT 1 FROM meta WHERE key IN ('unlink_pending', 'vacuum_pending') AND value = '1'").fetchone())
-    except (OSError, sqlite3.Error, ValueError) as exc:
-        _log_unreadable_once(db_path, exc)
-        return False
-
-
-def has_packable_container(task_dir: Any) -> bool:
-    """True when ``task_dir/sources.sqlite`` holds active packable checkpoint rows; False when it is unreadable."""
-    try:
-        parsed = _artifact_path_parts(pathlib.Path(task_dir))
-        return tss.has_source_container(task_dir) if parsed is None else container_has_packable_rows(parsed[0], parsed[1])
-    except (OSError, sqlite3.Error, ValueError) as exc:
-        _log_unreadable_once(pathlib.Path(task_dir) / "source_handles" / tss.SOURCE_CONTAINER_NAME, exc)
-        return False
 
 
 def container_packed_handle_packs(root: Any, task_id: str) -> Dict[str, str]:
@@ -258,10 +191,13 @@ def store_checkpoint_if_absent(
     drive_root: Any, task_id: str, rel_path: str, data: Optional[bytes] = None,
     *, source_id: str, fence: Callable[[], Any], file_path: Optional[pathlib.Path] = None,
 ) -> None:
-    """Write checkpoint into ``sources.sqlite`` unless a copy of these bytes is already in place.
+    """Write checkpoint into ``sources.sqlite``.
 
-    A streamed file is hashed once here and read once more to chunk it; an existing container row is not read back.
-    A container that refuses the write (a full volume, an I/O error) raises ``OSError``, as a loose file write does.
+    A streamed file is hashed once here and read once more to chunk it; the write's own transaction reuses an
+    identical active container row without reading it back (one container open per write).
+    A container that refuses the write (a full volume, an I/O error, a read-only folder) raises ``OSError``, as a loose
+    file write does, unless these exact bytes are already held (loose, a container row or a legacy pack, verified
+    through ``evidence_packs.handle_bytes``): then the save is satisfied.
     """
     from ouroboros import evidence_packs as packs
     from ouroboros.source_retention import source_handle_digest
@@ -280,23 +216,6 @@ def store_checkpoint_if_absent(
         raise ValueError(f"checkpoint bytes sha256 {in_sha} does not match path digest {path_digest}")
 
     try:
-        try:
-            info = packs.handle_info(drive_root, task_id, rel_path)
-        except packs.EvidenceCorrupt:
-            tss.get_source_info(drive_root, task_id, rel_path)
-            info = None
-        if info is not None and info.get("sha256") == in_sha and int(info.get("size", -1)) == in_size:
-            if tss.get_source_info(drive_root, task_id, rel_path) is None:
-                if info.get("loose"):
-                    return
-                try:
-                    raw = packs.handle_bytes(drive_root, task_id, rel_path)
-                    if len(raw) == in_size and hashlib.sha256(raw).hexdigest() == in_sha:
-                        return
-                except Exception:
-                    pass
-            else:
-                return  # the container row already holds these bytes; reads verify every piece
         fence()
         if file_path is not None:
             tss.put_source_file(drive_root, task_id, rel_path, file_path, category=CHECKPOINT_CATEGORY,
@@ -306,6 +225,12 @@ def store_checkpoint_if_absent(
                            source_id=source_id)
     except sqlite3.Error as exc:
         raise OSError(errno.EIO, f"source container write failed: {exc}") from exc
+    except OSError:
+        with contextlib.suppress(Exception):
+            raw = packs.handle_bytes(drive_root, task_id, rel_path)
+            if len(raw) == in_size and hashlib.sha256(raw).hexdigest() == in_sha:
+                return
+        raise
 
 
 def virtual_entries_at(directory: pathlib.Path, *, include_packs: bool = True) -> List[Tuple[str, bool]]:
@@ -417,110 +342,21 @@ def read_virtual_handle_bytes(target: pathlib.Path, *, max_bytes: Optional[int] 
     return None
 
 
-def _fstat_key(st: Any) -> Tuple[int, int]:
-    return (int(st.st_size), int(getattr(st, "st_mtime_ns", 0)))
-
-
-def _wal_identity_or_none(directory: Any, name: str) -> Any:
-    try:
-        return directory.identity(name)
-    except FileNotFoundError:
-        return None
-
-
 def confined_container_handle(
     anchor: Any, root: pathlib.Path, task_id: str, rel_path: str, *, info_only: bool = False,
 ) -> Any:
     """Read/inspect ``rel_path`` in the ``sources.sqlite`` of ``root``, which must lie inside ``anchor``.
 
-    The container is read in place through the ordinary read-only path: nothing is copied or written. Only when
-    that path is refused because the container's directory gives no writable lock (a read-only directory on a
-    lock-less volume) is a verified snapshot of the container read instead.
+    The container is read in place through the ordinary read path, a read-only directory included: nothing is
+    copied.
     """
     try:
         pathlib.Path(root).resolve().relative_to(pathlib.Path(anchor).resolve())
     except ValueError as exc:
         raise PermissionError(f"root escapes anchor: {root}") from exc
-    try:
-        info = tss.get_source_info(root, task_id, rel_path)
-        if info is None or row_retired(retired_keys(root, task_id), rel_path, info["sha256"]):
-            return None
-        if info_only:
-            return {"size": int(info["size"]), "sha256": info["sha256"], "loose": False}
-        return tss.get_source_bytes(root, task_id, rel_path)
-    except PermissionError as exc:
-        db_dir = tss.container_path_for_task(root, task_id).parent
-        if exc.errno != errno.EACCES or os.access(db_dir, os.W_OK | os.X_OK):
-            raise _translate_container_error(exc, rel_path) from exc
-    except (OSError, sqlite3.Error, ValueError) as exc:
-        raise _translate_container_error(exc, rel_path) from exc
-    return _confined_snapshot_handle(anchor, root, task_id, rel_path, info_only=info_only)
-
-
-def _confined_snapshot_handle(anchor: Any, root: pathlib.Path, task_id: str, rel_path: str, *, info_only: bool = False) -> Any:
-    """Query a verified copy of a container whose directory cannot hold a lock, through ``confined_files``."""
-    from ouroboros.confined_files import confined_directory
-    from ouroboros.evidence_packs import EvidenceUnavailable
-
-    try:
-        rel_parts = pathlib.Path(root).relative_to(anchor).parts
-    except ValueError as exc:
-        raise PermissionError(f"root escapes anchor: {root}") from exc
-    dir_parts = (*rel_parts, "task_results", "artifacts", task_id, "source_handles")
-    journal_name, wal_name = f"{tss.SOURCE_CONTAINER_NAME}-journal", f"{tss.SOURCE_CONTAINER_NAME}-wal"
-    try:
-        with confined_directory(anchor, dir_parts) as directory:
-            for attempt in range(6):
-                if _wal_identity_or_none(directory, journal_name) is not None:
-                    if attempt == 5:
-                        raise EvidenceUnavailable(f"evidence_unavailable: container journal active: {rel_path}", reason="busy")
-                    time.sleep(0.01 * (attempt + 1))
-                    continue
-                handle, st_before = directory.open_for_read(tss.SOURCE_CONTAINER_NAME)
-                wal_handle, wal_before = None, None
-                try:
-                    with contextlib.suppress(FileNotFoundError):
-                        wal_handle, wal_before = directory.open_for_read(wal_name)
-                    with tempfile.TemporaryDirectory(prefix="ob_csrc_") as tmp_dir:
-                        snap_db = pathlib.Path(tmp_dir) / tss.SOURCE_CONTAINER_NAME
-                        with open(snap_db, "wb") as dst:
-                            shutil.copyfileobj(handle, dst, 1 << 20)
-                        if wal_handle is not None:
-                            with open(pathlib.Path(tmp_dir) / wal_name, "wb") as wdst:
-                                shutil.copyfileobj(wal_handle, wdst, 1 << 20)
-                        st_after = os.fstat(handle.fileno())
-                        wal_after = os.fstat(wal_handle.fileno()) if wal_handle is not None else None
-                        db_same = directory.identity(tss.SOURCE_CONTAINER_NAME) == directory.identity(held=handle)
-                        wal_live = _wal_identity_or_none(directory, wal_name)
-                        wal_same = (
-                            (wal_before is None and wal_live is None)
-                            or (wal_before is not None and wal_after is not None and wal_live == directory.identity(held=wal_handle)
-                                and _fstat_key(wal_before) == _fstat_key(wal_after))
-                        )
-                        journal_live = _wal_identity_or_none(directory, journal_name) is not None
-                        if journal_live or not db_same or _fstat_key(st_before) != _fstat_key(st_after) or not wal_same:
-                            if attempt == 5:
-                                raise EvidenceUnavailable(f"evidence_unavailable: container busy: {rel_path}", reason="busy")
-                            time.sleep(0.01 * (attempt + 1))
-                            continue
-                        try:
-                            retired = retired_keys(root, task_id)
-                            info = tss.get_source_info(None, task_id, rel_path, container_path=snap_db)
-                            if info is None or row_retired(retired, rel_path, info["sha256"]):
-                                return None
-                            if info_only:
-                                return {"size": int(info["size"]), "sha256": info["sha256"], "loose": False}
-                            return tss.get_source_bytes(None, task_id, rel_path, container_path=snap_db)
-                        except (OSError, sqlite3.Error, ValueError) as exc:
-                            raise _translate_container_error(exc, rel_path) from exc
-                finally:
-                    with contextlib.suppress(OSError):
-                        handle.close()
-                    if wal_handle is not None:
-                        with contextlib.suppress(OSError):
-                            wal_handle.close()
-    except FileNotFoundError:
-        return None
+    if info_only:
+        return container_handle_info(root, task_id, rel_path)
+    return container_handle_bytes(root, task_id, rel_path)
 
 
 def container_worked_copies(
@@ -555,40 +391,6 @@ def read_source_head(folder: pathlib.Path, rel_path: str, size: int) -> bytes:
             if len(buf) >= size:
                 break
     return bytes(buf[:size])
-
-
-def retry_pending_container_unlink(
-    root: Any, task_id: str, *, revision: str, sweep: Any, report: Dict[str, Any], unlink_phase: Any, task_packable: Any,
-) -> None:
-    """Retry unlinking an empty container or incrementally vacuuming freed pages under custody/store barriers."""
-    from ouroboros.evidence_packer import plan_reader_proof, task_stamps
-    from ouroboros.task_custody import task_custody_lock
-
-    db_path = tss.container_path_for_task(root, task_id)
-    if not db_path.is_file() or not container_has_packable_rows(root, task_id):
-        return
-    plan_proof = plan_reader_proof(sweep.portion.get(task_id))
-    with task_custody_lock(root, task_id) as acquired:
-        if not acquired:
-            report["deferred"] = 1
-            return
-        with unlink_phase(root) as (allowed, txn):
-            packable = txn is not None and task_packable(txn, task_id, **({} if plan_proof is None else {"plan_proof": plan_proof}))
-            if not (allowed and packable and task_stamps(root, task_id, txn=txn, plan_proof=plan_proof) == revision):
-                report["deferred"] = 1
-                return
-            try:
-                res = tss.retry_unlink_empty_container(db_path, lock_timeout_sec=1.0)
-                if res is None:
-                    res = tss.vacuum_pending_container(db_path, lock_timeout_sec=1.0)
-            except (PermissionError, tss.ContainerLockBusy):
-                res = False
-        if res is True:
-            report["unlinked"] = int(report.get("unlinked") or 0) + 1
-        elif res is False:
-            report["busy"] = int(report.get("busy") or 0) + 1
-        else:
-            report["deferred"] = 1
 
 
 def _holds_artifacts(drive: pathlib.Path) -> bool:
@@ -675,13 +477,24 @@ def _scan_virtual_bytes(virtual_path: pathlib.Path, raw: bytes, pattern: "re.Pat
     return False
 
 
+def _busy_at_deadline(exc: BaseException, deadline: Optional[float]) -> bool:
+    """A container held by a writer when the search's own deadline is about to pass: the search ends there."""
+    from ouroboros import store
+
+    busy = isinstance(exc, tss.ContainerLockBusy) or (isinstance(exc, sqlite3.OperationalError) and store.busy(exc))
+    return busy and deadline is not None and time.monotonic() + 0.005 >= deadline
+
+
 def search_container_sources(
     search_root: pathlib.Path, query: str, *, regex: bool, include: str = "", max_results: int = 200,
     path_allowed: Any = None, deadline: Optional[float] = None, dropped: Optional[Dict[str, int]] = None,
     skip_existing: bool = False, seen_handles: Optional[set] = None,
 ) -> Tuple[List[Any], bool, bool, bool, int]:
-    """Streamingly search admitted ``sources.sqlite`` containers without disk extraction."""
-    from ouroboros import store
+    """Streamingly search admitted ``sources.sqlite`` containers without disk extraction: one read connection per
+    container, one short transaction per row. The scan holds the container's in-process lock throughout (and its file
+    lock on a volume without SQLite locks or for a container still in WAL mode, ``tss._ro_conn``): a writer in this
+    process, or any writer there, waits for the scan of that container; a writer in another process otherwise waits at
+    most one row's read."""
     from ouroboros.code_search_rg import MAX_FILE_SIZE_BYTES, MAX_SEARCH_FILES_SCANNED, RgMatch, matches_include
 
     try:
@@ -702,76 +515,72 @@ def search_container_sources(
         try:
             retired = retired_keys(task_dir.parents[2], task_dir.name)
             rem = max(0.0, deadline - time.monotonic()) if deadline is not None else 30.0
-            rows = tss.list_sources(None, task_dir.name, include_retired=False, container_path=db_path, lock_timeout_sec=rem)
+            with tss._ro_conn(None, task_dir.name, db_path, timeout_sec=rem) as (conn, _db, _rel):
+                rows = [] if conn is None else tss._list_rows(conn, db_path)
+                for row in rows:
+                    if row_retired(retired, row["path"], row["sha256"]):
+                        continue
+                    if deadline is not None and time.monotonic() > deadline:
+                        deadline_hit = True
+                        break
+                    if files_searched >= MAX_SEARCH_FILES_SCANNED:
+                        file_capped = True
+                        break
+                    if len(matches) >= max_results:
+                        truncated = True
+                        break
+                    rel = row["path"]
+                    virtual_path = task_dir / rel
+                    if root.name != tss.SOURCE_CONTAINER_NAME and not (virtual_path == root or virtual_path.is_relative_to(root)):
+                        continue
+                    if (skip_existing and virtual_path.exists()) or (
+                        not matches_include(virtual_path.name, include)
+                        or not _call_path_allowed(path_allowed, virtual_path, int(row.get("size") or 0))
+                    ):
+                        if seen_handles is not None:  # an intentional skip: the pack copy is skipped too
+                            seen_handles.add(str(virtual_path))
+                        continue
+                    if int(row.get("size") or 0) > MAX_FILE_SIZE_BYTES:
+                        if seen_handles is not None:
+                            seen_handles.add(str(virtual_path))
+                        if dropped is not None:
+                            dropped["oversized"] = int(dropped.get("oversized") or 0) + 1
+                        continue
+                    try:
+                        conn.execute("BEGIN")
+                        snap = tss._read_snapshot_chunks(conn, rel, include_retired=False)
+                        raw = None if snap is None else tss._snapshot_bytes(snap, rel, max_bytes=MAX_FILE_SIZE_BYTES)
+                    except tss.SourceSizeExceeded:
+                        if seen_handles is not None:
+                            seen_handles.add(str(virtual_path))
+                        if dropped is not None:
+                            dropped["oversized"] = int(dropped.get("oversized") or 0) + 1
+                        continue
+                    except (OSError, sqlite3.Error, ValueError) as exc:
+                        if _busy_at_deadline(exc, deadline):
+                            deadline_hit = True
+                            break
+                        if dropped is not None:
+                            dropped["read_error"] = int(dropped.get("read_error") or 0) + 1
+                        continue
+                    finally:
+                        with contextlib.suppress(sqlite3.Error):
+                            conn.execute("ROLLBACK")
+                    if raw is None:
+                        continue
+                    if seen_handles is not None:  # read: the pack copy of this path is not searched again
+                        seen_handles.add(str(virtual_path))
+                    files_searched += 1
+                    if _scan_virtual_bytes(virtual_path, raw, pattern, max_results, matches):
+                        truncated = True
+                        break
         except (OSError, sqlite3.Error, ValueError) as exc:
-            if (
-                (isinstance(exc, (tss.ContainerLockBusy, tss.SourceContainerBusy))
-                 or (isinstance(exc, sqlite3.OperationalError) and store.busy(exc)))
-                and deadline is not None and time.monotonic() + 0.005 >= deadline
-            ):
+            if _busy_at_deadline(exc, deadline):
                 deadline_hit = True
                 break
             if dropped is not None:
                 dropped["read_error"] = int(dropped.get("read_error") or 0) + 1
             continue
-        for row in rows:
-            if row_retired(retired, row["path"], row["sha256"]):
-                continue
-            if deadline is not None and time.monotonic() > deadline:
-                deadline_hit = True
-                break
-            if files_searched >= MAX_SEARCH_FILES_SCANNED:
-                file_capped = True
-                break
-            if len(matches) >= max_results:
-                truncated = True
-                break
-            rel = row["path"]
-            virtual_path = task_dir / rel
-            if root.name != tss.SOURCE_CONTAINER_NAME and not (virtual_path == root or virtual_path.is_relative_to(root)):
-                continue
-            if (skip_existing and virtual_path.exists()) or (
-                not matches_include(virtual_path.name, include)
-                or not _call_path_allowed(path_allowed, virtual_path, int(row.get("size") or 0))
-            ):
-                if seen_handles is not None:  # an intentional skip: the pack copy is skipped too
-                    seen_handles.add(str(virtual_path))
-                continue
-            if int(row.get("size") or 0) > MAX_FILE_SIZE_BYTES:
-                if seen_handles is not None:
-                    seen_handles.add(str(virtual_path))
-                if dropped is not None:
-                    dropped["oversized"] = int(dropped.get("oversized") or 0) + 1
-                continue
-            try:
-                rem = max(0.0, deadline - time.monotonic()) if deadline is not None else 30.0
-                raw = tss.get_source_bytes(None, task_dir.name, rel, container_path=db_path, max_bytes=MAX_FILE_SIZE_BYTES,
-                                           lock_timeout_sec=rem)
-            except tss.SourceSizeExceeded:
-                if seen_handles is not None:
-                    seen_handles.add(str(virtual_path))
-                if dropped is not None:
-                    dropped["oversized"] = int(dropped.get("oversized") or 0) + 1
-                continue
-            except (OSError, sqlite3.Error, ValueError) as exc:
-                if (
-                    (isinstance(exc, (tss.ContainerLockBusy, tss.SourceContainerBusy))
-                     or (isinstance(exc, sqlite3.OperationalError) and store.busy(exc)))
-                    and deadline is not None and time.monotonic() + 0.005 >= deadline
-                ):
-                    deadline_hit = True
-                    break
-                if dropped is not None:
-                    dropped["read_error"] = int(dropped.get("read_error") or 0) + 1
-                continue
-            if raw is None:
-                continue
-            if seen_handles is not None:  # read: the pack copy of this path is not searched again
-                seen_handles.add(str(virtual_path))
-            files_searched += 1
-            if _scan_virtual_bytes(virtual_path, raw, pattern, max_results, matches):
-                truncated = True
-                break
         if truncated or file_capped or deadline_hit:
             break
     return matches, truncated, file_capped, deadline_hit, files_searched

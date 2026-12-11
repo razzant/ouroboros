@@ -122,7 +122,7 @@ all = [
 dev = ["jinja2>=3.1", "ruff>=0.12", "sentry-sdk==2.71.0"]
 
 [tool.uv]
-required-version = "==0.12.1"
+required-version = "==0.13.13"
 # Keep the non-Windows lock aligned with Android and Docker without pinning pip extras.
 constraint-dependencies = ["playwright==1.62.0; sys_platform != 'win32'"]
 

@@ -198,10 +198,16 @@ def test_consumed_grant_without_new_working_source_is_never_reexecuted(tmp_path,
     if source == "absent":
         wc.discard(tmp_path, "dead")
     else:
-        # The rolling file still names the part. Only the two gzip magic bytes survived.
+        # The rolling file still names the part. Only its first two bytes survived in the task's call container.
+        from ouroboros import task_source_store as tss
+        from ouroboros.observability import _store_bodies, call_body_name
+        from tests._source_store_helpers import delete_source
+
         digest = token_digests(wc.checkpoint_path(tmp_path, "dead", 1).read_bytes())[0]
-        with (tmp_path / "observability" / "blobs" / f"{digest}.json.gz").open("r+b") as part:
-            part.truncate(2)
+        name, container = call_body_name(digest, "json"), tss.call_container_path(tmp_path, "dead")
+        part = tss.get_source_bytes(tmp_path, "dead", name, container_path=container)
+        assert part and delete_source(tmp_path, "dead", name, container_path=container)
+        _store_bodies(tmp_path, "dead", {name: part[:2]})
     # A delayed reaper must close the clock at the observed death: 112 - 100 - 3 = 9 seconds.
     job["meta"].update(started_at=100.0, budget_paused_sec=3.0, model_wait_quota_clock={}, sleep_parked_at=None)
     job["observed_dead_at"] = 112.0

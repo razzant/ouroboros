@@ -4,17 +4,15 @@ from copy import deepcopy
 from hashlib import sha256
 import json
 from pathlib import Path
-import sys
 
 import httpx
 import pytest
 
-from ouroboros import artifact_storage, delegate_custody as custody
+from ouroboros import delegate_custody as custody
 from ouroboros.delegate_directory import capture_directory_result, integrate_directory_result
 from ouroboros.tools import delegate
 from ouroboros.tools.registry import ToolContext
 from tests._delegated_transport_shared import _HealthStub, _owned_gateway_uses_each_test_transport  # noqa: F401
-from tests.test_artifact_clone import opened  # noqa: F401 -- fixture
 from tests.test_execution_domain import posix_host
 
 
@@ -364,7 +362,7 @@ def test_capture_reopen_and_disposition_use_complete_engine_bytes(tmp_path, monk
     if strategy == "direct":
         (target / "out.bin").write_bytes(engine.body)
     captured = capture_directory_result(ctx.drive_root, held, engine)
-    assert Path(captured["file_outputs"][1]["path"]).read_bytes() == engine.body
+    assert _kept(captured["file_outputs"][1]["path"]) == engine.body
     assert capture_directory_result(ctx.drive_root, held, engine) == captured
     response = json.loads(integrate_directory_result(ctx, held, "apply", "accepted", engine))
     assert response["status"] == "applied"
@@ -671,6 +669,26 @@ class ContentEngine(DirectoryEngine):
         return {"applied": True, "refused": False, "appliedPaths": chosen, "treeMutated": True}
 
 
+def _kept(path):
+    """A capture file's bytes as ``read_file`` reads them: a loose file at its address first (an older capture's),
+    else its row in the task's container."""
+    from ouroboros.task_source_views import read_virtual_handle_bytes
+
+    path = Path(path)
+    return path.read_bytes() if path.exists() else read_virtual_handle_bytes(path)
+
+
+def _pieces(drive, task_id):
+    """How many pieces the task's container stores, and their stored bytes."""
+    import sqlite3
+    from contextlib import closing
+    from ouroboros.task_source_store import container_path_for_task
+
+    uri = container_path_for_task(drive, task_id).as_uri() + "?mode=ro"
+    with closing(sqlite3.connect(uri, uri=True)) as db:
+        return db.execute("SELECT count(*), coalesce(sum(length(payload)), 0) FROM piece").fetchone()
+
+
 def _retained(drive, held):
     cap = custody.delegated_capture_dir(drive, held.task_id, held.run_id)
     return cap, {path.name: (path.stat().st_ino, path.stat().st_mode, path.stat().st_mtime_ns, path.read_bytes())
@@ -679,6 +697,7 @@ def _retained(drive, held):
 
 @pytest.mark.parametrize("strategy", ["direct", "copy"])
 def test_one_capture_fetches_and_keeps_each_content_identity_once(tmp_path, monkeypatch, strategy):
+    from ouroboros import task_source_store as tss
     from ouroboros.artifacts import ArtifactIdentityError
 
     ctx, target = context(tmp_path, monkeypatch)
@@ -691,15 +710,15 @@ def test_one_capture_fetches_and_keeps_each_content_identity_once(tmp_path, monk
     assert [(row["source_path"], row["side"]) for row in outputs] == [(path, side) for path, side, _ in sides]
     for row, (_, _, state) in zip(outputs, sides):
         assert ("sha256:" + row["sha256"], row["size"]) == (state["sha256"], state["sizeBytes"]) and row["immutable"]
-        assert sha256((cap / row["name"]).read_bytes()).hexdigest() == row["sha256"]
+        assert sha256(_kept(cap / row["name"])).hexdigest() == row["sha256"]
     objects = {state["artifactPath"] for _, _, state in sides}
     assert sorted(engine.requests) == sorted(["final/files/manifest.json", *objects])
     kept = {row["name"] for row in outputs}
     assert len(kept) == len(objects) == (3 if strategy == "copy" else 2)
-    assert {path.name for path in cap.iterdir()} == {"engine-files-manifest.json", "workspace_patch.json", *kept}
+    assert {path.name for path in cap.iterdir()} == {"engine-files-manifest.json", "workspace_patch.json"}
+    assert {row["path"] for row in tss.list_sources(ctx.drive_root, ctx.task_id, category="delegated_capture")} == {
+        f"delegated_runs/{cap.name}/{name}" for name in kept}  # each kept file one row of the task's container
     assert (cap / "engine-files-manifest.json").read_bytes() == engine.raw  # every entry and mode, exactly
-    for name in kept:  # one plain file each: no link to another path, no mode from any row
-        assert (cap / name).stat().st_nlink == 1 and not (cap / name).stat().st_mode & 0o111
     engine.requests.clear()
     assert capture_directory_result(ctx.drive_root, held, engine) == captured and not engine.requests
     (cap / outputs[0]["name"]).write_bytes(b"changed after capture\n")
@@ -708,14 +727,13 @@ def test_one_capture_fetches_and_keeps_each_content_identity_once(tmp_path, monk
 
 
 def test_partial_apply_and_consumer_copies_leave_shared_content_unchanged(tmp_path, monkeypatch):
-    from ouroboros.artifacts import copy_artifact_file
-
     ctx, target = context(tmp_path, monkeypatch)
     engine, held = ContentEngine(target, "copy", FILES), entry(ctx, target, "copy")
     shared = capture_directory_result(ctx.drive_root, held, engine)["file_outputs"][1]
     cap, before = _retained(ctx.drive_root, held)
     copy = tmp_path / "user" / "twin.sh"
-    copy_artifact_file(cap / shared["name"], copy, expected=shared)
+    copy.parent.mkdir()
+    copy.write_bytes(_kept(cap / shared["name"]))  # a consumer's copy of the bytes it read
     copy.write_bytes(b"the owner's own edit\n")
     partial = json.loads(integrate_directory_result(ctx, held, "apply", "twin only", engine, paths=["b/twin.sh"]))
     assert partial["status"] == "partially_applied" and not held.patch_disposed
@@ -725,7 +743,130 @@ def test_partial_apply_and_consumer_copies_leave_shared_content_unchanged(tmp_pa
     assert rest["status"] == "applied" and held.patch_disposed == "applied"
     assert not (target / "a/unchanged.txt").exists()  # an unchanged entry is never delivered
     assert (target / "c/edited.bin").read_bytes() == NEW[0] and not (target / "d/removed.bin").exists()
-    assert _retained(ctx.drive_root, held)[1] == before
+    assert _retained(ctx.drive_root, held)[1] == before and _kept(cap / shared["name"]) == TWIN[0]
+
+
+def test_a_second_run_over_an_unchanged_folder_keeps_its_files_once_and_reads_them_after_the_folder_is_gone(
+    tmp_path, monkeypatch,
+):
+    """Two runs of one task over the same files keep each content once, in the task's container: the second run
+    downloads nothing but its listing and stores no new piece. Once the folder is gone, each run's before and after
+    files still read byte-exact (``read_file`` on the artifact store); only the listing and the capture's record are
+    loose files."""
+    import shutil
+    from ouroboros.tools.core import _read_file
+
+    ctx, target = context(tmp_path, monkeypatch)
+    sides = {"kept.txt": (b"an unchanged line\n" * 4096,) * 2, "edited.txt": (b"before the run\n", b"after it\n" * 64)}
+    engine = ContentEngine(target, "copy", [(path, (before, 0o644), (after, 0o644))
+                                            for path, (before, after) in sides.items()])
+    captured, asked, stored = {}, {}, {}
+    for run_id in ("run-a", "run-b"):
+        held = entry(ctx, target, "copy")
+        held.run_id = run_id
+        engine.requests.clear()
+        captured[run_id] = capture_directory_result(ctx.drive_root, held, engine)
+        asked[run_id], stored[run_id] = list(engine.requests), _pieces(ctx.drive_root, ctx.task_id)
+    assert len(asked["run-a"]) == 4 and asked["run-b"] == ["final/files/manifest.json"]
+    assert stored["run-b"] == stored["run-a"] and stored["run-a"][1] < sum(map(len, sides["kept.txt"]))
+    shutil.rmtree(target)
+    for run_id, manifest in captured.items():
+        cap = custody.delegated_capture_dir(ctx.drive_root, ctx.task_id, run_id)
+        assert manifest["complete"] is True
+        assert {path.name for path in cap.iterdir()} == {"engine-files-manifest.json", "workspace_patch.json"}
+        for row in manifest["file_outputs"][1:]:
+            body = sides[row["source_path"]][row["side"] == "after"]
+            assert _kept(row["path"]) == body
+            read = _read_file(ctx, f"delegated_runs/{run_id}/{row['name']}", root="artifact_store")
+            assert body.decode().splitlines()[0] in read, read
+
+
+@pytest.mark.parametrize("fault", ["damaged", "busy"])
+def test_a_container_that_cannot_answer_a_reuse_lookup_still_captures_the_run(tmp_path, monkeypatch, fault):
+    """Reusing a row that already holds a file's bytes only saves a download: when the task's container cannot
+    answer it (SQLite's corruption verdict on a damaged secondary index, or a busy container), the capture goes on to
+    the verified write and completes, and opens again unchanged. The damaged container's file is left as it was."""
+    import sqlite3
+
+    from ouroboros import artifacts, task_source_store as tss
+
+    ctx, target = context(tmp_path, monkeypatch)
+    drive, tid = Path(ctx.drive_root), ctx.task_id
+    engine = DirectoryEngine(target)
+    ref = artifacts.store_actor_source_bytes(drive, tid, category="context_checkpoints", source_id="previous",
+                                             data=engine.body, extension="bin")  # a row already holding those bytes
+    db = tss.container_path_for_task(drive, tid)
+    if fault == "damaged":
+        conn = sqlite3.connect(db)
+        page = conn.execute("SELECT rootpage FROM sqlite_master WHERE name='idx_span_piece'").fetchone()[0]
+        page_size = conn.execute("PRAGMA page_size").fetchone()[0]
+        conn.close()
+        with db.open("r+b") as handle:
+            handle.seek((page - 1) * page_size)
+            handle.write(b"\xa5" * page_size)
+        assert artifacts.read_actor_source_bytes(drive, tid, ref) == engine.body
+    else:
+        def busy(*_args, **_kwargs):
+            raise sqlite3.OperationalError("database is locked")
+
+        monkeypatch.setattr(tss, "reuse_source_by_sha", busy)
+    before = db.read_bytes()
+    held = entry(ctx, target, "copy")
+    capture = capture_directory_result(drive, held, engine)
+    assert capture["status"] == "ready" and held.patch_captured, capture
+    assert capture_directory_result(drive, held, engine) == capture
+    if fault == "damaged":
+        assert db.read_bytes() == before
+
+
+def test_reentry_verifies_a_container_capture_and_the_loose_capture_an_older_version_left(tmp_path, monkeypatch):
+    """A capture opened again verifies each kept file where it is: its container row, or a loose file at its address
+    (an older version kept every file loose and made no container), which is read first and must hold its bytes."""
+    from ouroboros.artifacts import ArtifactIdentityError
+    from ouroboros.task_source_store import container_path_for_task
+
+    ctx, target = context(tmp_path, monkeypatch)
+    engine, held = ContentEngine(target, "copy", FILES), entry(ctx, target, "copy")
+    captured = capture_directory_result(ctx.drive_root, held, engine)
+    engine.requests.clear()
+    assert capture_directory_result(ctx.drive_root, held, engine) == captured and not engine.requests
+    cap = custody.delegated_capture_dir(ctx.drive_root, held.task_id, held.run_id)
+    loose = {row["name"]: _kept(row["path"]) for row in captured["file_outputs"][1:]}
+    for name, raw in loose.items():
+        (cap / name).write_bytes(raw)
+    container_path_for_task(ctx.drive_root, ctx.task_id).unlink()
+    assert capture_directory_result(ctx.drive_root, held, engine) == captured and not engine.requests
+    (cap / next(iter(loose))).write_bytes(b"changed after capture\n")
+    with pytest.raises(ArtifactIdentityError):
+        capture_directory_result(ctx.drive_root, held, engine)
+
+
+def test_a_container_failure_during_a_capture_takes_the_retry_path_and_a_later_capture_keeps_its_files(
+    tmp_path, monkeypatch,
+):
+    """A failure of the task's container while a file is kept is the capture's I/O error, as a failed download is:
+    nothing is recorded captured, no temporary stays, and the next capture keeps every file."""
+    import errno
+    import sqlite3
+    from ouroboros import task_source_store as tss
+
+    ctx, target = context(tmp_path, monkeypatch)
+    engine, held = ContentEngine(target, "copy", FILES), entry(ctx, target, "copy")
+    real = tss.put_source_file
+
+    def failing(*_args, **_kwargs):
+        raise sqlite3.OperationalError("disk I/O error")
+
+    monkeypatch.setattr(tss, "put_source_file", failing)
+    with pytest.raises(OSError) as failed:
+        capture_directory_result(ctx.drive_root, held, engine)
+    cap = custody.delegated_capture_dir(ctx.drive_root, held.task_id, held.run_id)
+    assert failed.value.errno == errno.EIO and not held.patch_captured
+    assert not (cap / "workspace_patch.json").exists() and not [path for path in cap.iterdir() if path.name[0] == "."]
+    monkeypatch.setattr(tss, "put_source_file", real)
+    captured = capture_directory_result(ctx.drive_root, held, engine)
+    assert captured["status"] == "ready" and held.patch_captured
+    assert all(_kept(row["path"]) is not None for row in captured["file_outputs"])
 
 
 OLD3, NEW3 = (b"original\n", 0o644), (b"edited by the run\n", 0o644)
@@ -1237,105 +1378,57 @@ def test_investigation_keeps_the_public_file_and_receipts_the_private_one(tmp_pa
     assert directory.directory_capture_block(ctx.drive_root, held, manifest)["retained_bytes"] == 0
 
 
-def _clones(monkeypatch, *, refuse=lambda source: False):
-    """``artifact_storage.clone_file`` as a real clone where this volume makes one and a byte copy where it cannot,
-    the rest of ``clone_bytes`` itself, and the Linux capture's helper (``_FirstClones._ask``) answering through it in
-    this process; returns the sources it was asked to clone (a folder's file into a folder of its own in custody
-    staging, then that verified clone into the capture folder). ``refuse`` declines a clone."""
-    import errno
-    import shutil
-    from ouroboros import artifact_storage
+def _local_reads(monkeypatch):
+    """The folder files a capture reads in place of the engine's copy (``_local_source``'s verified stream)."""
+    from ouroboros import delegate_directory as directory
 
-    asked, real = [], artifact_storage.clone_file
+    read, real = [], directory.stream_artifact_file
 
-    def clone(source, destination, **kwargs):
-        asked.append(Path(source))
-        return not refuse(Path(source)) and (real(source, destination, **kwargs)
-                                             or bool(shutil.copyfile(source, destination)))
+    def counted(path, sink=None, **kwargs):
+        read.append(Path(path))
+        return real(path, sink, **kwargs)
 
-    monkeypatch.setattr(artifact_storage, "clone_file", clone)
-    monkeypatch.setattr(artifact_storage._FirstClones, "_ask", lambda self, source, destination: (
-        0 if artifact_storage.clone_file(source, destination) else errno.EINVAL))
-    return asked
+    monkeypatch.setattr(directory, "stream_artifact_file", counted)
+    return read
 
 
 def _left(ctx, held):
-    """What a capture left beside the files it kept and in custody staging: any temporary of either."""
-    from ouroboros.payload_release_state import staging_dir
-
-    staging = staging_dir(ctx.drive_root)
+    """What a capture left beside the files it kept: any temporary."""
     folder = custody.delegated_capture_dir(ctx.drive_root, held.task_id, held.run_id)
-    return ([path.name for path in folder.iterdir() if path.name.startswith(".")]
-            + (sorted(path.name for path in staging.iterdir()) if staging.is_dir() else []))
+    return [path.name for path in folder.iterdir() if path.name.startswith(".")]
 
 
-# A capture clones a folder's file only where ``artifact_storage.clone_supported`` says this platform can; elsewhere
-# (Windows) it streams every file and stats, opens or stages nothing of the folder for a clone (proved on every host).
-clone_host = pytest.mark.skipif(not artifact_storage.clone_supported(), reason="this platform streams every file")
-
-
-@clone_host
-@pytest.mark.parametrize("umask", [0o077, 0o022], ids=["umask077", "umask022"])
 @pytest.mark.parametrize("strategy", ["copy", "direct"])
-def test_an_unchanged_source_file_is_kept_as_its_verified_clone_with_a_fresh_writes_mode(
-    tmp_path, monkeypatch, strategy, umask,
+def test_an_unchanged_source_file_is_read_in_its_folder_and_the_engine_streams_only_its_listing(
+    tmp_path, monkeypatch, strategy,
 ):
-    """#4777: a file the run left as it was is kept as a clone of the folder's own file, its bytes verified against
-    the manifest's identity, so the engine streams only its manifest. Until verified the clone is this user's alone
-    (0600, in a 0700 folder of its own in custody staging); the kept copy has a fresh write's mode (its capture
-    folder made earlier under another umask), never its source's."""
-    import os
-    import stat
-    from ouroboros import artifact_storage, delegate_directory as directory
-    from ouroboros.payload_release_state import staging_dir
-
+    """A file the run left as it was is read from the folder itself, its bytes verified against the manifest's
+    identity, and kept in the task's container: the engine streams only its listing, so a first capture needs no
+    engine for it, on every platform."""
     ctx, target = context(tmp_path, monkeypatch)
     body, source = b"an unchanged input\n" * 8192, target / "out.bin"
     source.write_bytes(body)
-    source.chmod(0o640)
-    asked, engine = _clones(monkeypatch), DirectoryEngine(target, strategy, body=body)
-    read, scanned = directory.stream_artifact_file, []
-
-    def scan(path, sink=None, **kwargs):  # the clone's one read, in its own folder in custody staging
-        scanned.append((stat.S_IMODE(os.stat(path).st_mode), stat.S_IMODE(os.stat(Path(path).parent).st_mode)))
-        return read(path, sink, **kwargs)
-
-    monkeypatch.setattr(directory, "stream_artifact_file", scan)
+    read, engine = _local_reads(monkeypatch), DirectoryEngine(target, strategy, body=body)
     held = entry(ctx, target, strategy)
-    custody.delegated_capture_dir(ctx.drive_root, held.task_id, held.run_id).mkdir(parents=True)
-    previous = os.umask(umask)
-    try:
-        manifest = capture_directory_result(ctx.drive_root, held, engine)
-    finally:
-        os.umask(previous)
+    manifest = capture_directory_result(ctx.drive_root, held, engine)
     raw, kept = manifest["file_outputs"]
     assert manifest["complete"] is True and engine.streamed == ["final/files/manifest.json"]
-    assert asked == [source, asked[-1]] and asked[-1].parent.parent == staging_dir(ctx.drive_root)
+    assert read == [source.resolve()] and not Path(kept["path"]).exists()
     assert (kept["sha256"], kept["size"], kept["immutable"]) == (sha256(body).hexdigest(), len(body), True)
-    assert Path(kept["path"]).read_bytes() == body and os.stat(kept["path"]).st_ino != os.stat(source).st_ino
-    modes = {stat.S_IMODE(os.stat(record["path"]).st_mode) for record in (raw, kept)}
-    assert os.name == "nt" or (modes == {0o666 & ~umask} and scanned == [(0o600, 0o700)]), (modes, scanned)
-    assert _left(ctx, held) == []
-    if sys.platform == "darwin":  # the supported macOS data volume is APFS: a real clone, sharing its blocks
-        assert artifact_storage._may_share(Path(kept["path"])) is True
+    assert _kept(kept["path"]) == body and Path(raw["path"]).read_bytes() == engine.raw and _left(ctx, held) == []
 
 
-@clone_host
-@pytest.mark.parametrize("case", ["other_size", "stale_same_size", "replaced", "replaced_by_loop", "clone_refused",
-                                  "cross_volume", "escaped", "looped", "sqlite"])
+@pytest.mark.parametrize("case", ["other_size", "stale_same_size", "replaced", "replaced_by_loop", "escaped", "looped"])
 def test_a_source_file_the_capture_cannot_prove_is_read_from_the_engine(tmp_path, monkeypatch, case):
-    """A clone stands only for the manifest's exact bytes on this volume: a file of another size or another content
-    of the same size (the folder changed since), an entry replaced once checked (another file now, whatever its
-    bytes, or a link to itself that only its resolution meets), a refused clone (or, with custody staging on another
-    volume, a refused clone into the capture folder), a link out of the folder, a link in the file's place (one to
-    itself included: its entry refuses it before any resolution) or a SQLite file (cloned by name, never opened: its
-    clone's header tells, and the clone goes) each read the engine's copy, and nothing of the attempt stays in
-    staging or beside the result."""
+    """A folder's file stands only for the manifest's exact bytes: a file of another size or another content of the
+    same size (the folder changed since), an entry replaced once checked (another file now, whatever its bytes, or a
+    link to itself that only its resolution meets), a link out of the folder or a link in the file's place (one to
+    itself included: its entry refuses it before any resolution) each read the engine's copy, and nothing of the
+    attempt stays beside the result."""
     import os
-    from ouroboros.payload_release_state import staging_dir
 
     ctx, target = context(tmp_path, monkeypatch)
-    body = (b"SQLite format 3\x00" if case == "sqlite" else b"") + b"the run's bytes\n" * 4096
+    body = b"the run's bytes\n" * 4096
     engine, held = DirectoryEngine(target, "copy", body=body), entry(ctx, target, "copy")
     source = target / ("sub/out.bin" if case == "escaped" else "out.bin")
     if case == "escaped":
@@ -1371,23 +1464,17 @@ def test_a_source_file_the_capture_cannot_prove_is_read_from_the_engine(tmp_path
             return info
 
         monkeypatch.setattr(os, "lstat", replacing)
-    staging = staging_dir(ctx.drive_root)
-    asked = _clones(monkeypatch, refuse=lambda path: case == "clone_refused"
-                    or (case == "cross_volume" and path.parent.parent == staging))  # clonefile's EXDEV
+    read = _local_reads(monkeypatch)
     manifest = capture_directory_result(ctx.drive_root, held, engine)
-    assert manifest["complete"] is True and Path(manifest["file_outputs"][1]["path"]).read_bytes() == body
+    assert manifest["complete"] is True and _kept(manifest["file_outputs"][1]["path"]) == body
     assert engine.streamed == ["final/files/manifest.json", "final/files/output.bin"]
-    folder_files = [path for path in asked if path.parent.parent != staging]
-    assert folder_files == ([] if case in ("other_size", "replaced", "replaced_by_loop", "escaped", "looped")
-                            else [source])
-    assert len(asked) - len(folder_files) == (case == "cross_volume")
+    assert read == ([source.resolve()] if case == "stale_same_size" else [])  # read, disproved by its identity
     assert _left(ctx, held) == [] and len(checked) == (case in ("replaced", "replaced_by_loop"))
 
 
-@clone_host
-def test_a_file_reached_through_a_link_inside_the_folder_is_cloned_by_its_resolved_name(tmp_path, monkeypatch):
-    """A manifest path through a link that stays inside the folder: the file is cloned by its resolved name, the
-    one its containment and identity were checked by, and that verified clone is kept in place of the engine's copy."""
+def test_a_file_reached_through_a_link_inside_the_folder_is_read_by_its_resolved_name(tmp_path, monkeypatch):
+    """A manifest path through a link that stays inside the folder: the file is read by its resolved name, the one
+    its containment and identity were checked by, and those verified bytes are kept in place of the engine's copy."""
     import os
 
     ctx, target = context(tmp_path, monkeypatch)
@@ -1401,23 +1488,23 @@ def test_a_file_reached_through_a_link_inside_the_folder_is_cloned_by_its_resolv
     engine, held = DirectoryEngine(target, "copy", body=body), entry(ctx, target, "copy")
     engine.manifest["entries"][0]["path"] = "sub/out.bin"
     engine.raw = json.dumps(engine.manifest).encode()
-    asked = _clones(monkeypatch)
+    read = _local_reads(monkeypatch)
     manifest = capture_directory_result(ctx.drive_root, held, engine)
     assert manifest["complete"] is True and engine.streamed == ["final/files/manifest.json"]
-    assert asked[0] == (target / "real" / "out.bin").resolve() and len(asked) == 2
-    assert Path(manifest["file_outputs"][1]["path"]).read_bytes() == body and _left(ctx, held) == []
+    assert read == [(target / "real" / "out.bin").resolve()]
+    assert _kept(manifest["file_outputs"][1]["path"]) == body and _left(ctx, held) == []
 
 
 @pytest.mark.parametrize("sha", ["missing", None, "", "sha256:" + "0" * 63])
-def test_an_identity_without_its_whole_sha256_never_takes_a_clone(tmp_path, monkeypatch, sha):
-    """Size alone proves nothing: without the manifest's whole sha256 no clone is tried, and the engine's own read
-    refuses the unverifiable file as before."""
+def test_an_identity_without_its_whole_sha256_is_never_read_in_the_folder(tmp_path, monkeypatch, sha):
+    """Size alone proves nothing: without the manifest's whole sha256 the folder's file is never read, and the
+    engine's own read refuses the unverifiable file as before."""
     from ouroboros.gateways.claudexor import ClaudexorUnavailable
 
     ctx, target = context(tmp_path, monkeypatch)
     body = b"bytes no digest names\n" * 64
     (target / "out.bin").write_bytes(body)
-    asked, engine = _clones(monkeypatch), DirectoryEngine(target, "copy", body=body)
+    read, engine = _local_reads(monkeypatch), DirectoryEngine(target, "copy", body=body)
     state = engine.manifest["entries"][0]["after"]
     if sha == "missing":
         del state["sha256"]
@@ -1433,13 +1520,13 @@ def test_an_identity_without_its_whole_sha256_never_takes_a_clone(tmp_path, monk
     monkeypatch.setattr(engine, "stream_run_artifact", stream)
     with pytest.raises(ClaudexorUnavailable):
         capture_directory_result(ctx.drive_root, entry(ctx, target, "copy"), engine)
-    assert asked == []
+    assert read == []
 
 
 @posix_host
 def test_a_folder_in_a_managed_work_domain_is_read_only_through_the_engine(tmp_path, monkeypatch):
     """The service never reads work bytes by their pathname (``work_domain``): capturing a mapped folder asks the
-    engine for every file, and neither stats, opens nor clones anything inside it."""
+    engine for every file, and neither stats nor opens anything inside it."""
     import os
     from types import SimpleNamespace
     from ouroboros import work_domain
@@ -1448,7 +1535,7 @@ def test_a_folder_in_a_managed_work_domain_is_read_only_through_the_engine(tmp_p
     ctx, target = context(tmp_path, monkeypatch)
     body = b"work bytes\n" * 1024
     (target / "out.bin").write_bytes(body)
-    asked, engine = _clones(monkeypatch), DirectoryEngine(target, "copy", body=body)
+    read, engine = _local_reads(monkeypatch), DirectoryEngine(target, "copy", body=body)
     monkeypatch.setattr(work_domain, "_domain", lambda: SimpleNamespace(work_roots=[(str(target), "/work")]))
     looked = []
 
@@ -1465,22 +1552,15 @@ def test_a_folder_in_a_managed_work_domain_is_read_only_through_the_engine(tmp_p
     with service_effects_on(target) as seen:
         manifest = capture_directory_result(ctx.drive_root, entry(ctx, target, "copy"), engine)
     assert manifest["complete"] is True and engine.streamed == ["final/files/manifest.json", "final/files/output.bin"]
-    assert (asked, looked, seen) == ([], [], [])
+    assert (read, looked, seen) == ([], [], [])
 
 
-@clone_host
-def test_an_evidence_capture_reads_its_clone_once_in_custody_staging_and_keeps_no_secret(tmp_path, monkeypatch):
-    """An investigation keeps no installation secret. Its clone is hashed and scanned in one read inside custody
-    staging, outside the result and every lineage root, so no reader lists it meanwhile (its folder there holds no
-    session scratch record), and this user's alone (0600 in a 0700 folder, whatever the umask): a secret withholds
-    the file, and a stale secret of the right size fails the identity first, so the engine's clean bytes are kept."""
-    import os
-    import stat
-    from ouroboros import config, delegate_directory as directory, tool_access
-    from ouroboros.artifacts import collect_task_artifact_records
+def test_an_evidence_capture_scans_its_folder_read_and_keeps_no_secret(tmp_path, monkeypatch):
+    """An investigation keeps no installation secret and reuses no bytes another run kept unscanned. The folder's
+    file is hashed and scanned in its one read: a secret withholds the file, and a stale secret of the right size
+    fails the identity first, so the engine's clean bytes are kept."""
+    from ouroboros import config, delegate_directory as directory
     from ouroboros.delegate_registration_policy import INVESTIGATION_AUTHORITY
-    from ouroboros.payload_release_state import staging_dir
-    from ouroboros.session_scratch import scratch_records
 
     settings = {"MCP_SERVERS": [{"headers": {"X-Api-Key": "super-secret-token"}}]}
     secret = json.dumps(settings, indent=2).encode()
@@ -1488,227 +1568,20 @@ def test_an_evidence_capture_reads_its_clone_once_in_custody_staging_and_keeps_n
     ctx, target = context(tmp_path, monkeypatch)
     monkeypatch.setattr(config, "load_settings", lambda **kw: settings)
     (target / "out.bin").write_bytes(secret)
-    (target / "out.bin").chmod(0o600)
-    asked, reads, real = _clones(monkeypatch), [], directory.stream_artifact_file
-
-    def read(path, sink=None, *, expected=None):  # the clone's one read: where it is, its mode, what lists it
-        listed = [row["path"] for row in collect_task_artifact_records(ctx.drive_root, ctx.task_id)]
-        roots = [base for kind in ("artifact_store", "task_drive")
-                 for base in tool_access.lineage_read_roots(ctx, kind)]
-        modes = tuple(stat.S_IMODE(os.stat(place).st_mode) for place in (path, Path(path).parent))
-        reads.append((Path(path), listed, scratch_records(ctx.drive_root), roots, modes))
-        return real(path, sink, expected=expected)
-
-    monkeypatch.setattr(directory, "stream_artifact_file", read)
-    captured, previous = {}, os.umask(0o022)
-    try:
-        for run_id, body in (("secret-run", secret), ("stale-run", clean)):
-            engine, held = DirectoryEngine(target, "copy", body=body), entry(ctx, target, "copy")
-            held.run_id, held.authority_source = run_id, INVESTIGATION_AUTHORITY
-            captured[run_id] = (capture_directory_result(ctx.drive_root, held, engine), engine.streamed,
-                                _left(ctx, held))
-    finally:
-        os.umask(previous)
+    read, captured = _local_reads(monkeypatch), {}
+    for run_id, body in (("secret-run", secret), ("stale-run", clean)):
+        engine, held = DirectoryEngine(target, "copy", body=body), entry(ctx, target, "copy")
+        held.run_id, held.authority_source = run_id, INVESTIGATION_AUTHORITY
+        captured[run_id] = (directory.capture_directory_result(ctx.drive_root, held, engine), engine.streamed,
+                            _left(ctx, held))
     withheld, stale = captured["secret-run"], captured["stale-run"]
     assert withheld[0]["gaps"] == [{"path": "out.bin", "side": "after", "reason": "installation_settings",
                                     "size": len(secret)}]
     assert withheld[1] == ["final/files/manifest.json"] and [row["name"] for row in withheld[0]["file_outputs"]] == [
         "engine-files-manifest.json"]
     assert stale[0]["complete"] is True and stale[1] == ["final/files/manifest.json", "final/files/output.bin"]
-    assert Path(stale[0]["file_outputs"][1]["path"]).read_bytes() == clean
-    assert withheld[2] == stale[2] == [] and len(asked) == len(reads) == 2
-    staging = staging_dir(ctx.drive_root)
-    for temporary, listed, scratch, roots, modes in reads:
-        assert temporary.parent.parent == staging and "+" not in temporary.parent.name
-        assert scratch == [] and (os.name == "nt" or modes == (0o600, 0o700))
-        assert str(temporary) not in listed and not any(temporary.is_relative_to(root) for root in roots)
-
-
-@pytest.mark.skipif(sys.platform == "win32", reason="POSIX modes")
-@pytest.mark.parametrize("source_mode", [0o644, 0o640], ids=["source644", "source640"])
-def test_a_clone_is_born_in_a_folder_of_its_own_that_no_other_user_may_enter(tmp_path, monkeypatch, source_mode):
-    """Until the capture's first clone (``private_clones``) sets 0600, a macOS clone has its source's mode (Linux: the
-    helper's new file's), readable by others here. The folder it is born in, made first in custody staging, is this user's, 0700 and without an ACL,
-    so no other user reaches those bytes meanwhile, and it holds no session scratch record. A kill that skips the
-    capture's cleanup leaves only that folder, kept while fresh and removed by the custody sweep once an hour old."""
-    import os
-    import stat
-    import time
-    from types import SimpleNamespace
-    from ouroboros import artifact_storage, delegate_directory as directory, task_custody
-    from ouroboros.payload_release_state import staging_dir
-    from ouroboros.session_scratch import scratch_records
-
-    ctx, target = context(tmp_path, monkeypatch)
-    body, source = b"an unchanged input\n" * 64, target / "out.bin"
-    source.write_bytes(body)
-    source.chmod(source_mode)
-    staging, births, scans = staging_dir(ctx.drive_root), [], []
-    _clones(monkeypatch)  # a real clone where this volume makes one, as every test here
-    clone, read = artifact_storage.clone_file, directory.stream_artifact_file
-
-    def born(origin, destination, **kwargs):  # the private clone as the clone call leaves it, before its mode is set
-        made, folder = clone(origin, destination, **kwargs), Path(destination).parent
-        if made and folder.parent == staging:
-            info, acl = os.stat(folder), sys.platform == "darwin" and artifact_storage._carries_acl(folder)
-            births.append((stat.S_IMODE(os.stat(destination).st_mode), stat.S_IMODE(info.st_mode),
-                           info.st_uid == os.getuid(), acl))
-        return made
-
-    def scan(path, sink=None, **kwargs):
-        scans.append((stat.S_IMODE(os.stat(path).st_mode), scratch_records(ctx.drive_root)))
-        return read(path, sink, **kwargs)
-
-    monkeypatch.setattr(artifact_storage, "clone_file", born)
-    monkeypatch.setattr(directory, "stream_artifact_file", scan)
-    held = entry(ctx, target, "copy")
-    manifest = capture_directory_result(ctx.drive_root, held, DirectoryEngine(target, "copy", body=body))
-    assert manifest["complete"] is True and Path(manifest["file_outputs"][1]["path"]).read_bytes() == body
-    born_mode = source_mode if sys.platform == "darwin" else births[0][0]  # macOS: the window this folder closes
-    assert births == [(born_mode, 0o700, True, False)] and scans == [(0o600, [])] and _left(ctx, held) == []
-    monkeypatch.setattr(directory, "shutil", SimpleNamespace(rmtree=lambda *args, **kwargs: None))  # killed after
-    held = entry(ctx, target, "copy")
-    held.run_id = "killed-run"
-    capture_directory_result(ctx.drive_root, held, DirectoryEngine(target, "copy", body=body))
-    left = list(staging.iterdir())
-    assert [(path.name.startswith(".clone.tmp."), stat.S_IMODE(path.lstat().st_mode)) for path in left] == [
-        (True, 0o700)] and [stat.S_IMODE(path.lstat().st_mode) for path in left[0].iterdir()] == [0o600]
-    assert scratch_records(ctx.drive_root) == []
-    task_custody.sweep_custody_leftovers(ctx.drive_root)
-    assert list(staging.iterdir()) == left  # fresh: a running capture keeps its own
-    os.utime(left[0], (time.time() - 3601,) * 2)
-    task_custody.sweep_custody_leftovers(ctx.drive_root)
-    assert list(staging.iterdir()) == []
-
-
-@pytest.mark.skipif(sys.platform == "win32", reason="a capture's clone helper is a POSIX process")
-def test_a_linux_capture_asks_one_helper_that_ends_with_it_and_opens_no_folder_file_itself(tmp_path, monkeypatch,
-                                                                                          opened):  # noqa: F811
-    """The Linux capture, run here on this POSIX host with the real helper: the folder's unchanged file goes to one
-    helper process, killed and reaped before the capture returns, and this process opens no file of the folder. Where
-    the helper's filesystem clones (Btrfs, XFS with reflink) the verified clone is kept; elsewhere (APFS answers
-    ENOTTY, ext4 EOPNOTSUPP) the engine streams the file. Nothing is left in custody staging either way."""
-    import os
-    import subprocess
-    from types import SimpleNamespace
-
-    ctx, target = context(tmp_path, monkeypatch)
-    body = b"an unchanged input\n" * 8192
-    (target / "out.bin").write_bytes(body)
-    engine, held = DirectoryEngine(target, "copy", body=body), entry(ctx, target, "copy")
-    started, real = [], subprocess.Popen
-
-    def popen(*args, **kwargs):
-        started.append(process := real(*args, **kwargs))
-        return process
-
-    monkeypatch.setattr(artifact_storage, "sys", SimpleNamespace(platform="linux", executable=sys.executable))
-    monkeypatch.setattr(artifact_storage, "subprocess",
-                        SimpleNamespace(Popen=popen, PIPE=subprocess.PIPE, DEVNULL=subprocess.DEVNULL))
-    opened.clear()
-    manifest = capture_directory_result(ctx.drive_root, held, engine)
-    [helper] = started
-    assert helper.returncode is not None, "the helper outlived its capture"
-    assert not [path for path in opened if path.startswith(str(target) + os.sep)], opened
-    assert manifest["complete"] is True and Path(manifest["file_outputs"][1]["path"]).read_bytes() == body
-    assert engine.streamed in (["final/files/manifest.json"], ["final/files/manifest.json", "final/files/output.bin"])
-    assert _left(ctx, held) == []
-
-
-@pytest.mark.skipif(sys.platform == "win32", reason="a capture's clone helper is a POSIX process")
-@pytest.mark.parametrize("refused", ["kill", "wait"])
-def test_a_helper_whose_end_is_unconfirmed_keeps_the_folder_it_may_write_into(tmp_path, monkeypatch, refused):
-    """A helper that gives no answer in time is killed and waited for before the folder it writes into is removed.
-    Where that end is unconfirmed (its kill refused, its wait interrupted) the folder stays in custody staging (the
-    custody sweep removes it once an hour old), the file reads the engine's copy or the interruption goes on, and the
-    capture's context ends the helper again."""
-    import contextlib
-    import subprocess
-    from functools import partial
-    from types import SimpleNamespace
-    from ouroboros import delegate_directory as directory, runtime_limits
-
-    body = b"an unchanged input\n" * 64
-    (tmp_path / "work").mkdir()
-    (tmp_path / "work" / "unchanged.bin").write_bytes(body)
-    monkeypatch.setattr(artifact_storage, "sys", SimpleNamespace(platform="linux", executable=sys.executable))
-    monkeypatch.setattr(artifact_storage, "_CLONE_WORKER", (  # writes into its clone, then never answers
-        "import os, sys, time\n"
-        "source, clone = (bytes.fromhex(part.decode('ascii')) for part in sys.stdin.buffer.readline().split())\n"
-        "os.write(os.open(clone, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), b'partial')\n"
-        "time.sleep(3600)\n"))
-    monkeypatch.setattr(runtime_limits, "ARTIFACT_CLONE_REPLY_SEC", 0.5)
-    started, real = [], subprocess.Popen
-    failure = [PermissionError(1, "Operation not permitted") if refused == "kill" else KeyboardInterrupt()]
-
-    def popen(*args, **kwargs):
-        started.append(process := real(*args, **kwargs))
-        method = getattr(process, refused)
-
-        def once(*a, **k):  # the first kill refused, or the first wait interrupted
-            if failure:
-                raise failure.pop()
-            return method(*a, **k)
-
-        setattr(process, refused, once)
-        return process
-
-    monkeypatch.setattr(artifact_storage, "subprocess",
-                        SimpleNamespace(Popen=popen, PIPE=subprocess.PIPE, DEVNULL=subprocess.DEVNULL))
-    staging, alive = tmp_path / "staging", []
-    clone = partial(directory._clone_from_source, "unchanged.bin", tmp_path / "captured.bin",
-                    {"sha256": "sha256:" + sha256(body).hexdigest(), "sizeBytes": len(body)},
-                    source_root=tmp_path / "work", staging=staging, mode=0o600, secrets=())
-    with pytest.raises(KeyboardInterrupt) if refused == "wait" else contextlib.nullcontext():
-        with artifact_storage.private_clones() as first:
-            assert clone(first=first) is None
-            alive.append(started[0].poll() is None)  # its kill refused: still running, its folder kept
-    [helper], [folder] = started, list(staging.iterdir())
-    assert helper.returncode is not None and alive == ([True] if refused == "kill" else [])
-    assert folder.name.startswith(".clone.tmp.") and [path.read_bytes() for path in folder.iterdir()] == [b"partial"]
-    assert not (tmp_path / "captured.bin").exists()
-
-
-@pytest.mark.skipif(sys.platform != "darwin", reason="macOS access-control lists")
-@pytest.mark.parametrize("folder,ace", [("capture", "user:nobody allow read,file_inherit"),
-                                        ("staging", "user:nobody allow read,file_inherit"),
-                                        ("staging", "user:nobody allow read"),
-                                        ("staging", "user:nobody allow read,search,file_inherit,directory_inherit")],
-                         ids=["capture", "staging-files-inherit", "staging-none-inherited", "staging-folders-inherit"])
-def test_a_kept_clone_has_the_acl_a_streamed_write_gets_and_staging_that_passes_one_on_gets_no_clone(
-    tmp_path, monkeypatch, folder, ace,
-):
-    """An ACL is part of a file's rights: the kept file is cloned in the capture folder, so it inherits what the
-    manifest streamed beside it inherits. An entry custody staging passes on to the clone's own folder (one folders
-    inherit) would reach the unverified clone, and a mode leaves it in force: no clone at all, the engine's copy is
-    read. An entry only files inherit, or none inherited, leaves that folder without an ACL: the clone is made."""
-    import subprocess
-    from ouroboros import artifact_storage
-    from ouroboros.payload_release_state import staging_dir
-
-    ctx, target = context(tmp_path, monkeypatch)
-    body = b"an unchanged input\n" * 64
-    (target / "out.bin").write_bytes(body)
-    asked, engine, held = _clones(monkeypatch), DirectoryEngine(target, "copy", body=body), entry(ctx, target, "copy")
-    capture = custody.delegated_capture_dir(ctx.drive_root, held.task_id, held.run_id)
-    for path in (capture, staging_dir(ctx.drive_root)):
-        path.mkdir(parents=True)
-    granted = capture if folder == "capture" else staging_dir(ctx.drive_root)
-    subprocess.run(["chmod", "+a", ace, str(granted)], check=True)
-    raw, kept = capture_directory_result(ctx.drive_root, held, engine)["file_outputs"]
-
-    def acl(path):  # -n: each principal as its UUID, which ls prints anyway when a name lookup fails
-        listing = subprocess.run(["ls", "-lend", str(path)], check=True, capture_output=True, text=True)
-        return [line.strip() for line in listing.stdout.splitlines()[1:]]
-
-    [grant] = acl(granted)  # user:nobody's entry, its principal the UUID chmod stored
-    inherited = [f"0: {grant.split()[1]} inherited allow read"] if folder == "capture" else []
-    assert acl(kept["path"]) == acl(raw["path"]) == inherited
-    if "directory_inherit" not in ace:
-        assert engine.streamed == ["final/files/manifest.json"] and artifact_storage._may_share(Path(kept["path"]))
-    else:
-        assert asked == [] and engine.streamed == ["final/files/manifest.json", "final/files/output.bin"]
-    assert _left(ctx, held) == []
+    assert _kept(stale[0]["file_outputs"][1]["path"]) == clean
+    assert withheld[2] == stale[2] == [] and len(read) == 2
 
 
 def _remote_spelling(target):
@@ -1717,25 +1590,33 @@ def _remote_spelling(target):
     return "/" + target.relative_to(target.anchor).as_posix()
 
 
-def test_a_remote_live_folder_is_never_cloned_even_where_its_spelling_exists_here(tmp_path, monkeypatch):
+def test_a_remote_live_folder_is_never_read_here_and_its_files_are_kept_in_the_tasks_container(
+    tmp_path, monkeypatch,
+):
     """A remote manifest names a folder on another host: a local folder of the same spelling and bytes is never
-    read, and every file comes from the engine's stream within the return allowance."""
+    read, every file comes from the engine's stream within the return allowance, and each is kept in the task's
+    container at its address in the run's capture (only the listing is a loose file there)."""
     from ouroboros import delegate_directory as directory, remote_returns
 
     ctx, target = context(tmp_path, monkeypatch)
     body = b"remote bytes\n" * 64
     (target / "out.bin").write_bytes(body)
-    asked, engine, remote = _clones(monkeypatch), DirectoryEngine(target, "direct", body=body), _remote_spelling(target)
+    read, remote = _local_reads(monkeypatch), _remote_spelling(target)
+    engine = DirectoryEngine(target, "direct", body=body)
     engine.manifest["sourceRoot"] = engine.manifest["executionRoot"] = remote
     engine.raw = json.dumps(engine.manifest).encode()
     held = entry(ctx, target, "direct")
     held.engine_ref = {"workspace": remote}
     monkeypatch.setattr(remote_returns.ReturnBudget, "_free", lambda *_: 1 << 30)
     product = engine.get_run(held.run_id)["workProduct"]
-    kept = directory.retain_remote_files_product(engine, held, product, tmp_path / "capture",
-                                                 remote_returns.ReturnBudget(tmp_path))
-    assert kept["complete"] is True and asked == []
+    capture = custody.delegated_capture_dir(ctx.drive_root, held.task_id, held.run_id) / "remote_workspace"
+    budget = remote_returns.ReturnBudget(tmp_path)
+    kept = directory.retain_remote_files_product(engine, held, product, capture, budget, ctx.drive_root)
+    assert kept["complete"] is True and read == [] and budget.spent == len(engine.raw) + len(body)
     assert engine.streamed == ["final/files/manifest.json", "final/files/output.bin"]
+    listing, file = kept["files"]
+    assert Path(listing["path"]).read_bytes() == engine.raw and not Path(file["path"]).exists()
+    assert _kept(file["path"]) == body and Path(file["path"]).parent.parent.parent == capture
 
 
 @pytest.mark.parametrize("decision", ["apply", "reject"])
@@ -1744,14 +1625,15 @@ def test_an_explicit_disposition_of_a_remote_folder_run_is_answered_as_its_colle
 ):
     """``integrate_delegated_patch`` on a folder run that worked in a declared remote workspace takes the remote
     return its collection takes (``worked_in_place_block``) and is refused as a Git run's explicit disposition is:
-    its work is on that host, so a local folder of the same spelling and bytes is never cloned, nothing is applied,
+    its work is on that host, so a local folder of the same spelling and bytes is never read, nothing is applied,
     discarded or recorded, and a repeat gives the same answer."""
     from ouroboros import remote_returns, remote_workspace
 
     ctx, target = context(tmp_path, monkeypatch)
     body = b"remote bytes\n" * 64
     (target / "out.bin").write_bytes(body)
-    asked, engine, remote = _clones(monkeypatch), DirectoryEngine(target, "direct", body=body), _remote_spelling(target)
+    read, remote = _local_reads(monkeypatch), _remote_spelling(target)
+    engine = DirectoryEngine(target, "direct", body=body)
     engine.manifest["sourceRoot"] = engine.manifest["executionRoot"] = remote
     engine.raw = json.dumps(engine.manifest).encode()
     engine.engine_ref = {"kind": "remote", "connection": "example", "workspace": remote}
@@ -1766,35 +1648,6 @@ def test_an_explicit_disposition_of_a_remote_folder_run_is_answered_as_its_colle
     answers = [integrate_directory_result(ctx, held, decision, "", engine) for _ in range(2)]
     assert answers[0] == answers[1] and answers[0].startswith("⚠️ INTEGRATE_DELEGATED_CAPTURE_FAILED")
     assert "status 'remote_workspace'" in answers[0] and remote in answers[0]
-    assert (asked, engine.applies, engine.decisions, held.patch_disposed) == ([], [], [], "")  # nothing recorded
-    assert engine.streamed == ["final/files/manifest.json", "final/files/output.bin"] * 2  # each call's own return
-
-
-def test_where_no_clone_is_made_a_capture_streams_every_file_and_reads_nothing_of_the_folder(tmp_path, monkeypatch):
-    """Where ``artifact_storage.clone_supported`` says no (Windows), a capture asks the engine for every file: it
-    stats, opens and clones no file in the folder (whose root it resolves only to check the manifest's binding),
-    and makes nothing in custody staging."""
-    import os
-    from ouroboros.payload_release_state import staging_dir
-
-    ctx, target = context(tmp_path, monkeypatch)
-    body = b"an unchanged input\n" * 1024
-    (target / "out.bin").write_bytes(body)
-    asked, engine = _clones(monkeypatch), DirectoryEngine(target, "copy", body=body)
-    monkeypatch.setattr(artifact_storage, "clone_supported", lambda: False)  # what ``private_clones`` asks
-    looked = []
-
-    def spy(real):
-        def call(path, *args, **kwargs):
-            name = os.fsdecode(path) if isinstance(path, (str, bytes, os.PathLike)) else ""
-            if name.startswith(str(target) + os.sep) or kwargs.get("dir_fd") is not None:
-                looked.append(name)
-            return real(path, *args, **kwargs)
-        return call
-
-    for name in ("lstat", "stat", "open"):
-        monkeypatch.setattr(os, name, spy(getattr(os, name)))
-    manifest = capture_directory_result(ctx.drive_root, entry(ctx, target, "copy"), engine)
-    assert manifest["complete"] is True and engine.streamed == ["final/files/manifest.json", "final/files/output.bin"]
-    assert Path(manifest["file_outputs"][1]["path"]).read_bytes() == body
-    assert (asked, looked) == ([], []) and not staging_dir(ctx.drive_root).exists()
+    assert (read, engine.applies, engine.decisions, held.patch_disposed) == ([], [], [], "")  # nothing recorded
+    # each call's own return: the second keeps the same file again from the task's container, reading only the listing
+    assert engine.streamed == ["final/files/manifest.json", "final/files/output.bin", "final/files/manifest.json"]

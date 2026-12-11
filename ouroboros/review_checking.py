@@ -124,14 +124,19 @@ def _clear_kept_summary(data_root: Any, summary: Dict[str, Any]) -> Dict[str, An
 
 
 def _release_unless_kept(data_root: Any, task_id: str, area: pathlib.Path, summary: Dict[str, Any],
-                         git: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
+                         marker: Dict[str, Any], home: pathlib.Path, *, local_git: bool) -> Dict[str, Any]:
     """Release a captured copy, and its seat's scratch (``session_scratch.release_seat_scratch``), unless the owner
-    keeps its task (``owner_keep``): the receipt stands either way, a kept copy goes at a later pass. Seat-locked."""
+    keeps its task (``owner_keep``): the receipt stands either way, a kept copy goes at a later pass. A local Git
+    seat's residual capture runs first, so the files its patch rules left out reach the task's container; it is best
+    effort: what it does not save goes with the copy, as before that capture existed. Seat-locked."""
     from ouroboros.owner_keep import gate
     from ouroboros.session_scratch import release_seat_scratch
+    from ouroboros.workspace_residual import prepare_review_seat_release
 
     with gate(data_root, task_id, timeout_sec=0) as why:
-        released = summary if why else _release_area(area, summary, git)
+        if not why and local_git:
+            prepare_review_seat_release(pathlib.Path(data_root), task_id, area, home, marker=marker, receipt=summary)
+        released = summary if why else _release_area(area, summary, marker.get("git"))
         if not (why or "cleanup_error" in released):
             released = _clear_kept_summary(data_root, released)
             release_seat_scratch(data_root, task_id, area.parent)
@@ -819,8 +824,10 @@ def _capture_locked(data_root: Any, task_id: str, operation_id: str, *, hold: bo
         return prior if prior.get("status") in _RECEIPTED else {
             "status": "capture_failed", "area": str(area), "error": "the checking copy no longer belongs to this operation"}
     keep = thread_copy or hold or bool(physical.get("held_for_continuation"))
+    local_git = source.get("kind") == "git_tree" and not physical.get("remote")
     if prior.get("status") in _RECEIPTED:
-        return prior if keep or not release else _release_unless_kept(data_root, task_id, area, prior, marker.get("git"))
+        return prior if keep or not release else _release_unless_kept(data_root, task_id, area, prior, marker, home,
+                                                                      local_git=local_git)
     if os.path.lexists(area) and delegate_named_evidence._linked_stat(os.lstat(area)):  # a junction too
         return {"status": "capture_failed", "area": str(area),
                 "error": "checking area was replaced by a symlink; target was not read"}
@@ -882,7 +889,8 @@ def _capture_locked(data_root: Any, task_id: str, operation_id: str, *, hold: bo
 
             _force_rmtree(evidence)  # copies keep read-only modes, which Windows refuses to unlink
         return {"status": "capture_failed", "area": str(area), "error": f"{type(exc).__name__}: {exc}"}
-    return summary if keep or errors or not release else _release_unless_kept(data_root, task_id, area, summary, marker.get("git"))
+    return summary if keep or errors or not release else _release_unless_kept(data_root, task_id, area, summary, marker, home,
+                                                                              local_git=local_git)
 
 
 def _receipt(data_root: Any, task_id: str, operation_id: str) -> Dict[str, Any]:

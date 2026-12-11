@@ -298,8 +298,9 @@ def test_a_child_checkpoint_held_only_in_its_pack_is_copied_without_a_second_dec
     """The link before a copy compares the child's own loose file: a checkpoint the child holds only as a pack
     member, or beside a damaged loose name, has no inode to share, so its verified bytes are copied without
     decoding the member again and nothing damaged is linked into the parent."""
-    from ouroboros import evidence_packer, source_retention
+    from ouroboros import source_retention
     from ouroboros import evidence_packs as packs
+    from tests import _legacy_packs as legacy
     from tests._packed_read_probe import count_packed_reads, release_pack_readers
 
     parent, task = tmp_path / "canonical", "packed-child"
@@ -309,7 +310,7 @@ def test_a_child_checkpoint_held_only_in_its_pack_is_copied_without_a_second_dec
     originals = {ref["path"]: artifacts.read_actor_source_bytes(child, task, ref) for ref in refs}
     body = {"review_evidence": {"source_refs": [refs[-1]]}}
     write_task_result(child, task, "completed", result="saved answer", artifact_status="ready", **body)
-    assert evidence_packer.run_pass(child)["packed"] == 1  # the child's own root holds its checkpoints packed
+    assert legacy.pack_settled(child)["packed"] == 1  # the child's own root holds its checkpoints packed
     damaged = artifacts.task_artifact_dir_path(child, task) / refs[0]["path"]
     assert not damaged.exists()
     damaged.parent.mkdir(parents=True, exist_ok=True)
@@ -365,8 +366,9 @@ def test_legacy_loose_and_container_child_checkpoints_promote_into_parent_contai
 
 
 def test_historical_manifest_keeps_exact_bytes_without_a_second_packed_read(tmp_path, monkeypatch):
-    from ouroboros import evidence_packer, source_retention
+    from ouroboros import source_retention
     from ouroboros import evidence_packs as packs
+    from tests import _legacy_packs as legacy
     from tests._packed_read_probe import count_packed_reads, release_pack_readers
 
     parent, task = tmp_path / "canonical", "packed-manifest"
@@ -380,7 +382,7 @@ def test_historical_manifest_keeps_exact_bytes_without_a_second_packed_read(tmp_
     observability.update_call_manifest_metadata(child, task_id=task, call_id="original",
                                                metadata={"previous_version": version})
     write_task_result(child, task, "completed", result="answer", artifact_status="ready")
-    assert evidence_packer.run_pass(child)["packed"] == 1
+    assert legacy.pack_settled(child)["packed"] == 1
     assert not Path(version["path"]).exists()
     member = next((packs.pack_name(sidecar["task_id"], sidecar["generation"]), item["offset"])
                   for _path, sidecar in packs.list_sidecars(child) for item in sidecar["members"]

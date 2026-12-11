@@ -92,7 +92,7 @@ def prepare_evidence_index(root: pathlib.Path, *, handoff: bool = False, tier: O
     """Demote only a known WAL index, under its own lock. A rebuildable cache never refuses a boot or a switch
     (Restore, Update, the rollback after a failed update, the safe-restart fallback): an index the switch could not
     hand off, like an incompatible one boot could not demote, is only marked owed (``DAMAGED_MARK``), never removed,
-    and the next pass rebuilds it once; the primary stores keep their own refusals. So is, at boot, an index whose
+    and the maintenance job ``evidence_index`` rebuilds it once; the primary stores keep their own refusals. So is, at boot, an index whose
     header names another lock tier than the root's (``tier``, else ``packs.index_tier``: a move to another
     filesystem), whatever its journal: readers refuse it (``tier_mismatch``) and never mark it, so the boot, its
     canonical writer, owes the rebuild. Only this cache's expected failures (I/O, SQLite, the store's lock) are
@@ -105,7 +105,7 @@ def prepare_evidence_index(root: pathlib.Path, *, handoff: bool = False, tier: O
     try:
         if not handoff and (old := store.header_tier(path, packs._APPLICATION_ID)) is not None \
                 and old != (tier or packs.index_tier(root)):
-            incompatible = True  # the next pass replaces it with its journals (``packs.ensure_index``)
+            incompatible = True  # the index job replaces it with its journals (``packs.ensure_index``)
             if not packs.owe_index(root):
                 log.warning("Could not owe the rebuild of the evidence index %s from lock tier %s", path, old)
             return
@@ -124,7 +124,7 @@ def prepare_evidence_index(root: pathlib.Path, *, handoff: bool = False, tier: O
     except (OSError, sqlite3.Error, store.StoreError):
         if handoff or incompatible:
             # Here the boot or the switch, not an arbitrary reader, has determined the file is incompatible.
-            # Defer to the existing maintenance lane; a root it cannot mark keeps the cache as an older body did.
+            # Defer to the index job (``evidence_index``); a root it cannot mark keeps the cache as an older body did.
             with contextlib.suppress(OSError):
                 (path.parent / packs.DAMAGED_MARK).touch()
         log.warning("Could not prepare the evidence index %s: %s", "for a switch" if handoff else "at boot", path,
@@ -159,7 +159,7 @@ def prepare_children(root: pathlib.Path) -> None:
     is handed off; a lazy first build owns its journal, and ordinary opens gain no lifecycle authority.
     """
     import contextlib
-    from ouroboros import evidence_packer, evidence_packs as packs, store_import
+    from ouroboros import evidence_index_retry, evidence_packs as packs, store_import
 
     root_tier, device = packs.index_tier(root), _device(root)
     for drive in store_import.descendant_drives(root, scan_results=False):
@@ -167,8 +167,8 @@ def prepare_children(root: pathlib.Path) -> None:
         # never the header tier a store of an earlier drive was read with below.
         prepare_archive(drive, tier=root_tier if device is not None and _device(drive) == device else None)
         try:
-            if packs.index_owed(drive):  # a child has no packing lane: the parent's owes it, at this address
-                evidence_packer.owe_child_index(root, drive)
+            if packs.index_owed(drive):  # a child has no maintenance of its own: the root's job, at this address
+                evidence_index_retry.owe_child_index(root, drive)
         except (OSError, store.StoreError):  # the child's own mark stays the debt; the next boot records it again
             log.warning("Could not record the owed evidence index of %s", drive, exc_info=True)
         for path, read_tier, lock in root_stores(drive):

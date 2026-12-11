@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 from ouroboros.context_measurement import _frame_choices
 from ouroboros.contracts.task_contract import TOOL_NAME_ALIASES, canonical_tool_name
+from ouroboros.observability import read_blob_ref
 from ouroboros.tool_capabilities import (
     CORE_TOOL_NAMES,
     NANO_STANDING_SEED,
@@ -489,7 +490,6 @@ def test_frame_choices_does_not_double_filter_already_selected_frames():
 def test_gateway_rejects_flattened_outer_args_and_honors_presence_bound_args(tmp_path, monkeypatch):
     """D1: flattened outer keys never drop arguments into an empty target call; Presence outer bindings apply, and
     the target name the model wrote before them stays in the call's private record (``raw_tool``)."""
-    import gzip
     import pathlib
 
     from ouroboros.loop_tool_execution import _make_timeout_result
@@ -532,8 +532,7 @@ def test_gateway_rejects_flattened_outer_args_and_honors_presence_bound_args(tmp
     logs.mkdir()
     waited = _make_timeout_result("list_projects", "c3", False, bound_resolved, logs, 5, task_id="bound", tools=reg)
     manifest = json.loads(pathlib.Path(waited["trace_ref"]["manifest_ref"]["path"]).read_text(encoding="utf-8"))
-    with gzip.open(manifest["full_payload_ref"]["path"], "rt", encoding="utf-8") as source:
-        saved = json.load(source)
+    saved = read_blob_ref(tmp_path, manifest["full_payload_ref"])
     assert (saved["tool"], saved["raw_tool"]) == ("list_projects", "recent_tasks")
     # An empty name sent is kept as sent; a name never sent as a string is not invented, not even from a host
     # binding spelled otherwise than the target it resolves to (" list_projects " runs list_projects).

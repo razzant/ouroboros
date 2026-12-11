@@ -96,7 +96,7 @@ def test_drive_settlement_holds_a_busy_read_for_the_next_pass_and_an_unreadable_
     """A busy store is contention, no fact about the row: the drive is held as ``store_busy`` and that pass
     leaves the layout no rest, so the next pass reads it again and settles it; a row the store cannot serve
     holds its drive as ``task_result_unreadable``."""
-    from ouroboros import headless
+    from ouroboros import drive_pruning
     from ouroboros.store import StoreBusy, StoreError
 
     data = tmp_path / "data"
@@ -109,7 +109,7 @@ def test_drive_settlement_holds_a_busy_read_for_the_next_pass_and_an_unreadable_
         drive = data / "task_drives" / task
         drive.mkdir(parents=True)
         seed_result(data, task, {"status": "completed", "ts": OLD, "child_drive_root": str(drive)})
-    real, busy = headless.load_task_result, {"busy"}
+    real, busy = drive_pruning.load_task_result, {"busy"}
 
     def strict_read(root, task_id, *args, **kwargs):  # the pass's strict row read, which decides eligibility
         if kwargs.get("strict") and task_id in busy:
@@ -118,7 +118,7 @@ def test_drive_settlement_holds_a_busy_read_for_the_next_pass_and_an_unreadable_
             raise StoreError("simulated unreadable row: torn")
         return real(root, task_id, *args, **kwargs)
 
-    monkeypatch.setattr(headless, "load_task_result", strict_read)
+    monkeypatch.setattr(drive_pruning, "load_task_result", strict_read)
     server_maintenance._run_drive_custody_pass()
     row = maintenance_jobs.job(data, "drive_settlement")
     assert [(hold["class"], hold["example"]) for hold in row["holds"]] == [("store_busy", "busy"), ("task_result_unreadable", "torn")]
@@ -144,7 +144,7 @@ def _root(tmp_path: pathlib.Path, name: str) -> pathlib.Path:
 
 
 def _layout(name: str, young: int, **fields) -> Dict:
-    """A layout's report shaped as ``headless._prune_drives`` returns it: ``young`` young drives interleaved with
+    """A layout's report shaped as ``drive_pruning._prune_drives`` returns it: ``young`` young drives interleaved with
     the drives the event keeps naming (a live one, a retained verdict with its reason, one not terminal)."""
     not_terminal = "parent_not_terminal" if name == "headless" else "task_not_terminal"
     named = [{"task_id": f"{name}-held", "reason": "task_live"},
