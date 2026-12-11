@@ -506,7 +506,7 @@ def test_wave1_context_overflow_basis_fallback_attribution_and_overload_incident
     # 5. All overload wire codes normalize to server_is_overloaded -> provider_overloaded incident (Neon #6, Astra #17).
     for code in ("server_is_overloaded", "server_overloaded", "overloaded_error", "service_unavailable_error", "overload"):
         row = {"failure_code": "provider_transient", "provider_code": code, "status_code": 503,
-               "attempt_end_known": True, "attempt_custody_state": "settled"}
+               "round": 1, "attempt_end_known": True, "attempt_custody_state": "settled"}
         assert loop_transport.server_refusal_cause(row) == "server_is_overloaded"
         assert pro.terminal_display_cause({"_last_llm_failure": row}, 1) == "server_is_overloaded"
         assert tf._provider_incident("server_is_overloaded")[0] == "provider_overloaded"
