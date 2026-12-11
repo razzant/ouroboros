@@ -15,9 +15,10 @@ import pytest
 from tests._ollama import install_http as install_http  # noqa: F401 - fixture
 from tests._openrouter_wire import _keepalive_wire, _peer
 from tests._openrouter_wire import isolated as isolated  # noqa: F401 - fixture
-from tests._vision_media_fixtures import (  # noqa: F401 - chat is a fixture
-    _ALL, _GATEWAY, GEMINI, MP4, OTHER, PDF, PNG, _carried, _catalog, _media_parts, _turn, accepted_message, chat,
+from tests._vision_media_fixtures import (
+    _ALL, _GATEWAY, GEMINI, MP4, OTHER, PDF, PNG, _carried, _catalog, _media_parts, _turn, accepted_message,
     originals, prepared_turn, shown_route)
+from tests._vision_media_fixtures import chat as chat
 
 COMPATIBLE = "openai-compatible::google/gemini-fixture"
 

@@ -511,6 +511,12 @@ CURRENT_PRODUCER_CONTRACTS = {"WORLD_SIZE_NOTICE": (False, "ok"),  # the map's s
     # tools/vision.py `_no_image_route`: no configured model could take the image at all,
     # told apart from VLM_NO_VISION_MODEL (every candidate confirmed unable); same VLM family answer.
     "VLM_NO_MODEL": (True, "vlm_error"),
+    # vlm_query keeps the reason an original was withheld before dispatch: size, unknown audio format,
+    # no media route, or a recipient that changed after selection. All four publish VLM_ERROR.
+    "VLM_MEDIA_TOO_LARGE": (True, "vlm_error"),
+    "VLM_ERROR": (True, "vlm_error"),
+    "VLM_NO_MEDIA_ROUTE": (True, "vlm_error"),
+    "VLM_MEDIA_RECIPIENT_CHANGED": (True, "vlm_error"),
     # Foreign-install refusals (copied data folder, owner Q3): a parent escalation keeps its
     # approved plain delta and a forward names the foreign mailbox; both publish ACCESS_BLOCKED.
     "ESCALATE_UNWRITTEN": (True, "error"),

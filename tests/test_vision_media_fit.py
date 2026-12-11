@@ -17,7 +17,7 @@ from types import SimpleNamespace
 import pytest
 
 from tests._openrouter_wire import isolated as isolated  # noqa: F401 - fixture
-from tests._vision_media_fixtures import (  # noqa: F401 - chat is a fixture
+from tests._vision_media_fixtures import (
     _ALL,
     GEMINI,
     MP4,
@@ -26,8 +26,8 @@ from tests._vision_media_fixtures import (  # noqa: F401 - chat is a fixture
     _carried,
     _catalog,
     _media_parts,
-    chat,
 )
+from tests._vision_media_fixtures import chat as chat
 
 QUESTION = "When does the tone start?"
 
