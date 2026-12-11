@@ -28,7 +28,7 @@ import pytest
 
 from ouroboros.install_identity import IDENTITY_PATH, acting_as
 from ouroboros.peer_letters import letter_task_id
-from ouroboros.peer_links import token_path
+from ouroboros.peer_link_store import token_path
 from tests.system_e2e.harness import (
     LANE_MOCK,
     ArtifactOracle,

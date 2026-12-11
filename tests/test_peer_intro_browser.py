@@ -25,6 +25,7 @@ from tests.peer_intro_servers import SSH_ALIAS as _E2E_SSH_ALIAS, fake_ssh_peer_
 from tests.test_ui_smoke_playwright import _wait_supervisor_ready, direct_server_with_data  # noqa: F401 - pytest fixture import
 
 import ouroboros.peer_channel as _peer_channel
+import ouroboros.peer_link_store as _peer_link_store
 import ouroboros.peer_links as _peer_links
 import ouroboros.peer_ssh_manager as _peer_ssh_manager
 from ouroboros import places as _places
@@ -345,7 +346,7 @@ def test_ssh_connect_dual_codes_and_channel_reconnect_flow(direct_server_with_da
             # The channel's raw reply behind the shared Details part (ui.css .ui-disclosure, .ui-result-details).
             channel_raw = row.locator(".own-body details.ui-disclosure > .ui-result-details")
             assert channel_raw.count() == 1 and not channel_raw.is_visible()
-            assert "Unlock your SSH key in Terminal, then try again." in row.inner_text()
+            assert "Unlock your SSH key (ssh-agent), then try again." in row.inner_text()
             _maybe_shot(page, f"row-waiting-{engine}-{theme}-{width}")
             row.locator(".own-body details.ui-disclosure > summary").click()
             assert "Permission denied (publickey)." in channel_raw.inner_text()
@@ -465,7 +466,7 @@ def _channel_link(root, lid, *, confirmed=True, remote_may_start=True, ssh_auto=
            "code": "123654", "created_at": "2026-11-29T00:00:00+00:00",
            "remote_may_start": remote_may_start, **({"ssh_auto": True} if ssh_auto else {}),
            **({"code_confirmed_at": "2026-11-29T00:00:00+00:00"} if confirmed else {})}
-    _peer_links.update_registry(root, lambda doc: doc["links"].__setitem__(lid, row))
+    _peer_link_store.update_registry(root, lambda doc: doc["links"].__setitem__(lid, row))
     return place.place_id, row
 
 
@@ -490,7 +491,7 @@ def test_link_card_and_link_view_stay_within_their_declared_abi(tmp_path, monkey
     PeerLinkView for both a same-computer and a channel link (additive keys stay declared)."""
     root = _unit_root(tmp_path, monkeypatch)
     same_place, _ = _channel_link(root, "lnk-same", ssh_auto=False, ssh_alias="")
-    _peer_links.update_registry(root, lambda doc: doc["links"]["lnk-same"].__setitem__("transport", ""))
+    _peer_link_store.update_registry(root, lambda doc: doc["links"]["lnk-same"].__setitem__("transport", ""))
     card = _peer_links.link_card(root, same_place)
     view = _peer_links.link_view(root, "lnk-same")
     assert not validate_ingress(card, contract_typed_dict("PeerLinkView"))
@@ -519,7 +520,7 @@ def test_unreadable_health_check_carries_its_specific_error_and_never_leaks_off_
     mgr._holders[lid] = _peer_ssh_manager._ManagedHolder(lid, "box-dev", "/dd", holder)
 
     def unreadable(*_args, **_kwargs):
-        raise _peer_links.PeerLinkError("store_unavailable", "the link registry could not be read now", 503)
+        raise _peer_link_store.PeerLinkError("store_unavailable", "the link registry could not be read now", 503)
 
     monkeypatch.setattr(_peer_channel, "check_channel", unreadable)
     assert mgr._observe_channel(holder, SimpleNamespace(link_id=lid, session="sess")) is None
@@ -574,16 +575,16 @@ def test_an_unsettled_confirmation_is_not_resent_or_remotely_reverted(tmp_path, 
     def local_commit(*_args, **_kwargs):
         if receipt == "unusable_ack":
             pytest.fail("the unusable receipt cannot lead to a local commit")
-        raise _peer_links.PeerLinkError("peer_links_unreadable", "The registry could not be read now.", 503)
+        raise _peer_link_store.PeerLinkError("peer_links_unreadable", "The registry could not be read now.", 503)
 
     monkeypatch.setattr(mgr, "_confirm_local", local_commit)
-    with pytest.raises(_peer_links.PeerLinkError) as refused:
+    with pytest.raises(_peer_link_store.PeerLinkError) as refused:
         mgr.confirm_with_remote(lid, confirm_remote=True)
     assert refused.value.code == ("remote_confirm_unconfirmed" if receipt == "unusable_ack" else "peer_links_unreadable")
     assert _peer_links.introduction_view(root, lid)["ssh_pending_step"] == "confirm"
     assert checked == ([] if receipt == "unusable_ack" else [lid])
 
-    with pytest.raises(_peer_links.PeerLinkError) as refused_again:
+    with pytest.raises(_peer_link_store.PeerLinkError) as refused_again:
         mgr.confirm_with_remote(lid, confirm_remote=True)
     assert refused_again.value.code == "remote_confirm_unconfirmed"
     assert calls == ["confirm"]
@@ -601,7 +602,7 @@ def test_connect_ssh_refuses_cleanly_once_the_manager_is_shutting_down(tmp_path,
         raise AssertionError("a stopped manager must not introduce")
 
     monkeypatch.setattr(mgr, "_connect_ssh", must_not_run)
-    with pytest.raises(_peer_links.PeerLinkError) as refused:
+    with pytest.raises(_peer_link_store.PeerLinkError) as refused:
         mgr.connect_ssh(ssh_alias="box-dev", may_start=True)
     assert (refused.value.code, refused.value.status) == ("peer_door_not_running", 503)
 
@@ -616,7 +617,7 @@ def test_initial_automatic_introduction_refusal_and_unknown_keep_different_recor
 
     def answer(_url, _token, body, *, channel_path=""):
         writes.append(body["link_id"])
-        raise _peer_links.PeerLinkError(code, status=502)
+        raise _peer_link_store.PeerLinkError(code, status=502)
 
     monkeypatch.setattr(_peer_links, "_post_introduce", answer)
 
@@ -631,7 +632,7 @@ def test_initial_automatic_introduction_refusal_and_unknown_keep_different_recor
     attempt = "connect-" + "a" * 32
     _peer_links.reserve_ssh_connect_attempt(root, attempt, "box-dev")
 
-    with pytest.raises(_peer_links.PeerLinkError) as refused:
+    with pytest.raises(_peer_link_store.PeerLinkError) as refused:
         _peer_links.accept_invite(root, invite["invite"], may_start=True, ssh_alias="box-dev",
                                   _start_channel=lambda: "aabbccddeeff", _ssh_auto=True, _connect_attempt=attempt)
     assert (refused.value.code, refused.value.status) == (code, 502)
@@ -641,11 +642,11 @@ def test_initial_automatic_introduction_refusal_and_unknown_keep_different_recor
     records = _places.place_records(root, persist_import=False)
     if code == "introduce_refused":
         assert stored["revoked_at"]
-        assert not _peer_links.token_path(root, lid).exists()
+        assert not _peer_link_store.token_path(root, lid).exists()
         assert not [p for p in records.places.values() if p.connector == "ouroboros"]
     else:
         assert not stored["revoked_at"] and stored["ssh_pending_step"] == "introduce"
-        assert _peer_links.token_path(root, lid).is_file()
+        assert _peer_link_store.token_path(root, lid).is_file()
         assert records.places[stored["place_id"]].state == "paused"
 
 
@@ -943,7 +944,7 @@ def test_the_real_servers_pairing_route_carries_remote_may_start_end_to_end(
                 assert place["state"] == "active" and place["peer"] == {"mine": True, "may_start": may_start}
                 assert place["link"]["code_check"] == "confirmed" and place["link"]["channel_role"] == role
                 assert place["link"]["remote_may_start"] is (not may_start)
-                registry = _peer_links.read_registry(server["data_dir"])["links"][link_id]
+                registry = _peer_link_store.read_registry(server["data_dir"])["links"][link_id]
                 assert registry["code_confirmed_at"] and registry["remote_may_start"] is (not may_start)
                 print(f"PAIRING_FACTS side={role} confirmed=true local_may_start={may_start} "
                       f"remote_may_start={registry['remote_may_start']}")

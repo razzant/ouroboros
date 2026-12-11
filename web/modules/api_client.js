@@ -702,6 +702,17 @@ export const apiClient = {
     desktopBackground: () => fetchJson('/api/desktop/background', { cache: 'no-store' }),
     /** @returns {Promise<Object>} — Python contract: `ouroboros/gateway/contracts.py::DesktopAutostartResponse`. */
     setDesktopBackground: (enabled) => jsonPost('/api/desktop/background', { enabled: Boolean(enabled) }),
+    /** Windows hosting readiness on Settings → Host computer; `{supported: false}` off Windows. */
+    windowsHostingStatus: (init = {}) => fetchJson('/api/windows-hosting/status', { cache: 'no-store', ...init }),
+    /** Changes name `approval`: the preview (`windowsHostingPreview`, passive) the owner approved (desktop app on that PC, or a passkey). */
+    setWindowsHosting: (enabled, force = false, approval = '') => jsonPost('/api/windows-hosting/enable', { enabled: Boolean(enabled), ...(force ? { force: true } : {}), approval: String(approval || '') }),
+    /** 202 `{operation_id}`: one UAC prompt runs in the background; poll `windowsHostingStatus().operation`. */
+    windowsHostingSetup: (payload = {}) => jsonPost('/api/windows-hosting/setup', payload),
+    windowsHostingUndo: (approval = '') => jsonPost('/api/windows-hosting/undo', { approval: String(approval || '') }),
+    windowsHostingAuthorizeKey: (key, approval = '') => jsonPost('/api/windows-hosting/authorize-key', { key: String(key || ''), approval: String(approval || '') }),
+    windowsHostingPreview: (payload = {}) => jsonPost('/api/windows-hosting/preview', payload),
+    windowsHostingPreviewState: (id) => fetchJson(`/api/windows-hosting/preview/${encodeURIComponent(String(id || ''))}`, { cache: 'no-store' }),
+    windowsHostingCommands: (payload = {}) => jsonPost('/api/windows-hosting/commands', payload),
     githubOrigin: () => fetchJson('/api/settings/github-origin', { cache: 'no-store' }),
     githubOriginChange: (payload) => jsonPost('/api/settings/github-origin', payload, { headers: APP_SETTINGS_ORIGIN }),
     /** `headers`: the caller's declared origin (`APP_SETTINGS_ORIGIN` from the app's own pages). */
