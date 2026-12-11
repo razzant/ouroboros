@@ -1411,6 +1411,23 @@ function paintLiveFacts(record, rows) {
     return true;
 }
 
+/** A model fact as a compact line names it: the model a Claudexor route ran on, not the route's spelling `codex=…`
+ *  (Details keep it). */
+export const lineModelFact = (fact) => ({ ...fact, model: String(fact?.model || '').replace(/(^|\s)[a-z][\w.-]*=(?=\S)/i, '$1') });
+
+/** The executor and model a card's compact line names, one answer for the line (renderLiveCardMeta) and the subagent map
+ *  (task_map.js): its executor chip, whether a harness supervises it, its model execution, its coordinator's words, the
+ *  model fact (`requested` for a selection no run has confirmed) and `line`, that fact in the line's own words. */
+export function liveCardModel(record, agentModel = record?.agentModel || '') {
+    const chip = record.executorChip;
+    const supervision = Boolean(chip && harnessPresentation(chip.harness).kind === 'harness');
+    const execution = modelExecutionView(record.modelExecution, record.isSubagent);
+    const coordinator = compactModel(agentModel, selectionLane(record.requestedExecutor, agentModel, record.coordinator?.route));
+    const fact = chip ? executorModelFact(chip, record.requestedExecutor, record.isSubagent && record.finished) : execution && !execution.observed
+        ? { model: execution.value } : execution?.model || coordinator ? { model: execution?.model || coordinator } : executorModelFact(null, record.requestedExecutor);
+    return { chip, supervision, execution, coordinator, fact, line: chip ? fact : lineModelFact(fact) };
+}
+
 export function renderLiveCardMeta(record, { agentModel = record?.agentModel || '' } = {}) {
     if (!record?.metaEl) return false;
     const { toolCalls: count = record.toolCalls, toolErrors = record.toolErrors } = record.attemptMetrics || record;
@@ -1432,17 +1449,10 @@ export function renderLiveCardMeta(record, { agentModel = record?.agentModel || 
     // observed, else its agent model in the lane its selection records, and an unobserved execution in its own words.
     // Effort is the selected leaf's dispatch level, not the nanny's reasoning level or a provider echo
     // (subagent_runtime.resolve_configured_actor_dispatch). Session counters belong to the supervising agent, never the foreign executor.
-    const chip = record.executorChip;
-    const supervision = chip && harnessPresentation(chip.harness).kind === 'harness';
+    const { chip, supervision, execution, coordinator, fact, line: lineModel } = liveCardModel(record, agentModel);
     // Only a session child has a coordinator (DESIGN §5); a root whose own run started one keeps its own model's words.
     const session = Boolean(supervision && record.isSubagent);
-    const execution = modelExecutionView(record.modelExecution, record.isSubagent);
-    const coordinator = compactModel(agentModel, selectionLane(record.requestedExecutor, agentModel, record.coordinator?.route));
-    const fact = chip ? executorModelFact(chip, record.requestedExecutor, record.isSubagent && record.finished) : execution && !execution.observed
-        ? { model: execution.value } : execution?.model || coordinator ? { model: execution?.model || coordinator } : executorModelFact(null, record.requestedExecutor);
-    // The compact line names the model a Claudexor route ran on, not the route's spelling `codex=…` (Details keep it).
     const model = modelText(fact);
-    const lineModel = { ...fact, model: String(fact.model || '').replace(/(^|\s)[a-z][\w.-]*=(?=\S)/i, '$1') };
     // A key added under Accounts follows its model ("claude-opus-5.5 · Claude credits"); the built-in key adds nothing, nor
     // does a helper's: its card names no local API connection (its dispatch and billing records keep it).
     const keyRoute = chip || record.isSubagent || (execution && !execution.observed) ? '' : execution ? record.modelExecution?.used_model : agentModel;

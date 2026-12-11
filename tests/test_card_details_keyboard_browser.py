@@ -17,6 +17,7 @@ from urllib.parse import urlsplit
 
 import pytest
 
+from tests._task_map_shared import pick_on_map
 from tests.ui_console_errors import PageErrors
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -165,17 +166,19 @@ def test_capped_details_parts_are_keyboard_regions_only_while_they_scroll(engine
         server.server_close()
 
 
-CHILD_ROW = """() => [...document.querySelectorAll('.chat-live-card.subagent')].map((card) => {
+# One helper's identity row, read where the reader sees it: under its root's map once picked there (one plate at a time).
+CHILD_ROW = """id => {
+    const card = document.querySelector(`.chat-live-card.subagent[data-task-id="${id}"]`);
     const r = (e) => e.getBoundingClientRect(), s = card.querySelector(':scope > .chat-live-summary-button');
     const title = s.querySelector('[data-live-title]'), phase = s.querySelector('[data-live-phase]');
     const side = s.querySelector('.chat-live-summary-side'), chevron = side.querySelector('.chat-live-chevron');
     const lh = parseFloat(getComputedStyle(title).lineHeight);
-    return {role: title.textContent, phase: phase.textContent.trim(), cardRight: r(card).right,
+    return {id, role: title.textContent, phase: phase.textContent.trim(), cardRight: r(card).right,
         sideRight: r(side).right, chevronRight: r(chevron).right, chevronShown: r(chevron).width > 1,
         sideTop: r(side).top, titleTop: r(title).top, titleBottom: r(title).bottom, chipTop: r(phase).top,
         titleLines: Math.round(r(title).height / lh), titleCut: title.scrollHeight > title.clientHeight + 1,
         phaseSpills: phase.scrollWidth > phase.clientWidth + 1};
-})"""
+}"""
 
 
 @pytest.mark.ui_browser
@@ -206,12 +209,13 @@ def test_a_disconnected_child_row_keeps_its_role_chip_and_controls_inside_the_ca
                     emit({'chat_id': 1, 'task_id': child, 'role': 'assistant', 'is_progress': True, 'narration': True,
                           'subagent_event': 'running', 'subagent_task_id': child, 'parent_task_id': 'root', 'root_task_id': 'root',
                           'delegation_role': 'subagent', 'subagent_role': role, 'text': f'{role} at work', 'ts': T})
-                page.locator('.chat-live-card.subagent').nth(1).wait_for(state='visible')
+                page.locator('.chat-live-card.subagent').nth(1).wait_for(state='attached')
                 page.evaluate('() => fixture.handlers.get("close")()')
                 page.wait_for_function("""() => [...document.querySelectorAll('.chat-live-card.subagent [data-live-phase]')]
                     .every((chip) => chip.textContent.includes('Activity unconfirmed'))""")
-                rows = page.evaluate(CHILD_ROW)
-                for row in rows:
+                for kid in ('kid-1', 'kid-2'):   # both helpers' rows are measured, each once picked on the map
+                    pick_on_map(page, kid)
+                    row = page.evaluate(CHILD_ROW, kid)
                     assert row['chevronShown'] and row['chevronRight'] <= row['cardRight'] - 4, row
                     assert row['sideRight'] <= row['cardRight'], row
                     assert not row['phaseSpills'] and abs(row['titleTop'] - row['chipTop']) <= 4, row

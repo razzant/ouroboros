@@ -117,6 +117,7 @@ import {
     upsertToolFoldRow,
 } from './chat_render_batch.js';
 import { measure } from './layout_batch.js';
+import { createTaskMaps } from './task_map.js';
 import { archiveDoor } from './room_archive.js';
 import { placeToolDiagnostic, placeReplayedEvidence } from './verification_presentation.js';
 import {
@@ -333,6 +334,10 @@ export function createChatInstance({
     const LIVE_CARD_CAP = 200;
     const liveCardBound = createLiveCardBound(LIVE_CARD_CAP);
     const liveCardRecords = new Map();
+    // A pick on a map is the reader's own move: it takes the reading place from the live edge until ↓ follows again.
+    const taskMaps = createTaskMaps({ records: liveCardRecords, write: withStableViewport, hydrate: hydrateCardReviews,
+        claim: () => { reading.cancel(); reading.stick = false; }, disclose: (r) => { discloseLiveCard(r); hydrateShownDetails(r); },
+        surface: replies.surface, agentModel: r => r.isSubagent ? subagentChildParents.get(r.groupId)?.model : r.agentModel });
     // The server's work projection (work_status.js), re-read on facts only.
     let roomWork = null, workState = emptyWorkState();
     const reread = () => void refreshHeaderControlState();
@@ -364,6 +369,7 @@ export function createChatInstance({
         record?.regions?.forEach((dispose) => dispose());
         const kept = episodes.release(record);
         if (record) disposeCardModel(record);
+        if (record) taskMaps.release(record);
         if (record?.episodeDisclosure) releaseMessageNode(record.episodeDisclosure);
         if (record?.root) releaseMessageNode(record.root);
         cardRowAnchors.forget(record);
@@ -507,7 +513,7 @@ export function createChatInstance({
     // Main portals and Project episodes share this card registry.
     const portals = createWorkPortals({ isMain, chatId, feed: messagesDiv, records: liveCardRecords, onDomWrite: withStableViewport,
         isConnected: wsUp, onConverted: () => composer?.signalFreed(), remember: rememberMessageKey,
-        predecessorOf: id => episodes.predecessorOf(id),
+        predecessorOf: id => episodes.predecessorOf(id), holdsReadingEpisode: id => roomWork?.holdsReadingEpisode(id),
         append: (msg, text, opts) => appendProjectRow(addMessage, msg, text, opts), actionsOf: ensureLiveActionsEl,
         card: { get: getLiveCardRecord, show: ensureLiveCardVisible, reanchor: reanchorTaskCard, hasWork: blockHasWork,
             restore: (r, hold) => { const changed = restoreCardActivity(r, hold); return markReviewAnchor(r) || changed; },
@@ -1315,24 +1321,18 @@ export function createChatInstance({
         // A lineage-known parent is minted as the nested card ITS parent owns,
         // never as a root-shaped shell (#636); depth bounds a lineage cycle.
         const lineage = depth < 32 ? subagentChildParents.get(parentId) : null;
-        const parentRecord = lineage
+        // The root's box carries its team's map (task_map.js), which also places the box under the card's own lines.
+        return taskMaps.container(lineage
             ? getSubagentCardRecordMutation(parentId, lineage.parentId, lineage.role, depth + 1)
-            : getLiveCardRecord(parentId);
-        let container = parentRecord.subagentsEl;
-        if (!container) {
-            container = document.createElement('div');
-            container.className = 'chat-subagents';
-            container.dataset.subagentsFor = parentId;
-            parentRecord.subagentsEl = container;
-        }
-        // Children follow what the card's Details opens (its facts and notes), under the card's own lines, never behind
-        // them; earlier episodes follow the children, an episode's disclosure keeping them after its Reviews.
-        const own = parentRecord.timelineEl?.parentNode === parentRecord.root;
-        const anchor = own ? parentRecord.timelineEl : parentRecord.reviewsHostEl || parentRecord.timelineEl;
-        if (container.parentNode !== parentRecord.root || container.previousElementSibling !== anchor) {
-            anchor?.insertAdjacentElement('afterend', container);
-        }
-        return container;
+            : getLiveCardRecord(parentId));
+    }
+
+    function takeIn(record, box) {
+        const parent = liveCardRecords.get(record.parentGroupId);
+        // A replay's first pass mounts no parent: a shown card waits for its second, keeping what its reader holds.
+        if (record.root.isConnected && !box.isConnected) { if (_syncPass1Active) return; ensureLiveCardVisible(parent); }
+        if (record.root.parentNode !== box) taskMaps.moved(record, () => box.appendChild(record.root));
+        updateLiveCardCount(parent);
     }
 
     // A child's frame reanchors its parent's card (one this room has or just minted) at the frame's time.
@@ -1380,11 +1380,7 @@ export function createChatInstance({
             setLiveCardExpanded(record, nestedSubagentsExpanded);
         }
         const container = ensureSubagentContainer(parentId, depth);
-        if (container && record.root.parentNode !== container) {
-            container.appendChild(record.root);
-        }
-        const parentRecord = liveCardRecords.get(parentId);
-        if (parentRecord) updateLiveCardCount(parentRecord);
+        if (container) takeIn(record, container);
         return record;
     }
 
@@ -1398,10 +1394,8 @@ export function createChatInstance({
             replies.syncCard(record, true);
             // The container nests a lineage-known parent (#636); the recursion
             // carries the chain up to the inserted root.
-            if (record.root.parentNode !== container) container.appendChild(record.root);
-            const parentRecord = liveCardRecords.get(record.parentGroupId);
-            ensureLiveCardVisible(parentRecord);
-            updateLiveCardCount(parentRecord);
+            takeIn(record, container);
+            ensureLiveCardVisible(liveCardRecords.get(record.parentGroupId));
             return;
         }
         syncBlockChrome(record);
@@ -2833,6 +2827,7 @@ export function createChatInstance({
             resayLiveCard(record);
         }
         replies.retranslateDerivedQuotes();  // a mounted derived question quote's lead, room label and aria follow the new dictionary
+        taskMaps.retranslate();  // a map's own words; its members' names are their authors'
     });
     window.addEventListener('ouro:language-changed', handleHistoryLanguage);
     async function loadOlderHistory() {
@@ -3313,11 +3308,11 @@ export function createChatInstance({
         () => { const current = reading.claim(); reading.stick = false; return current; }, reading.scroll, options);
     const historyReveal = createHistoryReveal({ pager: historyPager, reading, feed: messagesDiv, records: liveCardRecords,
         present: isInstanceVisible, expand: discloseLiveCard,
-        hydrate: hydrateShownDetails, pin: cardRowAnchors.pin, surface: replies.surface });
+        hydrate: hydrateShownDetails, pin: cardRowAnchors.pin, surface: taskMaps.surface });
     roomWork = createRoomWork({ page, asPanel, ws, statusBadge, messagesDiv, reading, stateSnapshots, revealQuestion,
         works: () => workState, liveCardRecords, pendingSubmissions, pendingSuggestedNames,
         cancelRunFromCard, refreshHeaderControlState, captureVisibleTimelineAnchor, restoreVisibleTimelineAnchor,
-        historyPager, showLatest, search: replies.search, surfaceRow: replies.surface, hostReady: hostStart.ready, hostBoot: () => hostStart.status().bootPhase });
+        historyPager, showLatest, search: replies.search, surfaceRow: taskMaps.surface, hostReady: hostStart.ready, hostBoot: () => hostStart.status().bootPhase, episodes });
     // Main's bar: Restart, Panic, the budget and the consciousness chip; a Project's bar is app.js's.
     header = asPanel ? null : createRoomHeader({ bar: pageHeader, ws, shade: roomWork, openDashboardTab,
         refreshState: refreshHeaderControlState });
@@ -3355,7 +3350,7 @@ export function createChatInstance({
         // Another place covers the room: a reader or file dialog its card opened closes, its place is kept; `pause`
         // (another place replaces it) also pauses what plays. Staged files stay.
         closeTransient: (pause) => { archive?.close(); roomWork?.leave(); keepPlace(); chatMedia.closeTransient(pause);
-            historyControls.hideNotice(); },
+            historyControls.hideNotice(); taskMaps.closeLists(); },
         // Away keeps the place, pausing paint and reads (room_retire.js).
         leave: () => {
             if (leaving) return;
@@ -3367,7 +3362,7 @@ export function createChatInstance({
             if (!wsUp() && ws.previouslyConnected?.()) hostStart.forget();
             roomWork?.leave(); keepPlace(); leaving = true; shown(); held.owed(); chatDecision.look(true); looks.reset(); visit += 1; historyControls.hideNotice();
             readReceipt.cancel(); historyReadAbort?.abort(); historyPager.suspend(); historyResyncScheduler.cancel();
-            rowSleep.destroy(); chatResizeObserver?.disconnect(); reviewHydrator.suspend(); replies.search.close();
+            rowSleep.destroy(); chatResizeObserver?.disconnect(); reviewHydrator.suspend(); replies.search.close(); taskMaps.closeLists();
             reading.suspend();
         },
         stay: () => {
@@ -3390,7 +3385,7 @@ export function createChatInstance({
             catchUp.cancel();
             historyReadAbort?.abort();
             composer.destroy();
-            replies.destroy();
+            replies.destroy(); taskMaps.dispose();
             rowMenu.destroy();
             rowSleep.destroy();
             offRefit();

@@ -3,9 +3,13 @@ import assert from 'node:assert/strict';
 
 import { createRowSleep } from '../modules/chat_row_sleep.js';
 
-// A feed of rows, its observers and its frames, by hand: a test fires what the browser would.
+// A feed of rows, its observers and its frames, by hand: a test fires what the browser would. A frame runs its
+// callbacks, then the IntersectionObserver reports every row observed since the frame before, as the browser does once
+// it laid them out: far, unless the test put the row in view. Held, it reports nothing (frames running back to back
+// before the page is laid out, or a late report); a report a test makes itself is that row's report.
 function stand() {
     const frames = [];
+    const inView = new Set();
     const observers = { changes: null, root: null, size: null, near: null };
     const fonts = new Map();
     const doc = { fonts: { addEventListener: (type, fn) => fonts.set(type, fn), removeEventListener: (type) => fonts.delete(type) },
@@ -57,18 +61,28 @@ function stand() {
             disconnect() { this.connected = false; }
         },
         IntersectionObserver: class {
-            constructor(callback, options) { this.callback = callback; this.options = options; this.watched = new Set(); observers.near = this; }
-            observe(target) { this.watched.add(target); }
-            unobserve(target) { this.watched.delete(target); }
-            disconnect() { this.watched.clear(); }
+            constructor(callback, options) {
+                this.options = options; this.watched = new Set(); this.unreported = new Set(); this.held = false;
+                this.callback = (entries) => { for (const { target } of entries) this.unreported.delete(target); callback(entries, this); };
+                observers.near = this;
+            }
+            observe(target) { if (!this.watched.has(target)) { this.watched.add(target); this.unreported.add(target); } }
+            unobserve(target) { this.watched.delete(target); this.unreported.delete(target); }
+            disconnect() { this.watched.clear(); this.unreported.clear(); }
+            report() {
+                if (this.held || !this.unreported.size) return;
+                this.callback([...this.unreported].map((target) => ({ target, isIntersecting: inView.has(target) })));
+            }
         },
     };
-    const run = (count = 1) => { for (let i = 0; i < count; i += 1) frames.splice(0).forEach((fn) => fn()); };
+    const run = (count = 1) => {
+        for (let i = 0; i < count; i += 1) { frames.splice(0).forEach((fn) => fn()); observers.near?.report(); }
+    };
     const show = (width) => { feed.clientWidth = width; observers.size.callback([]); };
     const added = (...rows) => { feed.append(...rows); observers.changes.callback([{ target: feed, addedNodes: rows }]); };
     const changed = (node) => observers.changes.callback([{ target: node, addedNodes: [] }]);
     const laid = () => feed.children.map((row) => row.hasAttribute('data-laid'));
-    return { feed, win, doc, fonts, observers, element, run, show, added, changed, laid, frames };
+    return { feed, win, doc, fonts, observers, element, run, show, added, changed, laid, frames, inView };
 }
 
 test('rows sleep only once laid out at a shown feed\'s width, two frames after they arrive', () => {
@@ -225,9 +239,100 @@ test('a row near the view never sleeps, one that leaves it sleeps again; only me
     assert.equal(control.hasAttribute('data-laid'), false, 'the history control never sleeps (its touch area reaches past it)');
 });
 
+test('a row the observer has not reported is neither near nor far: it stays awake through any number of frames', () => {
+    const s = stand();
+    createRowSleep({ feed: s.feed, win: s.win });
+    s.show(390);
+    const row = s.element();
+    s.observers.near.held = true;
+    s.added(row);
+    s.run(40);
+    assert.equal(row.hasAttribute('data-laid'), false, 'marked before its first layout, it would be skipped at the placeholder size');
+    assert.equal(s.frames.length, 0, 'waiting for its report, it asks for no frame');
+    s.observers.near.held = false;
+    s.run(1);
+    assert.equal(row.hasAttribute('data-laid'), false, 'reported far by the frame that laid it out');
+    s.run(1);
+    assert.equal(row.hasAttribute('data-laid'), true, 'it sleeps from the next frame');
+});
+
+test('a row first reported in view (the newest at the end the reader follows) never sleeps there', () => {
+    const s = stand();
+    createRowSleep({ feed: s.feed, win: s.win });
+    s.show(390);
+    const row = s.element();
+    s.inView.add(row);
+    s.added(row);
+    s.run(40);
+    assert.equal(row.hasAttribute('data-laid'), false);
+    s.observers.near.callback([{ target: row, isIntersecting: false }]);
+    s.run(1);
+    assert.equal(row.hasAttribute('data-laid'), false);
+    s.run(1);
+    assert.equal(row.hasAttribute('data-laid'), true, 'once the reader has left it behind, it sleeps');
+});
+
+test('a row put in again (a card moved to the end) is unknown until the observer reports it there', () => {
+    const s = stand();
+    const card = s.element('div', 'chat-live-card'), text = s.element('p'), other = s.element();
+    card.append(text);
+    s.feed.append(card, other);
+    createRowSleep({ feed: s.feed, win: s.win });
+    s.show(390);
+    s.run(2);
+    assert.deepEqual(s.laid(), [true, true], 'far from the view, both sleep');
+    s.observers.near.held = true;
+    card.remove();
+    s.added(card);
+    s.changed(text);
+    s.run(60);
+    assert.deepEqual(s.laid(), [true, false], 'moved and changed, it is awake, and where it now is nobody has said yet');
+    s.inView.add(card);
+    s.observers.near.held = false;
+    s.run(40);
+    assert.deepEqual(s.laid(), [true, false], 'reported in view at the end: it stays awake there');
+});
+
+test('a sleeping row moved with nothing in it changed wakes at once, and sleeps again once reported far', () => {
+    const s = stand();
+    const card = s.element('div', 'chat-live-card'), other = s.element();
+    s.feed.append(card, other);
+    const sleep = createRowSleep({ feed: s.feed, win: s.win });
+    s.show(390);
+    s.run(2);
+    assert.deepEqual(s.laid(), [true, true], 'far from the view, both sleep');
+    s.observers.near.held = true;
+    card.remove();
+    s.added(card);  // a card a late parent took in, or put at the end: only moved
+    assert.deepEqual(s.laid(), [true, false], 'the size it kept is the old place\'s: awake at once, laid out where it now is');
+    s.run(60);
+    assert.deepEqual(s.laid(), [true, false], 'until the observer says where it now is, it stays awake');
+    s.observers.near.held = false;
+    s.run(2);
+    assert.deepEqual(s.laid(), [true, true], 'reported far from the view, it sleeps again');
+    // Moved inside the reading owner's write: the owner settles the move (`flush`) before it measures the passage.
+    s.observers.near.held = true;
+    card.remove();
+    s.feed.append(card);
+    s.observers.changes.pending.push({ target: s.feed, addedNodes: [card] });
+    sleep.flush();
+    assert.equal(card.hasAttribute('data-laid'), false, 'awake before the passage is measured');
+    s.observers.near.held = false;
+    s.run(2);
+    assert.equal(card.hasAttribute('data-laid'), true);
+});
+
 test('without observers the module is inert, and a write may still ask it to settle', () => {
     const sleep = createRowSleep({ feed: {}, win: { requestAnimationFrame: () => 0 } });
     assert.doesNotThrow(() => { sleep.flush(); sleep.destroy(); }, 'a page without MutationObserver keeps working');
+    const s = stand();
+    delete s.win.IntersectionObserver;
+    s.feed.append(s.element());
+    const blind = createRowSleep({ feed: s.feed, win: s.win });
+    s.run(40);
+    assert.deepEqual(s.laid(), [false], 'without an IntersectionObserver no row is known to be far');
+    assert.equal(s.observers.changes, null, 'and nothing is observed');
+    assert.doesNotThrow(() => { blind.flush(); blind.destroy(); });
 });
 
 test('a restyle wakes every row and asks the reading owner to place the passage again', () => {
