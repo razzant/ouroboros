@@ -1,0 +1,278 @@
+# Branch-only, one-shot qualification for #5072. Never merged: this file and .github/qual-5072/ form one
+# QA commit directly above the product commit, whose only parent is the upstream baseline.
+#
+# THE ONE PLACE TO EDIT when the product's tests move: the four node-id lists below (Linux, Linux once-only,
+# Windows, macOS). Each id must exist in the product commit and PASS (skipped counts as red); filenames and
+# node names are checked before dispatch; the selected cases must actually pass. A case is listed only in the
+# job whose own OS guard lets it run: an id that skips on a job's OS is red, never a pass.
+name: qual-5072-scratch-witness
+
+on:
+  push:
+    branches: ['qual/5072-scratch-witness']
+
+permissions:
+  contents: read
+
+jobs:
+  witness:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 3 # QA commit, product commit, baseline
+          persist-credentials: false
+      # The same Node as ci.yml, for the once-only real nested Node/manager gate.
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+      # The same locked environment and shipped interpreter as the test jobs in ci.yml. Not installed
+      # editable: each product must be imported from its own checkout.
+      - uses: ./.github/actions/setup-python-env
+        id: setup_python
+        with:
+          install-project: 'false'
+          interpreter: shipped
+      - name: Paired witness in two private mount namespaces
+        shell: bash
+        run: |
+          set -euo pipefail
+          python="$(python -c 'import sys; print(sys.executable)')"
+          node_bin="$(command -v node)"
+          [ -n "$node_bin" ] && node --version | grep -q '^v22\.'
+          base="$RUNNER_TEMP/q5072"
+          mkdir -p "$base"
+          cat > "$base/linux-ids.txt" <<'IDS'
+          tests/test_test_environment.py::test_on_this_linux_host_the_choice_follows_the_mounts_serving_each_folder_and_falls_back_without_them
+          tests/test_test_environment.py::test_a_gate_in_the_parent_this_host_chooses_holds_the_deepest_nested_listener
+          tests/test_test_environment.py::test_an_alternate_that_cannot_be_allocated_falls_back_once_and_nothing_made_is_moved
+          tests/test_test_environment.py::test_a_disk_alternate_is_judged_by_the_mount_its_opened_folder_reports
+          tests/test_test_environment.py::test_a_gate_on_the_disk_parent_keeps_its_identity_and_release
+          tests/test_runner_runtime_environment.py::test_an_explicit_safe_test_parent_that_cannot_be_allocated_is_never_replaced
+          tests/test_diagnostic_retention.py::test_reports_a_nested_session_selects_under_the_shared_owner_are_read_after_it_byte_for_byte
+          tests/test_diagnostic_retention.py::test_a_live_data_session_under_an_owner_keeps_its_selected_report
+          tests/test_diagnostic_retention.py::test_a_nested_session_in_a_run_of_the_tests_own_holds_nothing_of_the_enclosing_run[green]
+          tests/test_diagnostic_retention.py::test_a_nested_session_in_a_run_of_the_tests_own_holds_nothing_of_the_enclosing_run[nested-red]
+          tests/test_diagnostic_retention.py::test_a_nested_session_in_a_run_of_the_tests_own_holds_nothing_of_the_enclosing_run[outer-red]
+          tests/test_context_gate.py::test_an_unselected_context_gate_report_is_readable_at_its_printed_path_after_its_owner
+          tests/test_test_environment.py::test_a_disk_alternate_must_be_short_in_bytes_where_it_resolves
+          tests/test_test_environment.py::test_the_bulky_parent_is_linux_only_starts_from_tmp_and_keeps_tmp_whenever_unsure
+          tests/test_test_environment.py::test_a_parent_inside_a_checkout_or_any_git_tree_is_refused_and_a_plain_one_is_not
+          tests/test_diagnostic_retention.py::test_a_report_whose_holder_is_ambiguous_keeps_the_whole_root_and_a_failed_marker_is_loud
+          tests/test_diagnostic_retention.py::test_an_outer_tests_folder_outside_the_run_is_held_from_its_basetemp_never_from_inside
+          tests/test_diagnostic_retention.py::test_an_undeclared_child_holding_a_deeper_hold_is_left_whole_and_only_the_active_test_is_named
+          tests/test_diagnostic_retention.py::test_ordinary_text_and_older_formats_are_never_read_as_a_child_marker
+          IDS
+          cat > "$base/linux-once-ids.txt" <<'IDS'
+          tests/test_runner_runtime_environment.py::test_real_gate_runs_nested_node_and_manager_despite_bad_path_and_long_temp
+          tests/test_diagnostic_retention.py::test_a_report_reached_through_a_folder_not_made_yet_and_dot_dot_is_held_where_it_will_be
+          tests/test_diagnostic_retention.py::test_a_folder_that_cannot_take_its_marker_is_held_from_the_root_instead
+          tests/test_diagnostic_retention.py::test_a_report_is_not_told_kept_when_a_second_holder_and_the_root_both_refuse_a_marker
+          tests/test_diagnostic_retention.py::test_a_nested_session_may_take_the_outer_tests_own_folder_as_its_report_folder
+          tests/test_diagnostic_retention.py::test_a_nested_session_under_a_basetemp_outside_the_run_keeps_its_report_in_the_outer_tests_folder
+          tests/test_diagnostic_retention.py::test_a_junit_file_spelled_with_an_environment_variable_is_held_where_its_writer_puts_it
+          tests/test_diagnostic_retention.py::test_a_nested_session_holds_a_report_in_the_outer_folder_only_under_that_folders_run_owner
+          tests/test_runner_runtime_environment.py::test_a_pending_body_adoption_is_refused_before_any_root_is_made
+          tests/test_test_environment.py::test_bulky_temp_dir_judges_each_parent_before_allocation_and_never_falls_back_into_git
+          tests/test_delegated_verification_scratch.py::test_scratch_fact_names_the_fallback_parent_when_the_bulky_one_is_inside_git
+          tests/test_runner_runtime_environment.py::test_safe_launcher_default_is_short_and_explicit_parent_still_wins[default-short]
+          tests/test_test_environment.py::test_every_pytest_process_takes_a_short_sibling_session_root[launcher]
+          tests/test_diagnostic_retention.py::test_a_fixture_phase_selecting_the_active_folder_names_only_that_test[home-setup]
+          tests/test_diagnostic_retention.py::test_a_fixture_phase_selecting_the_active_folder_names_only_that_test[home-finalizer]
+          tests/test_diagnostic_retention.py::test_a_fixture_phase_selecting_the_active_folder_names_only_that_test[external-setup]
+          tests/test_diagnostic_retention.py::test_a_fixture_phase_selecting_the_active_folder_names_only_that_test[external-finalizer]
+          IDS
+          sed -i 's/^ *//' "$base/linux-ids.txt" "$base/linux-once-ids.txt"
+          status=0
+          for mode in disk fallback; do
+            out="$base/$mode"
+            once=()
+            [ "$mode" = disk ] && once=(--once-ids "$base/linux-once-ids.txt")
+            mkdir -p "$out/home" "$base/var-tmp-$mode"
+            chmod 1777 "$base/var-tmp-$mode"
+            # Root only to mount, inside a namespace that dies with this command; the witness itself runs
+            # as the runner user with a synthetic HOME and an empty environment. PATH keeps the shipped
+            # Python and the pinned Node first; the gate must find that Node, not skip.
+            sudo unshare --mount --propagation private -- bash -euo pipefail -c '
+              mode=$1 disk_dir=$2 uid=$3 gid=$4
+              shift 4
+              mount -t tmpfs -o mode=1777,size=2g tmpfs /tmp
+              if [ "$mode" = disk ]; then
+                mount --bind "$disk_dir" /var/tmp
+              else
+                mount -t tmpfs -o mode=1777,size=2g tmpfs /var/tmp
+              fi
+              findmnt -T /tmp -o TARGET,FSTYPE,OPTIONS
+              findmnt -T /var/tmp -o TARGET,FSTYPE,OPTIONS
+              exec setpriv --reuid="$uid" --regid="$gid" --clear-groups -- "$@"
+            ' mount-and-drop "$mode" "$base/var-tmp-$mode" "$(id -u)" "$(id -g)" \
+              env -i HOME="$out/home" LANG=C.UTF-8 OUROBOROS_PREFLIGHT_REQUIRE_NODE=1 OUROBOROS_PREFLIGHT_REQUIRE_PLUGINS=1 \
+              PATH="$(dirname "$python"):$(dirname "$node_bin"):/usr/local/bin:/usr/bin:/bin" \
+              "$python" .github/qual-5072/witness.py --mode "$mode" --repo "$PWD" --out "$out" --python "$python" \
+              --ids "$base/linux-ids.txt" "${once[@]}" \
+              || status=1
+            if [ -f "$out/summary.md" ]; then
+              cat "$out/summary.md" >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "## #5072 witness, $mode: FAIL (no report written)" >> "$GITHUB_STEP_SUMMARY"
+              status=1
+            fi
+          done
+          exit "$status"
+
+      - name: Final product tree checks (structural, size, Ruff F)
+        if: ${{ !cancelled() && steps.setup_python.outcome == 'success' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python="$(python -c 'import sys; print(sys.executable)')"
+          out="$RUNNER_TEMP/q5072/final"
+          mkdir -p "$out/home"
+          status=0
+          env -i HOME="$out/home" LANG=C.UTF-8 PYTHONDONTWRITEBYTECODE=1 \
+            PATH="$(dirname "$python"):$(dirname "$(command -v node)"):/usr/local/bin:/usr/bin:/bin" \
+            "$python" .github/qual-5072/witness.py --mode final --repo "$PWD" --out "$out" --python "$python" \
+            || status=1
+          if [ -s "$out/summary.md" ]; then
+            cat "$out/summary.md" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "## #5072 witness, final: FAIL (summary_missing)" >> "$GITHUB_STEP_SUMMARY"
+            status=1
+          fi
+          exit "$status"
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - uses: ./.github/actions/setup-python-env
+        with:
+          install-project: 'false'
+          interpreter: shipped
+      - name: One compact Windows pass
+        shell: bash
+        env:
+          PYTHONUTF8: '1'
+          OUROBOROS_PREFLIGHT_REQUIRE_PLUGINS: '1' # a missing plugin fails, never skips
+        run: |
+          set -euo pipefail
+          python="$(python -c 'import sys; print(sys.executable)')"
+          base="$RUNNER_TEMP/q5072"
+          mkdir -p "$base"
+          # Selected-output retention only: no POSIX symlink or mount cases on Windows.
+          cat > "$base/windows-ids.txt" <<'IDS'
+          tests/test_diagnostic_retention.py::test_a_report_reached_through_a_folder_not_made_yet_and_dot_dot_is_held_where_it_will_be
+          tests/test_diagnostic_retention.py::test_a_folder_that_cannot_take_its_marker_is_held_from_the_root_instead
+          tests/test_diagnostic_retention.py::test_a_nested_session_may_take_the_outer_tests_own_folder_as_its_report_folder
+          tests/test_diagnostic_retention.py::test_a_nested_session_under_a_basetemp_outside_the_run_keeps_its_report_in_the_outer_tests_folder
+          tests/test_diagnostic_retention.py::test_a_junit_file_spelled_with_an_environment_variable_is_held_where_its_writer_puts_it
+          tests/test_diagnostic_retention.py::test_a_nested_session_holds_a_report_in_the_outer_folder_only_under_that_folders_run_owner
+          tests/test_runner_runtime_environment.py::test_a_pending_body_adoption_is_refused_before_any_root_is_made
+          tests/test_diagnostic_retention.py::test_reports_a_nested_session_selects_under_the_shared_owner_are_read_after_it_byte_for_byte
+          tests/test_diagnostic_retention.py::test_a_live_data_session_under_an_owner_keeps_its_selected_report
+          tests/test_diagnostic_retention.py::test_a_nested_session_in_a_run_of_the_tests_own_holds_nothing_of_the_enclosing_run[green]
+          tests/test_diagnostic_retention.py::test_a_nested_session_in_a_run_of_the_tests_own_holds_nothing_of_the_enclosing_run[nested-red]
+          tests/test_diagnostic_retention.py::test_a_nested_session_in_a_run_of_the_tests_own_holds_nothing_of_the_enclosing_run[outer-red]
+          tests/test_context_gate.py::test_an_unselected_context_gate_report_is_readable_at_its_printed_path_after_its_owner
+          tests/test_diagnostic_retention.py::test_only_a_name_surrogate_reparse_point_on_the_way_is_read_as_a_link[deduplicated]
+          tests/test_diagnostic_retention.py::test_only_a_name_surrogate_reparse_point_on_the_way_is_read_as_a_link[cloud]
+          tests/test_diagnostic_retention.py::test_only_a_name_surrogate_reparse_point_on_the_way_is_read_as_a_link[junction]
+          tests/test_diagnostic_retention.py::test_only_a_name_surrogate_reparse_point_on_the_way_is_read_as_a_link[symlink]
+          tests/test_test_environment.py::test_a_gate_keeps_its_former_temp_even_inside_a_git_tree
+          tests/test_diagnostic_retention.py::test_a_junction_is_never_walked_or_read_for_a_declaration_and_goes_only_as_a_link
+          IDS
+          sed -i 's/^ *//' "$base/windows-ids.txt"
+          status=0
+          "$python" .github/qual-5072/witness.py --mode windows --repo "$GITHUB_WORKSPACE" --out "$base/windows" \
+            --python "$python" --ids "$base/windows-ids.txt" || status=1
+          if [ -f "$base/windows/summary.md" ]; then
+            cat "$base/windows/summary.md" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "## #5072 witness, windows: FAIL (no report written)" >> "$GITHUB_STEP_SUMMARY"
+            status=1
+          fi
+          exit "$status"
+
+  macos:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 3 # QA commit, product commit, baseline
+          persist-credentials: false
+      - uses: ./.github/actions/setup-python-env
+        with:
+          install-project: 'false'
+          interpreter: shipped
+      - name: The product cases on the case-insensitive volume
+        shell: bash
+        run: |
+          set -euo pipefail
+          python="$(python -c 'import sys; print(sys.executable)')"
+          base="$RUNNER_TEMP/q5072"
+          mkdir -p "$base/home" "$base/tmp" "$base/evidence"
+          # HEAD must be the two-file QA commit directly above the product commit.
+          want=$'.github/qual-5072/witness.py\n.github/workflows/qual-5072-scratch-witness.yml'
+          for ref in HEAD HEAD^; do
+            [ "$(git rev-list --parents -n 1 "$ref" | awk '{print NF}')" = 2 ] || {
+              echo "## #5072 macOS: FAIL (single_parent_required)" | tee -a "$GITHUB_STEP_SUMMARY"; exit 1; }
+          done
+          [ "$(git diff --no-renames --name-only HEAD^ HEAD | LC_ALL=C sort)" = "$want" ] || {
+            echo "## #5072 macOS: FAIL (HEAD is not the two-file QA commit)"; exit 1; }
+          git worktree add --detach "$base/product" HEAD^ > "$base/worktree.log" 2>&1 || {
+            echo "## #5072 macOS: FAIL (no product checkout at HEAD^)"; exit 1; }
+          run() { env -i HOME="$base/home" TMPDIR=/tmp LANG=C.UTF-8 \
+            PATH="$(dirname "$python"):/usr/local/bin:/usr/bin:/bin" "$@"; }
+          # The requested macOS cases. Read with a shell loop, not sed -i: this runner's bash is 3.2 and its
+          # sed needs an argument. Every id must PASS here; a skip is red, so an id whose own guard skips on
+          # this OS must not be listed.
+          cat > "$base/mac-ids.txt" <<'IDS'
+          tests/test_diagnostic_retention.py::test_reports_a_nested_session_selects_under_the_shared_owner_are_read_after_it_byte_for_byte
+          tests/test_diagnostic_retention.py::test_a_test_folder_selected_in_another_case_is_named_as_its_basetemp_lists_it
+          tests/test_diagnostic_retention.py::test_a_root_spelled_through_a_link_and_by_its_real_path_reads_one_hold_alike
+          tests/test_test_environment.py::test_a_gate_keeps_its_former_temp_even_inside_a_git_tree
+          IDS
+          mac_ids=()
+          while IFS= read -r line; do
+            line="${line#"${line%%[![:space:]]*}"}"
+            if [ -n "$line" ]; then mac_ids+=("$line"); fi
+          done < "$base/mac-ids.txt"
+          [ "${#mac_ids[@]}" -gt 0 ] || { echo "## #5072 macOS: FAIL (no node ids)"; exit 1; }
+          # The place the test will use must ignore case: two spellings of one folder, different as strings
+          # and the same by identity. realpath of /tmp is a different fact and proves nothing here.
+          run "$python" -I -S -c 'import os,sys,tempfile; b=tempfile.mkdtemp(prefix="q5072-case-"); u=os.path.join(b,"CaseProbe"); l=os.path.join(b,"caseprobe"); os.mkdir(u); sys.exit(0 if u!=l and os.path.isdir(l) and os.path.samefile(u,l) else 3)' || {
+            echo "## #5072 macOS: case-insensitive volume UNVERIFIED (not green)"; exit 1; }
+          status=0; SECONDS=0
+          ( cd "$base/product" && run "$python" -I -S "$base/product/scripts/safe_test.py" --evidence-dir "$base/evidence" -- \
+              "$python" -m pytest -o addopts= -p no:cacheprovider -q --junitxml="$base/mac-junit.xml" \
+              "${mac_ids[@]}" \
+            ) > "$base/mac.log" 2>&1 || status=1
+          "$python" -I -S - "$status" "$base/mac-junit.xml" "$SECONDS" "$GITHUB_WORKSPACE/.github/qual-5072/witness.py" "${mac_ids[@]}" <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          import importlib.util
+          import sys
+          import xml.etree.ElementTree as ET
+
+          code, path, wall, witness_path, *ids = sys.argv[1:]
+          report, state = None, "junit_unavailable"
+          try:
+              spec = importlib.util.spec_from_file_location("qual_5072_witness", witness_path)
+              module = importlib.util.module_from_spec(spec)
+              spec.loader.exec_module(module)  # the witness's own reader; its main() stays unrun
+              report = module.read_junit(path, ids)
+          except (OSError, ET.ParseError, AttributeError) as exc:
+              state = f"junit_unreadable:{type(exc).__name__}"
+          if report is not None:
+              state = "passed" if (report["total"] == report["passed"] == len(ids)
+                                   and not report["missing_required"] and not report["not_passed"]) else "not_all_passed"
+          ok = code == "0" and state == "passed"
+          print(f"## #5072 macOS: {'PASS' if ok else 'FAIL'} — {len(ids)} requested node ids: {state}; exit={code}; wall={wall}s")
+          if not ok and report is not None:
+              print(f"   junit total={report['total']} passed={report['passed']}; "
+                    f"not_passed={report['not_passed']}; missing={report['missing_required']}")
+          sys.exit(0 if ok else 1)
+          PY
