@@ -61,8 +61,8 @@ from ouroboros.config import runtime_setting
 from ouroboros._usage_response import (
     _RESPONSE_METADATA_LABEL_MAX_CHARS,  # noqa: F401 -- retained for the llm facade
     _bounded_response_metadata_label, _reported_token_count, cache_pricing_usage, cache_read_count, cache_write_total,
-    malformed_token_counts, normalize_go_price, observed_processing_mode, preserve_round_finish, response_reported_price,
-    sdk_choice_has_finish_reason, text_token_counts,
+    malformed_token_counts, normalize_go_price, observed_processing_mode, preserve_round_finish, provider_cost_value,
+    response_reported_price, sdk_choice_has_finish_reason, text_token_counts,
 )
 from ouroboros.event_usage import REPORTED_TOKENS_KEY, event_token_counts
 from ouroboros.llm_stream import LATER_OUTPUT_LIMIT_USAGE_KEY, AssembledResponse
@@ -99,6 +99,19 @@ def _project_openai_family_system(target: Dict[str, Any], messages: List[Dict[st
     keep_marked = bool(target.get("supports_openrouter_extensions")) and supports_message_cache_control(
         str(target.get("resolved_model") or ""))
     return project_declared_system_prefix(target, messages, keep_marked=keep_marked)
+
+
+def aimlapi_reported_cost(resp_dict: Any) -> Optional[float]:
+    """The USD amount AI/ML API charged for one reply, read from ``meta.usage.usd_spent``.
+
+    A non-streamed reply carries ``meta`` at the top level; a stream carries it on its last frame, which the
+    stream assembler keeps on the assembled body. Absent or malformed (and a stream cut before that frame) stays
+    unknown (``None``); an explicit ``0`` is a reported zero."""
+    meta = resp_dict.get("meta") if isinstance(resp_dict, dict) else None
+    usage = meta.get("usage") if isinstance(meta, dict) else None
+    if not isinstance(usage, dict) or "usd_spent" not in usage:
+        return None
+    return provider_cost_value(usage["usd_spent"])
 
 
 def local_server_route(target: Dict[str, Any]) -> bool:
@@ -618,6 +631,8 @@ class _OpenAICompatibleLaneMixin:
         responses_facts = None
         cost, cost_invalid, cost_basis = response_reported_price(
             resp_dict, dict(resp_dict.get("usage") or {}), getattr(wire_completion, "total_cost_usd", None))
+        if target.get("provider") == "aimlapi" and cost is None and not cost_invalid:
+            cost = aimlapi_reported_cost(resp_dict)  # the reply's own charged amount; unknown stays None
         if responses_route(target):
             # Only an explicit incomplete_details.reason is a reported ending; completed Chat labels are synthesized.
             details = resp_dict.get("incomplete_details") if resp_dict.get("status") == "incomplete" else None

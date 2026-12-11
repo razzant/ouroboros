@@ -637,7 +637,7 @@ def processing_transport_modes(target: Mapping[str, Any]) -> tuple[str, ...] | N
     provider = target.get("provider")
     surface = target.get("api_surface")
     chat = surface in (None, "", "chat_completions", "chat.completions")
-    if chat and provider in {"local", "deepseek", "minimax", "zai", "cloudru", "gigachat", "openai-compatible"}:
+    if chat and provider in {"local", "deepseek", "minimax", "zai", "aimlapi", "cloudru", "gigachat", "openai-compatible"}:
         # These host adapters offer ordinary service without a native preference field.
         return ("standard",)
     if provider_reported_cost_only(target):

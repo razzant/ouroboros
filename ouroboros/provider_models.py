@@ -37,6 +37,11 @@ def resolve_minimax_base_url(region: str = "") -> str:
 # the fingerprint is already unique per provider+model).
 DEEPSEEK_BASE_URL = "https://api.deepseek.com/v1"
 
+# AI/ML API serves one OpenAI-compatible endpoint (chat/completions, models) with a
+# Bearer key. Fixed on purpose, like DeepSeek: the key only ever goes to this host;
+# a proxy or mirror belongs to the generic openai-compatible slot.
+AIMLAPI_BASE_URL = "https://api.aimlapi.com/v1"
+
 # Z.ai (Zhipu / GLM) serves one OpenAI-compatible API surface on two plans that
 # share the same key: pay-as-you-go and the subscription Coding Plan. The plan
 # selects the endpoint (analogous to MiniMax regions); the PAYG endpoint is the
@@ -181,6 +186,7 @@ PROVIDER_KINDS: dict[str, KindSpec] = {
     "deepseek": KindSpec("DeepSeek", (("api_key", "DEEPSEEK_API_KEY", True),)),
     "zai": KindSpec("Z.ai (GLM)", (("api_key", "ZAI_API_KEY", True), ("plan", "ZAI_PLAN", False))),
     "minimax": KindSpec("MiniMax", (("api_key", "MINIMAX_API_KEY", True), ("region", "MINIMAX_REGION", False))),
+    "aimlapi": KindSpec("AI/ML API", (("api_key", "AIMLAPI_API_KEY", True),)),
     "cloudru": KindSpec("Cloud.ru Foundation Models", (
         ("api_key", "CLOUDRU_FOUNDATION_MODELS_API_KEY", True),
         ("base_url", "CLOUDRU_FOUNDATION_MODELS_BASE_URL", False))),
@@ -713,6 +719,18 @@ DEEPSEEK_DIRECT_DEFAULTS = {
     # for explicit owner selection only.
 }
 
+AIMLAPI_DIRECT_DEFAULTS = {
+    # Ids from the live catalog (GET https://api.aimlapi.com/v1/models?include=all, read 2026-12-07), rows of
+    # type openai/chat-completions. Both list tools, streaming and image input; the light model is the cheap one.
+    "main": "aimlapi::anthropic/claude-sonnet-5.5",
+    "heavy": "",
+    "light": "aimlapi::google/gemini-3.8-flash",
+    "vision": "aimlapi::google/gemini-3.8-flash",
+    "fallback": "aimlapi::google/gemini-3.8-flash",
+    # No deep_self_review default: no window measurement of this route exists yet, so the slot follows the
+    # MiniMax/Z.ai clear-instead-of-fill path; owners can opt in manually.
+}
+
 ANTHROPIC_DIRECT_DEFAULTS = {
     "main": "anthropic::claude-opus-5-5",
     "heavy": "",
@@ -732,6 +750,7 @@ DIRECT_PROVIDER_DEFAULTS = {
     "minimax": MINIMAX_DIRECT_DEFAULTS,
     "deepseek": DEEPSEEK_DIRECT_DEFAULTS,
     "zai": ZAI_DIRECT_DEFAULTS,
+    "aimlapi": AIMLAPI_DIRECT_DEFAULTS,
 }
 
 # Review panels are declared as provider ROLE sequences, one seat per role, then
@@ -748,6 +767,7 @@ DIRECT_PROVIDER_REVIEW_ROLES = {
     "minimax": ("main", "light", "light"),
     "deepseek": ("main",),
     "zai": ("main",),
+    "aimlapi": ("main",),
 }
 
 # Direct-provider id spellings (with ``migrate_model_value``), shipped: a catalog confirms a current id, never a

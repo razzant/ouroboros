@@ -38,6 +38,7 @@ from ouroboros.provider_connections import (
 )
 from ouroboros.provider_models import (
     ACTIVE_MODEL_SETTING_KEYS,
+    AIMLAPI_BASE_URL,
     CONNECTIONS_KEY,
     DEEPSEEK_BASE_URL,
     RouteParts,
@@ -492,6 +493,9 @@ def _kind_target(provider: str, get: Any, connection: str, configured: Any) -> D
         # intended for supported tools only).
         return {"api_key": get("api_key", ""), "base_url": resolve_zai_base_url(get("plan", "")),
                 "default_headers": {}, **_DIRECT_LANE}
+    if provider == "aimlapi":
+        # One official endpoint, never owner-configurable: the key goes only to this host.
+        return {"api_key": get("api_key", ""), "base_url": AIMLAPI_BASE_URL, "default_headers": {}, **_DIRECT_LANE}
     if provider == "cloudru":
         return {"api_key": get("api_key", ""),
                 "base_url": (get("base_url", "") or "").strip() or "https://foundation-models.api.cloud.ru/v1",
@@ -866,7 +870,7 @@ class _ProviderRoutingMixin:
             return resolved_model
         if provider == "claudexor":
             return f"claudexor::{resolved_model}"
-        known = provider in {"openai", "anthropic", "cloudru", "gigachat", "minimax", "deepseek", "zai"}
+        known = provider in {"openai", "anthropic", "cloudru", "gigachat", "minimax", "deepseek", "zai", "aimlapi"}
         return f"{provider if known else 'openai-compatible'}/{resolved_model}"
 
     def _resolve_remote_target(

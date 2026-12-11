@@ -136,7 +136,7 @@ export const isLocalFilesystemSource = (value) => /^(?:[/~]|\\|[a-z]:[/\\]|\.\.?
 // Owner-facing order of the direct API providers. OpenRouter first because an
 // unprefixed model id routes through it; the rest follow the settings order.
 export const API_PROVIDER_ORDER = ['openrouter', 'openai', 'anthropic', 'deepseek',
-    'zai', 'minimax', 'cloudru', 'gigachat', 'openai-compatible'];
+    'zai', 'minimax', 'aimlapi', 'cloudru', 'gigachat', 'openai-compatible'];
 
 
 // Credential shapes that make a provider usable, mirroring the runtime's
@@ -152,6 +152,7 @@ const API_PROVIDER_CREDENTIALS = {
     deepseek: [['DEEPSEEK_API_KEY']],
     zai: [['ZAI_API_KEY']],
     minimax: [['MINIMAX_API_KEY']],
+    aimlapi: [['AIMLAPI_API_KEY']],
     cloudru: [['CLOUDRU_FOUNDATION_MODELS_API_KEY']],
     gigachat: [['GIGACHAT_CREDENTIALS'], ['GIGACHAT_USER', 'GIGACHAT_PASSWORD']],
     'openai-compatible': [['OPENAI_COMPATIBLE_BASE_URL'], ['OPENAI_BASE_URL', 'OPENAI_API_KEY']],
