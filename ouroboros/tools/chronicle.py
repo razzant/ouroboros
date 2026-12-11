@@ -357,8 +357,8 @@ def host_stamp(root: Any, task_ids: Iterable[Any], *, rows: Iterable[Any] = ()) 
 
 def _quote_resolver(root: Path, lineage: Dict[str, Any],
                     positions: Optional[Dict[str, int]] = None) -> QuoteResolver:
-    """``address -> (the row's quotable words, author kind)`` for ``verify_quotes``; reads chat, takes no lock.
-    The words are ``quote_words``: never a host label rendered beside a typed reaction carrier's own text."""
+    """``address -> (sources, author kind)`` for ``verify_quotes``; reads chat, takes no lock. The sources are
+    ``quote_parts``, one per field, ``()`` when the row holds none of its speaker's words (a press, a host's card)."""
     def resolve(address: Any) -> Optional[Tuple[QuoteSource, str]]:
         try:
             row, found = chat_chain.resolve_row(root, address)
@@ -1230,12 +1230,17 @@ def _source_texts(ctx: Any, root: Path, ref: Dict[str, Any]) -> List[str]:
 
 
 def _task_final_quote_parts(root: Path, task_id: str) -> tuple[str, ...]:
-    """The last outgoing row's own words, with a quiz's fields kept separate. A wordless reaction does not replace them."""
+    """The task's last own words, a quiz's fields apart; skip known host cards, not quizzes of unknown authorship."""
+    from ouroboros.answer_facts import question_parts  # D15->D09 is lazy-only
+
     final = ()
     for _address, row, _pos in chat_chain.iter_rows(root):
         if (str(row.get("task_id") or "") == task_id and str(row.get("direction") or "") in ("out", "outgoing")
                 and not wordless_reaction(row)):
-            final = quote_parts(row, root) if row.get("type") == "quiz" else (quote_words(row, root),)
+            if row.get("type") != "quiz":
+                final = (quote_words(row, root),)
+            elif (parts := question_parts(row, root)) != ():
+                final = parts or ()
     return final
 
 

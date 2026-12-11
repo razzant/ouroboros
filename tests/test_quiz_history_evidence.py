@@ -161,6 +161,180 @@ def test_task_mark_quotes_the_last_outgoing_quiz_one_field_at_a_time(runtime):
         assert mark(quote)["reason"] == "quote_mismatch"
 
 
+# The words the host writes on the card that confirms a job on a named computer (delegate_start_claims), copied here
+# so that a model's card can use exactly the same ones.
+COMPUTER_QUESTION = "**Run this job once on the named computer?**\n\nSynthetic job for test-host."
+COMPUTER_LABELS = ("Run once on this computer", "Do not start")
+COMPUTER_WORDS = ("Run this job once on the named computer?", *COMPUTER_LABELS)
+
+
+def _publish(runtime, quiz_id, question, labels, **asked):
+    """A card as its writers publish it: the asking task's card (``record_asked``), then the bus's chat row."""
+    from tests._dialogue import chat_rows
+
+    block = record_asked(runtime.root, runtime.task["id"], quiz_id=quiz_id, chat_id=1, question=question,
+                         options=list(labels), **asked)
+    sent = [{"label": label} for label in labels]
+    ok, detail = runtime.bridge.send_quiz(1, quiz_id, block["question"], sent, task_id=runtime.task["id"],
+                                          wait_for_answer=bool(block.get("wait_for_answer")))
+    assert ok, detail
+    [row] = [row for row in chat_rows(runtime.root) if row.get("type") == "quiz" and row["quiz"]["quiz_id"] == quiz_id]
+    return row
+
+
+def _publish_legacy(task_id, quiz_id):
+    """The fields an earlier bus wrote, without the provenance mark."""
+    return message_bus.log_chat(
+        "out", 1, 0, COMPUTER_QUESTION, task_id=task_id, record_type="quiz", feed=True, require_write=True,
+        client_message_id=f"quiz_publication:{task_id}:{quiz_id}",
+        quiz={"quiz_id": quiz_id, "wait_for_answer": False, "options": [{"label": label} for label in COMPUTER_LABELS],
+              "stake": "", "assumption": "", "state": "open"},
+    )
+
+
+def _at(row):
+    from ouroboros.chat_chain import format_address, row_address
+
+    return format_address(row_address(row))
+
+
+def _quotable(runtime, row, text, speaker="ouroboros"):
+    """A memory write's quote of ``text`` as ``speaker``'s words at the row's address (``check_quotes``)."""
+    from ouroboros.tools.chronicle import check_quotes
+
+    return check_quotes(runtime.root, [{"address": _at(row), "speaker": speaker, "text": text}]) == (True, None)
+
+
+def _mark(runtime, quote, **target):
+    """``memory_mark`` with an exact quote of one target: a row's ``address`` or a ``task_id``'s last own words."""
+    from ouroboros.tools.chronicle import _memory_mark
+    from ouroboros.tools.registry import ToolContext
+
+    ctx = ToolContext(repo_dir=runtime.root, drive_root=runtime.root, task_id=runtime.task["id"], current_chat_id=1)
+    return json.loads(_memory_mark(ctx, text="Remember this decision", quote=quote, **target))
+
+
+def test_a_computer_card_row_alone_keeps_the_hosts_words_from_the_asking_task(runtime, monkeypatch):
+    """The host publishes its Run once card under the asking task. The new row carries a neutral mark that decides
+    without the task store; the fingerprint stays on the task's card, and the confirmation reads it as before."""
+    from ouroboros import task_store
+    from ouroboros.answer_facts import question_parts
+    from ouroboros.owner_quiz import ComputerOffer
+
+    task_id = runtime.task["id"]
+    message_bus.log_chat("out", 1, 0, "Earlier setup.", task_id=task_id, ts="2026-10-01T00:00:00Z")
+    card = _publish(runtime, "one-computer", COMPUTER_QUESTION, COMPUTER_LABELS, wait_for_answer=True,
+                    _computer_offer=ComputerOffer("fingerprint-synthetic"))
+    assert card["quiz"]["computer_offer"] is True and "fingerprint-synthetic" not in json.dumps(card)
+    [frame] = [frame for frame in runtime.frames if frame.get("type") == "quiz"]
+    assert "computer_offer" not in frame and "fingerprint-synthetic" not in json.dumps(frame)
+    assert quiz_states(runtime.root, task_id)["one-computer"]["computer_offer"] == "fingerprint-synthetic"
+
+    def unread(*_args, **_kwargs):
+        raise AssertionError("a marked row needs no task store read")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(task_store, "read_document", unread)
+        assert question_parts(card, runtime.root) == ()
+    for words in COMPUTER_WORDS:
+        assert not _quotable(runtime, card, words) and not _quotable(runtime, card, words, speaker="human")
+        for target in ({"address": _at(card)}, {"task_id": task_id}):
+            assert _mark(runtime, words, **target)["reason"] == "quote_mismatch"
+    assert _mark(runtime, "Earlier setup.", task_id=task_id)["ok"]  # the host's card is not the task's last words
+    assert _answer(runtime, "one-computer", request_id="one-computer-run", index=0)[0] == 200
+    [answer] = _facts(runtime)
+    assert not _quotable(runtime, answer, COMPUTER_LABELS[0], speaker="human")  # a press is never the presser's words
+    block = quiz_states(runtime.root, task_id)["one-computer"]
+    assert ((block["computer_offer"], block["state"], block["answered_index"])
+            == ("fingerprint-synthetic", "answered", 0))  # the confirmation's own card, as before
+
+
+def test_an_unmarked_older_card_row_reads_the_asking_tasks_stored_offer(runtime, monkeypatch):
+    """A row the bus published before the mark holds only the card's fields. It is read against the asking task's
+    card: a kept offer makes its words the host's; an ordinary card, kept or evicted, keeps them the task's."""
+    from ouroboros import task_store
+    from ouroboros.answer_facts import question_parts
+    from ouroboros.owner_quiz import ComputerOffer
+    from ouroboros.store import StoreBusy
+    from ouroboros.tools.chronicle import _task_final_quote_parts
+
+    task_id = runtime.task["id"]
+    record_asked(runtime.root, task_id, quiz_id="older-computer", chat_id=1, question=COMPUTER_QUESTION,
+                 options=list(COMPUTER_LABELS), _computer_offer=ComputerOffer("fingerprint-older"))
+    record_asked(runtime.root, task_id, quiz_id="older-model", chat_id=1, question=COMPUTER_QUESTION,
+                 options=list(COMPUTER_LABELS))
+    model, evicted, computer = (_publish_legacy(task_id, quiz_id)
+                                for quiz_id in ("older-model", "older-gone", "older-computer"))
+    reads, read = [], task_store.read_document
+
+    def counted(*args, **kwargs):
+        reads.append(args[1:2])
+        return read(*args, **kwargs)
+
+    monkeypatch.setattr(task_store, "read_document", counted)
+    for words in COMPUTER_WORDS:
+        assert not _quotable(runtime, computer, words)
+        assert _quotable(runtime, model, words) and _quotable(runtime, evicted, words)
+    assert (task_id,) in reads  # the unmarked rows were read against the asking task's card
+    assert _task_final_quote_parts(runtime.root, task_id) == (COMPUTER_QUESTION, *COMPUTER_LABELS)
+
+    def busy(*_args, **_kwargs):
+        raise StoreBusy("synthetic")
+
+    monkeypatch.setattr(task_store, "read_document", busy)
+    assert question_parts(model, runtime.root) is None
+    assert _task_final_quote_parts(runtime.root, task_id) == ()
+
+
+def test_missing_legacy_document_leaves_authorship_and_last_words_unknown(runtime):
+    from ouroboros.answer_facts import question_parts
+    from ouroboros.task_store import read_document
+
+    task_id = "older-absent-task"
+    previous = "Earlier setup."
+    message_bus.log_chat("out", 1, 0, previous, task_id=task_id, ts="2026-10-01T00:00:00Z")
+    assert _mark(runtime, previous, task_id=task_id)["ok"]
+    card = _publish_legacy(task_id, "older-no-document")
+    assert read_document(runtime.root, task_id) is None
+    assert question_parts(card, runtime.root) is None
+    assert not _quotable(runtime, card, COMPUTER_WORDS[0])
+    for quote in (previous, *COMPUTER_WORDS):
+        assert _mark(runtime, quote, task_id=task_id)["reason"] == "quote_mismatch"
+
+
+def test_a_model_card_with_the_computer_cards_exact_words_stays_the_tasks(runtime, monkeypatch):
+    """Wording proves nothing: a model may ask in the host card's very words, and they stay its own, field by
+    field, by address and as its task's last words."""
+    from ouroboros import task_store
+    from ouroboros.dialogue_provenance import quote_parts
+
+    card = _publish(runtime, "same-words", COMPUTER_QUESTION, COMPUTER_LABELS, wait_for_answer=True)
+    assert card["quiz"]["computer_offer"] is False
+    assert quote_parts(card) == (COMPUTER_QUESTION, *COMPUTER_LABELS)
+
+    def unread(*_args, **_kwargs):
+        raise AssertionError("a marked row needs no task store read")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(task_store, "read_document", unread)
+        assert quote_parts(card, runtime.root) == (COMPUTER_QUESTION, *COMPUTER_LABELS)
+    for words in COMPUTER_WORDS:
+        assert _quotable(runtime, card, words) and not _quotable(runtime, card, words, speaker="human")
+        for target in ({"address": _at(card)}, {"task_id": runtime.task["id"]}):
+            assert _mark(runtime, words, **target)["ok"]
+
+
+def test_a_secret_requests_host_question_is_no_quote_of_the_asking_task(runtime):
+    """The integration-secret request is the host's card too; its row already carries its own mark (no value)."""
+    request = {"plugin_name": "fakeplug", "fields": [{"id": "botToken", "setting_key": "FAKEPLUG_BOT_TOKEN"}]}
+    card = _publish(runtime, "secret-card", "Secret needed for fakeplug: botToken.", (), wait_for_answer=True,
+                    secret_request=request)  # as tools/secret_hitl.py asks: no options, a required answer
+    assert card["quiz"]["secret_request"]["plugin_name"] == "fakeplug"
+    assert not _quotable(runtime, card, "Secret needed for fakeplug")
+    for target in ({"address": _at(card)}, {"task_id": runtime.task["id"]}):
+        assert _mark(runtime, "Secret needed for fakeplug", **target)["reason"] == "quote_mismatch"
+
+
 def _read(runtime, quiz_id):
     """The live asker reads its answer: only this saved read settles the owed delivery."""
     from ouroboros.owner_mailbox import acknowledge_transcript_entry

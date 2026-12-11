@@ -96,8 +96,12 @@ def agent_note_heading(author: Mapping[str, Any], *, ts: str = "", address: str 
 
 
 def agent_note_text(row: Mapping[str, Any]) -> str:
-    """Literal program data: typed notes use ``agent_note_text``. Early signed Project notices with no such
-    field keep their body after the exact receipt in ``text``; untyped declared notes use all of ``text``."""
+    """The literal body of a program's note as DATA, the one projection every reader shares (history, Reply, context,
+    the model, quotes); ``row_author`` names its author. A received note's host row
+    (``system_type='agent_note_received'``, a valid ``declared_author``) and a skill's signed Project notice keep it in
+    ``agent_note_text``, their ``text`` only the neutral receipt old readers show; a notice written before that field
+    has it after the exact receipt line in ``text`` (``project_notice_words``). Fail-closed: a missing or non-string
+    body reads ``''``, never the receipt. A valid pre-release declaration reads ``text``; any other row, ``''``."""
     if project_notice_skill(row):
         return project_notice_words(row)
     if not declared_author(row):
@@ -1155,23 +1159,6 @@ def row_class(row: Mapping[str, Any], **lineage: Any) -> dict[str, Any]:
     return {"lane": 1 if spoken else 2, "author": author}
 
 
-def _question_parts(row: Mapping[str, Any], quiz: Mapping[str, Any]) -> tuple[str, ...]:
-    options = quiz.get("options") if isinstance(quiz.get("options"), list) else []
-    return (str(quiz.get("question") or row.get("text") or ""),
-            *(_text(option.get("label")) if isinstance(option, Mapping) else str(option) for option in options))
-
-
-def _question_text(row: Mapping[str, Any], quiz: Mapping[str, Any]) -> str:
-    question, *labels = _question_parts(row, quiz)
-    recommended = quiz.get("recommended_index")
-    if type(recommended) is not int and labels:
-        recommended = next((index for index, option in enumerate(quiz["options"])
-                            if isinstance(option, Mapping) and option.get("recommended") is True), None)
-    listed = " ".join(f"({index}) {label}" for index, label in enumerate(labels, start=1))
-    return (f"[question {_text(quiz.get('quiz_id'))}] {question} — options: {listed}"
-            + (f"; recommended ({recommended + 1})" if type(recommended) is int else ""))
-
-
 def recorded_finality(final: Any, authority: Any, *, host_facts: bool) -> str:
     """``final=…; authority=…`` as a row, its stored facts or a stamp recorded them, copied; a host
     facts record without a recorded finality (an older row, facts stored before the field), or any
@@ -1259,7 +1246,9 @@ def render_row_text(row: Mapping[str, Any], *, model_reply: bool = False, reacti
 
         return _quiz_text(dict(row)) + private_contact_text(row)
     if row.get("type") == "quiz" and isinstance(quiz, dict):
-        return _question_text(row, quiz) + private_contact_text(row)
+        from ouroboros.answer_facts import question_text  # D15->D09 is lazy-only
+
+        return question_text(row, quiz) + private_contact_text(row)
     if row.get("type") == "card" and isinstance(row.get("card"), Mapping):  # its id lets a later turn replace it
         return f"[card {_text(row['card'].get('card_id'))}] " + dialogue_text(row, model_reply=model_reply, root=root)
     return dialogue_text(row, model_reply=model_reply, reaction_excerpt=reaction_excerpt,
@@ -1267,8 +1256,17 @@ def render_row_text(row: Mapping[str, Any], *, model_reply: bool = False, reacti
 
 
 def quote_parts(row: Mapping[str, Any], root: Any = None) -> tuple[str, ...]:
-    """Quotable words at this address, excluding references, relayed speech, and host display metadata."""
-    from ouroboros.answer_facts import carried_form_reading, living_card_input, word_spans
+    """The words an exact quote may take from one chat row as its speaker's (``row_author``), one source per field,
+    for ``chronicle_quotes`` (``tools.chronicle._quote_resolver``) and ``memory_mark`` (by address or by task).
+
+    A program's note or Project notice: its literal body (``agent_note_text``). My human's card input: only words
+    they typed (a form's fields, a quiz answer's comment); a press without words, a retired submission and a secret
+    request give ``()``: a pressed label is never the presser's words. A published quiz card: the asking task's
+    question and each label apart, ``()`` when host-written or unattributed (``answer_facts.question_parts``). A Reply, a
+    relay, an inbound Place row or a reaction: its own ``text``, not the words it references or relays. Otherwise
+    the ordinary rendering (``render_row_text``). Connector facts and delivery details around words are host labels."""
+    from ouroboros.answer_facts import carried_form_reading, living_card_input, question_parts, word_spans
+
     if declared_author(row) or project_notice_skill(row):  # a program's literal body alone, even when it quotes another row
         return (agent_note_text(row),)
     if carried := _mapping(row.get("corpus_answer")):
@@ -1279,14 +1277,16 @@ def quote_parts(row: Mapping[str, Any], root: Any = None) -> tuple[str, ...]:
         return word_spans(living["content"], living["reply_to"]) if living["source"] == "owner_mailbox" else ()
     if row.get("type") == "quiz_answer" or row.get("late_answer"):
         from ouroboros.owner_words import answered_card_source
+
         quiz, _ = answered_card_source(row, row.get("_owner_source_root") or root)
         quiz = _mapping(quiz)
         return () if quiz.get("secret_request") else (str(quiz.get("comment") or ""),)
-    if row.get("type") == "quiz" and isinstance(quiz := row.get("quiz"), dict):
-        return _question_parts(row, quiz)
+    if row.get("type") == "quiz" and isinstance(row.get("quiz"), dict):
+        return question_parts(row, root) or ()
     reply = _mapping(row.get("reply_to"))
     if row.get("source") == "skill:telegram":
         from ouroboros.chat_uploads import delivery_failures
+
         if delivery_failures(row.get("attachments")) or reply.get("attachment_failures"):
             return () if row.get("text_placeholder") else (str(row.get("text") or ""),)
     if (reply or relay_quotes(row)

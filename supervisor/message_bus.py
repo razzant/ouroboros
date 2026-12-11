@@ -1032,8 +1032,7 @@ class LocalChatBridge:
         stored = log_chat(
             "out", int(chat_id or 0), _owner_id(), payload["question"], ts=ts,
             task_id=str(task_id or ""), record_type="quiz", feed=True,
-            client_message_id=f"quiz_publication:{task_id}:{qid}",
-            require_write=True,
+            client_message_id=f"quiz_publication:{task_id}:{qid}", require_write=True,
             quiz={
                 "quiz_id": qid,
                 **lifecycle,
@@ -1042,6 +1041,7 @@ class LocalChatBridge:
                 **{key: payload[key] for key in ("options", "stake", "assumption")},
                 "state": str(state or "open"),
                 **({"host_facts": str(host_facts)} if host_facts else {}),
+                "computer_offer": bool(block.get("computer_offer")),  # row-only provenance; no fingerprint
             },
         )
         from ouroboros.chat_references import delivery_transport, projection_fields
