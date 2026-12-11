@@ -1142,6 +1142,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/tools/search.py" = "D05"
 "ouroboros/tools/service_stop.py" = "D05"
 "ouroboros/tools/services.py" = "D05"
+"ouroboros/tools/kept_staging.py" = "D10"  # staged entries a commit_reviewed call replaced, kept by Git (#5180)
 "ouroboros/tools/kept_service_outputs.py" = "D05"  # a kept service's declared outputs for a stop that is not its task's
 "ouroboros/tools/shell.py" = "D05"
 "ouroboros/tools/shell_audit.py" = "D05"

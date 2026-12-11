@@ -31,7 +31,7 @@ def capture_staged_diff(repo_dir: pathlib.Path, *, unified: int = 3) -> str:
     env = {k: v for k, v in os.environ.items() if k != "GIT_DIFF_OPTS"}
     try:
         result = subprocess.run(
-            ["git", "diff", "--cached", "--no-ext-diff", "--no-textconv", "--no-color",
+            ["git", "diff", "--cached", "--no-ext-diff", "--no-textconv", "--no-color", "--ignore-submodules=none",
              "--src-prefix=a/", "--dst-prefix=b/", f"--unified={int(unified)}"],
             cwd=repo_dir, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             timeout=300, env=env,

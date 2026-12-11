@@ -76,7 +76,7 @@ log = logging.getLogger(__name__)
 # textconv, colour and prefix rewrites are operator config that would make the
 # rendered artifact stop describing the reviewed trees).
 _HARDENED_DIFF_FLAGS = (
-    "--no-ext-diff", "--no-textconv", "--no-color",
+    "--no-ext-diff", "--no-textconv", "--no-color", "--ignore-submodules=none",
     "--src-prefix=a/", "--dst-prefix=b/",
 )
 
@@ -147,7 +147,7 @@ def name_status_rows(raw: bytes) -> Tuple[Tuple[str, str, str], ...]:
 
 def _tree_delta_name_status(repo_dir, m0_tree: str, staged_tree: str) -> Tuple[Tuple[str, str], ...]:
     """(status, path) rows of the resolution delta (rename target path for R rows)."""
-    rc, raw, err = _git_bytes(repo_dir, ["diff", "--name-status", "-z", m0_tree, staged_tree])
+    rc, raw, err = _git_bytes(repo_dir, ["diff", "--name-status", "-z", "--ignore-submodules=none", m0_tree, staged_tree])
     if rc != 0:
         raise StagedDiffUnavailable(f"resolution delta name-status failed (rc {rc}): {err or 'no detail'}")
     return tuple((status, path) for status, path, _source in name_status_rows(raw))
@@ -156,7 +156,7 @@ def _tree_delta_name_status(repo_dir, m0_tree: str, staged_tree: str) -> Tuple[T
 def subject_changes(repo_dir) -> Tuple[Tuple[str, str, str], ...]:
     """The staged index against HEAD as NUL-decoded ``(status, path, source path)`` rows, the synchronous gate's
     path set (a display-quoted UTF-8 name would not open in its touched-file pack). ``()`` when Git cannot answer."""
-    rc, raw, _err = _git_bytes(repo_dir, ["diff", "--name-status", "-z", "--cached", "HEAD"])
+    rc, raw, _err = _git_bytes(repo_dir, ["diff", "--name-status", "-z", "--ignore-submodules=none", "--cached", "HEAD"])
     return name_status_rows(raw) if rc == 0 else ()
 
 
@@ -165,7 +165,7 @@ def _full_candidate_path_count(repo_dir, staged_tree: str) -> Optional[int]:
     whole-tree review would have had to cover). ``None`` when git itself failed:
     a failed count must render as "n/a", never masquerade as a real 0."""
     rc, raw, _err = _git_bytes(
-        repo_dir, ["diff", "--name-only", "-z", "HEAD", staged_tree]
+        repo_dir, ["diff", "--name-only", "-z", "--ignore-submodules=none", "HEAD", staged_tree]
     )
     if rc != 0:
         return None
@@ -692,7 +692,8 @@ ROOT_KINDS = (ROOT_KIND_SYSTEM, ROOT_KIND_WORKSPACE)
 # (``review_checking_prune`` retires what no review reads).
 CHECKOUT_SUBDIR = "review_checkouts"
 CHECKOUT_MARKER = "checkout.json"
-_BINARY_PATCH_FLAGS = ("--binary", "--no-ext-diff", "--no-textconv")
+# A gitlink stays visible where ``submodule.<name>.ignore=all`` would hide it from a plain diff (#5180).
+_BINARY_PATCH_FLAGS = ("--binary", "--no-ext-diff", "--no-textconv", "--ignore-submodules=none")
 
 
 @dataclasses.dataclass(frozen=True)

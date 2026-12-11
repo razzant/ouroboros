@@ -9,8 +9,10 @@ tests block, the author's ONE named row only looks (``review_change`` with
 """
 import json
 import os
+import pathlib
 import subprocess
 import sys
+from types import SimpleNamespace
 
 import pytest
 from tests._cases import case_folders
@@ -22,10 +24,20 @@ sys.path.insert(0, REPO)
 from tests._git_review_pipeline_shared import (
     _get_review_module,
 )
-from ouroboros import commit_admission
+from ouroboros import commit_admission, review_ledger
+from ouroboros.mutation_attribution import capture_mutation_baseline  # noqa: E402
 from ouroboros.review_state import load_state
-from ouroboros.tools import commit_gate, git, review_helpers
+from ouroboros.task_results import STATUS_RUNNING, write_task_result  # noqa: E402
+from ouroboros.tools import commit_gate, git, review_change, review_helpers
+from ouroboros.tools.patch_staging import index_entries  # noqa: E402
 from ouroboros.tools.registry import ToolContext
+from ouroboros.tools.release_sync import sync_release_metadata  # noqa: E402
+from ouroboros.tools.tool_result import (  # noqa: E402 -- after the sys.path setup
+    _install_tool_result_sidecar,
+    _published_tool_result,
+    _restore_tool_result_sidecar,
+)
+from tests._review_change_fixtures import returned_reference  # noqa: E402
 
 
 @pytest.fixture
@@ -1245,41 +1257,67 @@ def test_a_run_folder_the_filesystem_denies_is_one_unreadable_run_beside_a_sound
 
 
 def test_what_this_calls_tests_did_is_decided_after_the_runner_returns(candidate, monkeypatch):
-    """``tests_this_call``: the real runner disabled ran nothing; a skip is the author's; a runner that started a
-    run of its own (a new evidence folder) ran, also when forced on a managed resolution; a process-held proof or
-    an unsigned durable receipt reused ran nothing; a deterministic refusal started no tests."""
+    """The author handback uses this runner's observation, not an evidence folder or the frozen wave's result."""
+    from ouroboros.preflight_inventory import record_failed_attempt
+    from ouroboros.preflight_receipts import exhibit_handback
+
+    frozen = {"preflight_execution": {"status": "passed"}}
+
+    def label():
+        return exhibit_handback(frozen, candidate)["tests_exhibit"]["tests_this_call"]
+
     monkeypatch.setenv("OUROBOROS_PRE_PUSH_TESTS", "0")  # review_helpers' own disabled branch, before any lane
     assert _gate(candidate) is None
-    assert candidate._commit_tests_this_call == "not run: the suite is disabled or no lane applies"
+    assert label() == "not run: the suite is disabled or no lane applies"
     assert _gate(candidate, skip_tests=True) is None
-    assert candidate._commit_tests_this_call == "skipped by the author"
+    assert label() == "skipped by the author"
 
-    def runner(action, red=None, receipt=None):
+    def blocked(name, execution=None, lanes=()):
         def run(ctx, **kw):
-            ctx._preflight_test_evidence = str(candidate.drive_root / f"run-{action}-{red}")
-            ctx._preflight_tests_passed = not red
-            ctx._preflight_test_disclosure = {"action": action, "evidence": ctx._preflight_test_evidence,
+            evidence = candidate.drive_root / f"run-{name}"
+            evidence.mkdir(exist_ok=True)
+            ctx._preflight_test_evidence = str(evidence)
+            if execution is not None:
+                record_failed_attempt(ctx, None, None, None, {"path": evidence, "execution": execution, "lanes": lanes})
+            return f"⚠️ PRE_PUSH_TEST_ERROR: {name}"
+        monkeypatch.setattr(git, "_run_review_preflight_tests", run)
+        assert _gate(candidate)["block_reason"] == "tests_preflight_blocked"
+        assert exhibit_handback(frozen, candidate)["tests_exhibit"]["status"] == "passed"
+        return label()
+
+    assert blocked("real red", "executed", [{"lane": "pytest", "returncode": 1}]) == "ran"
+    unknown = "unknown: the runner did not establish whether a lane process started"
+    assert blocked("real red") == unknown  # both the evidence pointer and its matching row are unchanged
+    assert blocked("no new row") == unknown  # the preceding red row names another run
+    assert blocked("PREFLIGHT_CANDIDATE_ASSEMBLY", "not_run") == "not run: the runner failed before starting a lane"
+    assert blocked("first lane start unknown", "attempted") == unknown
+    assert blocked("empty collection", "executed", [{"lane": "pytest", "returncode": 5}]).startswith("interrupted:")
+
+    def runner(action, receipt=None):
+        def run(ctx, **kw):
+            ctx._preflight_test_evidence = str(candidate.drive_root / f"run-{action}-{receipt is not None}")
+            ctx._preflight_tests_passed = True
+            ctx._preflight_test_disclosure = {"type": "preflight_test_proof", "action": action,
+                                              "evidence": ctx._preflight_test_evidence,
                                               **({"receipt": receipt} if receipt else {})}
-            return red
         return run
 
-    monkeypatch.setattr(git, "_run_review_preflight_tests", runner("created", red="failed targeted suite"))
-    assert _gate(candidate)["block_reason"] == "tests_preflight_blocked" and candidate._commit_tests_this_call == "ran"
     monkeypatch.setattr(git, "_run_review_preflight_tests", runner("reused"))
     assert _gate(candidate) is None
-    assert candidate._commit_tests_this_call == "not run: a passing run of this process already covers the candidate"
+    assert label() == "not run: a passing run of this process already covers the candidate"
     monkeypatch.setattr(git, "_run_review_preflight_tests", runner("reused", receipt={"status": "reused"}))
     assert _gate(candidate) is None
-    assert candidate._commit_tests_this_call == "not run: an unsigned durable receipt already covers the candidate"
+    assert label() == "not run: an unsigned durable receipt already covers the candidate"
     monkeypatch.setattr(git, "_run_review_preflight_tests", runner("created"))
     monkeypatch.setattr(git, "_managed_candidate_needs_proof", lambda ctx: True)
     assert _gate(candidate, skip_tests=True) is None
-    assert candidate._commit_tests_this_call == "forced despite skip_tests"
+    assert label() == "forced despite skip_tests"
     monkeypatch.setattr(git, "_managed_candidate_needs_proof", lambda ctx: False)
     _stage_marker(_make_agent_repo(candidate.repo_dir))
     (candidate.repo_dir / "change.py").write_text("value = (\n", encoding="utf-8")
     subprocess.run(["git", "add", "change.py"], cwd=candidate.repo_dir, check=True)
-    assert _gate(candidate)["block_reason"] == "preflight" and candidate._commit_tests_this_call == "not started"
+    assert _gate(candidate)["block_reason"] == "preflight" and label() == "not started"
+    assert exhibit_handback(frozen)["tests_exhibit"]["tests_this_call"] == "not run in this call"
 
 
 def test_the_handback_follows_the_waves_own_record(candidate, monkeypatch):
@@ -1555,3 +1593,393 @@ def test_the_last_wave_of_the_allowance_goes_to_the_panel_and_the_look_is_said_n
     assert status() == ("stale", seen["record_id"])
     assert stale_marker_status(load_state(candidate.drive_root), candidate.drive_root,
                                make_repo_key(candidate.repo_dir))[0], "the edit's marker still speaks"
+
+
+# ---------------------------------------------------------------------------
+# #5180: commit_reviewed over paths the index already holds in an older version.
+#
+# Reported: after a first wave reviewed the versions B the author had staged — four already-tracked
+# files plus this task's own new file — the author corrected all five to C on disk, added a document,
+# and called commit_reviewed again naming them. The second call froze the OLD index (B) for its paid
+# waves and said nothing about the unstaged edits (#4987 keeps an entry the index already holds).
+#
+# Pinned here through the public handler over real Git, for the incident's explicit paths and for the
+# omitted selection alike:
+#   * a new wave over B refuses before the look, the tests, the release sync and the panel, names
+#     the four MM, the one AM and the untracked document, and leaves the index (B), the disk (C),
+#     HEAD and the document as they were;
+#   * the unchanged call collects its paid wave at $0, buys nothing and names the same files as
+#     outside that subject;
+#   * ``stage_working_files=True`` takes the working versions instead: the look and the panel are
+#     bought and the panel's own reviewed subject holds C and the document. That staging belongs to
+#     this wave, so its handback returns the index to B and says how to land C again; a later edit
+#     D is refused again;
+#   * a release carrier the sync would stage (the single MM, VERSION selected) is refused before
+#     the sync runs; with the flag the sync takes its working version, and the handback returns
+#     the index to the staged carrier;
+#   * negative control: with C and the document staged by hand the ordinary call reviews them.
+#
+# The look and the panel are ``_cycle_with_a_look``'s stand-ins, each recording that it was asked.
+# What the panel was shown is read from the product's own review record,
+# bound to the fingerprint the panel was handed — never from this test's view of the index.
+# ---------------------------------------------------------------------------
+
+TRACKED = ["mod0.py", "mod1.py", "mod2.py", "mod3.py"]  # already tracked: the incident's four MM
+ADDED = "added.py"  # this task's own new file, staged in its B form: the incident's one AM
+STAGED = TRACKED + [ADDED]  # the five already-indexed files the report names
+DOC = "docs/fix.md"  # the new document, never staged
+NAMES = STAGED + [DOC]
+CARRIER = "pyproject.toml"  # the release carrier a VERSION bump makes the sync stage
+VERSION = "VERSION"
+PY_B = '[project]\nname = "ouroboros"\nversion = "1.0.0"\n# the staged note\n'
+PY_C = PY_B + "# the later working remark\n"
+
+
+def _git(repo: pathlib.Path, *args: str) -> str:
+    return subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True).stdout.decode("utf-8")
+
+
+def _write(path: pathlib.Path, text: str) -> None:
+    path.write_bytes(text.encode("utf-8"))  # LF bytes exactly as written, portable on Windows
+
+
+def _read(repo: pathlib.Path, name: str) -> str:
+    return (repo / name).read_text(encoding="utf-8")
+
+
+def _index(repo: pathlib.Path, names) -> dict:
+    """The index record of each name (None: the index holds no entry for it)."""
+    entries = index_entries(repo, list(names))
+    return {name: entries.get(name) for name in names}
+
+
+def _frozen(repo: pathlib.Path, tree: str, name: str):
+    """What a reviewed subject's tree holds at NAME: its text, or None when that tree has no such path."""
+    shown = subprocess.run(["git", "show", f"{tree}:{name}"], cwd=repo, capture_output=True)
+    return shown.stdout.decode("utf-8") if shown.returncode == 0 else None
+
+
+def _status(repo: pathlib.Path, names) -> dict:
+    return {row[3:]: row[:2] for row in _git(repo, "status", "--porcelain", "--", *names).splitlines()}
+
+
+def _call(author, **kwargs):
+    """One public call: its text, and the typed result the handler published for it."""
+    door = next(tool.handler for tool in git.get_tools() if tool.name == "commit_reviewed")
+    sentinel = object()
+    token = _install_tool_result_sidecar(author.ctx, sentinel)
+    try:
+        return door(author.ctx, "candidate", **kwargs), _published_tool_result(author.ctx, sentinel)
+    finally:
+        _restore_tool_result_sidecar(token)
+
+
+def _bought(author) -> tuple:
+    """The waves in order (``look`` or ``panel``), how many test runs and how many release syncs."""
+    return ([kind for kind, _binding in author.seen["waves"]], len(author.seen["tests"]), len(author.seen["syncs"]))
+
+
+def _reviewed_tree(author, text: str) -> str:
+    """The tree the product's own review record says this panel reviewed, checked against the fingerprint the panel
+    was handed; the panel's subject tree is read through that record, not through this test's view of the index."""
+    [binding] = [binding for kind, binding in author.seen["waves"] if kind == "panel"]
+    record = review_ledger.load_record(review_ledger.ledger_root(author.ctx), returned_reference(text)["review_record_id"])
+    assert record["fingerprints"]["binding"] == binding, "the panel was handed another subject's binding"
+    return record["subject"]["tree_sha"]
+
+
+def _disk(author) -> dict:
+    return {name: _read(author.repo, name) for name in NAMES}
+
+
+@pytest.fixture
+def author(tmp_path, monkeypatch):
+    """A real repository whose task baseline is captured. The author's own staging of B — four tracked files and
+    this task's new one — is reviewed by a first wave; the five then move on to C and a new document appears.
+    The named look and the passing panel are the gate's own stand-ins; each seam records that it was asked."""
+    repo, drive = tmp_path / "repo", tmp_path / "data"
+    (repo / "docs").mkdir(parents=True)
+    drive.mkdir()
+    for args in (("init", "-q"), ("config", "user.name", "Test"), ("config", "user.email", "test@example.invalid"),
+                 ("config", "core.autocrlf", "false")):
+        _git(repo, *args)
+    for name in TRACKED:
+        _write(repo / name, "state = 0\n")
+    for name, text in ((VERSION, "1.0.0\n"), (CARRIER, PY_B.replace("# the staged note\n", "")),
+                       (".gitignore", "__pycache__/\n")):  # committed: a whole-tree selection writes no ignore file
+        _write(repo / name, text)
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "base")
+    _roster(monkeypatch)
+    ctx = ToolContext(repo_dir=repo, drive_root=drive, task_id="task-5180", emit_progress_fn=lambda *a: None)
+    ctx.branch_dev = _git(repo, "branch", "--show-current").strip()
+    monkeypatch.setattr(review_helpers, "check_worktree_readiness", lambda *a, **kw: [])
+    monkeypatch.setattr(commit_admission, "release_metadata_diagnostics", lambda *a, **kw: {
+        "status": "not_applicable", "findings": [], "unavailable": []})
+    monkeypatch.setattr(git, "_managed_candidate_needs_proof", lambda ctx: False)
+    monkeypatch.setattr(git, "_post_commit_result", lambda *a, **kw: None)
+    monkeypatch.setattr(git, "_auto_push", lambda *a, **kw: "")
+    look, _panel, _run = _cycle_with_a_look(ctx, monkeypatch, None)
+    panel, sync = git._run_parallel_review, commit_admission.auto_sync_release_metadata_if_needed
+    seen = {"waves": [], "tests": [], "syncs": []}
+    monkeypatch.setattr(review_change, "run_parallel_review",
+                        lambda c, message, **kw: seen["waves"].append(("look", "")) or look(c, message, **kw))
+    def passing(c, message, **kw):  # the gate's panel; a round only collected sends nothing and is not counted
+        if not c._review_reconcile_only:
+            seen["waves"].append(("panel", kw.get("review_binding_fingerprint", "")))
+        return panel(c, message, **kw)
+
+    monkeypatch.setattr(git, "_run_parallel_review", passing)
+    monkeypatch.setattr(git, "_run_review_preflight_tests", lambda *a, **kw: seen["tests"].append(True) or None)
+
+    def synced(*a, **kw):  # counted when the sync really rewrote a carrier
+        if changed := sync(*a, **kw):
+            seen["syncs"].append(True)
+        return changed
+
+    monkeypatch.setattr(commit_admission, "auto_sync_release_metadata_if_needed", synced)
+    write_task_result(drive, ctx.task_id, STATUS_RUNNING)
+    capture_mutation_baseline(drive, ctx.task_id, [{"surface_type": "system_repo", "host_root": str(repo)}])
+    author = SimpleNamespace(repo=repo, ctx=ctx, seen=seen)
+
+    for name in STAGED:
+        _write(repo / name, f'state = "B {name}"\n')
+    _git(repo, "add", "--", *STAGED)
+    author.b = _index(repo, NAMES)
+    first = _call(author, paths=STAGED, skip_advisory_review=True)[0]
+    assert first.startswith("Review outcome returned before commit")
+    author.reference = returned_reference(first)
+    for name in STAGED:
+        _write(repo / name, f'state = "C {name}"\n')
+    _write(repo / DOC, "the correction\n")
+    seen.update(waves=[], tests=[], syncs=[])
+    author.c = _disk(author)
+    return author
+
+
+@pytest.mark.parametrize("paths", [NAMES, None], ids=["explicit-paths", "omitted-selection"])
+def test_a_new_wave_over_older_staged_versions_refuses_before_anything_is_bought(author, paths):
+    """The corrected files never reach a paid wave as their stale staged versions: the call is refused first — with the
+    incident's five named paths and with the selection omitted alike — naming every file whose working copy is newer
+    than what is staged and the untracked document with it; nothing is bought, staged or written."""
+    head = _git(author.repo, "rev-parse", "HEAD")
+
+    text, typed = _call(author, paths=paths, preflight_reviewer="api-scout", review_rebuttal="The first wave's findings are fixed.")
+
+    assert (typed.status, typed.code) == ("blocked", "LEGACY_BLOCKED"), text[:300]
+    assert all(name in text for name in STAGED) and DOC in text, text[:700]
+    assert _bought(author) == ([], 0, 0)
+    assert _index(author.repo, NAMES) == author.b, "the index keeps B and the document stays unstaged"
+    assert _disk(author) == author.c
+    assert _status(author.repo, STAGED) == {name: ("AM" if name == ADDED else "MM") for name in STAGED}
+    assert _git(author.repo, "rev-parse", "HEAD") == head
+
+
+@pytest.mark.parametrize("paths", [NAMES, None], ids=["explicit-paths", "omitted-selection"])
+def test_the_unchanged_call_collects_its_paid_wave_and_names_what_is_outside_it(author, paths):
+    """Even an explicit look cannot run while the index and working files differ: the paid wave on B is collected at $0, and the
+    handback says which working files differ from the staged bytes and which are not staged, so the narrower subject
+    is never mistaken for the whole working state."""
+    text, _typed = _call(author, paths=paths, preflight_reviewer="api-scout")
+
+    assert text.startswith("Review outcome returned before commit"), text[:300]
+    assert _bought(author) == ([], 0, 0)
+    assert all(name in text for name in STAGED) and DOC in text, text[:1500]
+    assert _index(author.repo, NAMES) == author.b
+
+
+@pytest.mark.parametrize("save", [False, True], ids=["unchanged", "during-tests"])
+def test_named_look_on_paid_panel_replay_checks_for_a_save_during_tests(author, monkeypatch, save):
+    """The paid panel stays readable; only its newly requested worktree look needs fresh bytes."""
+    repo = author.repo
+    head = _git(repo, "rev-parse", "HEAD")
+    for name in STAGED:
+        _write(repo / name, _git(repo, "show", f":{name}"))
+
+    def tests(*_a, **_kw):
+        author.seen["tests"].append(_read(repo, ADDED))
+        if save:
+            _write(repo / ADDED, 'state = "saved during tests"\n')
+
+    monkeypatch.setattr(git, "_run_review_preflight_tests", tests)
+    text, _typed = _call(author, paths=STAGED, preflight_reviewer="api-scout")
+
+    assert _bought(author) == ([] if save else ["look"], 1, 0)
+    assert author.seen["tests"] == [f'state = "B {ADDED}"\n']
+    assert text.startswith("Review outcome returned before commit"), text
+    assert returned_reference(text)["review_record_id"] == author.reference["review_record_id"]
+    if save:
+        assert ADDED in text and "not performed" in text and author.ctx._commit_preflight["status"] == "not_performed"
+        assert _read(repo, ADDED) == 'state = "saved during tests"\n'
+    else:
+        assert author.ctx._commit_preflight["status"] == "performed"
+    count = _bought(author)
+    old, _typed = _call(author, review_reference=author.reference)
+    assert returned_reference(old)["review_record_id"] == author.reference["review_record_id"]
+    assert _bought(author) == count
+    assert _index(repo, NAMES) == author.b and _git(repo, "rev-parse", "HEAD") == head
+
+
+@pytest.mark.parametrize("paths", [NAMES, None], ids=["explicit-paths", "omitted-selection"])
+def test_the_flag_takes_the_working_edits_and_the_handback_returns_the_staged_versions(author, paths):
+    """An explicit choice takes the working versions of the commit's paths: the look and the panel are bought and the
+    panel's own reviewed subject holds C and the document. That staging belongs to this wave, so its handback returns the
+    index to the versions staged before (B) and says how to land the working files again, the files staying C. A later
+    edit D is a new difference: the next call without the flag refuses it and the index keeps B."""
+    head = _git(author.repo, "rev-parse", "HEAD")
+
+    text, _typed = _call(author, paths=paths, stage_working_files=True, preflight_reviewer="api-scout",
+                         review_rebuttal="The first wave's findings are fixed; one document was added.")
+
+    assert text.startswith("Review outcome returned before commit"), text[:300]
+    assert _bought(author) == (["look", "panel"], 1, 0)
+    tree = _reviewed_tree(author, text)
+    assert {name: _frozen(author.repo, tree, name) for name in NAMES} == author.c
+    assert _index(author.repo, NAMES) == author.b, "the handback returns every staged version and the document"
+    assert ("stage_working_files staged the working files of" in text and "returning the version staged before" in text
+            and "repeat stage_working_files=true" in text), text[-1500:]
+    assert _disk(author) == author.c and _git(author.repo, "rev-parse", "HEAD") == head
+
+    _write(author.repo / ADDED, 'state = "D added.py"\n')
+    text, typed = _call(author, paths=paths, preflight_reviewer="api-scout", review_rebuttal="A later, different intent.")
+
+    assert typed.status == "blocked" and ADDED in text and _bought(author) == (["look", "panel"], 1, 0), text[:400]
+    assert _read(author.repo, ADDED) == 'state = "D added.py"\n' and _index(author.repo, NAMES) == author.b
+
+
+def test_with_the_working_edits_staged_by_hand_the_ordinary_call_reviews_them(author):
+    """Negative control of the calls above, through the same seams they use: once C and the document are staged by
+    hand nothing is ambiguous, so the look and the panel are bought, the panel's own reviewed subject holds C, and
+    the hand's staging stays."""
+    _git(author.repo, "add", "--", *NAMES)
+    staged = _index(author.repo, NAMES)
+
+    text, _typed = _call(author, paths=NAMES, preflight_reviewer="api-scout", review_rebuttal="Staged the corrections myself.")
+
+    assert text.startswith("Review outcome returned before commit"), text[:300]
+    assert _bought(author) == (["look", "panel"], 1, 0)
+    assert {name: _frozen(author.repo, _reviewed_tree(author, text), name) for name in NAMES} == author.c
+    assert _index(author.repo, NAMES) == staged, "the hand's own staging stays"
+
+
+@pytest.mark.parametrize("when", ["before snapshot", "during tests"])
+def test_a_selected_save_after_staging_refuses_before_the_paid_look(author, monkeypatch, when):
+    """A save after the first drift check must not buy an early look or a panel on the stale index."""
+    _git(author.repo, "add", "--", *NAMES)
+    index, head = _index(author.repo, NAMES), _git(author.repo, "rev-parse", "HEAD")
+
+    def save():
+        _write(author.repo / ADDED, 'state = "later save"\n')
+
+    if when == "before snapshot":
+        fingerprint = git._fingerprint_staged_diff
+
+        def save_after_fingerprinting(*args):
+            result = fingerprint(*args)
+            save()
+            return result
+        monkeypatch.setattr(git, "_fingerprint_staged_diff", save_after_fingerprinting)
+    else:
+        def tests(*_a, **_kw):
+            author.seen["tests"].append(True)
+            save()
+        monkeypatch.setattr(git, "_run_review_preflight_tests", tests)
+
+    text, _typed = _call(author, paths=NAMES, preflight_reviewer="api-scout", review_rebuttal="A new issue is fixed.")
+
+    assert "REVIEW_REVALIDATION_FAILED" in text, text
+    assert _bought(author) == ([], int(when == "during tests"), 0)
+    assert _index(author.repo, NAMES) == index and _git(author.repo, "rev-parse", "HEAD") == head
+    assert _read(author.repo, ADDED) == 'state = "later save"\n'
+
+
+@pytest.mark.parametrize("flag", [False, True], ids=["refused", "flagged"])
+def test_the_only_differing_carrier_stops_a_version_bump_before_the_sync_then_yields_to_the_flag(author, flag):
+    """The conflicting file is the release carrier a VERSION bump makes the sync stage, and the only MM: the author
+    staged an edit and edited on disk again, so the sync, due because VERSION is selected and bumped on disk, would
+    rewrite it with the working remark. Without the flag the call refuses before the sync runs. With it the sync
+    rewrites the carrier from the working file and the panel's record holds that rewrite beside the bumped VERSION; the
+    handback returns the carrier to its staged version and VERSION to the index, the file keeping the rewrite."""
+    repo = author.repo
+    _git(repo, "restore", "--staged", "--", *STAGED)  # only the carrier is ambiguous now
+    _write(repo / CARRIER, PY_B)
+    _git(repo, "add", "--", CARRIER)
+    _write(repo / CARRIER, PY_C)
+    _write(repo / VERSION, "1.0.1\n")
+    names, before, head = [CARRIER, VERSION], _index(repo, [CARRIER, VERSION]), _git(repo, "rev-parse", "HEAD")
+    assert sync_release_metadata(str(repo), write=False) == [CARRIER], "the preview would rewrite the carrier"
+
+    text, typed = _call(author, paths=[VERSION], stage_working_files=flag, preflight_reviewer="api-scout",
+                        review_rebuttal="A version bump.")
+
+    if not flag:
+        assert typed.status == "blocked" and CARRIER in text and _bought(author) == ([], 0, 0), text[:400]
+        assert _read(repo, CARRIER) == PY_C and sync_release_metadata(str(repo), write=False) == [CARRIER]
+    else:
+        assert text.startswith("Review outcome returned before commit") and _bought(author) == (["look", "panel"], 1, 1), text[:300]
+        tree = _reviewed_tree(author, text)
+        assert _frozen(repo, tree, CARRIER) == PY_C.replace("1.0.0", "1.0.1") and _frozen(repo, tree, VERSION) == "1.0.1\n"
+        assert _read(repo, CARRIER) == PY_C.replace("1.0.0", "1.0.1") and sync_release_metadata(str(repo), write=False) == []
+        assert _index(repo, names) == before, "the handback returns the carrier and VERSION to what the index held"
+    assert _index(repo, names) == before
+    assert _git(repo, "rev-parse", "HEAD") == head
+
+
+@pytest.mark.parametrize("extra", [False, True], ids=["as reviewed", "extra working edit"])
+def test_a_real_release_after_a_failed_wave_reviews_and_commits_only_the_version_projection(tmp_path, monkeypatch, extra):
+    """#5180 over a real release layout with the real release diagnostics. The author hand-staged ``pyproject.toml`` B
+    (a new line at the old version), bumped VERSION and wrote README's history row. A first wave fails; its handback
+    returns the index to B while the sync left the file at B with the new version. The fresh review after the FAIL is no
+    refusal and reads that projection, never B at the old version beside the new VERSION (which the real diagnostics
+    would block); the continuation commits it with every carrier at the new version. With a later working edit the
+    continuation is refused at $0 before the sync: the index keeps B and the file keeps its edit."""
+    from tests.test_commit_index import LANDING_DECISION, _blob, _commit
+
+    (tmp_path / "repo").mkdir()
+    repo = _make_agent_repo(tmp_path / "repo")
+    _init_git_repo(repo)
+    subprocess.run(["git", "config", "core.autocrlf", "false"], cwd=repo, check=True)
+    _write_release_files(repo, version="5.99.0")
+    subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-qm", "base"], cwd=repo, check=True)
+    ctx = ToolContext(repo_dir=repo, drive_root=tmp_path / "data", task_id="t-release", emit_progress_fn=lambda *a: None)
+    ctx.branch_dev = subprocess.run(["git", "branch", "--show-current"], cwd=repo, check=True, capture_output=True,
+                                    text=True).stdout.strip()
+    monkeypatch.setattr(review_helpers, "check_worktree_readiness", lambda *a, **kw: [])
+    monkeypatch.setattr(git, "_managed_candidate_needs_proof", lambda ctx: False)
+    staged = (repo / "pyproject.toml").read_bytes() + b'dependencies = []\n'
+    projected = staged.replace(b'"5.99.0"', b'"5.99.1"')
+    (repo / "pyproject.toml").write_bytes(staged)
+    subprocess.run(["git", "add", "pyproject.toml"], cwd=repo, check=True)
+    (repo / "VERSION").write_text("5.99.1\n", encoding="utf-8")
+    readme = (repo / "README.md").read_text(encoding="utf-8")
+    (repo / "README.md").write_text(readme.replace("|---------|------|-------------|\n",
+                                                   "|---------|------|-------------|\n| 5.99.1 | 2026-12-09 | fix |\n"),
+                                    encoding="utf-8")
+    paths, seen = ["VERSION", "README.md", "pyproject.toml", "docs/ARCHITECTURE.md"], []
+
+    def gate(*_a, **_kw):
+        seen.append({name: _blob(repo, name) for name in ("VERSION", "pyproject.toml")})
+
+    failed = _commit(ctx, monkeypatch, paths, verdict="FAIL", tests=gate, land=False)
+    assert seen == [{"VERSION": b"5.99.1\n", "pyproject.toml": projected}], failed
+    assert _blob(repo, "pyproject.toml") == staged and (repo / "pyproject.toml").read_bytes() == projected, failed
+    again = _commit(ctx, monkeypatch, paths, tests=gate, land=False, review_rebuttal="The finding is answered.")
+    assert again.startswith("Review outcome returned before commit"), again
+    assert seen[-1] == {"VERSION": b"5.99.1\n", "pyproject.toml": projected}, again
+    if extra:
+        (repo / "pyproject.toml").write_bytes(projected + b"# a later remark\n")
+    head = _git(repo, "rev-parse", "HEAD")
+
+    landed = git._repo_commit_push(ctx, "candidate", skip_advisory_review=True, review_reference=returned_reference(again),
+                                   author_disposition=dict(LANDING_DECISION))
+
+    if extra:
+        assert "GIT_UNSTAGED_WORKTREE_EDITS_BLOCKED" in landed, landed
+        assert _git(repo, "rev-parse", "HEAD") == head, landed
+        assert _blob(repo, "pyproject.toml") == staged, landed
+        assert (repo / "pyproject.toml").read_bytes() == projected + b"# a later remark\n", landed
+        return
+    assert "OK: committed" in landed, landed
+    assert _blob(repo, "pyproject.toml", "HEAD") == projected and _blob(repo, "VERSION", "HEAD") == b"5.99.1\n"
+    assert b"version-5.99.1" in _blob(repo, "README.md", "HEAD") and b"v5.99.1" in _blob(repo, "docs/ARCHITECTURE.md", "HEAD")
