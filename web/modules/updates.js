@@ -7,10 +7,14 @@ import { apiClient, apiFetch } from './api_client.js';
 import { fmt, isEnglish, lookupString } from './i18n.js';
 import {
     RECOVERY_RETRY, UPDATE_STAGE_LABELS, afterChannelSave, afterUpdateRows, assistedUpdatePhase, attemptOutcome, attemptTime, dashboardInstallFacts,
-    checkFailureReason, checkedSince, failureWords, preflightDescription, preflightEvidenceRows, unfinishedRecovery, updateAttemptView, updateReadTicket,
-    updateOverReview, updateRestartReadiness, updateTarget, applyTitle, verifiedUpdatePlan, relativeAge, progressVerdict,
+    checkedSince, failureWords, preflightDescription, preflightEvidenceRows, unfinishedRecovery, updateAttemptView, updateReadTicket,
+    updateRestartReadiness, updateTarget, applyTitle, verifiedUpdatePlan, relativeAge, progressVerdict,
     bindUpdateRefreshEvents, heldStatusOutranks, newerStamp, sameHead, shareLocalRestart, shareStatusRead, statusReadFailed,
 } from './update_status.js';
+import {
+    checkFailure, checkFailureCause, checkingDescription, headlineAction, letterContentKey, requestFailureText,
+    requestView, retainUnreadLetter, shortRange, preflightDescriptionNote, updateLetterView,
+} from './update_letter_view.js';
 import { destroyChatMarkdown, enhanceChatMarkdown, mountChatMarkdown } from './chat_markdown.js';
 import { remoteImpactText, updateEffectsText } from './update_effects.js';
 import { openTaskReference, taskReferenceHtml } from './task_reference.js';
@@ -90,7 +94,7 @@ export const updateReadingForDashboard = (status, v = updateVerdict(status), pha
 
 // Durable status × local phase × clock → headline, facts and a real next action (ARCHITECTURE §3).
 // The App chip stamps the launching app, while the headline names the running code.
-function channelVerdict(data = {}, phase = '', appVersion = '', checkFailed = false) {
+export function channelVerdict(data = {}, phase = '', appVersion = '', checkFailed = false) {
     const checkedAge = relativeAge(data.checked_at);
     const checkedAgo = checkedAge ? `checked ${checkedAge}` : '';
     const chips = appVersion ? [{ label: 'App', value: appVersion }] : [];
@@ -311,65 +315,6 @@ export function updateVerdict(data = {}, phase = '', appVersion = '', checkFaile
         action: verdict.action?.id === 'restart' ? verdict.action : null };
 }
 
-// The description arrives with status as `letter`. Main can write it independently or at the owner's
-// request. A check alone records facts. After Apply, the same text becomes history with its own range.
-
-const LETTER_BUSY_PHASES = new Set(['preflighting', 'updating', 'restarting']);
-// The request's own task statuses during which it may still save, and what each says: only `running` writes; the rest
-// wait to run (paused or held among them: the task's door shows which), were interrupted, or are asked to stop.
-const LIVE_REQUEST_STATUSES = new Map([['requested', 'is waiting to run'], ['scheduled', 'is waiting to run'],
-    ['running', 'is still running'], ['interrupted', 'was interrupted'], ['cancel_requested', 'has been asked to stop']]);
-// Applied prose is history, even when the running commit is the merge that adopted its target.
-const LETTER_LABELS = { pending: "What's new", applied: 'What changed in this version', superseded: "What's new", other: "What's new" };
-
-function noLetterView() {
-    return { state: 'none', relation: '', markdown: '', meta: { authorVersion: '', targetVersion: '', writtenAt: '', ageText: '' },
-        failure: null, label: '', note: '', covers: '', writeKey: null, action: null, rewrite: null, request: null };
-}
-
-const shortRange = (key) => (key?.base_sha && key?.target_sha
-    ? `${String(key.base_sha).slice(0, 8)} → ${String(key.target_sha).slice(0, 8)}` : '');
-const sameRange = (a, b) => Boolean(a?.base_sha && a?.target_sha
-    && a.base_sha === b?.base_sha && a.target_sha === b?.target_sha);
-const fitsFeed = (key, seen) => ['update_channel', 'target_ref'].every((field) =>
-    !key?.[field] || !seen?.[field] || key[field] === seen[field]);
-// One release line: its channel, and a branch channel's ref; Stable names each release by its own tag ref
-// (supervisor/update_source.py), so there the channel alone is the line.
-const sameLine = (key, checked) => Boolean(key?.update_channel && key.update_channel === checked?.update_channel
-    && (key.update_channel === 'stable' || (key.target_ref && key.target_ref === checked.target_ref)));
-
-function requestView(letter) {
-    const request = letter?.request;
-    if (!request?.task_id) return null;
-    const unobserved = request.status === 'running' && request.execution_observation === 'unknown';
-    const unknown = request.stop_state === 'unknown' || (unobserved && !request.stop_state && request.cancel_state !== 'pending');
-    const status = String(unknown ? 'unknown' : request.status || 'unknown');
-    return { taskId: String(request.current_task_id || request.task_id), mode: String(request.mode || ''), key: request.key || {},
-        requestedAt: String(request.requested_at || ''), replacesRevision: request.replaces_revision, status, saved: request.saved === true,
-        live: LIVE_REQUEST_STATUSES.has(status) && !request.stop_state && !unobserved, unknown: status === 'unknown', stop: request.stop_state,
-        stopping: request.cancel_state === 'pending' || status === 'cancel_requested',
-        held: LIVE_REQUEST_STATUSES.has(status) || status === 'unknown' };
-}
-
-// A failed source read can still read the local writer. Keep only prose the previous view showed
-// and do not carry it into a different known offer or feed. A readable null still clears it.
-export function retainUnreadLetter(status, previous, receipt = null) {
-    const prior = previous?.letter;
-    if (!prior || (!status.letter_unavailable && (!status.letter || (status.check_ok !== false && !statusReadFailed(status))))) return status;
-    const shown = updateLetterView(previous, '', { taskId: receipt?.taskId, replacesRevision: receipt?.replacesRevision });
-    const { key, revision, author, author_version, target_version, written_at, request,
-        relation, description_current, checked_key, qualification } = prior;
-    const offered = { base_sha: status.running_sha ?? status.current_sha, target_sha: status.checked_target_sha || status.latest_sha };
-    const sameOffer = !status.available || sameRange(shown.partialFor || (description_current && key), offered);
-    const observedFeed = prior.observedFeed || { update_channel: previous.update_channel, target_ref: previous.target_ref };
-    const kept = sameOffer && fitsFeed(observedFeed, status.update_channel === 'stable' ? { update_channel: 'stable' } : status);
-    return { ...status, letter: { text: kept ? shown.markdown : '', key, revision, author, author_version, target_version,
-        written_at, relation, description_current, checked_key, qualification, observedOffer: kept ? shown.partialFor : null,
-        observedFeed: kept ? observedFeed : null,
-        request: !status.letter_unavailable ? status.letter.request
-            : requestView(prior)?.held ? { ...request, status: 'unknown', stop_state: undefined } : request } };
-}
-
 // A whole read failed. Keep the last attempt as presentation only: no live transaction,
 // available range or Restore target can be inferred from it.
 export function lastObservedAttempt(status) {
@@ -383,209 +328,10 @@ export function lastObservedAttempt(status) {
         view: view && { ...view, restoreTarget: '' }, afterUpdate: status.after_update };
 }
 
-// What a finished request that saved nothing leaves to say; a saved one says nothing.
-function endedRequestNote(request) {
-    if (!request || request.held || request.saved) return '';
-    const how = { completed: 'finished', failed: 'failed', cancelled: 'was stopped' }[request.status];
-    return how ? `The last description task ${how} without saving a description.`
-        : 'The last description task left no readable result; nothing was saved.';
-}
+// The description arrives with status as `letter`. Main can write it independently or at the owner's
+// request. A check alone records facts. After Apply, the same text becomes history with its own range.
 
-// Who writes for which range: the request's task in its own state, its range named unless it writes the update the
-// section concerns. Only a running task with no Stop being carried out (`cancel_state` pending, or a legacy
-// cancel_requested beside the honest status) writes; unknown is never running, a landed save prepares nothing.
-function writerNote(request, own, replacing) {
-    if (!request?.held) return '';
-    const range = own ? '' : shortRange(request.key), of = range ? ` of ${range}` : '', id = request.taskId;
-    if (request.unknown) return `The description task’s status is unknown (task ${id}); no new author will be `
-        + `requested until its status can be read.${range ? ` That task covers ${range}.` : ''}`;
-    const state = request.stopping ? 'has been asked to stop' : ({ held: 'is on hold', pausing: 'is being paused' })[request.stop]
-        || LIVE_REQUEST_STATUSES.get(request.status);
-    const asked = attemptTime(request.requestedAt), what = `description${of}${asked ? ` you asked for on ${asked}` : ''}`;
-    if (request.saved) return `Ouroboros saved the description${of}; its task (${id}) ${state}.`;
-    return `${request.status === 'running' && !request.stop && !request.stopping ? `Ouroboros is writing the ${what}` : `The ${what} is `
-        + `not saved yet; its task ${state}`} (task ${id}).${replacing ? ' The displayed text stays until its replacement is saved.' : ''}`;
-}
-
-// A press that got no usable answer. Only an answer that establishes the refusal says nothing was asked: a 400, or the
-// endpoint's own 409/503 facts (reason, legal_ranges, a running task). A 503 task_status_unknown is shown in the
-// endpoint's own words, which name the writer whose status could not be read. Any other
-// failure (a 500, a gateway's error, an unreadable or missing answer) may come after the admission, so its outcome
-// stays unknown beside any writer the status shows, and nothing is sent again.
-export function requestFailureText(err) {
-    const body = err?.body && typeof err.body === 'object' ? err.body : {};
-    const detail = String(err?.message || (err?.status ? `HTTP ${err.status}` : 'no readable answer'));
-    const said = /[.!?…]$/.test(detail) ? detail : `${detail}.`;
-    if (err?.status === 503 && body.reason === 'task_status_unknown') return said;
-    const refused = err?.status === 400
-        || ([409, 503].includes(err?.status) && Boolean(body.reason || body.legal_ranges || body.task_id));
-    return refused ? `Could not request a description: ${said}`
-        : `This press received no confirmation (${detail}); whether it requested a description is unknown.`;
-}
-
-// The transient record of an explicit check that did not complete: what failed, when, and the last good check it left
-// in place. The headline says it over that check's own answer; once a newer read replaced that answer, the hint and
-// the description's Details keep saying it, until a later check of this panel or a read of a check recorded since (render).
-export function checkFailure(answer, previous, error = null) {
-    return { at: new Date().toISOString(), checkedAt: String(previous?.checked_at || ''),
-        text: checkFailureReason(answer, error) };
-}
-
-// The headline's ordinary check (nothing applying, recovering or unread) is Check and describe: the server checks,
-// then asks for the update that check finds, so one press both finds an update and gets its description. While a
-// requested task can still save it stays the check that writes nothing; recovery and transaction states keep theirs.
-const DESCRIBING_CHECKS = new Set(['unchecked', 'current', 'unknown', 'check_failed']);
-function checkingDescription(pending) {
-    return pending === 'latest' || pending === 'check';
-}
-
-export function headlineAction(verdict, letter, { taskId, pending } = {}) {
-    const action = verdict?.action || null;
-    if (action?.id !== 'check' || action.disabled || !DESCRIBING_CHECKS.has(verdict.state)) {
-        return action;
-    }
-    const choice = (taskId || requestView(letter)?.held) ? action : { id: 'describe', label: 'Check and describe' };
-    if (!pending) return choice;
-    return { ...choice, disabled: true, label: checkingDescription(pending) ? 'Checking…' : choice.label };
-}
-
-/** The section projects one saved text, one offer and one writer. Write after Apply uses retained material.
- * A held writer allows Check alone. The section never repeats the headline's action. `none` hides the
- * section, while `empty` can still show the request or the failure that left the update without prose. */
-export function updateLetterView(data = {}, phase = '', operation = {}) {
-    const letter = data?.letter && typeof data.letter === 'object' ? data.letter : {};
-    if (phase === 'restarting') return noLetterView();
-    const verdict = updateVerdict(data, phase);
-    if (verdict.state === 'unmanaged') return noLetterView();
-    const unknownOffer = verdict.state === 'unchecked' || verdict.state === 'unknown';
-
-    const savedText = String(letter.text || '').trim();
-    const key = letter.key, checked = letter.checked_key, facts = letter.qualification;
-    const runningBase = String(data.running_sha ?? data.current_sha ?? '');
-    const latestTarget = String(data.checked_target_sha || data.latest_sha || '');
-    const checkedRange = { base_sha: runningBase, target_sha: latestTarget };
-    const readable = data.check_ok !== false && !statusReadFailed(data);
-    const canDescribe = readable && data.available === true;
-    const liveRange = canDescribe && runningBase && latestTarget && runningBase !== latestTarget
-        && data.latest_sha !== '' && (!data.latest_sha || data.latest_sha === latestTarget);
-    const offered = liveRange && (!checked || (sameRange(checked, checkedRange) && fitsFeed(checked, data)))
-        ? { ...checked, ...checkedRange } : null;
-    const level = readable && data.available === false && (data.check_ok === true || data.checked_at);
-    const history = level && runningBase && latestTarget; // Only known pins grant range-dependent actions.
-    // The last observation stands in where this answer says nothing: a status read or a check that failed.
-    const observation = data.letter_unavailable || (!readable && 'observedOffer' in letter);
-    const observed = observation && !readable;
-    // Apply and the card share the server's whole-range comparison, independent of VERSION, checkout and fact writes.
-    const exact = liveRange && sameRange(key, checkedRange) && letter.description_current === true && letter.relation !== 'applied';
-    const qualified = !observation && offered && sameRange(facts, offered); // Only this check's range speaks over review.
-    // An earlier package of this line covers part of the offer only by the check's positive witness (`target_in_offer`).
-    // An unread letter keeps the offer its last view showed, as an observation that grants no action of its own.
-    const partialFor = offered && savedText && letter.target_in_offer === true && key?.base_sha === runningBase
-        && sameLine(key, checked) ? offered
-        : observation && (observed || sameRange(letter.observedOffer, offered)) ? letter.observedOffer || null : null;
-    const request = requestView(letter);
-    const held = request?.held || operation.taskId;
-    // A pending press hides only its own earlier text; a readable writer supersedes that press and any receipt.
-    const revisionToReplace = request?.held && !data.letter_unavailable
-        ? (request.saved ? undefined : request.replacesRevision)
-        : operation.pressRevision ?? operation.replacesRevision;
-    const refreshing = partialFor && Number.isInteger(revisionToReplace) && revisionToReplace === letter.revision;
-    const markdown = !refreshing && (exact || partialFor || level || observed) ? savedText : '';
-    const state = letter.state === 'failed' ? 'failed' : (markdown ? 'ready' : 'empty');
-    // A level check can name a merge holding its official target. Only retained material gives Write a range there.
-    const materialKey = letter.material?.key;
-    const consumed = history && materialKey?.base_sha && materialKey.base_sha !== materialKey.target_sha
-        && materialKey.target_sha === latestTarget
-        && (!data.update_channel || materialKey.update_channel === data.update_channel)
-        && (!data.target_ref || materialKey.target_ref === data.target_ref) ? materialKey : null;
-    if (!observation && !markdown && !canDescribe && !consumed && !held && state !== 'failed') return noLetterView();
-    const over = qualified ? updateOverReview(facts) : null;
-
-    const relation = markdown ? (Object.hasOwn(LETTER_LABELS, letter.relation) && !(level && !history) ? letter.relation : 'other') : '';
-    const meta = {
-        authorVersion: markdown ? String(letter.author_version || '') : '',
-        targetVersion: markdown ? String(letter.target_version || '') : '',
-        writtenAt: markdown ? String(letter.written_at || '') : '',
-        ageText: markdown ? relativeAge(letter.written_at) : '',
-    };
-    const descriptionCurrent = Boolean(markdown && !observation && (exact || (history && letter.description_current === true)));
-    const failedKey = letter.latest_failed_key;
-    const failure = readable && state === 'failed' && !descriptionCurrent
-        && (!failedKey || (sameRange(failedKey, checkedRange) && fitsFeed(failedKey, data)))
-        ? { kind: String(letter.error_kind || ''), text: String(letter.error_text || ''),
-            failedAt: String(letter.failed_at || ''), key: failedKey || null } : null;
-    const found = offered || (exact ? key : consumed), writeKey = found || (history && markdown && key?.base_sha ? key : null);
-    const otherRange = Boolean(markdown && !descriptionCurrent && found && !sameRange(key, found));
-    const otherBase = otherRange && key?.target_sha === found.target_sha;
-    const movedPast = Boolean(markdown && history && !found && !descriptionCurrent && relation !== 'applied');
-    const busy = Boolean(operation.pending) || !(DESCRIBING_CHECKS.has(verdict.state)
-        || verdict.state === 'available' || verdict.state === 'available_unsafe');
-    let action = null;
-    if (held) {
-        if (verdict.action?.id !== 'check') action = { id: 'check', label: 'Check', disabled: busy };
-    } else if (canDescribe && headlineAction(verdict, letter, operation)?.id !== 'describe') {
-        action = { id: 'describe', label: partialFor && !data.letter_unavailable ? 'Update description' : 'Check and describe',
-            disabled: busy };
-    } else if (consumed && !(markdown && sameRange(key, consumed)) && !data.letter_unavailable) {
-        action = { id: 'write', mode: 'write', key: writeKey, label: 'Write description', disabled: busy };
-    }
-    const rewrite = markdown && (exact || history) && key?.base_sha && key?.target_sha && !held && !data.letter_unavailable
-        ? { mode: 'rewrite', key, label: 'Rewrite', disabled: busy } : null;
-    const samePackage = Boolean(request && sameRange(request.key, writeKey));
-    const ended = !observation && samePackage ? endedRequestNote(request) : ''; // Its end belongs to its own package.
-    const partialNote = markdown && partialFor
-        ? `This description covers an earlier update (${shortRange(key)}); changes found since are not in it.` : '';
-    let textNote = '';
-    if (observation) {
-        textNote = markdown ? 'Showing the last readable description until the next successful refresh.'
-            : 'The next successful refresh will show whether a description is available.';
-    } else if (failure) {
-        const when = attemptTime(failure.failedAt);
-        textNote = `Refresh failed${when ? ` on ${when}` : ''}. ${markdown ? 'Previous description kept.' : 'No description is available yet.'}`;
-    } else if (!markdown) {
-        textNote = request?.held ? '' : ended || 'No description of this update yet.';
-    } else if (otherRange && !partialFor) {
-        textNote = otherBase
-            ? `This description covers the same target from another starting version (${shortRange(key)}).`
-            : `This description covers an earlier update (${shortRange(key)}).`;
-    } else if (movedPast) {
-        textNote = 'This description was written for an earlier update.';
-    } else if (exact && request?.held && !samePackage) textNote = 'This description covers the available update.';
-    if (ended && markdown) textNote = textNote ? `${textNote} ${ended}` : ended;
-    const writer = data.letter_unavailable ? '' : writerNote(request, samePackage && !unknownOffer,
-        Boolean(markdown && request && sameRange(key, request.key)));
-    // Another range's known writer holds the door, including while it is paused.
-    const after = offered && request?.held && !request.unknown && !samePackage && !exact
-        ? `The available update (${shortRange(offered)}) can be described once that task ends.` : '';
-    const note = [textNote, partialNote, writer, after, !unknownOffer ? '' : verdict.state === 'unchecked'
-        ? 'The selected channel has not been checked yet.' : 'The current update range is not known.'].filter(Boolean).join(' ');
-
-    return {
-        state,
-        relation,
-        markdown,
-        meta,
-        failure,
-        descriptionCurrent,
-        label: (observation || (level && !history)) && markdown ? 'Saved description' : otherBase ? 'Different range'
-            : (otherRange || movedPast ? 'Earlier update' : (LETTER_LABELS[relation] || "What's new")),
-        note, partialFor,
-        covers: markdown ? shortRange(key) : '',
-        writeKey,
-        action,
-        rewrite,
-        request,
-        over: over?.line || '',
-        overDetail: over?.detail || '',
-    };
-}
-
-/** Content identity of a rendered description: re-render only when this changes. The markdown itself, never a
- *  length proxy — two different texts of equal length are a different description. */
-function letterContentKey(view) {
-    // Status and provenance updates must not replace the text being read.
-    return view.markdown;
-}
+const LETTER_BUSY_PHASES = new Set(['preflighting', 'updating', 'restarting']);
 
 // Mirrors the two boot-recovery phases admitted by server.py's serialized restart path. A later backend phase remains
 // safe: the UI falls through to its durable verdict instead of inventing another transient hold.
@@ -633,7 +379,7 @@ export function initUpdates({ mount, state, ws, onTabAnswer = null }) {
                     <p class="dashboard-hero-figure"><span id="updates-summary">Loading update status…</span>${statusMarkHtml('consciousness-mark updates-mark')}</p>
                     <p class="dashboard-hero-meta" id="updates-meta"></p>
                     <p class="dashboard-hero-meta" id="updates-action-note"></p>
-                    <div class="dashboard-hero-actions"><button type="button" class="btn btn-primary" id="btn-update-primary" hidden></button></div>
+                    <div class="dashboard-hero-actions"><button type="button" class="btn btn-primary" id="btn-update-primary" hidden></button><button type="button" class="btn btn-default" id="btn-update-check" hidden>Check again</button></div>
                 </div>
                 <p class="updates-hint" id="updates-hint" hidden></p>
                 <div class="updates-attempt" id="updates-attempt" hidden>
@@ -661,15 +407,15 @@ export function initUpdates({ mount, state, ws, onTabAnswer = null }) {
                         </div>
                     </div>
                     <div class="updates-letter-note" id="updates-letter-note-line" hidden><span id="updates-letter-note" role="status" aria-live="polite"></span> <span id="updates-letter-task"></span></div>
-                    <p class="ui-status updates-letter-over" id="updates-letter-over" data-tone="warn" hidden></p>
                     <div class="updates-letter-body ui-rich-content" id="updates-letter-body"></div>
                     <button type="button" class="btn btn-ghost btn-sm ui-list-more" id="updates-letter-more" aria-expanded="false" aria-controls="updates-letter-body" hidden>Read all</button>
                     <details class="ui-disclosure updates-letter-details" id="updates-letter-details">
                         <summary>Details</summary>
                         <p id="updates-letter-provenance"></p>
-                        <p id="updates-letter-over-names" hidden></p>
+                        <p class="ui-status updates-letter-over" id="updates-letter-over" hidden></p>
+                        <dl class="dashboard-facts updates-letter-over-names" id="updates-letter-over-names" hidden></dl>
                         <p id="updates-letter-error" hidden></p>
-                        <p id="updates-letter-resources">Check and describe reads the official channel, then asks Ouroboros to describe the update it finds unless a text for it is saved or being written; Check alone writes nothing. Writing runs one ordinary Ouroboros task on your Main model, which can read the changes themselves; it may use subscription limits, local resources, or API budget.</p>
+                        <p id="updates-letter-resources">Describe this update asks Ouroboros to describe the update shown, as the last check found it, unless a text for it is saved or being written; it reads nothing new. Check and describe checks first; Check alone writes nothing. Writing runs one ordinary Ouroboros task on your Main model, which can read the changes themselves; it may use subscription limits, local resources, or API budget.</p>
                         <button type="button" class="btn btn-default btn-sm updates-letter-rewrite" id="updates-letter-rewrite"
                             aria-describedby="updates-letter-resources" hidden>Rewrite</button>
                     </details>
@@ -704,7 +450,7 @@ export function initUpdates({ mount, state, ws, onTabAnswer = null }) {
             `<button type="button" class="settings-choice dashboard-choice" data-setting-value="${option.value}" aria-pressed="false"><span class="settings-choice-name"><span class="settings-choice-label">${option.label}</span></span>`
             + `<span class="settings-choice-note">${option.note}</span></button>`).join('')}</div>` });
 
-    const primaryBtn = page.querySelector('#btn-update-primary');
+    const primaryBtn = page.querySelector('#btn-update-primary'), checkBtn = page.querySelector('#btn-update-check');
     let restartNeeded = false;  // panel-lifetime restart continuation (no durable marker exists for fence/rollback refusals)
     let replaceInFlight = false; // latch: a pending recovery request keeps Replace disabled across re-renders (tab reopen included)
     const replaceBtn = page.querySelector('#btn-update-replace');
@@ -745,6 +491,7 @@ export function initUpdates({ mount, state, ws, onTabAnswer = null }) {
     const letterProvenance = page.querySelector('#updates-letter-provenance');
     const letterOver = page.querySelector('#updates-letter-over');
     const letterOverNames = page.querySelector('#updates-letter-over-names');
+    let letterOverHtml = '';
     const letterError = page.querySelector('#updates-letter-error');
     let pendingDescription = ''; // latest, check, write or rewrite, shared by both places a press can start
     let pendingRefreshRevision; // Only the partial text visible at this window's press.
@@ -837,16 +584,9 @@ export function initUpdates({ mount, state, ws, onTabAnswer = null }) {
         root.querySelectorAll('button').forEach((control) => control.remove());
     }
 
-    /** The Apply confirmation's copy of the description: the same pipeline and scrub as the panel, under the
-     *  host's line about what the range brings over a review outcome; either may be absent. */
-    function mountDescription(container, markdown, over = '') {
-        if (over) {
-            const line = document.createElement('p');
-            line.className = 'ui-status updates-letter-over';
-            line.dataset.tone = 'warn';
-            line.textContent = over;
-            container.append(line);
-        }
+    /** The Apply confirmation's copy of the description: the same pipeline and scrub as the panel. The range's review
+     *  history (its counted line, the items and the unread receipts) lives in this dialog's own Details rows. */
+    function mountDescription(container, markdown) {
         if (!markdown) return undefined;
         const heading = document.createElement('h4');
         heading.className = 'updates-letter-label';
@@ -867,7 +607,12 @@ export function initUpdates({ mount, state, ws, onTabAnswer = null }) {
     }
 
     function letterView() {
-        return updateLetterView(latestStatus || {}, phase, descriptionOperation());
+        return updateLetterView(latestStatus || {}, phase, descriptionOperation(), updateVerdict(latestStatus || {}, phase));
+    }
+
+    // A read that failed keeps only the prose the panel showed; its earlier view is judged by its own verdict.
+    function keepUnreadLetter(status) {
+        return retainUnreadLetter(status, latestStatus, unrefreshedReceipt, updateVerdict(latestStatus || {}));
     }
 
     function renderLetter() {
@@ -896,7 +641,7 @@ export function initUpdates({ mount, state, ws, onTabAnswer = null }) {
         letterAction.hidden = !view.action;
         letterAction.disabled = !view.action || view.action.disabled;
         letterAction.textContent = checking ? 'Checking…'
-            : (pendingDescription === 'write' ? 'Requesting…' : (view.action?.label || ''));
+            : (['write', 'offer'].includes(pendingDescription) ? 'Requesting…' : (view.action?.label || ''));
         letterRewrite.hidden = !view.rewrite;
         letterRewrite.disabled = !view.rewrite || view.rewrite.disabled;
         letterRewrite.textContent = pendingDescription === 'rewrite' ? 'Requesting…' : 'Rewrite';
@@ -929,10 +674,13 @@ export function initUpdates({ mount, state, ws, onTabAnswer = null }) {
             ? ` about ${view.meta.targetVersion}` : ''}.${view.covers ? ` Changes ${view.covers}.` : ''}`
             : (view.writeKey ? `Changes ${shortRange(view.writeKey)}.` : '');
         letterProvenance.hidden = !letterProvenance.textContent;
+        // The offer's review history, here only (owner, 9 Dec 2026): one summary, counting once, then its items by name.
         letterOver.textContent = view.over;
+        letterOver.dataset.tone = view.overCounted ? 'warn' : 'neutral';
         letterOver.hidden = !view.over;
-        letterOverNames.textContent = view.overDetail;
-        letterOverNames.hidden = !view.overDetail;
+        const overNames = view.overItems.map(factRowHtml).join('');
+        if (overNames !== letterOverHtml) letterOverNames.innerHTML = letterOverHtml = overNames;
+        letterOverNames.hidden = !overNames;
         const lastFailure = letterRefreshError?.text || letter.error_text || letter.error_kind || '';
         const failedAt = attemptTime(letterRefreshError?.at || letter.failed_at);
         // Failed-attempt provenance must never borrow the shown
@@ -974,7 +722,7 @@ export function initUpdates({ mount, state, ws, onTabAnswer = null }) {
     letterAction.addEventListener('click', () => {
         const action = letterView().action;
         if (!action || action.disabled) return;
-        if (action.id === 'describe') describeUpdate();
+        if (action.id === 'describe') describeUpdate(action.mode === 'offer' ? action.key : null);
         else if (action.id === 'check') checkChannel();
         else requestDescription(action);
     });
@@ -985,32 +733,35 @@ export function initUpdates({ mount, state, ws, onTabAnswer = null }) {
     });
 
     // Check and describe is ONE request: the server checks, then asks for the range that check found at most once,
-    // in one worker thread, so leaving the page drops neither half. The status read after it shows what happened;
-    // an answer that does not establish the outcome is said, never taken for success because some writer exists.
-    async function describeUpdate() {
-        letterRefreshError = null;
+    // in one worker thread, so leaving the page drops neither half; Describe this update (`offer`) only reads and asks
+    // for the update shown. The status read after it shows what happened; an answer that does not establish the
+    // outcome is said, never taken for success because some writer exists.
+    async function describeUpdate(offer = null) {
+        if (!offer) letterRefreshError = null; // Describe this update checks nothing, so it ends no check's failure
         letterRequestNotice = null;
         const statusAtPress = latestStatus, saves = selectionSaves, ticket = updateReadTicket();
         pendingRefreshRevision = letterView().partialFor && statusAtPress?.letter?.target_in_offer === true ? statusAtPress.letter.revision : undefined;
-        pendingDescription = 'latest';
+        pendingDescription = offer ? 'offer' : 'latest';
         render();
-        const reply = await apiClient.updateDescribeLatest().catch((err) => {
+        const reply = await (offer ? apiClient.updateDescribeOffer(offer) : apiClient.updateDescribeLatest()).catch((err) => {
             if (saves !== selectionSaves) return;
-            recordDescriptionFailure(err, saves); // with no answer saying what became of it, the press is a failed check
-            if (err?.status !== 400 && !err?.body?.reason) letterRefreshError = checkFailure(null, statusAtPress, err);
+            recordDescriptionFailure(err, saves); // with no answer saying what became of it, Check and describe is a failed check
+            if (!offer && err?.status !== 400 && !err?.body?.reason) noteCheckFailure(checkFailure(null, statusAtPress, err));
         });
         pendingRefreshRevision = undefined; // From here only the receipt or writer can replace the partial text.
         try {
             if (saves !== selectionSaves) return; // The server's request stands, but its reply is not this selection's.
             if (reply?.update?.update_channel && channelSaved(reply.update.update_channel)) return; // nor one naming another channel than this page read: only a read says which is held
-            if (reply?.update) versions.renderReleases(reply.update.official_tags || []);
-            if (reply?.status === 'check_failed') letterRefreshError = checkFailure(reply.update, statusAtPress);
+            if (!offer && reply?.update?.check_ok === true && Array.isArray(reply.update.official_tags)) {
+                versions.renderReleases(reply.update.official_tags);
+            }
+            if (reply?.status === 'check_failed') noteCheckFailure(checkFailure(reply.update, statusAtPress));
             if (reply?.update?.check_ok === true) tookRead(reply.update, ticket); // the check this press completed is the channel's reading, whatever the read after it does
             // This press's answer may precede a status already read through WS. Only fill an unchanged view;
             // a failed check is an attempt fact, never a replacement for durable text or another window's writer.
             const newerRead = latestStatus !== statusAtPress;
             if (reply?.update && !newerRead && !LETTER_BUSY_PHASES.has(phase)) {
-                latestStatus = retainUnreadLetter(reply.update, latestStatus, unrefreshedReceipt); latestTicket = ticket;
+                latestStatus = keepUnreadLetter(reply.update); latestTicket = ticket;
             }
             await reconcileDescriptionReply(reply, newerRead ? statusAtPress : latestStatus, saves);
         } finally {
@@ -1027,14 +778,22 @@ export function initUpdates({ mount, state, ws, onTabAnswer = null }) {
         else if (reply?.status === 'no_update') showToast('No new update to describe.', 'info');
     }
 
-    // While a requested task can still save, Check is the ordinary fetching check: it records range facts and
-    // never writes prose, so an unchanged description stays exactly as it was.
+    // An explicit check that did not complete: said once as a toast, then in the hint until a newer check (render).
+    function noteCheckFailure(record) {
+        letterRefreshError = record;
+        if (record) showToast(fmt('The update check {cause}.', { cause: checkFailureCause(record.kind) }), 'error');
+    }
+
+    // Check is the ordinary fetching check: it records range facts and never writes prose, so a description or its
+    // writer stays exactly as it was. A check that failed names no update: the offer it left standing is read back.
     async function checkChannel() {
+        const offered = latestStatus?.available === true;
         pendingDescription = 'check';
-        letterRefreshError = null;
+        letterRefreshError = letterRequestNotice = null;
         render();
         try {
             await loadStatus({ fetchRemote: true, preservePhase: true });
+            if (offered && letterRefreshError && latestStatus?.available !== true) await loadStatus({ preservePhase: true });
         } finally {
             pendingDescription = '';
             render();
@@ -1075,7 +834,7 @@ export function initUpdates({ mount, state, ws, onTabAnswer = null }) {
     // or this writer's end. The receipt identifies its task and replacement revision, never its liveness.
     async function reconcileDescriptionReply(reply, shown, selection) {
         const text = { queued: 'Description requested', writing: 'The request found an existing description task',
-            current: 'This check found a saved description for its range', no_update: 'This check found no update to describe' }[reply?.status];
+            current: 'The request found a saved description for its range', no_update: 'This check found no update to describe' }[reply?.status];
         const seen = latestStatus !== shown && !latestStatus?.letter_unavailable && requestView(latestStatus?.letter);
         const sameWriter = seen && [seen.taskId, latestStatus.letter.request.task_id].includes(reply?.task_id);
         if (text && !(reply.task_id && seen && (sameWriter ? !seen.held : seen.held))) unrefreshedReceipt = {
@@ -1135,14 +894,20 @@ export function initUpdates({ mount, state, ws, onTabAnswer = null }) {
         if (latestStatus) onTabAnswer?.({ ...updateReadingForDashboard(latestStatus, verdict, phase, latestTicket, verdict.state === 'check_failed' ? readChannel : ''), repaint: () => paintSummary(verdict) });
         shareLocalRestart(verdict, phase); // the version row's capsule says this page's own restart too, with no read of its own
         const lastGuidance = !managed && latestStatus?.lastObservedAttempt?.guidance;
-        const hintText = [verdict.hint, lastGuidance && `Last reported · ${lastGuidance}`, letterRefreshError && verdict.state !== 'check_failed' && `The last check failed: ${letterRefreshError.text}`,
+        // The failed check's cause, then the last good one: its age here, or on the line above (checked … ago) where that
+        // check is what the page shows. The retry is the Check beside it, the raw words the card's Details.
+        const unchecked = verdict.state === 'check_failed', lastGood = relativeAge(letterRefreshError?.checkedAt);
+        const failed = letterRefreshError && [fmt('The last check {cause}.', { cause: checkFailureCause(letterRefreshError.kind) }), unchecked
+            ? (lastGood ? `The last good check was ${lastGood}.` : verdict.hint) : latestStatus?.checked_at && 'Showing the last successful check.'].filter(Boolean).join(' ');
+        const hintText = [!(failed && unchecked) && verdict.hint, lastGuidance && `Last reported · ${lastGuidance}`, failed,
             ...(verdict.warnings || []).map((w) => `Warning: ${w}`)].filter(Boolean).join(' · ');
         hint.textContent = hintText;
         hint.hidden = !hintText;
         const chips = verdict.chips || [];
         meta.innerHTML = chips.filter((chip) => HEADLINE_FACTS.has(chip.label)).map(factLine).join(' · ');
         const rows = [...chips.filter((chip) => !HEADLINE_FACTS.has(chip.label)),
-            ...(verdict.codes || []).map((code) => ({ label: 'Reported', value: code }))];
+            ...(verdict.codes || []).map((code) => ({ label: 'Reported', value: code })),
+            ...(failed && !unchecked ? [{ label: 'Last check failed', value: letterRefreshError.text }] : [])];
         facts.innerHTML = rows.map(factRowHtml).join('');
         factsMore.hidden = !rows.length;
         actionNote.textContent = verdict.checkedAgo || '';
@@ -1156,6 +921,10 @@ export function initUpdates({ mount, state, ws, onTabAnswer = null }) {
             primaryBtn.disabled = Boolean(action.disabled);
             primaryBtn.textContent = action.label;
         }
+        // Beside Update, the check that writes nothing: the sidebar's Check gives way to its Update badge there.
+        checkBtn.hidden = action?.id !== 'update' || Boolean(action.disabled);
+        checkBtn.disabled = Boolean(pendingDescription);
+        checkBtn.textContent = pendingDescription === 'check' ? 'Checking…' : 'Check again';
         // Replace gating fails CLOSED: a status read that failed (synthesized
         // status_error) proves nothing about the durable transaction, so the
         // recovery action stays disabled until a successful re-read.
@@ -1201,7 +970,7 @@ export function initUpdates({ mount, state, ws, onTabAnswer = null }) {
                 if (phase !== 'restarting') return;
                 if (restartReconcileQueued) continue; // A newer call owns the next read: this answer may predate its socket.
                 unread = statusReadFailed(data);
-                latestStatus = retainUnreadLetter(data, latestStatus, unrefreshedReceipt); latestTicket = ticket;
+                latestStatus = keepUnreadLetter(data); latestTicket = ticket;
                 tookRead(data, ticket); // the restarted install's read, the page's last confirmed and the other surfaces' news like any other
                 if (!data.letter_unavailable) unrefreshedReceipt = null;
                 if (restartStatusCanSettle(data, { afterBootNotice: noticed && ws?.isConnected?.() !== false })) { // now, as it applies
@@ -1230,7 +999,7 @@ export function initUpdates({ mount, state, ws, onTabAnswer = null }) {
         readChannel = readNew;
         letterRefreshError = letterRequestNotice = confirmed = null;
         if (unrefreshedReceipt?.selection !== undefined) unrefreshedReceipt = null;
-        if (pendingDescription === 'latest') { pendingDescription = 'previous-selection'; pendingRefreshRevision = undefined; }
+        if (['latest', 'offer'].includes(pendingDescription)) { pendingDescription = 'previous-selection'; pendingRefreshRevision = undefined; }
         latestStatus &&= afterChannelSave(latestStatus);
         (readNew ? readInView : loadStatus)({ preservePhase: ['preflighting', 'updating', 'restarting', 'restart_required', 'restart_needed'].includes(phase) });
         if (readNew) return true; // named: only the page in view reads, where no read of its own is out, and its caller repaints
@@ -1258,17 +1027,19 @@ export function initUpdates({ mount, state, ws, onTabAnswer = null }) {
                     }
                     if (status?.update_channel) channelSaved(status.update_channel);
                     // A check that fetched nothing records no facts: the description keeps what it last showed.
-                    const read = retainUnreadLetter(status, latestStatus, unrefreshedReceipt);
+                    const read = keepUnreadLetter(status);
                     // A passive 200 whose server could not read its checkout (`status_error`) read the attempt, the version and the
                     // letter, and of the channel's check nothing: it says so beside what was last confirmed there (channelVerdict),
                     // unless what it did read stands for the install itself (a live attempt, a checkout that is not managed).
                     const data = !options.fetchRemote && statusReadFailed(status) && !status.update_tx?.active && status.managed !== false
                         ? { ...read, lastConfirmed: confirmed?.words && sameHead(confirmed, status) ? confirmed : null } : read;
                     // The explicit check's own outcome: its failure outlives a newer read queued meanwhile (render).
-                    if (options.fetchRemote) letterRefreshError = data?.check_ok === false ? checkFailure(data, latestStatus) : null;
-                    // The explicit check owns release discovery: a queued progress refresh has no tags and must not erase it.
-                    if (options.fetchRemote || officialTagsDiv.childElementCount === 0) {
-                        versions.renderReleases(data.official_tags || []);
+                    if (options.fetchRemote) noteCheckFailure(data?.check_ok === false ? checkFailure(data, latestStatus) : null);
+                    // An unread listing (including a failed check) cannot erase an earlier observation.
+                    if (options.fetchRemote && data.check_ok === true && Array.isArray(data.official_tags)) {
+                        versions.renderReleases(data.official_tags);
+                    } else if (!officialTagsDiv.childElementCount) {
+                        versions.renderReleases(!options.fetchRemote && data.official_tags?.length ? data.official_tags : undefined);
                     }
                     // A newer notice owns the next read; an explicit check's own answer is shown before it.
                     if (statusRefreshNext && !options.fetchRemote) continue;
@@ -1282,13 +1053,13 @@ export function initUpdates({ mount, state, ws, onTabAnswer = null }) {
                     if (kept) render(); else setPhase(restartNeeded && !data?.update_tx?.active ? 'restart_needed' : '');
                 } catch (err) {
                     const failedCheck = options.fetchRemote && saves === selectionSaves; // a check of the selection still held
-                    if (failedCheck) letterRefreshError = checkFailure(null, latestStatus, err);
+                    if (failedCheck) noteCheckFailure(checkFailure(null, latestStatus, err));
                     if (statusRefreshNext) continue;
-                    latestStatus = retainUnreadLetter({
+                    latestStatus = keepUnreadLetter({
                         managed: latestStatus?.managed, managed_by_deployment: latestStatus?.managed_by_deployment, lastObservedAttempt: lastObservedAttempt(latestStatus),
                         warnings: [`status_error:${err.message || err}`], letter_unavailable: true, lastConfirmed: failedCheck || !confirmed?.words ? null : confirmed,
                         check_ok: failedCheck ? false : null, checked_at: failedCheck ? latestStatus?.checked_at : null,
-                    }, latestStatus, unrefreshedReceipt);
+                    });
                     latestTicket = Math.max(latestTicket, ticket);  // a reading asked after this failure replaces it
                     // A queued notice may preserve an installation phase, but never a read that has now finished; restarting is reconciled,
                     // and a restart answered while this read was out stands over its failure as over its answer (above).
@@ -1345,6 +1116,7 @@ export function initUpdates({ mount, state, ws, onTabAnswer = null }) {
 
     async function applyUpdate() {
         if (!latestStatus?.available) return;
+        const shownStatus = latestStatus;
         setPhase('preflighting');
         try {
             const preflight = await apiClient.updatePreflight();
@@ -1356,16 +1128,16 @@ export function initUpdates({ mount, state, ws, onTabAnswer = null }) {
             const conflictCount = (plan.code_conflict_paths || []).length + (plan.doc_conflict_paths || []).length;
             const assisted = strategy === 'assisted';
             const description = preflightDescription(preflight);
-            // The host's line reads first, whether or not a description exists, from the facts of exactly these pins.
-            const facts = preflight.qualification;
-            const over = sameRange(facts, plan) ? updateOverReview(facts).line : '';
+            const descriptionNote = preflightDescriptionNote(preflight, shownStatus, Boolean(description));
+            // The description reads first, whether or not one exists. The review history stays in this dialog's own
+            // Details, from this preflight's facts: the range it pins, even where the page showed another.
             const remote = await remoteImpactText(apiClient, plan.target_sha || latestStatus?.checked_target_sha || '');
             // The description reads as rendered prose in its own region; the consequences of
             // applying stay plain text below it, and the per-commit evidence sits in Details.
             const proceed = await openConfirmDialog({
-                title: applyTitle(latestStatus || {}, plan),  // the pinned range's versions, else neutral; commits lead Details
-                content: description || over ? { label: "What's new", mount: (el) => mountDescription(el, description, over) } : null,
-                body: (description ? '' : 'No description is available for this exact preflight range.\n\n') + (assisted
+                title: applyTitle(shownStatus, plan),  // the pinned range's versions, else neutral; commits lead Details
+                content: description ? { label: "What's new", mount: (el) => mountDescription(el, description) } : null,
+                body: (descriptionNote ? `${descriptionNote}\n\n` : '') + (assisted
                     ? `${conflictCount} conflict(s) need resolution. Ouroboros will resolve the merge as a reviewed task (model spend applies); progress lands in chat, and the server restarts after the reviewed commit.`
                     : `Git applies this update directly (${plan.local_dirty_count || 0} uncommitted file(s) are stashed and restored). The server restarts when it lands.`)
                     + '\n\n' + updateEffectsText(preflight) + remote,
@@ -1480,6 +1252,7 @@ export function initUpdates({ mount, state, ws, onTabAnswer = null }) {
             restartNow();
         }
     });
+    checkBtn.addEventListener('click', () => { if (!checkBtn.disabled && !checkBtn.hidden) checkChannel(); });
     replaceBtn.addEventListener('click', replaceWithOfficial);
     attemptRestore.addEventListener('click', () => {
         if (attemptSection.hidden || attemptRestore.hidden || attemptRestore.disabled) return;
@@ -1553,7 +1326,7 @@ export function initUpdates({ mount, state, ws, onTabAnswer = null }) {
         tookRead(status, ticket, false);
         if (left) return void render();
         if (['', 'loading'].includes(phase) && !heldStatusOutranks(latestStatus, latestTicket, status, ticket)) {
-            latestStatus = retainUnreadLetter(status, latestStatus, unrefreshedReceipt); latestTicket = ticket;
+            latestStatus = keepUnreadLetter(status); latestTicket = ticket;
             if (!statusRefreshPromise && !status.letter_unavailable) unrefreshedReceipt = null;
         }
         if (letterRefreshError && checkedSince(status.checked_at, letterRefreshError.checkedAt)) letterRefreshError = null;

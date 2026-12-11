@@ -101,7 +101,8 @@ def test_channel_and_branch_share_one_settings_read(monkeypatch, fetch):
     channels = iter(["development", "stable"])
     monkeypatch.setattr(update_channels, "get_update_channel", lambda settings=None: next(channels))
     monkeypatch.setattr(git_ops, "ensure_official_update_remote", lambda: (True, ""))
-    monkeypatch.setattr(git_ops, "git_fetch_bounded", lambda remote: (0, "", ""))
+    fetched = []
+    monkeypatch.setattr(git_ops, "git_fetch_bounded", lambda remote, **kw: fetched.append(kw) or (0, "", ""))
     monkeypatch.setattr(git_ops, "_has_remote", lambda remote: True)
     resolutions = []
 
@@ -114,6 +115,7 @@ def test_channel_and_branch_share_one_settings_read(monkeypatch, fetch):
     assert resolutions == [("managed", "ouroboros", "managed/ouroboros", "development")]
     assert (status["remote_branch"], status["update_channel"]) == ("ouroboros", "development")
     assert list(channels) == ["stable"]
+    assert fetched == ([{"update_channel": "development"}] if fetch else [])  # the fetch is pinned to the resolved channel
 
 
 def test_passive_status_rejects_cache_from_previous_channel(monkeypatch):
@@ -138,7 +140,7 @@ def test_payload_reads_version_from_pinned_sha(monkeypatch):
     monkeypatch.setattr(
         git_ops,
         "compute_managed_update_status",
-        lambda fetch=False: {"latest_sha": LATEST, "target_ref": "managed/main"},
+        lambda fetch=False, **_: {"latest_sha": LATEST, "target_ref": "managed/main"},
     )
     seen = []
 
@@ -158,13 +160,28 @@ def test_payload_reads_version_from_pinned_sha(monkeypatch):
 def test_failed_remote_check_is_typed_not_reported_as_current(monkeypatch):
     _wire(monkeypatch)
     monkeypatch.setattr(git_ops, "ensure_official_update_remote", lambda: (True, ""))
-    monkeypatch.setattr(git_ops, "git_fetch_bounded", lambda _remote: (124, "", "timed out"))
+    monkeypatch.setattr(git_ops, "git_fetch_bounded", lambda _remote, **_kw: (124, "", "timed out"))
 
     status = git_ops.compute_managed_update_status(fetch=True)
 
     assert status["check_ok"] is False
     assert status["available"] is False
     assert any(item.startswith("fetch_error:") for item in status["warnings"])
+    reads = []
+    monkeypatch.setattr(git_ops, "list_official_update_tags", lambda: reads.append(1) or [])
+    payload = control._managed_update_payload(fetch=True, include_tags=True)
+    assert payload["check_ok"] is False and "official_tags" not in payload and reads == []
+
+
+@pytest.mark.parametrize("tags", [None, [], [{"tag": "v6.87.5"}]])
+def test_only_a_read_official_release_list_is_projected(monkeypatch, tags):
+    monkeypatch.setattr(git_ops, "compute_managed_update_status", lambda fetch, **_: {"check_ok": True})
+    monkeypatch.setattr(git_ops, "list_official_update_tags", lambda: tags)
+    from ouroboros import update_letter
+    monkeypatch.setattr(update_letter, "refresh_after_check", lambda *args, **kwargs: None)
+    payload = control._managed_update_payload(fetch=True, include_tags=True)
+    assert ("official_tags" in payload) is (tags is not None)
+    assert payload.get("official_tags") == tags
 
 
 def test_passive_status_exposes_cache_checked_at_without_from_cache(monkeypatch):
@@ -222,7 +239,9 @@ def test_list_versions_emits_peeled_commit_sha(monkeypatch):
         "v2.0.0\t2026-08-30T13:14:00+00:00\t" + "t" * 40 + "\t" + "c" * 40 + "\trelease\twith tab\n"
         + "light\t2026-08-29T10:00:00+00:00\t" + "d" * 40 + "\t\tplain subject\n"
     )
-    monkeypatch.setattr(git_ops, "git_capture", lambda cmd: (0, raw, ""))
+    from supervisor import update_source
+
+    monkeypatch.setattr(update_source, "capture_ref_output", lambda cmd: (0, raw, ""))
     rows = git_ops.list_versions()
     assert rows[0]["sha"] == "c" * 40  # peeled commit, not the tag object
     assert rows[0]["message"] == "release\twith tab"
@@ -300,6 +319,7 @@ def test_passive_read_hides_checked_at_when_cached_tip_is_unresolvable(monkeypat
     state = git_ops.compute_managed_update_status(fetch=False)
     assert "checked_at" not in state
     assert not state.get("available")
+    assert any(w.startswith("status_error:") for w in state["warnings"])
 
 
 def test_passive_payload_projects_letter_without_writing_it(monkeypatch):
@@ -332,7 +352,7 @@ def test_fetching_payload_writes_the_letter_through_the_one_seam(monkeypatch):
     _wire(monkeypatch)
     status = {"check_ok": True, "available": True, "current_sha": CURRENT, "latest_sha": LATEST,
               "update_channel": "stable", "target_ref": "refs/ouroboros-managed/tags/v6.87.5"}
-    monkeypatch.setattr(git_ops, "compute_managed_update_status", lambda fetch: dict(status, fetched=fetch))
+    monkeypatch.setattr(git_ops, "compute_managed_update_status", lambda fetch, **_: dict(status, fetched=fetch))
     calls = []
     monkeypatch.setattr(update_letter, "refresh_after_check", lambda st, **k: calls.append(st))
     monkeypatch.setattr(update_letter, "read_record", lambda drive_root=None, *, strict=False: None)
@@ -354,7 +374,7 @@ def test_gateway_preserves_optional_local_content_facts(monkeypatch, fetch, fact
 
     _wire(monkeypatch)
     status = {"current_sha": CURRENT, "latest_sha": LATEST, **facts}
-    monkeypatch.setattr(git_ops, "compute_managed_update_status", lambda fetch: dict(status))
+    monkeypatch.setattr(git_ops, "compute_managed_update_status", lambda fetch, **_: dict(status))
     monkeypatch.setattr(update_letter, "refresh_after_check", lambda *_a, **_k: None)
     monkeypatch.setattr(update_letter, "read_record", lambda drive_root=None, *, strict=False: None)
     payload = control._managed_update_payload(fetch=fetch, include_tags=False)

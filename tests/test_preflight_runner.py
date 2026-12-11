@@ -1133,13 +1133,18 @@ def test_plugins_are_verified_before_the_candidate_tree_exists(tmp_path, two_pas
 
     events = stub_passes([])
     git_calls: list[list[str]] = []
-    real_run_git = pr._run_git
+    real_run_git, real_add = pr._run_git, pr._add_hermetic_worktree
 
     def _spy(repo_dir, args, **kwargs):
         git_calls.append(list(args))
         return real_run_git(repo_dir, args, **kwargs)
 
+    def _add_spy(*args, **kwargs):  # the add bypasses ``_run_git``: its own tracked process group
+        git_calls.append(["worktree", "add"])
+        return real_add(*args, **kwargs)
+
     monkeypatch.setattr(pr, "_run_git", _spy)
+    monkeypatch.setattr(pr, "_add_hermetic_worktree", _add_spy)
     repo = _make_repo(
         tmp_path,
         {

@@ -300,10 +300,10 @@ def test_split_row_keeps_three_cells_only():
 # ---------------------------------------------------------------------------
 
 def _status(**over):
+    # Direct letter tests have no producer writing a managed_update_cache receipt.
     base = {
         "check_ok": True, "available": True, "current_sha": "a" * 40, "latest_sha": "b" * 40,
         "update_channel": "stable", "target_ref": "managed/main", "behind": 3, "ahead": 0,
-        "checked_at": "2026-09-03T18:00:00+00:00",
     }
     base.update(over)
     return base
@@ -751,7 +751,7 @@ def test_boot_check_records_the_facts_before_the_readiness_broadcast(monkeypatch
     monkeypatch.setattr(server, "_wait_for_supervisor_update_finalize", lambda: False)
     monkeypatch.setattr(update_merge, "finalize_managed_update_on_boot",
                         lambda supervisor_ready, **_kwargs: {"finalized": False, "rolled_back": False})
-    monkeypatch.setattr(git_ops, "compute_managed_update_status", lambda fetch: _status())
+    monkeypatch.setattr(git_ops, "compute_managed_update_status", lambda fetch, **_: _status())
     monkeypatch.setattr(ul, "refresh_after_check", lambda status, **k: calls.append(("letter", status["latest_sha"])))
     monkeypatch.setattr(server, "broadcast_ws_sync", lambda payload: calls.append((payload["type"], "")))
 

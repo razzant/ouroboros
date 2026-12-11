@@ -69,7 +69,8 @@ def test_a_source_read_empty_is_told_from_one_that_could_not_be_read(tmp_path):
     _blank, blank = _message(tmp_path, "[file]", ts="2026-11-04T09:01:00+00:00", text_placeholder=True)
     proof = {"row_sha256": row_address(saved)["row_sha256"], "chars": len(WORDS), "sha256": _sha(WORDS)}
     whole = reply_target(tmp_path, {"address": address}, with_source=True)
-    assert (whole["source_available"], whole[AUTHORED_SOURCE]) == (True, proof) and whole["text"] != WORDS
+    assert (whole["source_available"], whole[AUTHORED_SOURCE]) == (True, {**proof, "author": whole["author"]})
+    assert whole["text"] != WORDS
     assert reply_target(tmp_path, {"address": address}) == {
         key: value for key, value in whole.items() if key not in ("source_available", AUTHORED_SOURCE)}
     read = reply_target(tmp_path, {"address": blank, "excerpt": PASSAGE}, with_source=True)
@@ -98,8 +99,24 @@ def test_a_room_reply_reads_its_target_with_the_proof_of_its_words(tmp_path):
                                root=tmp_path)
     assert (said["text"], said[REPLY_ADDRESS], target["source"], target["ref"]) == ("Go with it.", address, REPLY_TARGET, address)
     assert target[AUTHORED_SOURCE] == {"row_sha256": row_address(saved)["row_sha256"], "chars": len(WORDS),
-                                       "sha256": _sha(WORDS)}
+                                       "sha256": _sha(WORDS), "author": target["author"]}
     assert target["text"].startswith(WORDS) and "source_available" not in target
+
+
+def test_a_legacy_frozen_source_supplies_its_words_but_not_its_unproved_author_on_continue(tmp_path):
+    from ouroboros.reply_source import WORK_ORDER_REPLY_VIEWS
+    from ouroboros.subagent_work_order import with_bound_replies
+
+    _saved, address = _message(tmp_path, WORDS)
+    whole = reply_target(tmp_path, {"address": address}, with_source=True)
+    old = {**whole, "author": "Legacy label", AUTHORED_SOURCE: {
+        k: v for k, v in whole[AUTHORED_SOURCE].items() if k != "author"}}
+    _row, target = _words_rows({"source": "owner_mailbox", "content": "Use this route.", "reply_to": {"address": address}},
+                               carrier="held", task_id="root")
+    frozen = {address: old}
+    [shown] = with_bound_replies(SimpleNamespace(task_metadata={WORK_ORDER_REPLY_VIEWS: frozen}), [target], None)
+    assert (shown["text"], shown["author"], shown["source_available"]) == (WORDS, "author not recorded", False)
+    assert target["text"] == "" and frozen[address]["author"] == "Legacy label"
 
 
 @pytest.mark.parametrize("passage_first", [False, True], ids=["whole_first", "passage_first"])
@@ -204,7 +221,8 @@ def test_a_web_message_with_its_file_replied_to_by_two_views_prints_its_caption_
     whole, passage = _targets(tmp_path, address, address)
     proof = {"row_sha256": row_address(saved)["row_sha256"], "chars": len(CAPTION), "sha256": _sha(CAPTION)}
     host = whole["text"][len(CAPTION):]
-    assert whole[AUTHORED_SOURCE] == passage[AUTHORED_SOURCE] == proof and passage["text"] == CAPTION, (whole, passage)
+    assert whole[AUTHORED_SOURCE] == {**proof, "author": whole["author"]}
+    assert passage[AUTHORED_SOURCE] == proof and passage["text"] == CAPTION, (whole, passage)
     assert host.startswith(f"\n\n{TAIL}\n[") and [f["name"] for f in passage["attachments"]] == [SKETCH["name"]], host
     replies = [("About the whole message.", whole), ("Only this part.", passage)]
     first, then = replies if whole_in_order else replies[::-1]

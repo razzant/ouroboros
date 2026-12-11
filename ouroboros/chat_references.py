@@ -69,18 +69,20 @@ def exact_row_address(address: Any) -> bool:
     return True
 
 
-def reply_target(drive_root: Any, reference: Any, *, with_source: bool = False) -> Dict[str, Any]:
+def reply_target(drive_root: Any, reference: Any, *, with_source: bool = False, visible: bool = False) -> Dict[str, Any]:
     """One exact read of a Reply target as context, never my human's words. Late results keep a locator;
     an ordinary selected passage keeps its captured source if the original is now unreadable. ``with_source``, for a
     reader that tells a source it could not read from an empty one: ``source_available``, whether the addressed row
     was read (even empty, or files alone) or a selected passage's captured source rides by value (no such key for a
-    late result's locator), and ``AUTHORED_SOURCE`` (``authored_source``) where the text opens with its row's words."""
+    late result's locator), and ``AUTHORED_SOURCE`` (``authored_source``) where the text opens with its row's words.
+    ``visible`` shows a lifecycle row's authored answer from that same read; the default keeps the stored notice
+    for the owner corpus and Safety."""
     reference = reference if isinstance(reference, Mapping) else {}
     address = str(reference.get("address") or "")
     if not address or address.startswith("task:"):
         return {}
     citation = {"excerpt": reference["excerpt"]} if reference.get("excerpt") else {}
-    from ouroboros.dialogue_provenance import program_source, quote_words, render_row_text, row_author
+    from ouroboros.dialogue_provenance import program_source, quote_words, render_row_text
 
     base = {"address": address, "author": "", "text": ""}
     if reference.get("unresolved"):
@@ -88,9 +90,9 @@ def reply_target(drive_root: Any, reference: Any, *, with_source: bool = False) 
     try:
         from ouroboros import chat_chain
 
-        row = chat_chain.resolve_row(drive_root, address)[0] if drive_root is not None else None
+        row, found = chat_chain.resolve_row(drive_root, address) if drive_root is not None else (None, {})
     except (StoreError, OSError, ValueError, TypeError):
-        row = None
+        row, found = None, {}
     kind = program_source(row) if row else reference.get("program_source")
     if kind == "late_result":
         return {**base, "program_source": kind}
@@ -112,16 +114,52 @@ def reply_target(drive_root: Any, reference: Any, *, with_source: bool = False) 
     read = {"source_available": True} if with_source else {}
     if display := card_reply_display(drive_root, row):
         return {**base, "author": "System", "text": display, **citation, **read}
-    base["author"] = "Ouroboros" if citation and project_answer_text(row) else row_author(row)["label"]
+    answer = project_answer_text(row) if citation or visible else ""
+    base["author"] = "Ouroboros" if answer else _author(drive_root, row, found.get("seq"))
+
+    def proof(text):
+        fact = authored_source(drive_root, row, text) if read else {}
+        if fact and not citation:
+            fact[AUTHORED_SOURCE]["author"] = base["author"]
+        return fact
+
     if citation or delivery_failures(row.get("attachments")):
         files = excerpt_source_attachments(row)
         text = "" if row.get("text_placeholder") else excerpt_source_text(row)
         return {**base, "text": text, **citation, **({"role": reply_role(row)} if citation else {}),
-                **({"attachments": files} if files else {}), **read, **(authored_source(drive_root, row, text) if read else {})}
+                **({"attachments": files} if files else {}), **read, **proof(text)}
     own_reply = row.get("reply_to")
-    text = (quote_words(row) if isinstance(own_reply, Mapping) and own_reply.get("excerpt")
-            else render_row_text(row, model_reply=True))
-    return {**base, "text": text, **read, **(authored_source(drive_root, row, text) if read else {})}
+    text = answer or (quote_words(row) if isinstance(own_reply, Mapping) and own_reply.get("excerpt")
+                      else render_row_text(row, model_reply=True))
+    return {**base, "text": text, **read, **proof(text)}
+
+
+# An outgoing row whose author only the lineage epoch decides, where that epoch or the row's position is unread here.
+LINEAGE_UNREAD_AUTHOR = "outgoing, author not established (lineage not read here)"
+
+
+def _author(root: Any, row: Dict[str, Any], seq: Any) -> str:
+    """``row``'s author as ``memory_read(rows=true)`` names it (``dialogue_recall.label_authors``), read in the store
+    that holds it at ``seq``. An outgoing row without lineage is mine only by the lineage epoch at its position: one
+    written before lineage was recorded that no task result claims reads ``outgoing, author not recorded``. Where that
+    reader can only note the epoch or position unread, such a row keeps that fact (``LINEAGE_UNREAD_AUTHOR``), never
+    mine by its fields."""
+    from pathlib import Path
+
+    from ouroboros.dialogue_provenance import _LINEAGE_FIELDS, row_author
+
+    author = row_author(row)  # "ouroboros" from its fields alone is only that reader's last rule, after the epoch's
+    if author["kind"] != "ouroboros" or any(str(row.get(key) or "").strip() for key in _LINEAGE_FIELDS):
+        return author["label"]  # its own fields name it, whatever the lineage epoch says
+    from ouroboros.dialogue_recall import OWNER_ACCOUNTS_UNREAD, label_authors
+
+    try:
+        named, notes = label_authors(Path(root), [(seq, row)]) if type(seq) is int else ({}, ())
+    except Exception:  # an unread lineage stays that fact, never a failed read of the Reply
+        named, notes = {}, ()
+    if seq in named and all(note == OWNER_ACCOUNTS_UNREAD for note in notes):
+        return named[seq]["label"]
+    return LINEAGE_UNREAD_AUTHOR
 
 
 def _proof(digest: str, text: str, chars: int) -> dict:
