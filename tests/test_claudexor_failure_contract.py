@@ -214,7 +214,7 @@ def test_inline_retry_backoff_and_sole_account_364s_zero_early_redials():
         transient_cap_sec=60.0, subscription_window_kind="subscription_window_exhausted",
     ) == (0.0, 3)
 
-    # Monotonic per-round retry budget: attempt 1 with generic error keeps budget 3 from attempt 0.
+    # Blind transient floor uses bounded +-25% jitter; generic non-transient stays capped at max_retries.
     usage_mono = {}
     b0, budget0 = fc.decide_inline_retry_backoff(
         attempt=0, round_id="r2", max_retries=1, transient_budget=3, is_transient=True,
@@ -223,11 +223,11 @@ def test_inline_retry_backoff_and_sole_account_364s_zero_early_redials():
     )
     assert budget0 == 3 and b0 is not None and 3.0 <= b0 <= 5.0
     b1, budget1 = fc.decide_inline_retry_backoff(
-        attempt=1, round_id="r2", max_retries=1, transient_budget=3, is_transient=False,
+        attempt=0, round_id="r2", max_retries=3, transient_budget=6, is_transient=False,
         timed_out=False, error_kind="provider_error", accumulated_usage=usage_mono,
         transient_cap_sec=60.0, subscription_window_kind="subscription_window_exhausted",
     )
-    assert budget1 == 3 and b1 is not None and usage_mono["_round_retry_budget"] == ["r2", 3]
+    assert budget1 == 3 and b1 is not None and 3.0 <= b1 <= 5.0
 
     # Sole account with 364s Retry-After -> exits inline wall immediately (None) for TransportWaitEpisode.
     usage_sole = {"_last_llm_retry_after_sec": 364.0, "_last_llm_other_clean_accounts": False}

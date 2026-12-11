@@ -608,22 +608,14 @@ def decide_inline_retry_backoff(
 ) -> Tuple[Optional[float], int]:
     """Compute `(inline_retry_backoff_or_None, attempt_budget)` for the inline retry wall.
 
-    Preserves monotonic per-round attempt budget (isolated from 1-attempt fallback trials and
-    checkpoint-safe), immediate 0s sibling re-ask on Auto when another clean account exists,
-    immediate handoff to fallback/TransportWaitEpisode when an eligible caller receives a long
-    or sole-account vendor `Retry-After`, exact short vendor delays (including `0.0`), and
+    Preserves per-class retry ceilings (`transient_budget` for transient errors, `max_retries`
+    for generic retryable faults), immediate 0s sibling re-ask on Auto when another clean account
+    exists, immediate handoff to fallback/TransportWaitEpisode when an eligible caller receives a
+    long or sole-account vendor `Retry-After`, exact short vendor delays (including `0.0`), and
     capped +-25% jittered blind floor backoff.
     """
-    computed = (min(transient_budget, attempt + 2) if timed_out else transient_budget if is_transient
-                else min(max_retries, transient_budget))
-    prev = accumulated_usage.get("_round_retry_budget")
-    if (isinstance(prev, (tuple, list)) and len(prev) == 2 and prev[0] == round_id
-            and not timed_out and transient_budget > 1):
-        budget = min(transient_budget, max(int(prev[1]), computed))
-    else:
-        budget = computed
-    if transient_budget > 1 and not timed_out:
-        accumulated_usage["_round_retry_budget"] = [round_id, budget]
+    budget = (min(transient_budget, attempt + 2) if timed_out else transient_budget if is_transient
+              else min(max_retries, transient_budget))
     can_retry = (attempt < budget - 1 and not accumulated_usage.get("_last_llm_resource_refusal")
                  and error_kind != subscription_window_kind)
     if not can_retry:
