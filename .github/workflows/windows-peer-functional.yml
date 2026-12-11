@@ -1,0 +1,682 @@
+# Functional run of MultiBrain links with native Windows (#4963): ordinary, authorized use only.
+# The declared cases are functional/cases.json and nothing else runs; functional/check.py judges them.
+# This is not the full qualification and does not change any earlier run's result.
+# Disposable runners, synthetic data, no repository secret. Uploaded: the guest image (kept 1 day) and one small
+# typed outcome file per suite (ids, statuses, categories, durations, commit ids, transfer numbers and hashes).
+# Runner and pytest output goes to a file that stays on the runner. No logs, transcripts, reports or keys are
+# uploaded or printed.
+name: windows-peer-functional
+
+on:
+  push:
+    branches: [qa/windows-peer-functional]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-peer-functional
+  cancel-in-progress: false
+
+env:
+  PYTHONUNBUFFERED: '1'
+  GUEST_MAC: '52:54:00:12:34:56'
+
+jobs:
+  pin:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      sha: ${{ steps.pin.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          path: qa
+
+      - name: Pinned product commit (fails until cases.json names one)
+        id: pin
+        run: python3 qa/functional/check.py pin
+
+      - uses: actions/checkout@v4
+        with:
+          repository: razzant/ouroboros
+          ref: ${{ steps.pin.outputs.sha }}
+          persist-credentials: false
+          path: ouroboros
+
+      - name: Every declared case exists
+        run: python3 qa/functional/check.py source --repo ouroboros
+
+  guest-image:
+    needs: pin
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    env:
+      SHA: ${{ needs.pin.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        timeout-minutes: 10
+        with:
+          persist-credentials: false
+          path: qa
+
+      - name: QEMU (KVM when the runner offers it)
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          if [ -e /dev/kvm ]; then
+            echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+            sudo udevadm control --reload-rules
+            sudo udevadm trigger --name-match=kvm
+            sudo udevadm settle
+          fi
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends qemu-system-x86 qemu-utils cloud-image-utils
+          if [ -w /dev/kvm ]; then accel=kvm; cpu=host; else accel=tcg,thread=multi; cpu=max; fi
+          echo "QEMU_ACCEL=$accel" >> "$GITHUB_ENV"
+          echo "QEMU_CPU=$cpu" >> "$GITHUB_ENV"
+
+      - name: Build the guest image (one boot that provisions and powers itself off)
+        timeout-minutes: 45
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 -o noble.img https://cloud-images.ubuntu.com/noble/current/noble-server-cloudimg-amd64.img
+          qemu-img resize noble.img 12G
+          python3 qa/functional/prepare.py build --seed seed-build --sha "$SHA"
+          cloud-localds seed-build.img seed-build/user-data seed-build/meta-data
+          timeout 40m qemu-system-x86_64 -machine q35 -accel "$QEMU_ACCEL" -cpu "$QEMU_CPU" -smp 4 -m 6144 \
+            -drive file=noble.img,if=virtio,format=qcow2,discard=unmap \
+            -drive file=seed-build.img,if=virtio,format=raw,readonly=on \
+            -netdev user,id=n0 -device virtio-net-pci,netdev=n0,mac=$GUEST_MAC \
+            -display none -monitor none -serial file:build-serial.log < /dev/null || echo "qemu exited $?"
+          grep -a -q "QUAL-BUILD-OK $SHA" build-serial.log || { echo "the guest build did not report success"; exit 1; }
+
+      - name: Compress the image
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          qemu-img convert -c -O qcow2 noble.img guest.qcow2
+          sha256sum guest.qcow2 | tee guest.qcow2.sha256
+
+      - uses: actions/upload-artifact@v4
+        timeout-minutes: 20
+        with:
+          name: guest-image
+          path: |
+            guest.qcow2
+            guest.qcow2.sha256
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
+
+  pair-windows-opens-linux:
+    needs: [pin, guest-image]
+    runs-on: windows-2025
+    timeout-minutes: 360
+    env:
+      PYTHONUTF8: '1'
+      SHA: ${{ needs.pin.outputs.sha }}
+      SUITE: a-windows-opens-linux
+    steps:
+      - uses: actions/checkout@v4
+        timeout-minutes: 10
+        with:
+          persist-credentials: false
+          path: qa
+
+      - uses: actions/checkout@v4
+        timeout-minutes: 15
+        with:
+          repository: razzant/ouroboros
+          ref: ${{ needs.pin.outputs.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+          path: ouroboros
+
+      - uses: actions/setup-python@v5
+        timeout-minutes: 10
+        with:
+          python-version: '3.12'
+
+      - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        timeout-minutes: 10
+        with:
+          version: '0.13.13'
+
+      - name: Windows dependencies (locked)
+        shell: pwsh
+        working-directory: ouroboros
+        timeout-minutes: 20
+        run: |
+          git checkout -B ouroboros
+          if ((git rev-parse HEAD) -ne $env:SHA) { throw "checkout is not $env:SHA" }
+          git config user.name QualHarness; git config user.email qual@e2e.invalid
+          uv sync --locked --group dev --no-install-project --python (Get-Command python).Source
+
+      - name: QEMU from the runner's MSYS2
+        shell: pwsh
+        timeout-minutes: 20
+        run: |
+          & C:\msys64\usr\bin\bash.exe -lc 'pacman -Sy --noconfirm --needed --noprogressbar mingw-w64-ucrt-x86_64-qemu'
+          if ($LASTEXITCODE) { throw "pacman exited $LASTEXITCODE" }
+          "QEMU_BIN=C:\msys64\ucrt64\bin" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+
+      - uses: actions/download-artifact@v4
+        timeout-minutes: 15
+        with:
+          name: guest-image
+          path: ${{ runner.temp }}\guest
+
+      - name: Keys, alias and boot seed
+        shell: pwsh
+        timeout-minutes: 5
+        run: python qa\functional\prepare.py windows --seed "$env:RUNNER_TEMP\seed"
+
+      - name: Boot the Linux guest
+        shell: pwsh
+        timeout-minutes: 10
+        run: |
+          $g = "$env:RUNNER_TEMP\guest"
+          $hash = (Get-FileHash "$g\guest.qcow2" -Algorithm SHA256).Hash.ToLower()
+          if ($hash -ne (Get-Content "$g\guest.qcow2.sha256").Split(' ')[0]) { throw "guest image hash differs" }
+          & "$env:QEMU_BIN\qemu-img.exe" create -q -f qcow2 -F qcow2 -b "$g\guest.qcow2" "$env:RUNNER_TEMP\run.qcow2"
+          if ($LASTEXITCODE) { throw "qemu-img create failed" }
+          $py = (Get-Command python).Source
+          & qa\functional\start_logged.ps1 -Name seed-http `
+            -Line "`"$py`" -m http.server 8099 --bind 127.0.0.1 --directory `"$env:RUNNER_TEMP\seed`""
+          $q = "`"$env:QEMU_BIN\qemu-system-x86_64.exe`" -machine q35 -accel tcg,thread=multi -cpu max -smp 3 -m 6144" +
+               " -drive file=$env:RUNNER_TEMP\run.qcow2,if=virtio,format=qcow2" +
+               ' -netdev user,id=n0,hostfwd=tcp:127.0.0.1:2222-:22,hostfwd=tcp:127.0.0.1:2224-:8799' +
+               " -device virtio-net-pci,netdev=n0,mac=$env:GUEST_MAC" +
+               ' -smbios "type=1,serial=ds=nocloud;s=http://10.0.2.2:8099/"' +
+               " -display none -monitor none -serial file:$env:RUNNER_TEMP\guest-serial.log"
+          & qa\functional\start_logged.ps1 -Name qemu -Line $q
+
+      - name: Start the Windows side
+        shell: pwsh
+        timeout-minutes: 5
+        run: |
+          $repo = (Resolve-Path ouroboros).Path
+          $side = (Resolve-Path qa\functional\side.py).Path
+          $line = "`"$repo\.venv\Scripts\python.exe`" -u `"$side`" --role windows --repo `"$repo`"" +
+                  " --root `"$env:RUNNER_TEMP\wroot`" --ctl-port 8798 --stack-every 300 --ready-timeout 900"
+          & qa\functional\start_logged.ps1 -Name side-win -Line $line -Cwd $repo
+
+      - name: Wait for both sides
+        shell: pwsh
+        timeout-minutes: 125
+        run: >-
+          python qa\functional\wait.py
+          --info windows=http://127.0.0.1:8798/info --info linux=http://127.0.0.1:2224/info
+          --pid side-win=$env:SIDE_WIN_WRAPPER_PID --pid qemu=$env:QEMU_WRAPPER_PID
+          --pid seed-http=$env:SEED_HTTP_WRAPPER_PID
+          --budget windows:unreachable=600 --budget windows:created=300 --budget windows:importing=900
+          --budget windows:starting-the-scripted=300 --budget windows:starting-the-server=1200
+          --budget linux:unreachable=3600 --budget linux:created=600 --budget linux:importing=2400
+          --budget linux:starting-the-scripted=900 --budget linux:starting-the-server=3900
+          --timeout 7200
+
+      - name: Run the declared cases
+        id: cases
+        continue-on-error: true
+        shell: pwsh
+        timeout-minutes: 180
+        env:
+          QUAL_REPO: ${{ github.workspace }}\ouroboros
+        run: |
+          & ouroboros\.venv\Scripts\python.exe -u qa\functional\coordinator.py --win http://127.0.0.1:8798 `
+            --linux http://127.0.0.1:2224 --out run-out --slow 4 *> "$env:RUNNER_TEMP\runner.log"
+          "code=$LASTEXITCODE" | Out-File -Append -Encoding utf8 $env:GITHUB_OUTPUT
+
+      - name: Judge the exact case set
+        if: always()
+        shell: pwsh
+        timeout-minutes: 5
+        run: >-
+          python qa\functional\check.py scenarios $env:SUITE --report run-out\report.json
+          --runner-exit=${{ steps.cases.outputs.code }} --out outcome
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        timeout-minutes: 5
+        with:
+          name: outcome-${{ env.SUITE }}
+          path: outcome/outcome-${{ env.SUITE }}.json
+          retention-days: 14
+          if-no-files-found: error
+
+  pair-linux-opens-windows:
+    needs: [pin, guest-image]
+    runs-on: windows-2025
+    timeout-minutes: 360
+    env:
+      PYTHONUTF8: '1'
+      SHA: ${{ needs.pin.outputs.sha }}
+      SUITE: b-linux-opens-windows
+    steps:
+      - uses: actions/checkout@v4
+        timeout-minutes: 10
+        with:
+          persist-credentials: false
+          path: qa
+
+      - uses: actions/checkout@v4
+        timeout-minutes: 15
+        with:
+          repository: razzant/ouroboros
+          ref: ${{ needs.pin.outputs.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+          path: ouroboros
+
+      - uses: actions/setup-python@v5
+        timeout-minutes: 10
+        with:
+          python-version: '3.12'
+
+      - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        timeout-minutes: 10
+        with:
+          version: '0.13.13'
+
+      - name: Windows dependencies (locked)
+        shell: pwsh
+        working-directory: ouroboros
+        timeout-minutes: 20
+        run: |
+          git checkout -B ouroboros
+          if ((git rev-parse HEAD) -ne $env:SHA) { throw "checkout is not $env:SHA" }
+          git config user.name QualHarness; git config user.email qual@e2e.invalid
+          uv sync --locked --group dev --no-install-project --python (Get-Command python).Source
+
+      - name: QEMU from the runner's MSYS2
+        shell: pwsh
+        timeout-minutes: 20
+        run: |
+          & C:\msys64\usr\bin\bash.exe -lc 'pacman -Sy --noconfirm --needed --noprogressbar mingw-w64-ucrt-x86_64-qemu'
+          if ($LASTEXITCODE) { throw "pacman exited $LASTEXITCODE" }
+          "QEMU_BIN=C:\msys64\ucrt64\bin" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+
+      - uses: actions/download-artifact@v4
+        timeout-minutes: 15
+        with:
+          name: guest-image
+          path: ${{ runner.temp }}\guest
+
+      - name: Keys, alias and boot seed
+        shell: pwsh
+        timeout-minutes: 5
+        run: python qa\functional\prepare.py windows --seed "$env:RUNNER_TEMP\seed"
+
+      - name: Boot the Linux guest
+        shell: pwsh
+        timeout-minutes: 10
+        run: |
+          $g = "$env:RUNNER_TEMP\guest"
+          $hash = (Get-FileHash "$g\guest.qcow2" -Algorithm SHA256).Hash.ToLower()
+          if ($hash -ne (Get-Content "$g\guest.qcow2.sha256").Split(' ')[0]) { throw "guest image hash differs" }
+          & "$env:QEMU_BIN\qemu-img.exe" create -q -f qcow2 -F qcow2 -b "$g\guest.qcow2" "$env:RUNNER_TEMP\run.qcow2"
+          if ($LASTEXITCODE) { throw "qemu-img create failed" }
+          $py = (Get-Command python).Source
+          & qa\functional\start_logged.ps1 -Name seed-http `
+            -Line "`"$py`" -m http.server 8099 --bind 127.0.0.1 --directory `"$env:RUNNER_TEMP\seed`""
+          $q = "`"$env:QEMU_BIN\qemu-system-x86_64.exe`" -machine q35 -accel tcg,thread=multi -cpu max -smp 3 -m 6144" +
+               " -drive file=$env:RUNNER_TEMP\run.qcow2,if=virtio,format=qcow2" +
+               ' -netdev user,id=n0,hostfwd=tcp:127.0.0.1:2222-:22,hostfwd=tcp:127.0.0.1:2224-:8799' +
+               " -device virtio-net-pci,netdev=n0,mac=$env:GUEST_MAC" +
+               ' -smbios "type=1,serial=ds=nocloud;s=http://10.0.2.2:8099/"' +
+               " -display none -monitor none -serial file:$env:RUNNER_TEMP\guest-serial.log"
+          & qa\functional\start_logged.ps1 -Name qemu -Line $q
+
+      - name: Start the Windows side
+        shell: pwsh
+        timeout-minutes: 5
+        run: |
+          $repo = (Resolve-Path ouroboros).Path
+          $side = (Resolve-Path qa\functional\side.py).Path
+          $line = "`"$repo\.venv\Scripts\python.exe`" -u `"$side`" --role windows --repo `"$repo`"" +
+                  " --root `"$env:RUNNER_TEMP\wroot`" --ctl-port 8798 --stack-every 300 --ready-timeout 900"
+          & qa\functional\start_logged.ps1 -Name side-win -Line $line -Cwd $repo
+
+      - name: Wait for both sides
+        shell: pwsh
+        timeout-minutes: 125
+        run: >-
+          python qa\functional\wait.py
+          --info windows=http://127.0.0.1:8798/info --info linux=http://127.0.0.1:2224/info
+          --pid side-win=$env:SIDE_WIN_WRAPPER_PID --pid qemu=$env:QEMU_WRAPPER_PID
+          --pid seed-http=$env:SEED_HTTP_WRAPPER_PID
+          --budget windows:unreachable=600 --budget windows:created=300 --budget windows:importing=900
+          --budget windows:starting-the-scripted=300 --budget windows:starting-the-server=1200
+          --budget linux:unreachable=3600 --budget linux:created=600 --budget linux:importing=2400
+          --budget linux:starting-the-scripted=900 --budget linux:starting-the-server=3900
+          --timeout 7200
+
+      # Test fixture on a disposable runner, not product behaviour: what an administrator does before the owner uses
+      # the computer as a host. The runner image's own sshd is started and the guest's per-run public key goes into the
+      # documented administrators_authorized_keys file with its documented permissions (the runner account is an
+      # administrator), exactly as the native job prepares its own key. sshd's configuration, the firewall and the
+      # product's hosting state are not changed; Ouroboros is not asked to do any of it.
+      - name: Administrator prepares the SSH server for the guest's key
+        shell: pwsh
+        timeout-minutes: 10
+        run: |
+          $preShim = Join-Path $env:LOCALAPPDATA 'Ouroboros\bin\ouroboros.cmd'
+          if (Test-Path $preShim) { throw "pre-existing $preShim would answer instead of the stand-in" }
+          $pub = (Invoke-RestMethod -Method Post -Uri http://127.0.0.1:2224/ssh_keygen -ContentType 'application/json' `
+                  -Body '{"name": "qualwin_ed25519"}' -TimeoutSec 120).pub
+          if ($pub -notmatch '^ssh-ed25519 [A-Za-z0-9+/=]+ qual-qualwin_ed25519$') { throw "the guest key line is not the expected form" }
+          Start-Service -Name sshd
+          if ((Get-Service -Name sshd).Status -ne 'Running') { throw "sshd is not running" }
+          $ak = "$env:ProgramData\ssh\administrators_authorized_keys"
+          $lines = @(if (Test-Path $ak) { Get-Content $ak | Where-Object { $_.Trim() } })
+          if ($lines -notcontains $pub) { $lines += $pub }
+          [IO.File]::WriteAllText($ak, (($lines -join "`r`n") + "`r`n"), [Text.Encoding]::ASCII)
+          & icacls $ak /setowner "*S-1-5-32-544" | Out-Null
+          if ($LASTEXITCODE) { throw "icacls /setowner exited $LASTEXITCODE" }
+          & icacls $ak /inheritance:r /grant:r "*S-1-5-32-544:F" "*S-1-5-18:F" | Out-Null
+          if ($LASTEXITCODE) { throw "icacls /grant exited $LASTEXITCODE" }
+
+      # Read-only from here on: the product's hosting status, the guest's alias and one login checked against the host
+      # key the product shows, then the stand-in ouroboros.cmd. No request goes to the hosting API's Setup, switch or
+      # key routes; precondition.json records what was seen and b0_host_ready judges it.
+      - name: Precondition
+        id: precondition
+        continue-on-error: true
+        shell: pwsh
+        timeout-minutes: 15
+        run: |
+          & ouroboros\.venv\Scripts\python.exe -u qa\functional\hostqual.py precondition --win http://127.0.0.1:8798 `
+            --linux http://127.0.0.1:2224 --out run-out --repo "$env:GITHUB_WORKSPACE\ouroboros" *> "$env:RUNNER_TEMP\precondition.log"
+          "code=$LASTEXITCODE" | Out-File -Append -Encoding utf8 $env:GITHUB_OUTPUT
+
+      - name: Run the declared cases
+        id: cases
+        continue-on-error: true
+        shell: pwsh
+        timeout-minutes: 150
+        env:
+          QUAL_REPO: ${{ github.workspace }}\ouroboros
+        run: |
+          & ouroboros\.venv\Scripts\python.exe -u qa\functional\hostqual.py scenarios --suite $env:SUITE `
+            --win http://127.0.0.1:8798 --linux http://127.0.0.1:2224 --out run-out `
+            --repo "$env:GITHUB_WORKSPACE\ouroboros" --slow 4 *> "$env:RUNNER_TEMP\runner.log"
+          "code=$LASTEXITCODE" | Out-File -Append -Encoding utf8 $env:GITHUB_OUTPUT
+
+      - name: Judge the exact case set
+        if: always()
+        shell: pwsh
+        timeout-minutes: 5
+        run: >-
+          python qa\functional\check.py scenarios $env:SUITE --report run-out\report.json
+          --runner-exit=${{ steps.cases.outputs.code }} --precondition-exit=${{ steps.precondition.outputs.code }}
+          --out outcome
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        timeout-minutes: 5
+        with:
+          name: outcome-${{ env.SUITE }}
+          path: outcome/outcome-${{ env.SUITE }}.json
+          retention-days: 14
+          if-no-files-found: error
+
+  native-windows-to-windows:
+    needs: pin
+    runs-on: windows-2025
+    timeout-minutes: 45
+    env:
+      PYTHONUTF8: '1'
+      SHA: ${{ needs.pin.outputs.sha }}
+      SUITE: native-windows-to-windows
+    steps:
+      - uses: actions/checkout@v4
+        timeout-minutes: 10
+        with:
+          persist-credentials: false
+          path: qa
+
+      - uses: actions/checkout@v4
+        timeout-minutes: 15
+        with:
+          repository: razzant/ouroboros
+          ref: ${{ needs.pin.outputs.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+          path: ouroboros
+
+      - uses: actions/setup-python@v5
+        timeout-minutes: 8
+        with:
+          python-version: '3.12'
+
+      - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        timeout-minutes: 8
+        with:
+          version: '0.13.13'
+
+      - name: Windows dependencies (locked)
+        shell: pwsh
+        working-directory: ouroboros
+        timeout-minutes: 15
+        run: |
+          git checkout -B ouroboros
+          if ((git rev-parse HEAD) -ne $env:SHA) { throw "checkout is not $env:SHA" }
+          git config user.name QualHarness; git config user.email qual@e2e.invalid
+          uv sync --locked --group dev --no-install-project --python (Get-Command python).Source
+
+      # Test fixture on a disposable runner, not product behaviour. This is the preparation of the earlier run
+      # (QA 5803505, job "native"): the runner image's own sshd is started, one new key for the runner's own
+      # administrator account goes into the documented administrators_authorized_keys file, and the alias qualself
+      # names this computer. sshd's configuration and policy are not changed. The one difference: a failed login
+      # check no longer prints ssh's answer.
+      - name: SSH alias from this runner to itself
+        shell: pwsh
+        timeout-minutes: 10
+        run: |
+          foreach ($cmd in 'powershell.exe', 'pwsh.exe') {
+            if (-not (Get-Command $cmd -ErrorAction SilentlyContinue)) { throw "missing required shell $cmd" }
+          }
+          if (-not (Test-Path 'C:\Program Files\Git\bin\bash.exe')) {
+            throw "missing Git Bash at C:\Program Files\Git\bin\bash.exe"
+          }
+          $preShim = Join-Path $env:LOCALAPPDATA 'Ouroboros\bin\ouroboros.cmd'
+          if (Test-Path $preShim) { throw "pre-existing shim at $preShim would block WP5 live pairing tests" }
+          Start-Service -Name sshd
+          $svc = Get-Service -Name sshd
+          if ($svc.Status -ne 'Running') { throw "sshd status is $($svc.Status), expected Running" }
+          $sshDir = Join-Path $env:USERPROFILE '.ssh'
+          New-Item -ItemType Directory -Force $sshDir | Out-Null
+          $keyPath = Join-Path $sshDir 'ouro_wp5'
+          Remove-Item -Force -ErrorAction SilentlyContinue $keyPath, "$keyPath.pub"
+          & C:\Windows\System32\OpenSSH\ssh-keygen.exe -q -t ed25519 -N "" -C "qual-wp5-self" -f $keyPath
+          if ($LASTEXITCODE) { throw "ssh-keygen exited $LASTEXITCODE" }
+          @'
+          import os, pathlib
+          ssh_dir = pathlib.Path(os.environ["USERPROFILE"]) / ".ssh"
+          pub = (ssh_dir / "ouro_wp5.pub").read_text(encoding="ascii").strip()
+          host_pub = (pathlib.Path(os.environ["ProgramData"]) / "ssh" / "ssh_host_ed25519_key.pub").read_text(encoding="ascii").split()[:2]
+          ak = pathlib.Path(os.environ["ProgramData"]) / "ssh" / "administrators_authorized_keys"
+          lines = [s.strip() for s in ak.read_text(encoding="utf-8", errors="ignore").splitlines() if s.strip()] if ak.exists() else []
+          if pub not in lines:
+              lines.append(pub)
+          ak.write_bytes(("\r\n".join(lines) + "\r\n").encode("ascii"))
+          kh = ssh_dir / "known_hosts"
+          kh.write_bytes(f"127.0.0.1 {host_pub[0]} {host_pub[1]}\n".encode("ascii"))
+          cfg = ssh_dir / "config"
+          user = os.environ["USERNAME"]
+          ident = (ssh_dir / "ouro_wp5").as_posix()
+          kh_posix = kh.as_posix()
+          block = (
+              f"Host qualself\n"
+              f"  HostName 127.0.0.1\n"
+              f"  Port 22\n"
+              f"  User {user}\n"
+              f"  IdentityFile {ident}\n"
+              f"  IdentitiesOnly yes\n"
+              f"  UserKnownHostsFile {kh_posix}\n"
+              f"  StrictHostKeyChecking yes\n"
+          )
+          cfg.write_bytes(block.encode("utf-8"))
+          '@ | python -
+          if ($LASTEXITCODE) { throw "qualself ssh config setup exited $LASTEXITCODE" }
+          $ak = "$env:ProgramData\ssh\administrators_authorized_keys"
+          & icacls $ak /setowner "*S-1-5-32-544" | Out-Null
+          if ($LASTEXITCODE) { throw "icacls /setowner exited $LASTEXITCODE" }
+          & icacls $ak /inheritance:r /grant:r "*S-1-5-32-544:F" "*S-1-5-18:F" | Out-Null
+          if ($LASTEXITCODE) { throw "icacls /grant exited $LASTEXITCODE" }
+          $probe = & C:\Windows\System32\OpenSSH\ssh.exe -o BatchMode=yes -o ConnectTimeout=20 qualself "echo QUAL_SSHD_OK"
+          if ($LASTEXITCODE -or ($probe -join "`n") -notmatch 'QUAL_SSHD_OK') {
+            throw "qualself login check failed (rc=$LASTEXITCODE)"
+          }
+
+      - name: Run the declared tests
+        id: tests
+        continue-on-error: true
+        shell: pwsh
+        working-directory: ouroboros
+        timeout-minutes: 15
+        env:
+          OUROBOROS_REQUIRE_REAL_SSHD: '1'
+          OUROBOROS_WINDOWS_SSH_ALIAS: qualself
+        run: |
+          $ids = @(python ..\qa\functional\check.py pytest-ids $env:SUITE)
+          if ($LASTEXITCODE -or $ids.Count -eq 0) { throw "no declared test IDs; pytest is not started without them" }
+          & .venv\Scripts\python.exe -m pytest -o "addopts=" -p no:cacheprovider -q --tb=short --timeout=300 `
+            "--junitxml=$env:RUNNER_TEMP\junit.xml" @ids *> "$env:RUNNER_TEMP\pytest.log"
+          "code=$LASTEXITCODE" | Out-File -Append -Encoding utf8 $env:GITHUB_OUTPUT
+
+      - name: Judge the exact test set
+        if: always()
+        shell: pwsh
+        timeout-minutes: 5
+        run: >-
+          python qa\functional\check.py junit $env:SUITE --xml "$env:RUNNER_TEMP\junit.xml"
+          --runner-exit=${{ steps.tests.outputs.code }} --out outcome
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        timeout-minutes: 5
+        with:
+          name: outcome-${{ env.SUITE }}
+          path: outcome/outcome-${{ env.SUITE }}.json
+          retention-days: 14
+          if-no-files-found: error
+
+  # Ordinary checks that change nothing on the runner: an in-process business rule (this repository's own test, copied
+  # beside the product's tests), two peer tests on the process's own loopback port and temporary folders, generated
+  # PowerShell that is only parsed (by pwsh, and by Windows PowerShell 5.1 through this repository's second test),
+  # network and firewall steps run against stand-in cmdlets, the Python and PowerShell key-file writers on temporary
+  # files, and Setup checks that read the machine or work on temporary files. No sshd preparation and no elevation
+  # switch.
+  windows-ordinary:
+    needs: pin
+    runs-on: windows-2025
+    timeout-minutes: 45
+    env:
+      PYTHONUTF8: '1'
+      SHA: ${{ needs.pin.outputs.sha }}
+      SUITE: windows-ordinary
+    steps:
+      - uses: actions/checkout@v4
+        timeout-minutes: 10
+        with:
+          persist-credentials: false
+          path: qa
+
+      - uses: actions/checkout@v4
+        timeout-minutes: 15
+        with:
+          repository: razzant/ouroboros
+          ref: ${{ needs.pin.outputs.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+          path: ouroboros
+
+      - uses: actions/setup-python@v5
+        timeout-minutes: 8
+        with:
+          python-version: '3.12'
+
+      - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        timeout-minutes: 8
+        with:
+          version: '0.13.13'
+
+      - name: Windows dependencies (locked)
+        shell: pwsh
+        working-directory: ouroboros
+        timeout-minutes: 15
+        run: |
+          git checkout -B ouroboros
+          if ((git rev-parse HEAD) -ne $env:SHA) { throw "checkout is not $env:SHA" }
+          git config user.name QualHarness; git config user.email qual@e2e.invalid
+          uv sync --locked --group dev --no-install-project --python (Get-Command python).Source
+
+      - name: Add this repository's one test
+        shell: pwsh
+        timeout-minutes: 2
+        run: |
+          $name = 'test_qual_letter_role_contract.py'
+          $target = "ouroboros\tests\$name"
+          if (Test-Path $target) { throw "the product commit already has $target" }
+          Copy-Item "qa\functional\contracts\$name" $target
+
+      - name: Run the declared tests
+        id: tests
+        continue-on-error: true
+        shell: pwsh
+        working-directory: ouroboros
+        timeout-minutes: 20
+        run: |
+          $ids = @(python ..\qa\functional\check.py pytest-ids $env:SUITE)
+          if ($LASTEXITCODE -or $ids.Count -eq 0) { throw "no declared test IDs; pytest is not started without them" }
+          # Some tests start the system Windows PowerShell with the environment they inherit. This shell is PowerShell 7,
+          # whose module folders Windows PowerShell must not load from, so the tests start without its module path.
+          $modules = $env:PSModulePath
+          Remove-Item Env:PSModulePath -ErrorAction SilentlyContinue
+          & .venv\Scripts\python.exe -m pytest -o "addopts=" -p no:cacheprovider -q --tb=short --timeout=600 `
+            "--junitxml=$env:RUNNER_TEMP\junit.xml" @ids *> "$env:RUNNER_TEMP\pytest.log"
+          $code = $LASTEXITCODE
+          $env:PSModulePath = $modules
+          "code=$code" | Out-File -Append -Encoding utf8 $env:GITHUB_OUTPUT
+
+      - name: Judge the exact test set
+        if: always()
+        shell: pwsh
+        timeout-minutes: 5
+        run: >-
+          python qa\functional\check.py junit $env:SUITE --xml "$env:RUNNER_TEMP\junit.xml"
+          --runner-exit=${{ steps.tests.outputs.code }} --out outcome
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        timeout-minutes: 5
+        with:
+          name: outcome-${{ env.SUITE }}
+          path: outcome/outcome-${{ env.SUITE }}.json
+          retention-days: 14
+          if-no-files-found: error
+
+  verdict:
+    needs: [pin, guest-image, pair-windows-opens-linux, pair-linux-opens-windows, native-windows-to-windows,
+            windows-ordinary]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          path: qa
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: outcome-*
+          path: outcomes
+
+      - name: Every job, suite and case, or FUNCTIONAL-FAIL
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: python3 qa/functional/check.py verdict --dir outcomes --needs-env NEEDS

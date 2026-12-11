@@ -1,0 +1,246 @@
+{
+  "schema": "windows-peer-functional/cases/2",
+  "product_repository": "razzant/ouroboros",
+  "product_sha": "94ae798d136ffe9ba583488d9fd63ccd89bb96c3",
+  "jobs": [
+    "pin",
+    "guest-image",
+    "pair-windows-opens-linux",
+    "pair-linux-opens-windows",
+    "native-windows-to-windows",
+    "windows-ordinary"
+  ],
+  "provided": {
+    "tests/test_qual_letter_role_contract.py": "contracts/test_qual_letter_role_contract.py"
+  },
+  "suites": {
+    "a-windows-opens-linux": {
+      "kind": "scenarios",
+      "title": "Windows opens the link to Linux",
+      "runner": "coordinator.py",
+      "class": "Run",
+      "cases": [
+        "s1_intro",
+        "s2_work_both_ways",
+        "s3_permissions_and_off",
+        "s5_pause_stop_reconnect",
+        "s6_drop_without_duplicates",
+        "s8_linux_restart_reconnect",
+        "s7_quit_panic_revoke"
+      ],
+      "transfers": {
+        "s2_work_both_ways": {
+          "windows_to_linux": "whole",
+          "linux_to_windows": "whole"
+        },
+        "s6_drop_without_duplicates": {
+          "once_only": "once"
+        },
+        "s8_linux_restart_reconnect": {
+          "R1:windows_to_linux": "resumed",
+          "R2:linux_to_windows": "resumed"
+        }
+      }
+    },
+    "b-linux-opens-windows": {
+      "kind": "scenarios",
+      "title": "Linux opens the link to a Windows host whose SSH server an administrator prepared; the host's door opens through the ordinary remote invitation, the product's Setup is not used",
+      "runner": "hostqual.py",
+      "class": "HostRun",
+      "precondition": "b0_host_ready",
+      "cases": [
+        "b0_host_ready",
+        "b1_intro",
+        "b2_work_both_ways",
+        "b19_host_restart_work_in_flight"
+      ],
+      "transfers": {
+        "b2_work_both_ways": {
+          "windows_to_linux": "whole",
+          "linux_to_windows": "whole"
+        },
+        "b19_host_restart_work_in_flight": {
+          "R1:linux_to_windows": "resumed",
+          "R2:windows_to_linux": "resumed"
+        }
+      }
+    },
+    "native-windows-to-windows": {
+      "kind": "pytest",
+      "title": "Two installations on one Windows runner, one account, over its own sshd (stand-in host command)",
+      "cases": [
+        "tests/test_peer_win_opener_tls.py::test_live_two_windows_installations_link_over_sshd_and_letters_cross_both_ways",
+        "tests/test_peer_win_opener_tls.py::test_live_a_host_door_on_a_new_port_is_found_again",
+        "tests/test_peer_win_opener_tls.py::test_live_an_exposed_return_port_on_first_introduction_stops_ssh_exe_and_refuses_connect"
+      ]
+    },
+    "windows-ordinary": {
+      "kind": "pytest",
+      "title": "Business-rule contract, two ordinary peer tests, the parse-only system PowerShell test, stand-in-cmdlet script checks, read-only or temporary-file Setup and key-file checks, and inert checks of the six reviewed fixes on fictional data (not a hands-on Setup)",
+      "cases": [
+        "tests/test_qual_letter_role_contract.py::test_a_letter_role_cannot_open_the_owner_panel",
+        "tests/test_peer_state_files.py::test_verified_service_binding_is_a_live_regular_record",
+        "tests/test_peer_channel_tls.py::test_live_a_windows_openers_verified_end_carries_pinned_tls",
+        "tests/test_win_hosting_script.py::test_password_off_sets_both_directives_only_when_own_install",
+        "tests/test_win_hosting_script.py::test_foreign_server_plan_excludes_service_rule_and_config_actions",
+        "tests/test_win_hosting_script.py::test_a_new_server_gets_its_configuration_before_it_first_starts_and_starts_only_when_unexposed",
+        "tests/test_win_hosting_script.py::test_one_firewall_implementation_for_setup_and_copy",
+        "tests/test_win_hosting_windows.py::test_detect_unelevated_reads_service_rule_profile_and_config",
+        "tests/test_win_hosting_windows.py::test_config_block_keeps_the_files_bytes[plain]",
+        "tests/test_win_hosting_windows.py::test_config_block_keeps_the_files_bytes[bom]",
+        "tests/test_win_hosting_windows.py::test_a_single_firewall_profile_serializes_as_a_list",
+        "tests/test_win_hosting_script.py::test_the_powershell_parser_reads_every_generated_script_without_an_error",
+        "tests/test_win_hosting_windows.py::test_two_connections_of_one_network_change_and_check_together",
+        "tests/test_win_hosting_windows.py::test_a_new_server_starts_only_when_nothing_admits_it_on_a_public_network[clean]",
+        "tests/test_win_hosting_windows.py::test_a_new_server_starts_only_when_nothing_admits_it_on_a_public_network[range]",
+        "tests/test_win_hosting_windows.py::test_a_new_server_starts_only_when_nothing_admits_it_on_a_public_network[any-port]",
+        "tests/test_win_hosting_windows.py::test_a_new_server_starts_only_when_nothing_admits_it_on_a_public_network[program]",
+        "tests/test_win_hosting_windows.py::test_a_new_server_starts_only_when_nothing_admits_it_on_a_public_network[keyword]",
+        "tests/test_win_hosting_windows.py::test_a_new_server_starts_only_when_nothing_admits_it_on_a_public_network[udp]",
+        "tests/test_win_hosting_windows.py::test_a_new_server_starts_only_when_nothing_admits_it_on_a_public_network[range-below]",
+        "tests/test_win_hosting_windows.py::test_a_new_server_starts_only_when_nothing_admits_it_on_a_public_network[private]",
+        "tests/test_win_hosting_windows.py::test_a_new_server_starts_only_when_nothing_admits_it_on_a_public_network[other-program]",
+        "tests/test_win_hosting_windows.py::test_a_new_server_starts_only_when_nothing_admits_it_on_a_public_network[block-rule]",
+        "tests/test_win_hosting_windows.py::test_a_new_server_starts_only_when_nothing_admits_it_on_a_public_network[own-rule-private-only]",
+        "tests/test_win_hosting_windows.py::test_a_new_server_starts_only_when_nothing_admits_it_on_a_public_network[own-rule-public]",
+        "tests/test_win_hosting_windows.py::test_a_new_server_starts_only_when_nothing_admits_it_on_a_public_network[port-2222]",
+        "tests/test_win_hosting_windows.py::test_a_new_server_starts_only_when_nothing_admits_it_on_a_public_network[firewall-off]",
+        "tests/test_win_hosting_windows.py::test_a_new_server_starts_only_when_nothing_admits_it_on_a_public_network[default-allow]",
+        "tests/test_win_hosting_windows.py::test_a_new_server_starts_only_when_nothing_admits_it_on_a_public_network[default-block-set]",
+        "tests/test_win_hosting_windows.py::test_a_new_server_starts_only_when_nothing_admits_it_on_a_public_network[default-unset-allow]",
+        "tests/test_win_hosting_windows.py::test_a_new_server_starts_only_when_nothing_admits_it_on_a_public_network[default-unset-unreported]",
+        "tests/test_win_hosting_windows.py::test_a_new_server_starts_only_when_nothing_admits_it_on_a_public_network[default-unset-unexpected]",
+        "tests/test_win_hosting_windows.py::test_a_new_server_starts_only_when_nothing_admits_it_on_a_public_network[enabled-unset-on]",
+        "tests/test_win_hosting_windows.py::test_a_new_server_starts_only_when_nothing_admits_it_on_a_public_network[enabled-unset-off]",
+        "tests/test_win_hosting_windows.py::test_a_new_server_starts_only_when_nothing_admits_it_on_a_public_network[enabled-unset-unreported]",
+        "tests/test_win_hosting_windows.py::test_a_new_server_starts_only_when_nothing_admits_it_on_a_public_network[service-unreadable]",
+        "tests/test_win_hosting_windows.py::test_a_new_server_starts_only_when_nothing_admits_it_on_a_public_network[ports-unreadable]",
+        "tests/test_win_hosting_windows.py::test_a_new_server_starts_only_when_nothing_admits_it_on_a_public_network[rules-unreadable]",
+        "tests/test_win_hosting_windows.py::test_a_new_server_starts_only_when_nothing_admits_it_on_a_public_network[profile-unreadable]",
+        "tests/test_win_hosting_keys.py::test_python_and_ps_writer_agree_on_fixtures",
+        "tests/test_win_hosting_keys.py::test_one_key_file_writer_at_a_time_across_python_and_powershell",
+        "tests/test_win_hosting_api.py::test_a_key_file_another_account_can_change_is_refused_and_kept_whole[lines]",
+        "tests/test_win_hosting_api.py::test_a_key_file_another_account_can_change_is_refused_and_kept_whole[empty]",
+        "tests/test_win_hosting_api.py::test_a_key_write_that_is_not_an_addition_is_refused_before_any_record",
+        "tests/test_win_hosting_keys.py::test_writer_keeps_every_other_line_byte_for_byte",
+        "tests/test_win_hosting_passkeys.py::test_removing_a_key_takes_out_only_the_line_ouroboros_added_and_says_only_that",
+        "tests/test_win_hosting_script.py::test_undo_recognises_the_rule_setup_left_by_the_scope_windows_reports_for_it",
+        "tests/test_win_hosting_script.py::test_a_rule_is_recognised_only_as_setup_left_it_and_a_record_without_that_keeps_it",
+        "tests/test_win_hosting_api.py::test_a_result_not_yet_read_or_recorded_stays_and_a_restart_settles_it_without_running_again[setup-custody]",
+        "tests/test_win_hosting_api.py::test_a_result_not_yet_read_or_recorded_stays_and_a_restart_settles_it_without_running_again[undo-custody]",
+        "tests/test_win_hosting_api.py::test_a_result_not_yet_read_or_recorded_stays_and_a_restart_settles_it_without_running_again[undo-state]",
+        "tests/test_win_hosting_api.py::test_a_setup_settled_after_a_restart_whose_folder_stayed_is_not_merged_again_after_undo",
+        "tests/test_win_hosting_api.py::test_a_full_recorded_steps_keeps_every_remaining_folder_and_holds_the_new_result",
+        "tests/test_win_hosting_api.py::test_a_second_elevated_undo_no_longer_names_a_line_the_first_took_out[found0]",
+        "tests/test_win_hosting_api.py::test_a_second_elevated_undo_no_longer_names_a_line_the_first_took_out[found1]",
+        "tests/test_win_hosting_api.py::test_a_key_file_is_written_only_while_the_result_can_still_be_read_and_undone[exactly-1MiB]",
+        "tests/test_win_hosting_api.py::test_a_key_file_is_written_only_while_the_result_can_still_be_read_and_undone[1MiB-plus-1]",
+        "tests/test_win_hosting_script.py::test_both_copy_blocks_recheck_the_facts_their_change_depends_on",
+        "tests/test_win_hosting_script.py::test_the_own_key_block_after_a_server_edit_comes_only_from_a_fresh_copy",
+        "tests/test_win_hosting_api.py::test_an_undo_cut_off_by_an_error_takes_only_its_admin_key_edit_once",
+        "tests/test_win_hosting_api.py::test_the_switch_leaves_a_state_file_it_could_not_read_whole[on]",
+        "tests/test_win_hosting_api.py::test_the_switch_leaves_a_state_file_it_could_not_read_whole[off]"
+      ]
+    }
+  },
+  "not_run": [
+    {
+      "cases": [
+        "b0_hosting_setup",
+        "b3_permissions_and_off",
+        "b5_pause_stop_reconnect",
+        "b6_drop_guest_ssh",
+        "b17_host_revoke",
+        "b20_host_door_moved_after_work",
+        "b12_guest_restart",
+        "b14_opener_quit_panic_revoke",
+        "b16_host_panic_and_revoke"
+      ],
+      "why": "b0_hosting_setup drove the product's Setup and key routes without the owner's approval and is removed; the transport suite uses an administrator-prepared SSH server instead (b0_host_ready). The other Suite B cases exist in hostqual.py but are not in this one limited version"
+    },
+    {
+      "cases": [
+        "s4_owner_ui_isolation",
+        "b4_owner_ui_isolation"
+      ],
+      "why": "live requests aimed at what the peer door must refuse; outside this run's scope (the in-process letter-role contract is not a substitute for them)"
+    },
+    {
+      "cases": [
+        "n1_second_account",
+        "n2_config_forwards",
+        "n3_door_port_held",
+        "b8_second_account",
+        "b9_impostor_then_host_restart",
+        "b10_gateway_ports_yes",
+        "b11_allow_tcp_forwarding_no",
+        "b13_git_bash_refused"
+      ],
+      "why": "negative checks; outside this run's scope"
+    },
+    {
+      "cases": [
+        "b15_powershell_intro_round_trip"
+      ],
+      "why": "ordinary PowerShell compatibility, but it changes the host's sshd default shell in the registry; not carried over"
+    },
+    {
+      "cases": [
+        "b7_drop_host_session"
+      ],
+      "why": "it finds the sshd session serving the link by reading the machine's connection and process tables; a dropped connection is exercised from the opening side only (s6, b6)"
+    },
+    {
+      "cases": [
+        "test_bootstrap_tampered_script_fails_before_any_setup_command",
+        "test_password_and_kbdinteractive_refused_after_own_install",
+        "test_standard_user_refused_then_admitted_after_585",
+        "test_a_result_file_the_account_created_first_is_never_read",
+        "test_network_steps_select_the_network_by_its_identity"
+      ],
+      "why": "tamper, attempted password login, second-account or hostile-input tests; outside this run's scope"
+    },
+    {
+      "cases": [
+        "test_pre_existing_foreign_server_config_and_rule_byte_identical"
+      ],
+      "why": "its set-up opens the runner's real SSH firewall rule on every network profile; an existing server staying unchanged has no live proof here, only the plan test and the temporary-file checks in windows-ordinary"
+    },
+    {
+      "cases": [
+        "test_elevated_setup_applies_on_adoptable_or_own_server",
+        "test_admin_keys_file_sddl_is_O_BA_PAI_SY_BA",
+        "test_result_file_owner_is_administrators_and_receipt_owner_only",
+        "test_rerun_is_noop",
+        "test_undo_restores_baseline_differences_empty"
+      ],
+      "why": "the elevated hosting-windows-2022/2025 job, which ran these with the hosted runner's own administrator token and a test stub in place of the owner's approval, is removed. windows-ordinary checks the six reviewed fixes inertly on fictional data instead (functional/README.md names each test and what it reads). Nothing there installs, sets up or undoes anything on the runner, and nothing there proves the owner-approval path; that stays the manual procedure below"
+    },
+    {
+      "cases": [
+        "every other test of the old whole-file native and hosting jobs"
+      ],
+      "why": "this run names single test IDs and has no whole-file or whole-suite job"
+    },
+    {
+      "cases": [
+        "the Setup button, the hosting switch, passkey approval, adding and removing a personal key"
+      ],
+      "why": "owner approval happens in the desktop app's own window or with a passkey on another device; no job drives or replaces it. The manual check below covers the ordinary path; nothing in this workflow proves it"
+    }
+  ],
+  "manual": [
+    {
+      "what": "first owner approval on Windows (passkey added from a second device), add key A, add key B, remove key A, with logins and a key-file comparison",
+      "where": "functional/manual/personal-keys.md"
+    }
+  ],
+  "earlier_runs": [
+    {
+      "name": "QUAL-18 mixed qualification",
+      "run_id": "48379504357",
+      "product": "1407d66df",
+      "result": "FAIL"
+    }
+  ]
+}
