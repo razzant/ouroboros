@@ -54,6 +54,20 @@ export function statesNoRow(frame) {
     return frame?.source_row_address === '';
 }
 
+export const isRoutingAck = frame => frame?.annotation_type === 'routing_ack' && Boolean(frame.client_message_id)
+    && !statesNoRow(frame) && (frame.action !== 'steer_task' || frame.status !== 'read' || Boolean(frame.source_row_address));
+
+/* The accepted owner rows in this hold that have not been painted yet. */
+export function heldOwnerReceipt(seen, row, chatId, keep = false) {
+    const id = row.client_message_id;
+    if (!id) return false;
+    const keys = seen.ownerReceipts ||= new Set();
+    const room = ownerRowRoom(row, chatId);
+    const key = address => JSON.stringify([id, room, address || '']);
+    if (keep) { for (const address of [row.row_address, '']) keys.add(key(address)); return true; }
+    return keys.has(key(row.source_row_address));
+}
+
 /**
  * In a Project, the one mounted owner bubble another room's routing receipt paints: the bubble the host showed as
  * exactly that message, by the physical address the host stated (the row's own, or its retained copy's) and its stated
@@ -83,6 +97,10 @@ export function receiptBubble(feed, frame, chatId) {
         return !data.originProjected && (statedOwnerRoom(node) ?? Number(data.ownerChatId ?? chatId)) === room;
     });
     return matches.length === 1 ? matches[0] : null;
+}
+
+export function routingAckBubble(feed, frame, chatId, own) {
+    return own ? receiptBubble(feed, frame, chatId) : chatId === 1 ? null : foreignReceiptBubble(feed, frame, chatId);
 }
 
 /** Whether a canonical history row adopts this mounted bubble as its own: the bubble is still a retained copy
@@ -206,7 +224,25 @@ export function versionBubble(bubbles, row, keys) {
         && (dataset.versionOf === first || (Boolean(row.version_of) && dataset.rowAddress === first))) || null;
 }
 
+const storedAt = (nodes, stored, stem) => stored && stem && nodes().find(({ dataset }) =>
+    (dataset.storedHistoryId || dataset.historyId) === stored && rowAddressStem(dataset.rowAddress) === stem);
+
+/** Physical evidence only: legacy text equality can reuse a node but cannot settle a send. */
+export function addressedBubble(bubbles, row, keys) {
+    const version = versionBubble(bubbles, row, keys);
+    if (version) return version;
+    const address = row?.row_address;
+    const stored = row?.stored_history_id;
+    return ((!keys || keys.stored.has(stored)) && storedAt(bubbles, stored, rowAddressStem(address)))
+        || (address && (!keys || keys.address.has(address)) && bubbles().find(({ dataset }) => dataset.rowAddress === address));
+}
+
 export function priorHistoryBubble(bubbles, opts, keys, legacyKey, chatId) {
+    const stored = opts.historyId, stem = rowAddressStem(opts.reply?.row_address);
+    if (stored && stem && !opts.originProjected && (!keys || keys.stored.has(stored))) {
+        const exact = storedAt(bubbles, stored, stem);
+        if (exact) return exact;
+    }
     const caption = captionRevisionKey(opts.reply, opts.reply?.role, opts);
     if (caption && (!keys || keys.caption.has(caption))) {
         const exact = bubbles().find(({ dataset }) => !dataset.originProjected && dataset.captionKey === caption);
@@ -214,7 +250,8 @@ export function priorHistoryBubble(bubbles, opts, keys, legacyKey, chatId) {
     }
     const version = versionBubble(bubbles, opts.reply, keys);
     if (version) return version;
-    const address = opts.reply?.role === 'assistant' && !opts.originProjected && opts.reply.row_address;
+    // A row's address is its identity whatever its words: a host notice corrected before its first read keeps one node.
+    const address = ['assistant', 'system'].includes(opts.reply?.role) && !opts.originProjected && opts.reply.row_address;
     if (address && (!keys || keys.address.has(address))) {
         const exact = bubbles().find(({ dataset }) => !dataset.originProjected && dataset.rowAddress === address);
         if (exact) return exact;
@@ -233,14 +270,12 @@ export function livePriorBubble(bubbles, opts, keys, legacyKey, chatId) {
         const exact = bubbles().find(({ dataset }) => !dataset.originProjected && dataset.captionKey === caption);
         if (exact) return exact;
     }
-    const version = versionBubble(bubbles, opts.reply, keys);
-    if (version) return version;
     const row = opts.reply;
     const address = ['user', 'assistant'].includes(row?.role) ? row.row_address : '';
     const room = ownerRowRoom(row, chatId);
-    if (keys && !address && !keys.legacy.has(legacyKey)) return null;
-    const nodes = bubbles();
-    return (address && nodes.find(({ dataset }) => dataset.rowAddress === address)) || nodes.find(({ dataset: data }) => {
+    const physical = addressedBubble(bubbles, row, keys);
+    if (physical || (keys && !address && !keys.legacy.has(legacyKey))) return physical || null;
+    return bubbles().find(({ dataset: data }) => {
         if (address && data.rowAddress) return false;
         if (data.messageKey !== legacyKey) return false;
         if (row?.role !== 'user') return !data.originProjected;
@@ -260,13 +295,14 @@ export function findPriorBubble(bubbles, historyNodes, opts, keys, legacyKey, ch
 /** During a page replay, every identity key a mounted bubble carries (a superset: keys are only added, `note`): a row
  * looks for its prior bubble only when one could be mounted, not by scanning the feed per row (O(rows²) a page). */
 export function createReplayKeys() {
-    const keys = { history: new Set(), client: new Set(), origin: new Set(), legacy: new Set(), address: new Set(), caption: new Set() };
+    const keys = { history: new Set(), stored: new Set(), client: new Set(), origin: new Set(), legacy: new Set(), address: new Set(), caption: new Set() };
     keys.note = (node) => {
         if (!node) return;
         const nodes = node.classList?.contains('chat-bubble') ? [node] : [];
         for (const bubble of [...nodes, ...(node.querySelectorAll?.('.chat-bubble') || [])]) {
             const { historyId, clientMessageId, originId, messageKey, rowAddress, captionKey, versionOf } = bubble.dataset || {};
             if (historyId) keys.history.add(historyId);
+            if (bubble.dataset.storedHistoryId) keys.stored.add(bubble.dataset.storedHistoryId);
             if (clientMessageId) keys.client.add(clientMessageId);
             if (originId) keys.origin.add(originId);
             if (messageKey) keys.legacy.add(messageKey);

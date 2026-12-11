@@ -252,6 +252,34 @@ def test_voice_rides_the_live_frame_the_stored_row_and_the_replay(tmp_path, monk
     assert all(events_chat_delivery.HOST_NARRATION not in row for row in live)
 
 
+def test_saved_live_chat_names_its_physical_row_even_after_a_text_revision(tmp_path, monkeypatch):
+    from ouroboros import dialogue_store
+
+    live = []
+    bridge = message_bus.LocalChatBridge()
+    bridge._broadcast_fn = live.append
+    monkeypatch.setattr(message_bus, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(message_bus, "load_state", lambda: {"owner_id": 1})
+    monkeypatch.setattr(message_bus, "_BRIDGE", bridge)
+    monkeypatch.setattr(message_bus, "publish_event", lambda *_: None)
+    stamp = "2026-12-01T00:00:00Z"
+    message_bus.send_with_budget(1, "Original notice", ts=stamp, role="system", system_type="startup_notice")
+    message_bus.send_with_budget(1, "Another notice", ts=stamp, role="system", system_type="startup_notice")
+    first, second = live
+    seq = int(first["stored_history_id"].split(":")[1])
+    dialogue_store.revise_text(tmp_path, "chat", seq, "Revised notice")
+    response = asyncio.run(make_chat_history_endpoint(tmp_path)(SimpleNamespace(query_params={"limit": "10"})))
+    rows = {row["history_id"]: row for row in json.loads(response.body)["messages"]}
+    saved = rows[first["stored_history_id"]]
+    assert saved["text"] == "Revised notice" and saved["row_address"] != first["row_address"]
+    assert saved["row_address"].split("#")[0] == first["row_address"].split("#")[0]
+    assert rows[second["stored_history_id"]]["text"] == "Another notice"
+    monkeypatch.setattr(message_bus, "log_chat", lambda *_a, **_k: None)
+    message_bus.send_with_budget(1, "Unrecorded notice", ts=stamp, role="system", system_type="startup_notice",
+                                 progress_meta={"stored_history_id": first["stored_history_id"]})
+    assert "stored_history_id" not in live[-1]
+
+
 def test_a_stored_row_without_the_key_replays_as_a_legacy_frame(tmp_path):
     """An older worker's row carries no voice; history must not invent one, so the
     browser can keep promoting it exactly as it did before the fact existed."""

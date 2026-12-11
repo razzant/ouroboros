@@ -569,9 +569,12 @@ export function createTaskEpisodes({ records, isMain = true, reanchor = () => fa
         /** The host's `owner_continue_admitted` (written only once the successor is durably admitted, whatever the
          *  predecessor's own record still says): the same edge, for a predecessor this chat holds. Its record's facts and
          *  Continue control still come from its own reads. */
-        admitted(predecessorId, successorId) {
-            const record = records.get(String(predecessorId || '')), successor = String(successorId || '').trim();
-            return record && !record.isSubagent && successor ? link(record, successor) : false;
+        admitted(predecessor, successor, anchor) {
+            if (anchor.groupId === predecessor) return link(anchor, successor);
+            // The intermediate card is not mounted yet; retain the physical edge, not a shortcut from its anchor.
+            predecessors.set(successor, predecessor);
+            successors.set(predecessor, successor);
+            return Boolean(((!isMain || !records.get(successor)?.root?.isConnected) && follow?.(successor, anchor)) || sync(anchor));
         },
         /** A card let go (a page released under a reader elsewhere): the earlier episodes' original content it carries
          *  stays theirs, out of its release. Returns what its work keeps, to run once it has left the registry: a folded
