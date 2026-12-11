@@ -1757,28 +1757,6 @@
 "vlm_query",
 "view_image"
 ],
-"5fd006a353ed": [
-"author_disposition",
-"commit_message",
-"continue_seats",
-"extra_tests",
-"frames_manifest",
-"full_tests",
-"goal",
-"paths",
-"preflight_reviewer",
-"reason",
-"review_rebuttal",
-"review_reference",
-"reviewers",
-"root",
-"scope",
-"since_review",
-"skip_advisory_review",
-"skip_tests",
-"test_reason",
-"wake_on"
-],
 "602baead5c94": [
 "advisory_review",
 "apply_patch",
@@ -3917,6 +3895,29 @@
 "wake_on",
 "workspace_root"
 ],
+"d5cb60c1221a": [
+"author_disposition",
+"commit_message",
+"continue_seats",
+"extra_tests",
+"frames_manifest",
+"full_tests",
+"goal",
+"paths",
+"preflight_reviewer",
+"reason",
+"review_rebuttal",
+"review_reference",
+"reviewers",
+"root",
+"scope",
+"since_review",
+"skip_advisory_review",
+"skip_tests",
+"stage_working_files",
+"test_reason",
+"wake_on"
+],
 "e025ae85d5c9": [
 {
 "details": {
@@ -5770,7 +5771,7 @@
 "system_repo"
 ]
 },
-"params": "@5fd006a353ed"
+"params": "@d5cb60c1221a"
 }
 },
 "omissions": "@1ebd517d8fdd",

@@ -16,7 +16,8 @@ import time
 from typing import Any, Dict, List, Optional
 
 from ouroboros.tools.registry import ToolContext
-from ouroboros.tools.git_plumbing import _publish_git_error, _sanitize_git_error, _settle_own_staging, _stage_own
+from ouroboros.tools.git_plumbing import (_publish_git_error, _sanitize_git_error, _settle_own_staging, _stage_own,
+                                          prepared_index_drift, unstaged_edits_refusal)
 from ouroboros.tools.review_helpers import cyber_review_authority
 
 # Keep the public facade's logger name in server/stdout records.
@@ -410,18 +411,10 @@ def _stage_candidate_for_review(
     came_from_detached_checkout: bool,
     attribution: Optional[Dict[str, Any]] = None,
 ) -> tuple[List[str], Optional[List[str]], Optional[Dict[str, Any]]]:
-    """Stage the candidate and return its paths without invoking any reviewer.
+    """Resolve literal selection and outside-index conflicts before sync or staging (DEVELOPMENT 08).
 
-    ``paths=None`` stages the whole tree. A list stages exactly its literal names, and an empty one
-    is refused; a name absent from disk that the index already deletes is not added again (Git
-    refuses it, #2417), a recreated one is. Before any metadata sync or staging, an index already
-    staging a path outside the list (plus VERSION's release carriers when VERSION is listed) is
-    refused; a call collecting this task's open review exactly (resumed, or ``collected_open_peer``) keeps its
-    attributed and uncertain ones, and stages nothing while its subject has not moved under the lock; once it moved,
-    one relying on an unnamed uncertain path is refused before any sync or staging (``moved_peer_refusal``). An entry
-    the index already holds is never displaced (``git_plumbing._stage_own``); ``ctx._staged_selection`` records
-    what this call changed, which the exits undo (``git_plumbing._unstage_candidate``), a refusal nothing.
-    """
+    An exact open-wave rejoin adds nothing and keeps its own composition under the lock. A moved peer lends no
+    unnamed uncertain paths. ``_stage_own`` records what this call changed for its exits to undo."""
     resume, repo = bool(getattr(ctx, "_review_resume_pending", False)), pathlib.Path(ctx.repo_dir)
     rejoin = resume or getattr(ctx, "_review_collected_peer", None) is not None  # never a merely possible peer
 
@@ -469,7 +462,7 @@ def _stage_candidate_for_review(
     except Exception as exc:
         return git_failure("add", exc)
     try:
-        status = _git().run_cmd(["git", "status", "--porcelain"], cwd=ctx.repo_dir)
+        status = _git().run_cmd(["git", "status", "--porcelain", "--ignore-submodules=none"], cwd=ctx.repo_dir)
     except Exception as exc:
         return git_failure("status", exc)
     if not status.strip():
@@ -519,9 +512,9 @@ def _receptive_wave(ctx: ToolContext, wave: contextlib.ExitStack, *, review_only
     return subject, unfrozen
 
 
-def _reset_commit_review_state(ctx, frames=None):
+def _reset_commit_review_state(ctx, frames=None, stage_working_files=False):
     """One per-call reset for committing and review-only entry points; ``frames`` is this call's author frames
-    exhibit, frozen at its intake (``review_frames.freeze_frames_manifest``)."""
+    exhibit, frozen at its intake (``review_frames.freeze_frames_manifest``); ``stage_working_files``: this call's choice."""
     ctx.last_push_succeeded = False
     ctx._review_advisory = []
     ctx._last_triad_models = []
@@ -547,12 +540,14 @@ def _reset_commit_review_state(ctx, frames=None):
     ctx._commit_review_status = "unknown"
     ctx._commit_preflight, ctx._commit_panel_buys_wave = None, False
     ctx._commit_review_panel = None
-    ctx._preflight_execution, ctx._review_since, ctx._commit_attribution = None, "", None
+    ctx._preflight_execution, ctx._review_since, ctx._commit_attribution, ctx._tests_gate_outcome = None, "", None, None  # #5180: no gate ran yet
     ctx._commit_review_frames = dict(frames or {})  # THIS call's author frames, never a previous call's
     ctx._review_dispute_input = None  # this call's own prepared input (``review_history.prepare_history``)
     ctx._review_detached_operations = []  # what THIS call's author left (``review_pause.watch_left_review``)
     ctx._staged_selection = None  # what this call staged (``_stage_candidate_for_review``)
     ctx._staging_left = ""  # what an exit did not undo of it (``_settle_own_staging``)
+    ctx._stage_working_files, ctx._index_drift = stage_working_files is True, []  # #5180, this call's
+    ctx._index_outside, ctx._index_forced, ctx._unstaged_edits_held = [], [], False
 
 
 from ouroboros.tools.commit_gate import _return_commit_feedback, settle_commit_review_ledger  # noqa: E402
@@ -671,7 +666,14 @@ def _reviewed_stage_cycle(
         ctx, commit_message, commit_start, pre_fingerprint=pre_fingerprint,
         review_rebuttal=review_rebuttal, goal=goal, scope=scope,
     )
-    advisory_replay: Optional[Dict[str, Any]] = None
+    if gate_outcome is not None and "advisory_replay" not in gate_outcome:
+        gate_outcome["message"] = _publish_tool_result(ctx, ToolResult(
+            status="blocked", code="LEGACY_BLOCKED", text=gate_outcome["message"]))
+        return gate_outcome
+    advisory_replay: Optional[Dict[str, Any]] = gate_outcome
+    held = getattr(ctx, "_unstaged_edits_held", False) and not getattr(ctx, "_review_reconcile_only", False)  # #5180
+    if held and (advisory_replay or {}).get("replay_reason") != "review_pending":  # #5180: a paid wave is collected, none bought
+        return unstaged_edits_refusal(ctx, commit_message, commit_start, review_only=review_only)
     if author_source is not None:
         from ouroboros.tools.commit_gate import bind_author_commit_candidate
         preflight = bind_author_commit_candidate(ctx, commit_message, pre_fingerprint)
@@ -684,13 +686,6 @@ def _reviewed_stage_cycle(
                 return {"status": "blocked", "message": preflight, "block_reason": ctx._last_review_block_reason}
             _handle_review_block_or_warning(ctx, preflight, "")
         advisory_replay = {"advisory_replay": "Explicit current-author continuation; original reviewer facts retained.", "replay_reason": "author_finish"}
-    if gate_outcome is not None:
-        if "advisory_replay" in gate_outcome:
-            advisory_replay = gate_outcome
-        else:
-            gate_outcome["message"] = _publish_tool_result(ctx, ToolResult(
-                status="blocked", code="LEGACY_BLOCKED", text=gate_outcome["message"]))
-            return gate_outcome
     # Only a call resuming its own open attempt continues that call, whose checks ran before its wave was sent;
     # a new call collecting the completed round's usable verdict at $0 (``_free_cycle_gate``) owes its own (#2410).
     resumes_open = bool(getattr(ctx, "_review_reconcile_only", False) and getattr(ctx, "_review_resume_pending", False))
@@ -722,7 +717,26 @@ def _reviewed_stage_cycle(
         }
     from ouroboros.review_state import compute_snapshot_hash
 
-    prepared_snapshot = compute_snapshot_hash(pathlib.Path(ctx.repo_dir), commit_message, paths=snapshot_paths)
+    repo = pathlib.Path(ctx.repo_dir)
+    selected = set(classification_paths) | set(getattr(getattr(ctx, "_staged_selection", None), "entries", ()))
+    snapshot_paths = sorted(selected) or snapshot_paths
+    collecting = bool(getattr(ctx, "_review_reconcile_only", False) or getattr(ctx, "_unstaged_edits_held", False))
+    compare_worktree = bool(selected and not _git()._authorized_managed_update_resolver(ctx))
+    check_worktree = compare_worktree and not collecting
+    prepared_snapshot = "" if collecting else compute_snapshot_hash(repo, commit_message, paths=snapshot_paths)
+
+    def revalidate(*, prepared=False):
+        after = pre_fingerprint if prepared else _git()._fingerprint_staged_diff(repo)
+        try:
+            changed = (not prepared and not collecting
+                       and compute_snapshot_hash(repo, commit_message, paths=snapshot_paths) != prepared_snapshot)
+            changed = changed or (check_worktree and bool(prepared_index_drift(ctx, selected)))
+        except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+            after, changed = {**after, "ok": False, "reason": f"cannot compare selected working files: {exc}"}, False
+        return _revalidation_outcome(ctx, commit_message, commit_start, pre_fingerprint, after, worktree_changed=changed)
+
+    if check_worktree and (moved := revalidate(prepared=True)):
+        return moved  # a save between staging and the initial snapshot is already too late for this candidate
     from ouroboros.review_evidence import capture_commit_review_evidence, pending_commit_review_evidence
 
     ctx._commit_review_evidence = (
@@ -734,33 +748,24 @@ def _reviewed_stage_cycle(
     if resumes_open:  # the seats' frozen exhibit, never this call's tests
         ctx._preflight_execution = pending_commit_review_evidence(ctx, "preflight_execution") or {"status": "unobserved"}
     preflight_gate_outcome = None
-    if not resumes_open:
-        # A new panel wave is owed: the named look leaves it its wave of their one allowance (``run_commit_preflight``).
+    if not resumes_open and not getattr(ctx, "_unstaged_edits_held", False):  # a held collection tests no working file it did not review
         ctx._commit_panel_buys_wave = advisory_replay is None and not getattr(ctx, "_review_reconcile_only", False)
         preflight_gate_outcome = _git()._preflight_and_tests_gate(
             ctx, commit_message, commit_start,
             classification_paths=classification_paths,
-            preflight_reviewer=preflight_reviewer,
+            preflight_reviewer=preflight_reviewer,  # held collection and exact open rejoin already skip this gate
             skip_advisory_pre_review=skip_advisory_pre_review,
             skip_tests=skip_tests,
             review_rebuttal=review_rebuttal,
             goal=goal, scope=scope, review_only=review_only,
             staged=pre_fingerprint,  # the exhibit relates recorded runs to its bound HEAD and tree
+            before_look=revalidate, collected_look_paths=selected if collecting and compare_worktree else (),
         )
+    preflight_gate_outcome = preflight_gate_outcome or (None if resumes_open else revalidate())
     if preflight_gate_outcome is not None:
         ctx._review_reconcile_only = False  # refused before collecting: leak no no-dispatch flag (as above)
         _release_review_evidence_if_settled(ctx)
         return preflight_gate_outcome
-    if not resumes_open:
-        after_preflight = _git()._fingerprint_staged_diff(pathlib.Path(ctx.repo_dir))
-        changed = compute_snapshot_hash(pathlib.Path(ctx.repo_dir), commit_message, paths=snapshot_paths) != prepared_snapshot
-        revalidation = _revalidation_outcome(
-            ctx, commit_message, commit_start, pre_fingerprint, after_preflight, worktree_changed=changed,
-        )
-        if revalidation is not None:
-            ctx._review_reconcile_only = False
-            _release_review_evidence_if_settled(ctx)
-            return revalidation
     _git()._record_commit_attempt(
         ctx, commit_message, "reviewing", duration_sec=time.time() - commit_start, phase="review",
         pre_review_fingerprint=pre_fingerprint.get("fingerprint", ""), fingerprint_status="pending",
@@ -983,8 +988,7 @@ def _run_non_committing_review_cycle(
         failure = _settle_own_staging(ctx, retain=custody or (  # nothing when nothing staged
             bool(getattr(ctx, "_review_resume_pending", False)) and (locals().get("outcome") or {}).get("status") != "passed"))
         failure, ctx._staging_left = failure or getattr(ctx, "_staging_left", ""), ""  # or what the preflight left
-        if failure:
-            unstage_warning = f"⚠️ GIT_WARNING (reset): {_sanitize_git_error(failure)}"
+        unstage_warning = f"⚠️ GIT_WARNING (reset): {_sanitize_git_error(failure)}" if failure else ""
         _git()._release_git_lock(lock)
         if (locals().get("outcome") or {}).get("status") == "passed":
             outcome["message"] += ("Commit was not created; the index is retained while review custody is pending."
@@ -992,5 +996,5 @@ def _run_non_committing_review_cycle(
                                    "(see below)." if failure else "Commit was not created and this call's staging was "
                                    "undone.")
         if unstage_warning and 'outcome' in locals():
-            message = str(outcome.get("message", "") or "")
-            outcome["message"] = append_published_text(ctx, message, f"\n\n---\n{unstage_warning}") if message else unstage_warning
+            outcome["message"] = (append_published_text(ctx, message, f"\n\n---\n{unstage_warning}")
+                                  if (message := str(outcome.get("message") or "")) else unstage_warning)

@@ -1290,6 +1290,7 @@ def send_with_budget(chat_id: int, text: str, log_text: Optional[str] = None,
         _text = str(text or "")
         msg_ts = ts or utc_now_iso()
         meta = dict(progress_meta or {})
+        meta.pop("stored_history_id", None)  # only the append receipt can name a physical row
         if narration is not None:
             meta["narration"] = bool(narration)
         meta.setdefault("narration", False)
@@ -1374,6 +1375,7 @@ def send_with_budget(chat_id: int, text: str, log_text: Optional[str] = None,
                 require_write=require_write,
                 ensure_record_boundary=ensure_record_boundary,
                 feed=feed,
+                on_stored=lambda receipt: meta.update(stored_history_id=f"chat:{receipt.seq}"),
             )
 
         if not is_progress and stored:

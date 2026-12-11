@@ -1057,7 +1057,7 @@ def exhibit_summary(exhibit: Any, *, this_call: str = "") -> dict:
     status and reason, the runs observed (a gap or a preparation finding is no run), each with its source,
     relation, outcome and exit, the counted ones as their counts; a count a record does not hold as a number, or
     observations that are not a list, make ``observed_runs`` ``"unknown"``; ``gaps``, only when there is one, are
-    the tasks' evidence the seats were told could not be listed. ``tests_this_call`` (``tests_this_call``'s
+    the tasks' evidence the seats were told could not be listed. ``tests_this_call`` (``observe_commit_tests``'s
     values, or ``"not run in this call"`` for a collected wave) says what this call's tests did, which on a
     replayed or collected wave is not what produced the exhibit."""
     exhibit = exhibit if isinstance(exhibit, dict) else {}
@@ -1088,31 +1088,33 @@ def exhibit_handback(record: Any, ctx: Any = None) -> dict:
                                              or UNOBSERVED, this_call=this_call)}
 
 
-def tests_this_call(ctx: Any, before: Any, skip_tests: bool, forced: bool, refusal: str) -> str:
-    """What the commit gate's tests did in this call, decided after the runner returned: ``ran`` (the runner started
-    a run of its own: a new evidence folder, green or red), ``forced despite skip_tests`` (the same, on a managed
-    resolution the author asked to skip), ``skipped by the author`` (``skip_tests``; the runner was not entered),
-    ``not started`` (the deterministic preflight refused first: ``refusal`` is ``preflight`` or ``infra_failure``),
-    or ``not run: <cause>`` when the runner returned without running: a passing proof of this process or an
-    unsigned durable receipt already covered the candidate, the suite is disabled or no lane applies, or the runner
-    failed before starting a run. ``before`` is ``ctx._preflight_test_evidence`` before the runner, ``forced``
-    a managed resolution's mandatory suite; a collected wave
-    says ``not run in this call`` (``git_review_cycle``)."""
+def observe_commit_tests(ctx: Any, before: tuple, skip_tests: bool, forced: bool, refusal: str) -> tuple[Optional[str], str]:
+    """One current observation for the review ledger and author handback, apart from the frozen exhibit.
+
+    Only a fresh attempt row matching this run attests a red exit, interruption or known non-start; a missing
+    row leaves start unknown. ``None`` preserves the existing tests fact on collection without an attempt
+    (including a proof hit). A green claim still needs bound proof."""
     if refusal in ("preflight", "infra_failure"):
-        return "not started"
+        return None, "not started"
     if skip_tests and not forced:  # the runner was not entered
-        return "skipped by the author"
+        return None, "skipped by the author"
+    prior_event, prior_evidence = before
     evidence = getattr(ctx, "_preflight_test_evidence", None)
     event = getattr(ctx, "_preflight_test_disclosure", None)
-    event = event if isinstance(event, dict) else {}
-    if getattr(ctx, "_preflight_tests_passed", None) is True and event.get("action") == "reused" \
-            and event.get("evidence") == evidence:
-        return "not run: " + ("an unsigned durable receipt" if (event.get("receipt") or {}).get("status") == "reused"
-                              else "a passing run of this process") + " already covers the candidate"
-    if evidence == before or not (refusal or getattr(ctx, "_preflight_tests_passed", None) is True):
-        return ("not run: the runner failed before starting a run (its error is the refusal)" if refusal
-                else "not run: the suite is disabled or no lane applies")
-    return "forced despite skip_tests" if skip_tests else "ran"
+    fresh = bool(evidence) and evidence != prior_evidence
+    event = event if fresh and isinstance(event, dict) and event is not prior_event and event.get("evidence") == evidence else {}
+    ran = "forced despite skip_tests" if skip_tests else "ran"
+    if refusal:
+        outcome = event.get("outcome") if event.get("type") == "preflight_test_attempt" else None
+        return {"failed": ("failed", ran), "not_started": ("not_started", "not run: the runner failed before starting a lane"),
+                "interrupted": ("interrupted", "interrupted: a lane process started, but the run had no accepted result")}.get(
+                    outcome, ("unavailable", "unknown: the runner did not establish whether a lane process started"))
+    if getattr(ctx, "_preflight_tests_passed", None) is not True:
+        return None, "not run: the suite is disabled or no lane applies"
+    if event.get("type") == "preflight_test_proof" and event.get("action") == "reused":
+        source = "an unsigned durable receipt" if (event.get("receipt") or {}).get("status") == "reused" else "a passing run of this process"
+        return None, f"not run: {source} already covers the candidate"
+    return "completed", ran if fresh else "unknown: the runner did not record whether tests ran in this call"
 
 
 def _request_lines(request: Any, compact: bool = False) -> list:

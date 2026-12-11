@@ -524,8 +524,8 @@ _IN_SELECTION = """pid => {
 
 @pytest.mark.parametrize("engine", ["chromium", "webkit"])
 def test_a_selection_ended_after_the_window_hid_does_not_come_back_on_return(direct_server_with_data, engine):
-    """Hiding the window keeps a copy of the selection. Shown again, the live selection is the room's own: its end, by
-    the browser's own collapse of a press inside it or by script, is not undone by that copy on a later return."""
+    """A hidden window leaves the room live and keeps no copy of its selection. Shown again, the live selection is the
+    room's own: its end, by the browser's own collapse of a press inside it or by script, does not come back later."""
     from playwright.sync_api import sync_playwright
 
     data = direct_server_with_data["data_dir"]

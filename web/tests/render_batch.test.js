@@ -415,7 +415,7 @@ test('the resync is read for the first reason a pending run serves, however many
 });
 
 test('chat.js hands the armed flag to the scheduler', () => {
-    assert.match(chatSource, /historyResyncScheduler\.schedule\(liveCardBound\.isArmed\(\), \{ reason \}\);/);
+    assert.match(chatSource, /historyResyncScheduler\.schedule\(liveCardBound\.isArmed\(\), \{ reason, \.\.\.tags \}\);/);
 });
 
 test('chat.js wires the replay flag around the replay and keeps live callsites intact', () => {

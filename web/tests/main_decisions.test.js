@@ -149,7 +149,7 @@ test('the census never mounts a copy: the feed places copies, and the census con
         assert.equal(draft.disabled, true);
         assert.equal(fx.cards()[1].querySelector('.chat-quiz-close').disabled, true, 'an unknown copy keeps its × inert');
         assert.equal(draft.value, 'Keep this unfinished answer');
-        fx.decision.syncCurrentQuestions(rows, true);
+        fx.decision.syncCurrentQuestions(rows, true, Date.now());
         assert.equal(fx.cards()[0].querySelector('.chat-quiz-comment'), draft);
         assert.equal(draft.disabled, false);
         assert.equal(fx.cards()[1].querySelector('.chat-quiz-close').disabled, false, 'the canonical confirmation restores the ×');
@@ -563,7 +563,7 @@ test('a Main question regains its form only after the reopen: no offline pointer
     const census = (patch = {}) => instance.hydrateStateSnapshot({ current_questions: [asked], current_questions_complete: true,
         main_attention: [], main_attention_complete: true, active_chat_activities_complete: true,
         active_chat_activities: [{ activity_id: 'question-task', chat_id: 12, project_id: 'build',
-            required_question: { ...asked, owner_wait_state: 'waiting' } }], ...patch }, Infinity);
+            required_question: { ...asked, owner_wait_state: 'waiting' } }], ...patch }, Date.now());
     const card = id => find(env.mount, node => node.classList?.contains('chat-quiz-card') && node.dataset.quizId === id);
     const comment = () => card('cached').querySelector('.chat-quiz-comment');
     const timeline = [];
@@ -581,6 +581,7 @@ test('a Main question regains its form only after the reopen: no offline pointer
         view('offline body');
         emit('open', { previouslyConnected: true });
         view('reopened, census held');
+        await new Promise(resolve => setTimeout(resolve, 10));  // start a read strictly after the socket opened
         census();
         view('fresh census');
         // An incomplete census leaves the copy to its own canonical read, still in flight at the next close.

@@ -8,6 +8,7 @@ import test, { after } from 'node:test';
 import { createChatInstance } from '../modules/chat.js';
 import { formatMsgTime } from '../modules/chat_activity.js';
 import { createWorkPortals } from '../modules/work_portal.js';
+import { roomSocket } from '../modules/room_retire.js';
 import { closeTaskControlMenu } from '../modules/task_control_menu.js';
 import { clock } from '../modules/work_status.js';
 import { ElementStub, PREVIEW_SCOPE, installDom, restoreDom, walkCard } from './chat_dom_fixture.js';
@@ -37,7 +38,7 @@ ElementStub.prototype.dispatchEvent = function (event) {
 const settle = async () => { for (let i = 0; i < 8; i += 1) await new Promise((resolve) => setTimeout(resolve, 0)); };
 
 function fixture({ history = [], details = {}, continues = {}, chatId = 1, hold = {}, fail = {}, historyGate = null,
-    detailReply, stopFailure = false, conversion = null } = {}) {
+    detailReply, stopFailure = false, conversion = null, held = false } = {}) {
     const reads = [];
     const posts = [];
     const env = installDom(async (url, init = {}) => {
@@ -75,8 +76,13 @@ function fixture({ history = [], details = {}, continues = {}, chatId = 1, hold 
     });
     const handlers = new Map();
     let generation = 0, connected = true;
+    // `held`: the room's own socket view (room_retire.js) on one page socket, and a window the test hides and shows.
+    const visibility = [];
+    if (held) globalThis.document.addEventListener = (type, fn) => type === 'visibilitychange' && visibility.push(fn);
+    const socket = { on(type, fn) { handlers.set(type, fn); return () => handlers.delete(type); }, isConnected: () => connected, send() {},
+        ws: { id: 1 }, servingProfileScope: () => PREVIEW_SCOPE };
     const instance = createChatInstance({
-        ws: { on(type, fn) { handlers.set(type, fn); return () => handlers.delete(type); }, isConnected: () => connected, send() {} },
+        ws: held ? roomSocket(socket) : socket,
         state: { activePage: 'chat', projectChatIds: new Set([7]), unreadCount: 0 },
         updateUnreadBadge() {}, chatId, asPanel: chatId !== 1, idPrefix: 'chat', mountEl: env.mount,
         stateSnapshots: { begin: () => ({ generation: ++generation, requestedAt: Date.now() }), gate() { return Promise.resolve(this.begin()); },
@@ -96,6 +102,7 @@ function fixture({ history = [], details = {}, continues = {}, chatId = 1, hold 
         state: (data) => instance.hydrateStateSnapshot({ supervisor_ready: true, active_chat_activities_complete: true,
             active_chat_activities: [], projects: [{ id: 'p-1', name: 'Audit', chat_id: 7 },
                 { id: 'p-2', name: 'Release', chat_id: 8 }], ...data }),
+        visible: (shown) => { globalThis.document.hidden = !shown; visibility.forEach(fn => fn({ type: 'visibilitychange' })); },
         close() { instance.destroy(); restoreDom(env.prior); },
     };
 }
@@ -2174,13 +2181,14 @@ const finishedSuccessor = (id = 'w-1-c1', extra = {}) => ({ task_id: id, status:
     outcome_axes: { lifecycle: { status: 'completed' }, execution: { status: 'ok' } },
     terminal_time: endedAt('2026-10-10T12:42:00Z', '2026-10-10T12:30:00Z'), ...extra });
 
-function assertSettledFollow(f, folded, { id = 'w-1-c1', episodes = 2 } = {}) {
+function assertSettledFollow(f, folded, { id = 'w-1-c1', episodes = 2, settledOutOfOrder = false } = {}) {
     const next = f.card(id);
     assert.ok(next, 'the finished successor has the work\'s card in Main');
     for (const node of folded) assert.equal(node.hidden, true, 'every ended episode folds into it: never a second card');
     assert.equal(next.hidden, false);
     const feed = f.messages.children;
-    assert.equal(feed.indexOf(next), feed.indexOf(folded[0]) + folded.length, 'it stands where the work began');
+    if (settledOutOfOrder) assert.equal(next.dataset.ts, folded[0].dataset.ts, 'it stands where the work began');
+    else assert.equal(feed.indexOf(next), feed.indexOf(folded[0]) + folded.length, 'it stands where the work began');
     assert.equal(feed.filter((child) => child.classList.contains('chat-live-card') && !child.hidden).length, 1,
         'one visible card for the work');
     assert.equal(next.dataset.portal, '1');
@@ -2853,6 +2861,63 @@ test('a Continue admitted elsewhere joins the cards by its link alone, however s
         await settle();
         assert.equal(reads('w-1'), before + 1, 'a repeated admission reads nothing again');
     } finally { f.close(); }
+});
+
+// Astra and Carbon, RC2: Main hidden kept only its own log frames, so a Continue admitted elsewhere (no room of Main's) was
+// lost; shown, the two cards stayed apart. Kept, it joins them on return, read once.
+test('a Continue admitted elsewhere while the window is hidden joins the cards on return', async () => {
+    const details = {};
+    const f = fixture({ details, chatId: 7, held: true });
+    const reads = (id) => f.reads.filter((read) => read === id).length;
+    try {
+        const node = await failedInRoom(f, details, room);
+        details['w-1'] = failedDetail(continuedBy());
+        successorFrame(f);
+        f.frame(finished('w-1-c1', '12:00:55', '12:00:40'));
+        f.state({ active_chat_activities: [] });
+        await settle();
+        const before = reads('w-1');
+        f.visible(false);
+        f.emit('log', { data: { type: 'owner_continue_admitted', task_id: 'w-1-c1', predecessor_task_id: 'w-1' } });
+        await settle();
+        assert.equal(reads('w-1'), before, 'hidden: kept, nothing read');
+        f.visible(true);
+        await settle();
+        assert.equal(reads('w-1'), before + 1, 'shown: one read of the named predecessor');
+        assert.ok(f.card('w-1-c1') && node.hidden, 'the work\'s one card');
+    } finally { globalThis.document.hidden = false; f.close(); }
+});
+
+for (const mounted of [true, false]) test(`Main keeps its ${mounted ? 'mounted' : 'first seen while hidden'} portal’s Continue chain despite unrelated admissions`, async () => {
+    let releaseIntermediate;
+    const details = { 'w-1': failedDetail(), 'w-1-c1': finishedSuccessor(), 'w-1-c2': finishedSuccessor('w-1-c2') };
+    const f = fixture({ details, held: true, hold: { 'w-1-c1': new Promise(resolve => { releaseIntermediate = resolve; }) } });
+    const continued = (from, to) => f.emit('log', { chat_id: 0,
+        data: { type: 'owner_continue_admitted', predecessor_task_id: from, task_id: to } });
+    const reply = () => f.messages.children.filter(row => row.innerHTML.includes('While away in Main'));
+    try {
+        if (mounted) await runningPortal(f);
+        f.state({ active_chat_activities: [] });  // the Project is registered; only its portal is still absent
+        await settle();
+        f.visible(false);
+        if (!mounted) f.frame({ ...startedAudit, task_name: 'Audit the projects', content: 'Started while away' });
+        for (let n = 0; n < 520; n++) continued(`foreign-${n}`, `next-${n}`);
+        f.frame({ role: 'assistant', content: 'While away in Main', ts: '2026-10-10T12:46:00Z',
+            row_address: 'row:1@2026-10-10T12:46:00Z#800000000001' });
+        continued('w-1', 'w-1-c1');
+        continued('w-1-c1', 'w-1-c2');
+        assert.equal(reply().length, 0);
+        assert.ok(!f.reads.includes('w-1-c1'), 'no hidden successor lookup');
+        f.visible(true);
+        assert.equal(reply().length, 1, 'own text survived the bound and paints before HTTP');
+        await settle();
+        assert.ok(f.reads.includes('w-1-c2'), 'the second edge is followed before the intermediate lookup answers');
+        assert.ok(f.card('w-1-c2') && !f.card('w-1-c2').hidden);
+        releaseIntermediate();
+        await settle();
+        assertSettledFollow(f, [f.card('w-1'), f.card('w-1-c1')], { id: 'w-1-c2', episodes: 3, settledOutOfOrder: true });
+        assert.ok(!f.reads.some(id => id.startsWith('foreign-') || id.startsWith('next-')));
+    } finally { releaseIntermediate(); f.close(); }
 });
 
 // #5096 Astra: the host writes `owner_continue_admitted` only once the successor is durably admitted, even when the

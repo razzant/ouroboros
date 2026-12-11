@@ -56,8 +56,8 @@ function harness({ revision = null, seen = null, loaded = true, page = 'files', 
             return answer(JSON.parse(init.body || '{}'));
         },
     });
-    vm.runInContext(liftLine('let mainOpening') + ['mainOnScreen', 'mainUnreadCount', 'observeMainRevision', 'enterMain',
-        'mergeMainSeenRevision', 'markMainViewed'].map(lift).join('\n') + liftLine("for (const id of ['chat-messages'")
+    vm.runInContext(liftLine('let mainBaselineRevision') + liftLine('let mainOpening') + ['mainOnScreen', 'mainUnreadCount', 'observeMainRevision', 'enterMain',
+        'mergeMainSeenRevision', 'markMainViewed', 'seedMainCursor'].map(lift).join('\n') + liftLine("for (const id of ['chat-messages'")
         + '\nglobalThis.mainUnreadCount = mainUnreadCount;'
         + ' globalThis.api = { observeMainRevision, mergeMainSeenRevision, markMainViewed, mainUnreadCount };', context);
     return { context, posts, badges, acks, landings, moves, api: context.api };
@@ -117,6 +117,25 @@ test('before the shared cursors are read nothing is written and nothing counts; 
     assert.equal(h.api.mainUnreadCount(), 0);
 });
 
+test('a first Main cursor seeds the first snapshot, never an arrival seen by a later background state read', async () => {
+    const h = harness({ loaded: false, page: 'chat', answer: body => body });
+    h.api.observeMainRevision(161);
+    h.api.mergeMainSeenRevision({ main_seen_revision: null });
+    h.context.document.hidden = true;
+    h.api.observeMainRevision(162);
+    h.context.document.hidden = false;
+    h.context.document.hasFocus = () => false;
+    h.api.observeMainRevision(163);
+    assert.deepEqual(h.posts, [['shared']], 'not even a bootstrap write while hidden or unfocused');
+    h.context.document.hasFocus = () => true;
+    h.api.observeMainRevision(163);
+    h.api.observeMainRevision(163);
+    await flush();
+    assert.deepEqual(h.posts.slice(1), [['/api/ui/preferences', 'POST', { main_seen_revision: 161 }]]);
+    assert.deepEqual(h.acks, [163], 'the newer revision gets a separate paint decision');
+    assert.equal(h.api.mainUnreadCount(), 2, 'the two new messages were not counted as bootstrap history');
+});
+
 test('a failed cursor read initializes nothing and is read again; an answer with the key then counts', () => {
     const h = harness({ seen: null, loaded: false });
     for (const failed of [null, undefined, {}, { error: 'busy' }]) {
@@ -151,6 +170,22 @@ test('a newer revision re-reads the shared cursors, and offers the read decision
     covered.api.observeMainRevision(5);
     assert.deepEqual(covered.acks, []);
     assert.equal(covered.api.mainUnreadCount(), 2);
+});
+
+// A state snapshot answering after the window was hidden (Astra, RC2): Main shown under it reads and paints nothing,
+// lands nothing and spends no opening; the count stays. Shown again, the state read that brings runs the same path once.
+test('a snapshot that lands while the window is hidden reads, paints and lands nothing until it is shown', () => {
+    for (const opening of [true, false]) {
+        const h = harness({ revision: 3, seen: 3, page: 'chat' });
+        if (!opening) h.api.observeMainRevision(3);  // the start already spent on a read Main
+        h.context.document.hidden = true;
+        h.api.observeMainRevision(5);
+        assert.deepEqual([h.acks, h.landings, h.posts], [[], [], []], 'hidden: no read, no landing, no cursor read');
+        assert.equal(h.api.mainUnreadCount(), 2, 'its count stays');
+        h.context.document.hidden = false;
+        h.api.observeMainRevision(5);
+        assert.deepEqual([h.acks, h.landings], [[5], opening ? [true] : []], 'shown: offered once, the opening kept for it');
+    }
 });
 
 // The app's start opens Main (DESIGN "Unread", owner 06.11): unread, it lands on what came, once; news that arrives
@@ -197,6 +232,7 @@ function paintHarness({ project = null, hold = false } = {}) {
         console,
         state: { mainVisibleRevision: 5, mainSeenRevision: 3, mainSeenLoaded: true, activePage: 'chat' },
         navState: { activeProjectId: project },
+        document: { hidden: false },
         updateUnreadBadge: () => {},
         mainChat: { refreshHistory: ({ revision }) => {
             paints.push(revision);
@@ -221,12 +257,22 @@ test('Main is read only by a paint made while it is on screen; a Project over it
     const covered = paintHarness({ project: 'p1' });
     await covered.context.read();
     assert.deepEqual([covered.paints, covered.writes], [[], []], 'a Project over Main: no paint for a read, no write');
+    const hidden = paintHarness();
+    hidden.context.document.hidden = true;
+    await hidden.context.read();
+    assert.deepEqual([hidden.paints, hidden.writes], [[], []], 'a hidden window: no paint, no write');
     const opened = paintHarness({ hold: true });
     const reading = opened.context.read();
     opened.context.navState.activeProjectId = 'p1';  // a Project opens while Main's paint is under way
     opened.release();
     await reading;
     assert.deepEqual([opened.paints, opened.writes], [[5], []], 'the paint ends under the Project: the read is withheld');
+    const blurred = paintHarness({ hold: true });
+    const inFlight = blurred.context.read();
+    blurred.context.document.hasFocus = () => false;
+    blurred.release();
+    await inFlight;
+    assert.deepEqual([blurred.paints, blurred.writes], [[5], []], 'focus lost before write: no read credit');
 });
 
 test('a Main paint already in flight earns no cursor credit if the archive covers it before the write', async () => {
@@ -287,7 +333,7 @@ function listHarness({ host = {}, beyond = [], seen = {}, main = [90, 90], updat
             answers.push(resolve);
         }),
     });
-    vm.runInContext(liftLine('let mainOpening') + ['mainOnScreen', 'mainUnreadCount', 'observeMainRevision', 'enterMain',
+    vm.runInContext(liftLine('let mainBaselineRevision') + liftLine('let mainOpening') + ['mainOnScreen', 'mainUnreadCount', 'observeMainRevision', 'enterMain',
         'renderProjectsNav', 'mergeMainSeenRevision', 'mergeProjectSeenRevisions', 'refreshSharedProjectSeen',
         'paintProjectsNav', 'paintNavToggles'].map(lift).join('\n') + `
 let sharedSeenRead = null, knownProjectsJson = null, lastProjectRows = [];
@@ -556,28 +602,39 @@ test('an opening and a notification land an unread Main; a return and a window s
         'beside a Project Main is not the room on screen: nothing lands and nothing is read');
 });
 
-test('a window shown again brings Main back as a window, which keeps its place, and a hidden one sends it away', () => {
-    const h = pageHarness({ unread: 2, page: 'chat' });
-    const hows = [];
-    const enter = h.context.enterMain;
-    h.context.enterMain = (how) => { hows.push(how); enter(how); };
-    h.context.document.hidden = true;
-    const suspensions = [];
-    const suspend = h.context.rooms.suspend;
-    h.context.rooms.suspend = (room, windowHidden) => { suspensions.push(windowHidden); suspend(room); };
-    vm.runInContext(liftBlock("document.addEventListener('visibilitychange'"), Object.assign(h.context, {
-        document: Object.assign(h.context.document, { addEventListener: (type, listener) => { h.context.shown = listener; } }),
-        projectInstances: new Map(),
-    }));
-    h.context.shown();
-    assert.equal(h.context.mainChat.ws.paused, true, 'hidden, Main is away');
-    h.context.syncNavigationState();  // projects-list repaint while still hidden
-    assert.deepEqual(suspensions, [true], 'a repaint does not end the existing window suspension');
-    h.context.document.hidden = false;
-    h.context.shown();
-    assert.deepEqual([hows, h.claims], [['window'], [['resume', true]]], 'shown again: a window return, as left');
-    assert.equal(h.context.forgottenSelections, 1, 'shown again, the copies kept while hidden go: the live selection is its own');
-    assert.equal(h.context.forgetOptions?.keepCovered, true, 'a room a layer still covers keeps its copy');
+// Owner 2026-12-10: a hidden window suspends no room. Main shown in it stays live (chat.js reconciles it quietly once
+// shown); Main away for another reason waits for the window to come back, which brings it back as a window return.
+test('a hidden window leaves Main live, and only a Main already away returns when the window is shown', () => {
+    for (const [covered, expected] of [[false, [[], []]], [true, [['window'], [['resume', true]]]]]) {
+        const h = pageHarness({ unread: 2, page: 'chat', project: covered ? 'p1' : null });
+        const hows = [], suspended = [], restored = [];
+        let stateReads = 0;
+        const enter = h.context.enterMain;
+        h.context.enterMain = (how) => { hows.push(how); enter(how); };
+        const { suspend, restore } = h.context.rooms;
+        h.context.rooms.suspend = (room, ...rest) => { suspended.push(rest); suspend(room); };
+        h.context.rooms.restore = (room) => { if (room) { restored.push(room); restore(room); } };
+        h.context.roomCoversMain = () => covered;
+        if (covered) h.context.mainChat.ws.paused = true;
+        vm.runInContext(liftBlock("document.addEventListener('visibilitychange'"), Object.assign(h.context, {
+            document: Object.assign(h.context.document, { addEventListener: (type, listener) => { h.context.shown = listener; } }),
+            refreshProjectsNav: () => { stateReads += 1; },
+        }));
+        h.context.document.hidden = true;
+        h.context.shown();
+        h.context.syncNavigationState();  // a projects-list repaint while still hidden
+        assert.equal(h.context.mainChat.ws.paused, covered, 'hidden, Main stays as it was');
+        assert.equal(suspended.filter(args => args.length).length, 0, 'no window suspension exists any more');
+        assert.equal(stateReads, 0, 'hidden, the page reads no state');
+        if (covered) h.context.navState.activeProjectId = null;  // the Project went away while the window was hidden
+        h.context.document.hidden = false;
+        h.context.shown();
+        assert.deepEqual([hows, h.claims], expected, covered ? 'away, it comes back as a window return' : 'live, nothing to bring back');
+        assert.equal(h.context.mainChat.ws.paused, false);
+        assert.equal(stateReads, 1, 'shown again, the page reads its state once');
+        assert.equal(h.context.forgottenSelections, 1, 'shown again, the live selection is the rooms\' own');
+        assert.equal(h.context.forgetOptions?.keepCovered, true, 'a room a layer still covers keeps its copy');
+    }
 });
 
 // A notification is an explicit destination (DESIGN "History edges"): Main opens on what came, a Project at its latest.

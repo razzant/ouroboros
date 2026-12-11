@@ -17,6 +17,7 @@ from ouroboros import (
     peer_channel,
     peer_channel_queue,
     peer_letters,
+    peer_link_store,
     peer_links,
     peer_replies,
     places,
@@ -190,7 +191,7 @@ def test_r3_two_process_worker_never_flushes_and_emits_peer_link_wake(tmp_path, 
         ch.fwd_a_to_b.set_mode("absent")
         with acting_as(ch.root_a):
             basis = peer_letters.speech_basis(ch.root_a, ch.place_a, kind="owner")
-            acc = peer_links.read_registry(ch.root_a)["links"][ch.link_id]["peer_install_id"]
+            acc = peer_link_store.read_registry(ch.root_a)["links"][ch.link_id]["peer_install_id"]
         lid = peer_replies.message_letter_id(ch.link_id, "task-worker-wake", "", "Worker wake letter")
         ev_file = tmp_path / "emitted_events.json"
         worker_env = {**os.environ, "OUROBOROS_IN_WORKER": "1", "PYTHONPATH": str(pathlib.Path.cwd())}
@@ -279,7 +280,7 @@ def test_r3_b_429_retry_after_3600_wakes_and_persist_failure(tmp_path, monkeypat
             with acting_as(ch.root_a):
                 rec1 = peer_channel_queue.queued_message(ch.root_a, ch.link_id, lid1)
                 status1, wait1 = peer_channel_queue._flush_one_queued(ch.root_a, ch.link_id, rec1)
-                updated1 = peer_links.sending_record(ch.root_a, ch.link_id, lid1)
+                updated1 = peer_link_store.sending_record(ch.root_a, ch.link_id, lid1)
             assert status1["code"] == "retry_not_before" and 0 < wait1 <= 3600.0, (status1, wait1)
             assert float(updated1["not_before"]) - t0 >= 3590.0, updated1
             assert len(posts1) == 1
@@ -303,7 +304,7 @@ def test_r3_b_429_retry_after_3600_wakes_and_persist_failure(tmp_path, monkeypat
             allow_deliver_2["on"] = True
             # sent/ carries the receiver's original wait even across local memory loss.
             with acting_as(ch.root_a):
-                fallback = peer_links.sending_record(ch.root_a, ch.link_id, lid2)
+                fallback = peer_link_store.sending_record(ch.root_a, ch.link_id, lid2)
                 assert float(fallback["not_before"]) > time.time()
                 monkeypatch.setattr(peer_channel_queue, "time", SimpleNamespace(
                     time=lambda: fallback["not_before"] + 1, monotonic=time.monotonic, sleep=time.sleep))
@@ -347,7 +348,7 @@ def test_r3_c_delivered_unacked_tool_letter_plus_queue_error_automatic_reply_sin
             return res
 
         def _fail_queue(*_a, **_k):
-            raise peer_links.PeerLinkError("peer_links_unreadable", "disk full on queued/", 503)
+            raise peer_link_store.PeerLinkError("peer_links_unreadable", "disk full on queued/", 503)
 
         monkeypatch.setattr(PeerGateway, "send_message", _deliver_then_drop)
         orig_record_q = peer_channel_queue.record_queued_message
@@ -356,9 +357,9 @@ def test_r3_c_delivered_unacked_tool_letter_plus_queue_error_automatic_reply_sin
             tool_res = json.loads(_message_ouroboros(ctx, place_id=ch.place_a, text=words).text)
             tool_lid = tool_res["letter_id"]
             assert peer_channel_queue.queued_message(ch.root_a, ch.link_id, tool_lid) is None
-            assert peer_links.sending_record(ch.root_a, ch.link_id, tool_lid) is not None
+            assert peer_link_store.sending_record(ch.root_a, ch.link_id, tool_lid) is not None
             assert _incoming_message_ids(ch.root_b, ch.link_id) == []
-            assert peer_links.sending_record(ch.root_a, ch.link_id, tool_lid)["pre_transmission"] is True
+            assert peer_link_store.sending_record(ch.root_a, ch.link_id, tool_lid)["pre_transmission"] is True
 
         # Resubmit the durable intent; the receiver saves it but the acknowledgement is dropped.
         monkeypatch.setattr(peer_channel_queue, "record_queued_message", orig_record_q)
@@ -366,7 +367,7 @@ def test_r3_c_delivered_unacked_tool_letter_plus_queue_error_automatic_reply_sin
             retry = json.loads(_message_ouroboros(ctx, place_id=ch.place_a, text=words, retry_of=tool_lid).text)
             assert retry["status"] == "queued" and retry["letter_id"] == tool_lid
             assert _incoming_message_ids(ch.root_b, ch.link_id) == [tool_lid]
-            peer_links.record_owed(ch.root_a, ch.link_id, prod, place_id=ch.place_a)
+            peer_link_store.record_owed(ch.root_a, ch.link_id, prod, place_id=ch.place_a)
             _approve(SimpleNamespace(root_b=ch.root_a, place_b=ch.place_a, link_id=ch.link_id),
                      prod, words, {"presence": pres_meta})
             write_task_result(ch.root_a, prod, STATUS_COMPLETED, result=words,
@@ -376,8 +377,8 @@ def test_r3_c_delivered_unacked_tool_letter_plus_queue_error_automatic_reply_sin
         _poll_until(_flush_threads_idle, timeout=10.0)
         assert _incoming_message_ids(ch.root_b, ch.link_id) == [tool_lid]
         with acting_as(ch.root_a):
-            assert peer_links.owed_refs(ch.root_a, ch.link_id) == []
-            assert peer_links.sending_record(ch.root_a, ch.link_id, tool_lid) is None
+            assert peer_link_store.owed_refs(ch.root_a, ch.link_id) == []
+            assert peer_link_store.sending_record(ch.root_a, ch.link_id, tool_lid) is None
 
 
 # ── Parent (d) + C3: Pre-wire failure + queue write failure then restart ─────
@@ -396,13 +397,14 @@ def test_r3_d_pre_wire_failure_plus_queue_error_restart_never_uncertain(tmp_path
         ch.fwd_a_to_b.set_mode("absent")
         monkeypatch.setattr(
             peer_channel_queue, "record_queued_message",
-            lambda *a, **k: (_ for _ in ()).throw(peer_links.PeerLinkError("peer_links_unreadable", "disk full", 503)),
+            lambda *a, **k: (_ for _ in ()).throw(
+                peer_link_store.PeerLinkError("peer_links_unreadable", "disk full", 503)),
         )
         with acting_as(ch.root_a):
             res = json.loads(_message_ouroboros(ctx, place_id=ch.place_a, text="C3 unsent words").text)
             lid = res["letter_id"]
-            acc = peer_links.read_registry(ch.root_a)["links"][ch.link_id]["peer_install_id"]
-            s_rec = peer_links.sending_record(ch.root_a, ch.link_id, lid)
+            acc = peer_link_store.read_registry(ch.root_a)["links"][ch.link_id]["peer_install_id"]
+            s_rec = peer_link_store.sending_record(ch.root_a, ch.link_id, lid)
             assert s_rec is not None and int(s_rec["passes"]) == 0 and s_rec.get("pre_transmission") is True
             # retry_of lookup still finds the retained envelope:
             found, err = peer_replies.resolve_message_retry(ch.root_a, ch.link_id, acc, lid)
@@ -411,7 +413,7 @@ def test_r3_d_pre_wire_failure_plus_queue_error_restart_never_uncertain(tmp_path
             earlier, states, _rec, _e = peer_replies.earlier_state(ch.root_a, ch.link_id, acc, lid)
             assert earlier == "none", (earlier, states)
             # Startup reconciliation MUST NOT publish an 'uncertain' receipt:
-            peer_replies._reconcile_sending(ch.root_a, peer_links.sending_records(ch.root_a))
+            peer_replies._reconcile_sending(ch.root_a, peer_link_store.sending_records(ch.root_a))
             after_states = recorded_states(ch.root_a, peer_links.CONNECTOR, acc, lid, peer_replies.MESSAGE_PART)
             assert "uncertain" not in after_states, after_states
             # Even if the link is paused afterward, retrying never says "may have arrived":
@@ -476,7 +478,7 @@ def test_r3_a1_reconcile_matching_queued_is_o1(tmp_path, monkeypatch):
     with live_channel_pair(tmp_path, monkeypatch, b_lets_a_start=False, a_lets_b_start=False) as ch:
         with acting_as(ch.root_a):
             basis = peer_letters.speech_basis(ch.root_a, ch.place_a, kind="owner")
-            acc = peer_links.read_registry(ch.root_a)["links"][ch.link_id]["peer_install_id"]
+            acc = peer_link_store.read_registry(ch.root_a)["links"][ch.link_id]["peer_install_id"]
             for i in range(20):
                 lid = peer_replies.message_letter_id(ch.link_id, f"other-{i}", "", f"unrelated {i}")
                 peer_channel_queue.record_queued_message(
@@ -560,7 +562,7 @@ def test_r3_k3_outgoing_mutating_receipt_wakes_with_receiver_off(tmp_path, monke
         with acting_as(ch.root_a):
             q_old = json.loads(_message_ouroboros(ctx, place_id=ch.place_a, text="K3 queued letter").text)
             old_lid = q_old["letter_id"]
-            peer_links.record_owed(ch.root_a, ch.link_id, prod, place_id=ch.place_a)
+            peer_link_store.record_owed(ch.root_a, ch.link_id, prod, place_id=ch.place_a)
             _approve(SimpleNamespace(root_b=ch.root_a, place_b=ch.place_a, link_id=ch.link_id),
                      prod, owed_words, {"presence": pres_meta})
             write_task_result(ch.root_a, prod, STATUS_COMPLETED, result=owed_words,
@@ -585,7 +587,7 @@ def test_r3_k3_outgoing_mutating_receipt_wakes_with_receiver_off(tmp_path, monke
             fresh = json.loads(_message_ouroboros(ctx, place_id=ch.place_a, text="K3 fresh POST").text)
             assert fresh["status"] == "received", fresh
         _poll_until(lambda: old_lid in _incoming_message_ids(ch.root_b, ch.link_id)
-                    and peer_links.owed_refs(ch.root_a, ch.link_id) == [],
+                    and peer_link_store.owed_refs(ch.root_a, ch.link_id) == [],
                     timeout=10.0, label="K3 outgoing receipt flushed queued and owed")
         _poll_until(_flush_threads_idle, timeout=10.0)
 
@@ -656,7 +658,7 @@ def test_r3_new_defect1_settle_queued_message_compare_and_delete(tmp_path, monke
     with live_channel_pair(tmp_path, monkeypatch, b_lets_a_start=False, a_lets_b_start=False) as ch:
         with acting_as(ch.root_a):
             basis = peer_letters.speech_basis(ch.root_a, ch.place_a, kind="owner")
-            acc = peer_links.read_registry(ch.root_a)["links"][ch.link_id]["peer_install_id"]
+            acc = peer_link_store.read_registry(ch.root_a)["links"][ch.link_id]["peer_install_id"]
             lid = "msg-cas-test-0001"
             peer_channel_queue.record_queued_message(
                 ch.root_a, ch.link_id, lid, place_id=ch.place_a, account_id=acc,
@@ -690,7 +692,7 @@ def test_r3_new_defect2_owed_automatic_reply_unaffected_by_later_tree_stop(tmp_p
         ch.fwd_a_to_b.set_mode("absent")
         with acting_as(ch.root_a):
             write_task_result(ch.root_a, root_t, STATUS_RUNNING, chat_id=1)
-            peer_links.record_owed(ch.root_a, ch.link_id, prod_t, place_id=ch.place_a)
+            peer_link_store.record_owed(ch.root_a, ch.link_id, prod_t, place_id=ch.place_a)
             _approve(SimpleNamespace(root_b=ch.root_a, place_b=ch.place_a, link_id=ch.link_id),
                      prod_t, owed_text, {"presence": pres_meta})
             write_task_result(ch.root_a, prod_t, STATUS_COMPLETED, result=owed_text,
@@ -711,7 +713,7 @@ def test_r3_new_defect2_owed_automatic_reply_unaffected_by_later_tree_stop(tmp_p
                     timeout=10.0, label="settled owed automatic reply delivered despite later tree Stop")
         _poll_until(_flush_threads_idle, timeout=10.0)
         with acting_as(ch.root_a):
-            assert peer_links.owed_refs(ch.root_a, ch.link_id) == []
+            assert peer_link_store.owed_refs(ch.root_a, ch.link_id) == []
 
 
 # ── I3 Guard Tests: persist-under-claim, under-claim deadline re-check, hold on persist fail ──
@@ -730,7 +732,7 @@ def test_r3_i3_429_persists_before_a_coalesced_wake_can_observe_the_letter(tmp_p
         lid = q["letter_id"]
         stale = peer_channel_queue.queued_message(ch.root_a, ch.link_id, lid)
         written, release = threading.Event(), threading.Event()
-        raw = peer_links.set_sending_deadline
+        raw = peer_link_store.set_sending_deadline
         posts = []
 
         def hold_write(*a, **kw):
@@ -744,7 +746,7 @@ def test_r3_i3_429_persists_before_a_coalesced_wake_can_observe_the_letter(tmp_p
             err.retry_after = 60.0
             raise err
 
-        monkeypatch.setattr(peer_links, "set_sending_deadline", hold_write)
+        monkeypatch.setattr(peer_link_store, "set_sending_deadline", hold_write)
         monkeypatch.setattr(PeerGateway, "send_message", limited)
         ch.fwd_a_to_b.set_mode("forward")
         try:
@@ -753,7 +755,7 @@ def test_r3_i3_429_persists_before_a_coalesced_wake_can_observe_the_letter(tmp_p
             peer_channel_queue.trigger_link_flush(ch.root_a, ch.link_id)
             assert posts == [lid]
             release.set()
-            _poll_until(lambda: (peer_links.sending_record(ch.root_a, ch.link_id, lid) or {}).get("not_before"))
+            _poll_until(lambda: (peer_link_store.sending_record(ch.root_a, ch.link_id, lid) or {}).get("not_before"))
             # Even with a stale object, the pass reads the updated row before deciding.
             with acting_as(ch.root_a):
                 status, wait = peer_channel_queue._flush_one_queued(ch.root_a, ch.link_id, stale)
@@ -797,7 +799,7 @@ def test_r3_i3_persist_failure_holds_letter_and_notices_room_until_saved(tmp_pat
                     raise err
             return orig_send(self, text, letter_id=letter_id, reply_to=reply_to, timeout_sec=timeout_sec)
 
-        atomic_write = peer_links.atomic_write_json
+        atomic_write = peer_link_store.atomic_write_json
 
         def _fail_sent_deadline(path, record, **kw):
             if record.get("letter_id") == lid and record.get("not_before") and fail_persist["on"]:
@@ -805,7 +807,7 @@ def test_r3_i3_persist_failure_holds_letter_and_notices_room_until_saved(tmp_pat
             return atomic_write(path, record, **kw)
 
         monkeypatch.setattr(PeerGateway, "send_message", _hook)
-        monkeypatch.setattr(peer_links, "atomic_write_json", _fail_sent_deadline)
+        monkeypatch.setattr(peer_link_store, "atomic_write_json", _fail_sent_deadline)
         ch.fwd_a_to_b.set_mode("forward")
         try:
             peer_channel_queue.trigger_link_flush(ch.root_a, ch.link_id, external=True)

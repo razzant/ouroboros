@@ -21,12 +21,11 @@ ignores it). A lock loser never truncates the lock file. The listener starts rig
 taken; a request that arrives before pywebview has shown the window is kept until then and cancels a
 quiet start.
 
-``DesktopApi`` is inherited by ``launcher.MainApi``: the independent Panic stop,
-attention cue, shell facts, and system notifications of ``desktop_notifications``,
-whose click opens the window and hands the page its token; it also carries the painted palette to
-the window's native caption (``launcher_appearance``). On macOS the window's title bar and appearance
-follow each document it shows (``launcher_window_chrome``). The owner's Interface size is the window's own page zoom
-(``launcher_page_zoom``).
+``DesktopApi`` is inherited by ``launcher.MainApi``: the independent Panic stop, attention cue, shell facts, a Windows
+hosting change's approval (``win_hosting_consent``), system notifications of ``desktop_notifications`` (a click
+opens the window and hands the page its token) and the painted palette for the window's native caption
+(``launcher_appearance``). On macOS the window's title bar and appearance follow each document it shows
+(``launcher_window_chrome``). The owner's Interface size is the window's own page zoom (``launcher_page_zoom``).
 """
 from __future__ import annotations
 
@@ -50,6 +49,7 @@ from ouroboros.launcher_page_zoom import PageZoom
 from ouroboros.launcher_server_reaper import yield_to_panic_exit
 from ouroboros.launcher_window_chrome import WindowChrome
 from ouroboros.platform_layer import request_native_attention, signal_pid
+from ouroboros.win_hosting_consent import DesktopHostingApproval
 
 log = logging.getLogger("launcher.background")
 _MACOS = sys.platform == "darwin"
@@ -926,8 +926,8 @@ def request_panic_consciousness_start(port: int, confirm_fn, send_stdin) -> dict
     return {"submitted": True, "confirmed": False}
 
 
-class DesktopApi:
-    """The page's alerts, shell facts and emergency stop. A page feature-detects each method per call: a launcher
+class DesktopApi(DesktopHostingApproval):
+    """Alerts, shell facts, emergency stop, hosting approval. A page feature-detects each method per call: a launcher
     built before one of them simply lacks it (the page then falls back and says so, DESIGN §9)."""
 
     _background = None  # set by the inheriting MainApi; a leading underscore keeps it off the bridge

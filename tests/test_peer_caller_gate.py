@@ -29,6 +29,7 @@ def test_a_link_key_from_this_computer_is_the_peer_on_its_letters_only(tmp_path,
     with receiver_client(pair, monkeypatch, routes=_spy_routes(seen)) as client:
         assert client.post("/api/letters", json={}, headers=pair.headers()).status_code == 200
         assert seen == [("/api/letters", {"kind": "peer", "link_id": pair.link_id, "place_id": pair.place_b,
+                                          "admission": (1, "url", ""),  # the link's shape, for the door check
                                           "peer_label": "Laptop", "peer_install_id": seen[0][1]["peer_install_id"],
                                           "own_install_id": seen[0][1]["own_install_id"], "code_confirmed": True})]
         for method, path in (("GET", NEUTRAL[0]), ("POST", NEUTRAL[0]), ("POST", NEUTRAL[1])):
@@ -117,14 +118,15 @@ def test_a_request_carrying_neither_header_is_not_the_classifiers(tmp_path, monk
     while a link key on the same route is answered (refused) from that registry."""
     import asyncio
 
-    from ouroboros import peer_links
+    from ouroboros import peer_link_store, peer_links
     from ouroboros.install_identity import acting_as
     from ouroboros.server_auth import NetworkAuthGate
 
     pair = introduce(tmp_path, monkeypatch)
     reads, sent, reached = [], [], []
-    real = peer_links.read_registry
-    monkeypatch.setattr(peer_links, "read_registry", lambda root: reads.append(root) or real(root))
+    real = peer_link_store.read_registry
+    for module in (peer_link_store, peer_links):  # every reader: the store's own and the key check's
+        monkeypatch.setattr(module, "read_registry", lambda root: reads.append(root) or real(root))
 
     async def behind(scope, receive, send):
         reached.append(scope.get("ouroboros_caller"))

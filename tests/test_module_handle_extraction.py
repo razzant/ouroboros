@@ -180,7 +180,7 @@ LEAVES: dict[str, tuple[str, str, frozenset[str]]] = {
         "note_override_landing", "record_bound_commit_success", "run_cmd",
     })),
     "ouroboros/tools/git_plumbing.py": ("ouroboros/tools/git.py", "_git", frozenset({
-        "_BINARY_EXTENSIONS", "_authorized_managed_update_resolver", "_unstage_candidate",
+        "_BINARY_EXTENSIONS", "_authorized_managed_update_resolver", "_record_commit_attempt", "_unstage_candidate",
         "acquire_exclusive_file_lock", "format_protected_paths",
         "get_runtime_mode", "run_cmd", "system_repo_dir_for", "unlink_lockfile",
         "write_text",

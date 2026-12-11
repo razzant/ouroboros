@@ -10,7 +10,7 @@ import pytest
 from starlette.applications import Starlette
 from starlette.testclient import TestClient
 
-from ouroboros import peer_channel, peer_links, peer_ssh, peer_ssh_manager, places
+from ouroboros import peer_channel, peer_link_store, peer_links, peer_ssh, peer_ssh_manager, places
 from ouroboros.gateway.peer_letters_api import peer_owner_routes
 from ouroboros.gateway.schema import contract_document
 from ouroboros.install_identity import acting_as
@@ -29,7 +29,7 @@ def _connect(stand):
 
 def _pending(stand, link_id):
     for name in ("mac_root", "srv_root"):
-        row = peer_links.read_registry(stand[name])["links"][link_id]
+        row = peer_link_store.read_registry(stand[name])["links"][link_id]
         assert not row.get("code_confirmed_at") and not row.get("revoked_at"), name
 
 
@@ -57,11 +57,11 @@ def test_synthetic_connect_receipt_owns_the_same_pair(synthetic_pairing, monkeyp
     def submit(_url, token, body, **_kw):
         sends.append(body["link_id"])
         if receipt == "refused":
-            raise peer_links.PeerLinkError("introduce_refused", "typed refusal before the remote write", 502)
+            raise peer_link_store.PeerLinkError("introduce_refused", "typed refusal before the remote write", 502)
         with acting_as(there):
             response = peer_links.introduce(there, token, body, expected_remote=True)
         if receipt == "lost":
-            raise peer_links.PeerLinkError("introduce_unreachable", "acknowledgement lost", 502)
+            raise peer_link_store.PeerLinkError("introduce_unreachable", "acknowledgement lost", 502)
         return response
 
     monkeypatch.setattr(peer_links, "_post_introduce", submit)
@@ -75,19 +75,19 @@ def test_synthetic_connect_receipt_owns_the_same_pair(synthetic_pairing, monkeyp
         if receipt == "success":
             assert accept()["link_id"] == link_id
         else:
-            with pytest.raises(peer_links.PeerLinkError) as exc:
+            with pytest.raises(peer_link_store.PeerLinkError) as exc:
                 accept()
             assert exc.value.code == ("introduce_refused" if receipt == "refused" else "introduce_unreachable")
         link = peer_links.read_ssh_connect_attempt(here, attempt)["link"]
         assert link["link_id"] == link_id and link["remote_may_start"] is True
         assert bool(link["revoked_at"]) is (receipt == "refused")
-        assert peer_links.token_path(here, link_id).exists() is (receipt != "refused")
-        with pytest.raises(peer_links.PeerLinkError, match="Read this Connect attempt"):
+        assert peer_link_store.token_path(here, link_id).exists() is (receipt != "refused")
+        with pytest.raises(peer_link_store.PeerLinkError, match="Read this Connect attempt"):
             peer_links.reserve_ssh_connect_attempt(here, attempt, "box-dev")
         if receipt == "lost":
             assert link["ssh_pending_step"] == "introduce"
             assert places.place_records(here).peer(link["place_id"])["may_start"] is False
-            with pytest.raises(peer_links.PeerLinkError, match="First check"):
+            with pytest.raises(peer_link_store.PeerLinkError, match="First check"):
                 peer_links.confirm(here, link_id)
     with acting_as(there):
         remote = peer_links.introduction_view(there, link_id)
@@ -129,7 +129,7 @@ def test_synthetic_lost_confirm_ack_never_resends_or_revokes_remote(synthetic_pa
     with acting_as(here):
         peer_links.accept_invite(here, invite["invite"], ssh_alias="box-dev", may_start=False,
                                _start_channel=lambda: "d" * 12, _ssh_auto=True)
-        with pytest.raises(peer_links.PeerLinkError) as lost:
+        with pytest.raises(peer_link_store.PeerLinkError) as lost:
             manager.confirm_with_remote(link_id, confirm_remote=True)
         assert lost.value.code == "remote_confirm_unconfirmed"
         assert peer_links.introduction_view(here, link_id)["ssh_pending_step"] == "confirm"
@@ -140,7 +140,7 @@ def test_synthetic_lost_confirm_ack_never_resends_or_revokes_remote(synthetic_pa
             assert manager.remote_code(link_id)["code_check"] == "confirmed"
             assert peer_ssh_manager.revoke_with_remote(here, link_id, revoke_remote=False)["revoked_at"]
         else:
-            with pytest.raises(peer_links.PeerLinkError) as rejected:
+            with pytest.raises(peer_link_store.PeerLinkError) as rejected:
                 manager.confirm_with_remote(link_id, confirm_remote=True)
             assert rejected.value.code == "pairing_terms_unconfirmed"
             assert peer_links.introduction_view(here, link_id)["code_check"] == "pending"
@@ -176,7 +176,7 @@ def test_same_target_connect_keeps_only_the_committed_pending_link(two_node_stan
     paired = _connect(stand)["link"]
     before = stand["ssh_log"].read_bytes()
     link_id = paired["link_id"]
-    before_registry = [peer_links.read_registry(stand[name]) for name in ("mac_root", "srv_root")]
+    before_registry = [peer_link_store.read_registry(stand[name]) for name in ("mac_root", "srv_root")]
     reply = stand["mac_client"].post("/api/peer-links/connect-ssh", json={
         "ssh_alias": " box-dev ", "may_start": True, "label": "retry label",
     })
@@ -184,7 +184,7 @@ def test_same_target_connect_keeps_only_the_committed_pending_link(two_node_stan
     assert reply.json()["refusal_code"] == "link_already_pending"
     assert reply.json()["link_id"] == link_id
     for name, previous in zip(("mac_root", "srv_root"), before_registry, strict=True):
-        registry = peer_links.read_registry(stand[name])
+        registry = peer_link_store.read_registry(stand[name])
         assert set(registry["links"]) == {link_id}
         assert registry == previous
     assert len(places.place_records(stand["mac_root"]).places) == 1
@@ -222,7 +222,7 @@ def test_same_target_inflight_connect_does_not_issue_a_second_invite(two_node_st
         release.set()
         worker.join(timeout=8)
     assert not worker.is_alive() and len(first) == 1
-    assert set(peer_links.read_registry(stand["mac_root"])["links"]) == {first[0]["link"]["link_id"]}
+    assert set(peer_link_store.read_registry(stand["mac_root"])["links"]) == {first[0]["link"]["link_id"]}
 
 
 @_POSIX
@@ -267,7 +267,7 @@ def test_missing_remote_confirmation_stays_distinct(two_node_stand, monkeypatch)
     def legacy_check(target, *args):
         if Path(target).resolve() == stand["srv_root"].resolve():
             old_peer_answered.set()
-            raise peer_links.PeerLinkError("unexpected_fields", "channel announce takes exactly {session}", 400)
+            raise peer_link_store.PeerLinkError("unexpected_fields", "channel announce takes exactly {session}", 400)
         return real_check(target, *args)
 
     monkeypatch.setattr(peer_channel, "set_channel_session", legacy_announce)
@@ -324,11 +324,11 @@ def test_channel_check_observes_session_without_announcing_or_waking(two_node_st
     stand = two_node_stand
     link_id = _connect(stand)["link"]["link_id"]
     root, receiver = stand["mac_root"], stand["srv_root"]
-    sender = peer_links.read_registry(root)["links"][link_id]
-    before = peer_links.read_registry(receiver)
+    sender = peer_link_store.read_registry(root)["links"][link_id]
+    before = peer_link_store.read_registry(receiver)
     session = before["links"][link_id]["channel_session"]
     headers = {
-        peer_links.LINK_HEADER: f"{link_id}.{peer_links._read_secret(root, link_id)}",
+        peer_links.LINK_HEADER: f"{link_id}.{peer_link_store._read_secret(root, link_id)}",
         peer_links.INSTALL_HEADER: sender["own_install_id"],
         peer_links.PROTOCOL_HEADER: str(peer_links.PROTOCOL),
     }
@@ -344,7 +344,7 @@ def test_channel_check_observes_session_without_announcing_or_waking(two_node_st
         stale = door.post(path, json={"check": other}, headers=headers)
         assert stale.status_code == 409 and stale.json()["refusal_code"] == "channel_session_stale"
         assert door.post(path, json={"check": session}).status_code == 401
-    assert peer_links.read_registry(receiver) == before
+    assert peer_link_store.read_registry(receiver) == before
     assert deliveries == []
 
 
@@ -359,19 +359,19 @@ def test_busy_channel_check_does_not_restart_or_announce(two_node_stand, monkeyp
     holder = peer_ssh_manager.get_manager(root, create=False)._holders[link_id].holder
     assert test_peer_ssh_manager._wait_until(lambda: holder.status().remote_code_check == "confirmed")
     pid, session = holder.status().master_pid, holder.status().session
-    before = [peer_links.read_registry(target) for target in (root, receiver)]
+    before = [peer_link_store.read_registry(target) for target in (root, receiver)]
     checks = []
 
     def busy(_root, lid, sess):
         checks.append((lid, sess))
-        raise peer_links.PeerLinkError("store_unavailable", "test receiver is busy", 503)
+        raise peer_link_store.PeerLinkError("store_unavailable", "test receiver is busy", 503)
 
     monkeypatch.setattr(peer_channel, "check_channel_session", busy)
     assert test_peer_ssh_manager._wait_until(lambda: len(checks) >= 2, timeout=4)
     assert set(checks) == {(link_id, session)}
     current = holder.status()
     assert (current.state, current.master_pid, current.session) == ("up", pid, session)
-    assert [peer_links.read_registry(target) for target in (root, receiver)] == before
+    assert [peer_link_store.read_registry(target) for target in (root, receiver)] == before
 
 
 @_POSIX
@@ -430,9 +430,9 @@ def test_connect_ssh_records_auto_and_reads_matching_pending_code(two_node_stand
     stand = two_node_stand
     paired = _connect(stand)
     link_id = paired["link"]["link_id"]
-    row = peer_links.read_registry(stand["mac_root"])["links"][link_id]
+    row = peer_link_store.read_registry(stand["mac_root"])["links"][link_id]
     assert row.get("ssh_auto") is True
-    assert "ssh_auto" not in peer_links.read_registry(stand["srv_root"])["links"][link_id]
+    assert "ssh_auto" not in peer_link_store.read_registry(stand["srv_root"])["links"][link_id]
     _pending(stand, link_id)
     assert paired["code_check"] == "pending"
     pairing = stand["mac_client"].get(f"/api/peer-links/{link_id}")
@@ -450,7 +450,7 @@ def test_connect_ssh_records_auto_and_reads_matching_pending_code(two_node_stand
     confirmed = stand["mac_client"].post(f"/api/peer-links/{link_id}/confirm", json={"confirm_remote": True})
     assert confirmed.status_code == 200, confirmed.text
     assert confirmed.json()["code_check"] == "confirmed"
-    assert peer_links.read_registry(stand["srv_root"])["links"][link_id]["code_confirmed_at"]
+    assert peer_link_store.read_registry(stand["srv_root"])["links"][link_id]["code_confirmed_at"]
 
 
 @_POSIX
@@ -460,11 +460,11 @@ def test_two_sided_confirm_refuses_without_a_matching_remote_code(two_node_stand
     paired = _connect(stand)
     link_id, local_code = paired["link"]["link_id"], paired["link"]["code"]
     if failure == "missing":
-        peer_links.update_registry(stand["srv_root"], lambda doc: doc["links"].pop(link_id))
+        peer_link_store.update_registry(stand["srv_root"], lambda doc: doc["links"].pop(link_id))
         change, status, code = None, 409, "remote_link_missing"
     else:
         change = f"{(int(local_code) + 1) % 1000000:06d}" if failure == "mismatch" else ""
-        peer_links.update_registry(stand["srv_root"], lambda doc: doc["links"][link_id].update(code=change))
+        peer_link_store.update_registry(stand["srv_root"], lambda doc: doc["links"][link_id].update(code=change))
         status, code = (409, "remote_code_mismatch") if failure == "mismatch" else (502, "remote_code_unreadable")
     path = f"/api/peer-links/{link_id}"
     reply = stand["mac_client"].post(f"{path}/confirm", json={"confirm_remote": True})
@@ -473,7 +473,7 @@ def test_two_sided_confirm_refuses_without_a_matching_remote_code(two_node_stand
     if failure != "missing":
         _pending(stand, link_id)
     else:
-        assert not peer_links.read_registry(stand["mac_root"])["links"][link_id].get("code_confirmed_at")
+        assert not peer_link_store.read_registry(stand["mac_root"])["links"][link_id].get("code_confirmed_at")
     read = stand["mac_client"].post(f"{path}/remote-code", json={})
     if failure == "mismatch":
         assert read.status_code == 200 and read.json()["remote_code"] == change
@@ -493,7 +493,7 @@ def test_two_sided_actions_require_the_local_link_pending(two_node_stand):
     for suffix, body in (("confirm", {"confirm_remote": True}), ("remote-code", {})):
         reply = mac.post(f"{path}/{suffix}", json=body)
         assert reply.status_code == 409 and reply.json()["refusal_code"] == "link_not_pending", reply.text
-    assert not peer_links.read_registry(stand["srv_root"])["links"][link_id].get("code_confirmed_at")
+    assert not peer_link_store.read_registry(stand["srv_root"])["links"][link_id].get("code_confirmed_at")
 
 
 @_POSIX
@@ -520,14 +520,14 @@ def test_revoke_removes_the_local_key_even_if_remote_cleanup_cannot_run(two_node
     else:
         stand["set_state"](remote_cmd_mode="fail", remote_cmd_rc=255,
                            remote_cmd_stderr="ssh: connect to host box-dev: Operation timed out")
-    assert peer_links._read_secret(stand["mac_root"], link_id)
+    assert peer_link_store._read_secret(stand["mac_root"], link_id)
     path = f"/api/peer-links/{link_id}"
     reply = stand["mac_client"].post(f"{path}/revoke", json={"revoke_remote": True})
     assert reply.status_code == 200, reply.text
     result = reply.json()
     assert result["state"] == "removed" and result["revoked_at"]
     assert result["remote_revoked"] is False and result["remote_refusal_code"] == refusal
-    assert not peer_links._read_secret(stand["mac_root"], link_id)
+    assert not peer_link_store._read_secret(stand["mac_root"], link_id)
     assert not stand["srv_client"].get(path).json()["link"]["revoked_at"]
     if failure == "no_manager":
         assert stand["ssh_log"].read_bytes() == log_before
@@ -545,10 +545,10 @@ def test_expect_pending_revoke_refuses_a_link_confirmed_from_another_tab(two_nod
     log_before = stand["ssh_log"].read_bytes()
     reply = mac.post(f"{path}/revoke", json={"expect_pending": True, "revoke_remote": True})
     assert reply.status_code == 409 and reply.json()["refusal_code"] == "link_not_pending", reply.text
-    assert not peer_links.read_registry(stand["mac_root"])["links"][link_id].get("revoked_at")
-    assert peer_links.read_registry(stand["mac_root"])["links"][link_id]["code_confirmed_at"]
-    assert not peer_links.read_registry(stand["srv_root"])["links"][link_id].get("revoked_at")
-    assert peer_links._read_secret(stand["mac_root"], link_id)
+    assert not peer_link_store.read_registry(stand["mac_root"])["links"][link_id].get("revoked_at")
+    assert peer_link_store.read_registry(stand["mac_root"])["links"][link_id]["code_confirmed_at"]
+    assert not peer_link_store.read_registry(stand["srv_root"])["links"][link_id].get("revoked_at")
+    assert peer_link_store._read_secret(stand["mac_root"], link_id)
     assert stand["ssh_log"].read_bytes() == log_before, "the refused sheet revokes nothing on the other machine"
 
 
@@ -558,12 +558,12 @@ def test_expect_pending_revoke_still_removes_a_waiting_link_and_ordinary_revoke_
     mac = stand["mac_client"]
     waiting = _connect(stand)["link"]["link_id"]
     assert mac.post(f"/api/peer-links/{waiting}/revoke", json={"expect_pending": True}).status_code == 200
-    assert peer_links.read_registry(stand["mac_root"])["links"][waiting]["revoked_at"]
+    assert peer_link_store.read_registry(stand["mac_root"])["links"][waiting]["revoked_at"]
     # An ordinary removal of a settled link keeps its meaning.
     settled = _connect(stand)["link"]["link_id"]
     assert mac.post(f"/api/peer-links/{settled}/confirm", json={}).json()["code_check"] == "confirmed"
     assert mac.post(f"/api/peer-links/{settled}/revoke", json={}).status_code == 200
-    assert peer_links.read_registry(stand["mac_root"])["links"][settled]["revoked_at"]
+    assert peer_link_store.read_registry(stand["mac_root"])["links"][settled]["revoked_at"]
 
 
 @pytest.mark.parametrize(("field", "step"), [("ssh_confirm_sent", "confirm"), ("ssh_intro_unconfirmed", "introduce")])
@@ -581,13 +581,13 @@ def test_expect_pending_revoke_checks_two_sided_scope_at_the_registry_update(syn
         peer_links.accept_invite(here, invite["invite"], ssh_alias="box-dev", may_start=False,
                                  _start_channel=lambda: "d" * 12, _ssh_auto=True)
     assert peer_links.introduction_view(here, link_id)["ssh_pending_step"] == ""
-    other_before = peer_links.read_registry(there)
+    other_before = peer_link_store.read_registry(there)
     remote_calls = []
     manager = peer_ssh_manager._PeerSshManager(here)
     monkeypatch.setattr(manager, "_revoke_remote", lambda lid, alias: remote_calls.append((lid, alias)))
     monkeypatch.setattr(peer_ssh_manager, "_manager_for_pairing", lambda _root: manager)
 
-    update = peer_links.update_registry
+    update = peer_link_store.update_registry
 
     def advance_before_mark(root, mark):
         # The opener lookup has happened; the competing step wins the registry lock before the revoke does.
@@ -604,8 +604,8 @@ def test_expect_pending_revoke_checks_two_sided_scope_at_the_registry_update(syn
         assert refused.status_code == 409 and refused.json()["refusal_code"] == "revoke_scope_changed", refused.text
         local = peer_links.introduction_view(here, link_id)
         assert local["ssh_pending_step"] == step and not local["revoked_at"]
-        assert peer_links.token_path(here, link_id).is_file()
-        assert not remote_calls and peer_links.read_registry(there) == other_before
+        assert peer_link_store.token_path(here, link_id).is_file()
+        assert not remote_calls and peer_link_store.read_registry(there) == other_before
 
         # A fresh sheet can still remove only here. Ordinary Circles removal has no new precondition.
         body = {"expect_pending": True} if step == "confirm" else {"revoke_remote": True}
@@ -633,11 +633,12 @@ def test_expect_pending_retry_finishes_only_a_removal_committed_here(synthetic_p
     with acting_as(here):
         peer_links.accept_invite(here, invite["invite"], ssh_alias="box-dev", may_start=False,
                                  _start_channel=lambda: "d" * 12, _ssh_auto=True)
-    place_id = peer_links.read_registry(here)["links"][link_id]["place_id"]
-    peer_links.record_message(here, link_id, "letter-1", task_id="t-1", chat_id=1, content_sha256="0" * 64)
-    key, receipt = peer_links.token_path(here, link_id), peer_links._message_receipt_path(here, link_id, "letter-1")
+    place_id = peer_link_store.read_registry(here)["links"][link_id]["place_id"]
+    peer_link_store.record_message(here, link_id, "letter-1", task_id="t-1", chat_id=1, content_sha256="0" * 64)
+    key = peer_link_store.token_path(here, link_id)
+    receipt = peer_link_store._message_receipt_path(here, link_id, "letter-1")
     assert key.is_file() and receipt.is_file()
-    other_before = peer_links.read_registry(there)
+    other_before = peer_link_store.read_registry(there)
     remote_calls, notified = [], []
     manager = peer_ssh_manager._PeerSshManager(here)
     monkeypatch.setattr(manager, "_revoke_remote", lambda lid, alias: remote_calls.append((lid, alias)))
@@ -665,7 +666,7 @@ def test_expect_pending_retry_finishes_only_a_removal_committed_here(synthetic_p
                 fields["code_confirmed_at"] = at
             if state == "removed_ssh_step":
                 fields["ssh_confirm_sent"] = True
-            peer_links.update_registry(here, lambda doc: doc["links"][link_id].update(fields))
+            peer_link_store.update_registry(here, lambda doc: doc["links"][link_id].update(fields))
             revoked_at = fields.get("revoked_at")
             assert key.is_file() and receipt.is_file()
         if revoked_at:
@@ -675,9 +676,9 @@ def test_expect_pending_retry_finishes_only_a_removal_committed_here(synthetic_p
         assert before.state == (places.STATE_ACTIVE if revoked_at else places.STATE_PAUSED)
         reply = client.post(path, json=body)
     assert reply.status_code == 409 and reply.json()["refusal_code"] == "link_not_pending", reply.text
-    assert not remote_calls and peer_links.read_registry(there) == other_before
+    assert not remote_calls and peer_link_store.read_registry(there) == other_before
     assert places.place_records(here).places[place_id] == before
-    row = peer_links.read_registry(here)["links"][link_id]
+    row = peer_link_store.read_registry(here)["links"][link_id]
     if revoked_at:
         assert not key.exists() and not receipt.exists() and row["revoked_at"] == revoked_at
         assert sockets == notified == [link_id]
@@ -722,14 +723,14 @@ def test_manual_ssh_alias_does_not_authorize_remote_owner_actions(two_node_stand
     })
     assert accepted.status_code == 200, accepted.text
     link_id = accepted.json()["link_id"]
-    row = peer_links.read_registry(stand["mac_root"])["links"][link_id]
+    row = peer_link_store.read_registry(stand["mac_root"])["links"][link_id]
     assert row["ssh_alias"] == "box-dev" and "ssh_auto" not in row
     path = f"/api/peer-links/{link_id}"
     reply = mac.post(f"{path}/{suffix}", json=body)
     assert reply.status_code == 409 and reply.json()["refusal_code"] == "not_ssh_auto", reply.text
     _pending(stand, link_id)
     assert mac.post(f"{path}/confirm", json={}).status_code == 200
-    assert not peer_links.read_registry(stand["srv_root"])["links"][link_id].get("code_confirmed_at")
+    assert not peer_link_store.read_registry(stand["srv_root"])["links"][link_id].get("code_confirmed_at")
 
 
 @_POSIX
@@ -784,7 +785,7 @@ def test_remote_cli_result_keeps_distinct_owner_refusals(case, code):
         result = PeerSshCommandResult(1, '{"refusal_code":"peer_door_not_running","status":503}', "")
     else:
         result = PeerSshCommandResult(0, '{"would_be_success":true}', stderr, overflow=True)
-    with pytest.raises(peer_links.PeerLinkError) as refused:
+    with pytest.raises(peer_link_store.PeerLinkError) as refused:
         peer_ssh_manager._parse_remote_cli_result(result, alias="box-dev")
     assert (refused.value.code, refused.value.status) == (code, 502)
     assert "box-dev" in str(refused.value)
@@ -841,7 +842,7 @@ def test_r5a4_connect_first_read_carries_remote_withdrawal_additively(two_node_s
     def withdrawn_once(self, link_id, alias):
         calls["n"] += 1
         if calls["n"] == 1:
-            raise peer_links.PeerLinkError("remote_link_revoked", "withdrawn on the remote", 409)
+            raise peer_link_store.PeerLinkError("remote_link_revoked", "withdrawn on the remote", 409)
         return real(self, link_id, alias)
 
     monkeypatch.setattr(peer_ssh_manager._PeerSshManager, "_read_remote_code", withdrawn_once)
@@ -862,7 +863,7 @@ def test_r5k1_remote_withdrawal_marks_unknown_and_admits_a_new_connect(two_node_
     assert reply.status_code == 409 and reply.json()["refusal_code"] == "remote_link_revoked", reply.text
     # The dead pairing stops matching the pending automatic opener for this SSH name...
     assert peer_channel.pending_automatic_opener(stand["mac_root"], "box-dev") == ""
-    assert peer_links.read_registry(stand["mac_root"])["links"][link_id].get("remote_unknown_at")
+    assert peer_link_store.read_registry(stand["mac_root"])["links"][link_id].get("remote_unknown_at")
     # ...so a new connect-ssh is admitted instead of 409 link_already_pending.
     fresh = _connect(stand)
     assert fresh["link"]["link_id"] != link_id
@@ -873,11 +874,11 @@ def test_r5a1_confirm_after_place_disconnect_is_typed_place_gone(two_node_stand)
     stand = two_node_stand
     paired = _connect(stand)
     link_id = paired["link"]["link_id"]
-    place_id = peer_links.read_registry(stand["mac_root"])["links"][link_id]["place_id"]
+    place_id = peer_link_store.read_registry(stand["mac_root"])["links"][link_id]["place_id"]
     places.edit_place(stand["mac_root"], place_id, "disconnect", author=places.AUTHOR_OWNER)
     reply = stand["mac_client"].post(f"/api/peer-links/{link_id}/confirm", json={"confirm_remote": True})
     assert reply.status_code == 409 and reply.json()["refusal_code"] == "place_gone", reply.text
-    local = peer_links.read_registry(stand["mac_root"])["links"][link_id]
+    local = peer_link_store.read_registry(stand["mac_root"])["links"][link_id]
     assert not local.get("code_confirmed_at") and not local.get("revoked_at")
 
 
@@ -895,7 +896,8 @@ def test_r5c8_unreadable_check_marks_last_check_failed_until_success(two_node_st
     session = types.SimpleNamespace(link_id=link_id, session="000000000001")
 
     def unavailable(*args, **kwargs):
-        raise peer_links.PeerLinkError("channel_check_unavailable", "the channel check did not answer in time", 503)
+        raise peer_link_store.PeerLinkError(
+            "channel_check_unavailable", "the channel check did not answer in time", 503)
 
     monkeypatch.setattr(peer_channel, "check_channel", unavailable)
     assert mgr._observe_channel(holder, session) is None
@@ -936,13 +938,13 @@ def test_r5c10_kick_completion_publishes_place_change_on_unchanged_observation(t
 def test_the_sheet_reads_a_remote_confirmation_recorded_before_its_send(tmp_path, monkeypatch):
     """The step the code-check sheet reads after a lost answer: the one send is recorded before it leaves and once,
     so a reported empty step is this host's word that none is in flight (peer_intro.js settleConfirm)."""
-    from ouroboros.peer_links import PeerLinkError
+    from ouroboros.peer_link_store import PeerLinkError
     from tests._peer_letters_shared import introduce
 
     pair = introduce(tmp_path, monkeypatch, confirm=False)
     root, link_id = pair.root_a, pair.link_id
     step = lambda: peer_links.introduction_view(root, link_id)["ssh_pending_step"]  # noqa: E731
-    row = peer_links.read_registry(root)["links"][link_id]
+    row = peer_link_store.read_registry(root)["links"][link_id]
     assert step() == ""
     peer_links.reserve_remote_confirmation(root, link_id, row)
     assert step() == "confirm"

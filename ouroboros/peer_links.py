@@ -8,6 +8,7 @@ pastes, the accepting side's in the ``introduce`` call that one-time invitation 
 invitation here, or an acceptance under way), and leaves with that row at its deadline unless a link took it;
 one attempt holds an invitation or an acceptance at a time and takes back only what it made. The answers a link
 delivered here are receipts beside its key (``replies/``), read by address only and removed with the link.
+``peer_link_store`` reads and writes all these files.
 
 The other installation is a place (``connector = provider = "ouroboros"``, ``account_id`` its install id,
 ``conversation_id`` the link id). Its two typed facts, ``mine`` and ``may_start``, are my human's choices at
@@ -26,594 +27,58 @@ import hashlib
 import hmac
 import ipaddress
 import json
-import os
 import pathlib
-import re
 import secrets
 import urllib.parse
 import uuid
 from dataclasses import dataclass
 from typing import Any, Mapping
 
-from ouroboros.utils import atomic_write_json, update_json_locked, utc_now_iso, write_owner_only_bytes
+from ouroboros.peer_link_store import (PeerLinkError, _drop_attempt_files, _drop_link_files, _live, _read_secret,
+                                       _sha256, _valid_link_id, _write_secret, read_registry, update_registry)
+from ouroboros.peer_tls import CERT_SHA256 as _KEY_SHA256  # one SHA-256 hex shape
+from ouroboros.utils import utc_now_iso
 
 PROTOCOL = 1
 CONNECTOR = "ouroboros"
 INVITE_PREFIX = "ouroboros-invite:1:"
 INVITE_V2_PREFIX = "ouroboros-invite:2:"
+INVITE_V3_PREFIX = "ouroboros-invite:3:"  # the TLS door: door_port on the host's 127.0.0.1 and its door_cert_sha256
+INVITE_MAX_BYTES = 4096  # a longer text is refused before it is decoded
+_INVITE_COMMON = {"link_id", "install_id", "label", "key_sha256", "token", "may_start", "expires_at"}
+_INVITE_KEYS = {INVITE_PREFIX: _INVITE_COMMON | {"url"}, INVITE_V2_PREFIX: _INVITE_COMMON | {"door_dir"},
+                INVITE_V3_PREFIX: _INVITE_COMMON | {"door_port", "door_cert_sha256"}}
+_INVITE_TEXT = ("link_id", "install_id", "key_sha256", "token", "expires_at")  # non-empty strings; label a string
 INVITE_TTL_SEC = 15 * 60
 LINK_HEADER, INSTALL_HEADER, PROTOCOL_HEADER = "X-Ouroboros-Link", "X-Ouroboros-Install", "X-Ouroboros-Protocol"
 INVITE_HEADER = "X-Ouroboros-Invite"
 INTRODUCE_TIMEOUT_SEC = 20.0
 _EMPTY_SHA = hashlib.sha256(b"").hexdigest()
-_SECTIONS = ("links", "invites", "accepting")  # accepting: this side's acceptances under way, by link id
-_RECEIPT_NAME = re.compile(r"[0-9a-f]{64}\.json")
-
-
-class PeerLinkError(ValueError):
-    """A typed refusal: ``code`` is the wire refusal code, ``status`` its HTTP status."""
-
-    def __init__(self, code: str, message: str = "", status: int = 400, *, raw_detail: str = "", link_id: str = "") -> None:
-        super().__init__(message or code)
-        self.code, self.status, self.raw_detail = code, status, str(raw_detail or "")
-        self.link_id = link_id
-
-
-def _sha256(text: str) -> str:
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()
-
-
-def registry_path(root: Any) -> pathlib.Path:
-    return pathlib.Path(root) / "state" / "peer_links.json"
-
-
-def token_path(root: Any, link_id: str) -> pathlib.Path:
-    return pathlib.Path(root) / "state" / "peer_links" / _valid_link_id(link_id) / "token.json"
-
-
-def _valid_link_id(link_id: Any) -> str:
-    text = str(link_id or "")
-    if not (8 <= len(text) <= 64) or not all(ch.isalnum() or ch in "-_" for ch in text):
-        raise PeerLinkError("link_unknown", "link id is malformed", 401)
-    return text
-
-
-def _document(value: Any) -> dict:
-    if value is None or value == {}:  # an absent store (update_json_locked reads it as {})
-        return {"schema": 1, "revision": 0, **{key: {} for key in _SECTIONS}}
-    if (not isinstance(value, dict) or value.get("schema") != 1
-            or not all(isinstance(value.get(key, {}), dict) for key in _SECTIONS)):
-        raise PeerLinkError("peer_links_unreadable", "state/peer_links.json needs repair", 503)
-    return {"revision": 0, **{key: {} for key in _SECTIONS}, **value}
-
-
-def read_registry(root: Any) -> dict:
-    path = registry_path(root)
-    if not path.exists():
-        return _document(None)
-    try:
-        return _document(json.loads(path.read_text(encoding="utf-8")))
-    except (OSError, ValueError) as exc:
-        raise PeerLinkError("peer_links_unreadable", f"state/peer_links.json needs repair: {exc}", 503) from exc
-
-
-def _now() -> str:
-    return _dt.datetime.now(_dt.timezone.utc).isoformat()
 
 
 def _deadline(seconds: float) -> str:
     return (_dt.datetime.now(_dt.timezone.utc) + _dt.timedelta(seconds=seconds)).isoformat()
 
 
-def _live(row: Any) -> bool:
-    """A dated row (an invitation, an acceptance under way) authorises only before its deadline."""
-    return isinstance(row, dict) and str(row.get("expires_at") or "") > _now()
-
-
-def _retire_expired(root: Any, document: dict) -> None:
-    """Invitations and acceptances under way end at their deadline and authorise nothing after it. Their attempt's
-    files leave with them (``_drop_attempt_files``) unless a link took the key; a row whose files could not be
-    confirmed gone stays, expired and authorising nothing, until a later write of this registry confirms it."""
-    for section in ("invites", "accepting"):
-        kept = {}
-        for key, row in document[section].items():
-            if not isinstance(row, dict):
-                continue
-            link_id, attempt = str(row.get("link_id") or ""), str(row.get("attempt") or "")
-            key_sha256 = str(row.get("key_sha256") or row.get("own_key_sha256") or "")
-            if _live(row) or (link_id and link_id not in document["links"]
-                              and not _drop_attempt_files(root, link_id, attempt, key_sha256)):
-                kept[key] = row
-        document[section] = kept
-
-
-def update_registry(root: Any, mutate: Any) -> Any:
-    """One locked read-modify-write; ``mutate(document)`` edits in place and returns its result. Expired rows
-    leave first (``_retire_expired``). A store that cannot be read or written is ``peer_links_unreadable`` (503)."""
-    outcome: list = []
-
-    def apply(current: Any) -> dict:
-        document = _document(current)
-        _retire_expired(root, document)
-        outcome.append(mutate(document))
-        document["revision"] = int(document.get("revision") or 0) + 1
-        return document
-
-    try:
-        update_json_locked(registry_path(root), apply, strict_existing_dict=True)
-    except PeerLinkError:
-        raise
-    except (OSError, ValueError) as exc:  # a malformed store, a held lock (TimeoutError) or a failed write
-        raise PeerLinkError("peer_links_unreadable", f"state/peer_links.json could not be updated: {exc}",
-                            503) from exc
-    return outcome[0] if outcome else None
-
-
 def _new_secret() -> str:
     return base64.urlsafe_b64encode(secrets.token_bytes(32)).rstrip(b"=").decode("ascii")
 
 
-def _write_secret(root: Any, link_id: str, secret: str, attempt: str = "") -> None:
-    """The attempt's key, landing through ``.token.json.tmp.<attempt>``: its dated row finds exactly that file after
-    a stop between the two (``_drop_attempt_files``). Without an attempt the temporary's name is unique per call."""
-    write_owner_only_bytes(token_path(root, link_id), json.dumps({"token": secret}).encode("utf-8"), landing=attempt)
-
-
-def _drop_attempt_files(root: Any, link_id: str, attempt: str, key_sha256: str) -> bool:
-    """Remove what one attempt wrote for ``link_id``'s key and nothing else: its landing temporary by its exact
-    name, and the key file only while it holds this attempt's key (``key_sha256``); another attempt's files and a
-    link's key stay. True when nothing of this attempt is left here; False while a file of it could not be
-    removed (or a key it may have written cannot be read), so its row keeps custody."""
-    try:
-        key = token_path(root, link_id)
-    except PeerLinkError:  # a malformed id names no file of ours
-        return True
-    try:
-        if attempt:
-            key.with_name(f".token.json.tmp.{attempt}").unlink(missing_ok=True)
-        try:
-            held = json.loads(key.read_text(encoding="utf-8"))
-        except FileNotFoundError:
-            held = None
-        except ValueError:
-            held = None  # not a whole key of anyone's: never this attempt's completed write
-        if isinstance(held, dict) and key_sha256 and _sha256(str(held.get("token") or "")) == key_sha256:
-            key.unlink()
-    except OSError:
-        return False
-    with contextlib.suppress(OSError):
-        key.parent.rmdir()  # only when nothing else is there
-    return True
-
-
-def _read_secret(root: Any, link_id: str) -> str:
-    try:
-        return str(json.loads(token_path(root, link_id).read_text(encoding="utf-8")).get("token") or "")
-    except (OSError, ValueError, AttributeError):
-        return ""
-
-
-def _key_named(name: str) -> bool:
-    name = name.lower()
-    return name == "token.json" or name.startswith(".token.json.tmp.")
-
-
-def may_be_secret_file(entry: Any) -> bool:
-    """Whether a folder's own entry can be a link's key at all, read from the entry alone: it is named like the key
-    or its landing temporary, or it is a link, which may point at one. A listing resolves only such a candidate
-    (``is_secret_file``; one the resolver fails on, as a looping link before Python 3.13, stays unclassified and
-    unlisted); every other entry is no key under the name its folder gives it."""
-    entry = pathlib.Path(entry)
-    return _key_named(entry.name) or entry.is_symlink()
-
-
-def is_secret_file(path: Any, data_root: Any) -> bool:
-    """Whether ``path`` is a link's sending key, or the temporary its owner-only write leaves beside it while
-    landing (``utils.write_owner_only_bytes``): what Files never lists, reads, serves or writes. The folder is
-    compared without case and by identity, as a case-insensitive disk opens ``PEER_LINKS/x/TOKEN.JSON``."""
-    target = pathlib.Path(path).resolve(strict=False)
-    if not _key_named(target.name):
-        return False
-    folder, parent = pathlib.Path(data_root).resolve(strict=False) / "state" / "peer_links", target.parent.parent
-    if str(parent).lower() == str(folder).lower():
-        return True
-    try:
-        return parent.exists() and folder.exists() and os.path.samefile(parent, folder)
-    except OSError:
-        return False
-
-
-def _receipt_path(root: Any, link_id: str, letter_id: str) -> pathlib.Path:
-    """Where this link's answer letter ``letter_id`` is recorded: named by its id's digest, so two ids differing
-    only in case stay two receipts on a case-insensitive disk."""
-    return token_path(root, link_id).parent / "replies" / f"{_sha256(letter_id)}.json"
-
-
-def reply_receipt(root: Any, link_id: str, letter_id: str) -> dict | None:
-    """The answer this link sent under ``letter_id`` (``target_task_id``, ``question_id``, ``content_sha256``,
-    ``msg_id``, ``delivered``, ``at``; ``record_reply``), None when it sent none; one that cannot be read is
-    ``peer_links_unreadable`` (503), never none."""
-    path = _receipt_path(root, link_id, letter_id)
-    try:
-        value = json.loads(path.read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        return None
-    except (OSError, ValueError) as exc:
-        raise PeerLinkError("peer_links_unreadable", f"the answer receipt {path.name} needs repair: {exc}",
-                            503) from exc
-    if not isinstance(value, dict) or value.get("letter_id") != letter_id:
-        raise PeerLinkError("peer_links_unreadable", f"the answer receipt {path.name} needs repair", 503)
-    return value
-
-
-def record_reply(root: Any, link_id: str, letter_id: str, *, target_task_id: str, question_id: str,
-                 content_sha256: str, msg_id: str, delivered: bool = False) -> None:
-    """Record ``letter_id`` on this link as one answer (``gateway.peer_letters_api``): reserved (``delivered``
-    false) before anything of it lands, so from here that id is this answer's alone, for a new letter as for another
-    answer; then ``delivered`` once its words are proven in the asking root's mailbox as the place event ``msg_id``.
-    A reservation proves no delivery. ``at`` is when this record was written. A receipt that cannot be written is
-    ``peer_links_unreadable`` (503): the sender sends the same bytes again."""
-    path = _receipt_path(root, link_id, letter_id)
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        atomic_write_json(path, {"letter_id": letter_id, "target_task_id": target_task_id,
-                                 "question_id": question_id, "content_sha256": content_sha256, "msg_id": msg_id,
-                                 "delivered": bool(delivered), "at": utc_now_iso()}, fsync=True)
-    except OSError as exc:
-        raise PeerLinkError("peer_links_unreadable", f"the answer receipt could not be recorded now: "
-                            f"{type(exc).__name__}", 503) from exc
-
-
-def _message_receipt_path(root: Any, link_id: str, letter_id: str) -> pathlib.Path:
-    """Where this link's standalone peer message ``letter_id`` is recorded, beside ``replies``."""
-    return token_path(root, link_id).parent / "messages" / f"{_sha256(letter_id)}.json"
-
-
-def message_receipt(root: Any, link_id: str, letter_id: str) -> dict | None:
-    """The standalone message this link received under ``letter_id``, None when none; unreadable is 503."""
-    path = _message_receipt_path(root, link_id, letter_id)
-    try:
-        value = json.loads(path.read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        return None
-    except (OSError, ValueError) as exc:
-        raise PeerLinkError("peer_links_unreadable", f"the message receipt {path.name} needs repair: {exc}",
-                            503) from exc
-    if not isinstance(value, dict) or value.get("letter_id") != letter_id:
-        raise PeerLinkError("peer_links_unreadable", f"the message receipt {path.name} needs repair", 503)
-    return value
-
-
-def record_message(root: Any, link_id: str, letter_id: str, *, task_id: str, chat_id: int,
-                   content_sha256: str) -> None:
-    """Record ``letter_id`` on this link as a received standalone message (one id, one outcome across letters)."""
-    path = _message_receipt_path(root, link_id, letter_id)
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        atomic_write_json(path, {"letter_id": letter_id, "task_id": task_id, "chat_id": int(chat_id),
-                                 "content_sha256": content_sha256, "at": utc_now_iso()}, fsync=True)
-    except OSError as exc:
-        raise PeerLinkError("peer_links_unreadable", f"the message receipt could not be recorded now: "
-                            f"{type(exc).__name__}", 503) from exc
-
-
-def _owed_path(root: Any, link_id: str, work_ref: str) -> pathlib.Path:
-    return token_path(root, link_id).parent / "owed" / f"{_sha256(work_ref)}.json"
-
-
-def record_owed(root: Any, link_id: str, work_ref: str, *, place_id: str,
-                approved: Mapping[str, str] | None = None) -> None:
-    """This link is owed what ``work_ref`` answers: a turn a message of the link started, or work such a turn handed
-    off. Written before that work can end and settled once its outputs are (``settle_owed``), so a restart resumes
-    only these addressed records (``peer_replies.resume_owed``), as an outside connector keeps its work
-    refs. ``approved``: the sha256 of words the work's selection let go there, each with the rules they were read
-    under (``peer_letters.note_reply_approved``), kept beside what the record already holds; a newer reading of the
-    same words replaces its older one. The read and the replacement are one step under the registry's writer lock, so
-    a concurrent writer (an address without ``approved``) never drops an approval it did not read. A record that cannot
-    be written is ``peer_links_unreadable``."""
-    from ouroboros.utils import json_update_lock
-
-    path = _owed_path(root, link_id, work_ref)
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with json_update_lock(registry_path(root)):
-            old = owed_record(root, link_id, work_ref) or {}
-            kept = old.get("approved") if isinstance(old.get("approved"), dict) else {}
-            atomic_write_json(path, {"work_ref": work_ref, "place_id": place_id, "at": old.get("at") or utc_now_iso(),
-                                     "approved": {**kept, **dict(approved or {})}}, fsync=True)
-    except OSError as exc:  # a held lock (TimeoutError) included
-        raise PeerLinkError("peer_links_unreadable", f"the owed reply could not be recorded now: "
-                            f"{type(exc).__name__}", 503) from exc
-
-
-def owed_record(root: Any, link_id: str, work_ref: str) -> dict | None:
-    """``work_ref``'s owed record on ``link_id`` as written, else None; one that cannot be read is
-    ``peer_links_unreadable`` (503): unknown, never an absent approval."""
-    path = _owed_path(root, link_id, work_ref)
-    try:
-        row = json.loads(path.read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        return None
-    except (OSError, ValueError) as exc:
-        raise PeerLinkError("peer_links_unreadable", f"the owed record {path.name} cannot be read now: "
-                            f"{type(exc).__name__}", 503) from exc
-    if not isinstance(row, dict) or row.get("work_ref") != work_ref:
-        raise PeerLinkError("peer_links_unreadable", f"the owed record {path.name} needs repair", 503)
-    return row
-
-
-def owed_version(root: Any, link_id: str, work_ref: str) -> tuple | None:
-    """The exact written state of ``work_ref``'s owed record (its file's identity and bytes' sha256), None when there
-    is none; one that cannot be read is ``peer_links_unreadable`` (503): unknown, never absent. Every write replaces
-    the file (``record_owed``), so any rewrite since a reading is a change of this value."""
-    path = _owed_path(root, link_id, work_ref)
-    try:
-        before, data = path.stat(), path.read_bytes()
-    except FileNotFoundError:
-        return None
-    except OSError as exc:
-        raise PeerLinkError("peer_links_unreadable", f"the owed record {path.name} cannot be read now: "
-                            f"{type(exc).__name__}", 503) from exc
-    return before.st_ino, before.st_mtime_ns, before.st_size, hashlib.sha256(data).hexdigest()
-
-
-def settle_owed(root: Any, link_id: str, work_ref: str, *, seen: tuple | None, unowed: Any = None) -> bool:
-    """``work_ref``'s owed record leaves only in the exact state its remover read before deciding (``seen``, an
-    ``owed_version``) and while ``unowed()`` still reads true, both under the registry's writer lock ``record_owed``
-    writes under: a record a newer attempt or approval rewrote since, even one that ended meanwhile, stays. Whether
-    it left."""
-    from ouroboros.utils import json_update_lock
-
-    with json_update_lock(registry_path(root)):
-        if owed_version(root, link_id, work_ref) != seen or (unowed is not None and not unowed()):
-            return False
-        _owed_path(root, link_id, work_ref).unlink(missing_ok=True)
-        return True
-
-
-def owed_refs(root: Any, link_id: str = "") -> list[tuple[str, str]]:
-    """``(link_id, work_ref)`` of every reply still owed on a link this registry names (only ``link_id``'s folder when
-    named), oldest first (an unreadable registry raises: unknown, never none); a record that cannot be read is left
-    for a later start."""
-    owed = []
-    links = read_registry(root)["links"]
-    for link_id in ([link_id] if link_id in links else []) if link_id else links:
-        folder = token_path(root, link_id).parent / "owed"
-        for entry in (folder.iterdir() if folder.is_dir() else ()):
-            try:
-                row = json.loads(entry.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                continue
-            if _RECEIPT_NAME.fullmatch(entry.name) and isinstance(row, dict) and row.get("work_ref"):
-                owed.append((str(row.get("at") or ""), link_id, str(row["work_ref"])))
-    return [(link_id, work_ref) for _at, link_id, work_ref in sorted(owed)]
-
-
-def _sending_path(root: Any, link_id: str, letter_id: str) -> pathlib.Path:
-    return token_path(root, link_id).parent / "sent" / f"{_sha256(letter_id)}.json"
-
-
-def sending_record(root: Any, link_id: str, letter_id: str) -> dict | None:
-    """My message ``letter_id`` on ``link_id`` while it is unsettled (``record_sending``), else None; a record that
-    cannot be read is ``peer_links_unreadable`` (503): unknown, never "nothing of it left"."""
-    path = _sending_path(root, link_id, letter_id)
-    try:
-        value = json.loads(path.read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        return None
-    except (OSError, ValueError) as exc:
-        raise PeerLinkError("peer_links_unreadable", f"the sending record {path.name} needs repair: {exc}",
-                            503) from exc
-    if not isinstance(value, dict) or value.get("letter_id") != letter_id:
-        raise PeerLinkError("peer_links_unreadable", f"the sending record {path.name} needs repair", 503)
-    return value
-
-
-def retain_unsent_envelope(root: Any, link_id: str, letter_id: str, **envelope: Any) -> bool:
-    """Retain the address for explicit retry if the queue write failed before any send."""
-    from ouroboros.utils import json_update_lock
-
-    path = _sending_path(root, link_id, letter_id)
-    try:
-        with json_update_lock(registry_path(root)):
-            row = read_registry(root)["links"].get(link_id)
-            if not isinstance(row, dict) or row.get("revoked_at"):
-                return False
-            if sending_record(root, link_id, letter_id) is None:
-                path.parent.mkdir(parents=True, exist_ok=True)
-                atomic_write_json(path, {"letter_id": letter_id, **envelope, "pre_transmission": True,
-                                         "passes": 0, "first_at": utc_now_iso()}, fsync=True)
-    except (OSError, PeerLinkError):
-        return False
-    return True
-
-
-def _write_sending_deadline_locked(root: Any, lid: str, letter_id: str, at: float, step: int) -> bool:
-    """Keep the latest deadline on one unsettled wire record while holding the registry lock."""
-    row = sending_record(root, lid, letter_id)
-    if row is None:
-        return False
-    atomic_write_json(_sending_path(root, lid, letter_id), {**row,
-        "not_before": max(float(row.get("not_before") or 0.0), at),
-        "retry_step": max(int(row.get("retry_step") or 0), step)}, fsync=True)
-    return True
-
-
-def set_sending_deadline(root: Any, lid: str, letter_id: str, at: float, step: int) -> bool:
-    """Persist a retry deadline on one unsettled wire record."""
-    from ouroboros.utils import json_update_lock
-
-    try:
-        with json_update_lock(registry_path(root)):
-            link = read_registry(root)["links"].get(lid) or {}
-            return bool(link and not link.get("revoked_at")
-                        and _write_sending_deadline_locked(root, lid, letter_id, at, step))
-    except (OSError, PeerLinkError):
-        return False
-
-
-def record_sending(root: Any, link_id: str, letter_id: str, *, account_id: str, text: str, reply_to: str,
-                   origin: Mapping[str, str], place_id: str = "") -> int:
-    """Before a call's first physical send of my message ``letter_id`` (``peer_replies.send_peer_message``):
-    from here an attempt of it may arrive, so no later refusal reads as its end. Kept until its delivered or failed
-    receipt lands (``settle_sending``), with the words and address a start needs to say an interrupted attempt in its
-    room (``resume_owed``) and ``passes``, the calls that sent it; returns that count. A record that cannot be
-    written is ``peer_links_unreadable``."""
-    from ouroboros.utils import json_update_lock
-
-    path = _sending_path(root, link_id, letter_id)
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with json_update_lock(registry_path(root)):
-            old = sending_record(root, link_id, letter_id) or {}
-            if old:
-                if old.get("account_id") and str(old["account_id"]) != str(account_id):
-                    raise PeerLinkError("sending_identity_mismatch",
-                                        "existing sending record belongs to another recipient", 409)
-                if "text" in old and str(old.get("text") or "") != str(text):
-                    raise PeerLinkError("sending_identity_mismatch",
-                                        "existing sending record carries different text", 409)
-            passes = int(old.get("passes") or 0) + 1
-            kept_account = str(old["account_id"]) if old.get("account_id") else str(account_id)
-            kept_text = str(old["text"]) if ("text" in old and old["text"] is not None) else str(text)
-            kept_reply_to = str(old["reply_to"]) if ("reply_to" in old and old["reply_to"] is not None) else str(reply_to)
-            kept_origin = (dict(old["origin"]) if isinstance(old.get("origin"), Mapping) and old.get("origin")
-                           else dict(origin))
-            preserved = {k: old[k] for k in ("confirmed_state", "confirmed_at", "confirmed_code",
-                                             "confirmed_message", "not_before", "retry_step") if old.get(k)}
-            atomic_write_json(path, {"letter_id": letter_id, "account_id": kept_account,
-                                     "place_id": str(old.get("place_id") or place_id or ""),
-                                     "text": kept_text, "reply_to": kept_reply_to, "origin": kept_origin,
-                                     "first_at": old.get("first_at") or utc_now_iso(), "at": utc_now_iso(),
-                                     "passes": passes, **preserved}, fsync=True)
-    except OSError as exc:  # a held lock (TimeoutError) included
-        raise PeerLinkError("peer_links_unreadable", f"the sending record could not be written now: "
-                            f"{type(exc).__name__}", 503) from exc
-    return passes
-
-
-def confirm_sending(root: Any, link_id: str, letter_id: str, *, state: str, account_id: str = "", place_id: str = "",
-                    text: str = "", reply_to: str = "", origin: Mapping[str, str] | None = None,
-                    code: str = "", message: str = "") -> dict:
-    """Record a confirmed delivery or definite first-send refusal on ``sent/`` when its canonical receipt could not
-    be written yet, so later retries, pauses, revocations or restarts finish recording that confirmed fact instead of
-    downgrading it to ``uncertain`` or re-sending. Never downgrades ``delivered`` to ``failed``."""
-    from ouroboros.utils import json_update_lock
-
-    if state not in {"delivered", "failed"}:
-        raise ValueError("confirm_sending state must be delivered or failed")
-    path = _sending_path(root, link_id, letter_id)
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with json_update_lock(registry_path(root)):
-            try:
-                old = sending_record(root, link_id, letter_id) or {}
-            except PeerLinkError:
-                old = {}
-            kept_state = "delivered" if old.get("confirmed_state") == "delivered" else state
-            now = utc_now_iso()
-            confirmed_at = (old.get("confirmed_at")
-                            if kept_state == old.get("confirmed_state") and old.get("confirmed_at") else now)
-            kept_origin = (dict(old["origin"]) if isinstance(old.get("origin"), Mapping) and old.get("origin")
-                           else dict(origin) if isinstance(origin, Mapping) and origin else {})
-            kept_reply_to = (str(old["reply_to"]) if ("reply_to" in old and old["reply_to"] is not None)
-                             else str(reply_to or ""))
-            kept_text = str(old["text"]) if ("text" in old and old["text"] is not None) else str(text)
-            updated: dict[str, Any] = {
-                "letter_id": letter_id,
-                "account_id": str(old.get("account_id") or account_id or ""),
-                "place_id": str(old.get("place_id") or place_id or ""),
-                "text": kept_text,
-                "reply_to": kept_reply_to,
-                "origin": kept_origin,
-                "first_at": old.get("first_at") or now,
-                "at": now,
-                "passes": max(int(old.get("passes") or 0), 1),
-                "confirmed_state": kept_state,
-                "confirmed_at": confirmed_at,
-            }
-            if kept_state == "failed":
-                if kept_code := str(code or old.get("confirmed_code") or ""):
-                    updated["confirmed_code"] = kept_code
-                if kept_msg := str(message or old.get("confirmed_message") or ""):
-                    updated["confirmed_message"] = kept_msg
-            atomic_write_json(path, updated, fsync=True)
-    except OSError as exc:
-        raise PeerLinkError("peer_links_unreadable", f"the confirmed sending record could not be written now: "
-                            f"{type(exc).__name__}", 503) from exc
-    return updated
-
-
-def rollback_sending(root: Any, link_id: str, letter_id: str, *, expected_passes: int,
-                     keep_record: bool = False, pre_transmission: bool = False) -> bool:
-    """Undo a pass recorded by ``record_sending`` (or retain with ``pre_transmission`` when unsent)."""
-    from ouroboros.utils import json_update_lock
-
-    path = _sending_path(root, link_id, letter_id)
-    try:
-        with json_update_lock(registry_path(root)):
-            old = sending_record(root, link_id, letter_id)
-            if old is None or old.get("confirmed_state") or int(old.get("passes") or 0) != int(expected_passes):
-                return False
-            if int(expected_passes) <= 1 and not keep_record:
-                path.unlink(missing_ok=True)
-                return True
-            new_passes = max(0, int(expected_passes) - 1)
-            updated = {**old, "passes": new_passes, "at": utc_now_iso(),
-                       **({"pre_transmission": True} if pre_transmission and new_passes == 0 else {})}
-            atomic_write_json(path, updated, fsync=True)
-            return True
-    except OSError as exc:
-        raise PeerLinkError("peer_links_unreadable", f"the sending record could not be rolled back now: "
-                            f"{type(exc).__name__}", 503) from exc
-
-
-def settle_sending(root: Any, link_id: str, letter_id: str) -> None:
-    _sending_path(root, link_id, letter_id).unlink(missing_ok=True)
-
-
-def sending_records(root: Any) -> list[tuple[str, dict, bool]]:
-    """``(link_id, record, revoked)`` of every message of mine still unsettled on a link this registry names, revoked
-    ones included (an unreadable registry raises: unknown, never none); a record that cannot be read is left for a later
-    start."""
-    found = []
-    for link_id, row in read_registry(root)["links"].items():
-        folder = token_path(root, link_id).parent / "sent"
-        for entry in (folder.iterdir() if folder.is_dir() else ()):
-            try:
-                record = json.loads(entry.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                continue
-            if _RECEIPT_NAME.fullmatch(entry.name) and isinstance(record, dict) and record.get("letter_id"):
-                found.append((link_id, record, bool(isinstance(row, dict) and row.get("revoked_at"))))
-    return found
-
-
-def _drop_link_files(root: Any, link_id: str) -> None:
-    """A revoked link's files here: its key, the receipts of its answers and messages and the replies it was owed. My
-    messages to it still unsettled (``sent/``) stay: such a record may be the only sign that an attempt arrived, and it
-    leaves only once its room's receipt says so (``peer_replies._reconcile_sending``)."""
-    from ouroboros.peer_channel_queue import is_parked_queue_name
-
-    key = token_path(root, link_id)
-    for folder in ("replies", "messages", "owed", "queued"):
-        directory = key.parent / folder
-        with contextlib.suppress(FileNotFoundError, NotADirectoryError):
-            for entry in list(directory.iterdir()):
-                if _RECEIPT_NAME.fullmatch(entry.name) or (folder == "queued" and is_parked_queue_name(entry.name)):
-                    entry.unlink(missing_ok=True)
-        with contextlib.suppress(OSError):
-            directory.rmdir()
-    key.unlink(missing_ok=True)
-    with contextlib.suppress(OSError):
-        key.parent.rmdir()  # only when nothing else is there
-
-
-def link_code(link_id: str, install_a: str, install_b: str, key_a: str, key_b: str) -> str:
-    """The six-digit check both sides show after an introduction (A invited, B accepted); no secret enters it."""
-    digest = hashlib.sha256("\0".join(("ouroboros-link-code", link_id, install_a, install_b, key_a, key_b))
-                            .encode("utf-8")).hexdigest()
-    return str(int(digest, 16))[:6]
+def link_code(link_id: str, install_a: str, install_b: str, key_a: str, key_b: str, *, cert_a: str = "",
+              cert_b: str = "") -> str:
+    """The six-digit check both sides show after an introduction (A invited, B accepted); no secret enters it.
+    A v3 link binds both doors' ``door_cert_sha256`` too, A's first."""
+    parts = ("ouroboros-link-code", link_id, install_a, install_b, key_a, key_b)
+    if cert_a or cert_b:
+        parts = ("ouroboros-link-code-v3", *parts[1:], cert_a, cert_b)
+    return str(int(hashlib.sha256("\0".join(parts).encode("utf-8")).hexdigest(), 16))[:6]
+
+
+def remote_invite_version() -> int:
+    """The cross-machine invitation this installation writes: v3 (its TLS door) on Windows, v2 elsewhere."""
+    from ouroboros import platform_layer
+
+    return 3 if platform_layer.IS_WINDOWS else 2
 
 
 def _own_install_id(root: Any) -> str:
@@ -813,26 +278,37 @@ def _encode_invite(payload: Mapping[str, Any], *, prefix: str = INVITE_PREFIX) -
 
 
 def parse_invite(text: Any) -> dict:
-    if not isinstance(text, str):
+    """A live invitation's payload, each field of its kind (before any SSH, reservation or write), else a refusal."""
+    from ouroboros.peer_opener_tls import named_door
+
+    if not isinstance(text, str) or len(text) > INVITE_MAX_BYTES:
         raise PeerLinkError("invite_invalid", "this is not an Ouroboros invitation")
     stripped = text.strip()
-    if stripped.startswith(INVITE_PREFIX):
-        prefix, keys = INVITE_PREFIX, {"link_id", "install_id", "url", "label", "key_sha256", "token", "may_start", "expires_at"}
-    elif stripped.startswith(INVITE_V2_PREFIX):
-        prefix, keys = INVITE_V2_PREFIX, {"link_id", "install_id", "door_dir", "label", "key_sha256", "token", "may_start", "expires_at"}
-    else:
+    prefix = next((known for known in _INVITE_KEYS if stripped.startswith(known)), "")
+    if not prefix:
         raise PeerLinkError("invite_invalid", "this is not an Ouroboros invitation")
     body = stripped[len(prefix):]
     try:
         payload = json.loads(base64.urlsafe_b64decode(body + "=" * (-len(body) % 4)).decode("utf-8"))
     except (ValueError, UnicodeError) as exc:
         raise PeerLinkError("invite_invalid", "the invitation is damaged") from exc
-    if not isinstance(payload, dict) or set(payload) != keys:
+    if not isinstance(payload, dict) or set(payload) != _INVITE_KEYS[prefix]:
         raise PeerLinkError("invite_invalid", "the invitation has an unknown shape")
     _valid_link_id(payload["link_id"])
+    if (not all(isinstance(payload[key], str) and payload[key].strip() for key in _INVITE_TEXT)
+            or not isinstance(payload["label"], str) or type(payload["may_start"]) is not bool):
+        raise PeerLinkError("invite_invalid", "the invitation has an empty field or one of another type")
+    if not _KEY_SHA256.fullmatch(payload["key_sha256"]):
+        raise PeerLinkError("invite_invalid", "the invitation's key_sha256 is not 64 lowercase hex digits")
     if prefix == INVITE_V2_PREFIX and (not isinstance(payload.get("door_dir"), str) or not payload["door_dir"].strip()):
         raise PeerLinkError("invite_invalid", "the invitation has an invalid door_dir")
-    if str(payload["expires_at"]) <= _dt.datetime.now(_dt.timezone.utc).isoformat():
+    if prefix == INVITE_V3_PREFIX and named_door(payload["door_port"], payload["door_cert_sha256"]) is None:
+        raise PeerLinkError("invite_invalid", "the invitation has an invalid door_port or door_cert_sha256")
+    try:  # a time without its zone is not ordered against now: TypeError
+        expired = _dt.datetime.fromisoformat(payload["expires_at"]) <= _dt.datetime.now(_dt.timezone.utc)
+    except (TypeError, ValueError) as exc:
+        raise PeerLinkError("invite_invalid", "the invitation's expires_at is not a time with its zone") from exc
+    if expired:
         raise PeerLinkError("invite_expired", "the invitation has expired; ask for a new one", 410)
     return payload
 
@@ -841,14 +317,24 @@ def create_invite(root: Any, *, own_url: str = "", label: str = "", own_label: s
                   may_start: bool, remote: bool = False) -> dict:
     """My human's invitation at A: A's secret is written, the one-time token kept as a hash for 15 minutes.
     ``label`` names the coming Ouroboros here; ``may_start`` and ``note`` are my human's facts for its place.
-    With ``remote=True`` (v2), requires a running POSIX letters door and encodes its ``door_dir`` instead of ``url``."""
+    With ``remote=True``, v2 requires a running POSIX letters door and encodes its ``door_dir`` instead of ``url``;
+    v3 (``remote_invite_version``) starts the TLS door and encodes its ``door_port`` and ``door_cert_sha256``."""
     from ouroboros import peer_channel
 
     remote = _bool(remote, "remote")
     may_start = _bool(may_start, "may_start")
-    door_dir, door_socket = ("", "")
-    if remote:
+    door_dir, door_socket, where = "", "", {}
+    version = remote_invite_version() if remote else 1
+    if version == 3:
+        from ouroboros import peer_door, peer_opener_tls
+
+        door = peer_door.ensure_tls_door_running(root)
+        where = {"door_port": int(door.get("door_port") or 0), "door_cert_sha256": str(door.get("door_cert_sha256"))}
+        if peer_opener_tls.named_door(where["door_port"], where["door_cert_sha256"]) is None:
+            raise PeerLinkError("peer_door_not_running", "the TLS letters door has no port on 127.0.0.1", 503)
+    elif remote:
         door_dir, door_socket = peer_channel.require_door_running(root)
+        where = {"door_dir": door_dir}
     else:
         own_url = _url(own_url, "own_url")
     label, own_label = _label(label, "label"), _label(own_label, "own_label")
@@ -857,7 +343,8 @@ def create_invite(root: Any, *, own_url: str = "", label: str = "", own_label: s
     install_id, expires_at, key = _own_install_id(root), _deadline(INVITE_TTL_SEC), uuid.uuid4().hex
     row = {"token_sha256": _sha256(token), "link_id": link_id, "expires_at": expires_at, "attempt": key,
            "own_key_sha256": _sha256(secret), "own_install_id": install_id, "label": label, "note": note,
-           "may_start": may_start, "created_at": utc_now_iso(), **({"remote": True} if remote else {})}
+           "may_start": may_start, "created_at": utc_now_iso(), **({"remote": True} if remote else {}),
+           **({"invite_version": 3, "door_cert_sha256": where["door_cert_sha256"]} if version == 3 else {})}
     # The row first: a key never lands without a dated row that takes it away (``_retire_expired``), and a row
     # whose key did not land authorises nothing (``introduce`` needs the key).
     update_registry(root, lambda document: document["invites"].__setitem__(key, row))
@@ -869,12 +356,12 @@ def create_invite(root: Any, *, own_url: str = "", label: str = "", own_label: s
                 update_registry(root, lambda document: document["invites"].pop(key, None))
         raise
     if remote:
-        invite = _encode_invite({"link_id": link_id, "install_id": install_id, "door_dir": door_dir,
+        invite = _encode_invite({"link_id": link_id, "install_id": install_id, **where,
                                  "label": own_label or "Ouroboros", "key_sha256": row["own_key_sha256"],
                                  "token": token, "may_start": may_start, "expires_at": expires_at},
-                                prefix=INVITE_V2_PREFIX)
-        return {"invite": invite, "link_id": link_id, "expires_at": expires_at, "remote": True,
-                "door_dir": door_dir, "door_socket": door_socket}
+                                prefix=INVITE_V3_PREFIX if version == 3 else INVITE_V2_PREFIX)
+        return {"invite": invite, "link_id": link_id, "expires_at": expires_at, "remote": True, **where,
+                **({} if version == 3 else {"door_socket": door_socket})}
     invite = _encode_invite({"link_id": link_id, "install_id": install_id, "url": own_url,
                              "label": own_label or "Ouroboros", "key_sha256": row["own_key_sha256"],
                              "token": token, "may_start": may_start, "expires_at": expires_at})
@@ -885,14 +372,13 @@ def preview_invite(text: Any) -> dict:
     from ouroboros import peer_channel
 
     payload = parse_invite(text)
-    if "door_dir" in payload:
-        return {"link_id": payload["link_id"], "peer_label": payload["label"],
-                "peer_url": peer_channel.CHANNEL_ADDRESS_LABEL, "remote": True, "transport": "channel",
-                "door_dir": payload["door_dir"], "peer_install_id": payload["install_id"],
-                "remote_may_start": payload["may_start"], "expires_at": payload["expires_at"]}
-    return {"link_id": payload["link_id"], "peer_label": payload["label"], "peer_url": payload["url"],
-            "peer_install_id": payload["install_id"], "remote_may_start": payload["may_start"],
-            "expires_at": payload["expires_at"]}
+    view = {"link_id": payload["link_id"], "peer_label": payload["label"], "peer_install_id": payload["install_id"],
+            "peer_url": payload.get("url", peer_channel.CHANNEL_ADDRESS_LABEL),
+            "remote_may_start": payload["may_start"], "expires_at": payload["expires_at"]}
+    if "url" not in payload:
+        view.update(remote=True, transport="channel",
+                    **{key: payload[key] for key in ("door_dir", "door_port", "door_cert_sha256") if key in payload})
+    return view
 
 
 def _post_introduce(url: str, token: str, body: Mapping[str, Any], *, channel_path: Any = "") -> dict:
@@ -963,33 +449,33 @@ def accept_invite(root: Any, text: Any, *, own_url: str = "", session: str = "",
     reserved first (``accepting``), so a second paste of the same invitation is ``invite_used`` before it writes
     anything. A managed SSH introduction retains its Paused link before sending so an unanswered request keeps its
     exact link and key; a definite refusal removes that attempt. Other refusals release their own reservation.
-    For a v2 remote invitation, requires a 12-hex ``session`` and
-    a live, lstat-verified ``l-<link16>.sock`` inside this installation's door directory. A managed caller may
-    provide a lazy channel start after this acceptance holds the reservation. Only connect_ssh marks it _ssh_auto."""
-    from ouroboros import peer_channel, peer_ssh_manager
+    A v2 invitation needs a 12-hex ``session`` and this link's live, lstat-verified ``l-<link16>.sock``, or the caller's
+    ``_start_channel``, run under the reservation; a v3 one always the latter. Only connect_ssh marks it _ssh_auto."""
+    from ouroboros import peer_channel, peer_opener_tls, peer_ssh_manager
 
     payload = parse_invite(text)
-    remote = "door_dir" in payload
+    remote, v3 = "url" not in payload, "door_port" in payload
+    if v3 and _start_channel is None:
+        raise PeerLinkError("invalid_request", "this invitation is accepted over SSH: give that computer's SSH name")
     may_start = _bool(may_start, "may_start")
     label, own_label = _label(label, "label"), _label(own_label, "own_label")
     note = _text(note, "note", limit=2000, required=False)
     link_id, install_id = payload["link_id"], _own_install_id(root)
     if payload["install_id"] == install_id:
         raise PeerLinkError("same_install", "this invitation comes from this same installation")
-    own_end, peer_url, validated_session, validated_alias = None, "", "", ""
+    own_end, peer_url, validated_session, validated_alias, tls = None, "", "", "", peer_opener_tls.Introduction()
     if remote:
         validated_alias = peer_ssh_manager.normalize_ssh_alias(ssh_alias)
         if _start_channel is None:
             validated_session = peer_channel.validate_session(session)
     else:
         if session or str(ssh_alias or "").strip():
-            raise PeerLinkError("unexpected_fields", "session and ssh_alias apply only to cross-machine (v2) invitations")
+            raise PeerLinkError("unexpected_fields", "session and ssh_alias apply only to cross-machine invitations")
         own_url, peer_url = _url(own_url, "own_url"), _url(payload["url"], "url")
     label = label or _label(payload["label"], "the invitation's label") or "Ouroboros"
     attempt, secret = uuid.uuid4().hex, _new_secret()
     place_id = ""  # bound before the attempt: a failure before the place is connected must not NameError
-    pending_saved = False
-    key_sha256 = _sha256(secret)
+    key_sha256, pending_saved = _sha256(secret), False
 
     def reserve(document: dict) -> bool:
         if link_id in document["links"] or link_id in document["accepting"]:
@@ -1000,20 +486,23 @@ def accept_invite(root: Any, text: Any, *, own_url: str = "", session: str = "",
     if not update_registry(root, reserve):
         raise PeerLinkError("invite_used", "this invitation was already accepted here, or is being accepted", 409)
     try:
-        if remote:
+        if v3:
+            tls = peer_opener_tls.introduction(root, link_id, payload, _start_channel())
+            own_end, validated_session = tls.end, tls.session
+        elif remote:
             if _start_channel is not None:
                 validated_session = peer_channel.validate_session(_start_channel())
-            own_end = peer_channel.verify_channel_socket(root, peer_channel.opener_socket_path(root, link_id), require_exists=True)
+            own_end = peer_channel.verify_opener_endpoint(root, link_id)
         _write_secret(root, link_id, secret, attempt)
         place_id = _connect_peer_place(root, peer_install_id=payload["install_id"], link_id=link_id,
                                        label=label, note=note, mine=True, may_start=may_start)
-        code = link_code(link_id, payload["install_id"], install_id, payload["key_sha256"], key_sha256)
+        code = link_code(link_id, payload["install_id"], install_id, payload["key_sha256"], key_sha256, **tls.certs)
         row = {"place_id": place_id, "peer_label": label, "peer_url": peer_url,
                "peer_install_id": payload["install_id"], "own_install_id": install_id,
                "inbound_key_sha256": payload["key_sha256"], "key_set_at": utc_now_iso(), "protocol": PROTOCOL,
                "created_at": utc_now_iso(), "code": code, "remote_may_start": payload["may_start"],
                **({"transport": peer_channel.TRANSPORT_CHANNEL, "channel_role": peer_channel.ROLE_OPENER,
-                   "channel_session": validated_session, "remote_door_dir": payload["door_dir"],
+                   "channel_session": validated_session, **(tls.row or {"remote_door_dir": payload["door_dir"]}),
                    **({"ssh_alias": validated_alias} if validated_alias else {}),
                    **({"ssh_auto": True} if _ssh_auto and validated_alias and _start_channel is not None else {})}
                   if remote else {})}
@@ -1023,7 +512,7 @@ def accept_invite(root: Any, text: Any, *, own_url: str = "", session: str = "",
             _settle_acceptance(root, link_id, attempt, row)
         body = {"link_id": link_id, "install_id": install_id, "label": own_label or "Ouroboros",
                 "key_sha256": key_sha256, "may_start": may_start, "protocol": PROTOCOL,
-                **({"session": validated_session} if remote else {"url": own_url})}
+                **({"session": validated_session, **tls.body} if remote else {"url": own_url})}
         try:
             answer = _post_introduce(peer_url, payload["token"], body, **({"channel_path": own_end} if remote else {}))
         except PeerLinkError as exc:
@@ -1052,8 +541,7 @@ def accept_invite(root: Any, text: Any, *, own_url: str = "", session: str = "",
                 if not current or (current.get("ssh_intro_unconfirmed") == attempt and current.get("revoked_at")):
                     from ouroboros.places import AUTHOR_OWNER, STATE_PAUSED, edit_place, place_records
 
-                    records = place_records(root, persist_import=False)
-                    place = records.places.get(place_id)
+                    place = place_records(root, persist_import=False).places.get(place_id)
                     if (place and place.connector == CONNECTOR and place.conversation_id == link_id
                             and place.account_id == payload["install_id"] and place.state == STATE_PAUSED
                             and place.revision == place.connected_revision + 1):
@@ -1087,13 +575,28 @@ def _invite_by_token(document: Mapping[str, Any], digest: str, *, live: bool = T
     return None
 
 
-def introduce(root: Any, token: Any, body: Any, *, expected_remote: bool | None = None) -> dict:
+def _wrong_door(invite: Mapping[str, Any], version: int, door: str, expected_remote: bool | None) -> bool:
+    """Whether an introduction of body ``version`` through ``door`` misses this invitation: another invitation
+    version, or a door the receiver link it would create does not use (``server_auth.peer_admission``)."""
+    from ouroboros.server_auth import peer_admission, peer_door_admits
+
+    if invite.get("invite_version", 2 if invite.get("remote") else 1) != version:
+        return True
+    if door:
+        shape = {"transport": "channel", "channel_role": "receiver"} if version > 1 else {"transport": "url"}
+        return not peer_door_admits(peer_admission({**shape, "invite_version": version}), door)
+    return expected_remote is not None and bool(expected_remote) != (version > 1)
+
+
+def introduce(root: Any, token: Any, body: Any, *, expected_remote: bool | None = None, door: str = "") -> dict:
     """B's call at A under the one-time invitation token: A records B's key hash and creates B's place with the
     facts my human chose when inviting. A token no invitation here names writes nothing; a mismatched install
-    (B naming this installation, or this one moved since inviting) is refused before the invitation is touched.
+    (B naming this installation, or this one moved since inviting) is refused before the invitation is touched, and
+    so is a request through a door (``door``) or of a version the invitation does not admit.
     One introduction holds the invitation at a time (``claimed_by``), and the link lands in the same write that
-    marks the invitation used, so no used invitation is left without its link nor a link without its key."""
-    from ouroboros import peer_channel
+    marks the invitation used, so no used invitation is left without its link nor a link without its key. A v3
+    receiver link records both doors' certificates; its session and return port land only after their check."""
+    from ouroboros import peer_channel, peer_opener_tls
 
     if not isinstance(token, str) or not token:
         raise PeerLinkError("invite_unknown", "an invitation token is required", 401)
@@ -1101,36 +604,36 @@ def introduce(root: Any, token: Any, body: Any, *, expected_remote: bool | None 
     channel_keys = {"link_id", "install_id", "session", "label", "key_sha256", "may_start", "protocol"}
     if not isinstance(body, dict):
         raise PeerLinkError("unexpected_fields", "introduce body must be a JSON object")
-    is_channel = "session" in body
+    is_channel, v3 = "session" in body, "door_cert_sha256" in body or "return_port" in body
     if is_channel and "url" in body:
         raise PeerLinkError("unexpected_fields", "introduce accepts either url or session, never both")
-    allowed = channel_keys if is_channel else url_keys
-    required = {"link_id", "install_id", "session" if is_channel else "url", "key_sha256"}
+    allowed = channel_keys | {"door_cert_sha256", "return_port"} if v3 else channel_keys if is_channel else url_keys
+    required = {"link_id", "install_id", "session" if is_channel or v3 else "url", "key_sha256",
+                *(("door_cert_sha256", "return_port") if v3 else ())}
     if set(body) - allowed or required - set(body):
         raise PeerLinkError("unexpected_fields", "introduce accepts exactly: " + ", ".join(sorted(allowed)))
-    if body.get("protocol", PROTOCOL) != PROTOCOL:
+    if type(protocol := body.get("protocol", PROTOCOL)) is not int or protocol != PROTOCOL:  # true is no protocol
         raise PeerLinkError("protocol_unsupported", "protocol 1 is the only one this Ouroboros speaks")
+    if v3 and peer_opener_tls.named_door(body["return_port"], body["door_cert_sha256"]) is None:
+        raise PeerLinkError("invalid_request", "door_cert_sha256 must be 64 lowercase hex digits, return_port a port")
     link_id, peer_install = _valid_link_id(body["link_id"]), _text(body["install_id"], "install_id", limit=64)
-    peer_url, channel_session = "", ""
-    if is_channel:
-        channel_session = peer_channel.validate_session(body["session"])
-    else:
-        peer_url = _url(body["url"], "url")
+    version = 3 if v3 else 2 if is_channel else 1
+    channel_session = peer_channel.validate_session(body["session"]) if is_channel else ""
+    peer_url = "" if is_channel else _url(body["url"], "url")
     label = _label(body.get("label"), "label")
     key = _text(body["key_sha256"], "key_sha256", limit=64)
+    if not _KEY_SHA256.fullmatch(key):
+        raise PeerLinkError("invalid_request", "key_sha256 must be 64 lowercase hex digits")
     remote_may_start = body.get("may_start") if type(body.get("may_start")) is bool else None
     digest, own, attempt = _sha256(token), _current_install_id(root), uuid.uuid4().hex
-    if _invite_by_token(read_registry(root), digest, live=False) is None:
+    found = _invite_by_token(read_registry(root), digest, live=False)
+    if found is None:
         raise PeerLinkError("invite_unknown", "the invitation is unknown, used or expired", 401)
-    if expected_remote is not None and bool(expected_remote) != is_channel:
-        raise PeerLinkError(
-            "invite_transport_mismatch",
-            "v1 invitations are accepted only on the main port; v2 invitations only on the letters door", 400,
-        )
-    if is_channel:
-        peer_channel.verify_channel_socket(
-            root, peer_channel.receiver_socket_path(root, link_id, channel_session), require_exists=True,
-        )
+    if _wrong_door(found[1], version, door, expected_remote):
+        raise PeerLinkError("invite_transport_mismatch", "this invitation is introduced through another door", 400)
+    if is_channel and not v3:
+        peer_channel.verify_channel_socket(root, peer_channel.receiver_socket_path(root, link_id, channel_session),
+                                           require_exists=True)
 
     def claim(document: dict) -> Any:
         found = _invite_by_token(document, digest)
@@ -1140,9 +643,7 @@ def introduce(root: Any, token: Any, body: Any, *, expected_remote: bool | None 
         if (invite.get("used_at") or invite.get("claimed_by") or invite.get("link_id") != link_id
                 or link_id in document["links"]):
             return "invite_unknown"
-        if bool(invite.get("remote")) != is_channel or (
-            expected_remote is not None and bool(invite.get("remote")) != bool(expected_remote)
-        ):
+        if _wrong_door(invite, version, door, expected_remote):
             return "invite_transport_mismatch"
         if not own or invite.get("own_install_id") != own or peer_install == own:
             return "install_mismatch"
@@ -1163,13 +664,16 @@ def introduce(root: Any, token: Any, body: Any, *, expected_remote: bool | None 
         place_id = _connect_peer_place(root, peer_install_id=peer_install, link_id=link_id,
                                        label=invite.get("label") or label, note=invite.get("note") or "",
                                        mine=True, may_start=bool(invite.get("may_start")))
-        code = link_code(link_id, own, peer_install, invite["own_key_sha256"], key)
+        certs = {"cert_a": str(invite.get("door_cert_sha256") or ""), "cert_b": body["door_cert_sha256"]} if v3 else {}
+        code = link_code(link_id, own, peer_install, invite["own_key_sha256"], key, **certs)
         row = {"place_id": place_id, "peer_label": invite.get("label") or label or "Ouroboros",
                "peer_url": peer_url, "peer_install_id": peer_install, "own_install_id": own,
                "inbound_key_sha256": key, "key_set_at": utc_now_iso(), "protocol": PROTOCOL,
                "created_at": utc_now_iso(), "code": code, "remote_may_start": remote_may_start,
                **({"transport": peer_channel.TRANSPORT_CHANNEL, "channel_role": peer_channel.ROLE_RECEIVER,
-                   "channel_session": channel_session} if is_channel else {})}
+                   "channel_session": "" if v3 else channel_session} if is_channel else {}),
+               **({"invite_version": 3, "own_door_cert_sha256": certs["cert_a"],
+                   "peer_door_cert_sha256": certs["cert_b"]} if v3 else {})}
 
         def settle(document: dict) -> bool:
             current = document["invites"].get(invite_key)
@@ -1415,17 +919,19 @@ def link_of_place(root: Any, place_id: str) -> tuple[str, dict] | None:
 
 
 def authenticate(root: Any, presented: Any) -> dict:
-    """The caller behind ``X-Ouroboros-Link: <link_id>.<secret>``: a known, unrevoked link whose inbound hash
-    matches, compared in constant time. A missing, revoked or mismatched key is ``link_unknown`` (a bad key never
-    falls through); a registry that cannot be read now stays ``peer_links_unreadable`` (503), never an absent
-    link, so the sender asks again rather than taking it for a revocation."""
+    """The caller behind ``X-Ouroboros-Link: <link_id>.<secret>``: a known, unrevoked link whose inbound hash matches
+    in constant time, with its shape for the door check (``admission``). A missing, revoked or mismatched key is
+    ``link_unknown`` (a bad key never falls through); an unreadable registry stays ``peer_links_unreadable`` (503),
+    never an absent link, so the sender asks again rather than taking it for a revocation."""
+    from ouroboros.server_auth import peer_admission
+
     link_id, _sep, secret = str(presented or "").strip().partition(".")
     row = read_registry(root)["links"].get(_valid_link_id(link_id)) if secret else None
     expected = str((row or {}).get("inbound_key_sha256") or _EMPTY_SHA)
     matched = hmac.compare_digest(expected, _sha256(secret))
     if row is None or row.get("revoked_at") or not matched:
         raise PeerLinkError("link_unknown", "the link key is unknown or revoked", 401)
-    return {"kind": "peer", "link_id": link_id, "place_id": row["place_id"],
+    return {"kind": "peer", "link_id": link_id, "place_id": row["place_id"], "admission": peer_admission(row),
             "peer_label": row.get("peer_label") or "Ouroboros", "peer_install_id": row.get("peer_install_id") or "",
             "own_install_id": row.get("own_install_id") or "", "code_confirmed": bool(row.get("code_confirmed_at"))}
 

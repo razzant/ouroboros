@@ -155,8 +155,12 @@ test('an ACK keeps the server-confirmed cursor, not the requested revision', asy
     assert.equal(rows[0]._unread, true, 'revision 7 stays unread until a read covers it');
 });
 
-test('an observer view acknowledges no Project; its room stays unread', async () => {
+test('an observer view acknowledges no Project; its room stays unread', async (t) => {
     const view = await import('../modules/read_ahead.js?observer-project');
+    // An isolated module import still uses the process's sessionStorage on Node with Web Storage.
+    const previous = Object.getOwnPropertyDescriptor(globalThis, 'sessionStorage');
+    Object.defineProperty(globalThis, 'sessionStorage', { configurable: true, value: memoryStorage() });
+    t.after(() => previous ? Object.defineProperty(globalThis, 'sessionStorage', previous) : delete globalThis.sessionStorage);
     view.captureObserverMode({ href: 'http://127.0.0.1:8765/?observer=1' }, { state: null, replaceState() {} });
     const rows = [{ id: 'p1', visible_revision: 3, _unread: true }];
     const h = cursorHarness({ seen: { p1: 1 }, rows, view, answer: () => ({ project_seen_revision: { p1: 3 } }) });
@@ -340,6 +344,7 @@ function pollHarness({ read = true, hidden = false, failures = 1 } = {}) {
         state: { projectSeenRevision: {} }, navState: { activeProjectId: 'p1' },
         projectInstances: new Map([['p1', inst]]), projectPaintRequests: new Map(), projectReveals: new Map(),
         projectActivityIndex: null, knownProjectsJson: '', lastProjectRows: [], projectsNav: { unreadRows: () => [] }, rooms: { forget() {} },
+        document: { hidden: false },
         closeProjectPanel() {}, paintProjectsNav() {}, syncNavigationState() {}, patchProjectActivityMarkers() {},
         refreshSharedProjectSeen() {},
         fetchJson: async (_url, init = {}) => {
@@ -357,6 +362,16 @@ function pollHarness({ read = true, hidden = false, failures = 1 } = {}) {
     const poll = async () => { context.poll(); for (let i = 0; i < 5; i++) await flush(); };
     return { context, posts, refreshes, poll, unread: () => context.lastProjectRows[0]?._unread };
 }
+
+test('a late state poll while the window is hidden makes no Project history read or credit', async () => {
+    const h = pollHarness({ failures: 0 });
+    h.context.document.hidden = true;  // the Project itself remains mounted and selected
+    await h.poll();
+    assert.deepEqual([h.refreshes, h.posts, h.unread()], [[], [], true]);
+    h.context.document.hidden = false;
+    await h.poll();
+    assert.deepEqual([h.refreshes, h.posts, h.unread()], [[5], [{ p1: 5 }], false]);
+});
 
 test('a failed read acknowledgement is retried by the next unchanged state poll', async () => {
     const h = pollHarness();

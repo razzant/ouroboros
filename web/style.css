@@ -4818,7 +4818,6 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
     right: var(--space-2);
 }
 .md-code-copy.is-copied { color: var(--status-ok-fg); }
-[data-window-words] .md-code-copy { display: none; }
 
 .md-code-block .hljs-comment,
 .md-code-block .hljs-quote { color: #8b8294; font-style: italic; }
@@ -8578,9 +8577,12 @@ dialog .confirm-dialog.is-simple {
     max-height: none;
 }
 
+/* A token with no break in it (a key fingerprint the owner compares) wraps inside the dialog's measure, its characters
+   as they are, never past the phone's edge. */
 .confirm-dialog .ui-modal-body p {
     margin: 0;
     white-space: pre-line;
+    overflow-wrap: anywhere;
 }
 
 /* A dialog carrying rendered prose (the update description before Apply) reads at a wider

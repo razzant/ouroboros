@@ -783,3 +783,29 @@ def test_a_shell_holding_principal_reaches_outside_paths_on_first_call(tmp_path,
     assert "alpha_token" not in registry.execute("read_file", {"path": str(outside / "a" / "x.py")})
     registry.execute("write_file", {"path": str(outside / "jailed.txt"), "content": "no\n"})
     assert not (outside / "jailed.txt").exists()
+
+
+def test_serving_alias_and_runtime_fallback_tolerate_missing_repo_or_unavailable_room(tmp_path, monkeypatch):
+    """#5279: minimal contexts without repo_dir and unavailable project rooms neither raise in
+    _root_containing_absolute_path/_under_runtime_or_serving nor bypass runtime-owned root protection."""
+    from types import SimpleNamespace
+    from ouroboros.tool_access_reads import _under_runtime_or_serving, inferred_outside_root
+    from ouroboros.tools.tool_resolution import _root_containing_absolute_path
+
+    home, data, outside = tmp_path / "home", tmp_path / "data", tmp_path / "outside"
+    for d in (home, data, outside):
+        d.mkdir()
+    monkeypatch.delenv("OUROBOROS_USER_FILES_ROOT", raising=False)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setattr(pathlib.Path, "home", classmethod(lambda cls: home))
+    minimal = SimpleNamespace(drive_root=data, task_id="t1", task_metadata={})
+    assert _root_containing_absolute_path(minimal, "read_file", str(outside / "a.txt")) == ""
+    assert _under_runtime_or_serving(minimal, str(data / "settings.json")) is True
+    assert inferred_outside_root(minimal, str(data / "settings.json"), "read") == ""
+    assert inferred_outside_root(minimal, str(outside / "a.txt"), "read") == "user_files"
+    unavailable = ToolContext(repo_dir=tmp_path / "repo", drive_root=data, is_direct_chat=True,
+                              task_metadata={"_project_room_note": "Selected project folder is unavailable"})
+    assert _root_containing_absolute_path(unavailable, "read_file", str(outside / "a.txt")) == ""
+    assert _under_runtime_or_serving(unavailable, str(data / "settings.json")) is True
+    assert inferred_outside_root(unavailable, str(data / "settings.json"), "read") == ""
+    assert inferred_outside_root(unavailable, str(outside / "a.txt"), "read") == "user_files"

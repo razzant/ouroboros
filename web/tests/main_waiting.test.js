@@ -264,8 +264,8 @@ test('the pill mounts a row the latest census named live, and one kept from an o
         assert.equal(main.calls.mounted.at(-1).quiz_id, id);
         return main.calls.authority.at(-1);
     };
-    main.waiting.snapshot(census({ questions: [question('named', { ts: '2020-01-01T09:00:00Z' })] }));
-    assert.deepEqual(await pressFor('named'), { canonical: true }, 'the current census named it');
+    main.waiting.snapshot(census({ questions: [question('named', { ts: '2020-01-01T09:00:00Z' })] }), 41);
+    assert.deepEqual(await pressFor('named'), { canonical: true, requestedAt: 41 }, 'the current census named it, as of its read');
     main.waiting.snapshot(census({ questions: [question('kept', { ts: '2020-01-01T09:30:00Z' })] }));
     main.waiting.snapshot({ current_questions: [], current_questions_complete: false, main_attention: [],
         main_attention_complete: true, current_questions_gaps: [{ task_id: 'task-1', quiz_id: 'kept', reason: 'question_source_unavailable' }] });
@@ -275,8 +275,8 @@ test('the pill mounts a row the latest census named live, and one kept from an o
     main.waiting.setConnected(false);
     main.waiting.setConnected(true);
     assert.deepEqual(await pressFor('reopened'), { stale: true }, 'a reopen before the next census confirms nothing');
-    main.waiting.snapshot(census({ questions: [question('again', { ts: '2020-01-01T10:30:00Z' })] }));
-    assert.deepEqual(await pressFor('again'), { canonical: true });
+    main.waiting.snapshot(census({ questions: [question('again', { ts: '2020-01-01T10:30:00Z' })] }), 42);
+    assert.deepEqual(await pressFor('again'), { canonical: true, requestedAt: 42 });
 });
 
 test('an incomplete snapshot keeps the questions it cannot see; only a complete one lets them go', t => {

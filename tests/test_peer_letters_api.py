@@ -93,7 +93,7 @@ def test_new_work_uses_the_panic_decision_but_answers_do_not(tmp_path, monkeypat
 def test_new_work_card_and_switch_preview_share_the_door_veto(tmp_path, monkeypatch):
     from types import SimpleNamespace
 
-    from ouroboros import peer_links, place_projection
+    from ouroboros import peer_link_store, peer_links, place_projection
     from ouroboros.consciousness_view import switch_preview
     from ouroboros.gateway import peer_letters_api as api
 
@@ -138,7 +138,7 @@ def test_new_work_card_and_switch_preview_share_the_door_veto(tmp_path, monkeypa
             assert "Panic input or its receipt could not be read" in facts and "a Panic stopped" not in facts
 
     def unreadable_link(*_):
-        raise peer_links.PeerLinkError("unknown", "fixture registry unavailable")
+        raise peer_link_store.PeerLinkError("unknown", "fixture registry unavailable")
 
     monkeypatch.setattr(peer_links, "link_of_place", unreadable_link)
     assert place_projection.letters_can_start_work(tmp_path, records=records) is None
@@ -508,7 +508,7 @@ def test_every_route_checks_the_link_as_it_stands_and_a_paused_link_still_reads_
 def test_one_letter_id_is_one_outcome_on_its_link(tmp_path, monkeypatch):
     """An id that carried an answer never becomes a new letter or another answer, and an id that started work never
     becomes an answer; the answer's receipt is read by address, outside the registry, and leaves with the link."""
-    from ouroboros import peer_links
+    from ouroboros import peer_link_store, peer_links
     from ouroboros.install_identity import acting_as
     from ouroboros.peer_letters import ask
 
@@ -534,11 +534,11 @@ def test_one_letter_id_is_one_outcome_on_its_link(tmp_path, monkeypatch):
             reply["letter_id"], "an answer's id reads the letter it answered"
     assert pair.row(second["letter_id"])["peer_questions"][asked[second["letter_id"]]]["state"] == "open"
     with acting_as(pair.root_b):
-        assert "replies" not in peer_links.read_registry(pair.root_b)
-        receipt = peer_links.reply_receipt(pair.root_b, pair.link_id, reply["letter_id"])
+        assert "replies" not in peer_link_store.read_registry(pair.root_b)
+        receipt = peer_link_store.reply_receipt(pair.root_b, pair.link_id, reply["letter_id"])
         assert receipt["target_task_id"] == pair.task_id(first["letter_id"])
         peer_links.revoke(pair.root_b, pair.link_id)
-        assert not peer_links._receipt_path(pair.root_b, pair.link_id, reply["letter_id"]).exists()
+        assert not peer_link_store._receipt_path(pair.root_b, pair.link_id, reply["letter_id"]).exists()
 
 
 def test_the_links_cancel_is_its_own_stop_and_the_stops_owner_judges_a_settled_root(tmp_path, monkeypatch):
@@ -609,7 +609,7 @@ def test_the_result_route_gives_the_addressed_projection_and_nothing_of_the_raw_
 def test_an_answer_whose_receipt_cannot_be_written_is_a_typed_503_and_moves_nothing(tmp_path, monkeypatch):
     """The receipt is the first effect of an answer: a disk that refuses it answers 503 (ask again), the question
     stays open and nothing reaches the asking root; the same answer later lands once."""
-    from ouroboros import peer_links
+    from ouroboros import peer_link_store
     from ouroboros.install_identity import acting_as
     from ouroboros.owner_mailbox import drain_owner_entries
     from ouroboros.peer_letters import ask
@@ -621,7 +621,7 @@ def test_an_answer_whose_receipt_cannot_be_written_is_a_typed_503_and_moves_noth
 
     pair = introduce(tmp_path, monkeypatch)
     body = letter()
-    real_write = peer_links.atomic_write_json
+    real_write = peer_link_store.atomic_write_json
     with receiver_client(pair, monkeypatch) as client:
         assert _post(client, pair, body).status_code == 200
         with acting_as(pair.root_b):
@@ -632,11 +632,11 @@ def test_an_answer_whose_receipt_cannot_be_written_is_a_typed_503_and_moves_noth
         def refusing(*args, **kwargs):  # the disk refuses the receipt, for now
             raise OSError(28, "No space left on device (fictional)")
 
-        monkeypatch.setattr(peer_links, "atomic_write_json", refusing)
+        monkeypatch.setattr(peer_link_store, "atomic_write_json", refusing)
         refused = _post(client, pair, reply)
         assert refused.status_code == 503 and refused.json()["refusal_code"] == "peer_links_unreadable", refused.text
         assert pair.row(body["letter_id"])["peer_questions"][question_id]["state"] == "open"
-        assert replies() == [] and peer_links.reply_receipt(pair.root_b, pair.link_id, reply["letter_id"]) is None
-        monkeypatch.setattr(peer_links, "atomic_write_json", real_write)
+        assert replies() == [] and peer_link_store.reply_receipt(pair.root_b, pair.link_id, reply["letter_id"]) is None
+        monkeypatch.setattr(peer_link_store, "atomic_write_json", real_write)
         assert _post(client, pair, reply).status_code == 200
     assert len(replies()) == 1 and pair.row(body["letter_id"])["peer_questions"][question_id]["state"] == "answered"

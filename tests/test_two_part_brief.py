@@ -295,31 +295,32 @@ def _fixture_js(lines: int, word: str = "fixture") -> bytes:
 # (-45; its title) and chapter 10's consult-first sentence (-76; the introduction and BIBLE P6), +46 characters in all.
 # The whole design bible now holds through 255 (was 256), the last whole source 261 (was 262); the last reviewed size
 # stays 565. With this tree's code the target's documents give exactly its own boundaries.
+# With the Windows peer documentation on d4f7a60267 the three measured limits are 254, 261 and 564 respectively.
 
 # (comment-touched file lines, added test file lines or 0, window, the delivery held)
 MEASURED_DELIVERY = [
     (900, 0, 131_072, "full"),
     (150, 220, 100_000, "diff"),
-    (150, 254, 100_000, "diff"),     # holds all the inline share selected (that target: 305, then refused;
+    (150, 253, 100_000, "diff"),     # holds all the inline share selected (that target: 305, then refused;
                                      # ca7009c149c1: 280; d94d2b0788: 281; 1e8e05a7d8: 277; 998836bfc2: 276;
                                      # 87c17e8df8: 274; 121f4a75bf before row 26's paragraph: 272; 9cb38a83a7: 264;
                                      # a7eaf8d6a1: 238; af0af6411f: 263; storage step 2: 262; a3f1f86e0f: 255)
-    (150, 255, 100_000, "diff"),     # the last size that does: one line more than 254, still the whole design section
-    (150, 256, 100_000, "diff"),     # one line more: the design bible gives way to its principles, nothing is refused.
-                                     # The pair 255/256 moves with any inlined text (the 06-1 preamble lost 3
+    (150, 254, 100_000, "diff"),     # the last size with the whole design section
+    (150, 255, 100_000, "diff"),     # one line more: the design bible gives way to its principles, nothing is refused.
+                                     # This pair moves with the inlined text (the 06-1 preamble lost 3
                                      # characters; the docs/ARCHITECTURE.md title loses "-alpha.0", 8 more, at the
                                      # release cut). Before row 26's paragraph, 272, 273 (whole) and 274 (principles)
                                      # were measured on both the development and the release title, as were 582/583,
                                      # 279/280 and the history windows below; the re-measures of 8 and 9 Dec 2026 are
                                      # on the development title only.
     (150, 400, 100_000, "diff"),     # the units return in the share's own order: the protocol first, no design form after it
-    (150, 565, 100_000, "diff"),     # the last size this window reviews at all: every reviewer's rules, the whole diff,
+    (150, 564, 100_000, "diff"),     # the last size this window reviews at all: every reviewer's rules, the whole diff,
                                      # and the line naming the protocol as left out (its price moved this from 586
                                      # to 583; the target's shorter DESIGN.md and chapters gave one line back; 584 at
                                      # ca7009c149c1; 587 at e915c1724d; 588 at d94d2b0788; 584 at 1e8e05a7d8; 582 at
                                      # 121f4a75bf before row 26's paragraph; 574 at 9cb38a83a7; 548 at a7eaf8d6a1;
                                      # 573 at af0af6411f; 572 on storage step 2)
-    (150, 566, 100_000, "refused"),  # the irreducible packet: the control that keeps the boundary honest
+    (150, 565, 100_000, "refused"),  # the irreducible packet: the control that keeps the boundary honest
     (261, 0, 100_000, "full"),       # the last whole-source size at this window (that target: 311; ca7009c149c1: 286;
                                      # e915c1724d: 287; d94d2b0788: 288; 1e8e05a7d8: 284; 998836bfc2: 282;
                                      # 87c17e8df8: 280; 121f4a75bf before row 26's paragraph: 279; 9cb38a83a7: 272;
@@ -332,14 +333,14 @@ _RULES = ["docs/CHECKLISTS.md#Shared Contract Ownership", "docs/architecture/10-
 _PROTOCOL = "docs/development/05-review-and-commit-protocol.md"
 # The governance units (``## <address>`` in the packet, in its order) at the sizes where the selection gives way.
 SELECTED = {
+    (150, 253): [*_RULES, _PROTOCOL, "docs/DESIGN.md#Design bible (excerpt: the whole section)"],
     (150, 254): [*_RULES, _PROTOCOL, "docs/DESIGN.md#Design bible (excerpt: the whole section)"],
-    (150, 255): [*_RULES, _PROTOCOL, "docs/DESIGN.md#Design bible (excerpt: the whole section)"],
-    (150, 256): [*_RULES, _PROTOCOL, "docs/DESIGN.md#Design bible (excerpt: principles 1–9 only)"],
+    (150, 255): [*_RULES, _PROTOCOL, "docs/DESIGN.md#Design bible (excerpt: principles 1–9 only)"],
     (150, 400): [*_RULES, _PROTOCOL],
-    (150, 565): _RULES,
+    (150, 564): _RULES,
 }
 # What a packet's seat is told of a matched unit it was not given (``governance_context.PACKET_LEFT_OUT``).
-LEFT_OUT = {(150, 254): None, (150, 400): None, (150, 565): _PROTOCOL, (900, 0): None}
+LEFT_OUT = {(150, 253): None, (150, 400): None, (150, 564): _PROTOCOL, (900, 0): None}
 
 
 def _unit_holds_its_source(root: pathlib.Path, text: str, address: str) -> bool:

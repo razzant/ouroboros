@@ -41,6 +41,7 @@ export function createProjectReadReceipt({ read, isShown, isReadingLatest, onRea
     arriving = () => null, older = async () => ({}), present = async () => {}, delivered = () => false, onNote = () => {},
     isConnected = () => true, isUnopened = () => false }) {
     const canRead = () => isConnected() || isUnopened();
+    const canPaint = () => isShown() && canRead();
     let generation = 0;
     let coveredRevision = 0;
     let readingLatest = false;
@@ -149,9 +150,9 @@ export function createProjectReadReceipt({ read, isShown, isReadingLatest, onRea
         async refresh({ revision = 0, why = null } = {}) {
             const own = ++generation;
             const target = Math.max(0, Number(revision) || 0);
-            if (!canRead()) return { painted: false, revision: target };
-            const readable = await read(target > coveredRevision, () => newest() === null && !searched(recentRead.window), why, canRead);
-            if (!canRead()) return { painted: false, revision: target };
+            if (!canPaint()) return { painted: false, revision: target };
+            const readable = await read(target > coveredRevision, () => newest() === null && !searched(recentRead.window), why, canPaint);
+            if (!canPaint()) return { painted: false, revision: target };
             const covered = isConnected() && readable && newest() !== null;
             if (covered && target > coveredRevision) coveredRevision = target;
             if (own !== generation) return { painted: false, revision: target };

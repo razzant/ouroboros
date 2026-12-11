@@ -519,11 +519,35 @@ export function createWorkPortals({ isMain, chatId = MAIN_CHAT_ID, feed, records
      *  the successor is durably admitted, whatever the predecessor's own record still says, so it is the episode edge
      *  itself (`card.admit`, task_episodes.js). Then the one predecessor it names, if this chat draws it, reads its record
      *  once, for its facts and Continue control, however soon the successor ends. Nothing else is asked. */
-    function continued(event = {}) {
-        const record = records.get(key(event.predecessor_task_id));
-        if (!record?.root?.isConnected || record.isSubagent) return;
-        onDomWrite(() => card.admit?.(record.groupId, key(event.task_id)));
-        ask(record, [key(event.task_id)]);
+    const drawnRoot = (id) => {
+        const record = records.get(id);
+        return record?.root?.isConnected && !record.isSubagent ? record : null;
+    };
+    function continueAnchor(id) {
+        const visited = new Set();
+        for (; id && !visited.has(id); id = predecessorOf(id)) {
+            const record = drawnRoot(id);
+            if (record) return record;
+            visited.add(id);
+        }
+        return null;
+    }
+    // Only edges reachable from this room's mounted roots take room in a hold. A successor proved by an earlier
+    // kept edge or binding row need not have its own card yet.
+    function keepsContinue(event, seen) {
+        const before = key(event.predecessor_task_id), next = key(event.task_id);
+        if (event._historical || !before || !next || before === next) return false;
+        if (!seen.continues?.has(before) && !continueAnchor(before)) return false;
+        (seen.continues ||= new Set()).add(next);
+        return true;
+    }
+    function continued(event) {
+        const before = key(event.predecessor_task_id), next = key(event.task_id);
+        if (event._historical || !before || !next || before === next) return;
+        const anchor = continueAnchor(before);
+        if (!anchor) return;
+        onDomWrite(() => card.admit?.(before, next, anchor));
+        ask(drawnRoot(before), [next]);
     }
 
     // A Continue made anywhere else (another chat or tab, the mind) is written on the predecessor's own record. A work
@@ -764,8 +788,9 @@ export function createWorkPortals({ isMain, chatId = MAIN_CHAT_ID, feed, records
      * row in Main only says where the work went: Main shows that work's own card (its portal), never a second entry
      * beside it; a room has no such row. A completion row is the author's folded final and also settles the portal.
      */
+    const bindsPortal = msg => isMain && ['project_started', 'project_handoff'].includes(msg.system_type) && msg.task_id && msg.project_id;
     function row(msg, text, opts) {
-        if (isMain && ['project_started', 'project_handoff'].includes(msg.system_type) && msg.task_id && msg.project_id) {
+        if (bindsPortal(msg)) {
             if (opts?.historyId) remember(`history:${opts.historyId}`);
             return bindRow(msg);
         }
@@ -774,6 +799,7 @@ export function createWorkPortals({ isMain, chatId = MAIN_CHAT_ID, feed, records
         return added;
     }
 
-    return { activity, workOf, acceptsDetail, observeDetail, summary, bind, bindRow, continued, follow, observedRoomAttempt, present, refresh, reflectRecoveredOutcome,
+    return { activity, workOf, acceptsDetail, observeDetail, summary, bind, bindRow, continued, keepsContinue, follow, observedRoomAttempt, present, refresh, reflectRecoveredOutcome,
+        rememberHeldBinding: (msg, seen) => { if (bindsPortal(msg)) (seen.continues ||= new Set()).add(key(msg.task_id)); },
         relabel, retire, row, settle, sync, syncConvert, turnIntoProject };
 }
