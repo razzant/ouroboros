@@ -290,7 +290,7 @@ def continuation_state(ctx: Any, messages: list, trace: dict, usage: dict,
         )}, "work_route_options": work_route_checkpoint(ctx)},
         "delivery_candidate": asdict(candidate) if candidate is not None else None,
         "delivery": {key: getattr(ctx, key, None) for key in (
-            "_delivery_candidate_revision", "_delivery_control_required",
+            "_delivery_candidate_revision", "_delivery_control_required", "_delivery_author",  # who wrote its bytes
             "_delivery_evidence_revision", "_delivery_evidence_fingerprint", "_restored_owner_revision",
             "_delivery_effective_criteria", "_delivery_material_tool_indices",
             "_acceptance_ack_source_sha256", "_completion_request", "_completion_conflict", "_completion_selected",
