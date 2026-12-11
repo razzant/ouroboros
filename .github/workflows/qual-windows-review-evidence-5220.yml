@@ -1,0 +1,66 @@
+name: Qualify Windows review evidence after 5220
+on:
+  push:
+    branches: ['qual/windows-review-evidence-5220']
+permissions:
+  contents: read
+jobs:
+  review-evidence:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Select the reviewed candidate, without the qualification files
+        run: |
+          Copy-Item .github/qa-5220/check_packet_edge.py $env:RUNNER_TEMP
+          Copy-Item .github/qa-5220/measure_packet.py $env:RUNNER_TEMP
+          $head = '5e8607deece47829ea9d55f01f5808e9c3a3fd66'
+          if ((git rev-parse HEAD^) -ne $head) { throw 'Wrong qualification parent' }
+          git switch --detach $head
+          if ($LASTEXITCODE -ne 0 -or (git rev-parse 'HEAD^{tree}') -ne 'a6d395edc2b6a48dfbb3432d066213c0708e34a3') { throw 'Wrong candidate tree' }
+      - uses: ./.github/actions/setup-python-env
+        with:
+          interpreter: setup-python
+          install-project: 'false'
+      - name: Check the saved log and patch after terminal return and after prune
+        run: |
+          $py = (Resolve-Path .venv/Scripts/python.exe).Path
+          $node = 'tests/test_review_checking_prune.py::test_an_io_error_on_the_first_look_at_a_receipted_copy_keeps_the_answer_and_releases_it'
+          & $py -I -S scripts/safe_test.py --timeout 240 -- $py -m pytest -o addopts= -p no:xdist -v -rA --tb=short "${node}[terminal]" "${node}[prune]"
+          exit $LASTEXITCODE
+      - name: Current packet fixture (only the 564-line fit and 565-line refusal, including their content assertions)
+        run: |
+          $py = (Resolve-Path .venv/Scripts/python.exe).Path
+          & $py -I -S scripts/safe_test.py --timeout 240 -- $py "$env:RUNNER_TEMP/check_packet_edge.py"
+          exit $LASTEXITCODE
+      - name: Compare the historical Windows input and the LF control on the original commits
+        run: |
+          $py = (Resolve-Path .venv/Scripts/python.exe).Path
+          $parent = '48dc0119809c59f256ee77b8956faf267d60d4a9'
+          $merge = 'd64ce3d5791bafee37bdf3fe9515fa76e0a2ad1f'
+          $repo = 'https://github.com/razzant/ouroboros.git'
+          git fetch --no-tags --depth=1 $repo $parent $merge
+          if ($LASTEXITCODE -ne 0) { throw 'Historical commits not fetched' }
+          $measure = 'import os,sys,pytest; os.environ.update(MEASURE_OUT=sys.argv[1],MEASURE_EOL=sys.argv[2],MEASURE_ROWS="150:565",MEASURE_LABEL=sys.argv[3]); sys.exit(pytest.main(["-o","addopts=","-p","no:xdist","-q","tests/test_qa_5220_packet.py"]))'
+          foreach ($rev in @($parent, $merge)) {
+            git switch --detach $rev
+            if ($LASTEXITCODE -ne 0 -or (git rev-parse HEAD) -ne $rev) { throw 'Wrong historical checkout' }
+            Copy-Item -Force "$env:RUNNER_TEMP/measure_packet.py" tests/test_qa_5220_packet.py
+            foreach ($mode in @('native','lf')) {
+              $out = "$env:RUNNER_TEMP/probe-$rev-$mode.jsonl"
+              & $py -I -S scripts/safe_test.py --timeout 240 -- $py -c $measure $out $mode $rev
+              if ($LASTEXITCODE -ne 0) { throw 'Historical measurement failed to run' }
+              $m = Get-Content -Raw $out | ConvertFrom-Json
+              $m | Select-Object label,eol,prompt_chars,estimate,limits,rung,cr_in_prompt,cr_in_staged_blob | ConvertTo-Json -Compress
+              $wantCR = [int]($mode -eq 'native')
+              $wantChars = $(if ($rev -eq $merge) {181816} else {181770}) + $wantCR
+              $wantRung = $(if ($wantChars -gt 181816) {'refused'} else {'diff'})
+              if ($m.prompt_chars -ne $wantChars -or $m.estimate -ne [Math]::Ceiling($wantChars/4.0) -or $m.cr_in_staged_blob -ne $wantCR -or $m.cr_in_prompt -ne $wantCR -or $m.limits[0] -ne 45454 -or $m.rung -ne $wantRung) { throw 'Observation differs from the predicted edge; inspect the output' }
+            }
+          }
