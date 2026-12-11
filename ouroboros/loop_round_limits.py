@@ -1335,12 +1335,12 @@ def _finalize_limit_ctx(
 # ---------------------------------------------------------------------------
 
 
-def _measure_trial_candidate(ctx: Any, messages: list, *, frame=None, facts_cost=False, refresh_facts=False) -> Any:
-    """Measure ``messages`` as the sealed candidate with its next facts line; the live round stays untouched."""
+def _measure_trial_candidate(ctx: Any, messages: list, *, frame=None, facts_cost=False, refresh_facts=False, in_place=False) -> Any:
+    """Measure ``messages`` as the sealed candidate with its next facts line; the live round stays untouched (``in_place``: they are the caller's own copy, left prepared as measured)."""
     from ouroboros.loop_messages import append_context_facts
 
     trial = copy.copy(ctx)
-    trial.messages = copy.deepcopy(messages)
+    trial.messages = messages if in_place else copy.deepcopy(messages)
     trial.accumulated_usage = dict(ctx.accumulated_usage)
     trial.tools = copy.copy(ctx.tools)
     trial.tools._ctx = copy.copy(ctx.tools._ctx)
