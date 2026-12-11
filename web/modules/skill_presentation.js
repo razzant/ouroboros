@@ -262,11 +262,18 @@ const GRANT_PHRASES = Object.freeze({
 export function grantPhrases(permissions = []) {
     const phrases = [];
     for (const permission of permissions) {
-        const base = String(permission || '').split(':')[0];
-        const phrase = GRANT_PHRASES[base] || String(permission || '');
+        const id = String(permission || '');
+        const base = id.split(':')[0];
+        const phrase = Object.hasOwn(GRANT_PHRASES, base) ? GRANT_PHRASES[base] : id;
         if (phrase && !phrases.includes(phrase)) phrases.push(phrase);
     }
     return phrases;
+}
+
+// The confirming list keeps each exact requested name beside its meaning, unlike the card's summary.
+export function grantItemLabel(id) {
+    const [phrase] = grantPhrases([id]);
+    return phrase && phrase !== id ? `${phrase} (${id})` : id;
 }
 
 /** One popularity fact with its noun; unknown is said, never a bare 0 (UX §2.4). */

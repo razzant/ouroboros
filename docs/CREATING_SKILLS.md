@@ -2090,18 +2090,18 @@ The host writes one System row (`system_type: "project_notice"`) signed
 `Notice · <skill>` in that Project alone. Its live frame stays local, including
 when Telegram mirroring is on, and it starts no task or model turn.
 
-`200 {ok, chat_id, ts, notice_ref}` confirms the committed row. Keep the key and
-identical text across a timeout, lost connection, `429` or `503`, and drop the
-queue entry only after `200`: a retry returns the original `notice_ref` and
-`ts`, also after a host restart or once an update of your skill holds the grant, and writes nothing.
-The same key with other text in that Project returns `409`; other input `400`.
-A missing grant (the update's own grant included), a disabled skill, a stale
-review or an invalid token returns `403` and writes nothing. The host checks
-the token, review, enablement and grant after reading the body, just before
-the Project lookup and write, holding no grant lock: a request that passed is
-not retracted by a later Off or update, one checked after them is refused. A
-close ordered before the commit refuses the row; a later close does not
-retract it.
+The token authenticates the skill on entry. After reading the body, the host
+rechecks enablement, executable acceptance, the token's content hash and the
+current files' grant before looking up the Project (`403` on refusal). It holds
+no grant lock: a later Off or update does not retract an admitted write. A
+Project close before commit refuses the write; a later close leaves it intact.
+
+`200 {ok, chat_id, ts, notice_ref}` confirms the committed row. Keep the same
+key and text after a timeout, disconnect, `429` or `503`; drop the queue entry
+only after `200`. An admitted retry returns the original `notice_ref` and `ts`
+without a new row, even after a host restart or a skill update with its own
+grant. The same key with changed text in that Project returns `409`; invalid
+input returns `400`.
 
 ## Iterative skill development
 
