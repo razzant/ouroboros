@@ -1,0 +1,297 @@
+# One-shot QA for #5072/#5284, never merged: what the nested pytest of one xdist-driving product test returned on 689339c.
+name: qual-5072-inner-diagnosis
+on:
+  push:
+    branches: ['qual/5072-inner-diagnosis']
+permissions:
+  contents: read
+jobs:
+  diag:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 2 # QA commit and product 689339c
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+      - uses: ./.github/actions/setup-python-env
+        with:
+          install-project: 'false'
+          interpreter: shipped
+      - name: One attempt, private tmpfs /tmp over a disk /var/tmp, nested result captured
+        timeout-minutes: 20
+        shell: bash
+        run: |
+          set +e # the runner's bash starts with -e; a red test must still reach the report below
+          python="$(python -c 'import sys; print(sys.executable)')"
+          node_bin="$(command -v node)"
+          [ -x "$python" ] && [[ "$(node --version)" == v22.* ]] || { echo "python or node not as required"; exit 1; }
+          base="$RUNNER_TEMP/q5072d"
+          v=new
+          sha=689339c284e9ebb1952a7efb741937b5a2d70b15
+          [ "$(git rev-parse HEAD^ 2>/dev/null)" = "$sha" ] || { echo "unexpected QA ancestry"; exit 1; }
+          mkdir -p "$base" 2>/dev/null || { echo 'no diagnostic directory'; exit 1; }
+          git worktree add --detach "$base/$v" "$sha" > /dev/null 2>&1 || { echo "no worktree"; exit 1; }
+          mkdir -p "$base/disk-$v" "$base/home-$v" "$base/app-$v/data" "$base/ev-$v" 2>/dev/null &&
+            chmod 1777 "$base/disk-$v" 2>/dev/null || { echo "no scratch"; exit 1; }
+          # The only edit: line 803 of the one test file, in place and on that same line, writes the nested result
+          # (numeric exit, stdout, stderr) as private JSON before the unchanged assertion. Any difference: no edit.
+          cat > "$base/patch.py" <<'PATCH'
+          import sys
+
+          path, dump = sys.argv[1:]
+          old = "    assert result.returncode == 0, result.stdout + result.stderr"
+          before = ('"-n", "2", "-p", "session_probe", *explicit],',
+                    "cwd=REPO, env=env, text=True, capture_output=True, timeout=300)")
+          try:
+              with open(path, encoding="utf-8", newline="") as handle:
+                  lines = handle.read().split("\n")
+          except OSError:
+              print("instrumentation=fallback_no_test_file")
+              sys.exit(0)
+          if len(lines) < 804 or lines[802] != old or (lines[800].strip(), lines[801].strip()) != before:
+              print("instrumentation=fallback_line_803_differs")
+              sys.exit(0)
+          lines[802] = ("    Path(" + repr(dump) + ").write_text(json.dumps({'rc': result.returncode, 'out': result.stdout, "
+                        "'err': result.stderr}), encoding='utf-8'); " + old.strip())
+          with open(path, "w", encoding="utf-8", newline="") as handle:
+              handle.write("\n".join(lines))
+          print("instrumentation=applied")
+          PATCH
+          instr="$("$python" -I -S "$base/patch.py" "$base/$v/tests/test_test_environment.py" "$base/inner-$v.json" 2>/dev/null)"
+          case "$instr" in instrumentation=applied|instrumentation=fallback_no_test_file|instrumentation=fallback_line_803_differs) ;; *) instr=instrumentation=fallback_unknown ;; esac
+          echo "$instr diff_lines_added_deleted=$(git -C "$base/$v" diff --numstat 2>/dev/null | awk '{a+=$1; d+=$2} END {print a+0 "/" d+0}')"
+          cat > "$base/run.sh" <<'RUN'
+          v=$1 python=$2 base=$3 nodedir=$4
+          disk=$(findmnt -T /var/tmp -no FSTYPE) || exit 91
+          printf 'tmp_findmnt=%s var_tmp_findmnt=%s tmp_stat=%s var_tmp_stat=%s\n' "$(findmnt -T /tmp -no FSTYPE)" "$disk" \
+            "$(stat -f -c %T /tmp)" "$(stat -f -c %T /var/tmp)" > "$base/mounts-$v.txt"
+          [[ "$(findmnt -T /tmp -no FSTYPE)" == tmpfs && -n "$disk" && "$disk" != tmpfs && "$disk" != ramfs ]] || exit 91
+          cd "$base/$v" || exit 97
+          exec env -i HOME="$base/home-$v" LANG=C.UTF-8 OUROBOROS_PREFLIGHT_REQUIRE_NODE=1 OUROBOROS_PREFLIGHT_REQUIRE_PLUGINS=1 \
+            PATH="$(dirname "$python"):$nodedir:/usr/local/bin:/usr/bin:/bin" OUROBOROS_AGENT_PYTHON="$python" \
+            OUROBOROS_APP_ROOT="$base/app-$v" OUROBOROS_DATA_DIR="$base/app-$v/data" OUROBOROS_TEST_EVIDENCE_ROOT="$base/ev-$v" \
+            "$python" -I -S scripts/safe_test.py --evidence-dir "$base/ev-$v" -- \
+            "$python" -m pytest -o addopts= -v -rs --tb=long -p no:cacheprovider --junitxml="$base/$v.xml" \
+            "tests/test_test_environment.py::test_every_pytest_process_takes_a_short_sibling_session_root[launcher]" > "$base/$v.log" 2>&1
+          RUN
+          echo "product=$sha"
+          sudo unshare --mount --propagation private -- bash -euc '
+            mount -t tmpfs -o mode=1777,size=2g tmpfs /tmp
+            mount --bind "$1" /var/tmp
+            shift
+            exec setpriv --reuid="$1" --regid="$2" --clear-groups -- "${@:3}"
+          ' x "$base/disk-$v" "$(id -u)" "$(id -g)" bash "$base/run.sh" "$v" "$python" "$base" "$(dirname "$node_bin")" >/dev/null 2>&1
+          code=$?
+          # Only integers and permanent labels leave the runner: no raw log, message, path, argv, environment or token.
+          # The analyzer's own stderr is closed; any failure of it shows as one fixed word.
+          "$python" -I -S - "$code" "$base/$v.xml" "$base/$v.log" "$base/inner-$v.json" "$base/mounts-$v.txt" "$base/$v" "$instr" 2>/dev/null <<'PY'
+          import builtins
+          import json
+          import re
+          import subprocess
+          import sys
+          import xml.etree.ElementTree as ET
+
+          NODE = "tests/test_test_environment.py::test_git_discovery_cannot_escape_to_an_ancestor_checkout"
+          FILE = "tests/test_test_environment.py"
+          WANT = ("tests.test_test_environment", "test_every_pytest_process_takes_a_short_sibling_session_root[launcher]")
+          FS = {"tmpfs", "ext4", "xfs", "btrfs", "overlay", "ramfs", "ext2/ext3", "zfs"}
+          MODULES = {"session_probe", "xdist", "pytest", "_pytest", "execnet", "pluggy", "ouroboros", "tests", "conftest"}
+          INSTR = {"instrumentation=applied", "instrumentation=fallback_no_test_file", "instrumentation=fallback_line_803_differs"}
+          SITE = frozenset(
+              ["xdist/" + n for n in (
+                  "plugin.py dsession.py workermanage.py remote.py report.py looponfail.py newhooks.py scheduler/__init__.py "
+                  "scheduler/each.py scheduler/load.py scheduler/loadfile.py scheduler/loadgroup.py scheduler/loadscope.py "
+                  "scheduler/worksteal.py").split()]
+              + ["_pytest/" + n for n in (
+                  "main.py runner.py python.py terminal.py junitxml.py pathlib.py tmpdir.py capture.py fixtures.py nodes.py "
+                  "config/__init__.py config/argparsing.py config/findpaths.py config/exceptions.py assertion/rewrite.py "
+                  "assertion/__init__.py outcomes.py reports.py skipping.py logging.py warnings.py cacheprovider.py "
+                  "mark/__init__.py mark/structures.py hookspec.py recwarn.py compat.py debugging.py faulthandler.py "
+                  "unraisableexception.py threadexception.py stepwise.py _code/code.py _io/terminalwriter.py").split()]
+              + ["pluggy/" + n for n in "_manager.py _callers.py _hooks.py _result.py _tracing.py _warnings.py".split()]
+              + ["execnet/" + n for n in "gateway_base.py gateway.py multi.py gateway_io.py xspec.py gateway_bootstrap.py rsync.py".split()])
+          PHRASES = [
+              ("usage_header", r"(?m)^(?:ERROR: )?usage: "), ("unrecognized_arguments", r"unrecognized arguments"),
+              ("unrecognized_ci_evidence_dir", r"unrecognized arguments:[^\n]*--ci-evidence-dir"),
+              ("unrecognized_numprocesses_n", r"unrecognized arguments:[^\n]*\s-n(?:\s|$)"),
+              ("argument_error", r"error: argument"), ("unknown_config_option", r"unknown config option"),
+              ("plugin_import_error", r"Error importing plugin|ImportError while loading conftest|ImportError while importing"),
+              ("session_probe_mentioned", r"session_probe"),
+              ("session_probe_import_problem", r"(?:Error importing plugin|No module named)[^\n]*session_probe"),
+              ("junitxml_mentioned", r"junitxml"), ("ci_evidence_dir_mentioned", r"ci-evidence-dir|ci_evidence"),
+              ("error_collecting", r"ERROR collecting"), ("interrupted_during_collection", r"Interrupted: [0-9]+ errors? during collection"),
+              ("import_error", r"\bImportError\b"), ("module_not_found", r"\bModuleNotFoundError\b"),
+              ("conftest_import_failure", r"ConftestImportFailure"), ("fixture_not_found", r"fixture '[^']+' not found"),
+              ("header_error_at_setup", r"(?m)^_{3,} ERROR at setup of"), ("header_error_at_teardown", r"(?m)^_{3,} ERROR at teardown of"),
+              ("header_failures_section", r"(?m)^=+ FAILURES =+$"), ("header_errors_section", r"(?m)^=+ ERRORS =+$"),
+              ("internalerror", r"INTERNALERROR"), ("worker_crashed", r"worker '?gw[0-9]+'? crashed"), ("node_down", r"node down"),
+              ("replacing_crashed_worker", r"replacing crashed worker"),
+              ("xdist_collection_mismatch", r"Different tests were collected between"), ("xdist_mentioned", r"xdist"),
+              ("session_trees_retained_line", r"test session trees retained"), ("safe_test_retained", r"SAFE_TEST_RETAINED"),
+              ("safe_test_boundary", r"SAFE_TEST_BOUNDARY"), ("pytest_assert_detail", r"(?m)^E\s+assert"),
+              ("preflight_mentioned", r"(?i)preflight"), ("require_node_mentioned", r"OUROBOROS_PREFLIGHT_REQUIRE_NODE"),
+              ("node_missing_phrase", r"(?i)\bnode(?:\.js)?\b[^\n]{0,40}(?:not found|missing|unavailable)"),
+              ("permission_denied", r"Permission denied"), ("no_such_file", r"No such file or directory"),
+              ("read_only_filesystem", r"Read-only file system"), ("no_space_left", r"No space left"),
+              ("too_many_open_files", r"Too many open files"), ("address_in_use", r"Address already in use"),
+              ("timeout_phrase", r"[Tt]imed? ?out|Timeout"), ("killed_phrase", r"[Kk]illed|SIGKILL|SIGTERM"),
+              ("traceback_header", r"Traceback \(most recent call last\)"), ("skipped_line", r"(?m)^SKIPPED"),
+          ]
+          WORDS = "passed|failed|errors?|skipped|warnings?|deselected|xfailed|xpassed|rerun"
+
+
+          def small(text):
+              return text if re.fullmatch(r"-?[0-9]{1,6}", text) else "out_of_range"
+
+
+          def run():
+              code, xml_path, log_path, dump_path, mounts_path, tree, instr = sys.argv[1:]
+              instr_label = instr if instr in INSTR else "instrumentation=fallback_unknown"
+              cases, junit, outer = [], "ok", ""
+              try:
+                  cases = list(ET.parse(xml_path).getroot().iter("testcase"))
+              except OSError:
+                  junit = "missing"
+              except ET.ParseError:
+                  junit = "unreadable"
+              tags = {"failure": 0, "error": 0, "skipped": 0}
+              for case in cases:
+                  for row in case:
+                      if row.tag in tags:
+                          tags[row.tag] += 1
+                      if row.tag in ("failure", "error"):
+                          outer += "\n" + str(row.get("message") or "") + "\n" + "".join(row.itertext())
+              bad = sum(1 for c in cases if any(c.find(t) is not None for t in tags))
+              chosen = len(cases) == 1 and (cases[0].get("classname"), cases[0].get("name")) == WANT
+              ok = code == "0" and junit == "ok" and chosen and bad == 0
+              hint = {"91": "tmp_not_private_tmpfs_or_var_tmp_not_disk", "97": "no_worktree"}.get(code, "none")
+              try:
+                  outer = open(log_path, encoding="utf-8", errors="replace").read() + outer
+              except OSError:
+                  pass
+              print(f"## new: {'PASS' if ok else 'FAIL'} outer_exit={small(code)} junit={junit} testcases={len(cases)} "
+                    f"selected={'yes' if chosen else 'no'} not_passed={bad} hint={hint}")
+              print(f"outer_junit_elements: failure={tags['failure']} error={tags['error']} skipped={tags['skipped']} "
+                    f"phase_hint={'call' if tags['failure'] and not tags['error'] else 'setup_teardown_or_collection' if tags['error'] else 'none'}")
+              mounts = {}
+              try:
+                  for part in open(mounts_path, encoding="utf-8", errors="replace").read().split():
+                      key, _, value = part.partition("=")
+                      mounts[key] = value if value in FS else "other"
+              except OSError:
+                  pass
+              print("mount_control: " + " ".join(f"{k}={mounts.get(k, 'unknown')}" for k in
+                                                  ("tmp_findmnt", "tmp_stat", "var_tmp_findmnt", "var_tmp_stat")))
+
+              inner = None
+              try:
+                  with open(dump_path, encoding="utf-8") as handle:
+                      data = json.load(handle)
+                  if (isinstance(data, dict) and type(data.get("rc")) is int
+                          and isinstance(data.get("out"), str) and isinstance(data.get("err"), str)):
+                      inner = data
+              except (OSError, ValueError):
+                  pass
+              if inner:
+                  print(f"source=inner_dump {instr_label} inner_exit={small(str(inner['rc']))} "
+                        f"stdout_chars={len(inner['out'])} stderr_chars={len(inner['err'])}")
+                  text = inner["out"] + "\n" + inner["err"]
+              else:
+                  hints = sorted({int(x) for x in re.findall(r"assert (-?[0-9]{1,4}) == 0", outer)})
+                  print(f"source=outer_text {instr_label} inner_exit=unavailable "
+                        f"outer_assertion_value_hint_not_inner_proof={hints[:4]}")
+                  text = outer
+
+              # Nested pytest facts: only integers and fixed words.
+              for line in re.findall(r"(?m)^(?:=+ )?([0-9]{1,6} (?:" + WORDS + r")(?:, [0-9]{1,6} (?:" + WORDS + r"))*) in [0-9.]+s", text)[:3]:
+                  counts = {w: int(c) for c, w in re.findall(r"([0-9]{1,6}) (" + WORDS + ")", line)}
+                  print("nested_summary: " + " ".join(f"{w}={c}" for w, c in sorted(counts.items())))
+              for a, b in re.findall(r"(?m)^([0-9]{1,3}) workers? \[([0-9]{1,6}) items?\]", text)[:3]:
+                  print(f"nested_xdist_workers_items: workers={int(a)} items={int(b)}")
+              for a, b in re.findall(r"(?m)^created: ([0-9]{1,3})/([0-9]{1,3}) workers", text)[:3]:
+                  print(f"nested_xdist_created: {int(a)}/{int(b)}")
+              if re.search(r"no tests ran", text):
+                  print("nested_fact: no_tests_ran")
+              for kind in ("FAILED", "ERROR"):
+                  tally = {"selected_node": 0, "selected_file_only": 0, "same_file_other_node": 0, "other": 0}
+                  for token in re.findall(r"(?m)^" + kind + r" (\S+)", text):
+                      if token == NODE:
+                          tally["selected_node"] += 1
+                      elif token == FILE:
+                          tally["selected_file_only"] += 1
+                      elif token.startswith(FILE + "::"):
+                          tally["same_file_other_node"] += 1
+                      else:
+                          tally["other"] += 1
+                  if any(tally.values()):
+                      print(f"nested_{kind.lower()}_lines: " + " ".join(f"{k}={v}" for k, v in tally.items()))
+              for label, rx in PHRASES:
+                  k = len(re.findall(rx, text))
+                  if k:
+                      print(f"phrase: {label}={k}")
+              for label, rx in (("errno", r"\[Errno ([0-9]{1,3})\]"), ("signal", r"[Ss]ignal ([0-9]{1,2})"),
+                                ("exit_code_word", r"[Ee]xit(?:ed)? (?:code|status)[: ]+(-?[0-9]{1,4})"),
+                                ("returncode_word", r"returncode[=: ]+(-?[0-9]{1,4})")):
+                  vals = sorted({int(x) for x in re.findall(rx, text)})
+                  if vals:
+                      print(f"int: {label}={vals[:8]}")
+              known = {n for n in dir(builtins) if n.endswith(("Error", "Exception", "Exit", "Interrupt", "Warning"))}
+              known |= {"UsageError", "Exit", "Failed", "Skipped", "CollectError", "ConftestImportFailure",
+                        "CalledProcessError", "TimeoutExpired", "JSONDecodeError", "KeyboardInterrupt"}
+              names = {}
+              for w in re.findall(r"\b([A-Za-z]{2,40}(?:Error|Exception|Exit|Interrupt|Failure|Failed|Skipped|Warning))\b", text):
+                  key = w if w in known else "other"
+                  names[key] = names.get(key, 0) + 1
+              for key, k in sorted(names.items()):
+                  print(f"exception_name: {key}={k}")
+              mods = sorted({w if w in MODULES else "other" for w in re.findall(r"No module named '([A-Za-z0-9_.]{1,60})'", text)})
+              if mods:
+                  print(f"missing_module: {mods}")
+
+              # Frames: tracked-file names of this public SHA and an exact allowlist of pytest/xdist/execnet/pluggy files.
+              try:
+                  raw = subprocess.run(["git", "-C", tree, "ls-files", "-z"], capture_output=True, check=True,
+                                       stdin=subprocess.DEVNULL).stdout.decode("utf-8", "replace")
+                  tracked = {p for p in raw.split("\0") if re.fullmatch(r"[A-Za-z0-9_./-]{1,200}", p)}
+              except (OSError, subprocess.CalledProcessError):
+                  tracked = set()
+              path_rx = r"[A-Za-z0-9_./-]{1,200}\.py"
+              found = []
+              for m in re.finditer(r"File \"(" + path_rx + r")\", line ([0-9]{1,5})|(" + path_rx + r"):([0-9]{1,5})\b", text):
+                  path, n = (m.group(1), m.group(2)) if m.group(1) else (m.group(3), m.group(4))
+                  site = re.search(r"/site-packages/((?:xdist|_pytest|pluggy|execnet)/[A-Za-z0-9_/]{1,60}\.py)$", path)
+                  if site and site.group(1) in SITE:
+                      found.append((m.start(), "site", site.group(1), int(n)))
+                  elif path.startswith(tree + "/") and path[len(tree) + 1:] in tracked:
+                      found.append((m.start(), "tree_exact_under_worktree", path[len(tree) + 1:], int(n)))
+                  elif path.lstrip("/") in tracked:
+                      found.append((m.start(), "tree_name_match_hint", path.lstrip("/"), int(n)))
+                  else:
+                      found.append((m.start(), "other", "", 0))
+              seen, other = [], 0
+              for _, kind, name, n in sorted(found):
+                  if kind == "other":
+                      other += 1
+                  elif (kind, name, n) not in seen:
+                      seen.append((kind, name, n))
+              for kind, name, n in seen[:14]:
+                  print(f"frame_{kind}: {name}:{n}")
+              print(f"frames_listed={min(len(seen), 14)}/{len(seen)} frames_not_listed={other} "
+                    "note=name_match_is_a_hint_not_proof_of_origin")
+              return 0 if ok else 3
+
+
+          try:
+              status = run()
+          except Exception:
+              print("analysis=internal_error")
+              status = 4
+          sys.exit(status)
+          PY
+          rc=$?
+          case "$rc" in 0) exit 0 ;; 3) exit 1 ;; *) echo "analyzer_failed exit=$rc"; exit 1 ;; esac
