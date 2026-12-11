@@ -663,7 +663,7 @@ def write_task_result(
             title = wake_cause_title(metadata)
             own_clock = wake_cause(metadata) == WAKE_CAUSE_OWN_CLOCK
             if title or existing.get("wake_summary"):
-                projected_fields.update(wake_summary=None, fold_read=None)
+                projected_fields.update(wake_summary=None, fold_read=None, wake_summary_own=None)
                 if not (own_clock and (renamed or existing.get("title"))):
                     projected_fields["suggested_name"] = title or existing.get("title") or None
                     # Only a fresh host default has new proof; a same-name legacy row has none.

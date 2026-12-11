@@ -501,10 +501,10 @@ APPEARANCES_COVERED = "room_appearances_covered"
 ROW_SHA_KEY = "$row_sha256"
 
 
-def _unstamped(row: Dict[str, Any]) -> Dict[str, Any]:
-    """A row's content identity without its in-transaction revision stamp (``room_revisions``) and without a
-    stored row's own identity (``ROW_SHA_KEY``)."""
-    return {key: value for key, value in row.items() if key not in ("room_revisions", ROW_SHA_KEY)}
+def _unstamped(row: Dict[str, Any], *also: str) -> Dict[str, Any]:
+    """A row's content identity without its in-transaction revision stamp (``room_revisions``), a stored row's
+    own identity (``ROW_SHA_KEY``) and the keys ``also`` names (the idempotent append: ``reply_attempt``)."""
+    return {key: value for key, value in row.items() if key not in ("room_revisions", ROW_SHA_KEY, *also)}
 
 
 # --- provider threads held once ----------------------------------------------------------------
@@ -653,7 +653,7 @@ def append(root: Any, stream: str, row: Dict[str, Any], *, dispatch: Optional[Di
            appearances: Optional[Iterable[str]] = (), shown_in: Iterable[int] = ()) -> Receipt:
     """Atomically store dialogue and its room facts. Named inbound rows replay their unique receipt;
     dispatch JSON marks them pending. A named Project notice replays only identical text, else
-    ``ProjectNoticeConflict``. Other idempotent writes compare content by room/time, excluding the revision stamp.
+    ``ProjectNoticeConflict``. Other idempotent writes compare content by room/time, excluding revision stamps and the reply's attempt.
     Feed advances each shown unread revision (``also_feed``); ``room_revisions`` records those on the row.
     ``appearances`` are index keys (None delegates to maintenance); ``shown_in`` dates other rooms.
     Provider threads share storage; identity stays whole. ``append_quietly`` owns best-effort fallback.
@@ -684,12 +684,11 @@ def append(root: Any, stream: str, row: Dict[str, Any], *, dispatch: Optional[Di
         if idempotent:
             from ouroboros.chat_chain import source_row_id
 
-            digest = source_row_id(row)
-            candidates = conn.execute(
+            digest = source_row_id(_unstamped(row, "reply_attempt"))  # one row, written with it or without it
+            for existing in conn.execute(
                 f"{_SELECT} INDEXED BY dialogue_room_ts WHERE stream=? AND chat_id IS ? AND ts=?",
-                (stream, columns["chat_id"], columns["ts"])).fetchall()
-            for existing in candidates:
-                if source_row_id(_unstamped(whole_body(conn, existing["body"]))) == digest:
+                (stream, columns["chat_id"], columns["ts"])):
+                if source_row_id(_unstamped(whole_body(conn, existing["body"]), "reply_attempt")) == digest:
                     return _receipt(conn, existing)
         if named or notice:
             notice_scope = (columns["direction"], "project_notice") if notice else ()
@@ -749,8 +748,8 @@ def append(root: Any, stream: str, row: Dict[str, Any], *, dispatch: Optional[Di
 
 
 def revise_text(root: Any, stream: str, seq: int, text: str) -> Dict[str, Any]:
-    """Revise a row's text atomically; retain its allocated span (mapped on export) and all other facts.
-    A thread held by reference stays so; the stored identity becomes the revised whole row's. Returns the row."""
+    """Revise a row's text atomically; keep its allocated span (mapped on export) and other facts, not the old words'
+    writer (``reply_attempt``). A thread held by reference stays so; the stored identity is the revised whole row's."""
     with transaction(root, write=True) as conn:
         existing = conn.execute(f"{_SELECT} WHERE stream=? AND seq=?", (stream, seq)).fetchone()
         if existing is None:
@@ -759,6 +758,7 @@ def revise_text(root: Any, stream: str, seq: int, text: str) -> Dict[str, Any]:
         resolve = _parts(conn, thread_references(_thread(row))) if ROW_SHA_KEY in row else None
         if row.get("text") != text:
             row["text"] = text
+            row.pop("reply_attempt", None)  # no recorded attempt wrote the revised words
             if resolve is not None:
                 from ouroboros.chat_chain import source_row_id
 

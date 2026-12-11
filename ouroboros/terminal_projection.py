@@ -702,8 +702,8 @@ def _project_row(tid: str, row: dict, event: dict, ready: dict, *, delivery: dic
         "status": row["status"], "outcome": outcome, "outcome_phase": phase, "outcome_final": True,
         "wake_silent": row.get("wake_silent") is True, "quiet_effective": quiet,
         **recorded_task_name(row),
-        **{key: row[key] for key in ("wake_summary", "fold_read", "read_spans", "schedule_name")
-           if row.get(key) and not (report and key == "wake_summary")},
+        **{key: row[key] for key in ("wake_summary", "wake_summary_own", "fold_read", "read_spans", "schedule_name")
+           if row.get(key) and not (report and key.startswith("wake_summary"))},
         **({} if report else summary_name_word(row)),  # from the whole result, which this row does not keep
         "outcome_authority": "canonical_task_result_after_finalization",
         # Memory stamps copy the recorded objective; readers interpret it using answer provenance.
