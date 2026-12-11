@@ -1,4 +1,17 @@
+import { fmt } from './i18n.js';
 import { pageNoticesHeld, releasePendingArrival, showToast, watchPageNoticesHeld } from './toast.js';
+
+/** The one toast of a press whose check Git answered and Ouroboros could not save. It speaks from that press's own
+ * answer, or from the refusal that followed it, and names it as this check's finding: the surfaces keep showing the
+ * last saved check (older or newer), never this answer. `then` says what became of the description the press asked for. */
+export function sayUnsavedCheck(answer, then = '') {
+    const sha = String(answer?.latest_short_sha || ''), name = String(answer?.latest_version || '');
+    const found = answer?.available === true
+        ? fmt('This check found update {version} but could not save it. The last saved check stays shown.',
+            { version: name && sha ? `${name} (${sha})` : name || sha })
+        : fmt('This check found no newer update but could not save it. The last saved check stays shown.');
+    showToast(then ? `${found} ${then}` : found, 'warn', { ttl: 15000 });
+}
 
 // Arrival toast memory (owner 8.12): the builds this browser announced, one record in IndexedDB shared by its
 // same-origin windows. A claim is one readwrite transaction on that record: its read, the decision, the toast and its

@@ -22,6 +22,8 @@ import copy
 import json
 import re
 
+import httpx
+import openai
 import pytest
 
 import ouroboros.request_wire_contract as wire
@@ -33,6 +35,8 @@ from ouroboros.request_wire_recovery import (
     request_wire_call_scope,
 )
 from ouroboros.usage_accounting import UsageScope, usage_scope
+from tests._ollama import install_http as install_http
+from tests._openrouter_wire import chunk, completion, isolated as isolated, rows, sse
 
 KIMI = {"error": {"message": "The parameter cache_control is not supported for the requested model",
                   "type": "invalid_request_error"}}
@@ -158,6 +162,187 @@ def _learned(root):
 
 def _has_markers(candidate):
     return "cache_control" in json.dumps(candidate)
+
+
+# Synthetic HTTP responses shaped after #5269's report, not captures from Google or the reporter's proxy.
+GOOGLE_CHAT = "https://generativelanguage.googleapis.com/v1beta/openai/"
+TOOL_FIELD = 'Unknown name "cache_control" at \'tools[34]\': Cannot find field.'
+GOOGLE_ERROR = {"error": {"code": 400, "status": "INVALID_ARGUMENT",
+                          "message": "Invalid JSON payload received. " + TOOL_FIELD}}
+GOOGLE_DETAILS = {"@type": "type.googleapis.com/google.rpc.BadRequest", "fieldViolations": [
+    {"field": "tools[34]", "description": GOOGLE_ERROR["error"]["message"]},
+]}
+TOOL_PATH = "tools[34].cache_control"
+
+
+def _forward(reply, **overrides):
+    """A gateway's neutral error carrying the upstream reply whole, as OpenRouter forwards one."""
+    return {"error": {"code": 400, "message": "Provider returned error",
+                      "metadata": {"raw": json.dumps(reply), "provider_name": "Google"}, **overrides}}
+
+
+@pytest.fixture
+def gateway(install_http, isolated, monkeypatch):
+    """The ordinary LLMClient.chat over the OpenAI SDK; the peer answers the first POST with ``refusal``."""
+    def setup(base_url="https://gateway.example/v1", *, refusal=None, stream=False, refuse_every=False):
+        monkeypatch.setenv("OPENAI_COMPATIBLE_BASE_URL", base_url)
+        monkeypatch.setenv("OPENAI_COMPATIBLE_API_KEY", "inert-fixture")
+        monkeypatch.delenv("OUROBOROS_PROMPT_CACHE_TTL", raising=False)
+        seen = []
+
+        def peer(request):
+            if not request.url.path.endswith("/chat/completions"):
+                return httpx.Response(404, json={"detail": "Not Found"})
+            seen.append((str(request.url), json.loads(request.content)))
+            if refusal is not None and (len(seen) == 1 or refuse_every):
+                return httpx.Response(400, json=refusal)
+            if stream:
+                frame = chunk({"role": "assistant", "content": "done"}, "stop", usage=completion()["usage"])
+                return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=sse(frame))
+            return httpx.Response(200, json=completion())
+
+        install_http(peer)
+        tools = [{"type": "function", "function": {"name": f"inert_{i:02}", "description": "No operation",
+                  "parameters": {"type": "object", "properties": {}}}} for i in range(35)]
+        tools[2]["function"]["parameters"]["properties"]["cache_control"] = {"type": "string"}
+        messages = _transcript()
+        original = copy.deepcopy((tools, messages))
+        client = LLMClient()
+
+        def chat():
+            result, _ = client.chat(model="openai-compatible::gemini-4-neon", messages=messages, tools=tools,
+                                    reasoning_effort="high", max_tokens=512, stream=stream)
+            assert (tools, messages) == original
+            assert result["content"] == "done"
+
+        return chat, seen
+
+    return setup
+
+
+def _tool_marks(body):
+    return [i for i, tool in enumerate(body["tools"]) if "cache_control" in tool]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_direct_gemini_omits_only_the_tool_envelope_marker(gateway, stream):
+    chat, seen = gateway(GOOGLE_CHAT, stream=stream)
+    chat()
+    [(url, wire)] = seen
+    assert url == GOOGLE_CHAT + "chat/completions"
+    assert wire.get("stream", False) is stream
+    assert len(wire["tools"]) == 35 and not _tool_marks(wire)
+    assert wire["tools"][2]["function"]["parameters"]["properties"]["cache_control"] == {"type": "string"}
+    assert _markers(wire) == [{"type": "ephemeral", "ttl": "1h"}] * 3
+    assert wire["model"] == "gemini-4-neon" and wire["reasoning_effort"] == "high"
+
+
+@pytest.mark.parametrize("reply", [
+    GOOGLE_ERROR, [GOOGLE_ERROR], {"error": {"message": TOOL_FIELD}},
+    {"error": {**GOOGLE_ERROR["error"], "details": [GOOGLE_DETAILS]}},
+    [{**GOOGLE_ERROR, "usage": {"prompt_tokens": 5, "completion_tokens": 0, "total_tokens": 5, "cost": 0.125}}],
+    {**_forward(GOOGLE_ERROR), "usage": {"prompt_tokens": 5, "total_tokens": 5, "cost": 0.125,
+                                        "cost_details": {"upstream_inference_prompt_cost": 0.125,
+                                                         "upstream_inference_completions_cost": 0.0}}},
+    _forward(GOOGLE_ERROR), _forward([GOOGLE_ERROR]), _forward(GOOGLE_ERROR, message=GOOGLE_ERROR["error"]["message"]),
+], ids=["object", "singleton", "bare-message", "details", "singleton-prompt-billed", "forwarded-prompt-billed",
+        "forwarded-object", "forwarded-singleton", "forwarded-same-message"])
+@pytest.mark.parametrize("stream", [False, True])
+def test_googles_tool_marker_refusal_retries_once_then_reuses_the_successful_shape(gateway, isolated, reply, stream):
+    chat, seen = gateway(refusal=reply, stream=stream)
+    chat()
+    chat()  # same client and endpoint, a new logical call
+    first, repaired, later = [body for _, body in seen]
+    assert _tool_marks(first) == [34]
+    assert first["tools"][34].pop("cache_control") == {"type": "ephemeral", "ttl": "1h"}
+    assert repaired == first == later  # message markers, effort and the function's own property stay
+    assert len(_markers(repaired)) == 3 and "cache_control" in repaired["tools"][2]["function"]["parameters"]["properties"]
+    assert _learned(isolated) == ["tools.cache_control"]
+    assert len({row["attempt_id"] for row in rows(isolated)}) == 3
+
+
+def test_a_refused_repair_teaches_nothing(gateway, isolated):
+    chat, seen = gateway(refusal=GOOGLE_ERROR, refuse_every=True)
+    with pytest.raises(openai.BadRequestError):
+        chat()
+    assert [_tool_marks(body) for _, body in seen] == [[34], []]
+    assert _learned(isolated) == []
+
+
+# Not Google's positive refusal: an unclear or contradictory reason, an unmarked index, or started output.
+# The base classifier reads none of these, so the first refusal stands exactly as before #5269.
+@pytest.mark.parametrize("reply", [
+    {"error": {**GOOGLE_ERROR["error"], "message": GOOGLE_ERROR["error"]["message"].replace("[34]", "[2]")}},
+    {"error": {"message": TOOL_FIELD.replace("tools[34]", "tools[2].function.parameters.properties")}},
+    {"error": {"message": TOOL_FIELD + '\nUnknown name "strict": Cannot find field.'}},
+    {"error": {"message": "Previous response: " + TOOL_FIELD}},
+    {"error": {**GOOGLE_ERROR["error"], "code": 429, "status": "RESOURCE_EXHAUSTED"}},
+    {"error": {**GOOGLE_ERROR["error"], "details": [GOOGLE_DETAILS, {"@type": "type.googleapis.com/google.rpc.QuotaFailure"}]}},
+    {"error": {**GOOGLE_ERROR["error"], "details": [{**GOOGLE_DETAILS, "fieldViolations": [
+        {"field": "tools[2]", "description": GOOGLE_ERROR["error"]["message"]}]}]}},
+    {"error": {**GOOGLE_ERROR["error"], "type": "authentication_error"}},
+    _forward(GOOGLE_ERROR, type="authentication_error"),
+    _forward(GOOGLE_ERROR, message="Rate limit exceeded"),
+    [{**GOOGLE_ERROR, "choices": [{"index": 0, "message": {"role": "assistant", "content": "partial"}}]}],
+    [{**GOOGLE_ERROR, "usage": {"completion_tokens": 1}}],
+    [{**GOOGLE_ERROR, "usage": {"completion_tokens_details": {"audio_tokens": 2}}}],
+    [{**GOOGLE_ERROR, "usage": {"prompt_tokens": 5, "total_tokens": 9}}],
+    {**_forward(GOOGLE_ERROR), "usage": {"cost_details": {"upstream_inference_completions_cost": 0.25}}},
+    _forward({**GOOGLE_ERROR, "usage": {"cost_details": {"upstream_inference_completions_cost": 0.25}}}),
+    {"error": {"message": TOOL_FIELD.replace("[34]", f"[{'9' * 5000}]")}},
+    [GOOGLE_ERROR, GOOGLE_ERROR],
+], ids=["unmarked-index", "nested-property", "second-field", "cited", "quota-code", "quota-details",
+        "details-other-index", "typed-auth", "forwarded-auth", "forwarded-rate-limit", "output-choices",
+        "output-tokens", "output-audio", "output-in-total", "output-billed-by-gateway",
+        "output-billed-in-forwarded-body", "outsize-tool-index", "two-errors"])
+def test_an_unclear_or_started_google_refusal_keeps_the_first_failure(gateway, isolated, reply):
+    chat, seen = gateway(refusal=reply, stream=True)
+    with pytest.raises(openai.BadRequestError) as error:
+        chat()
+    assert error.value.response.json() == reply
+    assert [_tool_marks(body) for _, body in seen] == [[34]]
+    assert _learned(isolated) == []
+
+
+# Other gateways' dialects keep the base classifier's POSTs exactly (recorded on ab9c3057).
+PYDANTIC_TTL_ECHO = {"object": "error", "type": "BadRequestError", "param": None, "code": 400, "message": (
+    "[{'type': 'extra_forbidden', 'loc': ('body', 'tools', 34, 'cache_control'), "
+    "'msg': 'Extra inputs are not permitted', 'input': {'type': 'ephemeral', 'ttl': '1h'}}]")}
+
+
+@pytest.mark.parametrize("reply,learned", [
+    (PYDANTIC_TTL_ECHO, "cache_control.ttl"),
+    ({"error": {"message": "tools.34.cache_control: Extra inputs are not permitted; input: "
+                           + json.dumps({"type": "ephemeral", "ttl": "1h"})}}, "cache_control.ttl"),
+    ({"error": {"message": "tools.34.cache_control.ttl: Extra inputs are not permitted"}}, "cache_control.ttl"),
+    ({"error": {"message": f"litellm.BadRequestError: OpenAIException - Unknown parameter: '{TOOL_PATH}'.",
+                "type": "None", "param": None, "code": "400"}}, "tools.cache_control"),
+    ({"error": {"message": f"litellm.BadRequestError: Unknown parameter: '{TOOL_PATH}'.",
+                "type": "bad_request", "param": None, "code": "400"}}, "tools.cache_control"),
+    ({"message": "Previous diagnostic: tools.34.cache_control: Extra inputs are not permitted", "code": 400},
+     "tools.cache_control"),
+    ({"error": {"param": TOOL_PATH, "message": ""}}, None),
+    ({"error": {"param": TOOL_PATH, "message": "Bad request", "code": "invalid_request_error"}}, None),
+    ({"error": {"message": "litellm.BadRequestError: VertexAIException - " + json.dumps(GOOGLE_ERROR),
+                "type": None, "param": None, "code": "400"}}, None),
+], ids=["pydantic-ttl-echo", "json-ttl-echo", "ttl-only", "litellm-none", "litellm-bad-request", "flat-citation",
+        "param-empty-message", "param-generic-message", "litellm-quoting-google"])
+def test_other_gateway_dialects_keep_the_base_posts(gateway, isolated, reply, learned):
+    chat, seen = gateway(refusal=reply)
+    if learned is None:
+        with pytest.raises(openai.BadRequestError):
+            chat()
+        assert [_tool_marks(body) for _, body in seen] == [[34]] and _learned(isolated) == []
+        return
+    chat()
+    first, repaired = [body for _, body in seen]
+    if learned == "tools.cache_control":
+        assert first["tools"][34].pop("cache_control") == {"type": "ephemeral", "ttl": "1h"}
+    else:  # the ttl goes from every marker, every marker stays
+        assert _tool_marks(repaired) == [34] and _markers(repaired) == [{"type": "ephemeral"}] * 4
+        for holder in LLMClient._payload_cache_breakpoints(first):
+            assert holder["cache_control"].pop("ttl") == "1h"
+    assert first == repaired and _learned(isolated) == [learned]
 
 
 # ---------------------------------------------------------------------------

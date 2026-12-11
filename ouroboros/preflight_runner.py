@@ -995,7 +995,7 @@ def _add_hermetic_worktree(repo, worktree, timeout: float = 60) -> tuple[int, st
     return 124 if rc is None else rc, error or f"git worktree add ended by signal {-rc}", unproven
 
 
-def _release_hermetic_tree(repo, temp_root, worktree, worktree_added: bool, unproven: str) -> None:
+def _release_hermetic_tree(repo, temp_root, worktree, worktree_added: bool, unproven: str) -> tuple[str, bool] | None:
     """Delete the disposable tree, unless a contained lane left its teardown unproven.
 
     ``worktree_added`` means a ``worktree add`` was attempted, so Git may list this exact path whatever the add
@@ -1011,22 +1011,24 @@ def _release_hermetic_tree(repo, temp_root, worktree, worktree_added: bool, unpr
     keeps its own folder and everything else goes (``retained_folders``), the
     worktree's registration with it unless the marker sits in that worktree.
     Once its writers are gone, allow ``remove_worktree_registration`` to override
-    a Git-listed ``initializing`` lock on this owned worktree."""
+    a Git-listed ``initializing`` lock on this owned worktree.
+    Return ``(why, marker_published)`` when retaining the whole tree, otherwise None."""
     from ouroboros.test_environment import release_except_retained, retain_tree, retained_folders
     from ouroboros.test_evidence import remove_scratch_tree
     kept = {} if unproven else retained_folders(temp_root)
     if unproven or temp_root in kept:
-        retain_tree(temp_root, f"hermetic preflight: {unproven or 'retention marker or unreadable subtree'}")
-        return
+        why = f"hermetic preflight: {unproven or 'retention marker or unreadable subtree'}"
+        return why, retain_tree(temp_root, why)
     if worktree_added and worktree not in kept:
         from ouroboros.worktree_removal import remove_worktree_registration
-        if why := remove_worktree_registration(repo, worktree, override_initializing=True):
-            retain_tree(temp_root, f"git worktree removal failed: {why}")
-            return
+        if removal := remove_worktree_registration(repo, worktree, override_initializing=True):
+            why = f"git worktree removal failed: {removal}"
+            return why, retain_tree(temp_root, why)
     if kept:
         release_except_retained(temp_root, kept, remove_scratch_tree)
     else:
         remove_scratch_tree(temp_root)
+    return None
 
 
 def _assemble_live_source(repo, worktree, evidence):

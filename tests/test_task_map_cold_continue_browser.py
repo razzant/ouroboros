@@ -16,13 +16,14 @@ from tests.test_task_map_browser import (
     TEAM_GONE,
     WENT_ON_ENDED,
     _live,
+    _read_on_past_team,
+    _read_work_around,
     _reads_a_line,
     _refused_after_move,
     _set_state,
     _settle,
     _skip_without_smoke,
     _team_rows,
-    _to_work,
     _work_rows,
 )
 
@@ -62,21 +63,12 @@ def test_hidden_main_back_uses_only_a_delivered_continue_edge(engine, delivered)
         page.locator('#chat-messages > .chat-live-card[data-task-id="r-near"]').wait_for()
         _set_state(page, room, _live("r-root", "r-near", "r-far"))
         _settle(page)
-        _to_work(page, room, "r-root", _team_rows())
+        _read_work_around(page, room, "r-root", _team_rows())
         assert any(line.startswith("Row block 3") for line in _reads_a_line(page))
         room["emit"]([_done("r-root", _at("23:16"))])
         page.locator('#chat-messages > .chat-live-card[data-task-id="r-root"][data-finished="1"]').wait_for()
         _set_state(page, room, _live("r-near", "r-far"))
-        _to_work(page, room, "r-far", _work_rows("r-far", 30))
-        # Move the feed itself, not a card's inner scrollbox. Retry the scroll observation if layout was still settling.
-        page.locator(BACK).evaluate("button => button.focus({preventScroll: true})")
-        page.wait_for_function(f"""() => {{
-            if (({TEAM_GONE})()) return true;
-            const feed = document.querySelector('#chat-messages');
-            feed.scrollTop = feed.scrollHeight - feed.clientHeight;
-            feed.dispatchEvent(new Event('scroll'));
-            return false;
-        }}""", polling=100, timeout=6000)
+        _read_on_past_team(page, room)
 
         # Model the document's visibility, not OS-level tab hiding; leave Main mounted with its Back bookmark.
         refused = _refused_after_move(page)

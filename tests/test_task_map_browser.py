@@ -553,9 +553,13 @@ MID_FLIGHT = """([root, to]) => new Promise((done) => { const map = (""" + MAP_E
         const seen = {flying: Boolean(map.querySelector('.fly')), target: token?.closest('.task-map-node').dataset.id || ''};
         token?.click(); done(seen); };
     requestAnimationFrame(step); })"""
-LANDED = """root => { const m = (""" + MAP_EL + """)(root);
+MAP_LANDED = """root => { const m = (""" + MAP_EL + """)(root);
+    const lead = m.querySelector('.task-map-wire.node[data-k="l:l2"]');
+    const d = lead?.getAttribute('d');
+    const length = d && !/NaN|Infinity/.test(d) ? lead.getTotalLength() : 0;
     return {moving: m.querySelectorAll('.fly, .ghost').length,
         broken: [...m.querySelectorAll('.task-map-wire')].filter((p) => /NaN/.test(p.getAttribute('d') || 'NaN')).length,
+        leadWire: Number.isFinite(length) && length > 0,
         sel: m.querySelector('.task-map-node[aria-pressed="true"]')?.dataset.id || ''}; }"""
 ROW_TOP = """id => document.querySelector(`.chat-live-card[data-task-id="${id}"] [data-live-title]`).getBoundingClientRect().top"""
 
@@ -588,15 +592,16 @@ def test_a_flight_runs_its_frames_and_newcomers_above_the_reader_keep_the_map(en
         page.locator('.task-map-node[data-id="w-root"]:not(.ghost) .task-map-token').tap()
         flight = page.evaluate(FLIGHT, ["w-root", 45])
         assert flight["positions"] >= 6 and flight["fly"] >= 6, flight
-        page.wait_for_function(f"() => ({LANDED})('w-root').sel === 'w-root' && !({LANDED})('w-root').moving")
+        page.wait_for_function(f"() => ({MAP_LANDED})('w-root').sel === 'w-root' && !({MAP_LANDED})('w-root').moving")
         page.locator('.task-map-node[data-id="l2"]:not(.ghost) .task-map-token').tap()
         assert page.evaluate(MID_FLIGHT, ["w-root", "w-root"]) == {"flying": True, "target": "w-root"}
-        page.wait_for_function(f"() => !({LANDED})('w-root').moving")
-        assert page.evaluate(LANDED, "w-root") == {"moving": 0, "broken": 0, "sel": "w-root"}
+        page.wait_for_function(f"() => !({MAP_LANDED})('w-root').moving")
+        assert page.evaluate(MAP_LANDED, "w-root") == {"moving": 0, "broken": 0, "leadWire": True, "sel": "w-root"}
         page.emulate_media(reduced_motion="reduce")
         page.locator('.task-map-node[data-id="l2"]:not(.ghost) .task-map-token').tap()
         flight = page.evaluate(FLIGHT, ["w-root", 12])
         assert flight["positions"] <= 2 and not flight["fly"], flight
+        assert page.evaluate(MAP_LANDED, "w-root") == {"moving": 0, "broken": 0, "leadWire": True, "sel": "l2"}
 
         # Read below another root's untouched overview: helpers arriving under it change neither its height nor the read
         # line, and each stays reachable behind the Team door. Back in view, it lays itself out at its next change.
@@ -1158,9 +1163,10 @@ def _reads_a_line(page):
     return page.evaluate(LINES, "r-a")
 
 
-def _to_work(page, room, task, rows):
+def _to_work(page, room, task, rows=None):
     """From the room's work list to `task`; a work its pages do not hold is read around it (`rows`)."""
-    room["rows"][:] = rows
+    if rows is not None:
+        room["rows"][:] = rows
     page.locator("#page-chat .rw-trigger").click()
     page.locator(f'#page-chat .rw-row[data-id="{task}"] .rw-main').click()
     page.locator(f'#chat-messages > .chat-live-card[data-task-id="{task}"]').wait_for()
@@ -1309,6 +1315,41 @@ INSIDE = """id => { window.openings = [];
     .observe(document.querySelector(`#chat-messages > .chat-live-card[data-task-id="${id}"]`), {subtree: true, attributes: true,
         attributeOldValue: true, attributeFilter: ['data-expanded', 'open', 'data-map-place']}); }"""
 TEAM_GONE = "() => !document.querySelector('.chat-live-card:is([data-task-id=\"r-a\"], [data-task-id=\"r-root\"])')"
+
+
+def _read_work_around(page, room, task, rows):
+    """Only an explicit history read around this work sees its page; a newest refresh cannot mount it."""
+    respond = card_b._respond({"rows": rows})
+
+    def addressed(request):
+        url = urlparse(request.url)
+        return url.path == "/api/chat/history" and parse_qs(url.query).get("around") == [f"task:{task}"]
+
+    def around_work(route):
+        if addressed(route.request):
+            respond(route)
+        else:
+            route.fallback()
+
+    assert page.locator(f'#chat-messages > .chat-live-card[data-task-id="{task}"]').count() == 0
+    page.route("**/api/chat/history**", around_work)
+    with page.expect_request(addressed):
+        _to_work(page, room, task)
+
+
+def _read_on_past_team(page, room):
+    """Leave the team's old page to the real pager, with room to scroll past it even at phone width."""
+    tail = [{**row, "history_id": f"rh-r-far-tail-{i}"} for i, row in enumerate(_words(23, 39))]
+    _read_work_around(page, room, "r-far", _work_rows("r-far", 30) + tail)
+    # Back can already be visible from the previous jump. Wait for the new landing to hand focus to r-far before
+    # scrolling the feed to a later message. A wheel at a fixed point can hit a nested scroller or an already-clamped feed.
+    page.wait_for_function("""() => !!document.activeElement?.closest('#chat-messages > .chat-live-card[data-task-id="r-far"]')""",
+                           timeout=6000)
+    page.locator(f'#chat-messages > [data-history-id="{tail[-1]["history_id"]}"]').evaluate(
+        "row => row.scrollIntoView({block: 'center', behavior: 'instant'})")
+    page.wait_for_function(TEAM_GONE, timeout=6000)
+
+
 # A card's distance below the top of the band read (project_read_state.js readBand: the bar's bottom plus its edge).
 BAND_GAP = """id => { const bar = document.querySelector('#page-chat .chat-page-header');
     const tint = bar.querySelector(':scope > .room-edge[data-edge="tint"]');
@@ -1369,7 +1410,10 @@ def test_back_to_a_helpers_line_whose_work_went_on_in_a_project_lands_on_its_por
         page.locator('#chat-messages > .chat-live-card[data-task-id="r-near"]').wait_for()
         _set_state(page, room, _live("r-root", "r-near", "r-far"))
         _settle(page)
-        _to_work(page, room, "r-root", team)
+        if order in LET_GO:
+            _read_work_around(page, room, "r-root", team)
+        else:
+            _to_work(page, room, "r-root", team)
         _reads_a_line(page)
         if order == "before leaving":
             room["emit"](WENT_ON)
@@ -1379,16 +1423,7 @@ def test_back_to_a_helpers_line_whose_work_went_on_in_a_project_lands_on_its_por
             room["emit"](WENT_ON[:1] if order == "let go" else [_done("r-root", _at("23:15"))])
             page.locator('#chat-messages > .chat-live-card[data-task-id="r-root"][data-finished="1"]').wait_for()
             _set_state(page, room, _live("r-near", "r-far"))
-            _to_work(page, room, "r-far", _work_rows("r-far", 30))
-            # The reader reads on below it until the team's page goes: a wheel while the landing still flies may let
-            # nothing go (chat.js settleHistoryViewport waits for it), so a loaded machine can need more than three.
-            page.mouse.move(width // 2, height // 2)
-            for step in range(12):
-                page.mouse.wheel(0, 200)
-                page.wait_for_timeout(300)
-                if step >= 2 and page.evaluate(TEAM_GONE):
-                    break
-            page.wait_for_function(TEAM_GONE)
+            _read_on_past_team(page, room)
             room["emit"](WENT_ON[1:])
         else:
             _to_work(page, room, "r-near", team)

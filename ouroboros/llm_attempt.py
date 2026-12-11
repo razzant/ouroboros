@@ -35,6 +35,7 @@ from ouroboros.transport_custody import (  # noqa: F401 -- shared with the catal
     submitted_processing_mode,
 )
 from ouroboros.request_wire_contract import physical_candidate_bytes as _canonical_candidate_bytes
+from ouroboros.request_wire_google import google_chat_endpoint
 from ouroboros.request_wire_recovery import prepare_wire_payload_for_send
 from ouroboros.transport_custody import (  # noqa: F401 -- consumers import these two scopes through this module
     ProcessingNotStarted, ProviderNotDispatched, YieldedToOwnerTurn, attempt_end_known, is_loopback_base_url,
@@ -407,8 +408,10 @@ def _sent_start(payload: Dict[str, Any], parts: Any) -> Dict[str, Any]:
         return {}
 
 
-def attach_processing_receipt(target: Dict[str, Any], usage: Dict[str, Any], *, attempt_ids: list[str] | None = None) -> None:
-    """Project the matching terminal attempt; never reconstruct a pre-fallback mode."""
+def attach_processing_receipt(target: Dict[str, Any], usage: Dict[str, Any], *, attempt_ids: list[str] | None = None,
+                              stated: Tuple[str, ...] = ()) -> None:
+    """Project the matching terminal attempt; never reconstruct a pre-fallback mode. ``stated``: the tiers its
+    stream's frames said, read by the receipt alone (``processing_receipt``), never written into ``usage``."""
     from ouroboros._usage_response import processing_receipt
 
     provider = str(target.get("provider") or "")
@@ -430,7 +433,7 @@ def attach_processing_receipt(target: Dict[str, Any], usage: Dict[str, Any], *, 
     requested = (capture.processing_preference if matched
                  else str(target.get("processing_preference") or ""))
     submitted = capture.submitted_processing_mode if matched else ""
-    receipt = processing_receipt(provider, usage, requested=requested, submitted_native=submitted)
+    receipt = processing_receipt(provider, usage, requested=requested, submitted_native=submitted, stated=stated)
     if receipt is not None:
         usage["processing"] = receipt
 
@@ -1158,7 +1161,8 @@ class _PayloadCachePolicyMixin:
         their slots between the tool schemas and the messages, the first that asked for an hour,
         ``system_cache_first_1h``, promoting the kept marks as it would from its slot; the marks of the tool
         results that server is sent as strings, ``tool_cache_marks``, stand in their own slots with their own
-        hours, ``_with_gone_tool_marks``).
+        hours, ``_with_gone_tool_marks``). Google's own Chat endpoint never gets it: Google refuses it (#5269,
+        ``request_wire_google``).
         A tool-free payload therefore stays uncached HERE, and system/messages never gain a
         marker they did not declare; a tool-free lane is cached only by DECLARING its stable
         prefix at the caller, as the review surfaces and the safety supervisor do via
@@ -1193,10 +1197,11 @@ class _PayloadCachePolicyMixin:
         note: Optional[Dict[str, Any]] = None
         if _route_normalizes_cache_breakpoints(target):
             tools = payload.get("tools") if isinstance(payload.get("tools"), list) else []
+            google = target.get("provider") == "openai-compatible" and google_chat_endpoint(target.get("base_url"))
             joined = int((target.get("wire_layout") or {}).get("system_cache_marks") or 0)  # gone with the list
             gone = (target.get("wire_layout") or {}).get("tool_cache_marks") or []  # local tool rows' marks (#4691)
             breakpoints = _with_gone_tool_marks(payload, breakpoints, gone)
-            if len(breakpoints) + joined < self._MAX_CACHE_BREAKPOINTS and not any(
+            if not google and len(breakpoints) + joined < self._MAX_CACHE_BREAKPOINTS and not any(
                 isinstance(t, dict) and isinstance(t.get("cache_control"), dict) for t in tools
             ):
                 for tool in reversed(tools):

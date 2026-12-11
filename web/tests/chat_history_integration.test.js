@@ -2834,9 +2834,13 @@ test('a successful Main history response under the archive carries no read recei
         return this.dataset.historyId === 'chat:1' ? box(60, 80) : oldRect.call(this);
     };
     t.after(() => { ElementStub.prototype.getBoundingClientRect = oldRect; });
-    await f.instance.refreshHistory({ revision: 1 });
+    // The ordinary open read exposes the door when it handles the registry refusal.
+    const hydrationDeadline = Date.now() + 1000;
+    while (f.door()?.hidden !== false && Date.now() < hydrationDeadline) await drain(1);
+    assert.equal(f.door()?.hidden, false, 'initial hydration offers the archive');
     const historyReads = () => f.calls.filter(url => url.pathname === '/api/chat/history').length;
     const before = historyReads();
+    assert.equal(before, 1, 'only the initial Main read has fetched history');
     await f.dispatch(f.door());
     assert.equal(f.instance.archiveOpen(), true);
     await drain();

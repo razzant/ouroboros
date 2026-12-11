@@ -1299,6 +1299,7 @@ class UpdateStatusResponse(TypedDict, total=False):
     dirty_preview: List[str]
     warnings: List[str]
     check_ok: Optional[bool]
+    check_saved: bool  # only false: this fetching check's Git result stands, but it was not saved
     available: bool
     safe_to_apply: bool
     checked_at: str

@@ -1153,7 +1153,7 @@ def run_chat_viewport_smoke(
                 assert abs(card_top(page, anchor_id) - delayed_anchor_before) <= 6
                 assert not jump_state(page)["dotHidden"]
 
-                # Mermaid renders a detached clone after the remote handler has
+                # Release the off-screen drawing after the remote handler has
                 # returned. Its late mount must use the captured remote boundary.
                 set_remaining(page, 0)
                 put_at_viewport_top(page, anchor_selector)
@@ -1162,12 +1162,9 @@ def run_chat_viewport_smoke(
                         window.__releaseMermaid = null;
                         window.mermaid = {
                             initialize() {},
-                            async run({nodes}) {
+                            async render() {
                                 await new Promise(resolve => { window.__releaseMermaid = resolve; });
-                                for (const node of nodes) {
-                                    node.style.height = '420px';
-                                    node.innerHTML = '<svg viewBox="0 0 100 420" height="420"><text y="20">Late diagram</text></svg>';
-                                }
+                                return {svg: '<svg viewBox="0 0 100 420" width="100" height="420"><text y="20">Late diagram</text></svg>'};
                             },
                         };
                     }"""
@@ -1178,12 +1175,14 @@ def run_chat_viewport_smoke(
                     "content": "Late viewport diagram\n\n```mermaid\ngraph TD; A-->B\n```",
                 })
                 page.wait_for_function("() => typeof window.__releaseMermaid === 'function'")
+                diagram = page.locator(".chat-bubble.assistant", has_text="Late viewport diagram").locator(".md-mermaid")
+                assert diagram.locator("svg").count() == 0
+                diagram_height_before = diagram.evaluate("el => el.getBoundingClientRect().height")
                 diagram_anchor_before = card_top(page, anchor_id)
                 page.evaluate("() => window.__releaseMermaid()")
-                page.locator(
-                    ".chat-bubble.assistant", has_text="Late viewport diagram"
-                ).locator(".md-mermaid svg").wait_for(state="attached", timeout=10_000)
+                diagram.locator(".md-mermaid-scroll > svg").wait_for(state="attached", timeout=10_000)
                 page.evaluate(_SETTLE_TWO_FRAMES)
+                assert diagram.evaluate("el => el.getBoundingClientRect().height") > diagram_height_before
                 assert abs(card_top(page, anchor_id) - diagram_anchor_before) <= 6
                 assert jump_state(page)["dotCount"] == 1
 

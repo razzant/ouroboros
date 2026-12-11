@@ -460,4 +460,7 @@ class _GigaChatLaneMixin:
             usage["processing"] = processing_receipt(
                 "gigachat", usage, requested=target["processing_preference"])
         attach_processing_receipt(target, usage)
+        from ouroboros._usage_settlement import settled_cost_facts
+
+        usage.update(settled_cost_facts(usage))  # the owner's tariff its attempt pinned (``manual_pricing``)
         return message, usage

@@ -146,7 +146,7 @@ def _assert_row(card):
 
 @pytest.mark.parametrize("engine", ["chromium", "webkit"])
 def test_failed_check_row_live_expanded_finished_and_replayed(direct_server_with_data, monkeypatch, engine):
-    from playwright.sync_api import sync_playwright
+    from playwright.sync_api import expect, sync_playwright
 
     fixture = direct_server_with_data
     data_dir, url = fixture["data_dir"], fixture["url"]
@@ -166,6 +166,17 @@ def test_failed_check_row_live_expanded_finished_and_replayed(direct_server_with
         browser = _launch(pw, engine)
         try:
             page = browser.new_page(viewport={"width": 1280, "height": 900}, color_scheme="light")
+            hold_history, held_history = False, []
+
+            def hold_history_reply(route):
+                # Register before navigation so even an in-flight read is fenced when its response arrives.
+                response = route.fetch()
+                if hold_history:
+                    held_history.append((route, response))
+                else:
+                    route.fulfill(response=response)
+
+            page.route("**/api/chat/history**", hold_history_reply)
             page.goto(url, wait_until="domcontentloaded")
             page.fill("#chat-input", f"{MARKER}: make the report final and verify it.")
             page.click("#chat-send")
@@ -184,20 +195,30 @@ def test_failed_check_row_live_expanded_finished_and_replayed(direct_server_with
             assert f"Criterion: {CRITERION}" in body
             page.screenshot(path=str(shots / f"{engine}-light-1280-live-expanded.png"), full_page=True)
 
+            # Settling refreshes history. Its reply must not supply the fourth call to this live card.
+            hold_history = True
+            with model.lock:
+                assert model.main == 2, "the model advanced before history was held"
             model.release.set()
             page.wait_for_function(
                 f"() => ['Done', 'Done with warnings', 'Failed', 'Stopped'].includes(document.querySelector("
                 f"'.chat-live-card[data-task-id=\"{task_id}\"] [data-live-phase]')?.textContent)", timeout=180_000)
             assert card.locator("[data-live-phase]").first.inner_text() == "Done", "a failed check is not a failed task"
-            # "Done" shows first beside "Finalizing…" (the final answer's own frame); task_metrics and task_done
-            # follow it on the control lane, the calls' live frames ride telemetry behind them: the finished counts
-            # are the settled card's.
+            # "Done" can show beside "Finalizing…". The live call totals can arrive even after data-finished.
             page.wait_for_selector(f'.chat-live-card[data-task-id="{task_id}"][data-finished="1"]', timeout=120_000)
             assert card.locator("[data-live-phase]").first.inner_text() == "Done"
             _assert_row(card)
             # two checks, the fix and the finish_task completion act, each counted once
-            assert "4 tool calls" in card.inner_text()
+            calls = _lines(card).locator(".chat-live-line-head > .chat-live-line-title").filter(
+                has_text=re.compile(r"^\d+ tool calls?\b"))
+            expect(calls).to_have_text("4 tool calls", timeout=30_000)
+            expect(calls).to_be_visible()
+            assert card.get_attribute("data-finished") == "1"
+            assert card.locator("[data-live-phase]").first.inner_text() == "Done"
             page.screenshot(path=str(shots / f"{engine}-light-1280-done.png"), full_page=True)
+            hold_history = False
+            for route, response in held_history:
+                route.fulfill(response=response)
 
             # Durable facts behind the cards: one completed call per check, both verdicts kept.
             verifies = [r for r in _tool_rows(data_dir) if r.get("task_id") == task_id

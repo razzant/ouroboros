@@ -6,8 +6,9 @@ import json
 import pytest
 
 from tests._openrouter_wire import isolated as isolated  # noqa: F401
-from tests._vision_media_fixtures import (  # noqa: F401 - chat is a fixture
-    GEMINI, MP4, OGG, OTHER, PDF, PNG, _ALL, _catalog, _media_parts, accepted_message, chat, originals, prepared_turn)
+from tests._vision_media_fixtures import (
+    GEMINI, MP4, OGG, OTHER, PDF, PNG, _ALL, _catalog, _media_parts, accepted_message, originals, prepared_turn)
+from tests._vision_media_fixtures import chat as chat
 
 
 @pytest.mark.parametrize("changed", ["none", "model", "account"])

@@ -464,6 +464,51 @@ def test_an_unknown_or_failed_new_gate_writer_never_invents_ownership_or_removes
     assert retire_synthetic_retention(root, "synthetic hold", reason, "hermetic preflight: synthetic hold")
 
 
+@pytest.mark.parametrize("fault", ["unwritable", "unpublished"])
+@pytest.mark.parametrize("held", [False, True], ids=["removal-failed", "already-held"])
+def test_a_whole_root_keep_without_a_confirmed_marker_is_unconfirmed_and_gets_no_deletable_record(
+        tmp_path, monkeypatch, capsys, held, fault):
+    run, ctx, root, record = _file_gate(tmp_path, monkeypatch)
+    (tmp_path / "source").mkdir()
+    repo = _make_repo(tmp_path / "source", {"a.txt": "a\n"})
+    worktree = root / "repo"
+    worktree.rmdir()
+    git = ["git", "-C", str(repo), "worktree"]
+    subprocess.run([*git, "add", "-q", "--detach", str(worktree), "HEAD"], check=True, capture_output=True)
+    subprocess.run([*git, "lock", "--reason", "operator hold", str(worktree)], check=True, capture_output=True)
+    (root / "payload").write_bytes(b"KEPT")
+    hold = "synthetic lane never proven gone" if held else ""
+    run.update(execution="executed", cleanup=(repo, root, worktree, True, hold))
+    marker = root / RETENTION_MARKER
+    if fault == "unwritable":
+        marker.mkdir()  # a real refusal to append, on any OS and uid
+    else:
+        def unreadable(_declaration):
+            raise PermissionError("synthetic unreadable declaration above the root")
+        monkeypatch.setattr(test_environment, "_declared_scratch", unreadable)
+    try:
+        test_evidence.finish_gate(run, "synthetic red", "pre_commit", pr._release_hermetic_tree, ctx=ctx)
+        result = json.loads((run["path"] / "result.json").read_text(encoding="utf-8"))
+        assert (result["verdict"], result["execution"], result["cleanup"]) == ("synthetic red", "executed", "unconfirmed")
+        reason = result["retention_reason"]
+        assert reason.startswith(hold if held else "git worktree removal failed: ")
+        assert held or "operator hold" in reason
+        assert reason.endswith("; retention marker not confirmed")
+        if fault == "unpublished":  # written, but never told to the enclosing layers
+            said = [hold, f"hermetic preflight: {hold}"] if held else [reason.removesuffix("; retention marker not confirmed")]
+            assert retire_synthetic_retention(root, *said)
+        assert result["kept"] == [] and not record.exists()
+        stderr = capsys.readouterr().err
+        assert f"PREFLIGHT_CLEANUP_UNCONFIRMED {root.parent}: {reason}" in stderr
+        assert "PREFLIGHT_RETAINED" not in stderr
+        assert (root / "payload").read_bytes() == b"KEPT" and (worktree / "a.txt").is_file()
+    finally:
+        if marker.is_dir():
+            marker.rmdir()
+        subprocess.run([*git, "unlock", str(worktree)], check=True, capture_output=True)
+        subprocess.run([*git, "remove", "--force", str(worktree)], check=True, capture_output=True)
+
+
 @pytest.mark.parametrize("mismatch", [False, True])
 def test_a_former_kept_gate_record_stays_v1_byte_for_byte_and_still_holds_a_device_mismatch(
         tmp_path, monkeypatch, mismatch):

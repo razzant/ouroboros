@@ -499,21 +499,13 @@ async def api_update_description(request: Request) -> JSONResponse:
     if not named and not offer and (mode != "latest" or base_sha or target_sha):
         return json_error("Use write/rewrite with base_sha and target_sha, offer with base_sha, target_sha, "
                           "update_channel and target_ref, or latest alone.", 400)
+    unsaved: dict[str, Any] = {}  # facts of this press's check, independent of the description outcome
     try:
-        try:
-            if named:
-                payload, outcome = None, await asyncio.to_thread(request_description, mode, base_sha, target_sha,
-                                                                 admit=_admit_description_task)
-            else:
-                payload, outcome = await asyncio.to_thread(_describe_latest, offer)
-        except RecordBusy:
-            return json_error("The update description record is busy; nothing was requested.", 503,
-                              reason="record_busy")
-        except RecordUnreadable as exc:
-            return json_error(f"{exc}; nothing was requested.", 503, reason="request_not_recorded")
-        except AdmissionUnconfirmed as exc:  # the request keeps this task id: the page keeps it and shows these words
-            return json_error(str(exc), 503, reason="task_status_unknown", task_id=exc.task_id, task_status="unknown",
-                              admission_outcome="unconfirmed")  # this press's own writer, never a refused second one
+        if named:
+            payload, outcome = None, await asyncio.to_thread(request_description, mode, base_sha, target_sha,
+                                                             admit=_admit_description_task)
+        else:
+            payload, outcome = await asyncio.to_thread(_describe_latest, offer, unsaved)
         if outcome["outcome"] == "in_flight":
             return json_error("A description is already being written.", 409,
                               task_id=outcome["task_id"], task_status=outcome["status"])
@@ -528,34 +520,43 @@ async def api_update_description(request: Request) -> JSONResponse:
                               503, reason="offer_unavailable")
         if outcome["outcome"] == "range_unavailable":
             return json_error("The check found an update, but could not identify two distinct revisions to describe.",
-                              409, reason="range_unavailable")
+                              409, reason="range_unavailable", **unsaved)
         if outcome["outcome"] == "refused":
             if outcome["reason"] == "task_status_unknown":
                 return json_error(f"The existing writing task ({outcome['task_id']}) has unknown status; no new task was requested. "
                                   "Check its status before asking again.", 503, reason="task_status_unknown",
-                                  task_id=outcome["task_id"], task_status="unknown")
+                                  task_id=outcome["task_id"], task_status="unknown", **unsaved)
             if outcome["reason"] == "request_not_recorded":
                 return json_error("The description record is missing or changed; nothing was requested. "
-                                  "Check and describe again.", 503, reason="request_not_recorded")
+                                  "Check and describe again.", 503, reason="request_not_recorded", **unsaved)
             return json_error(f"The writing task was not accepted ({outcome['reason']}).", 503,
-                              reason=outcome["reason"])
+                              reason=outcome["reason"], **unsaved)
         if named and outcome["outcome"] == "queued":
             update_progress.notify_changed()
         answer = {"status": outcome["outcome"], **{name: outcome[name]
                   for name in ("task_id", "key", "replaces_revision") if name in outcome}}
         return JSONResponse(answer if named else {**answer, "update": payload, "checked_key": outcome["checked_key"]})
+    except RecordBusy:
+        return json_error("The update description record is busy; nothing was requested.", 503,
+                          reason="record_busy", **unsaved)
+    except RecordUnreadable as exc:
+        return json_error(f"{exc}; nothing was requested.", 503, reason="request_not_recorded", **unsaved)
+    except AdmissionUnconfirmed as exc:  # the request keeps this task id: the page keeps it and shows these words
+        return json_error(str(exc), 503, reason="task_status_unknown", task_id=exc.task_id, task_status="unknown",
+                          admission_outcome="unconfirmed", **unsaved)  # this press's writer, not a refused second one
     except Exception as exc:
-        return json_exception(exc)
+        return json_exception(exc, **unsaved)
 
 
-def _describe_latest(offer: dict[str, str] | None = None) -> tuple[dict[str, Any], dict[str, Any]]:
+def _describe_latest(offer: dict[str, str] | None = None, unsaved: dict[str, Any] | None = None) -> tuple[dict, dict]:
     """Check then request its range; for an exact offer, read only. A closed page drops only its wait."""
     from ouroboros.update_letter import request_latest, request_offer
 
     found: list[CheckedReplacement] = []  # this press's own check's witness; a passive read has none
-    passive = offer is not None
-    payload = _managed_update_payload(fetch=False, include_tags=False) if passive else _checked_payload(found.append)
-    outcome = request_offer(payload, offer, admit=_admit_description_task) if passive else request_latest(
+    payload = _checked_payload(found.append) if offer is None else _managed_update_payload(fetch=False, include_tags=False)
+    if unsaved is not None and payload.get("check_saved") is False:  # a refusal then still names what was found
+        unsaved.update((n, payload[n]) for n in ("check_saved", "update_channel", "available", "latest_version", "latest_short_sha") if n in payload)
+    outcome = request_offer(payload, offer, admit=_admit_description_task) if offer is not None else request_latest(
         payload, admit=_admit_description_task, replacement=found[0] if found else None)
     if outcome["outcome"] == "queued":
         update_progress.notify_changed()

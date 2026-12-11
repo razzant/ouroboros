@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import datetime as _dt
 import json
+import math
 import pathlib
 import time
 from collections import defaultdict
@@ -51,11 +52,14 @@ def _epoch(stamp: Any) -> Optional[float]:
 def _shares(row: Dict[str, Any], tariff: Optional[tuple]) -> Optional[Dict[str, float]]:
     """Each class's share of one call's recorded cost; None when the tariff or the call's counts cannot say, as
     when the row retains usage outside its text counts (``retained_usage``): the bill is not theirs alone."""
+    from ouroboros.manual_pricing import ManualTariff
     from ouroboros.pricing import cost_class_weights
 
+    if isinstance(tariff, ManualTariff):  # one flat write rate: no stated lifetime ('', 'default') changes it
+        row = {**row, "prompt_cache_ttl": "5m"}
     weights = None if row.get("retained_usage") else cost_class_weights(tariff, row)
     total = sum(weights.values()) if weights else 0.0
-    return {name: weight / total for name, weight in weights.items()} if total > 0 else None
+    return {name: weight / total for name, weight in weights.items()} if 0 < total < math.inf else None
 
 
 def _write_price_in_reads(tariff: Optional[tuple], ttl: str) -> Optional[float]:
@@ -67,6 +71,8 @@ def _write_price_in_reads(tariff: Optional[tuple], ttl: str) -> Optional[float]:
     if write is None:
         return None
     ratio = float(write) / float(tariff[1])
+    if not math.isfinite(ratio):
+        return None  # two valid rates too far apart to state as one number
     return ratio if ratio < 0.1 else round(ratio, 1)  # keep a small positive write price distinct from zero
 
 
@@ -86,6 +92,8 @@ def _read(data_dir: pathlib.Path, take: Any) -> Any:
 
 def cost_period(data_dir: pathlib.Path, period: str, *, now: Optional[float] = None) -> Dict[str, Any]:
     """The period's models (cost, calls, tokens and money by class) and its cache writes by what they followed."""
+    from ouroboros.manual_pricing import pinned
+    from ouroboros.openrouter_attribution import is_public_openrouter_api
     from ouroboros.pricing import display_tariffs, write_lifetimes
     from ouroboros.provider_models import normalize_model_identity, provider_for_model
     from ouroboros.transcript_prefix import prefix_class
@@ -100,11 +108,17 @@ def cost_period(data_dir: pathlib.Path, period: str, *, now: Optional[float] = N
     uncached_causes: Dict[Tuple[str, str], Dict[str, Any]] = {}
 
     def tariff(row: Dict[str, Any]) -> Optional[tuple]:
+        if row["manual_tariff"] is not None:
+            # The tariff this very call pinned, never today's table, unless its settlement's verdict found that the
+            # call's text counts cannot carry its bill (``_usage_settlement._manual_price``).
+            return None if row["tariff_unpriced"] else pinned(row["manual_tariff"])
         if row["provider_reported_cost_only"]:
             return None  # the recorded total is real; public ratios cannot divide it
         model = row["model"]
         route = str(row["provider"] or provider_for_model(model) or "openrouter").strip().lower()
         if route == "openrouter":
+            if row["receipt_endpoint"] and not is_public_openrouter_api(row["receipt_endpoint"]):
+                return None  # an older relocated send has no reported-only flag, only the endpoint it went to
             # The no-fetch model catalogue has base ratios only. A processing receipt can also stand alone.
             if row["service_tier"] not in (None, "", "default", "standard") or not row["base_router_processing"]:
                 return None
