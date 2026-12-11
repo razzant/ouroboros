@@ -16,7 +16,7 @@ web/ — build-free ES-module SPA (§3, plus unlisted modules/pages)
     utils.js — shared utilities
     i18n.js, settings_language.js — chrome-only translation overlay; chat prose, logs, code and owner names never walked (§3 Settings)
     chat_decision.js, question_presentation.js, secret_hitl.js, main_waiting.js, panic_recovery.js, chat_render_batch.js, task_phase_chip.js — decision/question cards, secret forms, Panic recovery, keyed timeline patches, phase chips (§3)
-    chat_history.js, chat_history_reveal.js, chat_history_replay.js, chat_preview.js, chat_reading_position.js, layout_batch.js, chat_row_sleep.js, chat_row_placement.js, room_archive.js — paging/replay, preview, anchors, batched reads, row sleep, child words vs notices, read-only archive (§3 Timeline ownership)
+    chat_history.js, chat_history_reveal.js, chat_history_replay.js, chat_preview.js, chat_reading_position.js, layout_batch.js, chat_row_sleep.js, chat_row_placement.js, room_archive.js — paging/replay, preview, reading position, batched reads, row sleep, child words vs notices, read-only archive (§3 Timeline ownership)
     delegated_activity.js — executor activity with preview gaps (§3; §6 Delegated activity)
     verification_presentation.js, task_activity_types.js — live/replayed failed-check rows, `ToolVerificationFact` (§6 Tool capability and execution)
     welcome_preference.js, host_notice_text.js — Main empty state (`welcome`); notices (`host_notice.py`), legacy rows sans pictograph (DESIGN)

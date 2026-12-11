@@ -415,16 +415,43 @@ test('a table is a focusable region with faded edges only while it scrolls, and 
         listeners.get('scroll:true')({ target: wrap });
         assert.equal(attributes.has('data-scroll-start'), true);
         assert.equal(attributes.has('data-scroll-end'), false, 'scrolled to the end, nothing hides there');
+        // Measured inside the observer's delivery, WebKit grows the row by the scrollbar it lays out then, past what the
+        // reading owner heard; laid out inside a scroll event, it can drop the scrolled box's own anchoring. With frames
+        // the marks wait for one, once for every size and scroll before it; a disposal lets the marks still due go,
+        // measuring nothing as the root goes.
+        const frames = new Map();
+        globalThis.requestAnimationFrame = (fn) => { frames.set(frames.size + 1, fn); return frames.size; };
+        globalThis.cancelAnimationFrame = (id) => frames.delete(id);
+        const runFrames = () => { for (const [id, fn] of [...frames]) { frames.delete(id); fn(); } };
+        wrap.scrollLeft = 300;
+        listeners.get('scroll:true')({ target: wrap });
+        listeners.get('scroll:true')({ target: wrap });
+        assert.deepEqual({ end: attributes.has('data-scroll-end'), frames: frames.size }, { end: false, frames: 1 },
+            'nothing is read inside the scroll event');
+        runFrames();
+        assert.deepEqual([attributes.has('data-scroll-start'), attributes.has('data-scroll-end')], [true, true]);
+        wrap.scrollLeft = 600;
+        listeners.get('scroll:true')({ target: wrap });
         wrap.scrollWidth = 300;
         wrap.scrollLeft = 0;
         callback([{ target: table }]);
+        assert.deepEqual({ start: attributes.has('data-scroll-start'), frames: frames.size }, { start: true, frames: 1 },
+            'nothing is read inside the observer\'s delivery: the size waits for the scroll\'s frame');
+        runFrames();
         assert.deepEqual(Object.fromEntries(attributes), {}, 'a table that fits is plain content again');
+        wrap.scrollWidth = 900;
+        callback([{ target: wrap }]);
+        listeners.get('scroll:true')({ target: wrap });
         dispose();
+        assert.deepEqual({ frames: frames.size, end: attributes.has('data-scroll-end') }, { frames: 0, end: false },
+            'the disposal measured nothing');
         assert.equal(disconnected, true);
         assert.equal(listeners.has('scroll:true'), false);
     } finally {
         globalThis.ResizeObserver = prior.ResizeObserver;
         globalThis.document = prior.document;
+        delete globalThis.requestAnimationFrame;
+        delete globalThis.cancelAnimationFrame;
     }
 });
 

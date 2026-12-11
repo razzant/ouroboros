@@ -327,6 +327,7 @@ export function createMainWaiting({ page, messagesDiv, toolbar = page?.querySele
         const position = reading();
         if (position) { position.claim(); position.stick = false; }
         messagesDiv.scrollTop += node.getBoundingClientRect().top - view().top - 12;
+        position?.scroll();  // the app's own move: its place is where it put the feed, read at once
         (door || node.querySelector('.chat-quiz-question') || node).focus?.({ preventScroll: true });
     }
     // The action target's own Resume button while a press of it would act and can be made now: the owner's

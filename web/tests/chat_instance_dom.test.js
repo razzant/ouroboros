@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createChatInstance } from '../modules/chat.js';
-import { installDom, PREVIEW_SCOPE, restoreDom, walkCard } from './chat_dom_fixture.js';
+import { installDom, layOut, PREVIEW_SCOPE, restoreDom, walkCard } from './chat_dom_fixture.js';
 import { applyPayload, setMissTransport } from '../modules/i18n.js';
 
 // The stub's querySelector reads direct children only; the conversion button
@@ -338,6 +338,7 @@ test('first task-bound review hydrates a progress-created owner once and reconci
             },
         });
         assert.equal(typeof resolveNoopDetail, 'function');
+        layOut(messages);  // the reader's scroll moves the rows it scrolls
         messages.scrollTop = 560; messages.listeners.get('scroll')[0]();
         resolveNoopDetail(); await new Promise((resolve) => setTimeout(resolve, 0));
         assert.equal(messages.scrollTop, 560, 'a late task-detail no-op cannot follow a reader from the 40px zone');

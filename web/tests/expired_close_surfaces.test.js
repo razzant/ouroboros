@@ -4,7 +4,7 @@
 // pill and cards.
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { installDom, restoreDom } from './chat_dom_fixture.js';
+import { installDom, nextFrame, restoreDom } from './chat_dom_fixture.js';
 import { fixture as decisionFixture } from './chat_decision_fixture.js';
 import { stampNodeTimestamp } from '../modules/chat_activity.js';
 import { cancelCauseClauses } from '../modules/cancel_presentation.js';
@@ -90,7 +90,7 @@ test('a room row carries Close only for its own episode: a helper\'s Close never
         assert.equal(closes().length, 0, 'two helpers\' Close, neither named here: none is drawn under the root');
         // Its Stop comes first in the controls: the exact Close of the same row is still found and pressed.
         works = [parked([stopOf('root'), closeOf('root', TOKEN, 'cascade'), closeOf('helper-a', OTHER)])];
-        shade.update();
+        shade.update(); nextFrame();
         assert.equal(closes().length, 1, 'the root\'s own Close, once');
         assert.equal(closes()[0].offer, TOKEN);
         assert.ok(closes()[0].attrs?.['aria-describedby'] || closes()[0].getAttribute?.('aria-describedby'), 'described by the row\'s name');
@@ -100,7 +100,7 @@ test('a room row carries Close only for its own episode: a helper\'s Close never
             [['/api/tasks/root/cancel', { stop_policy: 'close_expired', close_expired: TOKEN }]]);
         assert.ok(closes()[0].classList.contains('rw-pill-resume'), 'the same neutral capsule as Resume');
         works = [parked([])];
-        shade.update();
+        shade.update(); nextFrame();
         assert.equal(closes().length, 0, 'a repaint without the offer removes the mounted button');
     } finally {
         shade?.destroy();
