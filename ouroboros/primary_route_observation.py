@@ -308,17 +308,20 @@ def route_facts_text(tool_ctx, *, model: str, use_local: bool, role: str, failed
     acting = (route_binding(model, use_local, role, overrides=overrides) if own_call is None
               else (*call_route(own_call, model, use_local), call_account(own_call)))
     from ouroboros.deadline_utils import parse_deadline_ts
-    from ouroboros.failure_classification import reopen_iso_from_retry_after
+    from ouroboros.failure_classification import format_wait_duration, reopen_iso_from_retry_after
     reopen = str(failure.get("retry_after_until_iso") or "")
-    if not reopen and failure.get("retry_after_sec"):
+    retry_sec = failure.get("retry_after_sec")
+    if not reopen and isinstance(retry_sec, (int, float)) and retry_sec > 0:
         ts_dt = parse_deadline_ts(failure.get("ts"))
-        reopen = reopen_iso_from_retry_after(
-            failure.get("retry_after_sec"), now_ts=ts_dt.timestamp() if ts_dt is not None else None)
+        if ts_dt is not None:
+            reopen = reopen_iso_from_retry_after(retry_sec, now_ts=ts_dt.timestamp())
     other_clean = failure.get("other_clean_accounts_available")
     sibling_note = ("; no clean sibling account reported" if other_clean is False
                     else "; clean sibling account reported" if other_clean is True else "")
-    reopen_note = f" (vendor Retry-After until {reopen}{sibling_note})" if reopen else (
-        f" ({sibling_note.lstrip('; ')})" if sibling_note else "")
+    reopen_note = (f" (vendor Retry-After until {reopen}{sibling_note})" if reopen
+                   else f" (vendor Retry-After ~{format_wait_duration(float(retry_sec))}{sibling_note})"
+                   if isinstance(retry_sec, (int, float)) and retry_sec > 0
+                   else f" ({sibling_note.lstrip('; ')})" if sibling_note else "")
     from ouroboros.lead_fact import chooser_words, primary_basis
 
     chooser = chooser_words(primary_basis(tool_ctx), (getattr(tool_ctx, "task_metadata", None) or {}).get("lead"))

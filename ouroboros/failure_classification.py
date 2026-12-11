@@ -9,7 +9,10 @@ OpenAI, Anthropic, QwenCloud, local HTTP 503). Pure facts and physical pacing bo
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import datetime as _dt
+import functools
 from email.utils import parsedate_to_datetime
 import math
 import random
@@ -195,7 +198,7 @@ def classify_claudexor_failure_fact(
     status_code: Optional[int],
 ) -> Optional[Tuple[str, bool, Optional[int], str, Optional[float], str]]:
     """Map Claudexor's typed `problem.context.failure` to `(kind, retry_same, status, provider_code, retry_after_sec, reset_at)`.
-    Returns None when absent, unknown, or `context_overflow` (so the size-refusal classifier preserves `basis="typed"` and `said`)."""
+    Returns None when absent or `unknown`; `context_overflow` is enriched with `basis="typed"` and `said` in `loop_llm_call`."""
     fact = claudexor_failure_fact(exc)
     cause = str(fact.get("cause") or "")
     if not cause or cause == "unknown":
@@ -295,6 +298,56 @@ def format_wait_duration(seconds: float) -> str:
     return f"{sec / 60.0:.1f} min" if sec >= 120 else f"{sec}s"
 
 
+_AVOID_PROFILES: contextvars.ContextVar[Optional[dict]] = contextvars.ContextVar("claudexor_avoid_profiles", default=None)
+
+
+@contextlib.contextmanager
+def avoid_profiles_scope(round_id: str = ""):
+    """Re-entrant round-scoped multi-key avoidance map keyed by `round_id`."""
+    cur = _AVOID_PROFILES.get()
+    if isinstance(cur, dict) and (not round_id or cur.get("__round_id__") == round_id):
+        yield
+        return
+    token = _AVOID_PROFILES.set({"__round_id__": round_id} if round_id else {})
+    try:
+        yield
+    finally:
+        _AVOID_PROFILES.reset(token)
+
+
+def avoid_profiles_scoped(fn):
+    """Decorator entering a round-keyed avoidance scope for the decorated loop."""
+    @functools.wraps(fn)
+    def wrapped(*args, **kwargs):
+        with avoid_profiles_scope():
+            return fn(*args, **kwargs)
+    return wrapped
+
+
+def begin_avoid_profiles_scope():
+    return None if _AVOID_PROFILES.get() is not None else _AVOID_PROFILES.set({})
+
+
+def end_avoid_profiles_scope(token) -> None:
+    if token is not None:
+        _AVOID_PROFILES.reset(token)
+
+
+def stamp_transport_wait_redial_flags(accumulated_usage: dict, transport_wait: Any, primary_refusal_kinds: Any) -> None:
+    """Record whether this round is a redial from an active refusal or vendor-paced wait episode."""
+    accumulated_usage["_transport_wait_redial"] = transport_wait is not None
+    accumulated_usage["_transport_wait_refusal_redial"] = bool(
+        transport_wait is not None and getattr(transport_wait, "wait_cause", "") in primary_refusal_kinds)
+    accumulated_usage["_transport_wait_vendor_paced"] = bool(
+        transport_wait is not None and getattr(transport_wait, "vendor_paced", False))
+
+
+def sync_round_avoid_profiles(round_id: str) -> None:
+    cur = _AVOID_PROFILES.get()
+    if isinstance(cur, dict) and round_id and cur.get("__round_id__") != round_id:
+        _AVOID_PROFILES.set({"__round_id__": round_id})
+
+
 def should_avoid_failed_profile(
     target: dict,
     parameters: dict,
@@ -322,7 +375,7 @@ def should_avoid_failed_profile(
         return ""
     fact = claudexor_failure_fact(error)
     cause = str(fact.get("cause") or "")
-    if cause:
+    if cause and cause != "unknown":
         if cause in {"overload", "server_error"}:
             return profile_id if claudexor_other_clean_accounts(error) is True else ""
         if cause in {"rate_limit", "quota", "auth", "capability"} or fact.get("scope") == "account":
@@ -340,6 +393,27 @@ def is_claudexor_auto_binding(binding: tuple) -> bool:
         return False
     from ouroboros.provider_models import provider_for_model
     return provider_for_model(str(binding[0] or ""), use_local=False) == "claudexor"
+
+
+class SafetyRateLimited(Exception):
+    """Safety attempts hit a provider rate limit (infrastructure, not a verdict)."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        latched: bool = False,
+        attempts: int = 2,
+        retry_after_sec: Optional[float] = None,
+        retry_after_skipped: bool = False,
+        exhausted_retry: bool = False,
+    ) -> None:
+        super().__init__(message)
+        self.latched = latched
+        self.attempts = 0 if latched else attempts
+        self.retry_after_sec = retry_after_sec
+        self.retry_after_skipped = retry_after_skipped
+        self.exhausted_retry = exhausted_retry
 
 
 def safety_primary_storm_until(
@@ -386,11 +460,12 @@ def safety_mark_storm_entry(
     primary_storms: dict,
     chain_storms: dict,
     current_global_until: float,
+    last_marked: float = 0.0,
     now: Optional[float] = None,
 ) -> Optional[float]:
-    """Update binding-keyed storm map for a confirmed 2-attempt non-Auto 429 storm.
-    Returns the new global primary storm watermark if updated, else None."""
-    if getattr(error, "attempts", 0) < 2 or is_claudexor_auto_binding(binding):
+    """Update binding-keyed storm map for a confirmed 2-attempt non-Auto 429 storm (or 1-attempt
+    vendor Retry-After > 15s skip). Clears stale primary entries if the compatibility scalar was reset."""
+    if (getattr(error, "attempts", 0) < 2 and not getattr(error, "retry_after_skipped", False)) or is_claudexor_auto_binding(binding):
         return None
     win = safety_storm_window_sec(error, default_sec)
     if win <= 0.0:
@@ -402,6 +477,8 @@ def safety_mark_storm_entry(
         return None
     if fail_open:
         return None
+    if current_global_until != last_marked and current_global_until <= 0.0:
+        primary_storms.clear()
     for k in [k for k, v in primary_storms.items() if v <= now_ts]:
         primary_storms.pop(k, None)
     primary_storms[binding] = until
@@ -412,16 +489,19 @@ def safety_rate_limit_backoff_delay(
     deadline: Optional[float],
     default_backoff_sec: float,
     retry_after_sec: Optional[float] = None,
+    *,
+    now: Optional[float] = None,
 ) -> Optional[float]:
     """Compute bounded delay before Safety's retry, or None to abort retry when vendor delay exceeds deadline/15s."""
+    now_ts = time.time() if now is None else float(now)
     if retry_after_sec is not None and retry_after_sec >= 0.0:
         delay = float(retry_after_sec)
-        if delay > 15.0 or (deadline is not None and time.time() + delay >= float(deadline)):
+        if delay > 15.0 or (deadline is not None and now_ts + delay >= float(deadline)):
             return None
         return delay
     delay = default_backoff_sec
     if deadline is not None:
-        delay = min(delay, max(0.0, float(deadline) - time.time()))
+        delay = min(delay, max(0.0, float(deadline) - now_ts))
     return delay
 
 
@@ -435,14 +515,50 @@ def is_throughput_rate_limit(kind: str, status_code: Optional[int], safe_error: 
     return status_code == 429 or (status_code is None and is_rate_limit_text(safe_error))
 
 
-def safety_claudexor_rate_limit_override(exc: Optional[BaseException], safe_error: str) -> Tuple[bool, Optional[str]]:
+def safety_rate_limited_shape_action(
+    attempts: int, *, retry_after_skipped: bool = False, exhausted_retry: bool = False,
+) -> Tuple[str, str]:
+    """Return `(log_shape, durable_action)` for a rate-limited Safety block."""
+    if not attempts:
+        return "storm latch, no attempt", "blocked_unchecked_storm_latched"
+    if retry_after_skipped:
+        return "vendor Retry-After exceeds retry bound", "blocked_unchecked_vendor_retry_after"
+    if attempts >= 2 or exhausted_retry:
+        return "after one retry", "blocked_unchecked_after_retry"
+    return "deadline expired before the retry", "blocked_unchecked_deadline_expired"
+
+
+def safety_retry_backoff_step(
+    ctx: Any,
+    deadline: Optional[float],
+    default_backoff_sec: float,
+    last_retry_after: Optional[float],
+    fallback_backoff_fn: Callable[[Any], None],
+    *,
+    now: float,
+) -> Tuple[bool, bool]:
+    """Run Safety's pre-retry backoff step. Returns `(should_continue, retry_after_skipped)`."""
+    if last_retry_after is None:
+        fallback_backoff_fn(ctx)
+        return True, False
+    delay = safety_rate_limit_backoff_delay(deadline, default_backoff_sec, last_retry_after, now=now)
+    if delay is None:
+        return False, last_retry_after > 15.0
+    if delay > 0:
+        time.sleep(delay)
+    return True, False
+
+
+def safety_claudexor_rate_limit_override(
+    exc: Optional[BaseException], safe_error: str, *, is_auto: bool = True,
+) -> Tuple[bool, Optional[str]]:
     """Inspect Claudexor `failure.cause` before legacy Safety 429 checks.
-    Returns `(handled, reason_or_None)`: overload -> `(True, None)` (fast sibling retry),
+    Returns `(handled, reason_or_None)`: Auto overload -> `(True, None)` (fast sibling retry),
     rate_limit -> `(True, reason)` (even statusless SSE), else `(False, None)`."""
     if exc is None:
         return False, None
     cause = str(claudexor_failure_fact(exc).get("cause") or "")
-    if cause == "overload":
+    if cause == "overload" and is_auto:
         return True, None
     if cause == "rate_limit":
         return True, f"provider_transient: {safe_error}"[:300]
@@ -608,17 +724,23 @@ def vendor_retry_after_wait(
     if str(failure.get("failure_code") or "") != "provider_transient":
         return None
     other_clean = failure.get("other_clean_accounts_available")
-    if other_clean is True:
+    is_pinned = bool(str(failure.get("requested_profile") or "").strip())
+    if other_clean is True and not is_pinned:
         return None
+    raw = failure.get("retry_after_sec")
+    raw_sec = float(raw) if isinstance(raw, (int, float)) and not isinstance(raw, bool) and math.isfinite(raw) else 0.0
     until_ts = failure.get("retry_after_until_ts")
     if isinstance(until_ts, (int, float)) and not isinstance(until_ts, bool) and math.isfinite(until_ts):
         remaining = float(until_ts) - time.time()
     else:
-        raw = failure.get("retry_after_sec")
-        remaining = float(raw) if isinstance(raw, (int, float)) and not isinstance(raw, bool) and math.isfinite(raw) else 0.0
+        from ouroboros.deadline_utils import parse_deadline_ts
+        ts_dt = parse_deadline_ts(failure.get("ts"))
+        remaining = (ts_dt.timestamp() + raw_sec - time.time()) if (ts_dt is not None and raw_sec > 0.0) else raw_sec
     if remaining <= 0.0:
         return None
-    from ouroboros.runtime_limits import TRANSIENT_BACKOFF_CAP_SEC
-    if other_clean is False or remaining > float(TRANSIENT_BACKOFF_CAP_SEC) or getattr(ctx, "route_wait_on_primary", False):
+    from ouroboros.runtime_limits import NETWORK_WAIT_BACKOFF_MAX_SEC
+    cap = float(NETWORK_WAIT_BACKOFF_MAX_SEC)
+    # Preserve eligibility when the original delay exceeded the inline cap even if a fallback consumed part of it.
+    if other_clean is False or raw_sec > cap or remaining > cap or getattr(ctx, "route_wait_on_primary", False):
         return min(remaining, _MAX_RETRY_AFTER_SEC)
     return None

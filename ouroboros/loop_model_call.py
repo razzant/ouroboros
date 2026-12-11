@@ -1043,11 +1043,13 @@ def _reprepare_waiting_main(ctx: _RoundModelCallContext, kwargs: dict, max_token
     if native_reset:
         from ouroboros.llm_messages import drop_source_native_messages, reset_native_messages
 
-        prepared, changed = reset_native_messages(
+        next_prepared, changed = reset_native_messages(
             prepared, observed, source=observed.get("source"), model=observed.get("model"))
-        if not changed:
-            prepared, _ = drop_source_native_messages(
+        if changed is not None and not changed:
+            next_prepared, changed = drop_source_native_messages(
                 prepared, source=str(observed.get("source") or ""))
+        if changed is not None:
+            prepared = next_prepared
     ctx.messages[:] = prepared
     ctx.context_fit_plan, ctx.active_context_mode = _loop()._rebind_context_fit_plan(
         ctx.context_fit_plan, ctx.tools, ctx.messages, model=model, use_local=use_local,

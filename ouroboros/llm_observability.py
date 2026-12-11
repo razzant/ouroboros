@@ -102,9 +102,8 @@ def round_window(slot: Any = None) -> Iterator[None]:
         slot._round_prep_since = None
     if prologue is not None:  # measured before this window: a start (``loop``), a post-batch read (``loop_budget``)
         slot._round_prologue = None
-    from ouroboros.llm_substitution import avoid_profiles_scope
     now = (time.perf_counter(), time.thread_time(), threading.get_ident())
-    with measured_sections(), avoid_profiles_scope():
+    with measured_sections():
         carry_spans("prologue", prologue)
         token = _STEPS.set({"steps": {}, "mark": since[:3] if since else now, "rusage": since[3] if since else _rusage()})
         try:

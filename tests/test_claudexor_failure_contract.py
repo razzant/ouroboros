@@ -506,10 +506,113 @@ def test_wave1_context_overflow_basis_fallback_attribution_and_overload_incident
     # 5. All overload wire codes normalize to server_is_overloaded -> provider_overloaded incident (Neon #6, Astra #17).
     for code in ("server_is_overloaded", "server_overloaded", "overloaded_error", "service_unavailable_error", "overload"):
         row = {"failure_code": "provider_transient", "provider_code": code, "status_code": 503,
-               "round": 1, "attempt_end_known": True, "attempt_custody_state": "settled"}
+               "round": 1, "round_id": "exec-1:round:1", "attempt_end_known": True, "attempt_custody_state": "settled"}
         assert loop_transport.server_refusal_cause(row) == "server_is_overloaded"
-        assert pro.terminal_display_cause({"_last_llm_failure": row}, 1) == "server_is_overloaded"
+        assert pro.terminal_display_cause({"execution_id": "exec-1", "_last_llm_failure": row}, 1) == "server_is_overloaded"
         assert tf._provider_incident("server_is_overloaded")[0] == "provider_overloaded"
+
+
+def test_wave2_vendor_wait_positive_paths_ollama_retry_after_non_mutating_reset_and_safety_ra_gt_15(monkeypatch, tmp_path):
+    from ouroboros import llm_messages
+    from ouroboros.llm_ollama_wire import OllamaRouteUnsettledError
+
+    # 1. Positive vendor_retry_after_wait + reconcile_transport_wait (proves NETWORK_WAIT_BACKOFF_MAX_SEC import works!).
+    now_ep = time.time()
+    ctx = SimpleNamespace(exact_model_route=False, route_wait_on_primary=False, _accumulated_usage={
+        "_acting_route_failure": {
+            "model": "claudexor::codex=gpt-6.2-astra",
+            "failure_code": "provider_transient",
+            "retry_after_sec": 364.0,
+            "retry_after_until_ts": now_ep + 364.0,
+            "other_clean_accounts_available": False,
+        },
+        "_last_llm_failure": {
+            "model": "openai/fallback",
+            "failure_code": "bad_request",
+        },
+    })
+    wait_sec = fc.vendor_retry_after_wait(ctx, "bad_request", ctx._accumulated_usage, active_model="claudexor::codex=gpt-6.2-astra")
+    assert wait_sec is not None and 360.0 <= wait_sec <= 365.0
+    notes = []
+    ep = loop_transport.reconcile_transport_wait(
+        None, ctx, msg_present=False, error_kind="bad_request",
+        drive_logs=tmp_path, task_id="t-vwait", model="claudexor::codex=gpt-6.2-astra",
+        emit_progress=lambda txt, **_kw: notes.append(txt),
+    )
+    assert ep is not None and ep.wait_cause == "provider_transient" and ep.vendor_paced is True and ep.vendor_retry_after_until is not None
+
+    # Delayed fallback after 90s Retry-After (only 50s remaining) keeps vendor wait eligibility; short 10s non-sole returns None.
+    usage_delayed = {
+        "_acting_route_failure": {
+            "model": "openai/m", "failure_code": "provider_transient",
+            "retry_after_sec": 90.0, "retry_after_until_ts": now_ep + 50.0,
+        },
+    }
+    rem = fc.vendor_retry_after_wait(ctx, "provider_transient", usage_delayed, active_model="openai/m")
+    assert rem is not None and 48.0 <= rem <= 51.0
+    usage_short_direct = {
+        "_acting_route_failure": {
+            "model": "openai/m", "failure_code": "provider_transient",
+            "retry_after_sec": 10.0, "retry_after_until_ts": now_ep + 10.0,
+        },
+    }
+    assert fc.vendor_retry_after_wait(ctx, "provider_transient", usage_short_direct, active_model="openai/m") is None
+
+    # Declared primary wait on permanently refused primary 400 -> fallback 503 NEVER opens a wait episode for primary!
+    ctx_decl = SimpleNamespace(exact_model_route=False, route_wait_on_primary=True, _accumulated_usage={
+        "_acting_route_failure": {"model": "primary-a", "failure_code": "bad_request"},
+        "_last_llm_failure": {"model": "fallback-b", "failure_code": "provider_transient", "retry_after_sec": 120.0},
+    })
+    assert loop_transport.reconcile_transport_wait(
+        None, ctx_decl, msg_present=False, error_kind="provider_transient",
+        drive_logs=tmp_path, task_id="t-decl", model="primary-a", emit_progress=lambda *_a, **_kw: None,
+    ) is None
+
+    # 2. Ollama metadata 503 Retry-After survives classify_llm_exception (Neon #6, Astra #9).
+    oerr = OllamaRouteUnsettledError("HTTP 503")
+    oerr.status_code = 503
+    oerr.retry_after_sec = 45.0
+    ocls = loop_llm_call.classify_llm_exception(oerr)
+    assert ocls.kind == "provider_transient" and ocls.retry_same_request is True and ocls.retry_after_sec == 45.0
+
+    # 3. Non-mutating fail-closed on multi-message opaque reset + empty text block rejection + refusal acceptance (Neon #5).
+    nc1 = {"format": "codex.responses.v1", "route": {"source": "codex", "model": "m", "credentialProfileId": "a1", "accountFingerprint": "fp1"}}
+    msgs = [
+        {"role": "assistant", "content": "good", "nativeContinuation": nc1},
+        {"role": "assistant", "content": [{"type": "text", "text": ""}], "nativeContinuation": nc1},
+    ]
+    out_msgs, changed = llm_messages.drop_source_native_messages(msgs, source="codex")
+    assert changed is None and "nativeContinuation" in out_msgs[0] and "nativeContinuation" in out_msgs[1]
+    refusal_msg = [{"role": "assistant", "content": "", "refusal": "declined", "nativeContinuation": nc1}]
+    out_ref, changed_ref = llm_messages.drop_source_native_messages(refusal_msg, source="codex")
+    assert changed_ref is not None and "nativeContinuation" not in out_ref[0]
+
+    # 4. Safety 429 with Retry-After > 15s and NO deadline arms non-Auto storm latch AND logs honest vendor action (ALL 3 SEATS).
+    class _RL60(Exception):
+        def __init__(self):
+            super().__init__("rate limited")
+            self.status_code = 429
+            self.headers = {"Retry-After": "60"}
+
+    monkeypatch.setattr(safety, "_SAFETY_STORM_UNTIL", 0.0)
+    monkeypatch.setattr(safety, "_LAST_MARKED_STORM_UNTIL", 0.0)
+    monkeypatch.setattr(safety, "_PRIMARY_STORMS", {})
+    monkeypatch.setattr(safety, "_safety_deadline_epoch", lambda _ctx: None)
+    monkeypatch.setattr("ouroboros.llm_observability.chat_observed", lambda *_a, **_kw: (_ for _ in ()).throw(_RL60()))
+    events_seen = []
+    monkeypatch.setattr(safety, "_emit_durable_safety_event", lambda _ctx, ev: events_seen.append(ev))
+    b_non_auto = ("openai/gpt-5.2", False, "")
+    with pytest.raises(safety._SafetyRateLimited) as rle:
+        safety._safety_model_call(
+            client=SimpleNamespace(), ctx=SimpleNamespace(drive_root=tmp_path, task_id="t-rl60"),
+            tool_name="run_shell", light_model="openai/gpt-5.2", use_local=False,
+            call_type="safety_supervisor", user_prompt="check", on_usage=lambda _u: None, account="",
+        )
+    assert rle.value.attempts == 1 and rle.value.retry_after_skipped is True
+    safety._mark_storm(rle.value, b_non_auto, own=True, fail_open=False)
+    assert safety._primary_storm_until(b_non_auto) > time.time() + 50.0
+    safety._unanswered(SimpleNamespace(drive_root=tmp_path, task_id="t-rl60"), "run_shell", rle.value, fail_open=False)
+    assert events_seen[-1]["action"] == "blocked_unchecked_vendor_retry_after"
 
 
 def test_wave1_safety_overload_deadline_and_fallback_cyber_policy_preserves_local_fail_open(monkeypatch, tmp_path):

@@ -57,5 +57,6 @@ def read_routing_observations(gateway: Any) -> Dict[str, Any] | None:
         raise
     if (not isinstance(body, dict) or not isinstance(body.get("overloads"), list)
             or not isinstance(body.get("duplicateIdentities"), list)):
-        return None
+        from ouroboros.gateways.claudexor import ClaudexorUnavailable
+        raise ClaudexorUnavailable("malformed_response", "Invalid routing observations")
     return {"overloads": body["overloads"], "duplicate_identities": body["duplicateIdentities"]}

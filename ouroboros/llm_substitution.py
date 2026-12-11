@@ -78,8 +78,10 @@ from ouroboros.utils import append_jsonl, utc_now_iso
 if TYPE_CHECKING:
     from ouroboros.context_window import WindowRecord
 
+from ouroboros.failure_classification import (  # noqa: E402, F401
+    _AVOID_PROFILES, avoid_profiles_scope, begin_avoid_profiles_scope, end_avoid_profiles_scope, sync_round_avoid_profiles,
+)
 _FAILED_PROFILE = contextvars.ContextVar("claudexor_failed_profile", default=())
-_AVOID_PROFILES: contextvars.ContextVar[Optional[dict]] = contextvars.ContextVar("claudexor_avoid_profiles", default=None)
 _PROCESSING_REPLACEMENT: contextvars.ContextVar[tuple | None] = contextvars.ContextVar(
     "claudexor_processing_replacement", default=None)
 _PER_SUBJECT_REFUSALS = frozenset({
@@ -119,18 +121,6 @@ def take_failed_account_preference(target: dict, parameters: dict) -> str:
     if profile:
         _FAILED_PROFILE.set(())
     return profile
-
-@contextlib.contextmanager
-def avoid_profiles_scope():
-    """Re-entrant round-scoped multi-key avoidance map so retries never snap back and failed rounds never leak."""
-    if _AVOID_PROFILES.get() is not None:
-        yield
-        return
-    token = _AVOID_PROFILES.set({})
-    try:
-        yield
-    finally:
-        _AVOID_PROFILES.reset(token)
 
 def avoided_account_profiles(target: dict, parameters: dict, *, consume: bool = False) -> frozenset[str]:
     key, scope = _profile_key(target, parameters), _AVOID_PROFILES.get()

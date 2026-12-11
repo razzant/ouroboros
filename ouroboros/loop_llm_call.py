@@ -665,7 +665,10 @@ def classify_llm_exception(exc: Exception, safe_error: str = "") -> LlmErrorClas
     if getattr(exc, "stream_rejected", False): return LlmErrorClassification("provider_error", False)  # complete wire judged unusable: a local verdict, never a same-model repeat
     if isinstance(exc, LinkedRowsWithheld):  # the host's own refusal after a queue wait: a next attempt, if any, prepares anew
         return LlmErrorClassification("provider_error", getattr(exc, "retryable", True), None, exc.code)
-    if str(getattr(exc, "code", "")).startswith("ollama_") and hasattr(exc, "retryable"): return LlmErrorClassification(exc.kind, exc.retryable, _exception_status_code(exc), exc.code)  # native Ollama verdicts (llm_ollama_wire) type their own repeat
+    if str(getattr(exc, "code", "")).startswith("ollama_") and hasattr(exc, "retryable"):
+        from ouroboros.failure_classification import extract_retry_after_sec
+        return LlmErrorClassification(exc.kind, exc.retryable, _exception_status_code(exc), exc.code,
+                                      retry_after_sec=extract_retry_after_sec(exc) if exc.retryable else None)
     if getattr(exc, "code", "") == "model_outcome_unknown":
         return LlmErrorClassification("provider_outcome_unknown", False)
     if getattr(exc, "tool_exchange_refused", False):  # a local chat template refused the tool exchange (local_role_order)
@@ -703,10 +706,6 @@ def classify_llm_exception(exc: Exception, safe_error: str = "") -> LlmErrorClas
     answer = provider_answer(exc)
     values = typed_values(exc, answer)
     provider_code = _exception_provider_code(values, answer.own_codes(), size_family)
-    # Typed refusal (llm_attempt.ProviderPolicyRefusal): nothing upstream answered,
-    # permanent by class — structural, and it outranks every prose heuristic below.
-    if _is_provider_policy_refusal(exc):
-        return LlmErrorClassification(PROVIDER_POLICY_REFUSAL, False, status_code, provider_code or PROVIDER_POLICY_REFUSAL)
     # Legacy Claudexor fallback (engines predating problem.context.failure).
     vendor_code = str(getattr(exc, "type", None) or "").lower()
     if (wcode == "provider_failed" and getattr(exc, "provider_response_received", False) is True
@@ -965,8 +964,8 @@ def _stop_after_llm_error(ctx: _LlmErrorContext, sent: Any = None) -> bool:
         return True
     if error_kind == "provider_outcome_unknown":
         return True
-    if error_kind == "provider_transient" and accumulated_usage.get(TRANSPORT_WAIT_REDIAL_KEY):
-        return True  # an open wait episode paces one physical send per redial, not a fresh 6-attempt burst
+    if error_kind == "provider_transient" and accumulated_usage.get("_transport_wait_refusal_redial"):
+        return True  # an open refusal/vendor-paced wait paces one send per redial (outage redials keep their burst)
     from ouroboros.failure_classification import decide_inline_retry_backoff
     from ouroboros.loop_transport import inline_presence
     tool_ctx = getattr(current_model_wait(), "tool_context", None)
@@ -1287,6 +1286,17 @@ def _end_unanswered(accumulated_usage: Dict[str, Any], route_caution: tuple,
     return None, 0.0
 
 
+def _init_call_round_usage(accumulated_usage: Dict[str, Any], round_idx: int) -> Tuple[str, str]:
+    from ouroboros.failure_classification import sync_round_avoid_profiles
+    for key in (RETRY_WALL_EXHAUSTED_KEY, RETRY_ATTEMPTS_SPENT_KEY, REFUSED_CANDIDATE_KEY, REBOUND_PHYSICAL_CONTEXT_KEY,
+                MAX_ASK_ATTEMPTS_KEY, "_last_llm_retry_after_sec", "_last_llm_other_clean_accounts"):
+        accumulated_usage.pop(key, None)
+    execution_id = str(accumulated_usage.setdefault("execution_id", new_execution_id()))
+    round_id = f"{execution_id}:round:{round_idx}"
+    sync_round_avoid_profiles(round_id)
+    return execution_id, round_id
+
+
 def call_llm_with_retry(
     llm: LLMClient, messages: List[Dict[str, Any]], model: str,
     tools: Optional[List[Dict[str, Any]]], effort: str, max_retries: int,
@@ -1321,11 +1331,7 @@ def call_llm_with_retry(
     processing_preference = resolve_processing_preference(model_role, override=processing_preference)
     _replace_response_meta(response_meta_out)
     drive_root = pathlib.Path(drive_logs).parent
-    for key in (RETRY_WALL_EXHAUSTED_KEY, RETRY_ATTEMPTS_SPENT_KEY, REFUSED_CANDIDATE_KEY, REBOUND_PHYSICAL_CONTEXT_KEY,
-                MAX_ASK_ATTEMPTS_KEY, "_last_llm_retry_after_sec", "_last_llm_other_clean_accounts"):
-        accumulated_usage.pop(key, None)  # last-invocation markers (see the keys)
-    execution_id = str(accumulated_usage.setdefault("execution_id", new_execution_id()))
-    round_id = f"{execution_id}:round:{round_idx}"
+    execution_id, round_id = _init_call_round_usage(accumulated_usage, round_idx)
     resume_send = legacy_resume_send(accumulated_usage, round_idx)
     if resume_send is not None and not legacy_resume_send_available(resume_send, task_id, round_id):
         return None, None

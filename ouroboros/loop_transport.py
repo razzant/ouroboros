@@ -424,12 +424,17 @@ def reconcile_transport_wait(
     usage_dict = getattr(ctx, "_accumulated_usage", None)
     pending = dict((usage_dict or {}).get("_pending_transport_outcome") or {})
     unknown_again = error_kind == "provider_outcome_unknown" and new_generation_after_unknown(ctx)
-    vendor_wait = None if msg_present else vendor_retry_after_wait(ctx, error_kind, usage_dict, active_model=model)
-    refused = not msg_present and (primary_refusal_wait(ctx, error_kind) or vendor_wait is not None)
+    acting_fail = usage_dict.get("_acting_route_failure") if isinstance(usage_dict, dict) else None
+    acting_kind = (str(acting_fail.get("failure_code") or error_kind)
+                   if isinstance(acting_fail, dict) and acting_fail.get("model") == model else error_kind)
+    vendor_wait = None if msg_present else vendor_retry_after_wait(ctx, acting_kind, usage_dict, active_model=model)
+    declared_refused = not msg_present and primary_refusal_wait(ctx, acting_kind)
+    refused = declared_refused or (not msg_present and vendor_wait is not None)
+    effective_cause = "provider_transient" if vendor_wait is not None else acting_kind if declared_refused else error_kind
     if refused and episode is not None:
-        episode.wait_cause, episode.continuation_granted = error_kind, False
+        episode.wait_cause, episode.continuation_granted = effective_cause, False
         episode.vendor_retry_after_until = (time.monotonic() + vendor_wait) if vendor_wait is not None else None
-        episode.vendor_paced = vendor_wait is not None and not primary_refusal_wait(ctx, error_kind)
+        episode.vendor_paced = vendor_wait is not None and not declared_refused
         episode.note_unsent(None)
         return episode
     if (episode is not None and not episode.continuation_granted and not msg_present and pending and not unknown_again
@@ -501,7 +506,7 @@ def reconcile_transport_wait(
         from ouroboros.task_carrier import conversation_origin
         interactive = conversation_origin(ctx)  # the owner's foreground turn, carried or inline
         episode = TransportWaitEpisode(
-            wait_cause=error_kind,
+            wait_cause=effective_cause,
             outcome_custody=dict((getattr(ctx, "_accumulated_usage", {}) or {}).get("_pending_transport_outcome") or {}),
             started_monotonic=time.monotonic(),
             interactive=interactive,
@@ -509,11 +514,11 @@ def reconcile_transport_wait(
             engine_unanswered=engine_unanswered(getattr(ctx, "_accumulated_usage", None)),
             consent_unconfirmed=consent_unconfirmed(getattr(ctx, "_accumulated_usage", None)),
             vendor_retry_after_until=(time.monotonic() + vendor_wait) if vendor_wait is not None else None,
-            vendor_paced=vendor_wait is not None and not primary_refusal_wait(ctx, error_kind),
+            vendor_paced=vendor_wait is not None and not declared_refused,
         )
         emit_network_wait_event(
             drive_logs, task_id=task_id, phase="entered",
-            elapsed_sec=0.0, redials=0, model=model, detail=error_kind if refused else "",
+            elapsed_sec=0.0, redials=0, model=model, detail=effective_cause if refused else "",
         )
         episode.last_note_monotonic = time.monotonic()
         emit_progress(
@@ -933,7 +938,8 @@ def _provider_terminal_text(
                 f"{waited} No new summary request was sent. Any files written so far are preserved."
                 + (provider_recovery_hint(accumulated_usage, kind="provider_outcome_unknown") if unknown else ""))
     if wait_cause in PRIMARY_REFUSAL_KINDS and not unknown and not _unsent_call(failure):
-        return ("⚠️ The primary provider kept refusing requests until its selected wait ended. "
+        wait_label = "its Retry-After wait" if (isinstance(accumulated_usage, dict) and accumulated_usage.get("_transport_wait_vendor_paced")) else "its selected wait"
+        return (f"⚠️ The primary provider kept refusing requests until {wait_label} ended. "
                 "Completed work and the original attempt-cost records are preserved.\n"
                 f"Wait: {waited_sec / 60.0:.1f} min. No new summary request was sent.")
     unscoped = round_idx is None and not failure and not accumulated_usage.get("llm_call_refs")
