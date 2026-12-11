@@ -1030,18 +1030,21 @@ def drain_owner_messages(
 
 
 def cleanup_task_mailbox(drive_root: pathlib.Path, task_id: str, *, canonical_root: Any = None,
-                         carry_inputs: bool = True, stop: Any = None) -> bool:
+                         carry_inputs: bool = True, stop: Any = None, bridge: Any = None, lane: bool = False) -> bool:
     """Remove a settled task's mailbox and acks once post-work and input copy are closed
     (``settled_mailbox_cleanup_allowed``) and its canonical result holds every unread row with
     a verified canonical closure of its inputs (``task_custody.settle_task_mailbox``); returns
     whether they are gone. ``canonical_root`` is the result root, by default the drive's
     host-layout owner. ``carry_inputs=False`` copies and hashes nothing (the loop thread): a
     mailbox with inputs to carry or verify is kept for an off-loop owner, whose generation
-    ``stop()`` fences every copy, write and unlink."""
+    ``stop()`` fences every copy, write and unlink. ``bridge`` is that caller's live bus for the receipts this
+    settlement moves (``unanswered_owner_mail``): the drive-custody sweep passes the serving process's, others none.
+    ``lane`` marks a caller
+    that is the supervisor's event FIFO itself (its settlement is ordered past the turn's answers)."""
     from ouroboros.task_custody import custody_anchor, settle_task_mailbox
 
     return settle_task_mailbox(canonical_root or custody_anchor(drive_root, task_id), task_id, drive_root,
-                               carry_inputs=carry_inputs, stop=stop)
+                               carry_inputs=carry_inputs, stop=stop, bridge=bridge, lane=lane)
 
 
 def mailbox_drain_ended(task_drive: pathlib.Path, task_id: str) -> bool:
@@ -1151,7 +1154,7 @@ def retire_intake(path: pathlib.Path) -> bool:
     return True
 
 
-def sweep_settled_owner_mailboxes(drive_root: pathlib.Path, *, stop: Any = None) -> Dict[str, Any]:
+def sweep_settled_owner_mailboxes(drive_root: pathlib.Path, *, stop: Any = None, bridge: Any = None) -> Dict[str, Any]:
     """Off-loop sweep of canonical mailboxes whose task settled without a cleanup (CPL4-C18:
     a task that never reached the task_done dispatch - crash, lost event, hard kill - leaked
     its mailbox forever) or whose cleanup the loop thread declined because unread rows carry
@@ -1159,7 +1162,9 @@ def sweep_settled_owner_mailboxes(drive_root: pathlib.Path, *, stop: Any = None)
     mailbox goes only with a settled result, settled post-task work, no pending input copy and
     every unread row in verified canonical custody. No result keeps it. ``stop()`` (the
     maintenance generation) is asked before each mailbox and fences its cleanup's copies,
-    row write and unlinks. Lock sidecars are untouched (self-healing by staleness).
+    row write and unlinks. ``bridge`` is the serving process's live bus for the receipts this sweep's settlements
+    move; a process without one (boot, a standalone process) passes none and stays durable only. Lock sidecars are
+    untouched (self-healing by staleness).
     """
     report: Dict[str, Any] = {"removed": [], "kept": 0}
     mailbox_dir = pathlib.Path(drive_root) / _MAILBOX_DIR
@@ -1190,7 +1195,7 @@ def sweep_settled_owner_mailboxes(drive_root: pathlib.Path, *, stop: Any = None)
         if not settled or (stop is not None and stop()):
             report["kept"] += 1
             continue
-        if cleanup_task_mailbox(pathlib.Path(drive_root), task_id, stop=stop):
+        if cleanup_task_mailbox(pathlib.Path(drive_root), task_id, stop=stop, bridge=bridge):
             report["removed"].append(task_id)
         else:
             report["kept"] += 1  # refused or unproven: its mailbox or its intake fact stays for the next pass

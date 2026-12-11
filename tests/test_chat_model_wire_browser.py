@@ -137,7 +137,11 @@ def test_a_rooms_model_mains_write_and_a_queued_works_model_reach_the_provider(d
             running = page.evaluate(_CARD, card)
             seen["running"] = running
             assert provider.models_of("ROOM_WIRE_ALPHA")[:1] == ["mock-picked"], provider.models_of("ROOM_WIRE_ALPHA")
-            assert running["why"] == "this room's model" and running["basis"] == "own", running
+            # The room's model, chosen in that room, is the routine inherited basis: the face says none of it, and the
+            # control's accessible name keeps why (card_model.js FACE_BASES; DESIGN principle 7) — as the sibling faces'
+            # tests read it (test_new_work_browser's initial-model card).
+            assert running["why"] == "" and running["basis"] == "own", running
+            assert "this room's model" in (running["label"] or ""), running
             assert running["fact"].endswith("· mock-picked"), running
             state = _state(page)
             work = _work_of(state, running["task"])

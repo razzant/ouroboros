@@ -79,6 +79,7 @@ from ouroboros.tool_call_log import chronicle_lead_metadata
 from ouroboros.tools.arg_feedback import with_argument_notes
 from ouroboros.tools.registry import ToolEntry
 from ouroboros.tools.tool_result import ToolResult, _publish_tool_result, completed_local_read
+from ouroboros.unanswered_owner_mail import unanswered_row_facts
 from ouroboros.utils import utc_now_iso
 
 _ORDER = "older to newer"
@@ -868,6 +869,7 @@ def _read_rows(root: Path, room: str, bounds: Dict[str, Any], start: int, limit:
         return header + " " + body
 
     kept, texts, exhausted = _collect(source, render, limit)
+    texts = unanswered_row_facts(root, kept, texts)  # #5099: the host fact beside my human's words
     if not kept and (offset or fingerprint):
         raise ValueError("row window no longer resolves; restart from start=0 without fingerprint")
     if gaps:

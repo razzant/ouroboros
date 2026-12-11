@@ -262,7 +262,6 @@ def _chat_record(
             record["message_accepted_at"] = utc_now_iso()
         if direction == "in" and not author:  # a program's note does not express the owner's Swarm request
             from ouroboros.settings_integrity import effective_subagents_mode
-
             sent = meta.get("reply_to") if source == "skill:telegram" else None
             room = sent.get("telegram_room_chat_id") if isinstance(sent, dict) else None  # the turn's room, not this chat
             try:
@@ -295,8 +294,7 @@ def _chat_record(
         if direction != "in" and not client_message_id and meta.get("row_client_message_id"):
             record["client_message_id"] = str(meta["row_client_message_id"])  # an outgoing row saved under its own name
         if meta.get("role") == "system":
-            record["role"] = "system"
-            record["system_type"] = str(meta.get("system_type") or "")
+            record.update(role="system", system_type=str(meta.get("system_type") or ""))
         if notice := host_notice.stored(meta):  # a host notice's step and details (DESIGN principle 7)
             record["notice"] = notice
         if isinstance(meta.get("host_fact"), dict) and meta["host_fact"].get("kind") == "call_open":
@@ -337,6 +335,8 @@ def _chat_record(
                 record[key] = stored_reply(meta[key]) if key == "reply_to" else dict(meta[key])  # no captured source
         if meta.get("reply_to_relay"):
             record["reply_to_relay"] = str(meta["reply_to_relay"])
+        if direction == "out" and isinstance(meta.get("answers_owner_rows"), list):
+            record["answers_owner_rows"] = [str(address) for address in meta["answers_owner_rows"]]
         if direction == "out" and isinstance(meta.get("about_work_task_id"), str) and meta["about_work_task_id"]:
             record["about_work_task_id"] = meta["about_work_task_id"]
         if isinstance(meta.get("presence_contact"), dict):

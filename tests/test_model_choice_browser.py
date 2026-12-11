@@ -591,7 +591,22 @@ def test_model_choice_on_the_real_server(direct_server_with_data, monkeypatch, t
             assert lead["primary"] == {"model": BROKEN, "use_local": False, "basis": "owner"} and lead["cause"] and "T" in lead["since"], lead
             fell = fact_of(desk, falling)
             seen["fallback"] = fell
-            assert fell["fact"].startswith("fallback from Settings · mock-fallback · since ") and fell["why"] == "left mock-broken", fell
+            # The amber line is wrapping prose now (card_model.js: the origin, the model and the fallback's own time
+            # are joined by spaces, the source's label leading the model word), so each is asserted in its own words
+            # instead of one overbroad dotted string. The face's control and its three exits (the acts below) stay.
+            assert fell["tag"] == "BUTTON" and fell["basis"] == "fallback", fell
+            words = fell["fact"].rsplit(" since ", 1)
+            assert len(words) == 2 and words[0].startswith("fallback from Settings") and words[0].endswith("mock-fallback"), fell
+            # Compare the face with the actual published instant in the viewer's clock, including a date at midnight.
+            face_clock = desk.evaluate("""async ({card, since}) => {
+                const { clockTime } = await import('/static/modules/utils.js');
+                const fact = document.querySelector(card + ' .card-model-fact');
+                const text = (fact?.innerText || '').replace(/\\s+/g, ' ').trim();
+                const cut = text.lastIndexOf(' since ');
+                return {said: cut < 0 ? '' : text.slice(cut + ' since '.length), clock: clockTime(since)};
+            }""", {"card": _card(falling), "since": lead["since"]})
+            assert face_clock["clock"] and face_clock["said"] == face_clock["clock"], (face_clock, fell, lead)
+            assert fell["why"] == "left mock-broken", fell
 
             def exits(page) -> None:
                 page.wait_for_function("(sel) => Boolean(document.querySelector(sel + ' .card-model-fact.model-fallback'))", arg=_card(falling), timeout=60_000)

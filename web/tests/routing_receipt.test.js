@@ -158,6 +158,34 @@ test('words saved for Main\'s turn say saved and never its name; a Project room\
     } finally { env.restore(); }
 });
 
+test('a follow-up that found no answer keeps the room reference beside its cause', () => {
+    const env = installDomDouble();
+    try {
+        const bubble = owner(env);
+        const relay = { action: 'mailbox_delivery', project_id: 'p-1', project_chat_id: 7,
+            project_name: 'Audit room', target: 't-1' };
+        renderRoutingAnnotation(bubble, { ...relay, status: 'delivered' }, 1);
+        assert.ok(note(bubble).classList.contains('has-reference'));
+        const cause = 'Not answered: the follow-up found no reply before the turn ended';
+        renderRoutingAnnotation(bubble, { ...relay, status: 'unanswered', cause }, 1);
+        const line = note(bubble);
+        assert.ok(line.classList.contains('has-reference'), 'the words still went there: the room stays');
+        assert.equal(line.children[0].textContent, cause, 'the host sentence is the lead, fully carried');
+        assert.equal(line.children[1].getAttribute('aria-label'), 'Open project Audit room');
+        assert.equal(renderRoutingAnnotation(bubble, { ...relay, status: 'delivered' }, 1), false);
+        assert.equal(line.children[0].textContent, cause, 'an older ack of the same intake can arrive out of order');
+        // Without a cause the line keeps the destination rows' shared lead, the same as a delivered relay.
+        renderRoutingAnnotation(bubble, { ...relay, status: 'unanswered' }, 1);
+        assert.ok(note(bubble).classList.contains('has-reference'));
+        assert.equal(note(bubble).children[0].textContent, 'Passed on to the work in');
+        // In its own room the unanswered line stays its words alone, like every non-destination receipt.
+        const own = owner(env);
+        renderRoutingAnnotation(own, { ...relay, project_chat_id: 8356723, status: 'unanswered', cause }, 8356723);
+        assert.equal(note(own).classList.contains('has-reference'), false);
+        assert.equal(note(own).textContent, cause);
+    } finally { env.restore(); }
+});
+
 test('an unconfirmed write says so; a handled paused/ended fallback is a normal turn, never a refusal', () => {
     const env = installDomDouble();
     try {

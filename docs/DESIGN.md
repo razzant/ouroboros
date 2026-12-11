@@ -2849,11 +2849,11 @@ no root control, and convert with it. Attention-only blocks and workless non-Don
 status and wait controls but no title or conversion until the first work row
 adds one.
 
-**A work's model on its card.** A live root card's foot gives the model its own full-width row (`data-live-model`)
-above the telemetry and actions band (`[Model & basis]` over `[Telemetry | Actions]`; hidden when no live `lead` is
-published so finished history cards stay one compact line), said from the server's published fact (`works[].lead`; a
-direct turn's from its activity row). Because the model row is separate from `data-live-meta`, repaints of the
-telemetry line never touch it and an open popover keeps its anchor. The fact shows the source's brand mark and the
+**A work's model on its card.** A live root card's facts row starts with the work's model, said from the server's
+published fact (`works[].lead`; a direct turn's from its activity row) in its own slot (`data-live-model`): the band's
+gap, not a separator, parts it from the telemetry line (which wraps whole under it), and that line's repaints never
+touch the slot or an open sheet's anchor. A finished card or child names its known model in telemetry. A Main portal
+leaves those details on the work's card in its Project room. The fact shows the source's brand mark and the
 short model name; it adds source words on the collapsed card face only when the mark alone cannot uniquely identify
 the provider and access lane (Local, `openai-compatible` gateways, icon-less providers, unknown harnesses, cross-lane
 mark collisions such as OpenAI API beside Codex subscription, connections that cannot send, or two routes on the same
@@ -2861,40 +2861,39 @@ line sharing one short model name). Full `Provider · connection · model [· on
 Model sheet, the card's existing `Agent model` row in Details, and the button's `aria-label` (starting with the
 visible pill words in order for Label in Name). When the route runs on a remote server engine, its server mark and
 name stand inside the fact beside the model; when the work's tier is not Standard on a non-fallback card, that single
-tier word (`· Flex`, `· Fast`, `· Ultrafast`) sits inside the fact as well, while multi-word served-receipt notices
-(`Ultrafast asked · served Fast`, `Fast asked · sent as Standard`, `· sent with no tier`, `· served mixed tiers`,
-`· provider said auto`, `· not confirmed`) stay outside beside the basis so the 28 px capsule never clips. Beside the
-fact, quiet secondary words say why the work is on that model unless it just follows Main: `this room's model`,
-`this room's initial model`, `you chose it`, `you asked for it`, `you pressed this option`, `Ouroboros switched to
-it`, `its place's model`, `its circle's model`, `started on Light`, or the role it follows (`follows Light`, `follows Consciousness`). A
-follower says nothing more there; its popover's first line says `follows Main`. The popover quotes the published
-citation after its reason, `you asked for it` for the owner's words and `you pressed this option` for the label they
-pressed. This includes the primary's citation while the work runs elsewhere. The pending arrow identifies a primary
-awaiting application. Authored text keeps its exact case and whitespace and is never translated. CSS alone clips a
-long quotation, the shared `Show all` / `Show less` control exposes the complete published span by press or tap, and
-an excerpt marked by the server is labelled as an excerpt. When the next step will run on another route the fact shows
-both, `→ glm-5.3 at the next step` (`when it starts` for a queued work), qualifying both sides with short source names
-when they share one short model name. Where the server offers the `model` control, the fact is the shared
-`.btn.btn-sm.btn-default` capsule (`.btn-warn` on fallback, 28 px parity with `Stop…`, 16 px coarse-pointer row gap
-and 8 px top clearance so 44 px touch targets never overlap) opening the anchored Model sheet without moving the
-transcript: acting model first, then the field, list and tier for the next route and its account, if known. Only the
-Main row follows Main (`this work will follow Main`; `this work follows Main` on a follower). The route it is on is no
-move, but a server engine's is sent again: it asks for a confirmation this work lacks there (§7) and, like any pick,
-becomes its own choice; `Keep` on a remote fallback route uses the same confirmation dialog (`Confirm and keep`). A
-pick or a tier is one act, and its answer says when it applies: `Switches at the next step; the running call
-finishes.` or, for a queued work, `Applies when it starts.`; a tier act moves nothing else (its fallback, wait,
-account and window stay); new subagents without a tier of their own take the tier the work runs on, Main's included,
-started ones keep theirs. A refused act is said in the popover by the server's reason; when only its delivery failed,
-`Retry` sends the same request. Without the offered control the fact is plain text: a control is the server's decision
-and is never guessed. A card whose work publishes no such fact (a finished record, a child, a portal) keeps the
-compact line below. On a narrow card any shown source prefix gives way before the model's name. An owner move on a
-wait card uses ordinary ink, names the unchanged primary it left, and offers the ordinary model list; a pending line
-appears only when the published fact carries one.
+tier word (`· Flex`, `· Fast`, `· Ultrafast`) sits inside the fact as well. Gaps part a choice, what a fallback left
+and its tier, and a pending switch. The existing live mismatch receipt stays (`Fast asked · sent as Standard`,
+`Ultrafast asked · served Fast`, `not confirmed`); it proves neither a retry, a charge nor generation. A matching call
+says nothing. In this band a growing fact can wrap and move `Stop…` down rather than clip. An inherited basis (`follows Main`,
+`this room's initial model`, `follows Consciousness`) is the sheet's head, the accessible name and Details' `Agent
+model` row. The whole receipt (`asked Fast · sent Fast · served Standard`) is Details' `Processing` row and the
+sheet's held receipt line; a longer report scrolls without moving the choices. The sheet quotes
+the citation after `you asked for it` (owner's words) or `you pressed this option` (label), the primary's too while
+the work runs elsewhere. The pending arrow marks a primary awaiting application. Authored text keeps its exact case
+and whitespace and is never translated. CSS alone clips a long quotation, the shared `Show all` / `Show less` control
+exposes the complete published span by press or tap, and an excerpt marked by the server is labelled as an excerpt.
+When the next step will run on another route the fact shows both, `→ glm-5.3 at the next step` (`when it starts` for
+a queued work), qualifying both sides with short source names when they share one short model name. Where the server
+offers the `model` control, the fact is the shared quiet control `.btn.btn-sm.btn-ghost` (words on the card's column,
+a body only under the pointer; `.btn-warn` on fallback; `Stop…`'s 28 px, 44 px under a finger by the shared hit area,
+16 px coarse row gap and 8 px top clearance) opening the anchored Model sheet without moving the transcript: acting
+model first, then the field, list and tier for the next route and its account, if known. Only the Main row follows
+Main (`this work will follow Main`; `this work follows Main` on a follower). The route it is on is no move, but a
+server engine's is sent again: it asks for a confirmation this work lacks there (§7) and, like any pick, becomes its
+own choice; `Keep` on a remote fallback route uses the same confirmation dialog (`Confirm and keep`). A pick or a tier
+is one act, and its answer says when it applies: `Switches at the next step; the running call finishes.` or, for a
+queued work, `Applies when it starts.`; a tier act moves nothing else (its fallback, wait, account and window stay);
+new subagents without a tier of their own take the tier the work runs on, Main's included, started ones keep theirs. A
+refused act is said in the popover by the server's reason; when only its delivery failed, `Retry` sends the same
+request. Without the offered control the fact is plain text: a control is the server's decision and is never guessed.
+On a narrow card any shown source prefix gives way before the model's name. An owner move on a wait card uses ordinary
+ink, names the unchanged primary it left, and offers the ordinary model list; a pending line appears only when the
+published fact carries one.
 
 **A work on a fallback is amber until that is resolved**: its pressable capsule uses `.btn-warn` (`--tone-amber`,
 `--status-warn-fg`, `--elev-rest`, wrapping as a rounded inner rectangle rather than clipping; plain amber text when
-uncontrolled) and reads `fallback from Settings · claude-opus-5.5 · since 02:14`, then what it left (`left
-gpt-6-astra`) and any non-Standard tier outside the capsule, wrapping rather than cut. Its popover says when it left
+uncontrolled) and reads `fallback from Settings claude-opus-5.5 since 02:14`; what it left (`left gpt-6-astra`) and
+any non-Standard tier follow outside it, parted by gaps, wrapping, never clipped. Its popover says when it left
 and why — in the wait card's own words where it has them for that condition (`Sign-in required`, `Waiting for quota`,
 `Key unavailable`), where this computer refused to send `Sending to the server engine is not confirmed here`, else the
 server's code — and offers **Return** (back to the model it left, at the next step), **Wait** (wait for that model, no
@@ -2905,7 +2904,7 @@ line per card; per-route spend is in Details).
 
 The compact meta line (`--text-secondary`, `tabular-nums`, with tool errors in `--status-error-fg`) names
 executor/model (roots: observed solve model, else agent model; a Claudexor route by its model; omitted on live roots
-while the model row above names it), duration, cost, exceptions (tool errors only under a chip that warns or fails;
+while the model fact before it names it), duration, cost, exceptions (tool errors only under a chip that warns or fails;
 under Done the block's own rows name them) and running narration's `updated` (in a root's head).
 One positive task-local tool-call count joins that line and remains after Done
 (owner 22.10, A). Subagents are not aggregated. Rounds (usable solve responses)
@@ -3161,18 +3160,19 @@ plan offers Check again. Results put problems first and keep every item reachabl
 to its reason, removers and parts; a place nothing removes, such as model calls, names
 no remover. Not learned is said as such, never as done; unfinished work says it is in
 progress. Free disk space is
-secondary, with its own reading date: counted size never promises free space. An
+secondary, with its own reading date: a count never promises free space. An
 environment goes whole.
-`Folders of deleted projects` is one read-only fold under the groups: no key, share, headline or action. A folder lists
-under the place already holding its bytes, or as outside the total; a shared one
-is one row, a nested one part of its parent. Not counted yet, not measured yet,
-could not be read, not found and never had a folder stay five answers; a size never
-promises space. Measure walks folders outside the roots after the places; Stop keeps
-the places and folders it finished (before the places finish, the previous count),
-and the rest read not measured yet. Those folders are found first, with the
-remaining projects' folders once any is listed (to relate them), so a disk that
-does not answer can hold the start of a count; Stop requests cancellation through
-the existing count owner.
+`Folders of deleted projects`: a read-only fold under the groups, no key, share,
+headline or action. Folders sit under their place or outside the total; one row
+per shared folder, nested folders join their parent. Keep five answers: not counted
+yet, not measured yet, could not be read, not found, never had a folder.
+Measure looks at places separately, then counts places and outside folders. First
+looks appear under the bar, marked until counted: shared files in each, no sum,
+and cut-short rows say not finished. Stop keeps finished results; the rest are
+not measured yet. Before the places finish, keep the previous count and the list
+under its own start. If saving the list failed, say a restart loses it. Counts
+without disk blocks say file sizes in their block. A hung disk can delay the
+start or exit after Stop; the Stop request does not wait.
 
 ### A limit's card
 
