@@ -829,11 +829,13 @@ door): one `supervisor_failure` Main row, then the startup notice. `Online` mean
 ready and idle; known queued, active or finalizing work keeps its label.
 Acceptance proves neither task start nor model receipt.
 
-The Update indicator sits at the trailing edge of the version row, centred on the Settings gear. Its capsule is flat: a shadow made the old control look lower than the version beside it. Use green for an offer, amber for local changes, the error tone for a failed, refused or rolled-back update, and neutral for other states, including a needed restart. Pair the glyph with a short word (`Update`, `Updating…`, `Restoring…`, `Restart`, `Unfinished`, `Failed`, `Unclear`). The word names the control; its tooltip describes the state in full. A stopped resolution has a bell with no close. A failed or unconfirmed outcome has a separate × inside the capsule: dismissing it hides this attempt in this browser and reveals any waiting offer. The record stays in Updates.
+The Update indicator is a flat capsule (a shadow made it look lower than the adjacent version), trailing in the version row and centred on the Settings gear. Green means offered, amber local changes, error failed/refused/rolled back, neutral other states including restart. A short word names the control (`Update`, `Updating…`, `Restoring…`, `Restart`, `Unfinished`, `Failed`, `Unclear`); the tooltip explains it. A stopped resolution shows a bell with no close. Failed or unconfirmed attempts have a separate ×: dismissing hides only that attempt in this browser and reveals any waiting offer.
 
-Announce a new build, including Development, once per browser profile and address, when its message and action are visible. The toast stays until dismissed or superseded. If shared storage fails, only the open page remembers; another window or a reload may announce the build again. Both the toast action and the capsule open Dashboard › Updates; installation is a separate choice. With the phone drawer closed, the dot on Ouroboros’s picture signals an update only when the shell has no owner question or unread message to show (§10).
+Announce a new build, including Development, once per browser profile and address, when its toast and action are visible. It stays until dismissed or superseded. Without shared storage only the page remembers; a reload or another window can announce it again. Toast action and capsule open Dashboard › Updates; neither installs. The phone's drawer dot follows §10.
 
-A confirmed success never wears the indicator: the panel retains it until the next admitted attempt, with actual saved-local-work references and accessible diagnostics, and it never masks a newer available version. A pre-admission refusal stays with the request. A busy-work refusal offers explicit retry, never a delayed automatic restart. Connection or version alone proves no successful update. The Update and Replace confirmations say in fixed words, before the engine and interpreter facts, what the restart does to this installation's tasks (what returns by itself, what stays paused or held, what is not continued); the engine's admission count is labelled engine work, never tasks. Above the description, in the panel for the update on offer and at the top of that confirmation, one host line counts what the range brings over a review FAIL or no verdict (`Went in over a review FAIL or no verdict: 2 merges, 3 commits Ouroboros made on this computer.`): merges whose receipt observed one and this install's own commits it recorded so, shown with or without a description and only from that range's check facts; the items are named in Details, a PASS on earlier code and a commit without a receipt are not counted, a range whose older receipts were not read says how many (`The review receipts of 41 older commits were not read.`), and when nothing is named there is no line (unknown, never clean). The Restart confirmation's Details name what that door does differently: sleeping tasks wait for Resume and the runs its tasks started in Claudexor end. After a start that restored queue rows, the startup notice says how many of them continue by themselves, wait for Resume or stay paused, read as the work projection reads them; when a row cannot be read it keeps the count alone.
+What's new leads with the description or its state: missing and unread differ. A failed check gives its reason; saved words may still be shown as last known. Label earlier prose as partial in the panel; confirmation shows only its exact range. On both surfaces review history belongs only in Details, where it cannot be mistaken for the description: count and name the range's observed merges and locally recorded commits over FAIL or no verdict, even without prose. Don't count earlier PASS or absent receipts; name the number of unread older receipts, and never imply clean from silence.
+
+Confirmed success stays in Updates until the next admitted attempt, with saved-work references and accessible diagnostics, never on the indicator or over a newer offer. A refusal before admission stays with the request; busy work offers explicit retry, not delayed restart. Connection and version prove no success. Update and Replace confirmations say which tasks return, stay paused/held or don't continue, before interpreter and engine facts; the engine's count is engine work. Restart's Details note that sleeping tasks need Resume and that the tasks' Claudexor runs end. The startup notice counts restored rows by automatic return, Resume and Pause using the work projection, keeping just the count for unreadable rows.
 
 Status, owner action, and urgent notification are separate product concepts:
 
@@ -1144,12 +1146,10 @@ another destination is (a Project open over Main included, which reads none of M
 messages meanwhile), a crimson pill just before the card's mark. A Project row says it
 with its mark's crimson tint (its work's shape, or a dot where nothing works), never a
 count, and the Projects have no total; where it opens the drawer, Ouroboros's picture carries a
-crimson dot while Main or a Project hidden in the drawer has some (the owner's amber still outranks
-it, and only when neither shows does the dot pass to the update, §10), and on his card it never does:
-Main's count and each row's own mark say it. Project names keep one ink, read or not. Main's count is kept as a Project's
-is, its room's revision against a shared read cursor read the same way (below), so
-every window and device shows the same number; a cursor no client has set yet starts
-at what Main holds.
+crimson dot while Main or a Project hidden in the drawer has some. The owner’s amber outranks it; only when
+neither shows does the dot pass to the update (§10). On his card, Main’s count and each row’s mark say it.
+Project names keep one ink. The room’s revision and shared cursor give every device the same count. Main
+seeds a never-set cursor from its first known snapshot; later arrivals still need to be shown.
 
 For Main and a Project, the crimson number and mark mean *there is a new message in
 this conversation that you have not read*, never *something moved*; work marks,
@@ -1176,15 +1176,13 @@ revision, so this counter guarantees no delivery durability.
   between works does not count either: the host saves it without marking the room
   new (`publish_relay` logs it without `feed=True`), so a stack of notes lights no
   crimson number; the card itself is where the owner sees that works are talking.
-- **Read:** only after a covering history read paints the newest-arrived message
-  on screen in the visible room, clear of header and composer; being at the
-  bottom is not enough when later cards or owner messages buried it. Opening an
-  unread room therefore lands on that standalone message wherever it lies: until
-  a loaded page holds it, the opening reads older pages (the page limit bounds
-  what stays loaded, not this reach); a read room opens at the bottom. One
-  opening intent, ended by a gesture (in a bounded box too), a question, leaving
-  room or window or a failed page (bottom and Retry), never a jump on later
-  reads or new arrivals. A question opened from its Main mirror has priority;
+- **Read:** a covering history read must paint the newest arrival clear of header
+  and composer in the visible room of a focused window. Later cards can bury it
+  even at the bottom. An unread opening lands on that message, paging older if
+  needed (the page limit bounds retention, not reach); a read room opens at the
+  bottom. A gesture (even in an inner box), question, leaving the room or window,
+  or page failure (bottom and Retry) ends this intent. Later reads and arrivals
+  never jump. A question opened from its Main mirror has priority;
   showing it reads no newer messages elsewhere. Collapsed cards need not open.
   The newest message is the one that arrived last: a late answer keeps its
   written time and chronological place. While reading elsewhere the crimson mark remains
@@ -1631,17 +1629,18 @@ A failed read and an inexact restoration are news: each is told once per episode
 its room is the one shown, and withdrawn when the room is left or covered (§4); the edge keeps the fact, its words and
 its Retry while it is true.
 
-A room first opens at its newest message, whatever its age or others' traffic. A return within the page
-session finds it as left: following, it follows the fresh end; reading older history, it
-keeps that passage, its disclosures and selection unless an ordinary click dismissed it, ↓ marked,
-newer messages unread. It reads what it missed as on reconnect. A room left following can show delivered
-words and links before that read on the same socket. Automatic return keeps collecting across hides; reading back
-stops it. Omitted words stay provisional while selected or focused if the page is bounded; exact disproof wins.
-Saved history owns order, controls and read credit; equal words keep their nodes and selection.
-A long read still says `Updating…`. Explicit navigation wins: a question from its Main mirror, an exact quoted
-message, a search match or a row of the room's work status. Its landing reads the bounded page around
-the target as the room's history: `Load more history` continues older from it and `Scroll to latest message`
-returns to the present.
+A room opens at its newest arrival. Back in the same page session it follows the
+fresh end or keeps the older passage, disclosures and selection (unless dismissed),
+↓ marked and arrivals unread. It catches up as on reconnect: a slow gap shows
+`Updating…`. Hidden, the room reads nothing: it settles send echoes and keeps its
+own frames undrawn. Shown, those paint immediately, with Copy and links. Show or
+focus quietly reconciles the newest page; loss of socket/profile proof or overflow
+needs gap recovery. On return, the first answer, close or secret cancellation checks
+its question unless a newer read covered it; an old routing choice checks its saved
+row in this profile. A late read can inform a new press, never send by itself.
+History owns order, controls and read credit. A mirrored question, exact quote,
+search match or work row takes priority: its bounded page becomes the room's
+history, `Load more history` goes older, ↓ goes to the present.
 
 A room's pages count its messages, never other rooms' bytes; the newest holds
 its newest messages. `Load more history` reads only that room's older messages
@@ -1985,7 +1984,8 @@ Anatomy, top to bottom:
    Pressing immediately shows `Sending…` and the brand-marked choice, keeping the
    full form and focus, the head's mark neutral until the answer is confirmed; inert controls are faded in light (in
    dark they keep full ink beside `Sending…`) and submitted fields become
-   read-only. Its live announcement adds no line. No success before canonical confirmation. `Not confirmed` means unknown,
+   read-only, also while a press after the owner looked away first reads its question (History edges); unsent, the words
+   return editable with a note. Its live announcement adds no line. No success before canonical confirmation. `Not confirmed` means unknown,
    not failed: only then, under the answer, show Forget unconfirmed local answer
    (quiet, first), Check status and Retry same answer. Recovery first reads exact-quiz
    truth; explicit retry sends identical
@@ -2564,7 +2564,8 @@ circle; the rule edit keeps the draft and shows the saved rule if it changed els
 latest accepted work’s record names. Introduce has one optional SSH name: filled, it connects over
 the owner's own ssh and shows both computers' codes, They match confirming both only while they agree (a code it
 cannot read there holds They match); I have an invitation asks for it when the invitation comes from
-another computer. A cross-machine row adds Channel above Link, with Reconnect when the channel is not up or its
+another computer. Either computer may run macOS, Linux or Windows. A cross-machine row adds Channel above Link,
+with Reconnect when the channel is not up or its
 last check failed. Channel reports transport, not permission or a Stop receipt; a receiver
 says its letters door is listening. Pause holds letters and new work; a confirmed channel stays, opening at
 launch or by Reconnect unless Panic holds, for Stop of accepted work and its state-only read-back. Then one
@@ -3980,7 +3981,7 @@ pauses what it plays, Main plays on, and a hidden window closes and pauses nothi
 their state until page teardown or project deletion; memory grows with visits;
 past the page the preview and draft can keep words. Main is quiet only while
 nothing of it shows: beside a docked Project it stays live; covered by a Project (the
-phone's card, a finger's docked column), behind another page or in a hidden window it is away. Docked,
+phone's card, a finger's docked column) or behind another page it is away; a hidden window changes neither (History edges). Docked,
 moving between destinations stays instant, and a section's page arrives beside its list on `--motion-fade`; the Project panel comes in from the window's right edge
 once its room or its saved text (History edges) has painted (or after a read's 300 ms bound, with its loading row)
 and goes back there whole, only its scrim fading (owner 20.10, Q2 A). A leaving Project keeps its place until it has

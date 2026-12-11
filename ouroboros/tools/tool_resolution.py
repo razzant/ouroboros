@@ -203,8 +203,11 @@ def _root_containing_absolute_path(ctx: Any, name: str, text: str) -> str:
     profile = active_tool_profile(ctx)
     from ouroboros.body_candidate import serving_alias_root
     if decide_tool_access(profile=profile, root="active_workspace", operation=operation).allow:
-        if (alias := serving_alias_root(ctx, active_repo_dir_for(ctx))) is not None and path_is_relative_to(target, alias):
-            holders.append(("active_workspace", alias))
+        try:
+            if (alias := serving_alias_root(ctx, active_repo_dir_for(ctx))) is not None and path_is_relative_to(target, alias):
+                holders.append(("active_workspace", alias))
+        except (AttributeError, OSError, RuntimeError, TypeError, ValueError):
+            pass
     for label in ("task_drive", "artifact_store"):
         if decide_tool_access(profile=profile, root=label, operation=operation).allow:
             base = lineage_read_base(ctx, label, target)

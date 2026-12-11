@@ -932,6 +932,24 @@ def _story_floor_intent(ctx: ToolContext, fields: Dict[str, Any], *, session: bo
     return {"story_floor": floor} if floor else {}
 
 
+def _scheduled_owner_origin(ctx: ToolContext, child_contract: Dict[str, Any], *, session: bool) -> Dict[str, Any]:
+    """Carry the governing words and freeze visible Reply sources for a session order separately."""
+    origin = {
+        **governing_words_for_schedule(ctx, session=session),
+        **declared_words_fact(child_contract),
+        TYPED_STAMPS_FACT: True,
+        FORM_AUTHORSHIP_FACT: True,
+        WORK_ORDER_PROJECTION: True,
+    }
+    if session:
+        from ouroboros.reply_source import capture_work_order_reply_views, held_reply_roots
+        from ouroboros.subagent_work_order import work_order_owner_rows
+
+        if carried := work_order_owner_rows({**origin, "task_contract": child_contract}):
+            origin.update(capture_work_order_reply_views(carried[0], canonical_data_root(ctx), held_reply_roots(ctx)))
+    return origin
+
+
 def _schedule_task(ctx: ToolContext, internal: Dict[str, Any] | None = None, /, **params: Any) -> str:
     allowed_params = schedule_subagent_param_names() | HIDDEN_LEGACY_SCHEDULE_PARAMS
     unsupported = sorted(str(key) for key in params if key not in allowed_params)
@@ -1127,9 +1145,7 @@ def _schedule_task(ctx: ToolContext, internal: Dict[str, Any] | None = None, /, 
         **({ORIGINAL_INPUTS_FACT: True} if fields.get("prepared_input_files") else {}),
         "resource_intent": resource_intent,
     }
-    owner_origin = {**governing_words_for_schedule(ctx, session=requested_executor == "harness"),
-                    **declared_words_fact(child_contract), TYPED_STAMPS_FACT: True, FORM_AUTHORSHIP_FACT: True,
-                    WORK_ORDER_PROJECTION: True}
+    owner_origin = _scheduled_owner_origin(ctx, child_contract, session=requested_executor == "harness")
     from ouroboros.held_notes import carried_situation  # my situation names, by value, where the install records claims
 
     held_origin, held_note = carried_situation(ctx, canonical_data_root(ctx), declared=bool(declared_words_fact(child_contract)))

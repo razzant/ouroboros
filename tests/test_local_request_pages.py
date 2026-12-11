@@ -496,29 +496,25 @@ def test_a_page_never_ends_behind_blank_text_a_template_would_trim():
             not body[stop - 1].isspace() for _start, stop in ranges[:-1])
 
 
-def test_the_held_quote_handles_merge_as_untyped_text_did_and_stand_bound_alone(monkeypatch):
-    """The handles row joins an unsent untyped tail as before (the request any route sends is the same); alone it is
-    bound to its text, so the paged form may glue it; words merged into it later make it untyped again; a cut spends it
-    last, with my human's words, as it did untyped."""
+def test_the_held_quote_handles_stand_in_a_bound_row_no_words_join(monkeypatch):
+    """The handles row is its own row bound to its text even after an unsent untyped tail, and no later words join it:
+    the paged form may glue it, a fold keeps the newest whole beside my human's words, and a cut spends it last, with
+    those words."""
     from types import SimpleNamespace
 
     from ouroboros import loop_messages, transcript_prefix
-    from ouroboros.context_budget import host_row_intact
+    from ouroboros.context_budget import host_row_intact, owner_context_rows
     from ouroboros.context_renewal import _cut_tier
     from ouroboros.local_request_pages import gluable
 
-    text = HANDLES["content"]
-    rows = [{"role": "user", "content": "a peer's words"}]
-    loop_messages._append_or_merge_user_message(rows, text, bound=QUOTE_HANDLES_KIND)  # no slot: nothing proves unsent
-    assert rows[-1] == HANDLES and gluable(rows[-1]) and _cut_tier(rows, [1], set()) == 5
     monkeypatch.setattr(transcript_prefix, "unsent_in_previous_send", lambda _slot, _row: True)
-    merged = [{"role": "user", "content": "a peer's words"}]
-    loop_messages._append_or_merge_user_message(merged, text, slot=SimpleNamespace(), bound=QUOTE_HANDLES_KIND)
-    assert merged == [{"role": "user", "content": "a peer's words" + TURN_SEPARATOR + text}]
-    alone = [dict(HANDLES)]
-    loop_messages._append_or_merge_user_message(alone, "later words", slot=SimpleNamespace())
-    assert alone == [{"role": "user", "content": text + TURN_SEPARATOR + "later words"}]
-    assert not gluable(alone[-1]) and not host_row_intact(alone[-1])
+    rows = [{"role": "user", "content": "a peer's words"}]
+    loop_messages._append_or_merge_user_message(rows, HANDLES["content"], slot=SimpleNamespace(),
+                                                kind=QUOTE_HANDLES_KIND, bound=True)
+    loop_messages._append_or_merge_user_message(rows, "later words", slot=SimpleNamespace())
+    assert rows == [{"role": "user", "content": "a peer's words"}, HANDLES, {"role": "user", "content": "later words"}]
+    assert gluable(rows[1]) and host_row_intact(rows[1]) and owner_context_rows(rows) == {1}
+    assert _cut_tier(rows, [1], set()) == 5
 
 
 def test_a_views_price_leaves_out_its_pages_declaration():

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { NodeStub, countPropertyWrites, fixture, frameBubble, layOut, laidOutFeed, turn, WS_MSG } from './chat_decision_fixture.js';
 import { questionPresentation } from '../modules/question_presentation.js';
+import { PREVIEW_SCOPE_META } from '../modules/chat_preview.js';
 // The head's shared status mark (web/modules/status_mark.js): [shape, hue, hidden].
 const markOf = (card) => { const mark = card.querySelector('.chat-quiz-mark'); return [mark.dataset.shape, mark.dataset.hue, mark.hidden]; };
 // Settled options: the recorded choice stays inert yet focusable (aria-disabled, out of the tab order) so a Reply
@@ -1108,6 +1109,124 @@ test('a routing click posts the routing decision id with a STABLE request id', a
         assert.ok(card.querySelectorAll('.chat-quiz-option')[1].classList.contains('chosen'));
         assert.deepEqual(markOf(card), ['dot', 'ok', false]);
         assert.deepEqual(chosenParts(card), [null, CHOSEN], 'the routed destination is the owner\'s choice');
+    } finally { fx.restore(); }
+});
+
+const mirrorAsk = { ...WS_MSG, quiz_state: 'open', project_id: 'p1', project_chat_id: 23, owner_wait_state: 'waiting' };
+const mirrorDetail = (taskId, state) => ({ task_id: taskId, project_id: 'p1', owner_quiz: { [WS_MSG.quiz_id]: { ...WS_MSG, state } } });
+
+for (const source of ['census', 'waiting activity']) test(`a Main mirror cannot use an open ${source} requested before return`, async () => {
+    let reads = 0;
+    const fx = fixture({ isMain: true, insertMessageNode: () => true,
+        fetchDetail: async (taskId) => { reads++; return mirrorDetail(taskId, 'closed'); } });
+    try {
+        const card = fx.decision.buildQuestionPointer(mirrorAsk);
+        fx.decision.look();
+        const askedBeforeReturn = Date.now() - 500;
+        if (source === 'census') fx.decision.syncCurrentQuestions([mirrorAsk], true, askedBeforeReturn);
+        else fx.decision.appendActivityQuestion(mirrorAsk, askedBeforeReturn);
+        card.querySelectorAll('.chat-quiz-option')[0].click();
+        await turn();
+        assert.deepEqual([reads, fx.calls.length, card.dataset.state], [1, 0, 'closed']);
+    } finally { fx.restore(); }
+});
+
+test('a Main mirror consumes a late exact read without auto-posting; another look needs its own check', async (t) => {
+    const timeout = globalThis.setTimeout;
+    globalThis.setTimeout = (fn, ms, ...args) => timeout(fn, ms === 15_000 ? 30 : ms, ...args);
+    t.after(() => { globalThis.setTimeout = timeout; });
+    let reads = 0, release;
+    const fx = fixture({ isMain: true, fetchDetail: async (taskId) => {
+        if (++reads > 1) return mirrorDetail(taskId, 'closed');
+        return new Promise(resolve => { release = () => resolve(mirrorDetail(taskId, 'open')); });
+    } });
+    try {
+        const card = fx.decision.buildQuestionPointer(mirrorAsk);
+        fx.decision.look();
+        const field = card.querySelector('.chat-quiz-comment');
+        field.value = 'Keep my draft.';
+        const press = () => card.querySelectorAll('.chat-quiz-option')[0].click();
+        press();
+        await new Promise(resolve => timeout(resolve, 70));
+        assert.deepEqual([reads, fx.calls.length, field.value, field.readOnly], [1, 0, 'Keep my draft.', false]);
+        fx.decision.look();
+        release(); await turn();
+        assert.equal(fx.calls.length, 0);
+        press(); await turn();
+        assert.deepEqual([reads, fx.calls.length, card.dataset.state], [2, 0, 'closed']);
+    } finally { fx.restore(); }
+});
+
+for (const state of ['changed', 'still open', 'foreign profile']) test(`an old routing choice reads its exact row before acting (${state})`, async (t) => {
+    const address = 'row:1@2026-08-31T10:00:00Z#000000000001';
+    const scope = '0123456789abcdef';
+    const calls = [];
+    const fetchImpl = async (url, init = {}) => {
+        calls.push({ url, init });
+        return { ok: true, json: async () => init.method === 'POST'
+            ? { state: 'answered', answered_index: 1 }
+            : { profile_scope: state === 'foreign profile' ? 'fedcba9876543210' : scope,
+                anchor: { state: 'found', row_address: address, history_id: 'chat:1' }, messages: [{
+                    row_address: address, history_id: 'chat:1', client_message_id: 'cm-old',
+                    chat_annotation: state === 'changed' ? { status: 'steered' } : ROUTING_ANNOTATION,
+                }] } };
+    };
+    const fx = fixture({ isMain: true, fetchImpl });
+    try {
+        // History goes through the real profile-scoped client, not fixture.apiFetch.
+        t.mock.method(globalThis, 'fetch', fetchImpl);
+        document.querySelector = selector => selector === `meta[name="${PREVIEW_SCOPE_META}"]` ? { content: scope } : null;
+        const bubble = routingBubble('cm-old');
+        bubble.classList.add('chat-bubble');
+        bubble.dataset.rowAddress = address;
+        fx.decision.renderRoutingDecision(bubble, ROUTING_ANNOTATION);
+        fx.decision.look();
+        bubble.querySelectorAll('.chat-quiz-option')[1].click();
+        await turn();
+        assert.deepEqual(calls.map(({ init }) => init.method || 'GET'), state === 'still open' ? ['GET', 'POST'] : ['GET']);
+        const route = new URL(calls[0].url, 'http://local.invalid');
+        assert.equal(route.pathname, '/api/chat/history');
+        assert.deepEqual(Object.fromEntries(route.searchParams), { around: address, n_human: '1', n_progress: '1' });
+        assert.equal(calls[0].init.cache, 'no-store');
+        const card = bubble.querySelector('.chat-routing-card');
+        if (state === 'still open') {
+            const { url, init } = calls[1];
+            assert.equal(url, '/api/decisions');
+            assert.equal(init.headers['Content-Type'], 'application/json');
+            assert.ok(card.dataset.requestId);
+            assert.deepEqual(JSON.parse(init.body), {
+                request_id: card.dataset.requestId, decision_id: 'routing:cm-old:tok-1', option_index: 1,
+            });
+            assert.equal(card.dataset.state, 'answered');
+        } else if (state === 'changed') {
+            assert.equal(card, null);
+        } else {
+            assert.equal(card.dataset.state, 'open', 'another profile cannot settle the local card');
+            assert.match(fx.toasts.at(-1)?.text || '', /could not be confirmed/);
+        }
+    } finally { fx.restore(); }
+});
+
+for (const state of ['open', 'answered']) test(`Cancel request after a look checks the same synthetic secret card (${state})`, async () => {
+    const quiz = { ...WS_MSG, options: [], secret_request: { plugin_name: 'example', fields: [{ id: 'example', setting_key: 'EXAMPLE' }] } };
+    let reads = 0;
+    const fx = fixture({ projectId: 'p1', fetchDetail: async () => {
+        reads++;
+        return { task_id: quiz.task_id, project_id: 'p1', owner_quiz: { [quiz.quiz_id]: { ...quiz, state } } };
+    }, fetchImpl: async () => ({ ok: true, status: 200, json: async () => ({ state: 'closed' }) }) });
+    try {
+        const card = fx.decision.buildQuizCard(quiz);
+        fx.decision.look();
+        card.querySelector('.chat-secret-cancel').click();
+        await turn();
+        assert.equal(reads, 1);
+        assert.equal(fx.calls.length, state === 'open' ? 1 : 0);
+        if (state === 'open') {
+            assert.equal(fx.calls[0].url, '/api/decisions/secret');
+            const body = JSON.parse(fx.calls[0].init.body);
+            assert.deepEqual([body.action, body.decision_id, body.values], ['cancel', 'quiz:t-1:qz-1', undefined]);
+        }
+        assert.equal(card.dataset.state, state === 'open' ? 'closed' : 'answered');
     } finally { fx.restore(); }
 });
 

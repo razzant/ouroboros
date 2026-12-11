@@ -76,8 +76,9 @@ def pywebview_exposed(api):
 def test_the_bridge_exposes_the_alert_methods_and_hides_its_background():
     api = bridge(Recorder())
     assert pywebview_exposed(api) == ["notify_owner", "open_local_context_report", "panic_stop", "request_attention",
-                                     "request_native_notifications", "set_interface_size", "set_native_appearance",
-                                     "shell_info", "show_native_notification"]  # no rooms, requests or report on this bridge
+                                     "request_native_notifications", "request_windows_hosting_approval",
+                                     "set_interface_size", "set_native_appearance", "shell_info",
+                                     "show_native_notification"]  # no rooms, requests or report on this bridge
     assert api.notify_owner(True, "Task finished", "", False) == {"ok": True, "args": (True, "Task finished", "", False)}
 
 

@@ -6,14 +6,14 @@ chat_markdown.js) served from ``web/``; only the API replies are synthetic, deri
 parsed by the production collector, post-merge runs from a retained live read). No runtime, task or
 model starts. Screens land in the test-evidence directory for inspection.
 
-Covered: an update on offer with nothing written offers one action, Check and describe; it posts one
-request naming no range and the request's task shows as writing, with the owner's fixed request time and a
+Covered: an update on offer with nothing written offers one action, Describe this update; it posts one
+request naming that range, with no check, and the request's task shows as writing, with the owner's fixed request time and a
 door that opens that task's card in Main (kept through a passive refresh and the check that writes nothing
 while it writes, gone once it saved; where it lands is the writing note's own test, through the real gateway
 and router, with a status frame before the answer and an answer that never arrives); Apply opened meanwhile
 pins only its own prose, so the worker's ``update_progress_changed`` and the task's ``task_done`` behind it
-still read the status and Cancel shows the large structured description rendered as Markdown; Check and
-describe over a current text keeps the read text's DOM; the Apply confirmation renders a large and a small
+still read the status and Cancel shows the large structured description rendered as Markdown; Check again
+(beside Update) over a current text keeps the read text's DOM; the Apply confirmation renders a large and a small
 description in a bounded region that scrolls to the text's last paragraph, keeps the consequences in its body
 at the prose's size and ink (ordinary dialogs keep theirs) and every per-commit receipt inside collapsed
 Details, and cancels by Escape and by Cancel without applying; Rewrite waits in Details. The third test loads
@@ -36,7 +36,7 @@ from ouroboros.test_evidence import diagnostic_directory
 from tests.test_subscription_setup_browser import subscription_ui as subscription_ui  # pytest fixture: the real SPA
 from tests.test_subscription_setup_browser import PREVIEW_SCOPE
 from tests.test_update_letter_browser import WEB
-from tests.test_update_description import BASE, TARGET, _checked, _key, _offer
+from tests.test_update_description import BASE, NEWER, TARGET, _checked, _key, _offer
 from tests.test_update_description import _no_git_for_versions as _no_git_for_versions  # autouse pytest fixture
 from tests.test_update_description import door as door  # pytest fixture; the alias re-exports it (no F811)
 from tests.ui_console_errors import PageErrors
@@ -79,8 +79,12 @@ HEAD_FIT = """() => {
     return {room: head.clientWidth, pair, need: pair + gap(head) + controls,
             label: rect(label), date: rect(date), action: rect(buttons[0])};
 }"""
-# The host's own line for the large range: two of its merges carry a receipt that observed no bound review.
+# The host's own line for the large range: two of its merges carry a receipt that observed no bound review. Its
+# summary in Details goes on to say this install's own rows were not read for it (unknown, never none).
 OVER_LINE = "Went in over a review FAIL or no verdict: 2 merges."
+NOT_READ = "Made on this computer: Not read for this range: whether its commits landed over a review FAIL or no verdict is unknown."
+OVER_SUMMARY = f"{OVER_LINE} {NOT_READ}"
+CHECK_FAILED = "fetch_failed:git fetch exceeded 300s"
 PIN = {"action": "keep", "direction": "forward", "serving": {"version": "4.8.0"}, "target": {"version": "4.8.0"}}
 EFFECTS = {"engine": PIN, "replacement_engine": PIN, "active_work": {"status": "known", "model": 0, "non_model": 1},
            "runtime": {"installed": {"python": "3.10.19", "sqlite": "3.50.4"},
@@ -154,7 +158,7 @@ def _shot_attempt_rows(page, shot, rows):
 
 @pytest.mark.parametrize(("engine", "width", "height"), [("webkit", 1044, 653), ("chromium", 1044, 653),
                                                           ("webkit", 390, 844)])
-def test_check_and_describe_then_apply_read_the_description_as_prose(engine, width, height, tmp_path):
+def test_describe_this_update_then_apply_read_the_description_as_prose(engine, width, height, tmp_path):
     if os.environ.get("OUROBOROS_RUN_UI_SMOKE") != "1":
         pytest.skip("Set OUROBOROS_RUN_UI_SMOKE=1")
     playwright = pytest.importorskip("playwright.sync_api")
@@ -185,15 +189,13 @@ def test_check_and_describe_then_apply_read_the_description_as_prose(engine, wid
         if path == "/api/update/description":
             asked = json.loads(route.request.post_data or "{}")
             letter = current["status"]["letter"]
-            if asked.get("mode") == "latest" and letter.get("text"):  # the server reuses the found range's text
-                body = {"status": "current", "key": letter["key"], "checked_key": letter["key"],
-                        "update": {**current["status"], "check_ok": True}}
-            else:
-                case = large if letter["key"] in ({}, large["key"]) else small
-                current["status"] = _status(case, _letter(case, "writing"))
-                body = {"status": "queued", "task_id": TASK, "key": case["key"]}
-                if asked.get("mode") == "latest":
-                    body.update(checked_key=case["key"], update={**current["status"], "check_ok": True})
+            case = large if letter["key"] in ({}, large["key"]) else small
+            current["status"] = _status(case, _letter(case, "writing"))
+            body = {"status": "queued", "task_id": TASK, "key": case["key"]}
+            if asked.get("mode") == "offer":  # the passive status, as the server reads it with no check
+                body.update(checked_key=case["key"], update=current["status"])
+        elif path == "/api/update/check" and current.get("check_fails"):
+            body = {**current["status"], "check_ok": False, "warnings": [CHECK_FAILED]}
         elif path in ("/api/update/status", "/api/update/check"):
             body = {**current["status"], "check_ok": path == "/api/update/check" or None}
         elif path == "/api/update/preflight":
@@ -242,21 +244,42 @@ def test_check_and_describe_then_apply_read_the_description_as_prose(engine, wid
                 page.wait_for_selector("#updates-letter:not([hidden])")
                 assert page.locator("#updates-letter-note").inner_text() == "No description of this update yet."
                 action = page.locator("#updates-letter-action")
-                assert action.is_visible() and action.inner_text() == "Check and describe" and action.is_enabled()
+                assert action.is_visible() and action.inner_text() == "Describe this update" and action.is_enabled()
                 assert page.locator(".updates-letter-actions button:visible").count() == 1
                 assert page.locator("#btn-update-primary").inner_text() == "Update to 7.8.1"
-                # The host's line about the range stands with no description too, as a warn status sentence.
+                check = page.locator("#btn-update-check")  # the check that writes nothing stands beside Update
+                assert check.is_visible() and check.inner_text() == "Check again" and check.is_enabled()
+                # The description or its state reads first: the range's review history is not above it (owner's
+                # choice, 9 Dec 2026). With Details closed the line is not visible at all.
                 over = page.locator("#updates-letter-over")
-                assert over.is_visible() and over.inner_text() == OVER_LINE
+                assert not over.is_visible()
+                assert page.locator("#updates-letter-note-line").bounding_box()["y"] < page.locator(
+                    "#updates-letter-details").bounding_box()["y"], "the state stands above Details"
+                page.locator("#updates-letter-details summary").click()
+                assert over.is_visible() and over.inner_text() == OVER_SUMMARY, "one summary, counting once"
                 assert over.get_attribute("data-tone") == "warn" and "ui-status" in over.get_attribute("class").split()
+                named = page.locator("#updates-letter-over-names")  # Details name what the line counts, once each
+                assert named.is_visible() and named.locator("dt").count() == 2
+                assert named.inner_text().count("Merged with no review verdict recorded.") == 2
+                assert "Went in over" not in named.inner_text(), "the items name, the summary counts"
+                over.scroll_into_view_if_needed()
+                shot(page, "01b-review-history")
+                page.evaluate("document.documentElement.dataset.theme='light'")
+                shot(page, "01b-review-history-light")
+                page.evaluate("delete document.documentElement.dataset.theme")
+                page.locator("#updates-letter-details summary").click()
+                assert not over.is_visible() and not named.is_visible(), "closed again: none of it shows"
                 shot(page, "01-empty")
 
-                # 2. Check and describe is one request naming no range (the server checks and asks); the request's
-                #    own task shows as writing and the action becomes a check that writes nothing.
+                # 2. Describe this update is one request naming the range shown, with no check; the request's own task
+                #    shows as writing and the section asks nothing more.
                 action.click()
-                page.wait_for_function("document.querySelector('#updates-letter-action').textContent === 'Check'")
-                assert posted("/api/update/description") == [{"mode": "latest"}]
-                assert posted("/api/update/check") == [], "the server's own check answers the press"
+                page.wait_for_selector("#updates-letter-task button")
+                assert action.is_hidden()
+                [first_request] = posted("/api/update/description")
+                assert first_request == {"mode": "offer", "update_channel": "development", "target_ref": "managed/ouroboros",
+                                         "base_sha": large["key"]["base_sha"], "target_sha": large["key"]["target_sha"]}
+                assert posted("/api/update/check") == [], "the update shown is described as its last check found it"
                 # The panel's one time formatter, as this engine writes it ("28 Oct, 11:20" / "28 Oct at 11:20").
                 asked = page.evaluate("import('/static/modules/update_status.js')"
                                       ".then(m => m.attemptTime('2026-10-28T11:20:00Z'))")
@@ -270,11 +293,14 @@ def test_check_and_describe_then_apply_read_the_description_as_prose(engine, wid
                 assert page.evaluate("document.documentElement.scrollWidth<=document.documentElement.clientWidth")
                 shot(page, "02-writing")
                 line.screenshot(path=str(output / f"02-writing-note-{engine}-{width}.png"))
-                # The keyboard reaches it next after the action (WebKit's plain Tab skips buttons as macOS does,
-                # Option+Tab reaches every control). A passive refresh while it still writes keeps the very door
-                # node, and with it focus.
-                action.focus()
-                page.keyboard.press("Alt+Tab" if engine == "webkit" else "Tab")
+                # The keyboard reaches it on its way down from the headline's actions (WebKit's plain Tab skips buttons as
+                # macOS does, Option+Tab reaches every control). A passive refresh while it still writes keeps the very
+                # door node, and with it focus.
+                check.focus()
+                for _ in range(8):
+                    page.keyboard.press("Alt+Tab" if engine == "webkit" else "Tab")
+                    if door.evaluate("el => el === document.activeElement"):
+                        break
                 assert door.evaluate("el => el === document.activeElement && el.matches(':focus-visible')")
                 line.screenshot(path=str(output / f"02-writing-note-focus-{engine}-{width}.png"))
                 page.evaluate("document.documentElement.dataset.theme='light'")
@@ -289,9 +315,9 @@ def test_check_and_describe_then_apply_read_the_description_as_prose(engine, wid
                                      " && document.activeElement===window.savedDoor")
                 # The check that writes nothing while it writes: one fetching check, no second request, and the
                 # writer's note and door stay through it.
-                action.click()
+                check.click()
                 wait_until(lambda: len(posted("/api/update/check")) == 1, "the check while it writes")
-                page.wait_for_function("document.querySelector('#updates-letter-action').textContent === 'Check'")
+                page.wait_for_function("document.querySelector('#btn-update-check').textContent === 'Check again'")
                 assert len(posted("/api/update/description")) == 1
                 assert page.evaluate("window.savedDoor===document.querySelector('#updates-letter-task button')")
                 # The press is the one navigation to that task's card in Main (its landing: the test below).
@@ -306,9 +332,9 @@ def test_check_and_describe_then_apply_read_the_description_as_prose(engine, wid
                 page.locator("#btn-update-primary").click()
                 dialog = page.get_by_role("dialog")
                 dialog.wait_for()
-                assert "No description is available for this exact preflight range." in dialog.inner_text()
-                assert dialog.locator("[data-confirm-content] .updates-letter-over").inner_text() == OVER_LINE, (
-                    "the confirmation carries the line with no description")
+                assert f"This update ({large['key']['base_sha'][:8]} → {large['key']['target_sha'][:8]}) has no description yet." in dialog.inner_text()
+                assert dialog.locator("[data-confirm-content] .updates-letter-over").count() == 0, (
+                    "the confirmation keeps no review line above the description")
                 current["status"] = _status(large, _letter(large, "ready"))
                 for frame in ("window.__wsHandlers.get('update_progress_changed')()",
                               f"window.__wsHandlers.get('log')({{data: {{type: 'task_done', task_id: '{TASK}'}}}})"):
@@ -316,7 +342,7 @@ def test_check_and_describe_then_apply_read_the_description_as_prose(engine, wid
                     page.evaluate(frame)
                     wait_until(lambda: status_reads() > before, frame)
                 page.wait_for_function("document.querySelector('#updates-letter-body').textContent.includes('Что будет заметно сразу')")
-                assert "No description is available for this exact preflight range." in dialog.inner_text()
+                assert f"This update ({large['key']['base_sha'][:8]} → {large['key']['target_sha'][:8]}) has no description yet." in dialog.inner_text()
                 dialog.get_by_role("button", name="Cancel", exact=True).click()
                 dialog.wait_for(state="detached")
                 preflight = _preflight(large)
@@ -340,13 +366,19 @@ def test_check_and_describe_then_apply_read_the_description_as_prose(engine, wid
                 assert "Что будет заметно сразу" in rendered and "Telegram." in rendered
                 assert "##" not in rendered and "**" not in rendered, "Markdown renders, never shows raw"
                 assert body.locator("li").count() >= 12
-                assert over.is_visible() and over.inner_text() == OVER_LINE
-                assert over.bounding_box()["y"] < body.bounding_box()["y"], "the line stands above the description"
+                assert not over.is_visible(), "the review history is not above the description"
+                assert body.bounding_box()["y"] < page.locator("#updates-letter-details").bounding_box()["y"]
+                page.locator("#updates-letter-details summary").click()
+                assert over.is_visible() and over.inner_text() == OVER_SUMMARY
+                assert over.bounding_box()["y"] < page.locator("#updates-letter-over-names").bounding_box()["y"], (
+                    "in Details the counted line leads the items it names")
+                page.locator("#updates-letter-details summary").click()
                 assert page.locator("#updates-letter-label").inner_text() == "What's new"
                 # The range the text covers is its provenance, in the letter's Details (the heading keeps its date).
                 covers = page.locator("#updates-letter-provenance").text_content()
                 assert f"{large['key']['base_sha'][:8]} → {large['key']['target_sha'][:8]}" in covers
-                assert action.inner_text() == "Check and describe" and action.is_enabled()
+                assert action.is_hidden(), "described: nothing is left to ask for this range here"
+                assert check.is_visible() and check.is_enabled(), "finding a newer update starts neither Apply nor a writer"
                 assert page.locator("#updates-letter-note").is_hidden()
                 assert page.locator("#updates-letter-task button").count() == 0, "an ended request has no door"
                 assert page.evaluate("document.documentElement.scrollWidth<=document.documentElement.clientWidth")
@@ -371,6 +403,14 @@ def test_check_and_describe_then_apply_read_the_description_as_prose(engine, wid
                             "a row each once they do not fit", where, fit)
                     return fit, beside
 
+                # The text of an earlier package inside a newer offer keeps its date beside the section's action.
+                newer = {**large["key"], "target_sha": "f" * 40}
+                partial_status = _status({**large, "key": newer}, {**_letter(large, "ready"), "checked_key": newer,
+                                         "relation": "superseded", "description_current": False, "target_in_offer": True})
+                current["status"] = partial_status
+                page.evaluate("window.__wsHandlers.get('update_progress_changed')()")
+                page.wait_for_function("document.querySelector('#updates-letter-action').textContent === 'Update description'"
+                                       " && !document.querySelector('#updates-letter-action').hidden")
                 fit, beside = head(f"{width}x{height}")
                 if width < 500:  # a phone: the actions follow the heading instead of squeezing its date and range
                     assert fit["need"] > fit["room"] + 1 and not beside, fit
@@ -380,6 +420,10 @@ def test_check_and_describe_then_apply_read_the_description_as_prose(engine, wid
                     assert wide["need"] <= wide["room"] - 1 and beside, ("a wide card holds one row", wide)
                     page.set_viewport_size({"width": width, "height": height})
                     page.evaluate(FRAMES)
+                shot(page, "03-earlier-inside")
+                current["status"] = _status(large, _letter(large, "ready"))
+                page.evaluate("window.__wsHandlers.get('update_progress_changed')()")
+                page.wait_for_function("document.querySelector('#updates-letter-action').hidden")
                 shot(page, "03-large")
                 page.locator("#updates-letter-details summary").click()
                 provenance = page.locator("#updates-letter-provenance").inner_text()
@@ -389,23 +433,23 @@ def test_check_and_describe_then_apply_read_the_description_as_prose(engine, wid
                 assert rewrite.is_visible() and rewrite.inner_text() == "Rewrite" and rewrite.is_enabled()
                 shot(page, "03b-details")
                 named = page.locator("#updates-letter-over-names").inner_text()  # Details name what the line counts
-                assert named.startswith("Went in over a review FAIL or no verdict: ") and named.count("(merge; no review verdict recorded)") == 2
-                assert "Made on this computer: Not read for this range" in named, "rows that were not read are unknown, never none"
+                assert named.count("Merged with no review verdict recorded.") == 2 and "Went in over" not in named
+                assert page.locator("#updates-letter-details").inner_text().count("Not read for this range") == 1, (
+                    "rows that were not read are unknown, never none, and said once")
                 page.locator("#updates-letter-details summary").click()
 
-                # 4. Check and describe over the text of the very range it finds reuses it: no task, and a refreshed
+                # 4. Check again over the text of the very range it finds keeps it: no task, no request, and a refreshed
                 #    run leaves the read text's very DOM node in place.
                 page.evaluate("window.savedBody=document.querySelector('#updates-letter-body').firstChild")
                 ready = _status(large, _letter(large, "ready"))
                 ready["letter"]["qualification"] = copy.deepcopy(large["qualification"])
                 ready["letter"]["qualification"]["github"]["runs"][0]["conclusion"] = "failure"
                 current["status"] = ready
-                action.click()
-                page.wait_for_selector(".toast")
-                assert page.locator(".toast").first.inner_text() == "Description is up to date."
+                check.click()
+                wait_until(lambda: len(posted("/api/update/check")) == 2, "the check over a current text")
+                page.wait_for_function("document.querySelector('#btn-update-check').textContent === 'Check again'")
                 assert page.evaluate("window.savedBody===document.querySelector('#updates-letter-body').firstChild")
-                assert posted("/api/update/description") == [{"mode": "latest"}] * 2
-                assert len(posted("/api/update/check")) == 1
+                assert posted("/api/update/description") == [first_request]
 
                 # 5. Apply: the large description reads as prose in its own region; evidence stays in Details.
                 page.locator("#btn-update-primary").click()
@@ -416,10 +460,10 @@ def test_check_and_describe_then_apply_read_the_description_as_prose(engine, wid
                 region_text = region.inner_text()
                 assert "Что будет заметно сразу" in region_text and "##" not in region_text and "**" not in region_text
                 assert region.locator("li").count() >= 12
-                line = region.locator(".updates-letter-over")
-                assert line.inner_text() == OVER_LINE and line.get_attribute("data-tone") == "warn"
+                assert region.locator(".updates-letter-over").count() == 0, "no review line above the description"
+                assert OVER_LINE not in region_text
                 dialog_body = region.locator(".updates-letter-body")
-                assert line.bounding_box()["y"] < dialog_body.bounding_box()["y"]
+                assert region.locator(".updates-letter-label").first.bounding_box()["y"] < dialog_body.bounding_box()["y"]
                 assert dialog_body.evaluate(
                     "el => !el.hasAttribute('data-fold-clipped') && !el.classList.contains('is-open')"
                     " && getComputedStyle(el).maxHeight === 'none'"
@@ -440,11 +484,13 @@ def test_check_and_describe_then_apply_read_the_description_as_prose(engine, wid
                 actions = dialog.locator(".ui-modal-actions").bounding_box()
                 assert actions["y"] + actions["height"] <= height, "the actions stay in view beside long prose"
                 shot(page, "04-apply-large")
+                assert not details.get_by_text(OVER_LINE, exact=True).is_visible(), "closed Details show no history"
                 details.locator("summary").click()
                 rows = details.locator(".confirm-dialog-detail-row")
-                # The range's Commits row leads, then two summary rows (landed rows not read, 7 of 17 receipts),
-                # each listed commit, GitHub checks, its runs, and the unobserved tail.
-                assert rows.count() == 1 + 2 + len(large["qualification"]["commits"]) + 1 + len(attempts) + 1
+                assert rows.nth(1).is_visible(), "open, the review history is the row after the range"
+                # The range's Commits row leads, then its review history counted once, two summary rows (landed rows
+                # not read, 7 of 17 receipts), each listed commit, GitHub checks, its runs, and the unobserved tail.
+                assert rows.count() == 1 + 1 + 2 + len(large["qualification"]["commits"]) + 1 + len(attempts) + 1
                 attempt_rows = []
                 for attempt, conclusion in ((2, "success"), (1, "failure")):
                     label = f"{rerun_sha[:8]} post-merge · run ID 42, attempt {attempt}"
@@ -459,8 +505,12 @@ def test_check_and_describe_then_apply_read_the_description_as_prose(engine, wid
                     f"final outcome unknown, last seen in_progress (previously observed) {kept_url}/attempts/1")
                 attempt_rows.append(kept)
                 assert rows.nth(0).inner_text().replace("\n", " ") == f"Commits {large['key']['base_sha'][:8]} → {large['key']['target_sha'][:8]}"
-                assert rows.nth(1).inner_text().replace("\n", " ").startswith("Made on this computer Not read for this range")
-                assert "7 of the 17 commits listed here carry one" in rows.nth(2).inner_text()
+                assert rows.nth(1).inner_text().replace("\n", " ") == f"Review history {OVER_LINE}"
+                assert details.inner_text().count("Went in over a review FAIL") == 1, "counted once"
+                assert rows.nth(2).inner_text().replace("\n", " ").startswith("Made on this computer Not read for this range")
+                assert "7 of the 17 commits listed here carry one" in rows.nth(3).inner_text()
+                assert "Not read for this range" in details.inner_text(), "the range's review history is in Details"
+                assert "Not read for this range" not in region.inner_text(), "and never in the visible content"
                 assert "Merge pull request #2384" in details.inner_text() and "No matching run observed" in details.inner_text()
                 unobserved = rows.filter(has=page.get_by_text("No matching run observed", exact=True))
                 assert unobserved.count() == 1 and rerun_sha[:8] not in unobserved.locator("dd").inner_text(), (
@@ -487,6 +537,9 @@ def test_check_and_describe_then_apply_read_the_description_as_prose(engine, wid
                 page.locator("#btn-update-primary").click()
                 dialog.wait_for()
                 shot(page, "04-apply-large-light")
+                dialog.locator("details.confirm-dialog-details summary").click()
+                dialog.locator(".confirm-dialog-detail-row").nth(1).scroll_into_view_if_needed()
+                shot(page, "05-apply-large-details-light")
                 dialog.get_by_role("button", name="Cancel", exact=True).click()
                 dialog.wait_for(state="detached")
                 page.evaluate("delete document.documentElement.dataset.theme")
@@ -532,10 +585,29 @@ def test_check_and_describe_then_apply_read_the_description_as_prose(engine, wid
                 # 7. Rewrite (Details) is the explicit request for the shown text's own range, with no check first.
                 page.locator("#updates-letter-details summary").click()
                 page.locator("#updates-letter-rewrite").click()
-                page.wait_for_function("document.querySelector('#updates-letter-action').textContent === 'Check'")
+                page.wait_for_selector("#updates-letter-task button")
                 assert posted("/api/update/description")[-1] == {"mode": "rewrite", "base_sha": small["key"]["base_sha"],
                                                                  "target_sha": small["key"]["target_sha"]}
-                assert len(posted("/api/update/check")) == 1 and page.locator("#updates-letter-rewrite").is_hidden()
+                assert len(posted("/api/update/check")) == 2 and page.locator("#updates-letter-rewrite").is_hidden()
+
+                # 8. A check that does not finish is said on the main view in owner words; its raw reason waits in the
+                #    description's Details, unseen until they open.
+                page.evaluate("document.querySelector('#updates-letter-details').open = false")
+                current["check_fails"] = True
+                check.click()
+                wait_until(lambda: len(posted("/api/update/check")) == 3, "the check that fails")
+                page.wait_for_function("document.querySelector('#updates-letter-error').textContent.includes('Last check failed')")
+                failure = page.locator("#updates-letter-error")
+                assert CHECK_FAILED in failure.text_content() and not failure.is_visible()
+                assert "The last check did not finish." in page.locator("#dashboard-panel-updates").inner_text()
+                shot(page, "08-check-failed")
+                page.locator("#updates-letter-details summary").click()
+                assert failure.is_visible()
+                failure.scroll_into_view_if_needed()
+                shot(page, "08b-check-failed-details")
+                page.evaluate("document.documentElement.dataset.theme='light'")
+                shot(page, "08b-check-failed-details-light")
+                page.evaluate("delete document.documentElement.dataset.theme")
                 assert errors.unexpected() == []
             finally:
                 browser.close()
@@ -620,10 +692,10 @@ def _successor(root, handle, task, lineage):
     ("chromium", 1044, 653, 1, "retry", "held"), ("chromium", 1044, 653, 1, "continue", "held")])
 def test_the_writing_note_opens_main_s_card_before_its_first_message(door, monkeypatch, engine, width, height,
                                                                       owner_chat, lineage, reply, tmp_path):
-    """Check and describe pressed before any owner message (the binding known empty) or after the web owner bound
-    Main, through the real gateway: the server checks and admits the request as Main's work, and the status frame
-    it broadcasts reaches the window before the answer does, so the writer and its door show while the press still
-    reads Checking…; an answer that never arrives is said beside that writer, never taken for it. The request's
+    """Describe this update pressed before any owner message (the binding known empty) or after the web owner bound
+    Main, through the real gateway: the server admits the request as Main's work with no fetch, and the status frame
+    it broadcasts reaches the window before the answer does, so the writer and its door show while the press is
+    still unanswered; an answer that never arrives is said beside that writer, never taken for it. The request's
     current task (the first one, a host retry or an admitted Continue) calls a tool before it says anything, and
     the note's door lands on the card Main draws for that task, focused under the header, without a history read
     (around-history has no row of it yet and answers absent)."""
@@ -632,12 +704,13 @@ def test_the_writing_note_opens_main_s_card_before_its_first_message(door, monke
     playwright = pytest.importorskip("playwright.sync_api")
     from ouroboros import update_letter as ul
     from ouroboros.task_results import write_task_result
+    from tests.test_update_description import _read_only
     from ouroboros.tool_call_log import append_call_row, invocation_fields, new_invocation
     from supervisor import queue, state
 
     state.update_state(lambda live: live.update(owner_chat_id=owner_chat))
     _offer(door.root)
-    _checked(monkeypatch)  # the press's own check on the server finds exactly the offered range
+    reads = _read_only(monkeypatch, _checked(monkeypatch))  # the server reads what its last check recorded
     output = diagnostic_directory(tmp_path, "update-description-door", publish=True)
     case = {"key": _key(), "commits": 1, "version": "6.114.0", "qualification": None}
     history_reads, held = [], []
@@ -662,7 +735,8 @@ def test_the_writing_note_opens_main_s_card_before_its_first_message(door, monke
         url = urlparse(route.request.url)
         if url.path == "/api/update/status":
             letter = ul.project_letter_for_panel({"running_sha": BASE, "checked_target_sha": TARGET}, drive_root=door.root)
-            route.fulfill(content_type="application/json", body=json.dumps(_status(case, letter)))
+            feed = {name: case["key"][name] for name in ("update_channel", "target_ref")}  # the checked offer's own channel
+            route.fulfill(content_type="application/json", body=json.dumps({**_status(case, letter), **feed}))
         elif url.path in ("/api/update/description", "/api/chat/history"):
             if url.path == "/api/chat/history":
                 history_reads.append(dict(parse_qsl(url.query)))
@@ -691,9 +765,9 @@ def test_the_writing_note_opens_main_s_card_before_its_first_message(door, monke
                 page.goto(f"http://127.0.0.1:{server.server_port}/fixture")
                 page.wait_for_function("window.ready")
                 action = page.locator("#updates-letter-action")
-                assert action.inner_text() == "Check and describe"
+                assert action.inner_text() == "Describe this update"
                 action.click()
-                for _ in range(100):  # the gateway has checked and admitted; its answer is held from the window
+                for _ in range(100):  # the gateway has admitted; its answer is held from the window
                     if held:
                         break
                     page.wait_for_timeout(100)
@@ -701,19 +775,20 @@ def test_the_writing_note_opens_main_s_card_before_its_first_message(door, monke
                 assert task["chat_id"] == 1, "the panel's request is Main's work, even before any owner message"
                 assert json.loads(held[0][1].content)["status"] == "queued" and door.frames
                 task_id = task["id"]
-                # The server's status frame arrives first: the writer and its door show while the press reads Checking….
+                assert reads == [False], "the press read the recorded check and fetched nothing"
+                # The server's status frame arrives first: the writer and its door show while the press is unanswered.
                 page.evaluate("window.emit('update_progress_changed')")
                 door_button = page.locator("#updates-letter-task button")
                 door_button.wait_for()
                 assert task_id in page.locator("#updates-letter-note").inner_text()
-                assert action.inner_text() == "Checking…" and action.is_disabled()
+                assert page.locator("#btn-update-check").is_disabled() and action.is_hidden()
                 page.evaluate("window.heldDoor=document.querySelector('#updates-letter-task button')")
                 route, answer = held.pop()
                 if reply == "lost":
                     route.abort()
                 else:
                     route.fulfill(status=answer.status_code, content_type="application/json", body=answer.content)
-                page.wait_for_function("document.querySelector('#updates-letter-action').textContent === 'Check'")
+                page.wait_for_function("!document.querySelector('#btn-update-check').disabled")
                 note = page.locator("#updates-letter-note").inner_text()
                 if reply == "lost":  # the writer is a status fact, not this press's answer
                     assert note.startswith("This press received no confirmation (")
@@ -819,13 +894,13 @@ def test_the_headline_check_of_a_current_install_describes_what_it_finds(door, m
             held.append((route, answer))
         elif url.path == "/api/update/status":
             offered = bool(asked) and found  # after the press, the status reads what the server's check recorded
-            status = _status(case, None) if offered else dict(level)
+            feed = {name: level[name] for name in ("update_channel", "target_ref")}  # the press changes no channel
+            status = {**_status(case, None), **feed, "checked_at": "2026-11-17T09:00:00Z"} if offered else dict(level)
             status["update_tx"] = transaction
             status["letter"] = ul.project_letter_for_panel(
                 {"running_sha": BASE, "checked_target_sha": TARGET if offered else BASE}, drive_root=door.root)
             if held and offered:  # status sampled before admission, delivered while its reply is pending
-                key = {**case["key"], **{name: status[name] for name in ("update_channel", "target_ref")}}
-                status["letter"] = _letter({**case, "key": key, "text": FIXTURE["small"]["text"]}, "ready")
+                status["letter"] = _letter({**case, "text": FIXTURE["small"]["text"]}, "ready")
             route.fulfill(content_type="application/json", body=json.dumps(status))
         elif url.path == "/api/update/preflight":
             route.fulfill(json=_preflight(FIXTURE["small"]))
@@ -865,11 +940,13 @@ def test_the_headline_check_of_a_current_install_describes_what_it_finds(door, m
                     page.wait_for_function("document.querySelector('#btn-update-primary').dataset.action === 'update'")
                     assert primary.is_enabled() and primary.inner_text() == "Update to 6.114.0"
                     secondary = page.locator("#updates-letter-action")
-                    assert secondary.is_visible() and secondary.is_disabled()
+                    assert secondary.is_hidden(), "the text read meanwhile is this very range's"
+                    check = page.locator("#btn-update-check")
+                    assert check.is_visible() and check.is_disabled()
                     page.locator("#updates-letter-details summary").click()
                     rewrite = page.locator("#updates-letter-rewrite")
                     assert rewrite.is_visible() and rewrite.is_disabled()
-                    for control in (secondary, rewrite):
+                    for control in (check, rewrite):
                         control.dispatch_event("click")  # Exercise the handler as well as the native disabled gate.
                     primary.click()
                     dialog = page.get_by_role("dialog")
@@ -894,11 +971,11 @@ def test_the_headline_check_of_a_current_install_describes_what_it_finds(door, m
                 route.fulfill(status=answer.status_code, content_type="application/json", body=answer.content)
                 if found:
                     page.wait_for_function("document.querySelector('#updates-letter-task button')"
-                                           " && document.querySelector('#updates-letter-action').textContent === 'Check'")
+                                           " && !document.querySelector('#btn-update-check').disabled")
                     [task] = door.pending
                     assert task["id"] in page.locator("#updates-letter-note").inner_text()
                     assert primary.inner_text() == "Update to 6.114.0"
-                    assert page.locator("#updates-letter-action").inner_text() == "Check", "the writer's free check"
+                    assert secondary.is_hidden() and check.inner_text() == "Check again", "the writer's free check"
                 else:
                     page.wait_for_selector(".toast")
                     assert page.locator(".toast").first.inner_text() == "No new update to describe."
@@ -1007,11 +1084,8 @@ def test_read_all_follows_a_description_saved_while_the_dashboard_is_away(letter
     page.route_web_socket("**/ws", connect)
     page.route("**/api/update/status", lambda route: route.fulfill(content_type="application/json",
                                                                    body=json.dumps(current["status"])))
-    page.route("**/api/update/description", lambda route: route.fulfill(
-        content_type="application/json",
-        body=json.dumps({"status": "current", "key": large["key"], "checked_key": large["key"],
-                         "update": {**current["status"], "official_tags": few_tags}}),
-    ))
+    page.route("**/api/update/check", lambda route: route.fulfill(
+        content_type="application/json", body=json.dumps({**current["status"], "check_ok": True, "official_tags": few_tags})))
     page.route("**/api/git/log", lambda route: route.fulfill(
         content_type="application/json",
         body=json.dumps({"branch": "ouroboros", "sha": "aaaa1111", "commits": commits, "tags": []}),
@@ -1413,7 +1487,7 @@ def test_read_all_follows_a_description_saved_while_the_dashboard_is_away(letter
     page.evaluate(FRAMES)
     tags_end = page.evaluate(scroller_state, "#updates-official-tags")
     assert tags_end["above"] and not tags_end["below"], tags_end
-    page.locator("#updates-letter-action").click()
+    page.locator("#btn-update-check").click()
     page.wait_for_function("document.querySelectorAll('#updates-official-tags .updates-restore-row').length === 2")
     page.evaluate(FRAMES)
     tags_short = page.evaluate(scroller_state, "#updates-official-tags")
@@ -1520,11 +1594,12 @@ def test_applied_update_button_admits_retained_range(subscription_ui, door, tmp_
 def test_late_failed_check_keeps_the_writer_or_text_read_through_ws(subscription_ui, door, monkeypatch,
                                                                  ws_first, saved):
     """The two HTTP/WS orderings through the real gateway: a failed check's old payload cannot roll back
-    another window's admitted writer or saved text. The reconciliation read may itself be unavailable."""
+    another window's admitted writer or saved text. The reconciliation read may itself be unavailable. No check
+    recorded this offer, so the section's action is Check and describe (one recorded is Describe this update)."""
     from ouroboros import update_letter as ul
     from tests.test_update_description import _describe, _request
 
-    _offer(door.root, state="ready", text="The earlier description.", revision=1)
+    _offer(door.root, checked_key=None)
     _checked(monkeypatch)
     ui, held, sockets, posts = subscription_ui, [], [], []
     fail_status = False
@@ -1566,9 +1641,9 @@ def test_late_failed_check_keeps_the_writer_or_text_read_through_ws(subscription
     assert failed["update"]["check_ok"] is False
 
     def newer():
-        task_id = _request(door, mode="rewrite").json()["task_id"]
+        task_id = _request(door, mode="write").json()["task_id"]
         if saved:
-            assert ul.save_description("The newer saved description.", BASE, TARGET, 1,
+            assert ul.save_description("The newer saved description.", BASE, TARGET, 0,
                 author={"task_id": task_id, "model": "test"}, drive_root=door.root)["outcome"] == "saved"
         sockets[-1].send(json.dumps({"type": "update_progress_changed"}))
         page.wait_for_selector(f'#updates-letter-task [data-open-task="{task_id}"]')
@@ -1586,8 +1661,8 @@ def test_late_failed_check_keeps_the_writer_or_text_read_through_ws(subscription
         task_id = newer()
     assert page.locator(f'#updates-letter-task [data-open-task="{task_id}"]').is_visible()
     assert task_id in page.locator("#updates-letter-note").inner_text()
-    assert page.locator("#updates-letter-body").inner_text() == (
-        "The newer saved description." if saved else "The earlier description.")
+    assert page.locator("#updates-letter-body").text_content().strip() == (
+        "The newer saved description." if saved else "")
     assert "Last check failed" in page.locator("#updates-letter-error").text_content()
     assert len(door.pending) == 1 and posts == [{"mode": "latest"}]
 
@@ -1597,22 +1672,23 @@ def test_late_failed_check_keeps_the_writer_or_text_read_through_ws(subscription
     ("queued", False), ("writing", False), ("current", False), ("queued", True), ("current", True)])
 def test_confirmed_description_reply_survives_a_failed_passive_read(subscription_ui, door, monkeypatch, outcome,
                                                                  newer_first, read_failure):
-    """A successful check/admission receipt is still known when its following GET fails. The receipt opens
-    the actual task without claiming it is running; task_done can reconcile it even without a prior status."""
+    """An admission receipt of Describe this update is still known when its following GET fails. The receipt opens
+    the actual task without claiming it is running; task_done can reconcile it even without a prior status. `current`
+    is the press whose view is behind: another window's writer saved this very range's text first."""
     from ouroboros import update_letter as ul
-    from tests.test_update_description import NEWER, _describe, _finish, _request
+    from tests.test_update_description import NEWER, _describe_offer, _finish, _read_only, _request
 
-    target = TARGET if outcome == "current" else NEWER
+    target = NEWER
     # The newer offer's check judged the described target inside its whole range, though not on its first-parent line
-    # (a merged side branch): the same package grew. The press's own check keeps that judgement without Git.
-    grown = {} if outcome == "current" else {
+    # (a merged side branch): the same package grew. The press reads that recorded judgement without Git.
+    grown = {
         "range_witness": {"base_sha": BASE, "target_sha": NEWER, "inside": {TARGET: True}},
         "qualification": {"base_sha": BASE, "target_sha": NEWER, "landed_over_review": [],
                           "commits": [{"sha": NEWER, "subject": "merge the earlier update"}]}}
     _offer(door.root, state="ready", text="The saved description.", revision=1, checked_key=_key(BASE, target),
            request={"task_id": "ended-writer", "mode": "write", "key": _key(), "revision_at_request": 0}, **grown)
     _finish(door.root, "ended-writer", "completed")
-    _checked(monkeypatch, target=target)
+    reads = _read_only(monkeypatch, _checked(monkeypatch, target=target))
     ui, sockets, receipts, posts, held = subscription_ui, [], [], [], []
     fail_status = False
 
@@ -1643,17 +1719,20 @@ def test_confirmed_description_reply_survives_a_failed_passive_read(subscription
 
     def describe(route):
         posts.append(route.request.post_data_json)
-        if outcome == "writing":  # another window wins admission while this press checks
+        if outcome == "writing":  # another window wins admission before this press
             assert _request(door, mode="rewrite").status_code == 200
+        if outcome == "current":  # another window's text of this very range was saved before this press
+            assert ul.save_description("The saved description.", BASE, NEWER, 1, author={"task_id": "other-writer",
+                                       "model": "test"}, drive_root=door.root)["outcome"] == "saved"
         if read_failure == "letter_record":
             project = ul.project_letter_for_panel
 
             with monkeypatch.context() as fault:
                 fault.setattr(ul, "project_letter_for_panel", partial(with_unread_letter, project))
-                response = _describe(door)
+                response = _describe_offer(door, _key(BASE, target))
             assert response.json()["update"]["letter_unavailable"]
         else:
-            response = _describe(door)
+            response = _describe_offer(door, _key(BASE, target))
         receipts.append(response.json())
         held.append((route, response))
 
@@ -1680,7 +1759,8 @@ def test_confirmed_description_reply_survives_a_failed_passive_read(subscription
     route, response = held.pop()
     if newer_first:
         key = receipts[0]["key"]
-        assert ul.save_description("Newer text already observed through WS.", key["base_sha"], key["target_sha"], 1,
+        assert ul.save_description("Newer text already observed through WS.", key["base_sha"], key["target_sha"],
+            2 if outcome == "current" else 1,
             author={"task_id": receipts[0].get("task_id", "other-writer"), "model": "test"},
             drive_root=door.root)["outcome"] == "saved"
         sockets[-1].send(json.dumps({"type": "update_progress_changed"}))
@@ -1710,17 +1790,16 @@ def test_confirmed_description_reply_survives_a_failed_passive_read(subscription
     assert page.locator("#btn-update-replace").is_disabled() == (not only_letter_failed)
     if only_letter_failed:
         assert primary.get_attribute("data-action") == "update" and primary.is_enabled()
-    else:  # a receipt with a task holds the plain Check; `current` names none, so Check and describe stays
-        assert primary.get_attribute("data-action") == ("describe" if outcome == "current" else "check")
-    check = page.locator("#updates-letter-action") if only_letter_failed else primary
+    else:  # an unread status offers the check that writes nothing, whatever the receipt says
+        assert primary.get_attribute("data-action") == "check"
+    check = page.locator("#btn-update-check") if only_letter_failed else primary
+    assert check.inner_text().startswith("Check") and "describe" not in check.inner_text() and check.is_enabled()
+    asked = [{"mode": "offer", **_key(BASE, target)}]
     if outcome == "current":
-        assert check.inner_text() == "Check and describe" and check.is_enabled()
         assert page.locator("#updates-letter-task [data-open-task]").count() == 0
     else:
         task_id = receipts[0]["task_id"]
         assert page.locator(f'#updates-letter-task [data-open-task="{task_id}"]').is_visible()
-        assert check.inner_text().startswith("Check") and "describe" not in check.inner_text()
-        assert check.is_enabled() and page.locator("#updates-letter-rewrite").is_hidden()
         if outcome == "queued" and not newer_first:
             assert "is writing" not in page.locator("#updates-letter-note").inner_text(), "receipt is not a liveness fact"
             if read_failure == "empty_object":
@@ -1730,7 +1809,7 @@ def test_confirmed_description_reply_survives_a_failed_passive_read(subscription
                 page.wait_for_function("document.querySelector('#btn-update-primary').dataset.action === 'check'"
                                        " && !document.querySelector('#btn-update-primary').disabled")
                 assert page.locator(f'#updates-letter-task [data-open-task="{task_id}"]').is_visible()
-                assert posts == [{"mode": "latest"}]
+                assert posts == asked
         key = receipts[0]["key"]
         assert ul.save_description("The finished description.", key["base_sha"], key["target_sha"], 2 if newer_first else 1,
             author={"task_id": task_id, "model": "test"}, drive_root=door.root)["outcome"] == "saved"
@@ -1739,9 +1818,10 @@ def test_confirmed_description_reply_survives_a_failed_passive_read(subscription
         sockets[-1].send(json.dumps({"type": "log", "data": {"type": "task_done", "task_id": task_id}}))
         page.wait_for_function("document.querySelector('#updates-letter-body').textContent.includes('finished description')")
         assert "could not be refreshed" not in page.locator("#updates-letter-note").text_content()
-        expected_action = "Update description" if outcome == "writing" else "Check and describe"
-        assert page.locator("#updates-letter-action").inner_text() == expected_action
-    assert posts == [{"mode": "latest"}] and len(door.pending) == (0 if outcome == "current" else 1)
+        action = page.locator("#updates-letter-action")  # the other window's text is the earlier range's: this one is still to ask
+        assert action.inner_text() == "Update description" if outcome == "writing" else action.is_hidden()
+    assert posts == asked and len(door.pending) == (0 if outcome == "current" else 1)
+    assert reads and not any(reads), "nothing fetched"
 
 
 
@@ -1949,3 +2029,281 @@ def test_named_description_says_an_unknown_outcome_when_its_answer_is_unreadable
     assert page.locator("#updates-letter-task [data-open-task]").count() == 0, "an unknown outcome names no task"
     assert posts == [{"mode": mode, "base_sha": BASE, "target_sha": TARGET if mode == "write" else NEWER}]
     assert len(door.pending) == 1, "one writer, the one the server admitted; nothing is requested twice"
+
+
+def _gateway_window(ui, door, posts, sockets, *, theme="light"):
+    """One window of the real SPA on Updates whose status, check and description requests the real gateway answers."""
+    def forward(route):
+        path = urlparse(route.request.url).path
+        if route.request.method == "POST":
+            posts.append(route.request.post_data_json)
+            response = door.client.post(path, json=route.request.post_data_json)
+        else:
+            response = door.client.get(path)
+        route.fulfill(status=response.status_code, content_type="application/json", body=response.content)
+
+    page = ui["new_page"](viewport=OWNER_WINDOW, color_scheme=theme)
+    page.route_web_socket("**/ws", lambda socket: (sockets.append(socket), _open_serving_socket(socket)))
+    for path in ("status", "check", "description"):
+        page.route(f"**/api/update/{path}", forward)
+    page.goto(ui["url"] + "/")
+    page.click('[data-nav-page="dashboard"]')
+    page.click('[data-dashboard-tab="updates"]')
+    return page
+
+
+def _fixture_offer_versions(monkeypatch):
+    from supervisor import update_source
+
+    versions = {f"{TARGET}:VERSION": "7.14.0", f"{NEWER}:VERSION": "7.14.1"}
+
+    def read_version(argv, **_kwargs):
+        assert argv[:2] == ["git", "show"]
+        return (0, versions[argv[2]], "") if argv[2] in versions else (1, "", "")
+
+    monkeypatch.setattr(update_source, "read_serving_git", read_version)
+
+
+def test_describe_this_update_reads_its_own_saved_text_in_two_windows_without_a_fetch(subscription_ui, door,
+                                                                                      monkeypatch, tmp_path):
+    """Offline after a successful check, through the real SPA, api_client and gateway: two windows show the checked
+    offer with Describe this update and, beside Update, Check again. One press admits one writer for exactly that
+    range; the other window, still on its earlier view, is answered with that writer. The writer's synthetic save
+    (no model) reaches both windows as the text of its own range. Then Check again fails: the offer returns by itself
+    with its text, the main view says why in owner words with the last successful check, a passive read keeps it, the
+    raw reason is the card's Details, and the next check that succeeds ends it."""
+    from datetime import datetime, timedelta, timezone
+
+    from ouroboros import update_letter as ul
+    from tests.test_update_description import _finish, _read_only, _save_check_cache
+
+    _offer(door.root)
+    checked_at = (datetime.now(timezone.utc) - timedelta(minutes=20)).isoformat()
+    status = {**_checked(monkeypatch), "checked_at": checked_at}
+    _save_check_cache(door.root, status)
+    reads = _read_only(monkeypatch, status)
+    _fixture_offer_versions(monkeypatch)
+    import supervisor.git_ops as git_ops
+
+    posts, sockets = [], []
+    first = _gateway_window(subscription_ui, door, posts, sockets, theme="dark")
+    second = _gateway_window(subscription_ui, door, posts, sockets)
+    for page in (first, second):
+        page.wait_for_function("document.querySelector('#updates-letter-action')?.textContent === 'Describe this update'")
+    output = diagnostic_directory(tmp_path, "update-describe-offer", publish=True)
+    first.screenshot(path=str(output / "1-offer-describe-this-update.png"), full_page=True)
+    for page in (first, second):
+        assert page.locator("#btn-update-primary").inner_text() == "Update to 7.14.0"
+        assert page.locator("#btn-update-check").is_visible() and page.locator("#btn-update-check").inner_text() == "Check again"
+    first.locator("#updates-letter-action").click()
+    [task] = door.pending
+    first.wait_for_selector(f'#updates-letter-task [data-open-task="{task["id"]}"]')
+    assert task["metadata"]["update_description"]["key"] == _key()
+    second.locator("#updates-letter-action").click()  # its view still offers the press: the server names the writer
+    second.wait_for_selector(f'#updates-letter-task [data-open-task="{task["id"]}"]')
+    assert len(door.pending) == 1 and posts == [{"mode": "offer", **_key()}] * 2
+    first.screenshot(path=str(output / "2-writer-requested.png"), full_page=True)
+
+    text = "## What changes\n\nThe Updates page describes the update it shows without fetching again."
+    saved = ul.save_description(text, BASE, TARGET, 0, author={"task_id": task["id"], "model": "synthetic"},
+                                drive_root=door.root)
+    assert saved["outcome"] == "saved"
+    _finish(door.root, task["id"], "completed")
+    for socket in sockets:
+        socket.send(json.dumps({"type": "update_progress_changed"}))
+    for page in (first, second):
+        page.wait_for_function("document.querySelector('#updates-letter-body').textContent.includes('without fetching again')")
+        assert page.locator("#updates-letter-label").inner_text() == "What's new"
+        assert page.locator("#updates-letter-action").is_hidden(), "described: Check again beside Update is the next step"
+        assert f"Changes {BASE[:8]} → {TARGET[:8]}." in page.locator("#updates-letter-provenance").text_content()
+    first.screenshot(path=str(output / "3-own-text-saved.png"), full_page=True)
+    assert reads and not any(reads), "nothing fetched"
+
+    # An observed release listing must survive the next check's failed read.
+    check, hint = first.locator("#btn-update-check"), first.locator("#updates-hint")
+    tags = first.locator("#updates-official-tags")
+    monkeypatch.setattr(git_ops, "compute_managed_update_status", lambda fetch, **_: dict(status))
+    monkeypatch.setattr(git_ops, "list_official_update_tags", lambda: [{"tag": "v7.13.3", "sha": BASE, "source": "official"}])
+    check.click()
+    tags.locator("text=v7.13.3").wait_for(state="attached")
+
+    # A fetch that failed, as supervisor.git_ops answers it: no offer, no target and no stamp of a check.
+    failed = {**status, "check_ok": False, "available": False, "safe_to_apply": False, "latest_sha": "",
+              "warnings": ["fetch_error:git fetch exceeded 300s and was terminated"]}
+    for stamp in ("checked_at", "checked_target_sha"):
+        failed.pop(stamp)
+    monkeypatch.setattr(git_ops, "compute_managed_update_status", lambda fetch, **_: dict(failed if fetch else status))
+    def said():
+        first.wait_for_function("document.querySelector('#updates-hint').textContent.includes('The last check did not finish')"
+                                " && document.querySelector('#updates-summary').textContent.startsWith('Update available')"
+                                " && !document.querySelector('#btn-update-check').disabled")
+        assert hint.inner_text().endswith("The last check did not finish. "
+                                          "Showing the last successful check.") and "fetch_error" not in hint.inner_text()
+        assert first.locator("#updates-action-note").inner_text() == "checked 20 min ago"
+        assert "exceeded 300s" in first.locator("#updates-facts").text_content()
+        assert tags.locator("text=v7.13.3").count() == 1
+        assert first.locator("#updates-letter-body").text_content().count("without fetching again") == 1
+        assert first.locator("#btn-update-primary").get_attribute("data-action") == "update" and check.inner_text() == "Check again"
+
+    check.click()
+    first.wait_for_selector(".toast-danger .toast-words")
+    assert "The update check did not finish." in first.locator(".toast-danger .toast-words").inner_text()
+    said()  # the offer came back with no other event
+    with first.expect_response("**/api/update/status") as passive:
+        sockets[0].send(json.dumps({"type": "update_progress_changed"}))
+    passive.value.finished()
+    first.evaluate(FRAMES)
+    said()
+    first.screenshot(path=str(output / "4-check-failed-after-passive-read.png"), full_page=True)
+    assert first.locator("html").get_attribute("data-theme") == "dark"
+    first.locator("#updates-facts-more summary").click()
+    assert first.locator("#updates-facts").is_visible()
+    assert "exceeded 300s" in first.locator("#updates-facts").inner_text()
+    first.evaluate(FRAMES)
+    first.screenshot(path=str(output / "4b-dark-failed-check-top-details.png"))
+
+    status = {**status, "checked_at": datetime.now(timezone.utc).isoformat()}
+    _save_check_cache(door.root, status)
+    monkeypatch.setattr(git_ops, "compute_managed_update_status", lambda fetch, **_: dict(status))
+    monkeypatch.setattr(git_ops, "list_official_update_tags", lambda: [])
+    check.click()
+    first.wait_for_function("document.querySelector('#updates-action-note').textContent === 'checked just now'")
+    assert "The last check did not finish" not in hint.text_content() and "exceeded 300s" not in first.locator("#updates-facts").text_content()
+    assert first.locator("#updates-letter-body").text_content().count("without fetching again") == 1
+    assert tags.text_content() == "No official releases found."
+    assert len(door.pending) == 1 and posts[2:] == [{}] * 3, "plain checks, no second request"
+
+
+def test_a_different_update_found_by_preflight_is_not_given_the_shown_one_s_description(subscription_ui, door,
+                                                                                        monkeypatch, tmp_path):
+    """B is described and on offer; Update's fresh preflight finds C. The confirmation never reads B's text as C's and
+    still installs C; it says which update lacks a description and how to ask for one. Cancel, Check again and Describe
+    this update ask one writer for C: opening the confirmation, cancelling and checking ask none. Each keeps its own
+    range's review history in its Details: B's, whose receipts are all read and one of which observed a FAIL, on the
+    page; C's, with merges of no verdict and a receipt not read, in the confirmation."""
+    from ouroboros import update_impact, update_letter as ul
+    from supervisor import update_merge
+    from tests.test_update_description import _finish
+
+    def merge(sha, observed, subject):
+        return {"sha": sha, "subject": subject, "body_read": True,
+                "receipt": {"checks": [], "review": {"observed": observed, "declared": "PASS"}}}
+
+    b_facts = {**_key(), "landed_over_review": [], "github": {"status": "observed", "runs": []},
+               "commits": [merge("1" * 40, "FAIL", "Merge B one"), merge("2" * 40, "PASS", "Merge B two")]}
+    c_facts = {**_key(BASE, NEWER), "landed_over_review": [], "github": {"status": "observed", "runs": []},
+               "commits": [merge("3" * 40, "NOT_PERFORMED", "Merge C one"), merge("4" * 40, "unknown", "Merge C two"),
+                           {"sha": "5" * 40, "subject": "Merge C three", "body_read": False, "receipt": None}]}
+    text = "Ten changes, as B brings them."
+    b_record = _offer(door.root, state="ready", text=text, revision=1, qualification=b_facts,
+                      request_saved="writer-b", author={"task_id": "writer-b", "requested": True},
+                      request={"task_id": "writer-b", "mode": "write", "key": _key(), "revision_at_request": 0})
+    _finish(door.root, "writer-b", "completed")
+    _checked(monkeypatch)
+    _fixture_offer_versions(monkeypatch)
+    posts, sockets, applied = [], [], []
+    page = _gateway_window(subscription_ui, door, posts, sockets, theme="dark")
+    fixture = _preflight(FIXTURE["small"])
+    plan = {**fixture["merge_plan"], **_key(BASE, NEWER)}
+    monkeypatch.setattr(update_merge, "plan_managed_update_merge", lambda *, fetch: plan)
+    monkeypatch.setattr(update_impact, "update_effects", lambda p: {**fixture["effects"], "target_sha": p["target_sha"]})
+    assert door.client.post("/api/update/preflight", json={}).json()["qualification"] is None, "B's facts stay with B"
+
+    def preflight(route):
+        reply = door.client.post("/api/update/preflight", json={})
+        route.fulfill(status=reply.status_code, content_type="application/json", body=reply.content)
+
+    page.route("**/api/update/preflight", preflight)
+    page.route("**/api/update/apply", lambda route: (applied.append(route.request.post_data_json), route.abort()))
+    body, action, check = (page.locator(q) for q in ("#updates-letter-body", "#updates-letter-action", "#btn-update-check"))
+    page.wait_for_function("document.querySelector('#updates-letter-body').textContent.includes('Ten changes')")
+    assert page.locator("#btn-update-primary").inner_text() == "Update to 7.14.0"
+    assert action.is_hidden() and check.inner_text() == "Check again"
+    output = diagnostic_directory(tmp_path, "update-newer-found", publish=True)
+    # B's review history: all its receipts read, one FAIL among them; counted once and named once, in Details only.
+    b_line = "Went in over a review FAIL or no verdict: 1 merge."
+    over, names = page.locator("#updates-letter-over"), page.locator("#updates-letter-over-names")
+    assert over.text_content() == b_line and not over.is_visible() and not names.is_visible()
+    page.locator("#updates-letter-details summary").click()
+    assert over.is_visible() and over.inner_text() == b_line and over.get_attribute("data-tone") == "warn"
+    assert names.inner_text().replace("\n", " ") == "11111111 Merge B one Merged over a review FAIL."
+    assert "not read" not in page.locator("#updates-letter-details").inner_text(), "every receipt of B was read"
+    assert page.locator("html").get_attribute("data-theme") == "dark"
+    over.scroll_into_view_if_needed()
+    page.screenshot(path=str(output / "4-page-review-history-of-b.png"))
+    page.locator("#updates-letter-details summary").click()
+    path = ul.record_path(door.root)
+    ul.atomic_write_json(path, {**b_record, "qualification": c_facts})  # a check recorded C's facts, but no C prose
+    page.locator("#btn-update-primary").click()
+    dialog = page.get_by_role("dialog")
+    dialog.wait_for()
+    said = dialog.inner_text()
+    changed = f"The update to install ({BASE[:8]} → {NEWER[:8]}) differs from the one shown when you clicked Update."
+    assert (f"{changed} It has no description yet. "
+            "To read one first, cancel, press Check again, then Describe this update.") in said
+    assert text not in said and dialog.get_by_role("button", name="Update now", exact=True).is_enabled()
+    # Its Details are C's: closed they show nothing of it; open, C's history once, never B's.
+    c_line = "Went in over a review FAIL or no verdict: 2 merges."
+    history = dialog.locator(".confirm-dialog-detail-row").nth(1)
+    assert not history.is_visible() and c_line not in said and b_line not in said
+    page.screenshot(path=str(output / "5-apply-found-a-different-update.png"))
+    dialog.locator("details.confirm-dialog-details summary").click()
+    assert history.is_visible() and history.inner_text().replace("\n", " ") == f"Review history {c_line}"
+    opened = dialog.locator("details.confirm-dialog-details").inner_text()
+    assert opened.count("Went in over a review FAIL") == 1 and "11111111" not in opened and "Merge B one" not in opened
+    assert "2 of the 3 commits listed here carry one; 1 commit body was not read." in opened
+    assert "Review observed NOT_PERFORMED" in opened and "Review observed unknown" in opened
+    assert "older commit" not in opened, "what was not read is said once, by the receipts row"
+    assert dialog.locator("details.confirm-dialog-details").get_attribute("open") is not None
+    history.evaluate("el => el.scrollIntoView({block: 'center', behavior: 'instant'})")
+    page.evaluate(FRAMES)
+    page.screenshot(path=str(output / "5b-apply-found-a-different-update-details.png"))
+    ul.atomic_write_json(path, b_record)
+    dialog.get_by_role("button", name="Cancel", exact=True).click()
+    dialog.wait_for(state="detached")
+    page.wait_for_function("!document.querySelector('#btn-update-check').disabled")
+    assert body.inner_text().strip() == text and door.pending == [] and posts == [] and applied == []
+
+    # A genuinely unreadable record is not proof of absence and cannot hide the changed target.
+    path.write_text("{invalid JSON", encoding="utf-8")
+    page.locator("#btn-update-primary").click()
+    dialog.wait_for()
+    assert f"{changed} Its description is unavailable." in dialog.inner_text()
+    assert "no description yet" not in dialog.inner_text() and text not in dialog.inner_text()
+    page.screenshot(path=str(output / "6-dark-exact-description-unavailable.png"))
+    ul.atomic_write_json(path, b_record)
+    dialog.get_by_role("button", name="Cancel", exact=True).click()
+    dialog.wait_for(state="detached")
+    page.wait_for_function("!document.querySelector('#btn-update-check').disabled")
+    assert body.inner_text().strip() == text and applied == []
+
+    # A fresh install can have discovered B with no local letter file at all.
+    path.unlink()
+    page.locator("#btn-update-primary").click()
+    dialog.wait_for()
+    assert f"{changed} It has no description yet." in dialog.inner_text()
+    ul.atomic_write_json(path, b_record)
+    dialog.get_by_role("button", name="Cancel", exact=True).click()
+    dialog.wait_for(state="detached")
+    page.wait_for_function("!document.querySelector('#btn-update-check').disabled")
+
+    ul.atomic_write_json(path, {"key": _key(BASE, NEWER), "state": "ready", "text": "Only C's description."})
+    page.locator("#btn-update-primary").click()
+    dialog.wait_for()
+    said = dialog.inner_text()
+    assert said.index("Only C's description.") < said.index(changed)
+    assert text not in said and "unavailable" not in said and "no description yet" not in said
+    ul.atomic_write_json(path, b_record)
+    dialog.get_by_role("button", name="Cancel", exact=True).click()
+    dialog.wait_for(state="detached")
+    page.wait_for_function("!document.querySelector('#btn-update-check').disabled")
+
+    _checked(monkeypatch, target=NEWER)  # what the next check finds
+    check.click()
+    page.wait_for_function("document.querySelector('#updates-letter-action').textContent === 'Describe this update'")
+    assert body.is_hidden() and door.pending == [] and posts == [{}], "checking asks no writer"
+    action.click()
+    page.wait_for_selector("#updates-letter-task [data-open-task]")
+    [task] = door.pending
+    assert task["metadata"]["update_description"]["key"] == _key(BASE, NEWER)
+    assert posts == [{}, {"mode": "offer", **_key(BASE, NEWER)}] and applied == []

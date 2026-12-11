@@ -522,7 +522,7 @@ def collect_commit_reference(ctx, reference, **request):
 
 
 _PAID_FIELDS = ("review_rebuttal", "goal", "scope", "reviewers", "reason", "preflight_reviewer", "since_review",
-                "author_disposition", "frames_manifest")  # the order of ``commit_reviewed``'s ``mutations``
+                "author_disposition", "frames_manifest", "stage_working_files")  # ``commit_reviewed``'s ``mutations``
 
 
 def prepare_commit_collection(ctx, reference, *, commit_message="", mutations=(), continue_seats=None):
@@ -537,8 +537,10 @@ def prepare_commit_collection(ctx, reference, *, commit_message="", mutations=()
     changed = [name for name, value in zip(_PAID_FIELDS, mutations) if value]
     changed += ["commit_message"] if commit_message and commit_message != attempt.commit_message else []
     if changed:  # the fields named (06.11), so the next call can omit exactly them
-        raise ValueError(f"a paid reference cannot change its commit message, brief, panel or author disposition "
-                         f"(changed: {', '.join(changed)}); omit them to collect the paid review as recorded")
+        raise ValueError(f"a paid reference cannot change its commit message, brief, panel, author disposition or "
+                         f"staging (changed: {', '.join(changed)}); omit them to collect the paid review as recorded"
+                         + ("; stage_working_files stages new bytes, which only an author_disposition continuation "
+                            "lands" if "stage_working_files" in changed else ""))
     ctx._collect_commit_continue_seats = None if continue_seats is None else (parse_selections(continue_seats) and continue_seats)
     if attempt.status == "succeeded":
         raise ValueError("this paid attempt already committed; collection cannot commit it again")
@@ -707,7 +709,9 @@ def left_record(ctx, attempt, record, left, seats, gap):
 def reviewed_subject(ctx, source):
     """What the review an author continuation names covered: its record's base and tree, read once and bound to the
     reference's own fingerprint, and their concrete paths in this repository (``diff-tree --no-renames -z``: rename
-    sides apart, names literal). ``{"error": ...}`` when that composition cannot be recovered."""
+    sides apart, names literal). ``returned`` names the entries whose staged version the wave's flag replaced and its
+    handback returned (#5180): not changed by that review, yet part of what it selected. ``{"error": ...}`` when that
+    composition cannot be recovered."""
     from ouroboros.mutation_attribution import _run_git
     from ouroboros.review_ledger import ledger_root, load_record
 
@@ -723,11 +727,15 @@ def reviewed_subject(ctx, source):
     if (record.get("fingerprints") or {}).get("binding") != source.pre_review_fingerprint or not (base and tree):
         return {"error": "its review record does not bind the reviewed subject"}
     try:
-        names = _run_git(pathlib.Path(ctx.repo_dir), "diff-tree", "-r", "--no-renames", "--name-only", "-z", base, tree)
+        names = _run_git(pathlib.Path(ctx.repo_dir), "diff-tree", "-r", "--no-renames", "--ignore-submodules=none",
+                         "--name-only", "-z", base, tree)  # an ``ignore = all`` gitlink is still a reviewed path
     except (OSError, RuntimeError) as exc:
         return {"error": f"the reviewed trees are not readable in this repository ({exc})"}
     paths = [name for name in names.split("\0") if name]
-    return {"base": base, "tree": tree, "paths": paths} if paths else {"error": "its review record names no changed path"}
+    if not paths:
+        return {"error": "its review record names no changed path"}
+    returned = [str(path) for path in (subject.get("returned_staging") or []) if str(path)]
+    return {"base": base, "tree": tree, "paths": paths, "returned": sorted(set(returned) - set(paths))}
 
 
 def _directories_without_entry(repo, names):
@@ -741,7 +749,8 @@ def _directories_without_entry(repo, names):
     if not found:
         return []
     rows = [row.split("\t", 1) for row in _run_git(
-        repo, "--literal-pathspecs", "ls-files", "--stage", "-z", "--", *found).split("\0") if "\t" in row]
+        repo, "-c", "core.precomposeunicode=false", "--literal-pathspecs", "ls-files", "--stage", "-z", "--", *found
+    ).split("\0") if "\t" in row]
     gitlinks = {path for entry, path in rows if entry.startswith("160000 ")}
     below = {name for name in found for _entry, path in rows if path.startswith(f"{name}/")}
 
@@ -778,8 +787,10 @@ def replaced_by_directories(ctx, paths):
 def author_scope(ctx, *, paths_omitted):
     """Read the subject an author continuation's reference reviewed once (``ctx._author_commit_scope``). With paths
     omitted, its paths are the selection, never every attributed candidate (#2680): those that no longer differ from
-    HEAD are named and left out, and nothing else is added. Before anything is staged, a composition that cannot be
-    recovered asks for explicit paths, and one with nothing left to land says so; ``None`` lets the call continue."""
+    HEAD are named and left out, and nothing else is added but the entries the wave's flag replaced and its handback
+    returned (``reviewed_subject``'s ``returned``), which the staged index holds again. Before anything is staged, a
+    composition that cannot be recovered asks for explicit paths, and one with nothing left to land says so; ``None``
+    lets the call continue."""
     from ouroboros.tools.tool_result import ToolResult, _publish_tool_result
 
     scope = ctx._author_commit_scope = reviewed_subject(ctx, ctx._author_commit_source)
@@ -787,8 +798,8 @@ def author_scope(ctx, *, paths_omitted):
         return None
     if not scope.get("error"):
         try:
-            scope["unchanged"] = _unchanged_now(pathlib.Path(ctx.repo_dir), scope["paths"])
-            scope["selected"] = sorted(set(scope["paths"]) - set(scope["unchanged"]))
+            scope["unchanged"] = _unchanged_now(pathlib.Path(ctx.repo_dir), scope["paths"] + scope["returned"])
+            scope["selected"] = sorted((set(scope["paths"]) | set(scope["returned"])) - set(scope["unchanged"]))
         except (OSError, RuntimeError) as exc:
             scope["error"] = f"which of its paths still differ from HEAD is unreadable ({exc})"
     if scope.get("error"):
@@ -824,7 +835,7 @@ def disclose_subject_delta(ctx, pre_fingerprint):
     elif not error:
         def paths(a, b):
             return {name for name in _run_git(pathlib.Path(ctx.repo_dir), "diff-tree", "-r", "--no-renames",
-                                              "--name-only", "-z", a, b).split("\0") if name}
+                                              "--ignore-submodules=none", "--name-only", "-z", a, b).split("\0") if name}
         try:
             reviewed, current, changed = set(scope["paths"]), paths(head, staged), paths(tree, staged)
         except (OSError, RuntimeError) as exc:
@@ -855,11 +866,11 @@ def subject_moves(repo, targets) -> bool:
     """Whether staging TARGETS would change the index: one differs from its working file, or the release sync
     would write. Asked before the lock (``collected_open_peer``) and again under it, before staging."""
     from ouroboros.commit_admission import _version_sync_due
-    from ouroboros.tools.git_vcs_ops import _scope_changes
+    from ouroboros.tools.git_plumbing import _status_rows, _top
     from ouroboros.tools.release_sync import sync_release_metadata
 
-    moved = bool(targets) and any(state[1] != " " for state, _path in _scope_changes(
-        repo, [f":(literal){name}" for name in targets]))
+    top, prefix = _top(repo)
+    moved = bool(targets) and any(state[1] != " " for state, _path in _status_rows(top, [prefix + p for p in targets]))
     return moved or (_version_sync_due(repo, targets) and bool(sync_release_metadata(str(repo), write=False)))
 
 

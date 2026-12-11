@@ -200,6 +200,8 @@ function returnFailure(ch) {
         case 'channel_reverse_unavailable': return tr('peer.channel.return_unavailable', 'Return path unavailable');
         case 'channel_reverse_mismatch': return tr('peer.channel.return_mismatch', 'Return path did not match this link');
         case 'channel_reverse_unreadable': return tr('peer.channel.return_unreadable', 'Could not check the return path');
+        case 'channel_return_unverified': return tr('peer.channel.return_unverified', 'Return path not verified');
+        case 'gateway_ports_exposed': return tr('peer.channel.return_exposed', 'Return port may be open to the network');
         default: return '';
     }
 }
@@ -251,26 +253,42 @@ export function channelStatusWords(place) {
     }
     if (ch?.state === 'waiting_owner') {
         return { word: alias ? fmt('SSH to {alias} needs sign-in', { alias }) : tr('peer.channel.auth', 'SSH needs sign-in'), tone: 'warn', detail: ch.detail || '', reconnect: true,
-            next: tr('peer.ssh.auth_required', 'SSH needs your sign-in. Unlock your SSH key in Terminal, then try again.') };
+            next: tr('peer.ssh.auth_required', 'SSH needs your sign-in. Unlock your SSH key (ssh-agent), then try again.') };
     }
     if (ch?.state === 'failed') {
-        const returnWord = returnFailure(ch);
-        if (returnWord) return { word: returnWord, tone: 'warn', detail: ch.detail || '', reconnect: true };
+        const who = alias || peerName(place), returnWord = returnFailure(ch);
+        if (returnWord) {
+            return { word: returnWord, tone: 'warn', detail: ch.detail || '', reconnect: true, ...(ch.subreason === 'gateway_ports_exposed'
+                ? { next: fmt('If it stays, set GatewayPorts no for the SSH server on {alias}.', { alias: who }) } : {}) };
+        }
         if (ch.subreason === 'channel_session_exhausted') {
             return { word: tr('peer.channel.session_exhausted', 'Needs a new introduction'), tone: 'warn', detail: '', reconnect: false };
         }
-        const who = alias || peerName(place);
         // What the probe saw is the letters door there: a running Ouroboros may serve its owner without it.
         if (ch.reason === 'remote_door_unreachable') {
-            return { word: fmt('Letters door on {alias} unreachable', { alias: who }), tone: 'warn', detail: ch.detail || '', reconnect: true,
-                next: fmt('Restart Ouroboros on {alias}, then Reconnect.', { alias: who }) };
+            // A Windows host's door has a new port after each start; a host that could not be asked for it says what to do.
+            const asked = Boolean(ch.detail) && ['remote_shell_unsupported', 'remote_cli_not_found'].includes(ch.subreason);
+            return { word: fmt('Letters door on {alias} unreachable', { alias: who }), tone: 'warn', detail: asked ? '' : ch.detail || '', reconnect: true,
+                next: asked ? ch.detail : fmt('Restart Ouroboros on {alias}, then Reconnect.', { alias: who }) };
+        }
+        if (ch.reason === 'peer_cert_mismatch') {
+            return { word: fmt('Letters door on {alias} has another certificate', { alias: who }), tone: 'error', detail: ch.detail || '', reconnect: true,
+                next: tr('peer.channel.introduce_again', 'Introduce that Ouroboros again.') };
         }
         const word = ch.reason === 'host_key_failed'
             ? (ch.subreason === 'changed' ? fmt('Host key changed for {alias}', { alias: who }) : fmt('Unknown host key for {alias}', { alias: who }))
-            : ch.reason === 'forwarding_refused' ? tr('peer.channel.forwarding_refused', 'Unix-socket forwarding refused')
+            : ch.reason === 'forwarding_refused' ? tr('peer.channel.forwarding_refused', 'SSH forwarding refused')
                 : ch.reason === 'host_unreachable' ? (alias ? fmt('Cannot reach {alias}', { alias }) : tr('peer.channel.unreachable', 'Cannot reach host'))
                     : ch.reason === 'ssh_not_found' ? tr('peer.channel.ssh_missing', 'ssh not found')
+                    : ch.reason === 'ssh_too_old' ? tr('peer.channel.ssh_too_old', 'OpenSSH older than 7.7')
                         : ch.reason === 'socket_path_too_long' ? tr('peer.channel.socket_long', 'Socket path too long')
+                            : ch.reason === 'ssh_config_forwards' ? (ch.subreason === 'forwards_unconfirmed'
+                                ? tr('peer.channel.forwards_unconfirmed', 'SSH forwards unconfirmed')
+                                : tr('peer.channel.config_forwards', 'SSH config adds forwards'))
+                            : ch.reason === 'ssh_containment_failed' ? tr('peer.channel.containment', 'ssh.exe not contained')
+                            : ch.reason === 'peer_door_unshareable' ? tr('peer.channel.door_unshareable', 'Letters door not shareable with ssh.exe')
+                            : ch.subreason === 'peer_door_tls_invalid' ? tr('peer.channel.door_key', 'The key of this computer’s letters door cannot be used')
+                            : ch.subreason === 'peer_door_bind_failed' ? tr('peer.channel.door_down', 'Letters door not running')
                             : tr('peer.channel.failed', 'Channel offline');
         return { word, tone: 'error', detail: ch.detail || '', reconnect: true };
     }
@@ -297,7 +315,7 @@ export function reconnectRefusal(error, place) {
         link_unconfirmed: tr('peer.channel.refused.unconfirmed', 'Check the code before reconnecting.'),
         peer_channel_refused: tr('peer.channel.refused.busy', 'The channel is already starting or stopping. Try again in a moment.'),
         peer_door_not_running: tr('peer.door.down', 'The local letters door is not running.'),
-        peer_door_unsupported: tr('peer.door.unsupported', 'Cross-machine links require macOS or Linux.'),
+        peer_door_unsupported: tr('peer.door.unsupported', 'This system cannot carry a link to another computer.'),
     }[code];
     // Panic, an unreadable switch, a removed or forgotten link wait for the owner's own step (amber); a door that does not run fails.
     const failed = code === 'peer_door_not_running' || code === 'peer_door_unsupported';

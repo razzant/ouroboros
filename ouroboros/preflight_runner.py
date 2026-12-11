@@ -944,9 +944,62 @@ def _ready_interpreter(passes, agent_python, temp_root, ctx, evidence, repo, loc
     return packages, ""
 
 
+def _add_hermetic_worktree(repo, worktree, timeout: float = 60) -> tuple[int, str, str]:
+    """``git worktree add --detach worktree HEAD`` (HEAD's LF bytes on Windows too, paired with ``_apply_diff``) as a
+    tracked process group: ``(returncode, stderr, unproven)``. ``retire_tracked``'s measurement decides ``unproven``,
+    never the returncode's sign: an add that exited by itself but whose whole tree that measurement did not find gone
+    is ``unproven`` exactly like one that timed out or died by a signal (``subprocess.run``'s own kill reaches the
+    parent only), and nothing is removed under it.
+    The C locale keeps the add's own lock reason reading ``initializing``, which the release recognises. A top-level
+    gate's owner marker says ``materializing`` before Git starts and until this measurement proves its end, so a
+    sweep after the owner died keeps the whole container meanwhile; no marker written, no Git started."""
+    from ouroboros.git_observation import host_git_env
+    from ouroboros.platform_layer import subprocess_new_group_kwargs
+    from ouroboros.tools.shell_process import (
+        CommandAdmissionClosed, _kill_process_group, contained_popen, retire_tracked, tracked_start)
+    from ouroboros.test_evidence import stamp_preflight_owner
+
+    argv = ["git", "-c", "core.autocrlf=false", "-c", "core.eol=lf", "worktree", "add", "--detach", str(worktree), "HEAD"]
+    container = worktree.parent.parent
+    try:
+        stamp_preflight_owner(container, repo=repo, materializing=True)
+    except (OSError, ValueError, TypeError) as exc:
+        return 127, f"git worktree add did not start: its owner marker could not be written: {exc}", ""
+    try:
+        with tracked_start() as publish:
+            proc = publish(contained_popen(subprocess.Popen, argv, cwd=str(repo), env=host_git_env(),
+                                           stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                           **subprocess_new_group_kwargs()))
+    except (OSError, CommandAdmissionClosed) as exc:
+        with contextlib.suppress(OSError, ValueError, TypeError):  # no child; a failed clear only holds the container
+            stamp_preflight_owner(container, materializing=False)
+        return 127, f"git worktree add did not start: {exc}", ""
+    rc, error, settled = None, "", False
+    try:
+        _out, raw = proc.communicate(timeout=timeout)
+        rc, error = int(proc.returncode), (raw or b"").decode("utf-8", "replace").strip()
+    except subprocess.TimeoutExpired:
+        error = f"git worktree add exceeded {timeout:g}s; termination requested"
+    finally:
+        if rc is None:
+            _kill_process_group(proc)
+            with contextlib.suppress(subprocess.TimeoutExpired, OSError, ValueError):
+                proc.communicate(timeout=10)
+        settled = retire_tracked(proc)
+    if settled:  # only this measurement ends ``materializing``; a failed clear leaves the container held, not removed
+        with contextlib.suppress(OSError, ValueError, TypeError):
+            stamp_preflight_owner(container, materializing=False)
+    unproven = "" if settled else "git worktree add's process tree was not proven gone"
+    if rc is not None and rc >= 0:
+        return rc, error, unproven
+    return 124 if rc is None else rc, error or f"git worktree add ended by signal {-rc}", unproven
+
+
 def _release_hermetic_tree(repo, temp_root, worktree, worktree_added: bool, unproven: str) -> None:
     """Delete the disposable tree, unless a contained lane left its teardown unproven.
 
+    ``worktree_added`` means a ``worktree add`` was attempted, so Git may list this exact path whatever the add
+    returned (``remove_worktree_registration`` asks Git; a path it does not list costs nothing).
     ``unproven`` is armed before each contained lane starts and cleared only by
     that lane's own proven reap, returned or carried by its exception, so a lane
     that RAISED without proof keeps the tree exactly like one whose container
@@ -957,9 +1010,8 @@ def _release_hermetic_tree(repo, temp_root, worktree, worktree_added: bool, unpr
     not depend on the marker write succeeding. A marker beneath the proven root
     keeps its own folder and everything else goes (``retained_folders``), the
     worktree's registration with it unless the marker sits in that worktree.
-    A worktree Git refuses to remove because its lock still reads ``initializing``
-    (an interrupted ``git worktree add``) is removed with ``--force --force``,
-    after one ``git worktree unlock`` when that still fails."""
+    Once its writers are gone, allow ``remove_worktree_registration`` to override
+    a Git-listed ``initializing`` lock on this owned worktree."""
     from ouroboros.test_environment import release_except_retained, retain_tree, retained_folders
     from ouroboros.test_evidence import remove_scratch_tree
     kept = {} if unproven else retained_folders(temp_root)
@@ -967,10 +1019,9 @@ def _release_hermetic_tree(repo, temp_root, worktree, worktree_added: bool, unpr
         retain_tree(temp_root, f"hermetic preflight: {unproven or 'retention marker or unreadable subtree'}")
         return
     if worktree_added and worktree not in kept:
-        from ouroboros.worktree_removal import remove_worktree
-        code, error = remove_worktree(worktree, cwd=repo, timeout=30)
-        if code:
-            retain_tree(temp_root, f"git worktree removal failed: {error}")
+        from ouroboros.worktree_removal import remove_worktree_registration
+        if why := remove_worktree_registration(repo, worktree, override_initializing=True):
+            retain_tree(temp_root, f"git worktree removal failed: {why}")
             return
     if kept:
         release_except_retained(temp_root, kept, remove_scratch_tree)
@@ -1134,12 +1185,12 @@ def _with_reading(evidence, message, result, label, cause, inventory, max_output
     return _prepend_reading(message, f"Pytest diagnostics unavailable: {gap}", max_output)
 
 
-def _open_preflight_root(evidence) -> pathlib.Path:
+def _open_preflight_root(evidence, repo) -> pathlib.Path:
     temp_root = gate_root(evidence=evidence)
     from ouroboros.test_evidence import stamp_preflight_owner
 
-    with contextlib.suppress(OSError):
-        stamp_preflight_owner(temp_root.parent)
+    with contextlib.suppress(OSError, ValueError):  # an add requires its own successful stamp before starting
+        stamp_preflight_owner(temp_root.parent, repo=repo)
     return temp_root
 
 
@@ -1201,7 +1252,7 @@ def _run_hermetic_pytest(
         if evidence is not None:
             evidence["block_cause"] = "source_index"
         return source_index_error
-    temp_root = _open_preflight_root(evidence)
+    temp_root = _open_preflight_root(evidence, repo)
     worktree = temp_root / "repo"
     worktree_added = False
     unproven_teardown = ""
@@ -1245,17 +1296,16 @@ def _run_hermetic_pytest(
         if not packages.held and (blocked := packages.prepare(passes)):
             return blocked
 
-        # Preserve HEAD's LF bytes on Windows too, paired with _apply_diff.
-        add = _run_git(
-            repo,
-            ["-c", "core.autocrlf=false", "-c", "core.eol=lf",
-             "worktree", "add", "--detach", str(worktree), "HEAD"],
-            timeout=60,
-        )
-        if add.returncode != 0:
+        worktree_added = True  # from here Git may list this exact path, even when the add never returns
+        unproven_teardown = "git worktree add did not return"  # armed like a lane: only its own answer clears it
+        add_rc, add_error, unproven_teardown = _add_hermetic_worktree(repo, worktree)
+        if add_rc != 0 or unproven_teardown:
+            # No pass starts in a tree whose add's process tree is not proven gone: the release keeps that tree and
+            # its registration, so a process that may still run there never loses the worktree it runs in.
             evidence["block_cause"] = "worktree_create"
-            return f"⚠️ PRE_PUSH_TEST_ERROR: could not create hermetic worktree: {add.stderr.strip()}"
-        worktree_added = True
+            detail = "; ".join(part for part in (add_error if add_rc != 0 else "", unproven_teardown) if part)
+            return _with_retention_notice(f"⚠️ PRE_PUSH_TEST_ERROR: could not create hermetic worktree: {detail}",
+                                          unproven_teardown, worktree, max_output)
 
         if source_index_tree is not None:
             if (source_index_error := _install_source_index_tree(worktree, source_index_tree, max_output)) is not None:

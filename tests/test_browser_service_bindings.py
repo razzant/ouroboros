@@ -93,7 +93,8 @@ def test_binding_write_failure_keeps_serving_without_enrollment_or_a_leaked_sock
     with socket.socket() as chosen:
         chosen.bind(("127.0.0.1", 0))
         port = chosen.getsockname()[1]
-    monkeypatch.setattr(server_process, "update_json_locked", lambda *_a, **_k: (_ for _ in ()).throw(OSError("full")))
+    monkeypatch.setattr(server_process, "update_owner_only_json",
+                        lambda *_a, **_k: (_ for _ in ()).throw(OSError("full")))
     with caplog.at_level('WARNING'), bound_service_socket(tmp_path, "main", "127.0.0.1", port) as listener:
         assert listener.getsockname()[1] == port
         listener.listen(1)

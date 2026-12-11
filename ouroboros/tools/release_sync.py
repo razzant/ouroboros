@@ -19,7 +19,7 @@ import os
 import re
 import subprocess
 from pathlib import Path
-from typing import List, NamedTuple, Optional, Tuple
+from typing import Dict, List, NamedTuple, Optional, Tuple
 
 _MAX_MAJOR = 2
 _MAX_MINOR = 5
@@ -1084,6 +1084,7 @@ def _resolve_marker_windows_installer(root: Path, published_version: str) -> boo
 
 def sync_release_metadata(
     repo_dir: str, *, write: bool = True, published_version: str = "", windows_installer: Optional[bool] = None,
+    texts: Optional[Dict[str, str]] = None, version: str = "",
 ) -> List[str]:
     """Sync VERSION into generated and author-facing release carriers.
 
@@ -1095,12 +1096,16 @@ def sync_release_metadata(
     (raising ``ValueError`` before writing if ambiguous), and a numbered release resolves
     it through ``resolve_release_windows_installer`` (local tag ``v{VERSION}``, else the
     tree's Windows build scripts, else ``True``).
+
+    ``texts`` (carrier path -> text) projects exactly those texts and no file: each is replaced in place by what this
+    sync would write for it, nothing is read or written on disk for any carrier, and the paths changed are returned.
+    ``version`` stands for VERSION's text (a staged VERSION, say), else the working file is read.
     """
     root = Path(repo_dir)
     version_file = root / "VERSION"
-    if not version_file.exists():
+    if not version and not version_file.exists():
         return []
-    version = version_file.read_text(encoding="utf-8").strip()
+    version = (version or version_file.read_text(encoding="utf-8")).strip()
     if not _VERSION_RE.match(version):
         return []
 
@@ -1120,6 +1125,11 @@ def sync_release_metadata(
     changed: List[str] = []
 
     def rewrite(rel: str, transform) -> None:
+        if texts is not None:
+            if rel in texts and (new_text := transform(texts[rel])) != texts[rel]:
+                texts[rel] = new_text
+                changed.append(rel)
+            return
         path = root / rel
         if not path.exists():
             return

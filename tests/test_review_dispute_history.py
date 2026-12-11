@@ -373,7 +373,9 @@ def test_commit_reviewed_compares_with_a_named_review_and_refuses_the_name_where
     from ouroboros.review_history_brief import render_comparison
     assert briefs and all(_brief_text(brief).count(render_comparison(comparison)) == 1 for brief in briefs)
     collected = git._commit_reviewed(ctx, "fix: proposal", review_reference=reference, since_review=earlier["record_id"])
-    assert "cannot change its commit message, brief, panel or author disposition (changed: since_review)" in collected
+    # a paid reference may change neither the immutable fields nor which bytes the wave staged; the refusal names what changed
+    assert "cannot change its commit message, brief, panel, author disposition" in collected
+    assert "(changed: since_review)" in collected
     assert shared.git(repo, "rev-parse", "HEAD") == head  # no commit: Cyber Pro hands every outcome back first
     # 06.11: a continuation sets a field of another step aside with a note instead of refusing the decision.
     continued = git._commit_reviewed(ctx, "fix: proposal", skip_tests=True, skip_advisory_review=True,

@@ -4818,7 +4818,6 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
     right: var(--space-2);
 }
 .md-code-copy.is-copied { color: var(--status-ok-fg); }
-[data-window-words] .md-code-copy { display: none; }
 
 .md-code-block .hljs-comment,
 .md-code-block .hljs-quote { color: #8b8294; font-style: italic; }
@@ -8578,9 +8577,12 @@ dialog .confirm-dialog.is-simple {
     max-height: none;
 }
 
+/* A token with no break in it (a key fingerprint the owner compares) wraps inside the dialog's measure, its characters
+   as they are, never past the phone's edge. */
 .confirm-dialog .ui-modal-body p {
     margin: 0;
     white-space: pre-line;
+    overflow-wrap: anywhere;
 }
 
 /* A dialog carrying rendered prose (the update description before Apply) reads at a wider
@@ -11293,7 +11295,7 @@ html[data-layout="stack"] .project-panel {
 /* The update description: Ouroboros's own account of the update this panel
    offers, kept after it lands as "What changed in this version". A fact block,
    so it is separated from the headline the way Recovery is — a rule, not a
-   card, with one small action (Check and describe, Write for the update just
+   card, with one small action (Describe this update, Write for the update just
    applied, or Check while a description is written); Rewrite waits in Details. */
 .updates-letter {
     display: flex;
@@ -11349,12 +11351,15 @@ html[data-layout="stack"] .project-panel {
     line-height: var(--line-meta);
     color: var(--text-meta);
 }
-/* What the update on offer brings over a review FAIL or no verdict: one host status sentence (`.ui-status`, warn)
-   above the prose, in the panel and in the Apply confirmation; ordinary wrapping text, never clipped. */
+/* The offer's review history, in the description's Details only (the Apply confirmation keeps its own in its Details):
+   one host status sentence (`.ui-status`, warn when it counts what went in over a review FAIL or no verdict), then
+   those items by name in the Updates facts list, a subject over its line; ordinary wrapping text, never clipped. */
 .updates-letter-over {
     margin: var(--space-2) 0 0;
     overflow-wrap: anywhere;
 }
+.updates-letter-over-names { margin-top: var(--space-2); }
+.updates-letter-over-names dd { white-space: pre-line; }
 .updates-letter-details {
     margin-top: var(--space-3);
     font-size: var(--type-meta);
