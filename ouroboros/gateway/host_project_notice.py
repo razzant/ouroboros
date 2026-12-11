@@ -21,8 +21,9 @@ from starlette.responses import JSONResponse
 
 from ouroboros import dialogue_store
 from ouroboros.chat_references import projection_fields
+from ouroboros.gateway._helpers import run_sync_to_completion
 from ouroboros.gateway.host_notify import NOTIFY_TEXT_MAX_CHARS
-from ouroboros.gateway.host_service import HostServiceAuthError, _authenticated, _bounded_host_read, _json_error
+from ouroboros.gateway.host_service import HostServiceAuthError, _authenticated, _json_error
 from ouroboros.host_notice import project_notice_display, project_notice_receipt
 from ouroboros.project_facts import sanitize_project_id
 from ouroboros.project_registry_recovery import registry_path, writer_lock
@@ -89,7 +90,7 @@ async def api_project_notice(request: Request) -> JSONResponse:
                 or text.splitlines() != [text]
                 or any(ord(char) < 32 or 0xD800 <= ord(char) <= 0xDFFF for char in text)):
             return _json_error("expected a canonical Project ID, delivery key and one short line of text", 400)
-        result = await _bounded_host_read(ctx, lambda: _deliver(ctx, skill_name, token_payload, project_id, key, text))
+        result = await run_sync_to_completion(_deliver, ctx, skill_name, token_payload, project_id, key, text)
     except HostServiceAuthError as exc:
         return _json_error(str(exc), 403)
     except dialogue_store.ProjectNoticeConflict:

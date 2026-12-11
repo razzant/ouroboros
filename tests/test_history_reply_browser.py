@@ -1105,6 +1105,37 @@ def _search_both_themes(page, path):
     page.evaluate(_SETTLE_RESTORE_FRAMES)
 
 
+def test_project_search_names_the_skill_that_left_a_note(direct_server_with_data, tmp_path):
+    from playwright.sync_api import sync_playwright
+
+    root = direct_server_with_data["data_dir"]
+    ds.append(root, "chat", {"chat_id": 1, "ts": SEARCH_START.isoformat(), "direction": "in", "text": "Open the delivery project."}, feed=True)
+    room = create_project(root, "parcel-notes", name="Parcel deliveries", origin="owner_ui")
+    for minute, payload in enumerate((
+        {"type": "project_notice", "source": "parcel-note", "client_message_id": "project-notice:fixture",
+         "text": "Notice · parcel-note", "agent_note_text": "The parcel is ready for pickup."},
+        {"text": "The parcel room is open."},
+    ), 1):
+        ds.append(root, "chat", {"chat_id": room["chat_id"], "ts": (SEARCH_START + timedelta(minutes=minute)).isoformat(),
+                                 "direction": "system", "role": "system", **payload}, feed=True)
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(headless=True)
+        try:
+            page = browser.new_page(viewport={"width": 1360, "height": 900}, color_scheme="dark")
+            _open_main_for_search(page, direct_server_with_data["url"])
+            room_browser._open(page, room["id"])
+            panel = f'[id="panel-pchat-{room["id"]}"]'
+            page.locator(f'{panel} .chat-bubble').last.click()
+            page.keyboard.press("ControlOrMeta+f")
+            page.fill(f"{panel} .chat-find-input", "parcel")
+            _wait_search_results(page, panel, 2)
+            authors = page.locator(f"{panel} .chat-find-result .chat-find-author").all_text_contents()
+            assert authors == ["System", 'Program "parcel-note" (host-signed skill)']
+            _search_both_themes(page, _search_evidence(tmp_path) / "project-notice-search.png")
+        finally:
+            browser.close()
+
+
 @pytest.mark.parametrize("browser_engine", ["webkit", "chromium"])
 def test_ctrl_f_finds_saved_messages_of_the_room_in_front_and_lands_on_them(direct_server_with_data, browser_engine, tmp_path):
     from playwright.sync_api import sync_playwright

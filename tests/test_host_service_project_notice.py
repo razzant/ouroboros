@@ -329,6 +329,8 @@ def test_project_close_and_delivery_have_one_commit_order(mailbox, monkeypatch):
 
     _grant(mailbox)
     checked, resume = threading.Event(), threading.Event()
+    # One slot makes a write that borrows the authentication lane visible with only one in-flight notice.
+    monkeypatch.setattr(mailbox.host.state.host_service_context, "_auth_capacity", threading.BoundedSemaphore(1))
     original = host_project_notice.dialogue_store.append
 
     def hold_after_project_check(*args, **kwargs):
@@ -338,10 +340,12 @@ def test_project_close_and_delivery_have_one_commit_order(mailbox, monkeypatch):
 
     monkeypatch.setattr(host_project_notice.dialogue_store, "append", hold_after_project_check)
     close = {"at": "2026-01-01T00:00:00+00:00", "by": "owner", "note": "Close synthetic Project"}
-    with ThreadPoolExecutor(max_workers=1) as pool:
+    with ThreadPoolExecutor(max_workers=2) as pool:
         delivery = pool.submit(SyntheticMailbox("mail").deliver, mailbox.host)
         try:
             assert checked.wait(5)
+            identity = pool.submit(_request, mailbox.host, "GET", "/identity", headers={"X-Skill-Token": "mailbox-token"})
+            assert identity.result(timeout=2).status_code == 200  # while the notice still waits to commit
             with pytest.raises(TimeoutError):
                 update_project(mailbox.root, "mail", closed=close, lock_wait_sec=0.1)
         finally:
@@ -418,7 +422,7 @@ def test_reply_and_search_share_the_committed_notice_address(mailbox, monkeypatc
     found = _request(app, "GET", "/api/chat/search", params={"chat_id": chat, "q": "parcel"})
     assert found.status_code == 200, found.text
     [hit] = found.json()["candidates"]
-    assert (hit["row_address"], hit["text"], hit["role"]) == (address, display["text"], "system")
+    assert (hit["row_address"], hit["text"], hit["role"], hit["sender_label"]) == (address, display["text"], "system", author)
     bridge, queued = message_bus.try_get_bridge(), []
     monkeypatch.setattr(bridge, "enqueue_local_message", lambda *args, **kwargs: queued.append(kwargs))
     bridge.handle_web_message("When can I pick it up?", chat_id=chat, project_id="mail", client_message_id="parcel-reply",
@@ -451,6 +455,38 @@ def test_reply_and_search_share_the_committed_notice_address(mailbox, monkeypatc
     source, _ = resolve_row(mailbox.root, address)
     assert source["text"] == "Notice · synthetic-mailbox" and source["agent_note_text"] == words
     assert row_meta(source)["text_chars"] == len(words)
+
+
+def test_text_readers_keep_a_saved_reply_distinct_from_its_project_note(mailbox, monkeypatch):
+    from ouroboros.chat_chain import format_address, row_address
+    from ouroboros.tools.chronicle import _memory_read, check_quotes
+    from ouroboros.tools.control_runtime import _chat_history
+    from ouroboros.tools.registry import ToolContext
+
+    _grant(mailbox)
+    skill = SyntheticMailbox("mail")
+    note_words = skill.pending["text"]
+    assert skill.deliver(mailbox.host).status_code == 200
+    [notice] = mailbox.frames
+    target, author = notice["row_address"], notice["reply_author_label"]
+    chat, text = mailbox.project["chat_id"], "When can I pick it up?"
+    bridge, queued = message_bus.try_get_bridge(), []
+    monkeypatch.setattr(bridge, "enqueue_local_message", lambda *args, **kwargs: queued.append(kwargs))
+    bridge.handle_web_message(text, chat_id=chat, project_id="mail", client_message_id="pickup-question",
+                              task_metadata={"reply_to": target})
+    [accepted] = queued
+    row = accepted["accepted_source_row"]
+    address = format_address(row_address(row))
+    ctx = ToolContext(repo_dir=mailbox.root, drive_root=mailbox.root, task_id="pickup-reader", current_chat_id=chat)
+    locator = f"[Reply to {author} at {target}; source retained by address]"
+    views = (_chat_history(ctx, search=text), _memory_read(ctx, room_id=str(chat), rows=True, **{"from": address, "to": address}))
+    for view in views:
+        assert f"{text}\n{locator}" in str(view)
+        assert row["reply_to"]["snippet"] not in str(view) and note_words not in str(view)
+    assert check_quotes(mailbox.root, [{"address": address, "text": text, "speaker": "human"},
+                                       {"address": target, "text": note_words, "speaker": "agent"}]) == (True, None)
+    for quoted in (row["reply_to"]["snippet"], locator, note_words):
+        assert check_quotes(mailbox.root, [{"address": address, "text": quoted, "speaker": "human"}]) == (False, 0)
 
 
 def test_saved_notice_reply_keeps_author_and_address_but_no_quote_when_source_cannot_be_read(mailbox, monkeypatch):

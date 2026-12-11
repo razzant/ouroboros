@@ -879,7 +879,8 @@ def excerpt_citation(ref: Mapping[str, Any]) -> str:
 
 
 def program_reply_locator(ref: Mapping[str, Any]) -> str:
-    return f"[Reply to a program message at {ref['address']}; source retained by address]"
+    author = (_text(ref.get("author_label")) or "a program") if ref.get("project_notice") is True else "a program message"
+    return f"[Reply to {author} at {ref['address']}; source retained by address]"
 
 
 def program_reply_text(target: Mapping[str, Any], *, root: Any = None,
@@ -919,14 +920,14 @@ def program_reply_text(target: Mapping[str, Any], *, root: Any = None,
 
 
 def relation_text(entry: Mapping[str, Any], *, model: bool = False) -> str:
-    """Render replies and relayed inputs after the row, with their original location and reply target.
-    Forms show retained fields and card details separately from any words entered by the owner."""
+    """Show addressed replies and relayed inputs beside the row, keeping card facts and owner words apart."""
     from ouroboros.answer_facts import OWNER_CARD_INPUT, OWNER_PRESS, entry_unrecorded, shown_words, submitted_fields_line
 
     def reference(ref: Mapping[str, Any]) -> str:
         from ouroboros.chat_uploads import attachment_ref_delivery_block
 
-        if model and ref.get("program_source") in PROGRAM_REPLY_SOURCES and ref.get("address"):
+        if ref.get("address") and (ref.get("project_notice") is True
+                                   or model and ref.get("program_source") in PROGRAM_REPLY_SOURCES):
             return program_reply_locator(ref)
         failure = attachment_ref_delivery_block(ref.get("attachment_failures"))
         suffix = "\n" + failure if failure else ""
@@ -1264,10 +1265,8 @@ def render_row_text(row: Mapping[str, Any], *, model_reply: bool = False, reacti
 
 
 def quote_parts(row: Mapping[str, Any], root: Any = None) -> tuple[str, ...]:
-    """The words an exact quote may take from one chat row (``chronicle_quotes``, ``memory_mark``): its
-    accepted card words, plain text for inbound place rows, reactions and rows carrying sender-reported citations,
-    else ``render_row_text``.
-    Connector facts and delivery details shown beside those words are the host's labels, never the speaker's."""
+    """Exact quote sources for ``chronicle_quotes`` and ``memory_mark``: accepted card words, literal words
+    where rendering adds provenance (like a Project note locator), or the ordinary rendered text."""
     from ouroboros.answer_facts import carried_form_reading, living_card_input, word_spans
     if declared_author(row) or project_notice_skill(row):  # a program's literal body alone, even when it quotes another row
         return (agent_note_text(row),)
@@ -1288,7 +1287,7 @@ def quote_parts(row: Mapping[str, Any], root: Any = None) -> tuple[str, ...]:
 
         if delivery_failures(row.get("attachments")) or _mapping(row.get("reply_to")).get("attachment_failures"):
             return () if row.get("text_placeholder") else (str(row.get("text") or ""),)
-    if (_mapping(row.get("reply_to")).get("excerpt")
+    if ((reply := _mapping(row.get("reply_to"))).get("project_notice") is True or reply.get("excerpt")
             or any(_mapping(quote.get("reply_to")).get("excerpt") for quote in relay_quotes(row))
             or row.get("direction") == "in" and row_provenance(row) == "place"
             or reaction_fact(_mapping(row.get("transport")).get("message"))):

@@ -2097,12 +2097,12 @@ current files' grant before looking up the Project (`403` on refusal). It holds
 no grant lock: a later Off or update does not retract an admitted write. A
 Project close before commit refuses the write; a later close leaves it intact.
 
-`200 {ok, chat_id, ts, notice_ref}` confirms the committed row. Keep the same
-key and text after a timeout, disconnect, `429` or `503`; drop the queue entry
-only after `200`. An admitted retry returns the original `notice_ref` and `ts`
-without a new row, even after a host restart or a skill update with its own
-grant. The same key with changed text in that Project returns `409`; invalid
-input returns `400`.
+Only `200 {ok, chat_id, ts, notice_ref}` confirms the row; then drop the queue
+entry. After a timeout, disconnect, `429` or `503`, retry the same key and text.
+An admitted retry returns the original `notice_ref` and `ts`, even after restart
+or an update with its own grant. On `403` stop automatic retries: an earlier
+attempt may already have committed. Changed text with the same key in that
+Project returns `409`; invalid input returns `400`.
 
 ## Iterative skill development
 
