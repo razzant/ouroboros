@@ -332,6 +332,43 @@ def test_set_value_is_verified_by_readback_and_a_completed_action_survives_a_fai
     assert ax.balanced() and normalizing.balanced() and gone.balanced()
 
 
+def test_a_window_sessions_hook_runs_once_just_before_the_action_with_the_fresh_element_read():
+    order: list = []
+    ax = FakeAX(deck(), windows=["win"], focused="win",
+                perform=lambda el, action: order.append(("perform", el)) or 0)
+
+    def hook(element, seconds_left):
+        order.append(("hook", element["identifier"], (element["x"], element["y"], element["w"], element["h"])))
+        assert 0 < seconds_left <= 3.0
+        return True
+
+    out = native.op_act(200, "press", {"identifier": "toolbar.play"}, ax=ax, front=lambda: app_dict(SAFARI),
+                        settle=lambda _s: None, before_action=hook)
+    assert out["ok"] is True and order == [("hook", "toolbar.play", (10, 10, 40, 20)), ("perform", "play")]
+    refused = native.op_act(200, "press", {"label": "Play"}, ax=ax, front=lambda: app_dict(SAFARI),
+                            settle=lambda _s: None, before_action=hook)
+    assert refused["reason"] == "element_ambiguous" and len(order) == 2, "no hook without an action"
+    assert ax.balanced()
+
+
+def test_a_failing_hook_never_blocks_the_action_and_only_an_explicit_false_withholds_it():
+    def raising(_element, _left):
+        raise RuntimeError("pointer gone")
+
+    ax = FakeAX(deck(), windows=["win"], focused="win")
+    out = native.op_act(200, "set_value", {"role": "TextField", "text": "kept"}, ax=ax, front=lambda: None,
+                        settle=lambda _s: None, before_action=raising)
+    assert out["ok"] is True and ax.sets == [("field", "kept")]
+    for answer in (None, 0, "no"):  # only False withholds
+        out = native.op_act(200, "press", {"identifier": "toolbar.play"}, ax=ax, front=lambda: None,
+                            settle=lambda _s: None, before_action=lambda _e, _l, answer=answer: answer)
+        assert out["dispatched"] is True
+    cancelled = native.op_act(200, "press", {"identifier": "toolbar.play.b"}, ax=ax, front=lambda: None,
+                              settle=lambda _s: None, before_action=lambda _e, _l: False)
+    assert cancelled["reason"] == "cancelled" and cancelled["dispatched"] is False and not marked(cancelled)
+    assert ("play2", "AXPress") not in ax.performed and ax.balanced()
+
+
 def normalizing_gone(ax: FakeAX, el: str, _value: str) -> None:
     del ax.nodes[el]
 

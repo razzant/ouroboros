@@ -134,7 +134,7 @@ def _phase(phase, scratch, connected):
         refused = manager.refresh_server(SERVER)
         assert refused["code"] == "MCP_SKILL_UNAVAILABLE" and refused["not_started"], refused
     else:
-        assert registered == {f"mcp_{SERVER}__{tool}" for tool in ("begin", "frame", "release")}
+        assert registered == {f"mcp_{SERVER}__{tool}" for tool in ("begin", "frame", "act", "click", "release")}
     assert settings.read_bytes() == before
 
 

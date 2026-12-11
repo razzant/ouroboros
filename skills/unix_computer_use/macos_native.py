@@ -23,18 +23,14 @@ Operations (``tree``/``observe`` also request app-local AX exposure; no activati
   read of the same window: the action receipt is printed and flushed first as a ``checkpoint`` line, so a helper
   stopped during that read still leaves the receipt (stopped before that line, it leaves none: an unknown outcome)
 
-Honesty rules: ``ok`` answers the question asked; ``unknown`` is spelled out, never rendered as an
-empty list or ``false``; a window the walk did not finish says so in ``truncated_by`` (the only
-bounds are ``max_nodes`` and ``timeout_ms``: a node's children are read up to the remaining node
-budget, so a wide node is cut by ``max_nodes`` and the node says how many children were not read: one
-``AXUIElementGetAttributeValueCount`` call per node pays for that count, and a wide node near the start can hold up to
-``max_nodes`` child references at once, all released on every exit);
-``-25204`` (the app did not answer in time) is busy, not denied. A switch is ``activated`` only when
-the front was read as another application before and as the target afterwards. ``act`` finds the element and acts
-inside one process (an element reference never outlives the helper, so a mark or node id of an earlier read is not
-an identity), refuses whenever the choice is not proved (several matches, an unfinished walk, an unread element),
-and says ``completed``, ``unknown`` (the application did not answer the action call in time and may still act) or
-``failed``; who is in front is read before and after and reported, never changed.
+Honesty rules: ``ok`` answers the question asked; ``unknown`` is spelled out, never rendered as an empty list or
+``false``; a window the walk did not finish says so in ``truncated_by`` (``walk``: its only bounds are ``max_nodes``
+and ``timeout_ms``; sizing a cut node costs one ``AXUIElementGetAttributeValueCount`` call per node, and a wide node
+near the start can hold up to ``max_nodes`` child references at once, all released on every exit); ``-25204`` (the
+app did not answer in time) is busy, not denied. A switch is ``activated`` only when the front was read as another
+application before and as the target afterwards. ``act`` finds the element and acts inside one process (an element
+reference never outlives the helper, so a mark or node id of an earlier read is not an identity), refuses whenever its
+choice is not proved and reports, never changes, who is in front (``act_in_window``, ``op_act``).
 """
 
 from __future__ import annotations
@@ -814,24 +810,16 @@ def choose(found: int, nth: int | None, complete: bool) -> str:
     a complete walk: the readable nodes need not be a prefix of the whole."""
     if not complete:
         return "incomplete"
-    if nth is not None:
-        return "one" if found >= nth else "none"
-    if found == 0:
+    if found < (nth or 1):
         return "none"
-    if found > 1:
-        return "ambiguous"
-    return "one"
+    return "ambiguous" if nth is None and found > 1 else "one"
 
 
-def read_element(ax: Any, elem: Any) -> dict[str, Any]:
+def read_element(ax: Any, elem: Any) -> tuple[dict[str, Any], tuple[Any, Any, Any]]:
     """One fresh read of an element: role, subrole, label and value (both whole: a receipt is the record of what the
     action replaced and what the application kept), bounds, enabled, focused, identifier; ``unread`` names what the
-    application failed to answer, and a read that failed whole is only ``unread``."""
-    return _read(ax, elem)[0]
-
-
-def _read(ax: Any, elem: Any) -> tuple[dict[str, Any], tuple[Any, Any, Any]]:
-    """``read_element`` plus the raw (role, title, description) the read answered, for revalidating an identity."""
+    application failed to answer, and a read that failed whole is only ``unread``. Beside it, the raw (role, title,
+    description) the read answered, for revalidating an identity."""
     err, vals = ax.multi(elem, _ELEMENT_ATTRS)
     if err != 0:
         return {"unread": {"element": AX_ERR.get(err, str(err))}}, (None, None, None)
@@ -994,7 +982,8 @@ def _note(action: str, outcome: str, after: dict[str, Any], verified: bool | Non
 
 
 def act_in_window(ax: Any, win: Any, sel: dict[str, Any], action: str, *, max_nodes: int, deadline: float,
-                  now: Callable[[], float] = time.perf_counter, settle: Callable[[float], None] = time.sleep) -> dict[str, Any]:
+                  now: Callable[[], float] = time.perf_counter, settle: Callable[[float], None] = time.sleep,
+                  before_action: Callable[[dict[str, Any], float], bool | None] | None = None) -> dict[str, Any]:
     """Find the ONE element the selector names under ``win`` (owned here: released on every exit) and perform the
     action through the element itself. ``ax`` is any object with the ``_AX`` surface, so the choice, refusal,
     outcome and readback rules are testable without a desktop.
@@ -1010,6 +999,11 @@ def act_in_window(ax: Any, win: Any, sel: dict[str, Any], action: str, *, max_no
     found and checked once it has passed is not acted on (``budget_exhausted``, ``dispatched: false``), and the settle
     and readback after an action take only what remains (a readback with nothing left is skipped and says so). It is
     checked between steps: an AX call already made returns within its messaging timeout, so the operation can end after it.
+
+    ``before_action(element, seconds_left)``, when given, runs once after every check, just before the action call,
+    with the element's fresh read (``x``/``y``/``w``/``h`` in global top-left points when answered): a window
+    session's pointer moves there. Whatever it raises is ignored and the action is made; only an explicit ``False``
+    (the call was cancelled meanwhile) makes none (``cancelled``, ``dispatched: false``).
     """
     if now() >= deadline:
         ax.CFRelease(win)
@@ -1039,14 +1033,14 @@ def act_in_window(ax: Any, win: Any, sel: dict[str, Any], action: str, *, max_no
                  "truncated_by": walked["truncated_by"], "errors": walked["errors"], "elapsed_ms": walked["elapsed_ms"]}
         identity = _identity(sel)
         if unread:
-            shown = [{"index": i + 1, **read_element(ax, el)} for i, el in enumerate(unread[:_SHOWN])]
+            shown = [{"index": i + 1, **read_element(ax, el)[0]} for i, el in enumerate(unread[:_SHOWN])]
             return {"ok": False, "reason": "candidates_unread", "dispatched": False, "unreadable_candidates": shown,
                     "error": f"{len(unread)} element(s) did not answer an attribute the selector names ({identity}), so the choice "
                              "cannot be made (one of them may be the target); retry, or name the element by another attribute",
                     "note": "no action was made", **facts}
         which = choose(len(found), sel.get("nth"), complete)
         if which != "one":
-            candidates = [{"index": i + 1, **read_element(ax, el)} for i, el in enumerate(found[:_SHOWN])]
+            candidates = [{"index": i + 1, **read_element(ax, el)[0]} for i, el in enumerate(found[:_SHOWN])]
             if which == "none":
                 error = (f"only {len(found)} element(s) match {identity}, nth={sel['nth']} was asked" if sel.get("nth")
                          else f"no element of the window matches {identity}")
@@ -1061,7 +1055,7 @@ def act_in_window(ax: Any, win: Any, sel: dict[str, Any], action: str, *, max_no
             return {"ok": False, "reason": reason, "error": error, "dispatched": False, "candidates": candidates,
                     "note": "no action was made", **facts}
         el = found[(sel.get("nth") or 1) - 1]
-        before, raw = _read(ax, el)
+        before, raw = read_element(ax, el)
         refusal = _precondition(ax, el, before, raw, sel, action)
         if refusal:
             return {"ok": False, **refusal, "dispatched": False, "element": before, "note": "no action was made", **facts}
@@ -1069,6 +1063,14 @@ def act_in_window(ax: Any, win: Any, sel: dict[str, Any], action: str, *, max_no
             return {"ok": False, "reason": "budget_exhausted", "dispatched": False, "element": before, "note": "no action was made",
                     "error": "timeout_ms was spent finding and checking the element, so the action was not made; "
                              "retry with a larger timeout_ms", **facts}
+        if before_action is not None:
+            try:
+                go = before_action(dict(before), max(0.0, deadline - now()))
+            except Exception:  # noqa: BLE001 - the hook is a view of the action, never a condition of it
+                go = True
+            if go is False:
+                return {"ok": False, "reason": "cancelled", "dispatched": False, "element": before,
+                        "note": "no action was made", "error": "the call ended before the action was made", **facts}
         code = ax.perform(el, "AXPress") if action == "press" else ax.set_string(el, "AXValue", sel["text"])
         outcome = "completed" if code == 0 else ("unknown" if code == -25204 else "failed")
         payload: dict[str, Any] = {"ok": outcome == "completed", "dispatched": True, "action_outcome": outcome,
@@ -1083,7 +1085,7 @@ def act_in_window(ax: Any, win: Any, sel: dict[str, Any], action: str, *, max_no
             if left > 0:
                 settle(min(_SETTLE_S, left))
             # Checked again after the settle: a settle that used up (or overslept) the rest leaves no time to read.
-            after = read_element(ax, el) if now() < deadline else {"unread": {"element": "budget_exhausted"}}
+            after = read_element(ax, el)[0] if now() < deadline else {"unread": {"element": "budget_exhausted"}}
         except Exception as exc:  # noqa: BLE001 - the action stands; only the look afterwards failed
             after = {"unread": {"element": f"{type(exc).__name__}: {exc}"}}
         payload["element_after"] = after
@@ -1128,7 +1130,8 @@ def op_act(pid: int, action: str, selector: Any, max_nodes: int = ACT_DEFAULTS["
            front: Callable[[], dict[str, Any] | None] = front_app, settle: Callable[[float], None] = time.sleep,
            observe: bool = False, text_limit: int = TEXT_LIMIT["default"], until_text: str = "",
            emit: Callable[[dict[str, Any]], None] | None = None,
-           started: float | None = None, now: Callable[[], float] = time.perf_counter) -> dict[str, Any]:
+           started: float | None = None, now: Callable[[], float] = time.perf_counter,
+           before_action: Callable[[dict[str, Any], float], bool | None] | None = None) -> dict[str, Any]:
     """``act``: one element of application ``pid``, named by identity, one of its own actions, a readback. Who is in
     front is read before and after and REPORTED (``front_before``, ``front_after``, ``target_in_front``), never
     changed: the action goes to the element through its process, not to whatever is in front.
@@ -1170,7 +1173,8 @@ def op_act(pid: int, action: str, selector: Any, max_nodes: int = ACT_DEFAULTS["
             out.update({"ok": False, "dispatched": False, "note": "no action was made", **refusal})
         else:
             kept = ax.CFRetain(win) if observe else None
-            out.update(act_in_window(ax, win, sel, action, max_nodes=max_nodes, deadline=deadline, now=now, settle=settle))
+            out.update(act_in_window(ax, win, sel, action, max_nodes=max_nodes, deadline=deadline, now=now, settle=settle,
+                                     before_action=before_action))
             out["window"] = window
     finally:
         ax.CFRelease(app)
@@ -1490,49 +1494,43 @@ def op_tree(pid: int, max_nodes: int = 150, timeout_ms: int = 3000, root: str = 
     return result
 
 
+def _preflight(cg: Any, name: str) -> str:
+    try:  # prompt-free; a symbol this macOS lacks, or a call that failed, is unknown
+        return "granted" if _AX._sig(cg, name, c_ubyte, [])() else "denied"
+    except Exception:  # noqa: BLE001
+        return "unknown"
+
+
 def op_perms() -> dict[str, Any]:
-    ax = _AX()
     cg = ctypes.CDLL(_CG_PATH)
-    out: dict[str, Any] = {"ok": True, "accessibility": "trusted" if ax.AXIsProcessTrusted() else "untrusted"}
+    out: dict[str, Any] = {"ok": True, "accessibility": "trusted" if _AX().AXIsProcessTrusted() else "untrusted"}
     for key, name in (("screen_recording", "CGPreflightScreenCaptureAccess"), ("post_events", "CGPreflightPostEventAccess"),
                       ("listen_events", "CGPreflightListenEventAccess")):
-        try:
-            fn = getattr(cg, name)
-            fn.restype = c_ubyte
-            out[key] = "granted" if fn() else "denied"
-        except Exception:  # noqa: BLE001
-            out[key] = "unknown"
+        out[key] = _preflight(cg, name)
     return out
 
 
 def op_displays() -> dict[str, Any]:
-    cg = ctypes.CDLL(_CG_PATH)
-    cg.CGMainDisplayID.restype = c_uint32
-    cg.CGDisplayBounds.restype = CGRect
-    cg.CGDisplayBounds.argtypes = [c_uint32]
-    cg.CGDisplayPixelsWide.restype = c_size_t
-    cg.CGDisplayPixelsWide.argtypes = [c_uint32]
-    cg.CGDisplayPixelsHigh.restype = c_size_t
-    cg.CGDisplayPixelsHigh.argtypes = [c_uint32]
-    cg.CGGetActiveDisplayList.argtypes = [c_uint32, POINTER(c_uint32), POINTER(c_uint32)]
+    cg, sig = ctypes.CDLL(_CG_PATH), _AX._sig
+    active_list = sig(cg, "CGGetActiveDisplayList", c_int32, [c_uint32, POINTER(c_uint32), POINTER(c_uint32)])
+    display_bounds = sig(cg, "CGDisplayBounds", CGRect, [c_uint32])
+    pixels_wide = sig(cg, "CGDisplayPixelsWide", c_size_t, [c_uint32])
+    pixels_high = sig(cg, "CGDisplayPixelsHigh", c_size_t, [c_uint32])
     count = c_uint32(0)
-    if cg.CGGetActiveDisplayList(0, None, byref(count)) != 0:
+    if active_list(0, None, byref(count)) != 0:
         return {"ok": False, "error": "CGGetActiveDisplayList failed"}
     total = max(1, int(count.value))
     ids = (c_uint32 * total)()
-    if cg.CGGetActiveDisplayList(total, ids, byref(count)) != 0:
+    if active_list(total, ids, byref(count)) != 0:
         return {"ok": False, "error": "CGGetActiveDisplayList failed"}
-    main = cg.CGMainDisplayID()
+    main = sig(cg, "CGMainDisplayID", c_uint32, [])()
     rows = []
     secondary = 1
-    try:  # a capture without this grant shows only the wallpaper, so the display list says whether it holds
-        cg.CGPreflightScreenCaptureAccess.restype = c_ubyte
-        recording = "granted" if cg.CGPreflightScreenCaptureAccess() else "denied"
-    except Exception:  # noqa: BLE001
-        recording = "unknown"
+    # A capture without this grant shows only the wallpaper, so the display list says whether it holds.
+    recording = _preflight(cg, "CGPreflightScreenCaptureAccess")
     for i in range(count.value):
         did = ids[i]
-        r = cg.CGDisplayBounds(did)
+        r = display_bounds(did)
         # screencapture -D numbers the main display 1 and the others from 2 in the system's order.
         if did == main:
             capture_index = 1
@@ -1541,7 +1539,7 @@ def op_displays() -> dict[str, Any]:
             capture_index = secondary
         rows.append({"id": int(did), "main": did == main, "x": int(r.origin.x), "y": int(r.origin.y),
                      "width": int(r.size.w), "height": int(r.size.h),
-                     "pixels_wide": int(cg.CGDisplayPixelsWide(did)), "pixels_high": int(cg.CGDisplayPixelsHigh(did)),
+                     "pixels_wide": int(pixels_wide(did)), "pixels_high": int(pixels_high(did)),
                      "index": capture_index})
     return {"ok": True, "displays": rows, "screen_recording": recording}
 

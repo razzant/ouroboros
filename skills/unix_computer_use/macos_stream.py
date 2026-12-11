@@ -10,52 +10,38 @@ bound to that window object, and a title is never looked up again. The stream is
 ``MAX_HEIGHT`` pixels (the screenshot default), ``FRAMES_PER_SECOND``, ``QUEUE_DEPTH`` surfaces, no cursor, no audio;
 the store holds ONE sample buffer, the last that carried an image.
 
-What a frame answer may claim. Each image has a ``seq`` and its own content time; the stream's later reports are
-separate evidence with their own time (for both, the stream's display time, else the time of arrival, and the basis
-is named; a display time that is no number on the host clock is not used). ``idle`` says the window had not changed
-at that moment. Everything else that is not a readable image drops the held frame, since it may no longer be the
-window's content: ``blank``, ``suspended``, ``stopped``, an image or sample this code cannot read, a callback that
-failed (``callback_error``) and the stream's notice that its window closed (``inactive``:
-``streamDidBecomeInactive:``, macOS 15.2+). A stream that ended, by ``release`` or by the system
-(``stream:didStopWithError:``), gives no image again and is never restarted here. A frame dropped while its PNG was
-being written stays dropped for that call: a later valid report cannot revalidate the image that was in flight.
-Before starting capture, ``begin`` confirms that WindowServer lists the selected window for its owner PID.
-A missing listing or an unreadable lookup starts nothing. The first subsequent confirmed disappearance ends
-the session's delivery for good (``window_gone``) and asks the native stream to stop once — in that same call, or in
-a jobless moment of the server between calls (``idle_check``). The stop outcome is reported separately. A later
-lookup without an answer, or a window that reuses the id, restores nothing,
-and only ``release`` and a new ``begin`` watch a window again; while the session lives, a lookup that stops
-answering serves no image for that call (``window_lookup_unavailable``) and is an explicit unknown, never proof of
-destruction — as little as a missing image is. ``SCWindow.isOnScreen`` is passed on as listed and decides nothing:
-a hidden window reads false too.
+A frame's display time (arrival time when absent, the basis named) and the stream's latest report are separate.
+Idle retains the prior image. Any other report without a readable image drops it: ``blank``, ``suspended``,
+``stopped``, an image or sample this code cannot read, ``callback_error`` and ``inactive``
+(``streamDidBecomeInactive:``, macOS 15.2+). A later complete sample cannot revalidate an image that was dropped
+during encoding. A stream that ended, by ``release`` or by the system (``stream:didStopWithError:``), is never
+restarted here.
 
-Ending is confirmed, not assumed. The store closes first, so a callback that arrives later changes nothing (each
-session has its own store and sink; none is reopened). The stream's own end is the one exception: it is kept as
-``stream_end``, with its own reason, even when the session had closed the store first, and it reopens nothing. The
-session leaves its slot, and its native objects are let go, only once the stream is known not to run: it reported its
-own end, its start answered with an error, or its stop answered. A stop call that raises proves nothing, and a
-"not running" stop error confirms only inside ScreenCaptureKit's own error domain. Until then ``begin`` refuses and
-``release`` can be asked again; answers that arrive after their wait ended are still recorded for that. A session
-whose window is proven gone keeps its slot, its ``window_gone`` answer and the ``cleanup`` witness of what its
-native stop is known to have done until ``release``: confirmed speaks only from a native answer or event, an
-unconfirmed stop is never a freed resource, and nothing retries it frantically — ``release`` is the door that asks
-again.
+``begin`` starts no capture unless WindowServer lists the selected window for its owner PID. Confirmed disappearance
+closes delivery for good (``window_gone``) and issues one native stop, in that call or in ``idle_check``; a later
+unanswered lookup or a window reusing the id restores nothing. An unreadable lookup withholds the frame for that
+call and is never proof of destruction. ``SCWindow.isOnScreen`` (``window.on_screen``) is reported as listed and
+decides nothing here: a hidden window reads false too. Only release frees the session slot, and only with native
+stop evidence. The store cannot reopen after an end, though it still records a later native terminal witness.
 
-Every method runs on the process's main thread — including ``idle_check``, which the server runs in a jobless
-moment between calls — which services its run loop on entering ``frame`` and ``release`` and while one of them
-waits, not while it idles; sample callbacks arrive on a serial queue of their own. Which queue
-ScreenCaptureKit uses for the delegate's calls is not known here: were it the main queue, a system stop would be
-taken in at the next call, before that call decides anything, and its ``stop.age_ms`` would count from then.
-``StreamBridge`` is the PyObjC boundary (tests replace it): CoreMedia functions, the
-sample buffer's CF type, the frame-info keys and both completion handlers are registered and read back before use.
-The PNG is written by ImageIO to a file and read from there: ``bytes(NSData)`` keeps each encoded image alive under
-PyObjC 12.2.1 (measured: resident memory grew by about the PNG's size per call), which a session would accumulate.
+Calls, idle checks and the input session's pointer (``macos_cursor``) run on the main thread. It services its run
+loop on entering ``frame``, ``act``, ``click`` and ``release`` and while a call waits; between calls, only while the
+pointer is shown. Samples arrive on their own serial queue. Which queue ScreenCaptureKit uses for the delegate's
+calls is not known here: were it the main queue, a system stop would be taken in when a call next services the run
+loop, and its ``stop.age_ms`` would count from then. ImageIO writes to a file because use of bytes(NSData) retained
+one copy of each encoded frame under PyObjC 12.2.1.
+
+``begin(input=true)`` lets the session act on its window: ``act`` presses or sets the value of one element through
+its own Accessibility interface (``macos_native.op_act``), and ``click`` posts one routed left click
+(``macos_window_input``) once a qualified route exists. Before either, the pointer moves to the action point; its
+facts are reported beside the action's own. Every end of the session hides the pointer.
 """
 
 from __future__ import annotations
 
 import datetime
 import importlib.util
+import math
 import os
 import pathlib
 import shutil
@@ -73,8 +59,12 @@ START_TIMEOUT_MS = 8000  # one budget for the window listing and the stream's st
 STOP_TIMEOUT_MS = 3000
 SHUTDOWN_STOP_MS = 1500  # at the server's end: inside the host's two-second wait for its exit
 WAIT_MS_MAX = 10000
-BEGIN_OPTIONS = ("app", "window")
+BEGIN_OPTIONS = ("app", "window", "input")
 FRAME_OPTIONS = ("after_seq", "wait_ms")
+ACT_OPTIONS = ("do", "select", "text")
+ACT_SELECT = ("role", "label", "identifier", "nth", "include_web")  # the window is the session's own
+TRACK_S = 0.25  # how often a shown pointer is looked at between calls (macos_cursor.TRACK_S)
+IDLE_S = 2.0  # how often the server's idle look checks for a destroyed window otherwise
 FRAME_STATUS = {0: "complete", 1: "idle", 2: "blank", 3: "suspended", 4: "started", 5: "stopped"}  # SCFrameStatus
 STOP_REASONS = {-3801: "screen_recording_denied", -3815: "no_capture_source", -3817: "user_stopped",
                 -3821: "system_stopped"}  # SCStreamError codes a stream ends with
@@ -145,7 +135,9 @@ def parse_begin(raw: Any) -> tuple[dict[str, Any], str]:
     want, error = capture.window_selector(raw.get("window"))
     if error:
         return {}, error
-    return {"app": app, "want": want}, ""
+    if type(raw.get("input", False)) is not bool:
+        return {}, "input must be a boolean"
+    return {"app": app, "want": want, **({"input": True} if raw.get("input") else {})}, ""
 
 
 def parse_frame(raw: Any) -> tuple[dict[str, Any], str]:
@@ -165,6 +157,31 @@ def parse_frame(raw: Any) -> tuple[dict[str, Any], str]:
     return out, ""
 
 
+def parse_act(raw: Any) -> tuple[dict[str, Any], str]:
+    """``act``'s arguments -> ({do, select}, error), the selector in ``macos_native.parse_selector``'s shape without
+    a window (the session's own window is added by the caller); nothing is resolved here."""
+    if not isinstance(raw, dict):
+        return {}, "arguments must be an object"
+    unknown = sorted(set(raw) - set(ACT_OPTIONS))
+    if unknown:
+        return {}, f"unknown argument(s) {unknown}; known: {list(ACT_OPTIONS)}"
+    do = raw.get("do")
+    if do not in ("press", "set_value"):
+        return {}, "do must be press or set_value"
+    select = raw.get("select")
+    if not isinstance(select, dict):
+        return {}, "select must be an object naming the element by role, label and/or identifier (nth, include_web)"
+    extra = sorted(set(select) - set(ACT_SELECT))
+    if extra:
+        return {}, f"select: unknown field(s) {extra}; known: {list(ACT_SELECT)} (the window is the session's own)"
+    text = raw.get("text")
+    if do == "set_value" and not isinstance(text, str):
+        return {}, "set_value needs text as a string: pass an empty string to clear the field"
+    if do == "press" and text is not None:
+        return {}, "text belongs to set_value only"
+    return {"do": do, "select": {**select, **({"text": text} if do == "set_value" else {})}}, ""
+
+
 class FrameStore:
     """What one stream's callbacks leave for its session: ONE held frame and the reports around it.
 
@@ -179,6 +196,7 @@ class FrameStore:
         self.seq = 0
         self.frame: dict[str, Any] | None = None  # the last sample that carried an image, with its buffer
         self.withheld: dict[str, Any] | None = None  # the report that dropped the held frame
+        self.mapping_epoch = 0
         self.discards = 0  # monotonic count of held-image drops; a later valid frame does not undo a drop
         self.report: dict[str, Any] | None = None  # the stream's latest report of any kind
         self.counts: dict[str, int] = {}
@@ -199,8 +217,11 @@ class FrameStore:
             self.counts[status] = self.counts.get(status, 0) + 1
             self.report = {"status": status, **at}
             if buffer is not None:
+                mapping = (width, height, reported or {})
+                if self.frame is None or mapping != (self.frame["width"], self.frame["height"], self.frame["reported"]):
+                    self.mapping_epoch += 1
                 self.seq += 1
-                self.frame = {"seq": self.seq, "buffer": buffer, "status": status, "width": width, "height": height,
+                self.frame = {"seq": self.seq, "mapping_epoch": self.mapping_epoch, "buffer": buffer, "status": status, "width": width, "height": height,
                               "reported": reported or {}, **at}
                 self.withheld = None
             elif status != "idle":  # the window's content is no longer the held image
@@ -250,13 +271,13 @@ class FrameStore:
             return None
 
     def wait(self, floor_seq: int, deadline: float, *, pump: Callable[[float], None],
-             clock: Callable[[], float] = time.monotonic) -> None:
+             clock: Callable[[], float] = time.monotonic, cancelled: Callable[[], bool] = lambda: False) -> None:
         """Until a frame newer than ``floor_seq`` is held, the stream ended or ``deadline`` passed.
 
         The main run loop is serviced once before the first look and in short slices while waiting (as
         ``macos_capture.await_handler`` does), so an end delivered on the main queue arrives too."""
         pump(0)
-        while True:
+        while not cancelled():
             with self.cond:
                 if self.stop is not None or (self.frame is not None and self.frame["seq"] > floor_seq):
                     return
@@ -380,7 +401,11 @@ def _seconds(cmtime: Any) -> float | None:
 
 
 class StreamBridge(capture.Bridge):
-    """The one-shot bridge plus what a stream needs; one instance per server process."""
+    """The one-shot bridge plus what a stream needs; one instance per server process.
+
+    It is the PyObjC boundary (tests replace it): CoreMedia functions, the sample buffer's CF type, the frame-info
+    keys and both completion handlers are registered and read back before use; anything missing is ``load``'s
+    refusal."""
 
     def __init__(self) -> None:
         super().__init__()
@@ -539,14 +564,33 @@ class StreamBridge(capture.Bridge):
             raise RuntimeError("Quartz did not encode the frame as PNG")
         return width, height
 
+    def _window_rows(self, window_id, *, on_screen=False):
+        q = self.quartz
+        option = q.kCGWindowListOptionOnScreenOnly if on_screen else q.kCGWindowListOptionIncludingWindow
+        return q.CGWindowListCopyWindowInfo(option, q.kCGNullWindowID if on_screen else window_id)
+
     def window_listed(self, window_id: int, pid: int) -> bool | None:
-        """Whether the window server lists this window for this process now; None when it gave no answer."""
-        quartz = self.quartz
-        rows = quartz.CGWindowListCopyWindowInfo(quartz.kCGWindowListOptionIncludingWindow, window_id)
-        if rows is None:
+        """Whether WindowServer lists this window for this process; None when it gave no answer."""
+        q = self.quartz
+        rows = self._window_rows(window_id)
+        return None if rows is None else any(
+            row.get(q.kCGWindowNumber) == window_id and row.get(q.kCGWindowOwnerPID) == pid for row in rows
+        )
+
+    def input_bounds(self, window_id, pid):
+        """Exact live bounds of a normal on-screen window. The on-screen list includes occluded windows."""
+        q = self.quartz
+        with self.pool():
+            row = next((row for row in self._window_rows(window_id, on_screen=True) or []
+                        if row.get(q.kCGWindowNumber) == window_id and row.get(q.kCGWindowOwnerPID) == pid
+                        and row.get(q.kCGWindowLayer) == 0), None)
+            if row is None or not row.get(q.kCGWindowBounds):
+                return None
+            ok, rect = q.CGRectMakeWithDictionaryRepresentation(row[q.kCGWindowBounds], None)
+            bounds = (rect.origin.x, rect.origin.y, rect.size.width, rect.size.height) if ok else ()
+            if bounds and all(math.isfinite(v) for v in bounds) and min(bounds[2:]) > 0:
+                return bounds
             return None
-        return any(row.get(quartz.kCGWindowNumber) == window_id and row.get(quartz.kCGWindowOwnerPID) == pid
-                   for row in rows)
 
 
 def _refusal(reason: str, error: str, **extra: Any) -> dict[str, Any]:
@@ -576,6 +620,8 @@ class WindowSessions:
         self._loaded = False
         self._session: dict[str, Any] | None = None
         self._scratch: str | None = None
+        self._input: Any = None
+        self._pointer: Any = None  # macos_cursor.Pointer, made on the first action and kept for the process
 
     # -- begin --------------------------------------------------------------------------------------------------
 
@@ -601,7 +647,8 @@ class WindowSessions:
         bridge, refusal = self._ready_bridge(target)
         if refusal:
             return refusal, None
-        return self._start(bridge, target, spec["want"]), None
+        route = load_capture("macos_route.py") if spec.get("input") else None
+        return self._start(bridge, target, spec["want"], route=route), None
 
     def _ready_bridge(self, target: dict[str, Any]) -> tuple[Any, dict[str, Any] | None]:
         """The loaded bridge, once this process holds the Screen Recording grant; nothing is asked without it."""
@@ -624,7 +671,8 @@ class WindowSessions:
             self._loaded = True
         return self._bridge, None
 
-    def _start(self, bridge: Any, target: dict[str, Any], want: dict[str, Any]) -> dict[str, Any]:
+    def _start(self, bridge: Any, target: dict[str, Any], want: dict[str, Any], *, route: Any = None) -> dict[str, Any]:
+        birth = route.process_birth(target["pid"]) if route is not None else None
         clock = self._clock
         started = clock()
         deadline = started + START_TIMEOUT_MS / 1000
@@ -655,12 +703,20 @@ class WindowSessions:
         width, height = stream_size(*capture.pixel_size(width_pt, height_pt, scale))
         if not width or not height:
             return _refusal("window_empty", "the window has no content area to capture", app=target, window=facts)
-        config, applied = bridge.stream_configuration(width, height)
         store = FrameStore(bridge.host_now)
+        controller = None
+        if route is not None:
+            # A click route that is unqualified, ungranted or without confirmed geometry leaves click refusing with
+            # that reason; act needs none of them.
+            controller = load_capture("macos_window_input.py").WindowInput(
+                bridge, route, lambda: self._get_pointer(), (facts["window_id"], target["pid"]), birth,
+                (width_pt, height_pt), store, clock, self._front_pid)
+        config, applied = bridge.stream_configuration(width, height)
         stream, sink = bridge.stream(content_filter, config, store)
         problem = bridge.add_output(stream, sink)
         if problem:  # nothing was started: the objects are simply let go
             return _refusal("capture_failed", problem, stage="add_output", app=target, window=facts)
+        self._input = controller
         session = self._session = {
             "app": target, "window": facts, "store": store, "stream": stream, "start": None, "stopped": None,
             "native": (sink, content_filter, config, window),  # kept alive until the stream is known not to run
@@ -687,11 +743,120 @@ class WindowSessions:
         return mac_input.proved({"ok": True, "state": "live", "backend": "ScreenCaptureKit", "app": target, "window": facts,
                                  "stream": applied, "point_pixel_scale": scale, "start_ms": round((clock() - started) * 1000, 1),
                                  "window_gone_check": "window_server",
-                                 "mapped_input_available": False, "note": _NOTE}, "screen_recording")  # a live stream
+                                 "mapped_input_available": False,
+                                 **({"input": True, "act": "available", "click": controller.problem or "ready"}
+                                    if controller is not None else {"note": _NOTE})},
+                                "screen_recording")  # a live stream
+
+    # -- acting on the held window (begin(input=true)) ------------------------------------------------------------
+
+    def _get_pointer(self) -> Any:
+        """The process's one pointer, made on first use; its native panel is built when it is first shown."""
+        if self._pointer is None:
+            cursor = load_capture("macos_cursor.py")
+            self._pointer = cursor.native_pointer(self._bridge.quartz, self._clock, self._bridge.pump)
+        return self._pointer
+
+    def _front_pid(self) -> int | None:
+        front = self._native.front_app()
+        return front.get("pid") if isinstance(front, dict) else None
+
+    def _hide_pointer(self) -> None:
+        if self._pointer is not None:
+            try:
+                self._pointer.hide()
+            except Exception:  # noqa: BLE001 - nothing of the session waits on the pointer
+                pass
+
+    def act(self, raw, cancelled=lambda: False):
+        """Press or set the value of one element of the held window through its own Accessibility interface, the
+        pointer moving to it first. The receipt is ``macos_native.op_act``'s, with ``pointer`` beside it."""
+        ended = self._ended_refusal(dispatched=False)
+        if ended is not None:
+            return ended, None
+        if self._input is None or self._session is None:
+            return _refusal("input_disabled", "Begin a window session with input:true before acting.",
+                            dispatched=False), None
+        spec, error = parse_act(raw)
+        if error:
+            return _refusal("bad_option", error, dispatched=False), None
+        session = self._session
+        window_id, pid = self._ids(session)
+        seen: dict[str, Any] = {}
+
+        def before_action(element: dict[str, Any], seconds_left: float) -> bool:
+            if cancelled():
+                return False
+            if not all(isinstance(element.get(k), (int, float)) for k in ("x", "y", "w", "h")):
+                seen["pointer"] = {"status": "hidden", "reason": "element_bounds_unread"}
+                return True
+            point = (element["x"] + element["w"] / 2, element["y"] + element["h"] / 2)
+            try:
+                pointer = self._get_pointer()
+                facts = pointer.approach(window_id, point, cancelled, seconds_left)
+            except Exception as exc:  # noqa: BLE001 - the action goes on without its pointer
+                seen["pointer"] = {"status": "unavailable", "problem": f"{type(exc).__name__}: {exc}"}
+                return True
+            if facts is None:
+                return False
+            seen["pointer"] = facts
+            try:
+                pointer.press()
+                seen["pressed"] = pointer
+            except Exception:  # noqa: BLE001 - the press colour never decides the action
+                pass
+            return not cancelled()  # read again after the press's one-frame beat
+
+        self._bridge.pump(0)
+        try:
+            receipt = self._native.op_act(pid, spec["do"], {**spec["select"], "window": window_id},
+                                          before_action=before_action)
+        finally:
+            if "pressed" in seen:
+                try:
+                    seen["pressed"].release()
+                except Exception:  # noqa: BLE001 - the action already stands
+                    pass
+        if "pointer" in seen:
+            receipt["pointer"] = seen["pointer"]
+        return {**receipt, "ok": receipt.get("ok") is True}, None
+
+    def _ended_refusal(self, **extra: Any) -> dict[str, Any] | None:
+        """A held session whose delivery ended (window gone, stream stopped) acts no more until release."""
+        session = self._session
+        if session is None or session["store"].stop is None:
+            return None
+        return _refusal("session_ended", "this session's window or stream has ended; release it, then begin again "
+                        "if the window should still be used", **extra, **self._identity(session))
+
+    def click(self, raw, cancelled=lambda: False):
+        ended = self._ended_refusal(dispatch="not_sent")
+        if ended is not None:
+            return ended, None
+        controller = self._input
+        if controller is None:
+            return _refusal("input_disabled", "Begin a window session with input:true before clicking.",
+                            dispatch="not_sent"), None
+        if not controller.click_args(raw):
+            return _refusal("bad_option", "Use click_frame from frame and numeric x and y in its PNG.",
+                            dispatch="not_sent"), None
+        self._bridge.pump(0)
+        facts = controller.click(raw, cancelled)
+        if facts.get("reason") == "input_events_denied":
+            facts.update(mac_input.permission_refusal("post_events"))
+        return facts, None
+
+    def idle_interval(self):
+        return TRACK_S if self._pointer is not None and self._pointer.visible else IDLE_S
+
+    def _pump(self, seconds):
+        self._bridge.pump(seconds)
+        if self._pointer is not None:
+            self._pointer.tick()
 
     # -- frame --------------------------------------------------------------------------------------------------
 
-    def frame(self, raw: Any) -> tuple[dict[str, Any], bytes | None]:
+    def frame(self, raw: Any, cancelled=lambda: False) -> tuple[dict[str, Any], bytes | None]:
         """The held frame as PNG bytes with its facts, or the facts alone when there is no newer or no current image."""
         spec, error = parse_frame(raw)
         if error:
@@ -713,7 +878,10 @@ class WindowSessions:
         while True:
             # A long pending request must not stay blind to a destroyed target: every bounded slice of the wait
             # is followed by one window-server look, and proven destruction ends the wait and the stream early.
-            store.wait(floor, min(deadline, clock() + _LOOKUP_SLICE_S), pump=bridge.pump, clock=clock)
+            store.wait(floor, min(deadline, clock() + _LOOKUP_SLICE_S), pump=self._pump, clock=clock,
+                       cancelled=cancelled)
+            if cancelled():
+                return _refusal("cancelled", "The frame request ended before an image was served."), None
             if settled() or clock() >= deadline:
                 break
             if self._listed(*self._ids(session)) is False:
@@ -738,6 +906,8 @@ class WindowSessions:
                  "mapped_input_available": False}
 
         def withhold(reason: str, error: str) -> tuple[dict[str, Any], None]:
+            if self._input is not None:
+                self._input.invalidate()
             return {"ok": False, "reason": reason, "error": error, "image": False, **facts, **_grant_stop(facts)}, None
 
         if state["state"] != "live":
@@ -760,6 +930,7 @@ class WindowSessions:
             return withhold("no_frame_yet", "the stream has delivered no image yet; ask again with wait_ms")
         if spec["after_seq"] is not None and held["seq"] <= spec["after_seq"]:
             return {"ok": True, "image": False, "reason": "no_newer_frame", "after_seq": spec["after_seq"], **facts}, None
+        mapped = self._input is not None and self._input.live_geometry()
         at = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(milliseconds=facts["frame_age_ms"])
         try:
             data = self._encode(bridge, held)
@@ -776,8 +947,15 @@ class WindowSessions:
                 facts["cleanup"] = self._stop_witness(session)
             return withhold("stream_stopped" if after["state"] != "live" else "frame_withheld",
                             "the stream ended or dropped this frame while it was being written")
+        input_facts = {"note": _NOTE}
+        if self._input is not None:
+            if mapped:
+                input_facts = self._input.serve(held, discards, data)
+            else:
+                self._input.invalidate()
+                input_facts = {"window_input": "stale_geometry"}
         return {"ok": True, "image": True, "frame_at_utc": at.isoformat(timespec="milliseconds"), **facts,
-                "note": _NOTE}, data
+                **input_facts}, data
 
     def _encode(self, bridge: Any, held: dict[str, Any]) -> bytes:
         if self._scratch is None:
@@ -815,7 +993,9 @@ class WindowSessions:
                            "session can begin until release is confirmed or this task's server ends"), **facts}, None
 
     def shutdown(self) -> None:
-        """The server is ending: one bounded stop, then the scratch folder goes. The process's exit ends any stream."""
+        """The server is ending: the pointer goes, one bounded stop, then the scratch folder goes. The process's exit
+        ends any stream and any window it still had."""
+        self._hide_pointer()
         try:
             self.release(timeout_ms=SHUTDOWN_STOP_MS)
         finally:
@@ -832,6 +1012,8 @@ class WindowSessions:
         no session is held or its delivery already ended. A lookup without an answer is unknown, not absence:
         a later idle check looks again. Only an explicit ``release`` retries an unconfirmed stop."""
         session = self._session
+        if self._pointer is not None and self._pointer.visible:
+            self._pump(0)  # the pointer's look: follow, hide or fade out
         if session is None or session["store"].stop is not None:
             return
         if self._listed(*self._ids(session)) is False:
@@ -867,6 +1049,10 @@ class WindowSessions:
 
         ``keep_slot`` keeps the session — its refusal, its recorded answers and its native objects — after a
         confirmed end: a destroyed window's stream is stopped at once, while only ``release`` frees the slot."""
+        if self._input is not None:
+            self._input.invalidate()
+            self._input = None
+        self._hide_pointer()
         bridge, store, clock = self._bridge, session["store"], self._clock
         bridge.pump(0)  # a stream's own end already queued for this thread is taken in before the session's reason
         store.end(reason, by="session")  # from here no callback changes anything; an earlier end keeps its reason

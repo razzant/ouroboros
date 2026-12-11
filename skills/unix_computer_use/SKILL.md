@@ -1,7 +1,7 @@
 ---
 name: unix_computer_use
 description: Local and remote desktop observation and input, with macOS semantic actions, explicit foreground control, screenshot-bound coordinates and honest outcome receipts.
-version: 0.9.4
+version: 0.9.5
 type: extension
 entry: plugin.py
 plugin_api: "2.0"
@@ -23,8 +23,8 @@ tools:
 optional_mcp_servers: [{"id": "mac_window_session", "title": "Local Mac window capture (requires begin)", "runtime": "agent_python", "entry": "window_session_server.py", "task_session": true}]
 when_to_use: The user asks Ouroboros to inspect a desktop, take a screenshot, act in a named application (click/type/press keys there), drag, or operate a local/explicitly configured remote GUI under human or benchmark supervision.
 model_experience:
-  what_model_sees: Desktop tools include bounded AX reads (hierarchy, separate title/description/value/url with a chosen text_limit), local macOS element_act press/set_value without activation or pointer input (optionally followed by a read of the same window in the same call), explicit foreground input, screenshot observation IDs, capture-only images of one exact local macOS window, capabilities and connections. Screenshots auto-attach as images; receipts separate action dispatch, readback, the read after the action and front observations. After the owner connects the window server, `mcp_mac_window_session__begin(app, window)` starts a capture-only stream of that window on the local Mac for this task. `frame` returns the latest MCP image with its sequence and ages. `release` stops the stream.
-  token_effect: When loaded, all 25 tool schemas total about 16K characters; Nano can load tools on demand. Results are compact JSON without dropped fields. Input receipts grow with commands and output; screenshots add an image and capture metadata. Window lists and AX reads grow with returned entries and text (limit, app, max_nodes, text_limit); an element_act observation adds its own tree (default max_nodes 600; ax_tree 150). A receipt marked observed_effect also carries that tree and its window text into result review, increasing the material sent to the selected reviewers. The connected window session adds three MCP tool schemas (about 1.4K characters) and its server instructions; each delivered frame is one image of at most 1280x800 with a small JSON object, and `frame(after_seq=...)` sends no image when nothing newer exists.
+  what_model_sees: Desktop tools include bounded AX reads (hierarchy, separate title/description/value/url with a chosen text_limit), local macOS element_act press/set_value without activation or pointer input (optionally followed by a read of the same window in the same call), explicit foreground input, screenshot observation IDs, capture-only images of one exact local macOS window, capabilities and connections. Screenshots auto-attach as images; receipts separate action dispatch, readback, the read after the action and front observations. After the owner connects the window server, `mcp_mac_window_session__begin(app, window)` starts a capture-only stream of that window on the local Mac for this task. `frame` returns the latest MCP image with its sequence and ages. `release` stops the stream. With `begin(input=true)` the session also acts on that window, `act` through Accessibility and `click` once a qualified route exists, while a visible Ouroboros pointer moves there first; receipts keep the pointer's facts apart from the action's.
+  token_effect: When loaded, all 25 tool schemas total about 16K characters; Nano can load tools on demand. Results are compact JSON without dropped fields. Input receipts grow with commands and output; screenshots add an image and capture metadata. Window lists and AX reads grow with returned entries and text (limit, app, max_nodes, text_limit); an element_act observation adds its own tree (default max_nodes 600; ax_tree 150). A receipt marked observed_effect also carries that tree and its window text into result review, increasing the material sent to the selected reviewers. The connected window session adds five MCP tool schemas and its server instructions; act and click receipts add a small pointer object; each delivered frame is one image of at most 1280x800 with a small JSON object, and `frame(after_seq=...)` sends no image when nothing newer exists.
 ---
 
 # Unix Computer Use
@@ -172,7 +172,7 @@ that capture is over. A missing window or image is not confirmation. `release` f
 session slot, retrying an unconfirmed stop. `window.on_screen: false` by itself means neither
 closure nor destruction. A Close button may only hide a window that macOS can still capture.
 
-The images are capture-only, like `screenshot(window=)`: one window's pixels, no
+By default the stream images are capture-only, like `screenshot(window=)`: one window's pixels, no
 `observation_id`, no display mapping (`mapped_input_available: false`), and no input
 tool may use their coordinates; act through `element_act` or a mapped `screenshot`.
 The observer does not retarget input tools. It requires macOS 14+ and the ordinary Screen
@@ -182,6 +182,42 @@ Recording grant. `begin` checks without prompting; without the grant it returns
 with its own indicator; an owner who ends the capture there is reported as
 `user_stopped`. The server holds only the latest frame; each image a task asked for
 is kept by the host with that call's result.
+
+### Acting on the held window
+
+`begin(app, window, input=true)` lets the session act on its window while the user keeps their own pointer and
+keyboard. `begin` reports `act: available` and `click: ready` or why click is unavailable (`input_unqualified`,
+`input_route_unavailable`, `input_events_denied`, `input_geometry_unavailable`). After `window_gone` or
+`stream_stopped`, both refuse with `session_ended` until `release`.
+
+- `act(do, select, text)` presses one element or sets a field's text through its own Accessibility interface, as
+  `element_act` does, in the session's window (`select`: role, exact label, identifier, nth, include_web; no
+  `window`). Its receipt is `element_act`'s, `front_before`/`front_after` included: an application may still raise
+  itself.
+- `click(click_frame, x, y)` sends one addressed left click at pixels of the latest served PNG (`click_frame` and
+  `click_content_rect` come with `frame`). While the target application is in front it is refused
+  (`target_owns_keyboard`, read again just before the down; `front_unknown` when the front cannot be read): a routed
+  click there moves that application's key window. It needs a receiver-qualified route: `macos_route.QUALIFIED_ROUTE`
+  stays unset until an exact-mode receiver run passes. The candidate is the measured `extra_fields` recipe, whose
+  CoreGraphics event fields are undocumented. Request a fresh frame when the image was dropped or replaced; release
+  and begin again after the window moved or resized. A dispatch receipt does not confirm an effect: observe the window,
+  above all after `partial_or_unknown`. Left click only: no keys, drag or scroll go this way.
+
+Before an `act` or `click` is sent, an Ouroboros pointer glides to the spot on the owner's screen and takes its press
+colour; it returns to rest after the action. The receipt's `pointer` stands beside the action's outcome: `shown` or
+`covered` (`evidence: window_list`: read before the action, the window server listed it above the target with no
+other window between them crossing it; this is not proof of pixels), `hidden` with a `reason` (`occluded`,
+`target_unlisted`, ...) or `unavailable`; `take_in`, when present, only records how the window server took the pointer
+in (listed after a run-loop turn, or never: `marker_unlisted`). The pointer never blocks, repeats or changes an action; only a cancellation
+during its glide (Stop, a closed transport) sends nothing. It is judged before it is shown or moved, never glides
+across a window it would cover (it disappears and reappears at the spot: `path: jumped`), hides when another window
+comes between it and the target, follows a moved target every quarter second (a window moved over the target can lie under it until then),
+fades out after 5 s idle and goes with `release`, a gone window or the end of the server. The session's images never
+contain it (the stream captures the window alone); a full-display `screenshot` taken while it shows does.
+
+Pointer glyph, the same in Browser use: a solid crimson arrow (`#d32d43`, `--tone-crimson`) with its tip on the action
+point and a capsule labelled `Ouroboros` in 12 px semibold white ink beside it; the float shadow's near layer; no halo,
+outline or ripple; a press changes colour only (`--press-solid`); motion on `--ease-sheet`.
 
 ## Choosing a control path
 
@@ -783,7 +819,8 @@ transport, window rows, element reads), `remote.py` (OSWorld and SSH
 transports), `macos_native.py` (the helper process), `input_events.js` and
 `mac_input.py` (macOS pointer, wheel, keys and text as CoreGraphics events, and
 the structured grant refusal), `paste_chord.js` (the macOS paste chord, local and over SSH), `macos_stream.py` and
-`window_session_server.py` (the window session and its MCP server). The skill intentionally
+`window_session_server.py` (the window session and its MCP server), `macos_window_input.py` and `macos_route.py`
+(its routed click), `macos_cursor.py` (its visible pointer). The skill intentionally
 does not hide OS permission requirements, and missing backends produce explicit
 errors with the capability report instead of guessing. The agent should prefer
 semantic application APIs when available and should ask the human before
