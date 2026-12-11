@@ -1563,7 +1563,7 @@ def _forced_final_answer(
         # Stop can keep the same validated choice on the row, but does not send it.
         candidate = _publish_model_forced_candidate(
             ctx, llm_trace, extracted, reason_code, degraded_reason=control_degraded)
-        carry_forced_selection(tools_ctx, request, candidate)
+        carry_forced_selection(tools_ctx, request, candidate, retained=retained)
         if candidate is not None and (author := response_meta.get("author_model")) and (
                 request or not (retained or incomplete or control_degraded)):
             from ouroboros.loop_model_call import observe_authoring_response

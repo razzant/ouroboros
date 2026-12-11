@@ -406,6 +406,103 @@ def test_a_forced_finish_names_the_writer_of_what_it_chose_and_of_its_sentence(t
     assert (usage.get("wake_summary"), usage.get("wake_summary_own")) == (SUMMARY if own else None, own)
 
 
+@pytest.mark.parametrize(("form", "attempt", "earlier", "writer"), [
+    pytest.param("a literal", 2, 1, 2, id="a new literal of the saved words"),
+    pytest.param("by digest", 2, 1, 1, id="the saved answer chosen by its digest"),
+    pytest.param("prose", 2, 1, None, id="new prose of the saved words"),
+    pytest.param("prose after new evidence", 2, 1, None, id="the same prose over a stale saved answer"),
+    pytest.param("a refused completion", 2, 1, 1, id="the saved answer a refused completion keeps"),
+    pytest.param("an older keep", 2, 1, 1, id="the saved answer an older keep control returns"),
+    pytest.param("a literal", 0, None, 0, id="a first attempt's literal"),
+    pytest.param("by digest", 1, 0, 0, id="a first attempt's saved answer chosen by its digest"),
+])
+def test_a_forced_end_names_the_earlier_writer_only_when_it_returns_the_saved_answer(tmp_path, monkeypatch, form,
+                                                                                     attempt, earlier, writer):
+    """At its round limit attempt ``attempt`` ends with exactly the words of the saved answer, which ``earlier``
+    wrote. Its stored row names ``earlier`` only when the host returns that saved answer: chosen by its digest, kept
+    after a refused completion, or by an older keep control (no request, as beside plain prose). A literal is the
+    forced call's own words; plain prose with the same bytes, over a current or a stale saved answer, is fresh forced
+    prose that no writer record names (PERSISTENCE ``reply_attempt``), never the earlier writer by equal words."""
+    from ouroboros.delivery_facts import note_author
+    from tests.test_delivery_forced_finalization import _arm_latch_with_candidate, _forced_test_context
+    from tests.test_forced_completion_request import native
+
+    door = contact_door(tmp_path, monkeypatch, queue.Queue())
+    loop_module, registry, ctx, trace = _forced_test_context(tmp_path)
+    task = {"id": "parent1", "type": "task", "chat_id": 1, "_attempt": attempt}
+    task["_execution_owner"] = registry._ctx.task_metadata["_execution_owner"] = execution_owner_record(
+        tmp_path, task, "pooled")
+    words = "Both rows match."
+    kept = _arm_latch_with_candidate(loop_module, registry, ctx, trace, text=words)
+    note_author(registry._ctx, kept.content_sha256, earlier)
+    if form.endswith("new evidence"):  # a commit after the answer was saved: that answer is no longer current
+        trace["tool_calls"].append({"tool": "commit_reviewed", "args": {"commit_message": "Sample."}, "status": "ok",
+                                    "is_error": False, "result": "OK: committed"})
+    call = {"action": "finish", "summary": SUMMARY}
+    reply = (native({**call, "answer": words}) if form == "a literal" else
+             native({**call, "answer_sha256": kept.content_sha256}) if form == "by digest" else
+             native({**call, "silent": "false", "answer": words}) if form == "a refused completion" else
+             {"role": "assistant", "content": json.dumps({"delivery_control": "keep"})} if form == "an older keep" else
+             {"role": "assistant", "content": words})
+    ctx.tool_schemas = [registry.get_schema_by_name("finish_task")]
+    monkeypatch.setattr(loop_module, "call_llm_with_retry", lambda *_a, **_kw: (reply, 0.0))
+    text, usage, trace = loop_module._handle_round_limit(ctx)
+    path = registry._ctx._delivery_candidate.finalization_control.split(":")[0]  # the current answer kept, or replaced
+    row = _publish(tmp_path, door, monkeypatch, task, text, usage, trace, registry._ctx)
+    print(f"forced end: form={form!r} attempt={attempt} earlier={earlier} path={path} "
+          f"-> reply_attempt={row.get('reply_attempt')}")
+    assert (text, usage["terminal_origin"], path) == (
+        words, "model_final", "forced_replace" if form.endswith("new evidence") else "forced_preserve")
+    assert row.get("reply_attempt") == writer
+
+
+@pytest.mark.parametrize("ending", ["prose", "silent"], ids=["then new prose of the saved words", "then a silent end"])
+def test_an_early_message_keeps_its_writer_whatever_the_forced_end_names(tmp_path, monkeypatch, ending):
+    """Attempt 2 tells my human something during its work, then reaches its limit over the saved answer attempt 1
+    wrote. Plain prose of the saved words names no writer on the final; the silent finish of a self-started run that
+    selects the saved answer speaks none of its words. The early row names 2 either way, and no other row anyone."""
+    import ouroboros.agent_task_pipeline as pipeline
+    from ouroboros.delivery_facts import note_author
+    from ouroboros.tools.control_runtime import _send_user_message
+    from tests.test_delivery_forced_finalization import _arm_latch_with_candidate, _forced_test_context
+    from tests.test_forced_completion_request import native
+
+    door = contact_door(tmp_path, monkeypatch, queue.Queue())
+    loop_module, registry, ctx, trace = _forced_test_context(tmp_path)
+    task = {"id": "parent1", "type": "task", "chat_id": 1, "_attempt": 2}
+    task["_execution_owner"] = registry._ctx.task_metadata["_execution_owner"] = execution_owner_record(
+        tmp_path, task, "pooled")
+    registry._ctx.event_queue, registry._ctx.current_chat_id = task_event_queue(door.bus, task), 1
+    if ending == "silent":  # a consciousness wake's own turn: a run whose request may choose silence
+        from tests.test_finish_silent_wake import WAKE
+
+        registry._ctx.is_direct_chat, registry._ctx.task_metadata = True, {**registry._ctx.task_metadata, **WAKE}
+    early, words = "The rows are read; I am comparing them now.", "Both rows match."
+    assert "OK" in _send_user_message(registry._ctx, early)
+    door.pump()
+    kept = _arm_latch_with_candidate(loop_module, registry, ctx, trace, text=words)
+    note_author(registry._ctx, kept.content_sha256, 1)
+    reply = (native({"action": "finish", "silent": True, "answer_sha256": kept.content_sha256}) if ending == "silent"
+             else {"role": "assistant", "content": words})
+    ctx.tool_schemas = [registry.get_schema_by_name("finish_task")]
+    monkeypatch.setattr(loop_module, "call_llm_with_retry", lambda *_a, **_kw: (reply, 0.0))
+    text, usage, trace = loop_module._handle_round_limit(ctx)
+    monkeypatch.setattr(pipeline, "_run_post_task_processing_async", lambda *_a, **_kw: None)
+    pending = []
+    pipeline.emit_task_results(SimpleNamespace(drive_root=tmp_path, repo_dir=tmp_path), None, None, pending, task, text,
+                               usage, trace, 0.0, tmp_path / "logs", ctx=registry._ctx)
+    for event in pending:
+        if event.get("type") == "send_message":
+            door.bus.put(event)
+    door.pump()
+    named = {entry.row["text"]: entry.row.get("reply_attempt") for entry in dialogue_store.iter_rows(tmp_path, "chat")
+             if entry.row.get("direction") == "out" and not entry.row.get("is_progress")}
+    print(f"forced end after an early message: ending={ending} silent={usage.get('wake_silent')} rows={named}")
+    assert (text, usage.get("wake_silent") is True) == (words, ending == "silent")
+    assert named.pop(early) == 2
+    assert (words in named) is (ending == "prose") and set(named.values()) <= {None}
+
+
 class _WorkerGone(BaseException):
     """The worker process ends right after it saved its answer: no handler of the loop runs."""
 

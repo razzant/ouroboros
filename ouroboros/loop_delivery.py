@@ -712,11 +712,11 @@ def record_forced_completion(trace: dict, tool_ctx: Any, response_meta: dict, *,
     return None if reason else verdict["request"]
 
 
-def carry_forced_selection(tool_ctx: Any, request: dict | None, candidate: Any) -> None:
+def carry_forced_selection(tool_ctx: Any, request: dict | None, candidate: Any, *, retained: bool = False) -> None:
     """A selected forced request's silence and its words' writers travel with its bytes (``forced_selection``).
-    Fresh forced prose leaves no older selection, even when it repeats the same bytes."""
-    if candidate is not None and isinstance(request, dict):
-        forced_selection(tool_ctx, request, candidate)
+    Fresh forced prose leaves no older selection or writer, even when it repeats the same bytes."""
+    if candidate is not None:
+        forced_selection(tool_ctx, request, candidate, retained=retained)
     if tool_ctx is not None:
         tool_ctx._completion_selected = request
 

@@ -150,15 +150,21 @@ def note_author(tool_ctx: Any, answer_sha256: str, attempt: Any) -> None:
                                  if type(attempt) is int and attempt >= 0 else None)
 
 
-def forced_selection(tool_ctx: Any, request: dict, candidate: Any) -> None:
+def forced_selection(tool_ctx: Any, request: dict | None, candidate: Any, *, retained: bool = False) -> None:
     """A forced request that selected ``candidate``'s bytes: its silence travels with them, as
     ``consume_completion_request``'s does, and its writers are named as ``select_answer`` and ``accepted_completion``
     name a staged one's. The forced call is this attempt's own act (``_staged_by``, though nothing was staged), so a
     literal and a summary it carries are its words unless the ceiling fixed them (``written_by``), even when the
     kept answer has the same bytes; an offered draft it chose names its offer's writer; a selection by digest keeps
-    the record its candidate left (``loop_delivery._replace_delivery_candidate``), never one chosen by those bytes."""
+    the record its candidate left (``loop_delivery._replace_delivery_candidate``), never one chosen by those bytes.
+    Without a request only the kept answer the host returned (``retained``) keeps that record: the reply's own words
+    are fresh forced prose, which names no writer, even with the bytes an earlier attempt wrote."""
     from ouroboros.loop_completion_schema import written_by
 
+    if not isinstance(request, dict):
+        if tool_ctx is not None and not retained:
+            note_author(tool_ctx, candidate.content_sha256, None)
+        return
     candidate.quiet = bool(request.get("wake_silent"))
     if tool_ctx is None:
         return
