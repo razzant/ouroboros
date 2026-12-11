@@ -571,7 +571,7 @@ ouroboros/ — agent core and shared runtime (§6)
     browser.py, browser_session.py, browser_download.py — Playwright; session loop, document facts and file handoff (§6 MCP)
     mcp_sign_in.py — MCP OAuth sign-in (§6 MCP)
     imagegen.py — `list_image_models`/`generate_image`/`recover_image` (explicit routes, artifacts first, separate view/send; docs/IMAGE_GENERATION.md)
-    vision.py, vision_process.py — VLM tools; tracked vision-child IPC (parent-owned cancel)
+    vision.py, vision_process.py, vision_media.py — VLM tools; tracked vision-child IPC (parent-owned cancel); video/audio/PDF originals for `vlm_query` and the Main send
     media.py — `extract_pdf_text` (`ocr_pdf`; text layer, not OCR), `youtube_transcript`, `extract_video_frames`, `read_archive` (`archive_reader.py`; nothing extracted); `archive_reader.byte_kind` also names a non-text file's kind for `read_file` and the result subject
     task_retention.py — `set_task_retention` (Keep)
     knowledge.py — topic knowledge files/index

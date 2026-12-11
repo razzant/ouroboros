@@ -596,6 +596,7 @@ def produced_fields(snap: Dict[str, Any]) -> Dict[str, Any]:
         "computers": snap.get("computers"),  # None: unread (remote_placement.state_view)
         "processing_tiers": snap.get("processing_tiers") or {"main": "", "default": ""},
         "main_chat": snap.get("main_chat") or {"model_choice": {"kind": "main"}, "processing_choice": ""},
+        "media_recipients": snap.get("media_recipients") or {},
         "github_token_configured": snap["github_token_configured"],
         "accounting": _accounting_block(snap["accounting"], available, limit),
         "projects": snap["projects"],

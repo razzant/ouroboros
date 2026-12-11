@@ -431,8 +431,8 @@ class RelayWriteUnconfirmed(OSError):
 
 
 def write_relay(root, task_id: str, *, relay_id: str, note: str, quotes: list, chat_id: int,
-                teller_task_id: str, canonical_root=None, sender_origin=None, client_surface=None,
-                summary: str = "", host_carried=None, work_reply=False, admit=None) -> tuple[dict, bool]:
+                teller_task_id: str, canonical_root=None, sender_origin=None, client_surface=None, summary: str = "",
+                host_carried=None, work_reply=False, admit=None, attachment_route=None) -> tuple[dict, bool]:
     """Mail lock: dedupe then append; caller bumps generation only on a new quote. ``host_carried`` (a dict naming
     where the row went, ``went_to``: "" for a row addressed to the receiver) marks a row the host carries to a
     member of its tree (``carry_to_members``): held and shown there, in no corpus, with no receipt and no return."""
@@ -455,8 +455,8 @@ def write_relay(root, task_id: str, *, relay_id: str, note: str, quotes: list, c
         entry["sender_origin"] = copy.deepcopy(sender_origin)
     if isinstance(host_carried, dict):
         entry["host_carried"] = dict(host_carried)
-    if work_reply:
-        entry["work_reply"] = True
+    if work_reply:  # ``attachment_route``: its fresh original's recipient (``vision_media.addressed_media_route``)
+        entry.update(work_reply=True, **({"_attachment_route": dict(attachment_route)} if attachment_route else {}))
     with task_mail_lock(root, task_id) as locked:
         if not locked:
             raise OSError("relay mailbox lock unavailable")
@@ -1055,12 +1055,12 @@ def quote_content(ctx, entry, row, body):
     if ctx is None or not row_attachments(row, row.get("_owner_source_root") or entry.get("relay_canonical_root")):
         return body  # a card answer row's files are its recorded winner's (``row_attachments``)
     from ouroboros.artifacts import attachment_manifest_projection
-    from ouroboros.context import build_incoming_user_content
     from ouroboros.gateway.tasks import _render_attachment_lines
+    from ouroboros.tools.vision_media import quoted_content
     manifest = stage_quoted(ctx, entry, row)
     body += "\n[Host attachment delivery]\n" + _render_attachment_lines(
         attachment_manifest_projection(ctx.drive_root, ctx.task_id, manifest))
-    return build_incoming_user_content({"text": body, "attachment_manifest": manifest}, ctx.drive_root, ctx.task_id)
+    return quoted_content(entry, {"text": body, "attachment_manifest": manifest}, ctx.drive_root, ctx.task_id)
 
 
 def select_return(ctx, relay_id: str) -> tuple[dict, str]:

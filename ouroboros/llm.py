@@ -340,6 +340,8 @@ class LLMClient(
 
         check_computer_model(model, use_local, model_role)
         reasoning_effort = resolve_service_effort(reasoning_effort, model, use_local)
+        from ouroboros.tools.vision_media import bind_for_target, bind_projected_originals
+
         messages = self._normalize_system_message_placement(messages)
         with request_wire_call_scope(schema_reader), capture_attempt_ids() as attempt_ids:
             if use_local:
@@ -351,13 +353,15 @@ class LLMClient(
                 if processing_preference is not None:
                     local_kwargs["processing_preference"] = processing_preference
                 message, usage = self._chat_local(
-                    messages, tools, max_tokens, tool_choice, **local_kwargs,
+                    bind_projected_originals(messages, model, {}), tools, max_tokens, tool_choice, **local_kwargs,
                 )
             else:
                 # The spawner's transport policy (``utils.transport_no_proxy``): a forked child
                 # avoids OS proxy lookup; a spawned carrier keeps the server's policy.
                 no_proxy = no_proxy or transport_no_proxy()
                 target = self._resolve_remote_target(model)
+                # An original reaches the resolved address or none, never a redirect's.
+                messages, target = bind_for_target(messages, model, target)
                 target = {**target, "processing_preference": processing_on_target(target, processing_preference, processing_connection),
                           "chat_conversation_id": chat_conversation_id}
                 temperature = resolve_temperature_hint(target, temperature, default_temperature)
@@ -426,9 +430,17 @@ class LLMClient(
 
         check_computer_model(model, use_local, model_role)
         reasoning_effort = resolve_service_effort(reasoning_effort, model, use_local)
+        from ouroboros.tools.vision_media import (
+            bind_for_target,
+            bind_projected_originals,
+            omit_unmapped_originals,
+            restore_unsent_notes,
+        )
+
         messages = self._normalize_system_message_placement(messages)
         no_proxy = no_proxy or transport_no_proxy()
         if use_local:
+            messages = bind_projected_originals(messages, model, {})  # as ``chat`` binds them
             turn_state_for_route(model_turn_state, "local")
             from ouroboros._usage_wait import _CANCEL
             from ouroboros.usage_accounting import adopt_physical_attempt_capture, last_physical_attempt_capture
@@ -457,6 +469,7 @@ class LLMClient(
             result[1]["ledger_attempt_ids"] = list(attempt_ids)
             return result
         target = self._resolve_remote_target(model)
+        messages, target = bind_for_target(messages, model, target)  # ``chat``'s binding, one rule for both
         target = {**target, "processing_preference": processing_on_target(target, processing_preference, processing_connection),
                   "chat_conversation_id": chat_conversation_id}
         temperature = resolve_temperature_hint(target, temperature, default_temperature)
@@ -506,14 +519,15 @@ class LLMClient(
             try:
                 with capture_attempt_ids() as attempt_ids:
                     result = await chat_ollama_async(
-                        target, messages, tools, reasoning_effort, max_tokens, tool_choice, temperature,
+                        target, omit_unmapped_originals(messages, "native Ollama chat", target), tools, reasoning_effort, max_tokens, tool_choice, temperature,
                         no_proxy=no_proxy, timeout=timeout, stream=stream, model_role=model_role,
                         window=configured_window(target), response_format=response_format,
                         **({"tools_optional": True} if tools_optional else {}))
                 result[1]["ledger_attempt_ids"] = list(attempt_ids)
                 return _one_shot_result(result, tools)
-            except OllamaProgramChanged:  # retired: this call continues on /v1 below
+            except OllamaProgramChanged:  # retired: this call continues on /v1 below, its originals as they were
                 retired_attempt_ids = list(attempt_ids)
+                restore_unsent_notes(target)
         if no_proxy:
             _oa_client, _http_client = self._make_no_proxy_async_client(target, timeout=timeout)
             try:
@@ -547,7 +561,7 @@ class LLMClient(
                     await aclose_after_model_send(_http_client)
                 except Exception:
                     pass
-        client = self._get_async_remote_client(target)
+        client, messages, target = self._client_holding_originals(self._get_async_remote_client, target, messages)
         kwargs = self._build_remote_kwargs(
             target, messages, reasoning_effort, max_tokens, tool_choice, temperature, tools,
             allow_server_web_search=allow_server_web_search,
@@ -739,24 +753,36 @@ class LLMClient(
         processing_preference: str | None = None,
         purpose: str = "vlm",
         caller_dispatch_deadline_ts: Optional[float] = None,
+        media: Optional[List[Dict[str, Any]]] = None,
     ) -> Tuple[str, Dict[str, Any]]:
         """Run a lightweight vision query; image dicts use url or base64+mime.
 
         ``model`` is named explicitly, so the one image policy sends its pixels
         (``purpose`` "vlm" for a VLM tool, "caption" for a send-time caption);
         it never captions here, so a caption cannot recurse into another.
+        ``media`` are Chat content parts carrying a video, audio or PDF original
+        (``tools/vision_media``), sent as given; a route our lane cannot carry them on refuses.
         ``caller_dispatch_deadline_ts`` is ``chat``'s send window, reserve already subtracted."""
         from ouroboros.vision_routing import VisionRoutingContext, prepare_messages_for_send
-        from ouroboros.vision_image_limits import query_image_messages
+        from ouroboros.vision_image_limits import own_lane_without_media, query_image_messages
         from ouroboros.model_wait import current_model_wait
         from contextlib import nullcontext
 
-        canonical = query_image_messages(prompt, images)
-        sent = {}
+        canonical = query_image_messages(prompt, images, media)
+        sent, pinned_for = {}, [(model, bool(use_local))]
 
         def prepare(values):
+            nonlocal canonical
             from ouroboros.vision_routing import _has_image, _image_digest, _is_image
+            from ouroboros.tools.vision_media import repin_required_originals
 
+            route = (values["model"], bool(values.get("use_local", False)))
+            if media and (lane := own_lane_without_media(*route)):
+                raise ValueError(f"VLM_NO_MEDIA_ROUTE: {values['model']}: our {lane} lane does not carry "
+                                 "a video, audio or PDF original; nothing was sent")
+            if media and route != pinned_for[0]:  # a new route only the owner's choice during a wait names
+                canonical = query_image_messages(prompt, images, repin_required_originals(media, route[0]))
+                pinned_for[0] = route
             messages = prepare_messages_for_send(canonical, routing=VisionRoutingContext(
                 values["model"], self, {}, use_local=values.get("use_local", False),
                 model_role=values.get("model_role", model_role),

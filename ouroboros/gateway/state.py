@@ -351,6 +351,9 @@ def _state_snapshot(request: Request, direct: Optional[tuple] = None,
 
     main_visible_revision = main_room_revision(request_drive_root(request))
     core, builtin = checkout if checkout is not None else checkout_identities(_builtin_dir(request))  # off the loop
+    main_route = configured_references()["main"]
+    main_chat = {key: value for key, value in main_chat_choice(settings, withheld=True).items()
+                 if key not in ("processing_route", "processing_connection")}
     return {
         "st": st,
         "runtime_identity": _runtime_repo_identity(st, core),
@@ -374,12 +377,14 @@ def _state_snapshot(request: Request, direct: Optional[tuple] = None,
         "github_token_configured": bool(github_token_from_env_or_settings()),
         "subagents_mode": main_cognition(settings)["subagents_mode"],
         "subagents_availability": subagents_availability(settings),
-        "main_route": configured_references()["main"],
+        "main_route": main_route,
         "computers": _computers(),
         "processing_tiers": processing_tiers(settings),
         # The page reads the choice and whether a saved Ultrafast is withheld; the destination stays with the host.
-        "main_chat": {key: value for key, value in main_chat_choice(settings, withheld=True).items()
-                      if key not in ("processing_route", "processing_connection")},
+        "main_chat": main_chat,
+        # The recipient each shown route's original goes to, as an opaque word the page returns at Send
+        # (``vision_media.recipient_witnesses``; ``composer_cognition.accepted_web_choices`` compares it).
+        "media_recipients": _media_recipients(main_route, main_chat, projects),
         "projects": projects,
         "project_messages_revision": messages_revision,
         "project_listable_count": project_listable_count,
@@ -399,6 +404,20 @@ def _state_snapshot(request: Request, direct: Optional[tuple] = None,
         **decisions,
         **works,
     }
+
+
+def _media_recipients(main_route: Any, main_chat: Any, projects: Any) -> Dict[str, str]:
+    """The witness of each route a composer may show: Main's and every room's own model; {} when unreadable."""
+    try:
+        from ouroboros.tools.vision_media import recipient_witnesses
+
+        rooms = [row.get("model_choice") for row in projects if isinstance(row, dict)] if isinstance(projects, list) else []
+        chosen = [choice for choice in [(main_chat or {}).get("model_choice"), *rooms]
+                  if isinstance(choice, dict) and choice.get("kind") == "model"]
+        return recipient_witnesses([main_route, *chosen])
+    except Exception:
+        log.warning("media recipient witnesses unavailable", exc_info=True)
+        return {}
 
 
 def _computers() -> Optional[Dict[str, Any]]:
