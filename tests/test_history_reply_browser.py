@@ -20,6 +20,7 @@ from ouroboros.project_dialogue import build_owner_message_ref
 from ouroboros.projects_registry import bind_task_to_project, create_project
 from tests import _room_browser_shared as room_browser
 from tests._shared import producer_evidence_dir
+from tests._task_map_shared import pick_on_map
 from tests.test_chat_history_paging_browser import _FRAMES, _idle, _open, _open_project, _result, _step
 from tests.test_ui_smoke_playwright import direct_server_with_data as direct_server_with_data
 from tests.ui_chat_viewport_smoke import _CAPTURE_TEST_SOCKET, _SETTLE_RESTORE_FRAMES, _emit_ws_frame
@@ -2598,6 +2599,8 @@ def test_reply_to_child_narration_and_final_report_live_and_reloaded(direct_serv
             parent = page.locator(f'{feed} .chat-live-card[data-task-id="parent-work"]')
             if parent.get_attribute("data-expanded") != "1":
                 page.locator(f'{feed} .chat-live-card[data-task-id="parent-work"] > .chat-live-summary-button [data-live-disclosure]').click()
+            # The reader reaches the helper through the open team's map; its card is then the one read under it.
+            pick_on_map(page, "child-work", within=feed)
             child = page.locator(f'{feed} .chat-live-card[data-task-id="child-work"]')
             expect(child).to_be_visible()
 
@@ -2727,6 +2730,8 @@ def test_reply_to_child_narration_and_final_report_live_and_reloaded(direct_serv
                 "content": live_narr_saved["text"], "ts": live_narr_saved["ts"],
                 "row_address": live_narr_addr, **live_lineage,
             })
+            # A helper that joins a running team stands on its map as a newcomer; the reader picks it to read it.
+            pick_on_map(page, "live-child", within=feed)
             live_card = page.locator(f'{feed} .chat-live-card[data-task-id="live-child"]')
             expect(live_card).to_be_visible()
             if live_card.get_attribute("data-expanded") != "1":
@@ -2913,6 +2918,8 @@ def test_quote_of_evolved_system_card_row_lands_on_exact_earlier_words_and_keeps
                 parent_btn.click()
             child = page.locator(f'{feed} .chat-live-card[data-task-id="child-ev"]')
             adj = page.locator(f'{feed} .chat-live-card[data-task-id="child-adj"]')
+            # The helper is read from its map first (the neighbour stays unpicked); the quote landings below open it themselves.
+            pick_on_map(page, "child-ev", within=feed)
             child.locator('> .chat-live-summary-button [data-live-disclosure]').click()
             timeline = child.locator('> [data-live-timeline]')
             expect(timeline.locator(f'.chat-live-line[data-row-address={json.dumps(addr_v2)}]')).to_be_visible()

@@ -227,6 +227,34 @@ def test_a_project_works_main_notice_is_found_in_main_and_its_project_and_homes_
     assert moved["state"] == "moved" and moved["chat_id"] == project["chat_id"]
 
 
+def test_a_next_attempt_moved_alone_leaves_its_earlier_attempts_helper_line_found_in_main(tmp_path):
+    """Turn into project binds one task (project_placement.move_task_to_project), and the room rule walks task, parent,
+    root, never a Continue edge (projects_registry.RoomResolver). So when only the next attempt moved, the earlier one and
+    its helper's exact line stay Main's: found there, and moved to Main from the Project; the next attempt's own rows are
+    its Project's, the Main row it wrote before the move included."""
+    _say(tmp_path, 0, 20)
+
+    def put(stream, **row):
+        ds.append(tmp_path, stream, row)
+        return format_address(row_address(row))
+    put("chat", chat_id=1, ts=_ts(31), direction="out", task_id="w-a", text="Sorting the intake list.")
+    line = put("progress", chat_id=1, ts=_ts(32), task_id="w-ah", parent_task_id="w-a", root_task_id="w-a",
+               content="The third detail differs from the list.")
+    put("chat", chat_id=1, ts=_ts(33), direction="out", task_id="w-a", system_type="task_summary", text="List sorted.",
+        continued_by={"state": "admitted", "successor_task_id": "w-b"})
+    written = put("chat", chat_id=1, ts=_ts(34), direction="out", task_id="w-b", text="Continuing with the corrected list.")
+    project = create_project(tmp_path, "alpha")
+    bind_task_to_project(tmp_path, "w-b", project["id"], origin={"absent": "system"})
+    alpha = project["chat_id"]
+    assert _found(tmp_path, line)["anchor"]["history_id"]
+    seen = {(chat, around): _read(tmp_path, chat_id=chat, around=around)[1]["anchor"]["state"] for chat, around in (
+        (alpha, line), (1, written), (1, "task:w-ah"), (1, "task:w-a"), (1, "task:w-b"), (alpha, "task:w-a"), (alpha, "task:w-b"))}
+    assert seen == {(alpha, line): "moved", (1, written): "moved", (1, "task:w-ah"): "found", (1, "task:w-a"): "found",
+                    (1, "task:w-b"): "moved", (alpha, "task:w-a"): "moved", (alpha, "task:w-b"): "found"}, seen
+    assert [_read(tmp_path, chat_id=alpha, around=line)[1]["anchor"]["chat_id"],
+            _read(tmp_path, around=written)[1]["anchor"]["chat_id"]] == [1, alpha]
+
+
 def test_hash_prefix_ambiguity_never_selects_a_convenient_match(tmp_path, monkeypatch):
     from ouroboros import chat_chain
     first, _ = _save(tmp_path, client_message_id="a")
