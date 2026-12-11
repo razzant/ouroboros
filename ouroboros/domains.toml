@@ -822,6 +822,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/request_wire_attempt.py" = "D02"
 "ouroboros/request_wire_contract.py" = "D02"
 "ouroboros/request_wire_custom_validation.py" = "D02"
+"ouroboros/request_wire_google.py" = "D02"
 "ouroboros/request_wire_receipts.py" = "D02"
 "ouroboros/request_wire_recovery.py" = "D02"
 "ouroboros/request_wire_resolution.py" = "D02"
