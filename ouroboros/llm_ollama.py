@@ -692,6 +692,7 @@ def prospective_request(target, messages, tools, effort, max_tokens, stream, *, 
 
 def _result(response, target, payload):
     from ouroboros._usage_response import preserve_round_finish
+    from ouroboros._usage_settlement import settled_cost_facts
     from ouroboros.llm_attempt import attach_processing_receipt
     from ouroboros.llm_local import split_message_reasoning
     msg = response["choices"][0]["message"]
@@ -712,6 +713,7 @@ def _result(response, target, payload):
             usage["route_caution"], usage["route_caution_key"] = template_caution(
                 OLLAMA, target, withheld["digest"] or withheld["model"], history=withheld["tool_history"])
     attach_processing_receipt(target, usage)
+    usage.update(settled_cost_facts(usage))  # the amount its attempt row's pinned tariff settled, as the ledger has it
     preserve_round_finish(usage, msg, value=response.get("done_reason"), present="done_reason" in response)
     ordinary_accepted(target, "ollama/chat", payload, response)  # a strict route's record ends (``local_role_order``)
     return msg, usage

@@ -127,7 +127,7 @@ One row per key (`settings_defaults.py`). `unset`-default and `Env-only` rows ha
 | OUROBOROS_PER_TASK_COST_USD | 50.0 | Hard cap per task tree, confirmed + estimated (§6) |
 | OUROBOROS_RUB_USD_RATE | "" | Manual RUB→USD rate |
 | OUROBOROS_PRICING_TTL_SEC | 21600 | Pricing cache TTL |
-| OUROBOROS_MANUAL_PRICING | "" | Owner-set tariffs for catalog-less routes (JSON, USD/1M; `pricing.py`) |
+| OUROBOROS_MANUAL_PRICING | "" | Owner-set tariffs for catalog-less routes (JSON, USD/1M, read live; `manual_pricing.py`) |
 | OUROBOROS_TOOL_TIMEOUT_SEC | 600 | Default tool timeout |
 | OUROBOROS_FINALIZATION_GRACE_SEC | 120 | Finalization grace |
 | OUROBOROS_WEBSEARCH_MODEL | "" | `web_search` Model (§6) |

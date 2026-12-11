@@ -527,9 +527,14 @@ text-token estimates, never text tariffs for media usage. A sealed OpenRouter re
 with an `unpriced_add_on` requires a reported total even after reconciliation.
 `provider_reported_cost_only` attempts (non-public namespaces, compatible or
 relocated endpoints) get no tariff reservation or estimate, and Costs splits no
-such total by public ratios — except where the owner set a valid `OUROBOROS_MANUAL_PRICING`
-tariff for the route: that route has a price source, so it is no longer
-provider-reported-only (`transport_custody._manual_tariff_priced`). Older unflagged rows are neither guessed nor repriced.
+such total by public ratios. A call no catalog prices may carry the owner's `OUROBOROS_MANUAL_PRICING`
+tariff, read live and pinned as it is built (`manual_tariff`, `manual_pricing.attempt_fields`): it reserves (an
+unknown write rate or a non-finite amount leaves the bound unknown), settles an unreported bill and splits a recorded total by that pin alone, never for Cloud.ru or DeepSeek (relocated too), public
+OpenRouter, OpenCode Go Chat or the Z.ai Coding Plan, nor where settlement's one verdict (`cost_evidence.tariff_pricing`)
+finds the text counts cannot carry the bill: a provider-run tool asked or reported, media, a special or conflicting processing mode,
+a partial bill, a missing or contradicted total, or reads and writes beyond it.
+Older unflagged rows are neither guessed nor repriced; an OpenRouter one whose binding names a non-public
+endpoint is not split by public ratios either.
 
 On the exact OpenCode Go Chat route, only a valid `usage.cost` supplies a price.
 `usage.opencode.estimated` marks an estimate; list price, plan allowance and

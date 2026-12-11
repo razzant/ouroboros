@@ -654,35 +654,17 @@ def processing_transport_modes(target: Mapping[str, Any]) -> tuple[str, ...] | N
     return None
 
 
-def _manual_tariff_priced(target: Mapping[str, Any]) -> bool:
-    """Whether the owner set an explicit manual tariff (``pricing._manual_pricing``) for this target's route: an
-    owner-set tariff is the route's own price source, so the call settles from it instead of staying unknown.
-    ``usage_model`` is read first: it carries the resolved route form (``provider/model``) the tariff table is
-    matched against; a bare ``resolved_model`` would drop the route prefix."""
-    from ouroboros.pricing import _manual_pricing
-    from ouroboros.opencode_go import is_go_chat_route
-
-    # OpenCode Go Chat is priced only by its reported ``usage.cost``; a manual tariff never overrides it.
-    if is_go_chat_route(target.get("provider"), target.get("base_url")):
-        return False
-    route = str(target.get("usage_model") or target.get("resolved_model") or "")
-    return bool(route and _manual_pricing(route))
-
-
 def provider_reported_cost_only(target: Mapping[str, Any]) -> bool:
-    """A compatible endpoint does not share the public provider's tariff or prompt cache — unless the owner set a
-    manual tariff for this exact route, which prices the call itself (``_manual_tariff_priced``). A relocated
-    OpenRouter route keeps its isolation: it never yields to a manual tariff here."""
+    """A compatible endpoint does not share the public provider's tariff or prompt cache."""
     provider = target.get("provider")
     if provider == "openrouter":
         return not is_public_openrouter_api(target.get("base_url"))
-    if provider == "openai-compatible":
-        return not _manual_tariff_priced(target)
     public_base = {
         "openai": "https://api.openai.com/v1",
         "anthropic": "https://api.anthropic.com/v1", "cloudru": "https://foundation-models.api.cloud.ru/v1",
     }.get(provider)
-    return public_base is not None and str(target.get("base_url") or "").rstrip("/") != public_base
+    return provider == "openai-compatible" or (
+        public_base is not None and str(target.get("base_url") or "").rstrip("/") != public_base)
 
 
 # The OpenRouter ``provider`` fields the host itself sends as filters (``openrouter_chat_routing``:
@@ -706,7 +688,9 @@ def sealed_provider_routing(payload: Mapping[str, Any]) -> Any:
     return extra["provider"] if isinstance(extra, dict) and "provider" in extra else payload.get("provider")
 
 
-_TEXT_CONTENT_TYPES = frozenset({"text", "input_text", "output_text"})
+# Parts billed as text tokens: plain text, a refusal, and Messages' own tool calls and thinking.
+_TEXT_CONTENT_TYPES = frozenset({"text", "input_text", "output_text", "refusal", "tool_use", "thinking",
+                                 "redacted_thinking"})
 _NESTED_TOOL_RESULT_TYPES = frozenset({"tool_result", "function_call_output"})
 _NONTEXT_CONTENT_KEYS = frozenset({"image_url", "image", "input_audio", "audio", "video_url", "video", "file", "source"})
 
@@ -754,7 +738,8 @@ def carries_nontext_output(payload: Mapping[str, Any]) -> bool:
 
 
 def carries_nontext_input(payload: Mapping[str, Any]) -> bool:
-    """Whether this candidate carries non-text media input blocks (image/audio/video/file)."""
+    """Whether this candidate carries non-text media input blocks (image/audio/video/file, an Ollama message's
+    ``images``)."""
     extra = payload.get("extra_body") if isinstance(payload.get("extra_body"), Mapping) else {}
     for carrier in (payload, extra):
         for seq in (carrier.get("messages"), carrier.get("input")):
@@ -763,7 +748,8 @@ def carries_nontext_input(payload: Mapping[str, Any]) -> bool:
             for item in seq:
                 if not isinstance(item, Mapping):
                     continue
-                if _has_nontext_content(item.get("content")) or _has_nontext_content(item.get("output")):
+                if (item.get("images") or _has_nontext_content(item.get("content"))
+                        or _has_nontext_content(item.get("output"))):
                     return True
                 item_type = str(item.get("type") or "").strip().lower()
                 if item_type and item_type not in ("message", "function_call", "function_call_output", "reasoning",
@@ -800,11 +786,15 @@ def carries_add_on_charge(payload: Mapping[str, Any]) -> bool:
 def attempt_pricing_fields(target: dict, payload: dict) -> dict:
     """Price the final carrier as sent. Only a genuine omission on public OpenRouter selects the whole pool; a tier
     pool admits what this payload's own routing admits (a recovery rung's ``only`` included), never a later setting;
-    an add-on charge or non-text modality leaves the price unknown."""
+    an add-on charge or non-text modality leaves the price unknown. The owner's tariff for a route no catalog prices is
+    pinned beside these facts (``manual_pricing.attempt_fields``), never changing them."""
+    from ouroboros.manual_pricing import attempt_fields
+
+    owned = attempt_fields(target, payload)
     if provider_reported_cost_only(target):
-        return {"provider_reported_cost_only": True}
+        return {"provider_reported_cost_only": True, **owned}
     if target.get("provider") != "openrouter":
-        return {}
+        return owned
     if carries_add_on_charge(payload) or carries_nontext_output(payload):
         return {"force_unknown_reservation": True, "unpriced_add_on": True}
     nontext = {"has_nontext_input": True} if carries_nontext_input(payload) else {}

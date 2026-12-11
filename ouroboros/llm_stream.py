@@ -31,6 +31,7 @@ from ouroboros._usage_response import (
     OUTPUT_LIMIT_FINISH_REASONS, ChatUsageReceipt, merge_usage_reports, provider_cost_value, reported_price,
     update_snapshot as _snapshot,
 )
+from ouroboros.manual_pricing import stream_tier
 
 
 class IncompleteProviderStream(RuntimeError):
@@ -353,6 +354,7 @@ class ChatAccumulator(_Accumulator):
         if self.on_generation_id is not None:
             self.on_generation_id(chunk.get("id"))
         self.token_receipt.observe_frame(chunk)
+        self.token_receipt.tiers.observe(chunk)  # Chat alone states its tier per frame; elsewhere the envelope does
         if isinstance(chunk.get("error"), dict):
             # The exception carries this frame's total verbatim. Keep the preceding envelope as a fallback.
             _snapshot(self.body, {key: value for key, value in chunk.items()
@@ -837,12 +839,11 @@ class _StreamAssembly:
         if (total is not None and not (isinstance(body, dict) and provider_cost_value(body.get("total_cost_usd")) is not None)
                 and (usage or provider_cost_value(total) is not None)):
             usage = merge_usage_reports({"total_cost_usd": total}, usage)
-        # The tier the envelope reported joins them too: it names those counters' tariff. An error body's own tier wins.
-        tier = self.accumulator.body.get("service_tier")
-        if usage and isinstance(tier, str) and tier and usage.get("service_tier") is None:
-            usage = {**usage, "service_tier": tier}
-        if usage:
-            error.stream_usage = usage
+        if usage:  # The stream's stated tiers join them too: they name those counters' tariff (``StreamTiers``).
+            # A Chat envelope can still hold a tier that the terminal frame withdrew. Use its receipt instead.
+            other = None if isinstance(self.accumulator, ChatAccumulator) else self.accumulator.body
+            receipt = getattr(self.accumulator, "token_receipt", None)
+            error.stream_usage = stream_tier(dict(usage), other, receipt.tiers.words() if receipt else ())
 
     def feed(self, chunk: bytes) -> bool:
         self.raw.append(chunk)

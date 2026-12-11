@@ -407,8 +407,10 @@ def _sent_start(payload: Dict[str, Any], parts: Any) -> Dict[str, Any]:
         return {}
 
 
-def attach_processing_receipt(target: Dict[str, Any], usage: Dict[str, Any], *, attempt_ids: list[str] | None = None) -> None:
-    """Project the matching terminal attempt; never reconstruct a pre-fallback mode."""
+def attach_processing_receipt(target: Dict[str, Any], usage: Dict[str, Any], *, attempt_ids: list[str] | None = None,
+                              stated: Tuple[str, ...] = ()) -> None:
+    """Project the matching terminal attempt; never reconstruct a pre-fallback mode. ``stated``: the tiers its
+    stream's frames said, read by the receipt alone (``processing_receipt``), never written into ``usage``."""
     from ouroboros._usage_response import processing_receipt
 
     provider = str(target.get("provider") or "")
@@ -430,7 +432,7 @@ def attach_processing_receipt(target: Dict[str, Any], usage: Dict[str, Any], *, 
     requested = (capture.processing_preference if matched
                  else str(target.get("processing_preference") or ""))
     submitted = capture.submitted_processing_mode if matched else ""
-    receipt = processing_receipt(provider, usage, requested=requested, submitted_native=submitted)
+    receipt = processing_receipt(provider, usage, requested=requested, submitted_native=submitted, stated=stated)
     if receipt is not None:
         usage["processing"] = receipt
 

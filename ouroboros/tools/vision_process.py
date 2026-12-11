@@ -80,6 +80,7 @@ _CAPTURE = _object({
 })
 _CAPTURE["properties"].update(  # Older receipts may omit these physical request facts.
     prompt_tokens_exact=_NULL_INT, context_window_tokens_exact=_NULL_INT, api_surface=_STRING,
+    settled_price={"type": ["object", "null"]},
 )
 # The wire digest alone identifies the images of older self-describing candidates.
 _CAPTURE["properties"]["candidate_image_digests"] = {

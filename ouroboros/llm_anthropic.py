@@ -59,6 +59,7 @@ from ouroboros.request_wire_recovery import (
 )
 
 from ouroboros.usage_accounting import UsageAccountingError, last_physical_attempt_capture, UsageScope, usage_scope
+from ouroboros._usage_settlement import settled_cost_facts
 from ouroboros._usage_response import (
     _bounded_response_metadata_label, cache_pricing_usage, cache_write_split, cache_write_total,
     malformed_token_counts, native_prompt_tokens, observed_processing_mode, preserve_round_finish, reported_price,
@@ -627,6 +628,8 @@ class _AnthropicLaneMixin:
             usage["cost"] = amount
         elif invalid:
             usage["cost_invalid"] = True
+        elif settled := settled_cost_facts(usage):
+            usage.update(settled)  # the owner's tariff its attempt pinned (``manual_pricing``), never a fresh price
         elif (not usage.get("provider_reported_cost_only")
                 and not malformed_token_counts(raw_usage) and any(counts := (inclusive, text_token_counts(raw_usage)[1]))):
             # The ledger's reading: a malformed count prices nothing; an unreported output count is no observed zero.

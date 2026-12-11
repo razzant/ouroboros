@@ -762,6 +762,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/peer_ssh_exec.py" = "D20"  # SSH socket, probe, bounded command and process helpers
 "ouroboros/peer_ssh_manager.py" = "D20"  # multi-link SSH channel orchestration, status projection and remote introduction
 "ouroboros/pricing.py" = "D02"
+"ouroboros/manual_pricing.py" = "D02"  # the owner's own tariffs for routes no catalog prices
 "ouroboros/command_memory.py" = "D09"
 "ouroboros/process_census.py" = "D09"
 "ouroboros/process_containment.py" = "D09"

@@ -8,7 +8,6 @@ usage event emission. Missing pricing is data, not a model-admission gate.
 from __future__ import annotations
 
 import json
-import math
 import queue
 import threading
 import time
@@ -490,73 +489,6 @@ def route_processing(value: str, read_settings: Any) -> Dict[str, Any]:
     return {"value": value, "processing": endpoint_processing(_read_endpoint_catalog(value), only)}
 
 
-def _manual_pricing(model: str, settings: Optional[Mapping[str, Any]] = None) -> Optional[tuple]:
-    """The owner's own tariff for a route no provider catalog prices (``OUROBOROS_MANUAL_PRICING``: a JSON object
-    keyed by model identity or full route, each entry ``{"input", "cache_read", "output"}`` and optional
-    ``cache_write``, USD per 1M tokens). Read from an explicit ``settings`` mapping when given, else the ambient
-    runtime settings. A tariff prices only when every required rate (``input``, ``cache_read``, ``output``) is a
-    finite, non-negative, non-boolean number; ``cache_write`` stays unknown when absent and invalidates the entry
-    when present but malformed. Any absent, malformed or partial entry prices nothing: unknown stays unknown,
-    never zero."""
-    raw = str(model or "").strip()
-    if not raw:
-        return None
-    if settings is not None:
-        table: Any = settings.get("OUROBOROS_MANUAL_PRICING")
-    else:
-        try:
-            table = json.loads(runtime_setting("OUROBOROS_MANUAL_PRICING", "") or "{}")
-        except (TypeError, ValueError):
-            return None
-    if isinstance(table, str):
-        try:
-            table = json.loads(table or "{}")
-        except (TypeError, ValueError):
-            return None
-    if not isinstance(table, Mapping):
-        return None
-    # Match the full route, its normalized identity, or the bare model name. Table keys are normalized the same
-    # way, so ``provider::model``, ``provider/model`` and a bare name all price one route; a connection suffix
-    # stays distinct (``normalize_model_identity`` keeps it).
-    identity = normalize_model_identity(raw)
-    wanted = {raw, identity}
-    for sep in ("::", "/"):
-        if sep in identity:
-            wanted.add(identity.split(sep, 1)[-1].strip())
-    # Most specific key wins over a less specific one whatever the table order: a route key (``provider::model``,
-    # ``provider/model``) prices its route even when a bare model name is also listed; equal specificity keeps
-    # table order.
-    entry, best = None, None
-    for position, (key, value) in enumerate(table.items()):
-        if not isinstance(value, Mapping):
-            continue
-        stripped, normalized = str(key).strip(), normalize_model_identity(str(key))
-        if normalized in wanted or stripped in wanted:
-            specificity = (stripped.count("::") + stripped.count("/"), len(normalized))
-            if best is None or specificity > best[0]:
-                entry, best = value, (specificity, position)
-    if not isinstance(entry, Mapping):
-        return None
-
-    def rate(key: str) -> Optional[float]:
-        value = entry.get(key)
-        if value is None or isinstance(value, bool):
-            return None
-        try:
-            number = float(value)
-        except (TypeError, ValueError):
-            return None
-        return number if math.isfinite(number) and number >= 0 else None
-
-    rates = (rate("input"), rate("cache_read"), rate("output"))
-    if any(value is None for value in rates):
-        return None
-    write = rate("cache_write")
-    if "cache_write" in entry and write is None:
-        return None
-    return (rates[0], rates[1], write, rates[2])
-
-
 def estimate_cost_optional(model: str, prompt_tokens: Optional[int], completion_tokens: Optional[int], *,
                            cache_usage: Optional[Dict[str, Any]] = None,
                            allow_live_fetch: bool = True,
@@ -631,24 +563,11 @@ def _billed_rows(model: str, route: str, processing_mode: str, allow_live_fetch:
         from ouroboros.llm_pricing import is_public_openrouter_route
 
         if not is_public_openrouter_route(raw_model):
-            # A relocated OpenRouter route keeps its isolation: the public catalog never prices it, and an
-            # owner-set manual tariff is the only price it can take.
-            manual = _manual_pricing(raw_model)
-            if not manual:
-                return None  # even the model-level reference tariff belongs only to the public API
-            return [manual], lambda _prompt: [manual], False
+            return None  # even the model-level reference tariff belongs only to the public API
     if not processing_mode:
         fresh = {"require_fresh": True} if require_fresh else {}  # the estimate's read keeps its call shape
         pricing = get_pricing(provider=route, allow_live_fetch=allow_live_fetch, **fresh).get(
             normalize_model_identity(raw_model))
-        if not pricing and route not in ("claudexor", "cloudru", "deepseek"):
-            from ouroboros.llm_pricing import is_public_openrouter_route
-
-            # The owner's own tariff is the only manual table, and only where no catalog prices the route:
-            # never for subscription routes, catalog providers (DeepSeek keeps its pinned catalog), or public
-            # OpenRouter routes with a cold cache. A relocated OpenRouter route already priced above stays priced.
-            if route != "openrouter" or not is_public_openrouter_route(raw_model):
-                pricing = pricing or _manual_pricing(raw_model)
         if not pricing:
             return None
         if route == "openrouter" and has_nontext_input:
@@ -661,29 +580,18 @@ def _billed_rows(model: str, route: str, processing_mode: str, allow_live_fetch:
     from ouroboros.llm_pricing import openrouter_endpoint_slug
 
     mode = _POOL_MODES.get(processing_mode)
-    pool_applies = (route == "openrouter" and openrouter_endpoint_slug(raw_model)
-                    and (mode is not None or processing_mode == "ordinary"))
-    if pool_applies:
-        endpoints = get_pricing(provider=route, model=raw_model, allow_live_fetch=allow_live_fetch)
-        if has_nontext_input and _model_catalog_has_conditional_media(raw_model):
-            return None
-        rows = list(endpoints.values())
-        if mode is None:
-            return rows, lambda _prompt: _ordinary_pool(rows), True
-        pinned = bool(endpoints) and (_routing_pinned(raw_model, flex=mode == "economy")
-                                      if routing_pinned is None else routing_pinned)
-        return rows, lambda prompt: processing_pool(endpoints, mode, prompt_tokens=prompt, pinned=pinned), True
-    # The pool path prices only a public OpenRouter slug. Elsewhere an owner-set manual tariff is the
-    # route's own price source: fall through to the catalogue/manual estimate below instead of unknown.
-    if route == "openrouter" or not _manual_pricing(raw_model):
+    if (route != "openrouter" or not openrouter_endpoint_slug(raw_model)
+            or (mode is None and processing_mode != "ordinary")):
         return None  # no public slug: nothing to price it by, and no scan of the whole catalogue
-    fresh = {"require_fresh": True} if require_fresh else {}
-    pricing = get_pricing(provider=route, allow_live_fetch=allow_live_fetch, **fresh).get(
-        normalize_model_identity(raw_model))
-    pricing = pricing or _manual_pricing(raw_model)
-    if not pricing:
+    endpoints = get_pricing(provider=route, model=raw_model, allow_live_fetch=allow_live_fetch)
+    if has_nontext_input and _model_catalog_has_conditional_media(raw_model):
         return None
-    return [pricing], lambda _prompt: [pricing], False
+    rows = list(endpoints.values())
+    if mode is None:
+        return rows, lambda _prompt: _ordinary_pool(rows), True
+    pinned = bool(endpoints) and (_routing_pinned(raw_model, flex=mode == "economy")
+                                  if routing_pinned is None else routing_pinned)
+    return rows, lambda prompt: processing_pool(endpoints, mode, prompt_tokens=prompt, pinned=pinned), True
 
 
 def zero_tariff(model: str, *, provider: Optional[str] = None, processing_mode: str = "",
@@ -1067,9 +975,9 @@ def emit_llm_usage_event(
 
 def price_source(provider: Any, settings: Optional[Mapping[str, Any]] = None, model: str = "", *,
                  search: bool = False, full_route: str = "") -> str:
-    """How a route's price is known: ``local`` (no charge), ``subscription`` (the plan's time, not money),
-    ``catalog`` (its provider's live catalog, ``get_pricing``), ``manual`` (the owner's own tariff in
-    ``OUROBOROS_MANUAL_PRICING``, for a route no catalog prices), ``unknown`` (a call adds nothing to known spend), or
+    """How a route's price is known: ``local`` (no charge), ``subscription`` (the plan's time, not money), ``catalog``
+    (its provider's live catalog, ``get_pricing``), ``manual`` (the owner's own tariff for a route no catalog prices,
+    ``manual_pricing``; ``full_route`` names its connection), ``unknown`` (a call adds nothing to known spend), or
     only under a condition its published entry for ``model`` (or its ``search``) sets (DeepSeek,
     ``pricing_catalog.price_condition``): ``off_peak_usd`` (a call wholly off-peak, on a key billed in USD) or
     ``usd`` (a search on a key billed in USD)."""
@@ -1092,13 +1000,9 @@ def price_source(provider: Any, settings: Optional[Mapping[str, Any]] = None, mo
         keyed = (provider_has_credentials_in_settings("cloudru", dict(settings)) if settings is not None
                  else model_has_credentials("cloudru::"))
         return "catalog" if rate > 0 and keyed else "unknown"
-    if kind in CATALOG_PROVIDERS:
-        return "catalog"
-    if search:
-        return "unknown"
-    if _manual_pricing(model, settings) or (full_route and _manual_pricing(full_route, settings)):
-        return "manual"
-    return "unknown"
+    from ouroboros.manual_pricing import route_price_source  # OpenRouter's catalog, else the owner's tariff
+
+    return route_price_source(kind, full_route or model, settings, search=search, read_setting=runtime_setting)
 
 
 # The Models roles in their order, with the label Settings gives each.
@@ -1119,28 +1023,47 @@ def _role_routes(settings: Mapping[str, Any], role: str) -> List[Tuple[str, bool
     return [following_route(role, read=read)]
 
 
-def _subagent_rows(value: Any) -> List[Mapping[str, Any]]:
-    """The catalog's rows: each enabled one can run even with the catalog switched off, since a review names any
-    enabled row (reviewer_slot_config.catalog_review_row)."""
+def _coverage_catalog(value: Any) -> Tuple[List[Mapping[str, Any]], bool]:
+    """Rows and whether they can inherit a helper's tier. Turning off delegation still permits named reviews."""
     if isinstance(value, str):
         try:
             value = json.loads(value or "null")
         except ValueError:
-            return []
+            return [], False
+    enabled = not isinstance(value, Mapping) or value.get("enabled") is not False
     items = value.get("items") if isinstance(value, Mapping) else value
-    return [row for row in items if isinstance(row, Mapping)] if isinstance(items, list) else []
+    rows = [row for row in items if isinstance(row, Mapping)] if isinstance(items, list) else []
+    return rows, enabled
 
 
-def spend_coverage(settings: Mapping[str, Any], subagents: Any = None) -> Tuple[List[str], List[Dict[str, str]]]:
+def spend_coverage(settings: Mapping[str, Any], subagents: Any = None, *,
+                   live: bool = False) -> Tuple[List[str], List[Dict[str, str]]]:
     """What spends money the limits cannot count, as Dashboard › Costs names it under them: ``(not counted,
     partly counted)``. Not counted: a role whose route has no known price, a catalog kind's route resolved to another
     endpoint included (``all model roles`` when none of the
     configured ones has; the Safety Supervisor only while a Safety mode asks it), a leg of built-in web search (a
     later one runs when the earlier fails, as a fallback model does), enabled API helpers (``Agents``;
-    ``subagents`` is the resolved list, else the document's). Partly counted, ``{name, condition}``: a group whose
+    ``subagents`` is the resolved catalog, else the document's). Partly counted, ``{name, condition}``: a group whose
     every route is priced, some only under a ``price_source`` condition (``off_peak_usd`` outranks ``usd``).
-    ``off_peak_usd`` prices text input alone, so Vision, whose every call carries an image, is not counted there."""
+    ``off_peak_usd`` and the owner's flat tariff (``manual``) price text alone, so Vision, whose every call carries an
+    image, is not counted there; neither is a group whose calls on a route are sent in a special mode, the tier their
+    dispatch resolves (``special_mode``). The Main chat's own model joins Main's routes only while the owner's tariff
+    prices it, so an empty table leaves the display as it was.
+    ``live``: ``settings`` is this installation's own read, so the retired environment tier its dispatch still reads
+    beneath every role resolves here too."""
+    from ouroboros.composer_cognition import main_chat_choice
+    from ouroboros.deployment_policy import checker
+    from ouroboros.manual_pricing import has_configured_tariffs
     from ouroboros.settings_scales import normalize_safety_mode
+
+    chat = main_chat_choice(settings)  # its tolerant readers keep an unreadable chat following Main
+    chat_tier, chosen = str(chat.get("processing_choice") or ""), chat.get("model_choice") or {}
+    # A tier confirmed for one destination answers there alone (``route_choice.task_processing``).
+    work_chat_tier = "" if "processing_route" in chat else chat_tier
+    chat_route = (chosen["model"], bool(chosen.get("use_local"))) if chosen.get("kind") == "model" else None
+    checks = any(normalize_safety_mode(settings.get(key)) != "off"
+                 for key in ("OUROBOROS_SAFETY_MODE", "OUROBOROS_CONSCIOUSNESS_SAFETY_MODE"))
+    managed = checker() if checks else None
 
     def private_base(model: str) -> bool:
         """A route whose resolved endpoint is not its provider's public one is priced only by what that endpoint
@@ -1153,7 +1076,64 @@ def spend_coverage(settings: Mapping[str, Any], subagents: Any = None) -> Tuple[
         except Exception:
             return False
 
-    def source(model: str, local: Optional[bool], *, role: str = "") -> str:
+    catalog_rows, helpers_enabled = _coverage_catalog(
+        subagents if subagents is not None else settings.get("OUROBOROS_SUBAGENTS"))
+    reserves = _role_routes(settings, "fallback")
+
+    def special_mode(model: str, local: Optional[bool], role: str, *, override: Optional[str] = None) -> bool:
+        """Check the tiers an actual dispatch can send on this route. Main, chat and Consciousness can carry
+        their work's tier to a fallback or helper; Vision and Light cannot. A named reviewer has no parent.
+        A chat chip takes precedence unless scoped to one destination (``model_slots.task_processing_preference``)."""
+        from ouroboros.llm_routing import resolve_target
+        from ouroboros.manual_pricing import ORDINARY_MODES
+        from ouroboros.model_slots import (MODEL_PROCESSING_PREFERENCES_KEY, model_role_option,
+                                           resolve_processing_preference)
+        from ouroboros.transport_custody import apply_processing_preference, submitted_processing_mode
+
+        def tier(name: str, *, bound: bool = False) -> str:
+            return resolve_processing_preference(
+                name, override=override, settings=dict(settings), strict_retired=False, allow_env_fallback=live,
+                **({"model": model, "use_local": local} if bound else {}))
+
+        def entry(index: str, **route: Any) -> str:  # a chain entry's own tier, never a default beneath it
+            return str(model_role_option(MODEL_PROCESSING_PREFERENCES_KEY, index, settings=dict(settings), **route)
+                       or "")
+
+        if role == "safety" and managed is not None:
+            return False  # the deployment pins ordinary processing on each of its checker routes
+        try:
+            base, here = resolve_target(model, dict(settings)), (model, bool(local))
+            works = (("main", ""), ("lead" if chat_route else "main", work_chat_tier), ("consciousness", ""))
+            if role.startswith("fallback:"):
+                own = entry(role, model=model, use_local=local)
+                tiers = [carried or own or tier(name) for name, carried in works]
+                # An unmanaged checker walks each distinct API route once, without inheriting the work's tier.
+                if checks and managed is None:
+                    earlier = reserves[:int(role.removeprefix("fallback:"))]
+                    if here not in _role_routes(settings, "safety") and here not in earlier:
+                        tiers.append(tier(role, bound=True))
+            elif role:
+                tiers = [tier(role, bound=True)] if here in _role_routes(settings, role) else []
+                if role == "main" and here == (chat_route or _role_routes(settings, "main")[0]):
+                    tiers.append(chat_tier or tier(works[1][0]))  # the Main chat's work where it runs
+            else:
+                # A named reviewer has no parent tier. The same row used as a helper may inherit its work's tier.
+                tiers = [tier("")]
+                if override is None and helpers_enabled:
+                    chain = [entry(f"fallback:{i}") for i in range(len(reserves))]
+                    tiers.extend(carried or own or tier(name) for own in ("", *chain) for name, carried in works)
+        except Exception:
+            return False
+        for value in tiers:
+            if not value:
+                continue
+            target, payload = {**base, "processing_preference": value}, {}
+            apply_processing_preference(target, payload)
+            if submitted_processing_mode(target, payload) not in ORDINARY_MODES:
+                return True
+        return False
+
+    def source(model: str, local: Optional[bool], *, role: str = "", override: Optional[str] = None) -> str:
         if not model:
             return "catalog"
         route = parse_model_route(model, use_local=local)
@@ -1161,17 +1141,30 @@ def spend_coverage(settings: Mapping[str, Any], subagents: Any = None) -> Tuple[
         if said == "catalog" and (private_base(model) or (
                 role == "vision" and route.kind == "openrouter" and openrouter_has_conditional_media(route.model))):
             return "unknown"
-        return said
+        return "unknown" if said == "manual" and special_mode(model, local, role, override=override) else said
 
     def condition(sources: List[str]) -> str:
         return ("unknown" if "unknown" in sources else "off_peak_usd" if "off_peak_usd" in sources
                 else "usd" if "usd" in sources else "")
 
-    checks = any(normalize_safety_mode(settings.get(key)) != "off"
-                 for key in ("OUROBOROS_SAFETY_MODE", "OUROBOROS_CONSCIOUSNESS_SAFETY_MODE"))
-    routed = [(role, label, _role_routes(settings, role)) for role, label in _SPEND_ROLES if role != "safety" or checks]
-    routed = [(label, condition([("unknown" if said == "off_peak_usd" and role == "vision" else said)
-                                 for said in (source(model, local, role=role) for model, local in routes)]))
+    def manually_priced(model: str, local: bool) -> bool:
+        route = parse_model_route(model, use_local=local)
+        return price_source(route.kind, settings, route.model, full_route=model) == "manual"
+
+    def role_routes(role: str) -> List[Tuple[str, bool]]:
+        routes = _role_routes(settings, role)
+        # An empty table retains the original notice. Once configured, a missing price is a gap,
+        # never a reason to drop the deployment's reserve routes from its Safety group.
+        if role == "safety" and managed is not None and has_configured_tariffs(settings):
+            return [(model, local) for model, local, _account in managed.routes()]
+        if role == "main" and chat_route and chat_route not in routes and manually_priced(*chat_route):
+            return [*routes, chat_route]
+        return routes
+
+    routed = [(role, label, role_routes(role)) for role, label in _SPEND_ROLES if role != "safety" or checks]
+    routed = [(label, condition([("unknown" if said in ("off_peak_usd", "manual") and role == "vision" else said)
+                                 for said in (source(model, local, role=f"fallback:{index}" if role == "fallback" else role)
+                                              for index, (model, local) in enumerate(routes))]))
               for role, label, routes in routed if any(model for model, _ in routes)]
     groups: List[Tuple[str, str]] = []
     for kind in ("unknown", "off_peak_usd"):
@@ -1187,17 +1180,17 @@ def spend_coverage(settings: Mapping[str, Any], subagents: Any = None) -> Tuple[
     search_prices = []
     for leg in legs:
         if (name := leg.get("source")) not in (None, "", "ddgs"):
-            price = price_source(name, settings, search=True)
             route = connection_id(name, leg.get("connection", "")) + "::" + (leg.get("model") or "search")
+            price = price_source(name, settings, search=True, full_route=route)
             search_prices.append("unknown" if price == "catalog" and private_base(route) else price)
     said = condition(search_prices)
     if said:
         groups.append(("Web search", said))
-    routes = [row.get("route") for row in _subagent_rows(subagents if subagents is not None
-                                                        else settings.get("OUROBOROS_SUBAGENTS"))
-              if row.get("enabled", True) is not False and isinstance(row.get("route"), Mapping)]
-    said = condition([source(str(route.get("target_id") or ""), None) for route in routes  # a row's label is its lane
-                      if route.get("kind") == "api_model"])
+    rows = [row for row in catalog_rows
+            if row.get("enabled", True) is not False and isinstance(row.get("route"), Mapping)]
+    said = condition([source(str(route.get("target_id") or ""), None,  # a row's label is its lane
+                             override=str(row.get("processing_preference") or "") or None)  # the row's own tier
+                      for row in rows for route in (row["route"],) if route.get("kind") == "api_model"])
     if said:
         groups.append(("Agents", said))
     return ([name for name, kind in groups if kind == "unknown"],
