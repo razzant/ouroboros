@@ -560,3 +560,63 @@ def test_a_final_retained_by_attempt_0_names_0_when_attempt_1_publishes_it_witho
     stored = load_task_result(tmp_path, TID)
     assert row["reply_attempt"] == 0
     assert (stored.get("wake_summary"), stored.get("wake_summary_own")) == (SUMMARY if staged else None, None)
+
+
+@pytest.mark.parametrize("rail", ["ordinary", "forced"])
+@pytest.mark.parametrize(("chosen", "repaired", "earlier", "writer"), [
+    pytest.param("held", True, 1, None, id="its held response repeating the words written before the repair"),
+    pytest.param("saved", True, 1, None, id="the saved answer the host repaired"),
+    pytest.param("saved", False, 1, 1, id="the saved answer as written"),
+    pytest.param("saved", False, 0, 0, id="a first attempt's saved answer as written"),
+])
+def test_a_resumed_choice_by_digest_names_the_writer_of_the_answer_it_chose(tmp_path, monkeypatch, rail, chosen,
+                                                                            repaired, earlier, writer):
+    """Attempt ``earlier`` saves its answer, whose diagram the host may repair, and its work continues in the next
+    attempt, which answers again, is held, and chooses by digest at an ordinary or a forced finish. The saved answer
+    names ``earlier`` only with the words ``earlier`` wrote. The held response names no writer: nothing recorded which
+    send wrote it, even when it repeats the words ``earlier`` wrote before the repair."""
+    import hashlib
+
+    from ouroboros import owner_wait
+    from ouroboros.delivery_facts import show_repaired
+    from ouroboros.loop_delivery import _resolve_delivery_control
+    from tests.test_delivery_forced_finalization import _forced_test_context, _select_completion
+    from tests.test_forced_completion_request import native
+
+    door = contact_door(tmp_path, monkeypatch, queue.Queue())
+    written = 'Route\n\n```mermaid\nflowchart LR\n  A -->|Trip (south)| B\n```'
+
+    def attempt(ordinal):
+        loop_module, registry, ctx, trace = _forced_test_context(tmp_path)
+        task = {"id": "parent1", "type": "task", "chat_id": 1, "_attempt": ordinal}
+        task["_execution_owner"] = registry._ctx.task_metadata["_execution_owner"] = execution_owner_record(
+            tmp_path, task, "pooled")
+        return loop_module, registry, ctx, trace, task
+
+    loop_module, first, ctx, trace, _task_row = attempt(earlier)
+    loop_module._replace_delivery_candidate(first, ctx, trace, written, control="candidate")
+    if repaired:
+        show_repaired(first, trace, written.replace("|Trip (south)|", '|"Trip (south)"|'))
+    loop_module._arm_delivery_control(first, ctx, trace)
+    state = owner_wait.continuation_state(first._ctx, ctx.messages, trace, ctx.accumulated_usage, ctx.round_idx, [],
+                                          set())
+    loop_module, second, ctx, trace, task = attempt(earlier + 1)
+    owner_wait.restore_continuation_state(second, json.loads(json.dumps(state)), ctx.messages, trace,
+                                          ctx.accumulated_usage, set())
+    saved = second._ctx._delivery_candidate
+    response = written if chosen == "held" else "The route goes south."
+    assert _resolve_delivery_control(response, second, ctx, trace) == ("retry", saved.full_text)
+    key = hashlib.sha256(response.encode()).hexdigest() if chosen == "held" else saved.content_sha256
+    if rail == "forced":
+        ctx.tool_schemas = [second.get_schema_by_name("finish_task")]
+        reply = native({"action": "finish", "answer_sha256": key})
+        monkeypatch.setattr(loop_module, "call_llm_with_retry", lambda *_a, **_kw: (reply, 0.0))
+        text, usage, trace = loop_module._handle_round_limit(ctx)
+    else:
+        _select_completion(second, ctx, trace, answer_sha256=key)
+        text, usage = second._ctx._delivery_candidate.full_text, {"terminal_origin": "model_final"}
+    row = _publish(tmp_path, door, monkeypatch, task, text, usage, trace, second._ctx)
+    print(f"resumed choice: rail={rail} chosen={chosen} repaired={repaired} earlier={earlier} "
+          f"saved={saved.content_sha256[:12]} chosen_sha={key[:12]} -> reply_attempt={row.get('reply_attempt')}")
+    assert text == (written if chosen == "held" else saved.full_text) and (saved.full_text == written) is not repaired
+    assert row.get("reply_attempt") == writer

@@ -155,10 +155,11 @@ def forced_selection(tool_ctx: Any, request: dict | None, candidate: Any, *, ret
     ``consume_completion_request``'s does, and its writers are named as ``select_answer`` and ``accepted_completion``
     name a staged one's. The forced call is this attempt's own act (``_staged_by``, though nothing was staged), so a
     literal and a summary it carries are its words unless the ceiling fixed them (``written_by``), even when the
-    kept answer has the same bytes; an offered draft it chose names its offer's writer; a selection by digest keeps
-    the record its candidate left (``loop_delivery._replace_delivery_candidate``), never one chosen by those bytes.
-    Without a request only the kept answer the host returned (``retained``) keeps that record: the reply's own words
-    are fresh forced prose, which names no writer, even with the bytes an earlier attempt wrote."""
+    kept answer has the same bytes; an offered draft it chose names its offer's writer. Only the kept answer the host
+    returned (``retained``: chosen by its digest, or kept where no request selected) keeps the record its candidate
+    left (``loop_delivery._replace_delivery_candidate``). The latest whole held response chosen by its digest names
+    no writer, as in ``select_answer``, and neither does fresh forced prose without a request, even with the bytes an
+    earlier attempt wrote: equal bytes do not record which send wrote them."""
     from ouroboros.loop_completion_schema import written_by
 
     if not isinstance(request, dict):
@@ -175,6 +176,8 @@ def forced_selection(tool_ctx: Any, request: dict | None, candidate: Any, *, ret
         note_author(tool_ctx, candidate.content_sha256, offered.get("attempt"))
     elif "answer" in request:
         note_author(tool_ctx, candidate.content_sha256, written_by(tool_ctx, request, "answer"))
+    elif not retained:  # the latest whole held response, chosen by its digest: nothing recorded which send wrote it
+        note_author(tool_ctx, candidate.content_sha256, None)
 
 
 def retained_author(tool_ctx: Any, answer_sha256: str, *, fresh: bool) -> None:
