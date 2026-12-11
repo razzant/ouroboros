@@ -278,9 +278,7 @@ def _chat_record(
             if room_echo:
                 record["kind"] = "room_echo"
         if direction == "in" and client_message_id and require_write:  # a named acceptance: which process took it
-            from ouroboros.process_custody import current_custody_session_id
-
-            record["ingress_process"] = current_custody_session_id()  # message_ingress.accepted_here
+            record["ingress_process"] = _process()  # message_ingress.accepted_here
         # Media rows (e.g. delivered documents) carry a variable ``type`` plus
         # lightweight metadata so /api/chat/history can rebuild the bubble on
         # reload WITHOUT persisting base64. ``type`` is set from a variable (not a
@@ -882,7 +880,6 @@ def handle_web_message(
         return
     import uuid
 
-    from ouroboros.process_custody import current_custody_session_id
     from ouroboros.owner_relay import owner_row_source
 
     ts = utc_now_iso()
@@ -949,7 +946,7 @@ def handle_web_message(
             ts, attachments = str(row.get("ts") or ts), row.get("attachments")
             log_text, placeholder = str(row.get("text") or log_text), row.get("text_placeholder") is True
             handed, reply = dialogue_store.claim_dispatch_with_reply(bus.DATA_DIR, thread_id, message_id,
-                                                                    process=current_custody_session_id())
+                                                                    process=_process())
             if handed:
                 claim_refs(metadata.get("chat_attachments"), bus.DATA_DIR)  # the copies it stages are kept
         if handed:
