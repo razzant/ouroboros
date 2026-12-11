@@ -896,7 +896,7 @@ def test_an_io_error_on_the_first_look_at_a_receipted_copy_keeps_the_answer_and_
 
     def snapshot(receipt):  # its patch and named files (the summary names its own paths)
         evidence = Path(receipt["evidence_dir"])
-        return {str(f.relative_to(evidence)): f.read_bytes() for f in sorted(evidence.rglob("*"))
+        return {f.relative_to(evidence).as_posix(): f.read_bytes() for f in sorted(evidence.rglob("*"))
                 if f.is_file() and f.name != "summary.json"}
 
     if release == "prune":
@@ -912,14 +912,14 @@ def test_an_io_error_on_the_first_look_at_a_receipted_copy_keeps_the_answer_and_
     assert seen == [errno.EIO] and not area.exists()
     stored = rc._receipt(root, TASK, operation)
     assert stored["status"] == "retained" and stored.get("evidence_dir") and "cleanup_error" not in stored
+    saved = snapshot(stored)
+    assert saved[f"files/{rc.EVIDENCE_DIRNAME}/out.log"] == LOG  # the named evidence
+    assert b"\n+" + EDIT.strip() + b"\n" in saved["delta.patch"]  # the patch adds the reviewer's line
     if release == "terminal":
         (tmp_path / "control").mkdir()
         control_root, control_area, _ = _receipted_seat_with_cache_file(tmp_path / "control", operation, gitlink=False)
         _custody(monkeypatch, settled=[control_area])
         control = rc.terminal_seat_evidence(control_root, TASK, operation, {"summary": {"state": "succeeded"}})
-        saved = snapshot(stored)
         assert answer == stored and not control_area.exists() and saved == snapshot(control)
-        assert saved[f"files/{rc.EVIDENCE_DIRNAME}/out.log"] == LOG  # the named evidence
-        assert any(name.endswith(".patch") and EDIT.strip() in saved[name] for name in saved)  # the patch
     else:
-        assert (answer["released"], answer["errors"]) == (1, []) and snapshot(stored) == evidence_before
+        assert (answer["released"], answer["errors"]) == (1, []) and saved == evidence_before
