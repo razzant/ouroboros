@@ -250,12 +250,14 @@ def _resolve_edit_target(
         )
     target = pathlib.Path(binding.target_path)
     try:
-        rel = target.relative_to(binding.base_path).as_posix()
+        rel = safe_relpath(target.relative_to(binding.base_path).as_posix())
     except ValueError:
-        return None, "", None, f"⚠️ {error_tag}: selected target escapes its repository root."
+        if binding.root != "user_files" or not target.is_absolute():
+            return None, "", None, f"⚠️ {error_tag}: selected target escapes its repository root."
+        rel = str(target)
     if reason := _edit_mutation_block(ctx, binding, path):
         return None, "", None, f"⚠️ {error_tag}: {reason}"
-    return target, safe_relpath(rel), binding, ""
+    return target, rel, binding, ""
 
 
 def _runtime_mode() -> str:

@@ -1068,6 +1068,9 @@ html[data-layout="stack"] { --card-pad: var(--space-4) 18px; }
      beside the page, where the chosen row is the soft crimson). A page never measures or re-lays it.
    - .ui-chip .status-badge .mcp-server-status — a status chip, .ui-chip[data-tone]: the tone's full triple, for the
      chip is the status; it lies flat, since a shadow says pressable. The two older names keep their own geometry.
+     One flat body carries targets, style.css's update notice (.update-notice): its tone fill is the shared surface
+     of its two ghost .btns, a hover over either deepening the body. That is the one exception to a chip lying flat
+     while a capsule stands, not a fourth button family: the targets stay ordinary .btns, the body stays the chip's fill.
    - .ui-status .settings-inline-status .wizard-runtime-status — a status sentence, .ui-status[data-tone]: a dot and
      words in the tone's ink, never a fill.
    - .ui-popup .ui-popup-body .ui-menu-note .danger .files-context-item-danger — the floating sheet of a menu, a listbox or a

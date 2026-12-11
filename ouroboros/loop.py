@@ -742,6 +742,7 @@ def _reset_turn_state(ctx: Any) -> None:
     ctx._pending_task_wait = None  # nor owes an earlier turn's native task wait (``native_task_wait``)
     ctx._child_resumes_before_sleep = {}  # belongs to the live turn, never to a restored grant
     ctx._pre_delivery_noticed = ctx._red_check_noticed = False  # each notice part is told once per turn (a continuation restores its own)
+    ctx._pre_delivery_ask_shown = ""
 
 
 def _resume_continuation(tools: Any, carriers: tuple, messages: list, trace: dict, usage: dict, seen: set,

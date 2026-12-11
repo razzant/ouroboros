@@ -437,7 +437,12 @@ def format_search_result(
                       if result.files_selected is not None else "")
     engine = ("ripgrep" if not (regex and result.python_regex_files) else
               f"ripgrep; {result.python_regex_files} container/packed source(s) searched with Python regex")
-    rendered = [f"{root_name}:{m.path.relative_to(root_path).as_posix()}:{m.line}: {m.text}" for m in matches]
+    def _shown(p: pathlib.Path) -> str:
+        try:
+            return p.relative_to(root_path).as_posix()
+        except ValueError:
+            return str(p)
+    rendered = [f"{root_name}:{_shown(m.path)}:{m.line}: {m.text}" for m in matches]
     if not rendered:
         # Surface the file-scan cap, the deadline, AND the filter receipt here: a
         # capped/timed-out/filtered huge-root search with zero matches must never

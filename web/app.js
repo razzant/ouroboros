@@ -260,6 +260,7 @@ async function openDashboardTab(tabName, options = {}) {
 }
 // A line elsewhere that points at a Dashboard tab (a quiet place's sheet at Consciousness) asks for it by this event.
 window.addEventListener('ouro:open-dashboard', (event) => { void openDashboardTab(String(event.detail?.tab || 'activity')); });
+window.addEventListener('ouro:update-mark', () => paintNavToggles());
 
 // Main's unread standalone messages, the count a Project's revision gives; unknown counts none.
 function mainUnreadCount() {
@@ -1216,13 +1217,18 @@ function paintMainRow() {
 }
 
 // The ☰ tells what waits behind it (owner 19.10, 3A): an amber dot while Main or a Project waits for the owner, else a
-// crimson dot while one has new messages, else nothing; its name says the same. Both placements (a page header's, a
-// room's composer row) are painted; a composer that mounted later is painted by the navigation sync that shows it.
+// crimson dot while one has new messages, else an update's dot (owner 8.12: green, red after a failed one), else
+// nothing; its name says the same. Both placements (a page
+// header's, a room's composer row) are painted; a composer that mounted later is painted by the navigation sync.
 function paintNavToggles() {
     const owner = pictureOwner(projectRooms, projectActivityIndex).any;
     const unread = (!mainOnScreen() && mainUnreadCount() > 0) || projectsNav.unreadRows().length > 0;
-    const view = markView({ owner, unread });
-    const name = owner ? 'Open navigation · something waits for you' : unread ? 'Open navigation · new messages' : 'Open navigation';
+    // update_status.js sets html[data-update-mark]; it takes the dot only where nothing else does.
+    const update = owner || unread ? '' : document.documentElement?.dataset?.updateMark || '';
+    const view = markView({ owner, unread, outcome: update === 'error' ? 'error' : update ? 'done' : '' });
+    const name = owner ? 'Open navigation · something waits for you' : unread ? 'Open navigation · new messages'
+        : update === 'error' ? 'Open navigation · the last update failed'
+            : update ? 'Open navigation · an update is waiting' : 'Open navigation';
     for (const toggle of document.querySelectorAll('[data-mobile-nav-toggle]')) {
         paintStatusMark(toggle.querySelector('.status-mark'), view);
         // Written only when it changes, so the interface language's overlay is not asked to translate it again.

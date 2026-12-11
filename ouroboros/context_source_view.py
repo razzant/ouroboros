@@ -77,11 +77,14 @@ def _obsolete_host_rows(messages: Sequence[Mapping[str, Any]]) -> set[int]:
 
 
 
-def superseded_host_fact(messages: Sequence[Mapping[str, Any]]) -> str:
+def superseded_host_fact(messages: Sequence[Mapping[str, Any]], *,
+                         carried: Optional[Dict[str, str]] = None,
+                         delta_state: Optional[Dict[str, Any]] = None) -> str:
     """The count, for the facts row being written now, of superseded host rows in view: the latest facts
     row is one of them once this one follows it. They leave at a rebuild that starts before them (a departure, or a
     fold whose note precedes them); rows that stand through a fold (``compact_context.standing_rows``) are not
     counted."""
+    from ouroboros.context_budget import with_gloss
     from ouroboros.loop_messages import CONTEXT_FACTS_NAME
     from ouroboros.tools.compact_context import standing_rows
     from ouroboros.utils import estimate_tokens
@@ -91,8 +94,8 @@ def superseded_host_fact(messages: Sequence[Mapping[str, Any]]) -> str:
     positions = _obsolete_host_rows(messages) | ({latest} if latest is not None else set())
     positions -= set(standing_rows(messages)) if positions else set()
     tokens = sum(estimate_tokens(str(messages[i].get("content") or "")) for i in positions)
-    return (f"superseded host rows {len(positions)} ~{tokens:,} (leave at a rebuild that starts before them)"
-            if positions else "")
+    return (with_gloss(carried, delta_state, "superseded", f"superseded host rows {len(positions)} ~{tokens:,}",
+                       " (leave at a rebuild that starts before them)") if positions else "")
 
 
 def retire_superseded_at_departure(slot: Any, messages: list, tools: Any, *, drive_root: Any,
