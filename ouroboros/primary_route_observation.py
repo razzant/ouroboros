@@ -314,9 +314,6 @@ def route_facts_text(tool_ctx, *, model: str, use_local: bool, role: str, failed
                     else "; clean sibling account reported" if other_clean is True else "")
     reopen_note = f" (vendor Retry-After until {reopen}{sibling_note})" if reopen else (
         f" ({sibling_note.lstrip('; ')})" if sibling_note else "")
-    total_cost = usage.get("cost")
-    spend_note = (f" Task cumulative spend so far: ${float(total_cost):.4f}."
-                  if isinstance(total_cost, (int, float)) and not isinstance(total_cost, bool) and total_cost > 0 else "")
     from ouroboros.lead_fact import chooser_words, primary_basis
 
     chooser = chooser_words(primary_basis(tool_ctx), (getattr(tool_ctx, "task_metadata", None) or {}).get("lead"))
@@ -325,7 +322,7 @@ def route_facts_text(tool_ctx, *, model: str, use_local: bool, role: str, failed
             f"{label(acting, role)} "
             f"{'answered this round' if answered else 'is now acting without a usable answer this round'} after "
             f"{failure.get('model') or failed_model} failed with {code}{f' ({detail})' if detail else ''} at {failure.get('ts') or 'an unrecorded time'}"
-            f"{f' (its engine dated a reset at {reset})' if reset else ''}{reopen_note}.{meaning}{error} {answer}{spend_note} {before} {_SPARE_CLOSING}")
+            f"{f' (its engine dated a reset at {reset})' if reset else ''}{reopen_note}.{meaning}{error} {answer} {before} {_SPARE_CLOSING}")
 
 
 #: How the host recognised a size refusal, in the continuing request's facts (``failed_attempt_facts``).

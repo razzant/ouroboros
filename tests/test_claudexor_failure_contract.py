@@ -372,4 +372,4 @@ def test_routing_evidence_observations_fallback_and_route_facts_enrichment():
     )
     assert "vendor Retry-After until " in facts
     assert "no clean sibling account reported" in facts
-    assert "Task cumulative spend so far: $0.4200." in facts
+    assert "$0.4200" not in facts  # [ROUTE FACTS] never borrows task-wide total cost

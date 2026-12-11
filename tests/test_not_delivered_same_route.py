@@ -275,7 +275,7 @@ def test_owner_words_during_a_granted_repeat_ride_the_next_send(tmp_path, monkey
     result, _usage, _trace = run_llm_loop(
         **_loop_kwargs(tmp_path, ToolRegistry(repo_dir=tmp_path, drive_root=tmp_path), [], llm=llm))
     assert result == "done" and llm.calls == 2 and chain_calls["n"] == 0  # same route, no configured route
-    assert waits == [4.0] and slept == []  # the repeat's wait, woken at once only when words are waiting
+    assert _jittered_ok(waits, (4.0,)) and slept == []  # the repeat's wait, woken at once only when words are waiting
     assert "Any reply yet?" not in sent[0]
     assert ("Any reply yet?" in sent[1]) is words
     rows = [json.loads(line) for line in (tmp_path / "events.jsonl").read_text(encoding="utf-8").splitlines()]
