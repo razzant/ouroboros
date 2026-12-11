@@ -164,8 +164,15 @@ def test_readme_documents_packaged_cli_installer_and_locked_source_env():
     assert "./Ouroboros/bin/install-ouroboros-cli" in readme
     assert r"Ouroboros\bin\install-ouroboros-cli.cmd" in readme
     assert "uv sync --locked --extra browser --group dev" in readme
-    assert "https://astral.sh/uv/0.12.1/install.sh" in readme
-    assert "https://astral.sh/uv/0.12.1/install.ps1" in readme
+    pyproject = (REPO / "pyproject.toml").read_text(encoding="utf-8")
+    uv_pin = re.search(r'^required-version = "==([^"]+)"$', pyproject, re.MULTILINE)
+    assert uv_pin is not None, "pyproject.toml must pin uv to an exact version"
+    installer_url = f"https://astral.sh/uv/{uv_pin.group(1)}"
+    for path in ("README.md", "docs/install/index.html", "site/install/index.html"):
+        guide = (REPO / path).read_text(encoding="utf-8")
+        assert "git clone --branch ouroboros https://github.com/razzant/ouroboros.git" in guide
+        assert f"{installer_url}/install.sh" in guide
+        assert f"{installer_url}/install.ps1" in guide
     assert "ouroboros run --start \"2+2?\"" in readme
 
 

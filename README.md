@@ -283,27 +283,27 @@ Clone the repository only when you plan to contribute, modify Ouroboros, run rep
 #### Requirements
 
 - Python 3.10+
-- uv 0.12.1 (the exact resolver version pinned by this checkout)
+- uv 0.13.13 (the exact resolver version pinned by this checkout)
 - macOS, Linux, or Windows
 - Git
 - [GitHub CLI (`gh`)](https://cli.github.com/), optional unless you use GitHub integration
 
 #### Setup
 
-Install the pinned resolver version:
+The setup below uses the `ouroboros` (Development) branch. Install its pinned resolver version:
 
 ```bash
-curl -LsSf https://astral.sh/uv/0.12.1/install.sh | sh
+curl -LsSf https://astral.sh/uv/0.13.13/install.sh | sh
 ```
 
 Windows PowerShell:
 
 ```powershell
-powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/0.12.1/install.ps1 | iex"
+powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/0.13.13/install.ps1 | iex"
 ```
 
 ```bash
-git clone https://github.com/razzant/ouroboros.git
+git clone --branch ouroboros https://github.com/razzant/ouroboros.git
 cd ouroboros
 uv sync --locked --extra browser --group dev
 source .venv/bin/activate
