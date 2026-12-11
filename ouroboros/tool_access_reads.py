@@ -198,14 +198,20 @@ def _under_runtime_or_serving(ctx: Any, text: str) -> bool:
     access = _access()
     try:
         target = pathlib.Path(text).expanduser().resolve(strict=False)
+    except (OSError, RuntimeError, ValueError):
+        return False
+    try:
         active = active_repo_dir_for(ctx)
         ws_bases = [active] + ([alias] if (alias := serving_alias_root(ctx, active)) is not None else [])
         if any(access.path_is_relative_to(target, base) for base in ws_bases):
             return True
+    except (AttributeError, OSError, RuntimeError, TypeError, ValueError):
+        pass
+    try:
         rt_bases = [access.canonical_data_root(ctx), *runtime_owned_roots(ctx)]
         return any(access.path_is_relative_to(target, base) or access._path_is_relative_to_casefold(target, base)
                    for base in rt_bases)
-    except (OSError, RuntimeError, ValueError):
+    except (AttributeError, OSError, RuntimeError, TypeError, ValueError):
         return False
 
 
