@@ -13,9 +13,13 @@ Two things change a row's size without touching the feed's width:
   stays where it was, at once, two frames later and once the row sleeps again;
 - a row above the passage growing outside any write (a work card's buttons arriving after an older page): the reading
   owner hears the rows around the passage and takes the growth back; rows sleep only far from the view (and a history
-  control never), so the passage stays.
+  control never), so the passage stays;
+- the newest card arriving at the end the reader follows before the row-sleep observer has said where it is (its report
+  late, or frames running back to back before the page is laid out): a row it has not reported is not far, so the card
+  stays awake and the reader stays at the end (marked before its first layout, WebKit skipped it at the placeholder
+  size and the end stayed 37 px short), while rows far above still sleep.
 The feed has no engine scroll anchoring (style.css): in every check the reading owner alone holds the passage.
-Uses the static-server fixture; never starts the runtime or reads live data."""
+Uses the static-server fixtures; never starts the runtime or reads live data."""
 from __future__ import annotations
 
 import json
@@ -26,6 +30,7 @@ import pytest
 from tests import test_subscription_setup_browser as setup_browser
 from tests.test_design_system_gate_browser import rest, save_evidence, seed_page
 from tests.test_header_question_a_browser import SETTLED
+from tests.test_task_card_b_browser import _at, _done, _say, _settle, _skip_without_smoke, card_room
 
 subscription_ui = setup_browser.subscription_ui
 pytestmark = [pytest.mark.ui_browser]
@@ -152,3 +157,55 @@ def test_rows_asleep_wake_for_a_theme_and_for_a_late_answer_above_the_passage(sl
     assert grows['control'] in (False, None), ('a history control never sleeps', facts)
     for moved in facts['themeAtPassage']['moves']:
         assert abs(moved) <= 1, ('a theme switch keeps the passage being read where it was', facts)
+
+
+# Only the row-sleep owner's IntersectionObserver (its root the feed, a screen around it) holds back what it says about
+# the rows matching `window.__heldRows` until `window.__handOver()`; every other observer is the browser's own.
+HOLD_REPORTS = """(() => {
+    const Native = window.IntersectionObserver, held = [];
+    window.IntersectionObserver = class extends Native {
+        constructor(callback, options = {}) {
+            const owner = options.rootMargin === '100% 0px' && Boolean(options.root?.matches?.('#chat-messages'));
+            if (owner) window.__ownerHeld = true;
+            super(owner ? (entries, observer) => {
+                const now = [];
+                for (const entry of entries) {
+                    if (window.__heldRows && entry.target.matches(window.__heldRows)) held.push(() => callback([entry], observer));
+                    else now.push(entry);
+                }
+                if (now.length) callback(now, observer);
+            } : callback, options);
+        }
+    };
+    window.__handOver = () => { window.__heldRows = ''; for (const report of held.splice(0)) report(); };
+})();"""
+# A card's mark, and whether the reader is still at the newest message.
+CARD = """id => { const feed = document.querySelector('#chat-messages');
+    const card = feed.querySelector(`:scope > [data-task-id="${id}"]`);
+    return { laid: card.hasAttribute('data-laid'), atEnd: feed.scrollTop + feed.clientHeight >= feed.scrollHeight - 2 }; }"""
+
+
+@pytest.mark.parametrize("engine,width,height", [("webkit", 390, 844), ("chromium", 1100, 750)])
+def test_the_newest_card_stays_awake_until_the_observer_has_placed_it(engine, width, height):
+    playwright = _skip_without_smoke()
+    with playwright.sync_playwright() as pw, card_room(pw, engine, "light", width, height) as room:
+        page = room["page"]
+        page.add_init_script(HOLD_REPORTS)
+        room["load"]()
+        notes = range(14)
+        room["emit"]([_say(f"n-{i}", "A delivery note, checked line by line and read in full. " * 5, _at(f"22:{10 + i}"),
+                           model="model-bravo-5.5") for i in notes] + [_done(f"n-{i}", _at(f"22:{10 + i}:30")) for i in notes])
+        _settle(page)
+        page.locator("#chat-scroll-bottom").evaluate("b => b.classList.contains('visible') && b.click()")
+        page.wait_for_function(f"() => ({CARD})('n-13').atEnd")
+        page.wait_for_function(f"() => ({CARD})('n-0').laid")  # far above, a card sleeps
+        assert page.evaluate("() => window.__ownerHeld") is True, "the hold reaches the row-sleep owner's observer"
+
+        page.evaluate("() => { window.__heldRows = '[data-task-id=\"n-new\"]'; }")
+        room["emit"]([_say("n-new", "One more delivery note, read in full. " * 3, _at("22:30"), model="model-bravo-5.5")])
+        page.locator('#chat-messages > [data-task-id="n-new"]').wait_for(state="attached")
+        page.evaluate(FRAMES, 40)
+        assert page.evaluate(CARD, "n-new") == {"laid": False, "atEnd": True}, "not placed yet, it is not far: awake"
+        page.evaluate("() => window.__handOver()")
+        _settle(page)
+        assert page.evaluate(CARD, "n-new") == {"laid": False, "atEnd": True}, "placed in view: it stays awake there"
