@@ -402,11 +402,15 @@ export function createChatReplies({ chatId, feed, input, composerArea = null, ke
         const words = askedWords(caption) || askedWords(bubble.querySelector(':scope > .message'))
             || askedWords(bubble.querySelector('.chat-quiz-question')) || bubble.dataset.rowWords || '';
         const sender = bubble.querySelector(':scope > .sender, :scope > .chat-bubble-voice > .sender');
-        // A System row speaks as System whatever sender line it wears ("Task Summary") or label an older frame stamped.
+        // A signed notice's literal display is a host receipt line followed by its program's words.
+        const notice = role === 'system' && bubble.dataset.systemType === 'project_notice'
+            && bubble.dataset.replyAuthor && bubble.dataset.replyAuthor !== 'System';
+        const snippet = replyLine(notice ? words.split('\n').slice(1).join('\n') : words);
         return { address, chat_id: chatId, role,
-            author_label: role === 'system' ? authorOf('system')
+            author_label: role === 'system' && !notice ? authorOf('system')
                 : caption?.dataset.sourceAuthor || bubble.dataset.replyAuthor || sender?.textContent || '',
-            kind: bubble.querySelector('.chat-quiz-card') ? 'question' : 'message', snippet: replyLine(words),
+            kind: bubble.querySelector('.chat-quiz-card') ? 'question' : 'message', snippet,
+            ...(notice && !snippet ? { unresolved: true } : {}),
             ts: caption ? caption.dataset.sourceTs || '' : bubble.dataset.ts ? new Date(Number(bubble.dataset.ts)).toISOString() : '',
             task_id: bubble.dataset.taskId || '' };
     }

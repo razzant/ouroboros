@@ -24,6 +24,7 @@ from ouroboros.chat_annotations import HistoryPageReceipts, owner_row_receipt as
 from ouroboros.chat_uploads import attachment_views
 from ouroboros.contracts.chat_id_policy import WEB_UI_CHAT_ID, is_a2a_chat_id
 from ouroboros.dialogue_provenance import agent_note_text, declared_author
+from ouroboros.host_notice import project_notice_display
 from ouroboros.project_registry_recovery import recovery_notice
 from ouroboros.room_archive import registry_reservations
 from ouroboros.gateway._helpers import coerce_int
@@ -775,7 +776,7 @@ def _collect_chat_rows(
             if role is None:
                 continue
             rec = {
-                "text": str(entry.get("text", "")),
+                "text": project_notice_display(entry) or str(entry.get("text", "")),
                 "role": role,
                 "ts": str(entry.get("ts", "")),
                 "is_progress": False,

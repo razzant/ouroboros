@@ -331,8 +331,12 @@ def _row_kind(row: Dict[str, Any], accounts: Any = None) -> str:
         return "presence_observation"
     if kind in _SYSTEM_ROW_KINDS:
         return _SYSTEM_ROW_KINDS[kind]
-    if not is_a2a_chat_id(row.get("chat_id")) and standalone_host_row(row, row_author(row, owner_accounts=accounts)):
-        return "host_notice"
+    if not is_a2a_chat_id(row.get("chat_id")):
+        author = row_author(row, owner_accounts=accounts)
+        if standalone_host_row(row, author):
+            return "host_notice"
+        if author.get("via") == "project_notice":  # a skill's host-signed Project notice: its program's data, listed
+            return "agent_note"
     if direction != "in" or is_a2a_chat_id(row.get("chat_id")):
         return ""
     if str(row.get("client_message_id") or "").startswith("quiz_late_answer:"):

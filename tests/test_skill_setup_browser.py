@@ -153,3 +153,41 @@ def test_grant_setup_failure_or_pending_does_not_post_enable(skills_browser, bro
             capture(page, browser_name, 1000, outcome)
     finally:
         browser.close()
+
+
+@pytest.mark.parametrize('bridge', ['web', 'legacy', 'job'])
+def test_project_notice_confirmation_explains_access_but_sends_ids(skills_browser, bridge):
+    browser = skills_browser.chromium.launch(headless=True)
+    try:
+        page = browser.new_page(viewport={'width': 1000, 'height': 850})
+        perms = ['project_notice', 'subscribe_event:chat.outbound', 'subscribe_event:chat.typing']
+        items = ['OPENROUTER_API_KEY', *perms]
+        facts = open_skills(page, extensions=[skill(grants={
+            'all_granted': False, 'missing_keys': items[:1], 'missing_permissions': perms,
+        })])
+        target = '/api/skills/setup_demo/grants'
+        facts.answers[target] = {'ok': True, 'enabled': True}
+        if bridge != 'web':
+            method = 'request_skill_key_grant_with_job' if bridge == 'job' else 'request_skill_key_grant'
+            page.add_init_script(f'''window.pywebview = {{api: {{{method}: async (...args) => {{
+                window.grantArgs = args; return {{ok: true, enabled: true}};
+            }}}}}};''')
+
+        page.goto(URL, wait_until='networkidle')
+        page.locator('.skills-card[data-skill="setup_demo"] label.ui-switch').click()
+        dialog = page.get_by_role('dialog')
+        assert dialog.locator('#confirm-dialog-body').inner_text().splitlines()[2:6] == [
+            'OPENROUTER_API_KEY', 'leave notes in your Projects (project_notice)',
+            'see chat events (subscribe_event:chat.outbound)', 'see chat events (subscribe_event:chat.typing)',
+        ]
+        if bridge == 'web':
+            capture(page, 'chromium', 1000, 'project-notice-confirmation')
+        dialog.get_by_role('button', name='Grant access', exact=True).click()
+        page.get_by_text('setup_demo is on', exact=True).wait_for()
+        assert facts.posted(target) == ([{
+            'items': items, 'expected_content_hash': 'a' * 64, 'enable_after_grant': True,
+        }] if bridge == 'web' else [])
+        if bridge != 'web':
+            assert page.evaluate('window.grantArgs') == ['setup_demo', items, *([True] if bridge == 'job' else [])]
+    finally:
+        browser.close()

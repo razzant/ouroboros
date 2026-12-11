@@ -1109,7 +1109,16 @@ def _search_both_themes(page, path):
 def test_ctrl_f_finds_saved_messages_of_the_room_in_front_and_lands_on_them(direct_server_with_data, browser_engine, tmp_path):
     from playwright.sync_api import sync_playwright
 
-    room = _seed_search_rooms(direct_server_with_data["data_dir"])
+    root = direct_server_with_data["data_dir"]
+    room = _seed_search_rooms(root)
+    parcel_words = "The parcel is ready for pickup."
+    for minute, payload in enumerate((
+        {"type": "project_notice", "source": "parcel-note", "client_message_id": "project-notice:fixture",
+         "text": "Notice · parcel-note", "agent_note_text": parcel_words},
+        {"text": "The parcel room is open."},
+    ), 6):
+        ds.append(root, "chat", {"chat_id": room["chat_id"], "ts": (SEARCH_START + timedelta(days=1, minutes=minute)).isoformat(),
+                                 "direction": "system", "role": "system", **payload}, feed=True)
     shots = _search_evidence(tmp_path)
     errors = []
     with sync_playwright() as pw:
@@ -1214,6 +1223,14 @@ def test_ctrl_f_finds_saved_messages_of_the_room_in_front_and_lands_on_them(dire
                 assert marks["in"] == {"along the alders": "chat-quiz-option-detail",
                                        "Nesting season": "chat-quiz-stake", "Weir": "chat-quiz-option-label"}[words], marks
             _search_both_themes(page, shots / f"{browser_engine}-project-question-landed.png")
+            # The same search and real history distinguish a signed note from an ordinary System row.
+            page.fill(f"{panel} .chat-find-input", "parcel")
+            _wait_search_results(page, panel, 2)
+            results = page.locator(f"{panel} .chat-find-result")
+            assert results.locator(".chat-find-author").all_text_contents() == [
+                "System", 'Program "parcel-note" (host-signed skill)']
+            assert parcel_words in results.locator(".chat-find-snippet").nth(1).inner_text()
+            _search_both_themes(page, shots / f"{browser_engine}-project-notice-search.png")
             page.keyboard.press("Escape")
             assert not _search_state(page, panel)["open"]
             assert page.locator(feed).is_visible(), "Esc closed the search, not the Project"

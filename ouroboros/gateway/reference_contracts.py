@@ -66,6 +66,7 @@ class ChatReplyReference(TypedDict, total=False):
     author_label: str
     kind: str
     program_source: Literal["agent_note", "late_result", "place_machine"]  # recorded source kind, not permission
+    project_notice: Literal[True]  # a saved Project note reference; its stored snippet is a receipt
     excerpt: ReplyExcerpt
     attachment_failures: list[dict[str, Any]]  # pathless facts from the exact source row
     snippet: str
