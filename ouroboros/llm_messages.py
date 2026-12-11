@@ -422,7 +422,9 @@ def split_leading_system_prefix(
     ``cache_control`` after the declared ones stay separate system items too, since the
     breakpoint ending each one is written and looked up on its own. Without explicit
     breakpoints the lookup points are item ends: on Codex each leading item's end is one
-    (measured 04.10 and 06.10.2026), so a changed knowledge block kept inside the governance
+    (measured 04.10 and 06.10.2026; 12.12.2026: a third and a fourth leading item's ends are
+    too, and an item whose last words alone changed is read anew from its start), so a
+    changed knowledge block kept inside the governance
     item would also lose the governance prefix before it, and my story kept inside the item
     of identity and connections loses theirs with every newly sealed page. With
     ``keep_marked`` no block is cut: a mark is its block's one lookup point there, and a
