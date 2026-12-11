@@ -910,7 +910,7 @@ def _safety_rate_limit_reason(
 def _safety_rate_limit_backoff(ctx: Optional[Any]) -> None:
     """One bounded backoff, capped by the task deadline."""
     from ouroboros.failure_classification import safety_rate_limit_backoff_delay
-    delay = safety_rate_limit_backoff_delay(_safety_deadline_epoch(ctx), _SAFETY_RATE_LIMIT_BACKOFF_SEC)
+    delay = safety_rate_limit_backoff_delay(_safety_deadline_epoch(ctx), _SAFETY_RATE_LIMIT_BACKOFF_SEC, now=time.time())
     if delay and delay > 0:
         time.sleep(delay)
 
@@ -1228,6 +1228,7 @@ def _run_llm_check(
                     if skipped:
                         record_skips(None)
                     if index and own_reply is not None:
+                        light_model, _use_local_light, role, binding = routes[0]
                         msg, usage = own_reply
                         break
                     use_own = index and fail_open and own_failure is not None

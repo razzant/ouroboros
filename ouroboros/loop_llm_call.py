@@ -964,8 +964,10 @@ def _stop_after_llm_error(ctx: _LlmErrorContext, sent: Any = None) -> bool:
         return True
     if error_kind == "provider_outcome_unknown":
         return True
-    if error_kind == "provider_transient" and accumulated_usage.get("_transport_wait_refusal_redial"):
-        return True  # an open refusal/vendor-paced wait paces one send per redial (outage redials keep their burst)
+    if (error_kind == "provider_transient" and accumulated_usage.get("_transport_wait_refusal_redial")
+            and not accumulated_usage.get("_transport_wait_vendor_paced")
+            and not (accumulated_usage.get("_last_llm_other_clean_accounts") is True and not ctx.requested_profile)):
+        return True  # declared refusal wait paces one send per redial (outage/vendor-paced redials honor inline recovery)
     from ouroboros.failure_classification import decide_inline_retry_backoff
     from ouroboros.loop_transport import inline_presence
     tool_ctx = getattr(current_model_wait(), "tool_context", None)

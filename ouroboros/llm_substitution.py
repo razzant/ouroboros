@@ -79,7 +79,7 @@ if TYPE_CHECKING:
     from ouroboros.context_window import WindowRecord
 
 from ouroboros.failure_classification import (  # noqa: E402, F401
-    _AVOID_PROFILES, avoid_profiles_scope, begin_avoid_profiles_scope, end_avoid_profiles_scope, sync_round_avoid_profiles,
+    _AVOID_PROFILES, avoid_profiles_scope, sync_round_avoid_profiles,
 )
 _FAILED_PROFILE = contextvars.ContextVar("claudexor_failed_profile", default=())
 _PROCESSING_REPLACEMENT: contextvars.ContextVar[tuple | None] = contextvars.ContextVar(

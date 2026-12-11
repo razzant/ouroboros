@@ -324,15 +324,6 @@ def avoid_profiles_scoped(fn):
     return wrapped
 
 
-def begin_avoid_profiles_scope():
-    return None if _AVOID_PROFILES.get() is not None else _AVOID_PROFILES.set({})
-
-
-def end_avoid_profiles_scope(token) -> None:
-    if token is not None:
-        _AVOID_PROFILES.reset(token)
-
-
 def stamp_transport_wait_redial_flags(accumulated_usage: dict, transport_wait: Any, primary_refusal_kinds: Any) -> None:
     """Record whether this round is a redial from an active refusal or vendor-paced wait episode."""
     accumulated_usage["_transport_wait_redial"] = transport_wait is not None

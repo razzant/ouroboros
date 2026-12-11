@@ -615,6 +615,102 @@ def test_wave2_vendor_wait_positive_paths_ollama_retry_after_non_mutating_reset_
     assert events_seen[-1]["action"] == "blocked_unchecked_vendor_retry_after"
 
 
+def test_wave3_own_reply_restores_primary_binding_first_wait_copy_pending_unknown_and_round_sync(monkeypatch, tmp_path):
+    # 1. Safety: own_reply (empty provider_error body) + fallback Codex cyber_policy restores routes[0]
+    #    so safety_supervisor_repair targets routes[0], NEVER re-sending to the denying Codex route!
+    denial = llm_claudexor.ClaudexorModelError(
+        {"code": "provider_content_refused", "message": "Declined", "retryable": False,
+         "context": {"vendorCode": "cyber_policy", "failure": {"cause": "content_refusal"}}},
+    )
+    denial.content_policy_denial = True
+    seen_calls = []
+    monkeypatch.setattr(safety, "_safety_routes", lambda *_a, **_kw: [
+        ("openai/primary", False, "safety", ("openai/primary", False, "")),
+        ("claudexor::codex=gpt-6.2-sol", False, "fallback:0", ("claudexor::codex=gpt-6.2-sol", False, "")),
+    ])
+    def fake_safety_call(**kw):
+        seen_calls.append((kw["call_type"], kw["light_model"], kw["model_role"], kw["latch"]))
+        if kw["call_type"] == "safety_supervisor" and kw["light_model"] == "openai/primary":
+            return {"content": ""}, {"provider_error": {"kind": "provider_error", "code": 500, "message": "empty"}}
+        if kw["call_type"] == "safety_supervisor" and kw["light_model"] == "claudexor::codex=gpt-6.2-sol":
+            raise denial
+        return {"content": '{"status":"SAFE","reason":"repaired"}'}, {}
+    monkeypatch.setattr(safety, "_resolve_safety_routing", lambda _sel=None: (False, False, None))
+    monkeypatch.setattr(safety, "_get_safety_prompt", lambda: "sys")
+    monkeypatch.setattr(safety, "LLMClient", lambda *a, **kw: SimpleNamespace())
+    monkeypatch.setattr(safety, "_safety_model_call", fake_safety_call)
+    monkeypatch.setattr(safety, "_emit_durable_safety_event", lambda *_a, **_kw: None)
+    ok, _msg = safety._run_llm_check(
+        "run_shell", {"cmd": "echo hi"}, [{"role": "user", "content": "hi"}],
+        SimpleNamespace(drive_root=tmp_path, task_id="t-own-reply", task_metadata={"work_kind": "owner"}),
+    )
+    assert ok is True
+    assert seen_calls == [
+        ("safety_supervisor", "openai/primary", "safety", True),
+        ("safety_supervisor", "claudexor::codex=gpt-6.2-sol", "fallback:0", False),
+        ("safety_supervisor_repair", "openai/primary", "safety", True),
+    ]
+
+    # 2. First-wait vendor-paced episode stamps _transport_wait_vendor_paced immediately -> honest terminal text.
+    now_ep = time.time()
+    usage_v = {
+        "_acting_route_failure": {
+            "model": "claudexor::codex=gpt-6.2-astra",
+            "failure_code": "provider_transient",
+            "retry_after_sec": 364.0,
+            "retry_after_until_ts": now_ep + 364.0,
+            "other_clean_accounts_available": False,
+        },
+    }
+    ctx_v = SimpleNamespace(exact_model_route=False, route_wait_on_primary=False, _accumulated_usage=usage_v)
+    ep = loop_transport.reconcile_transport_wait(
+        None, ctx_v, msg_present=False, error_kind="provider_transient",
+        drive_logs=tmp_path, task_id="t-v1", model="claudexor::codex=gpt-6.2-astra",
+        emit_progress=lambda *_a, **_kw: None,
+    )
+    assert ep is not None and ep.vendor_paced is True and usage_v["_transport_wait_vendor_paced"] is True
+    term_text = loop_transport._provider_terminal_text(
+        usage_v, "provider_transient", is_transport_wait=True, is_context_overflow=False,
+        is_deadline_exhausted=False, wait_cause="provider_transient", waited_sec=300.0,
+    )
+    assert "until its Retry-After wait ended" in term_text and "selected wait" not in term_text
+
+    # 3. Pending unknown outcome custody outranks primary vendor_wait (Astra #4).
+    usage_unk = {
+        "_acting_route_failure": {
+            "model": "primary-a", "failure_code": "provider_transient",
+            "retry_after_sec": 90.0, "retry_after_until_ts": now_ep + 90.0,
+        },
+        "_pending_transport_outcome": {"attempt_id": "att-1", "outcome": "unknown"},
+    }
+    ctx_unk = SimpleNamespace(exact_model_route=False, route_wait_on_primary=False, _accumulated_usage=usage_unk)
+    ep_unk = loop_transport.reconcile_transport_wait(
+        None, ctx_unk, msg_present=False, error_kind="provider_outcome_unknown",
+        drive_logs=tmp_path, task_id="t-unk", model="primary-a",
+        emit_progress=lambda *_a, **_kw: None,
+    )
+    assert ep_unk is None or ep_unk.wait_cause == "provider_outcome_unknown"
+
+    # 4. @avoid_profiles_scoped + sync_round_avoid_profiles preserves exclusions across same round and clears on new round.
+    target = {"source": "codex", "resolved_model": "gpt-6.2-astra", "usage_model": "claudexor::codex=gpt-6.2-astra"}
+    params = {"cache_affinity": "round-sync-key"}
+    err = llm_claudexor.ClaudexorModelError(
+        {"code": "provider_failed", "message": "Overloaded", "retryable": True,
+         "context": {"requestedModel": "gpt-6.2-astra", "failure": {"cause": "overload", "otherCleanAccountsAvailable": True}}},
+        route={"source": "codex", "model": "gpt-6.2-astra", "credentialProfileId": "acct-1"},
+    )
+    @fc.avoid_profiles_scoped
+    def _run_rounds():
+        fc.sync_round_avoid_profiles("exec-1:round:1")
+        llm_substitution.remember_failed_profile(target, params, err)
+        fc.sync_round_avoid_profiles("exec-1:round:1")
+        assert "acct-1" in llm_substitution.avoided_account_profiles(target, params, consume=False)
+        fc.sync_round_avoid_profiles("exec-1:round:2")
+        assert "acct-1" not in llm_substitution.avoided_account_profiles(target, params, consume=False)
+    _run_rounds()
+    assert fc._AVOID_PROFILES.get() is None
+
+
 def test_wave1_safety_overload_deadline_and_fallback_cyber_policy_preserves_local_fail_open(monkeypatch, tmp_path):
     # 1. Safety overload + expired deadline re-raises the overload (never fake _SafetyRateLimited(attempts=0)) (Neon #2, Astra #24, Opus #M4).
     ov = llm_claudexor.ClaudexorModelError(

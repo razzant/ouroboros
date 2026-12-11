@@ -661,6 +661,8 @@ def _has_canonical_turn_content(message: dict) -> bool:
             if isinstance(item, str) and item.strip():
                 return True
             if isinstance(item, dict):
+                if route_only_block(item):
+                    continue
                 btype = str(item.get("type") or "").lower()
                 if btype in ("thinking", "redacted_thinking", "reasoning"):
                     continue
@@ -668,7 +670,7 @@ def _has_canonical_turn_content(message: dict) -> bool:
                     if isinstance(item.get("text"), str) and item["text"].strip():
                         return True
                     continue
-                if not route_only_block(item) and bool(item):
+                if bool(item):
                     return True
     return False
 

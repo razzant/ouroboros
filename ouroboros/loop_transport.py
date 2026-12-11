@@ -427,14 +427,15 @@ def reconcile_transport_wait(
     acting_fail = usage_dict.get("_acting_route_failure") if isinstance(usage_dict, dict) else None
     acting_kind = (str(acting_fail.get("failure_code") or error_kind)
                    if isinstance(acting_fail, dict) and acting_fail.get("model") == model else error_kind)
-    vendor_wait = None if msg_present else vendor_retry_after_wait(ctx, acting_kind, usage_dict, active_model=model)
-    declared_refused = not msg_present and primary_refusal_wait(ctx, acting_kind)
+    vendor_wait = None if (msg_present or unknown_again or pending) else vendor_retry_after_wait(ctx, acting_kind, usage_dict, active_model=model)
+    declared_refused = not msg_present and not unknown_again and not pending and primary_refusal_wait(ctx, acting_kind)
     refused = declared_refused or (not msg_present and vendor_wait is not None)
     effective_cause = "provider_transient" if vendor_wait is not None else acting_kind if declared_refused else error_kind
     if refused and episode is not None:
         episode.wait_cause, episode.continuation_granted = effective_cause, False
         episode.vendor_retry_after_until = (time.monotonic() + vendor_wait) if vendor_wait is not None else None
         episode.vendor_paced = vendor_wait is not None and not declared_refused
+        if isinstance(usage_dict, dict): usage_dict["_transport_wait_vendor_paced"] = episode.vendor_paced
         episode.note_unsent(None)
         return episode
     if (episode is not None and not episode.continuation_granted and not msg_present and pending and not unknown_again
@@ -507,15 +508,14 @@ def reconcile_transport_wait(
         interactive = conversation_origin(ctx)  # the owner's foreground turn, carried or inline
         episode = TransportWaitEpisode(
             wait_cause=effective_cause,
-            outcome_custody=dict((getattr(ctx, "_accumulated_usage", {}) or {}).get("_pending_transport_outcome") or {}),
-            started_monotonic=time.monotonic(),
-            interactive=interactive,
+            outcome_custody=dict((usage_dict or {}).get("_pending_transport_outcome") or {}),
+            started_monotonic=time.monotonic(), interactive=interactive,
             wait_bound_sec=float(get_task_idle_timeout_sec()) if interactive else None,
-            engine_unanswered=engine_unanswered(getattr(ctx, "_accumulated_usage", None)),
-            consent_unconfirmed=consent_unconfirmed(getattr(ctx, "_accumulated_usage", None)),
+            engine_unanswered=engine_unanswered(usage_dict), consent_unconfirmed=consent_unconfirmed(usage_dict),
             vendor_retry_after_until=(time.monotonic() + vendor_wait) if vendor_wait is not None else None,
             vendor_paced=vendor_wait is not None and not declared_refused,
         )
+        if isinstance(usage_dict, dict): usage_dict["_transport_wait_vendor_paced"] = episode.vendor_paced
         emit_network_wait_event(
             drive_logs, task_id=task_id, phase="entered",
             elapsed_sec=0.0, redials=0, model=model, detail=effective_cause if refused else "",
