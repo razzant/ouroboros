@@ -1068,9 +1068,10 @@ not move them into the migrated set in section 8.
 Every surface that says what a work or a room is doing draws one small family of
 marks (`web/modules/status_mark.js`, the `.status-mark` recipe in `web/ui.css`): a
 Project row, Ouroboros's card (Main's), Ouroboros's picture (on his card and where it opens the drawer), a room's status, a work-list row, a
-task card's chip, a question's head, a skill's job. A mark carries two facts in two
+task card's chip, a question's head, a skill's job, a subagent map's token. A mark carries two facts in two
 channels, and nothing else draws a work's or a room's status dot, bar or ring (a
-status sentence's or a composer chip's dot is its tone, §4).
+status sentence's or a composer chip's dot is its tone, §4; a map's bead is a member drawn small, its mark's shape
+and hue painted by `status_mark.js` and standing at rest too, §5).
 
 - **The shape says what the work does.** For projected work the server names it
   (`mark`, `ouroboros/gateway/work_status.py` `mark_of`); the client adds only the
@@ -1530,13 +1531,24 @@ preference when it opens and on every reconnect; there is no file watcher.
   its report: `Report to parent`, semibold at the row's size and ink, leads its
   collapsed line and replaces `[RESULT]` over full text (owner 25.10, A). A subagent the host could not start has no
   report: its cause leads the line, the host's notice to its parent stays in details; a refusal at admission is its parent's
-  row naming the refused selection, never a child's lifecycle. Subagents' outcomes are their
-  root's Details: under a finished, collapsed root a finished subagent folds away (the disclosure's accessible name
-  still counts them, `N children`), a subagent still running or holding a running subagent stays in view, and an open
-  root shows every subagent as before. A subagent folds at the root's settle, at its own when it finishes later, or when the last running subagent it
-  holds finishes: the exception to "a state change never moves a neighbour", named here. The root keeps primary title
+  row naming the refused selection, never a child's lifecycle. The root keeps primary title
   ink at weight 500, children secondary ink at 400. Nested frames keep real
   ancestry on an opaque secondary surface, so white tints never accumulate.
+- **The subagent map** (design 6.2 "Loupe+"; `task_map.js`). A root's subagents stand on one map in its card: the
+  read member's ancestors on a trunk at the left (the earliest behind one `…` listing them where a token each does not
+  fit), the read team spread out with captions, distant teams as bead clusters with `+N`. A token is the executor's logo
+  with its state mark; its caption the name, the model its card names (`requested …` while only the request
+  does) and the settled spend, whole or absent; the read member's name and model keep their room first. The count row
+  counts the whole tree and its states; its `Team` capsule lists the read team, and the trunk's tokens lead back up. A
+  member's token only picks: the member is read under the map's thread in its own card, the one door to its Details,
+  Reviews, Reply and controls; every other member stays counted, hydrated and settled out of view. Only a gesture moves
+  the map: a pick (held where it was pressed, even at the live edge), the capsule, `+N`, or a quote, search row or work
+  reference landing on the innermost member. In the background states change in place; once the reader has picked, or
+  while the map lies above what they read, a newcomer takes a free bead, joins `+N` or marks its nearest drawn ancestor,
+  never growing the map above them; the untouched overview in view lays itself out again without motion. A fully
+  settled tree under a closed root waits behind its `N subagents` capsule, while the member the reader picked keeps the
+  map open through its ending and a running grandchild keeps its branch: the exception to "a state change never moves a
+  neighbour", named here.
 - **An executor label names the executor and states only exceptions.** The
   ordinary case is the logo and bare name — a selected session before dispatch,
   an assigned route beside `Working`, or every settled run ok; it names the

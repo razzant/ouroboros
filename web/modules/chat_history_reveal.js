@@ -30,8 +30,28 @@ export function createHistoryReveal({ pager, reading, feed, records, present, ex
     // A folded episode's shell names the currently represented card, even if a later episode is not loaded yet.
     const episodeCard = (shell) => records.get(shell?.dataset?.episodeOf)?.root;
 
+    // What a navigation may land on here is this room's own: neither a copy projected from another room nor anything a
+    // portal holds (its work, the earlier attempt's team and lines folded into it included, lives in its Project). The
+    // portal is Main's one card of that work: a quote of it, or of the attempt folded into it, lands on it, shut.
+    const elsewhere = (node) => node?.dataset?.originProjected === '1' || Boolean(node?.parentElement?.closest?.('[data-portal="1"]'));
+    // A record whose card (a folded episode's: the card shown in its place) this room shows as its own.
+    const shownHere = (record) => {
+        const card = record?.root?.hidden ? episodeCard(record.root) : record?.root;
+        return card?.dataset?.portal !== '1' && !elsewhere(card);
+    };
+
+    // A team's map shows the member that holds a target itself (task_map.js surface): a card holding it only through that
+    // map, an ancestor on its trunk or the map's root, stays as its reader left it.
+    const memberOf = (node) => node?.closest?.('.chat-subagents[data-map] .chat-live-card.subagent') || null;
+    const throughMap = (card, member) => {
+        const box = member?.closest?.('.chat-subagents[data-map]');
+        return Boolean(box && card) && card !== member && (box.contains(card) || card.dataset?.taskId === box.dataset.subagentsFor);
+    };
+
+    // A deck owns its rows' visibility (including nested lines inside a tucked card), and a team's map the visibility of
+    // its members, placed or not yet: their surface opens them before landing.
     const visible = (node) => node?.isConnected && !node.closest?.('[hidden]')
-        && (node.getClientRects?.().length !== 0 || node.closest?.('[data-deck-tucked="1"]'));
+        && (node.getClientRects?.().length !== 0 || node.closest?.('[data-deck-tucked="1"]') || memberOf(node));
 
     // After a history read: the card, else its own row, else the row the read named. Only task references may
     // substitute a visible work card for a hidden episode; an exact row reference still has to show its own row.
@@ -56,11 +76,14 @@ export function createHistoryReveal({ pager, reading, feed, records, present, ex
     }
 
     function reveal(target, opened = new Map()) {
-        if (!target?.isConnected || target.closest?.('[hidden]')) return null;
+        if (!target?.isConnected || target.closest?.('[hidden]') || elsewhere(target)) return null;
+        const member = memberOf(target);
         for (let node = target.parentElement; node && node !== feed; node = node.parentElement) {
             if (node.matches?.('details')) node.open = true;
             const record = records.get(node.dataset.taskId);
-            if (node.matches?.('.chat-live-card') && record && node.dataset.portal !== '1') disclose(record, opened);
+            if (node.matches?.('.chat-live-card') && record && node.dataset.portal !== '1' && !throughMap(node, member)) {
+                disclose(record, opened);
+            }
         }
         if (!visible(target)) return null;
         // Earlier episodes have their own native toggle reader; portals have no Details here.
@@ -71,15 +94,16 @@ export function createHistoryReveal({ pager, reading, feed, records, present, ex
     }
 
     // A task quote names this room's card, including a Main portal; a folded predecessor names its shown
-    // representative, while a child keeps its own card. An exact row must instead land on the line itself.
+    // representative, while a child keeps its own card.
+    function cardOf(address) {
+        const record = records.get(address.slice(5));
+        const root = record?.root;
+        return root?.hidden ? episodeCard(root) : record?.isSubagent || root?.dataset.rowAddress === address ? root : null;
+    }
+
+    // A task quote lands on that card; an exact row must instead land on the line itself.
     function exact(address, id = '') {
-        if (address.startsWith('task:')) {
-            const record = records.get(address.slice(5));
-            const root = record?.root;
-            const card = root?.hidden ? episodeCard(root)
-                : record?.isSubagent || root?.dataset.rowAddress === address ? root : null;
-            return reveal(card);
-        }
+        if (address.startsWith('task:')) return reveal(cardOf(address));
         // A row is drawn under its address's first 12 hex. A longer digest names it only through the host's read, which
         // matches all of it (chat_chain.resolve_row) and brings back that row's id (`id`, from its caller's anchor):
         // before that read nothing here answers to it.
@@ -88,7 +112,7 @@ export function createHistoryReveal({ pager, reading, feed, records, present, ex
         const opened = new Map();
         function find() {
             const nodes = [...feed.querySelectorAll('[data-row-address], [data-history-id]')].filter(node =>
-                node.dataset.originProjected !== '1' && !node.closest?.('[data-portal="1"]'));
+                !elsewhere(node) && node.dataset.portal !== '1');
             // A gallery tile owns both identities and includes its filename and caption; its wrapper may hold other rows.
             const matches = drawnAs ? nodes.filter(node => node.dataset.rowAddress === drawnAs) : [];
             return matches.find(node => node.matches?.('.chat-gallery-item, .chat-file-item')) || matches[0]
@@ -101,10 +125,15 @@ export function createHistoryReveal({ pager, reading, feed, records, present, ex
             // A line that already carries a different address cannot match this exact reference.
             const names = item => (drawnAs && item.replyAddress === drawnAs)
                 || (id && !item.replyAddress && (item.historyId === id || item.sourceHistoryId === id));
-            const record = [...records.values()].find(record => record.root?.dataset.portal !== '1' && record.items?.some(names));
-            for (let owner = record; owner && !opened.has(owner); owner = records.get(owner.parentGroupId)) {
-                if (owner.root?.dataset.portal === '1') return null;
-                disclose(owner, opened);
+            const record = [...records.values()].find(record => shownHere(record) && record.items?.some(names));
+            // Before anything opens: a line held by a card this room does not show as its own, at any depth, lands
+            // nowhere here; the read decides.
+            const chain = [];
+            for (let owner = record; owner && !chain.includes(owner); owner = records.get(owner.parentGroupId)) chain.push(owner);
+            if (!chain.every((owner) => shownHere(owner))) return null;
+            const holder = memberOf(record?.root);
+            for (const owner of chain) {
+                if (!throughMap(owner.root, holder)) disclose(owner, opened);
                 if (owner.episodeDisclosure) owner.episodeDisclosure.open = true;
             }
             target = find();
@@ -114,6 +143,14 @@ export function createHistoryReveal({ pager, reading, feed, records, present, ex
 
     return {
         exact,
+        // Whether a reveal of `address` lands here without a read, by a look only: app.js asks before it shows this room,
+        // so nothing opens, hydrates or is picked on a map before the reveal itself lands. A task's card as exact() picks
+        // it, else its drawn row; by the rule every landing here keeps (`elsewhere`), and none kept hidden.
+        draws(address) {
+            const lands = (node) => node?.isConnected && !elsewhere(node) && !node.closest?.('[hidden]');
+            return Boolean(address.startsWith('task:') ? lands(cardOf(address))
+                : [...feed.querySelectorAll('[data-row-address]')].some((node) => node.dataset.rowAddress === address && lands(node)));
+        },
         pin,
         surface,
         canOlder: () => Boolean(pager?.getState?.()?.canOlder),
@@ -139,7 +176,8 @@ export function createHistoryReveal({ pager, reading, feed, records, present, ex
             const card = anchor?.cardChain?.find((link) => link.node?.dataset?.historySource)?.node.dataset;
             const id = anchor?.historyId || (card ? `${card.historySource}:${card.historyOffset}` : '')
                 || anchor?.fallbacks?.find((f) => f.historyId)?.historyId || '';
-            return { anchor, cursor: (id && pager.pageOf?.(id)) || null, present };
+            // `held()`: whether a page of the chain still holds it at Back's time (one let go is read again first).
+            return { anchor, cursor: (id && pager.pageOf?.(id)) || null, present, held: () => Boolean(id && pager.pageOf?.(id)) };
         },
         // The page around a task: `{ target }` to land on; `{ state }` 'absent' (no message of it in this
         // room's history), 'moved' (another room's) or 'unknown' (the read could not tell, or its drawn page

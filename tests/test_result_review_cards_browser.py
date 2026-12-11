@@ -17,6 +17,7 @@ import pytest
 
 from tests.settings_browser_helpers import open_settings, setting_row
 from tests._shared import producer_evidence_dir
+from tests._task_map_shared import pick_on_map
 from tests.test_ui_smoke_playwright import direct_server_with_data as direct_server_with_data  # noqa: F401
 from tests.ui_console_errors import PageErrors
 
@@ -417,6 +418,7 @@ def test_a_late_pass_repaints_a_finished_child_card_through_its_own_terminal_pat
 
     def look(page, step):
         for tid, headline in (("card-child", "Done"), ("card-child-stale", "Done with warnings")):
+            pick_on_map(page, tid)  # a helper is read under its root's map once picked there, one plate at a time
             card = page.locator(f'.chat-live-card[data-task-id="{tid}"]')
             expect(card.locator('[data-live-phase]').first).to_have_text(headline, timeout=30000)
             assert f"Report from {tid}" in card.locator('[data-live-activity]').first.inner_text(), (step, tid)
@@ -565,6 +567,8 @@ def test_a_late_outcome_keeps_its_microsecond_order_on_root_and_child_cards(dire
 
     def picture(page, step):
         for task_id in tasks:
+            if task_id == child_id:  # a helper is read under its root's map once picked there
+                pick_on_map(page, task_id)
             card(page, task_id).evaluate("el => el.scrollIntoView({block: 'center'})")
             card(page, task_id).screenshot(path=str(evidence / f"{engine}-{step}-{task_id}.png"), animations="disabled")
 
