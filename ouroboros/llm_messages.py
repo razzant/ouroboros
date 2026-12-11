@@ -36,7 +36,8 @@ STABLE_PREFIX_BLOCKS_KEY = "_stable_prefix_blocks"
 # The same declaration one grain finer, on resident memory's own block: its ``chars`` leading characters
 # (the head, with the newlines that join the story) hold nothing of the story, so works whose stories were
 # cut differently still agree on them; ``story_whole`` says this work's story was not cut at all
-# (``memory_view.story_is_whole``). Host-only, like the count.
+# (``memory_view.story_is_whole``). An item-end cache is sent that head as an item of its own (``_item_blocks``).
+# Host-only, like the count.
 SHARED_HEAD_KEY = "_shared_head"
 # The same declaration on the changing block: its ``chars`` leading characters are its head, a blank line joining the
 # rest (``section_floor._system_blocks``): the overview with its revision line, the knowledge index, in a project's room
@@ -381,6 +382,21 @@ def _declared_leading(messages: List[Dict[str, Any]]):
     return leading, declared, content
 
 
+def _item_blocks(block: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """A stable block as the system items an item-end cache is sent it in: itself, or, where it declares the head
+    other works share (``SHARED_HEAD_KEY``: resident memory, my story after it), that head and the rest, cut with
+    nothing between them, so a newly sealed page changes the story's item alone. The same cut the Anthropic layout
+    makes (``_cache_declared_system_context``): no character is added, dropped or moved, and the block's mark, where
+    a copy still carries one, stays at its end."""
+    shared, text = block.get(SHARED_HEAD_KEY), block["text"]
+    at = shared.get("chars") if isinstance(shared, dict) else None
+    if type(at) is not int or not 0 < at < len(text) or not text[:at].strip() or not text[at:].strip():
+        return [block]
+    rest = {key: value for key, value in block.items() if key != SHARED_HEAD_KEY}
+    head = {key: value for key, value in rest.items() if key != "cache_control"}
+    return [{**head, "text": text[:at]}, {**rest, "text": text[at:]}]
+
+
 def split_leading_system_prefix(
     messages: List[Dict[str, Any]], *, placement: str = "before_task", keep_marked: bool = False,
 ) -> tuple[List[Dict[str, Any]], int]:
@@ -392,7 +408,8 @@ def split_leading_system_prefix(
     list of text blocks longer than the declared count, and no second system message
     leads the transcript; every other shape — string systems, undeclared multi-block
     review prompts, several leading system messages — comes back unchanged with ``0``.
-    Each kept block becomes its own system message; the remaining non-empty text blocks
+    Each kept block becomes its own system message, resident memory two (``_item_blocks``:
+    its shared head, then my story); the remaining non-empty text blocks
     become ONE ``[SYSTEM NOTICE]`` message with a byte-stable provenance header: a user
     message right before the task (``before_task``) or a developer message right after
     the first user message (``after_task``). A pure function of the canonical messages
@@ -406,7 +423,10 @@ def split_leading_system_prefix(
     breakpoint ending each one is written and looked up on its own. Without explicit
     breakpoints the lookup points are item ends: on Codex each leading item's end is one
     (measured 04.10 and 06.10.2026), so a changed knowledge block kept inside the governance
-    item would also lose the governance prefix before it.
+    item would also lose the governance prefix before it, and my story kept inside the item
+    of identity and connections loses theirs with every newly sealed page. With
+    ``keep_marked`` no block is cut: a mark is its block's one lookup point there, and a
+    second would spend a breakpoint no probe of that route has priced.
     """
     if placement not in SYSTEM_PREFIX_SPLIT_PLACEMENTS:
         raise ValueError(f"unknown system prefix placement: {placement!r}")
@@ -422,9 +442,10 @@ def split_leading_system_prefix(
         return messages, 0
     systems = []
     for block in content[:declared]:
-        system = {key: copy.deepcopy(value) for key, value in leading.items() if key != STABLE_PREFIX_BLOCKS_KEY}
-        system["content"] = [copy.deepcopy(block)]
-        systems.append(system)
+        for item in [block] if keep_marked else _item_blocks(block):
+            system = {key: copy.deepcopy(value) for key, value in leading.items() if key != STABLE_PREFIX_BLOCKS_KEY}
+            system["content"] = [copy.deepcopy(item)]
+            systems.append(system)
     rest = [copy.deepcopy(message) for message in messages[1:]]
     body = "\n\n".join(moved)
     if placement == "after_task":

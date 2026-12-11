@@ -1319,8 +1319,9 @@ def test_inspect_system_origins_follow_build_not_room_text(tmp_path, split_engin
     assert "producer_kind" not in json.dumps(prepared)
     if split_engine:  # Claudexor's own request shaper moves the changing block to a separate notice
         assert route["wire_layout"] == {"system_prefix_split": True, "moved_blocks": 1}
-        assert [row["role"] for row in prepared] == ["system", "system", "system", "user", "user", "assistant"]
-        notice = str(prepared[3]["content"])
+        leading = 3 if declared else 4  # with my story, B goes as its shared head and the story: two items
+        assert [row["role"] for row in prepared] == ["system"] * leading + ["user", "user", "assistant"]
+        notice = str(prepared[leading]["content"])
         assert HOST_CONTEXT_NOTICE_BEFORE_TASK in notice and (quote in notice) is (not declared)
         assert core.dynamic_text in notice
     else:
