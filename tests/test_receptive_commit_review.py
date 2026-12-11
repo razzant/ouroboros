@@ -1199,7 +1199,9 @@ def test_an_unconfirmed_checkout_preparation_of_a_frozen_subject_answers_the_too
     assert first.startswith("⚠️ TOOL_ERROR (review_change): isolated checkout could not be created: TimeoutExpired("), first
     assert "its end is not confirmed" in first and "folder present, .git present" in first
     assert "Git registration registered, locked (initializing)" in first and "no reviewer read it" in first
-    assert "the retirement pass never releases a lock" in first and "until its holder unlocks it" in first
+    # The add never confirmed its end, so its own marker holds the copy; unlocking Git's lock alone would not free it.
+    assert ("the retirement pass keeps it while its checkout.json records file materialization whose end no wave "
+            "confirmed, whatever Git lists now") in first and "unlocks it" not in first
     assert a.reviewer.rounds == []
     calls.clear()
     _join(_produce(a, lambda: run("again")))

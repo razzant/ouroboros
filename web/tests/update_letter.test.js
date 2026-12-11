@@ -894,7 +894,8 @@ test('the description section keeps one compact action and a quiet Rewrite outsi
     assert.match(fn('describeUpdate'), /offer \? apiClient\.updateDescribeOffer\(offer\) : apiClient\.updateDescribeLatest\(\)/);
     // Describe this update sends the key of the offer the section shows; its failure is never a failed check.
     assert.match(SOURCE, /describeUpdate\(action\.mode === 'offer' \? action\.key : null\)/);
-    assert.match(fn('describeUpdate'), /if \(!offer && err\?\.status !== 400/);
+    // (nor one whose unsaved check the refusal reports: that press's own finding is said instead)
+    assert.match(fn('describeUpdate'), /if \(!offer && !unsaved && err\?\.status !== 400/);
     // Beside Update, the hero's Check again is the check that writes nothing (the sidebar's gives way to its badge).
     assert.match(SOURCE, /id="btn-update-primary" hidden><\/button><button type="button" class="btn btn-default" id="btn-update-check" hidden>Check again<\/button>/);
     assert.match(SOURCE, /checkBtn\.hidden = action\?\.id !== 'update' \|\| Boolean\(action\.disabled\);/);

@@ -714,6 +714,9 @@ def _compute_managed_update_status(*, fetch: bool, git_deadline: float | None = 
         )
     except Exception:
         log.debug("managed update status cache save failed", exc_info=True)
+        # Git answered (`check_ok`); the save is its own fact for whoever pressed. The reason belongs in the log.
+        state["check_saved"] = False
+        state["warnings"].append("This update check could not be saved. Other windows may show an older result.")
     return state
 
 
