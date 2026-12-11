@@ -798,13 +798,12 @@ def finish_gate(evidence, verdict, phase, release, ctx=None) -> None:
         record["evidence_errors"].append(reason)
         report_diagnostic(f"PREFLIGHT_EVIDENCE_INCOMPLETE {exc}")
     if cleanup:
-        if hold:
-            retain_tree(cleanup[1], hold)
-        cleanup_status = "unconfirmed"
+        marked = bool(hold) and retain_tree(cleanup[1], hold)
+        cleanup_status, kept_by_release = "unconfirmed", None
         held_root = cleanup[1]
         try:
             if release_allowed:
-                release(*cleanup[:4], hold)
+                kept_by_release = release(*cleanup[:4], hold)
                 if container != cleanup[1] and not cleanup[1].exists():
                     # The workspace owner proved release. Its outside marker still must match before
                     # the enclosing allocation goes; partial/nested holds never reach this branch.
@@ -821,6 +820,17 @@ def finish_gate(evidence, verdict, phase, release, ctx=None) -> None:
                 cleanup_status = "retained"
             else:
                 cleanup_status = "unconfirmed"
+        else:
+            # A whole-root keep, by this gate's hold or the release's own cause (a Git removal that failed or
+            # timed out), is "retained" only with a confirmed marker. Without one no scratch record is written
+            # either: custody would delete an unmarked recorded tree once its task is over. The verdict stands.
+            answered = isinstance(kept_by_release, tuple)
+            if cleanup_status == "retained" and (hold or answered):
+                if not hold:
+                    reason, kept = kept_by_release[0], {}
+                if not (marked or (answered and kept_by_release[1])):
+                    reason = f"{reason}; retention marker not confirmed"
+                    cleanup_status = "unconfirmed"
         record.update(cleanup=cleanup_status, retention_reason=reason)
         if cleanup_status == "retained":
             report_diagnostic(f"PREFLIGHT_RETAINED {held_root}: {reason or 'release incomplete'}")

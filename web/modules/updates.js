@@ -13,8 +13,9 @@ import {
 } from './update_status.js';
 import {
     checkFailure, checkFailureCause, checkingDescription, headlineAction, letterContentKey, requestFailureText,
-    requestView, retainUnreadLetter, shortRange, preflightDescriptionNote, updateLetterView,
+    requestView, retainUnreadLetter, shortRange, preflightDescriptionNote, unsavedRequestWords, updateLetterView,
 } from './update_letter_view.js';
+import { sayUnsavedCheck } from './update_announcement.js';
 import { destroyChatMarkdown, enhanceChatMarkdown, mountChatMarkdown } from './chat_markdown.js';
 import { remoteImpactText, updateEffectsText } from './update_effects.js';
 import { openTaskReference, taskReferenceHtml } from './task_reference.js';
@@ -743,24 +744,33 @@ export function initUpdates({ mount, state, ws, onTabAnswer = null }) {
         pendingRefreshRevision = letterView().partialFor && statusAtPress?.letter?.target_in_offer === true ? statusAtPress.letter.revision : undefined;
         pendingDescription = offer ? 'offer' : 'latest';
         render();
+        let unsaved = null; // this press's own check was not saved: its answer, and what became of the request
         const reply = await (offer ? apiClient.updateDescribeOffer(offer) : apiClient.updateDescribeLatest()).catch((err) => {
             if (saves !== selectionSaves) return;
             recordDescriptionFailure(err, saves); // with no answer saying what became of it, Check and describe is a failed check
-            if (!offer && err?.status !== 400 && !err?.body?.reason) noteCheckFailure(checkFailure(null, statusAtPress, err));
+            if (err?.body?.check_saved === false) unsaved = [err.body, requestFailureText(err)];
+            if (!offer && !unsaved && err?.status !== 400 && !err?.body?.reason) noteCheckFailure(checkFailure(null, statusAtPress, err));
         });
         pendingRefreshRevision = undefined; // From here only the receipt or writer can replace the partial text.
+        if (reply?.update?.check_saved === false) unsaved = [reply.update, unsavedRequestWords(reply)];
         try {
             if (saves !== selectionSaves) return; // The server's request stands, but its reply is not this selection's.
-            if (reply?.update?.update_channel && channelSaved(reply.update.update_channel)) return; // nor one naming another channel than this page read: only a read says which is held
+            // nor one naming another channel than this page read (a refusal after an unsaved check names it too): only a read says which is held
+            const named = (reply?.update || unsaved?.[0])?.update_channel;
+            if (named && channelSaved(named)) return;
+            if (unsaved) sayUnsavedCheck(...unsaved); // tell the initiator without waiting for the passive read
             if (!offer && reply?.update?.check_ok === true && Array.isArray(reply.update.official_tags)) {
                 versions.renderReleases(reply.update.official_tags);
             }
             if (reply?.status === 'check_failed') noteCheckFailure(checkFailure(reply.update, statusAtPress));
-            if (reply?.update?.check_ok === true) tookRead(reply.update, ticket); // the check this press completed is the channel's reading, whatever the read after it does
+            // The check this press completed is the channel's reading, whatever the read after it does; one the server
+            // could not save is only this press's result (said above): the saved status and its writer stay the page's.
+            const reading = reply?.update?.check_ok === true && !unsaved;
+            if (reading) tookRead(reply.update, ticket);
             // This press's answer may precede a status already read through WS. Only fill an unchanged view;
             // a failed check is an attempt fact, never a replacement for durable text or another window's writer.
             const newerRead = latestStatus !== statusAtPress;
-            if (reply?.update && !newerRead && !LETTER_BUSY_PHASES.has(phase)) {
+            if (reply?.update && (reading || reply.update.check_ok !== true) && !newerRead && !LETTER_BUSY_PHASES.has(phase)) {
                 latestStatus = keepUnreadLetter(reply.update); latestTicket = ticket;
             }
             await reconcileDescriptionReply(reply, newerRead ? statusAtPress : latestStatus, saves);
@@ -769,6 +779,7 @@ export function initUpdates({ mount, state, ws, onTabAnswer = null }) {
             render();
         }
         if (saves !== selectionSaves) return; // The selection may have changed during the refresh.
+        if (unsaved) return; // the check and its request have already been reported together
         if (letterRequestNotice && letterSection.hidden) showToast(letterRequestNotice, 'error');
         if (unrefreshedReceipt?.text) {
             if (letterSection.hidden) showToast(unrefreshedReceipt.text, 'info');
@@ -1021,11 +1032,17 @@ export function initUpdates({ mount, state, ws, onTabAnswer = null }) {
                 try {
                     const status = await (options.fetchRemote
                         ? apiClient.updateCheck(latestStatus?.update_channel) : apiClient.updateStatus());
-                    if (saves !== selectionSaves && status?.update_channel !== readChannel) { // it read a selection left meanwhile (channelSaved): one more read says the one held
+                    // Only a passive read can speak for the selection learned while it was out.
+                    if (saves !== selectionSaves && (options.fetchRemote || status?.update_channel !== readChannel)) {
                         statusRefreshNext ||= { fetchRemote: false, preservePhase: options.preservePhase };
                         continue;
                     }
-                    if (status?.update_channel) channelSaved(status.update_channel);
+                    if (status?.update_channel && channelSaved(status.update_channel) && options.fetchRemote) {
+                        // A check's answer naming a channel this page had not read (another window chose it) is of a channel
+                        // this press did not name: neither its facts, its failure nor its unsaved finding are said; one passive read shows the channel now held.
+                        statusRefreshNext ||= { fetchRemote: false, preservePhase: options.preservePhase };
+                        continue;
+                    }
                     // A check that fetched nothing records no facts: the description keeps what it last showed.
                     const read = keepUnreadLetter(status);
                     // A passive 200 whose server could not read its checkout (`status_error`) read the attempt, the version and the
@@ -1035,12 +1052,15 @@ export function initUpdates({ mount, state, ws, onTabAnswer = null }) {
                         ? { ...read, lastConfirmed: confirmed?.words && sameHead(confirmed, status) ? confirmed : null } : read;
                     // The explicit check's own outcome: its failure outlives a newer read queued meanwhile (render).
                     if (options.fetchRemote) noteCheckFailure(data?.check_ok === false ? checkFailure(data, latestStatus) : null);
+                    if (options.fetchRemote && data?.check_saved === false) sayUnsavedCheck(data); // to who pressed Check
                     // An unread listing (including a failed check) cannot erase an earlier observation.
                     if (options.fetchRemote && data.check_ok === true && Array.isArray(data.official_tags)) {
                         versions.renderReleases(data.official_tags);
                     } else if (!officialTagsDiv.childElementCount) {
                         versions.renderReleases(!options.fetchRemote && data.official_tags?.length ? data.official_tags : undefined);
                     }
+                    // A check the server could not save was said as this press's result: the page keeps the saved status, read now.
+                    if (options.fetchRemote && data?.check_saved === false) { statusRefreshNext ||= { fetchRemote: false, preservePhase: true }; continue; }
                     // A newer notice owns the next read; an explicit check's own answer is shown before it.
                     if (statusRefreshNext && !options.fetchRemote) continue;
                     if (!statusRefreshNext && !data.letter_unavailable) unrefreshedReceipt = null;
@@ -1052,7 +1072,11 @@ export function initUpdates({ mount, state, ws, onTabAnswer = null }) {
                     const kept = ['restart_required', 'restart_needed'].includes(phase) ? asked !== phase : phase === 'restarting' || (options.preservePhase && ['updating', 'preflighting'].includes(phase));
                     if (kept) render(); else setPhase(restartNeeded && !data?.update_tx?.active ? 'restart_needed' : '');
                 } catch (err) {
-                    const failedCheck = options.fetchRemote && saves === selectionSaves; // a check of the selection still held
+                    if (options.fetchRemote && saves !== selectionSaves) {
+                        statusRefreshNext ||= { fetchRemote: false, preservePhase: options.preservePhase };
+                        continue;
+                    }
+                    const failedCheck = options.fetchRemote;
                     if (failedCheck) noteCheckFailure(checkFailure(null, latestStatus, err));
                     if (statusRefreshNext) continue;
                     latestStatus = keepUnreadLetter({

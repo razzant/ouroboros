@@ -212,6 +212,8 @@ _PROCESS_KINDS = {
     "ouroboros/extension_process_runner.py::_child_process": "tracked command",
     "ouroboros/marketplace/isolated_deps.py::_run": "tracked command",
     "ouroboros/mermaid_check.py::run": "tracked command",  # one waited Node check, in the turn that sends the text
+    # The gate's one `git worktree add`: published through tracked_start, killed at its bound, retire_tracked measures it.
+    "ouroboros/preflight_runner.py::_add_hermetic_worktree": "tracked command",
     "ouroboros/remote_engines.py::run_tracked": "tracked command",  # one waited SSH step on the tunnel's session
     "ouroboros/remote_engines.py::_open_tunnel": "remote SSH master",
     "ouroboros/tools/shell_process.py::_tracked_subprocess_run": "tracked command",

@@ -17,7 +17,7 @@ import { SHELL_ICONS, fluentIcon } from './page_icons.js';
 import { errorWords } from './ui_primitives.js';
 import { fmt } from './i18n.js';
 import { durationLabel, formatBytes } from './storage_format.js';
-import { createUpdateAnnouncement } from './update_announcement.js';
+import { createUpdateAnnouncement, sayUnsavedCheck } from './update_announcement.js';
 
 // Fail-soft wrapper around the api_client update helpers (the pill must never throw the app).
 async function safe(fn) {
@@ -1213,31 +1213,26 @@ export function initUpdateStatus({ showPage, openDashboardTab, ws, readStatus = 
         note.append(words);
     }
 
-    // A press runs the one check and nothing else (never a description, a preflight, an apply or a restart); a press
-    // while its own selection's check is in flight starts nothing (api_client coalesces the same selection, and this
-    // control waits for the check it started), nor does one while the version is plain text. The press names the
-    // selection it believes current, so a coalesced answer is never another selection's.
     function applyCheckAnswer(status, error, ticket) {
         if (!status) return;  // the request never reached Ouroboros: every fact the row holds still stands
         // This answer owns the row's check axis: a passive read that began before it never paints over it.
         checkAnswered += 1;
-        // Of another installed revision than the row holds (sameHead) the answer speaks only if asked after that reading,
-        // and then it is the reading an earlier-asked one of the HEAD before meets (heldStatusOutranks): it says nothing.
         const otherHead = !sameHead(latest, status);
-        if (otherHead && !(ticket > latestTicket)) return false;
-        // The attempt and its transaction travel together, and an answer that cannot show itself newer than the
-        // attempt the row read leaves both standing: a reply delayed in transit must not erase a stage, a reviewed
-        // resolution or a needed restart that a later read already read.
+        const unsaved = status.check_saved === false;
+        // A new HEAD needs a newer, saved check. Its independently sampled attempt can still be newer.
+        if (otherHead && !unsaved && ticket <= latestTicket) return false;
         const newer = newerAttempt(status.update_progress, latest?.update_progress);
-        if (newer || otherHead) latestTicket = ticket;
+        if (newer || (otherHead && !unsaved)) latestTicket = Math.max(latestTicket, ticket);
         const carried = {};
         for (const key of ATTEMPT_FACTS) {
             const value = newer ? status[key] : latest?.[key];
             if (value !== undefined) carried[key] = value;
         }
-        // Only a completed check of the row's channel establishes its check facts, and only where the row does not
-        // already hold a strictly newer check (another surface's, read here meanwhile): the newer observation speaks
-        // for the channel, whatever order the answers arrive in.
+        if (unsaved) {  // take only the newer attempt pair; a different HEAD still needs a passive read
+            latest = { ...latest, ...carried };
+            return !otherHead;
+        }
+        // Only a completed check can establish the channel's facts, and a newer check stamp outranks it.
         if (!error && status.check_ok === true && typeof status.available === 'boolean'
             && !newerStamp(latest?.checked_at, status.checked_at)) {
             const held = latest || {};
@@ -1254,7 +1249,7 @@ export function initUpdateStatus({ showPage, openDashboardTab, ws, readStatus = 
         // observation like any other, reconciled on the stamp axis after the kept facts: a delayed failed POST never
         // reverts the checkout a later passive read sampled, and a sample the answer minted newer still wins.
         const answer = { ...status };
-        for (const key of CHECK_FACTS) delete answer[key];
+        for (const key of [...CHECK_FACTS, 'check_saved']) delete answer[key];
         const keep = {};
         if (sameHead(latest, status)) for (const key of CHECK_FACTS) if (key in (latest || {})) keep[key] = latest[key];
         latest = { ...answer, ...keep, ...checkoutObservations(status), ...carried };
@@ -1276,8 +1271,7 @@ export function initUpdateStatus({ showPage, openDashboardTab, ws, readStatus = 
     async function press() {
         if (channelUnknown || checker.hidden || !updatesOffered(latest)) return;
         const epoch = channelEpoch;
-        // One check in flight per selection: the row's current one. A press whose selection the row has already left
-        // (an accepted save moved it on) no longer holds this row busy, so the selection it holds now is pressable.
+        // A press sends only Check. The one in flight holds its own selection, not a newly saved one.
         if (busyEpoch === epoch) return;
         const selection = String(latest?.update_channel || '');
         busyEpoch = epoch;
@@ -1295,25 +1289,21 @@ export function initUpdateStatus({ showPage, openDashboardTab, ws, readStatus = 
         }
         if (busyEpoch === epoch) busyEpoch = null;
         if (disposed) return;
-        // The row's channel moved on while this press was in flight (an accepted save, and its own read naming the new
-        // selection): this answer speaks of the selection the row has left, so it writes no outcome and clears no
-        // busy state — the newer press's own answer owns both, and the save's read already observed the new state.
+        // The accepted save already owns its read; this old press changes neither words nor the new press's busy state.
         if (epoch !== channelEpoch) return;
         const lastGood = String(latest?.checked_at || '');
-        // The answer belongs to the selection its press named, on the epoch that named it: while the row still
-        // holds both, it is this row's answer; once the row's channel has moved (the setting changed elsewhere and
-        // a read showed it, or the row learned another one), the reply speaks of a channel the row has left, and it
-        // contributes neither facts nor words — a stale rejection no less than a stale response: its own result is
-        // not attributed to the channel the row holds now. A resolved POST that itself names another channel says
-        // the check ran after a parallel change the row has not read: it is discarded the same way, and one passive
-        // re-read — never a second POST — observes the state that change left behind.
-        const answeredChannel = status && typeof status === 'object' ? String(status.update_channel || '') : '';
+        // Discard both facts and words for a channel the row has left or the press did not name.
+        const answeredChannel = String(status?.update_channel || '');
         const foreign = Boolean(selection) && Boolean(answeredChannel) && answeredChannel !== selection;
-        const holdsSelection = epoch === channelEpoch && String(latest?.update_channel || '') === selection;
+        const holdsSelection = String(latest?.update_channel || '') === selection;
         const ours = holdsSelection && !foreign;
         const took = ours && applyCheckAnswer(status, error, ticket) !== false;
-        if (took && !error && status.check_ok === true) shareStatusRead(latest, ticket, 'row');
-        outcome = took ? checkOutcome(status, error) : null;
+        // A check the server could not save is said once as this press's own finding (of the row's channel, even if a
+        // reading taken meanwhile holds the row), and is never the row's status, outcome or other surfaces' news.
+        const unsaved = ours && status?.check_saved === false;
+        if (took && !error && status.check_ok === true && !unsaved) shareStatusRead(latest, ticket, 'row');
+        if (unsaved) sayUnsavedCheck(status);
+        outcome = took && !unsaved ? checkOutcome(status, error) : null;
         if (outcome) {
             outcome.channel = String(status?.update_channel || selection || '');
             if (outcome.kind === 'failed' && !outcome.lastGood) outcome.lastGood = lastGood;
@@ -1328,7 +1318,8 @@ export function initUpdateStatus({ showPage, openDashboardTab, ws, readStatus = 
                 }, upToDateMs);
             }
         }
-        if (foreign && holdsSelection) refresh();
+        // A foreign reply or an unsaved reply from another HEAD is not a status read. Read again without a second POST.
+        if ((foreign && holdsSelection) || (unsaved && !took)) refresh();
         renderPill();
     }
 

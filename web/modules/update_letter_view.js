@@ -141,6 +141,19 @@ export function requestFailureText(err) {
         : `This press received no confirmation (${detail}); whether it requested a description is unknown.`;
 }
 
+/** What became of the description Check and describe asked for, said after its check could not be saved: only the
+ * answer's own task and range. A writer already at work is never claimed for the update this press found. */
+export function unsavedRequestWords(reply) {
+    const params = { task: reply?.task_id, range: shortRange(reply?.key || reply?.checked_key) };
+    switch (reply?.status) {
+    case 'queued': return fmt('A description of {range} was requested (task {task}).', params);
+    case 'writing': return fmt('Task {task} was already asked to describe {range}; no new task was requested.', params);
+    case 'current': return fmt('A saved description already covers {range}; no task was requested.', params);
+    case 'no_update': case 'check_failed': return fmt('No description was requested.');
+    default: return fmt('Whether a description was requested is unknown.');
+    }
+}
+
 // The transient record of an explicit check that did not complete: what failed, when, and the last good check it left
 // in place. The headline says it over that check's own answer; once a newer read replaced that answer, the hint and
 // the description's Details keep saying it, until a later check of this panel or a read of a check recorded since (render).
