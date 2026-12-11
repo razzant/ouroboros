@@ -1,7 +1,7 @@
 {
   "schema": "windows-peer-functional/cases/2",
   "product_repository": "razzant/ouroboros",
-  "product_sha": "94ae798d136ffe9ba583488d9fd63ccd89bb96c3",
+  "product_sha": "deb4f381f86676b905e3dfc7e2f33ddcd35f2d2e",
   "jobs": [
     "pin",
     "guest-image",

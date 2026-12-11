@@ -2,7 +2,7 @@
 
 This run checks ordinary, authorized use of links between computers when one of them runs native Windows. It is not the full qualification.
 
-**Status: never run.** Nothing here has been executed on Windows or in CI. The files were checked offline: compiled, self-tests of the judges, the checker on synthetic records, the workflow's job list against `cases.json`.
+On `94ae798d`, [the first functional run](https://github.com/razzant/ouroboros/actions/runs/48708676191) passed both Windows/Linux pairing suites (7/7 and 4/4) and the same-host Windows checks (3/3). Three of the 62 ordinary Windows tests failed. All three failed again before and passed after [the fixture-only correction](https://github.com/razzant/ouroboros/actions/runs/48712603392). The manifest now pins the corrected PR head. An overall pass requires a complete run at that pin; the attended procedure remains separate.
 
 QUAL-18, the earlier qualification (GitHub run 48379504357, product 1407d66df), is **FAIL**; a result here does not change it. The earlier manifest is archived separately and is not part of this run.
 
