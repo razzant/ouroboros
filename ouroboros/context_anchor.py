@@ -354,6 +354,25 @@ def measured_units(refused_density: Optional[float], measurement: Any,
                  for value in tokens)
 
 
+def admission_price(plan: Any, raw_input: int, *, anchor: Optional[InputAnchor] = None,
+                    refused_density: Optional[float] = None, reasoning_effort: str = "") -> Tuple[Any, float, str, Any]:
+    """``(price, density, basis, anchor used)`` at which ``context_measurement.measure_main_fit`` admits a request of
+    ``raw_input`` estimated tokens: an estimator window raw; a refusal's own density while its passes size it; else this
+    conversation's anchor (it carries its accepted U, so a send's image preparation stays counted, never priced twice);
+    else the route's witness or start count at that size (``start_density``: another size can read another band)."""
+    from ouroboros.capability_evidence import canonical_evidence_root
+    from ouroboros.context_measurement import start_density
+
+    estimator = plan.window_basis == "estimator"
+    used = anchor if not estimator and not refused_density else None
+    density, basis = ((1.0, "cold_estimate") if estimator else
+                      (float(refused_density), "refused_input") if refused_density else
+                      (float(used.density), "fresh_route_usage") if used is not None else
+                      start_density(canonical_evidence_root(), plan.route_fp, plan.model,  # its own count
+                                    plan.view_kind, raw_input, getattr(plan, "cold_sample", None), reasoning_effort))
+    return (used.measure if used is not None else lambda raw: math.ceil(raw * density)), density, basis, used
+
+
 #: The acting route's round needing size recovery (``context_renewal`` reads it).
 CONTEXT_REFUSAL_ROUND_KEY = "_context_refusal_round"
 

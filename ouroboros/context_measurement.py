@@ -240,7 +240,8 @@ def _cold_start_sample(forms, usable, sendable):
                                                          reasoning_effort=forms.effort, chars=True)
 
 
-def _instance_count(rows, schemas=None, *, effort: str = "", role: str = "main") -> int:
+def _instance_count(rows, schemas=None, *, effort: str = "", role: str = "main", clock_policy: Any = None,
+                    calibrate: bool = True, with_window: bool = False) -> Any:
     """The serving instance's exact count of these rows, or 0. ``rows`` may instead render them (None: nothing to
     count), or ``(rows, schemas)`` where no ``schemas`` are given, once the slot is held, so nothing is rendered for a
     count that cannot open; the count goes to the port of the slot it holds (Astra r13). The helper price a count
@@ -254,8 +255,9 @@ def _instance_count(rows, schemas=None, *, effort: str = "", role: str = "main")
     receipt as calibration (``context_timing.calibration``). The candidate is the ordinary copy, by name
     (``alternating=False``): an estimate prices that copy and is no sender, so it neither reads nor writes a strict
     route's record (``local_role_order``: the three senders alone, council S4), and turns a strict template refuses
-    leave no count."""
+    leave no count. A renewal counts a Main view at its ``clock_policy``, uncalibrated; ``with_window`` adds the window."""
     import contextvars
+    from contextlib import nullcontext
 
     from ouroboros.context_budget import LocalContextTooLargeError
     from ouroboros.llm import LLMClient
@@ -263,28 +265,31 @@ def _instance_count(rows, schemas=None, *, effort: str = "", role: str = "main")
     from ouroboros.model_concurrency import _attempt_measurement_slot, _chosen_cap, built_in_route
     from ouroboros.send_clock import MainSendClock
 
-    def count(sent, schemas) -> int:
-        with calibration(), MainSendClock(None).bound():  # a planning count stamps no clock line of a Main call
+    def answer(facts, window="context_window"):  # the exact count; ``with_window``, beside the window that counted it
+        counted = int(facts.get("input_tokens") or 0)
+        return (counted, int(facts.get(window) or 0) if counted else 0) if with_window else counted
+
+    def count(sent, schemas):  # a planning count stamps no clock line of a Main call; a Main view's count, its own
+        with (calibration() if calibrate else nullcontext()), MainSendClock(clock_policy).bound():
             target, _candidate = LLMClient()._prepared_local_candidate(
                 sent, schemas, MAIN_LOOP_MAX_TOKENS, "auto", None, effort, held=True, base_url=queue["base_url"],
                 alternating=False, model_role=role)  # the ordinary copy by name; the work's switch, as sent
         measured = target.get("local_input_measurement") or {}
-        return int(measured.get("input_tokens") or 0) if measured.get("input_is_exact") else 0
+        return answer(measured if measured.get("input_is_exact") else {})
 
     cap, queue = _chosen_cap(), built_in_route()  # the queue its generations stand in
-    held = _attempt_measurement_slot(queue["usage_model"], queue) if cap is None or cap > 0 else None
+    held = _attempt_measurement_slot(queue["usage_model"], queue) if queue and (cap is None or cap > 0) else None
     if held is None:  # busy, or no queue at all: a generation may hold the server
-        return 0
+        return answer({})
     try:
         sent = rows() if callable(rows) else rows
         if schemas is None and sent is not None:  # a renderer that knows its schemas once it rendered
             sent, schemas = sent
-        return 0 if sent is None else contextvars.copy_context().run(count, sent, schemas)
+        return answer({}) if sent is None else contextvars.copy_context().run(count, sent, schemas)
     except LocalContextTooLargeError as refused:  # an uncut request over the window was still counted exactly
-        return int((refused.refused_candidate or {}).get("input_tokens") or 0)
+        return answer(refused.refused_candidate or {}, "context_window_tokens")
     finally:
-        if held is not None:
-            held.close()
+        held.close()
 
 
 def exact_view_fits(view, schemas, usable: Optional[int], start: Any) -> bool:
@@ -813,7 +818,8 @@ def measure_main_fit(
     candidate actually gets is ``reply_allowance_tokens``. Recorded target facts compare the whole
     candidate; reclaim goal, reply and tool delivery size without a directly required handbook.
     """
-    from ouroboros.capability_evidence import canonical_evidence_root, is_known
+    from ouroboros.capability_evidence import is_known
+    from ouroboros.context_anchor import admission_price
     from ouroboros.context_budget import (
         OWNER_LOW_TARGET_TOKENS, OWNER_NANO_TARGET_TOKENS, context_mode_limits, main_reply_ceiling, main_reply_may_grow,
         reply_allowance_tokens,
@@ -822,14 +828,9 @@ def measure_main_fit(
     shape = dict(provider=plan.provider, reasoning_effort=reasoning_effort,
                  base_url=getattr(plan, "route_base_url", ""), api_surface=getattr(plan, "route_api_surface", ""))
     raw_input = estimate_context_prompt_tokens(messages, tools, **shape)
-    anchored = anchor is not None and plan.window_basis != "estimator" and not refused_density
-    density, basis = ((1.0, "cold_estimate") if plan.window_basis == "estimator" else
-                      (float(refused_density), "refused_input") if refused_density else
-                     (float(anchor.density), "fresh_route_usage") if anchor is not None else
-                      start_density(canonical_evidence_root(), plan.route_fp, plan.model,  # its own count
-                                    plan.view_kind, raw_input, getattr(plan, "cold_sample", None), reasoning_effort))
-    # The anchor carries its accepted U: a send's image preparation stays counted, never priced twice.
-    price = anchor.measure if anchored else lambda raw: math.ceil(raw * density)
+    price, density, basis, used = admission_price(plan, raw_input, anchor=anchor, refused_density=refused_density,
+                                                  reasoning_effort=reasoning_effort)
+    anchored = used is not None
     estimated_input = price(raw_input)
     ceiling = int(plan.output_reserve_tokens or 0)
     nano = profile.endswith("_nano")

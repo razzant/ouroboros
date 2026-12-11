@@ -27,9 +27,16 @@ def _texts(content):
     return [block["text"] for block in content if isinstance(block, dict) and block.get("type") == "text"]
 
 
+def _staged_original(chat):
+    from ouroboros.artifacts import task_artifact_dir_path
+
+    [staged] = (task_artifact_dir_path(chat.data, "media-task") / "attachments").iterdir()
+    return staged.resolve(strict=True)
+
+
 @pytest.mark.parametrize("name,raw,wire_type", [
     ("clip.mp4", MP4, "video_url"), ("voice.ogg", OGG, "input_audio"), ("voice.wav", _wav(), "input_audio"),
-    ("scan.pdf", PDF, "file")])
+    ("scan.pdf", PDF, "file")], ids=["mp4", "ogg", "wav", "pdf"])
 def test_the_lead_receives_the_original_in_its_ordinary_send(chat, name, raw, wire_type):
     _catalog(_ALL)
     content = chat.message((name, raw))
@@ -37,7 +44,11 @@ def test_the_lead_receives_the_original_in_its_ordinary_send(chat, name, raw, wi
     digest = hashlib.sha256(raw).hexdigest()
     assert base64.b64encode(raw).decode()[:40] not in json.dumps(content)
     [reference] = [text for text in _texts(content) if digest in text]
-    assert f"{len(raw)} bytes" in reference and "attachments/" in reference
+    assert f"{len(raw)} bytes" in reference
+    # The transcript names the staged file by its native path, not the manifest's relative handle.
+    staged = _staged_original(chat)
+    assert staged.read_bytes() == raw
+    assert reference.endswith(f"original: {staged}]")
     request, body = chat.wire(chat.send(content))
     assert request.url == "https://openrouter.ai/api/v1/chat/completions"
     assert body["model"] == "google/gemini-fixture"
@@ -122,8 +133,10 @@ def test_the_note_s_path_asks_the_chosen_vision_model_through_vlm_query(chat, mo
     _catalog(["text", "image"])
     monkeypatch.setenv("OUROBOROS_MODEL_VISION", "openrouter::google/gemini-vision-fixture")
     content = chat.message(("clip.mp4", MP4))
-    note = json.dumps(chat.send(content))
-    path = note.split("vlm_query file_path=", 1)[1].split(" asks", 1)[0]
+    prepared = chat.send(content)
+    [note] = [text for row in prepared for text in _texts(row["content"]) if "vlm_query file_path=" in text]
+    path = str(_staged_original(chat))
+    assert f"vlm_query file_path={path} asks the Vision model" in note
     registry = ToolRegistry(repo_dir=chat.data / "repo", drive_root=chat.data)
     registry._ctx.task_id = "media-task"
     registry._ctx.active_model = GEMINI

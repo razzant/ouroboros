@@ -278,7 +278,10 @@ def test_a_second_renewal_keeps_the_first_renewals_index_until_a_newer_note(tmp_
 
 @pytest.mark.parametrize(("provider", "effort"), [("openai", "high"), ("openai", "none"), ("openrouter", "high")])
 def test_renewal_and_presend_measure_the_same_provider_effort_shape(tmp_path, monkeypatch, provider, effort):
+    import copy
+
     from ouroboros import capability_evidence as ce, context_fit as cf, loop
+    from ouroboros.loop_messages import append_context_facts
     from ouroboros.context_renewal import renewal_view
     from ouroboros.context_window import WindowLimit, WindowRecord
     from ouroboros.loop_model_call import _measure_round_main_fit
@@ -304,15 +307,24 @@ def test_renewal_and_presend_measure_the_same_provider_effort_shape(tmp_path, mo
     canonical = lambda rows: cf.estimate_context_prompt_tokens(rows, schemas)
     seed, record = renewal_view(messages, observation=None, drive_root=tmp_path, task_id="renewal", measure=canonical)
     assert record and len(seed) < len(messages)
-    # A fixed input window holds the canonical seed, but not OpenAI reasoning's longer custom catalog.
-    usable = canonical(seed) + 100
-    input_limit = WindowLimit(usable, "input", "metadata")
-    plan = replace(plan, window_tokens=usable, window_record=WindowRecord(
-        plan.route_fp, input=input_limit, declared=(input_limit,)))
     tools = SimpleNamespace(_ctx=SimpleNamespace(messages=messages, context_fit_plan=plan))
     ctx = SimpleNamespace(messages=messages, accumulated_usage={}, drive_root=tmp_path,
         drive_logs=tmp_path / "logs", task_id="renewal", round_idx=12, event_queue=None, tool_schemas=schemas,
         context_fit_plan=plan, active_model=plan.model, active_context_mode="max", active_effort=effort, tools=tools)
+
+    def sent(rows):  # ``rows`` as the next round's send carries them, sealed, the facts row its dispatch appends
+        nxt = SimpleNamespace(**{**vars(ctx), "messages": copy.deepcopy(rows), "round_idx": ctx.round_idx + 1,
+                                 "accumulated_usage": dict(ctx.accumulated_usage)})
+        nxt.tools = SimpleNamespace(_ctx=SimpleNamespace(**{**vars(tools._ctx), "messages": nxt.messages}))
+        loop.seal_task_transcript(nxt.messages)
+        append_context_facts(nxt)
+        return nxt
+    # A fixed input window holds the canonical seed as that send carries it, but not OpenAI reasoning's longer custom
+    # catalog.
+    usable = canonical(sent(seed).messages) + 100
+    input_limit = WindowLimit(usable, "input", "metadata")
+    ctx.context_fit_plan = tools._ctx.context_fit_plan = plan = replace(plan, window_tokens=usable,
+        window_record=WindowRecord(plan.route_fp, input=input_limit, declared=(input_limit,)))
     before = _measure_round_main_fit(ctx, automatic_pass_used=True).measurement
     assert before.capacity_deficit_tokens > 0
     ctx.accumulated_usage["_context_refusal_round"] = ctx.round_idx
@@ -320,6 +332,7 @@ def test_renewal_and_presend_measure_the_same_provider_effort_shape(tmp_path, mo
     monkeypatch.setattr(loop, "_emit_checkpoint_event", lambda *_a, **_kw: events.append(_a[-1]))
     assert renew_after_refusal(ctx, tools)
     after = _measure_round_main_fit(ctx, automatic_pass_used=True).measurement
+    assert _measure_round_main_fit(sent(messages), automatic_pass_used=True).measurement.capacity_deficit_tokens == 0
     cut = any(row.get(HOST_CONTEXT_KIND_KEY) == "context_physical_cut" for row in messages)
     parts = largest_parts_text(largest_parts(ctx, measured=True))
     schema_shape = cf.tool_schema_tokens(schemas, provider=provider, reasoning_effort=effort)
