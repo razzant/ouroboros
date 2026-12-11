@@ -882,6 +882,8 @@ def conversation_exception_terminal(agent: Any, task: Dict[str, Any], exc: BaseE
     except Exception:
         log.warning("Pause evidence of turn %s is unreadable; recovery decides its exception", task_id, exc_info=True)
         return
+    if getattr(exc, "attempt_lost", False):  # its view's job died mid-read: an unrecorded death, the lane readmits it
+        return
     before_start = bool(getattr(exc, "before_task_start", False))
     control = str(getattr(exc, "control_reason", "") or "")
     stopped = before_start and control in {"cancelled", "finalize_requested"}

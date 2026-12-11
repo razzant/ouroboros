@@ -376,6 +376,7 @@ def request_worker_owned_stops(drive_root):
     for module_name, method, manager in (
         ("ouroboros.tools.shell_process", "kill_all_tracked_subprocesses", False),
         ("ouroboros.workspace_executor", "kill_all_foreground", False),
+        ("ouroboros.memory_view_job", "stop_jobs", False),
         ("ouroboros.tools.services", "kill_all_services", False),
         ("ouroboros.extension_companion", "panic_kill_all", False),
         ("ouroboros.claudexor_daemon", "get_owned_daemon", True),
@@ -479,6 +480,11 @@ def worker_main(wid: int, in_q: Any, out_q: Any, repo_dir: str, drive_root: str,
                               before_exit=lambda: request_worker_owned_stops(drive_root))
     except Exception:
         pass
+    # This worker's memory views are captured by short jobs (``memory_view_job``): a read that grows with the
+    # installation's history stays in no process that outlives it. A module changed on disk from here on is another source.
+    from ouroboros import memory_view_job
+
+    memory_view_job.JOBS_SINCE = time.time()
     # Stream this worker's append_jsonl log lines to the dashboard Logs panel.
     # The WS log sink lives only in the main process, so without this every
     # worker-task log line (queued/evolution/review/subagent) is written to file
@@ -753,6 +759,9 @@ def run_worker_task(agent: Any, task: dict, *, wid: int, out_q: Any, repo_dir: s
         task_queue.end_turn()  # after its returned events are stamped: late rows keep the address, the hooks go
         if hasattr(catalog, "copy_for"):
             runner.tools = catalog
+        from ouroboros import memory_view_job
+
+        memory_view_job.release_turn()
     _drain_dialogue_retry()
     if task_drive_root != str(drive_root):
         _release_drive_stores(task_drive_root)
@@ -872,6 +881,8 @@ def _record_task_exception(runner: Any, task: dict, exc: Exception, pool_drive_r
     except Exception:
         log.warning("Pause evidence of task %s is unreadable; recovery decides its exception",
                     task.get("id"), exc_info=True)
+        return
+    if getattr(exc, "attempt_lost", False):  # its view's job died mid-read: an unrecorded death, as the worker's own
         return
     try:
         from ouroboros.agent import _task_exception_terminal

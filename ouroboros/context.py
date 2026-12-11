@@ -1329,33 +1329,28 @@ def _deep_review_pointer(path: pathlib.Path, reader: Callable[[], str]) -> str:
 def _capture_memory_view(task: Dict[str, Any], canonical_root: pathlib.Path, ctx: Any, *,
                          declared: bool = False, rendered: Optional[list] = None,
                          budget_capture: Optional[dict] = None) -> Tuple[Any, Any]:
-    """``(ViewSpec, the captured view)``, captured once from the canonical root: the capture as its canonical JSON
-    gives it back (``memory_view_job.canonical_view``), the one instance every reader of this plan reads; a budget
-    read's own passive capture as it is (the meter holds it, the core none).
+    """``(ViewSpec, the captured view)``, captured once from the canonical root (``memory_view_job.held_view``): the
+    capture as its canonical JSON gives it back, the one instance every reader of this plan reads; a budget read's
+    own passive capture as it is, read in this process (the meter holds it, the core none).
 
     A declared request's spec is the role's with its omissions (``_declared_omissions``). ``rendered`` receives the
-    rows of my human's words the view printed (``capture_memory_view``). A default child's view holds the story level
-    its parent carried (``story_floor``), which every start walk of this capture reads
-    (``memory_floor.inherited_pairs``)."""
-    from dataclasses import replace
-    from ouroboros.memory_floor import carried_story_floor
-    from ouroboros.memory_view import capture_memory_view
-    from ouroboros.memory_view_job import canonical_view
+    rows of my human's words the view printed (``capture_memory_view``)."""
+    from ouroboros.memory_view_job import held_view
 
     spec = _view_spec(task, canonical_root, ctx)
     if declared:
         spec = _declared_omissions(task, spec)
     if budget_capture is not None:
+        from dataclasses import replace
+        from ouroboros.memory_view import capture_memory_view
+
         # Open conversations and the current assignment are work, not standing memory. No legacy import or owner-row
         # staging for this read; keep the Main room identity so labelled late reviews and claimed heads still match.
         spec = replace(spec, room_page=False, room_lanes=False, origin_words=False, other_conversations=False, owner_words=False)
         snapshot = capture_memory_view(canonical_root, task, spec, activate=False)
         budget_capture["memory_view"] = snapshot
         return spec, snapshot  # the meter holds this object; the core holds none (below)
-    snapshot = capture_memory_view(canonical_root, task, spec, rendered=rendered)
-    if spec.role == "child" and spec.story and task.get("story_floor"):  # an integrating focus holds the whole (P1)
-        snapshot = replace(snapshot, story_floor=carried_story_floor(task["story_floor"]))
-    return spec, canonical_view(snapshot)
+    return spec, held_view(canonical_root, task, spec, rendered=rendered)
 
 
 def _view_spec(task: Dict[str, Any], canonical_root: pathlib.Path, ctx: Any) -> Any:
@@ -1473,9 +1468,11 @@ def _record_memory_view(env: Any, memory: Memory, task: Dict[str, Any], ctx: Any
     kind, observed = getattr(plan, "window_evidence", ("", ""))  # live, recorded, pool or unknown, and how old
     age = _age_seconds(observed) if observed else None
     evidence = {"window_evidence": {"kind": kind, "age_s": round(age) if age is not None and age != float("inf") else None}}
+    job = vars(plan.core.memory_view).get("_job") if getattr(plan.core, "memory_view", None) is not None else None
     if not append_jsonl(root / "logs/events.jsonl", {"ts": utc_now_iso(), "type": "context_memory_view", "code": _running_code(),
                                                      "task_id": str(task.get("id") or ""), **facts,
-                                                     **(evidence if kind else {}), **section_spans()}):
+                                                     **(evidence if kind else {}), **section_spans(),
+                                                     **({"view_job": job} if job else {})}):
         log.warning("Context memory view receipt could not be written")
     return facts
 

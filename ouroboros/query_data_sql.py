@@ -314,7 +314,7 @@ def _communicate(proc, scratch, seconds, *, source_seconds=None):
             pass
 
 
-def _interpreter(env):
+def child_interpreter(env):
     """The interpreter the child runs as ITSELF, so the deadline's kill and reap reach the reader.
 
     A Windows venv's ``python.exe`` is a redirector that runs the base interpreter as its child: reaped,
@@ -340,7 +340,7 @@ def run_sql(ctx, root, *, db, query, max_rows, max_bytes, snapshot, timeout_sec)
            or key.startswith(CONTAINMENT_ENV_PREFIX)}
     env.update(PYTHONDONTWRITEBYTECODE="1", PYTHONPATH=str(repo),
                OUROBOROS_DATA_DIR=str(root), OUROBOROS_REPO_DIR=str(repo), **lifeline_parent_env())
-    python = _interpreter(env)
+    python = child_interpreter(env)
     with tempfile.TemporaryDirectory(prefix="query-data-") as scratch:
         request = dict(root=str(root), db=db, query=query, max_rows=max_rows, max_bytes=max_bytes,
                        snapshot=snapshot, timeout_sec=timeout_sec, scratch=scratch, supervised=True)

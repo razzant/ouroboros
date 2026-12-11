@@ -208,6 +208,7 @@ _PROCESS_KINDS = {
     "ouroboros/workspace_executor.py::_handed_off_popen": "executor process",
     "ouroboros/tools/shell_process.py::execute_local_gated.spawn": "executor process",  # the memory-gated start
     "ouroboros/query_data_sql.py::run_sql": "data query",
+    "ouroboros/memory_view_job.py::_from_job": "view job",
     "ouroboros/skill_publish_scanner.py::_run_capture": "publish scanner",
     "ouroboros/skill_publish_scanner.py::_run_detect": "publish scanner",
     "ouroboros/extension_process_runner.py::_child_process": "tracked command",
@@ -347,6 +348,16 @@ _STOPPERS = {
                   "or naturally",
                   "lifeline: under a Windows launcher the generation's Job, retired at the server's exit, can end it",
                   "next start: a query still running is a task row the next start reaps"),
+        "fault": ("teardown: stop_owned_work", "cleanup: stop_owned_work"),
+    },
+    "view job": {  # a worker's capture of one memory view, in its own group; it lives for that one read
+        "quit": ("teardown: stop_owned_work", "teardown: kill_workers"),
+        "restart": ("cleanup: stop_owned_work", "owner restart: stop_owned_work", "cleanup: kill_workers"),
+        "panic": ("panic: kill_worker_tree", "worker exit: ouroboros.memory_view_job.stop_jobs",
+                  "lifeline: on POSIX its parent lifeline ends it once the worker is gone",
+                  "exits: a direct Windows server gives it no lifeline; it ends with its one read, its pipe closed",
+                  "lifeline: under a Windows launcher the generation's Job, retired at the server's exit, can end it",
+                  "next start: a job still running is a task row the next start reaps"),
         "fault": ("teardown: stop_owned_work", "cleanup: stop_owned_work"),
     },
     "publish scanner": {  # a task scan in its own session (POSIX) or group, or the owner's preflight on a server thread

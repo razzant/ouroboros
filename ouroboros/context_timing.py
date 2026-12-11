@@ -219,6 +219,22 @@ def carry_spans(prefix: str, receipt: Optional[Dict[str, Dict[str, int]]]) -> No
         span[1] += cpu.get(name, 0) / 1000
 
 
+def join_window(receipt: Optional[Dict[str, Dict[str, int]]]) -> None:
+    """Add a window measured in another process for this one (its ``section_spans``: a memory view's job) to the
+    window being measured, under the same names; its ``total`` is that process's own and stays out."""
+    spans, window = _SPANS.get(), _WORK.get()
+    if spans is None or window is None or not receipt:
+        return
+    cpu = receipt.get("sections_cpu_ms") or {}
+    for name, wall in (receipt.get("sections_ms") or {}).items():
+        if name != TOTAL:
+            span = spans.setdefault(name, [0.0, 0.0])
+            span[0] += wall / 1000
+            span[1] += cpu.get(name, 0) / 1000
+    for verb, n in (receipt.get("work") or {}).items():
+        window[0][verb] = window[0].get(verb, 0) + n
+
+
 def prologue_step(slot: Any, name: str, step: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
     """``step(*args, **kwargs)`` measured under ``name`` in a window of its own, raised or not, its spans added to
     ``slot._round_prologue``: work done before a round's window opens, which that window names ``prologue.<name>``."""
