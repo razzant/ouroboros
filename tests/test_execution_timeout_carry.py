@@ -122,6 +122,7 @@ def test_crash_retry_carries_execution_once_through_assignment(tmp_path, monkeyp
 def _packed_working_checkpoint(tmp_path, monkeypatch, *, pending_call=False):
     from ouroboros import evidence_packs as packs
     from ouroboros import working_checkpoint as wc
+    from tests import _legacy_packs as legacy
     from tests.test_working_checkpoint_shared import _manifest, _state_fixture
 
     job, _events = _reserved_job(tmp_path, monkeypatch)
@@ -135,8 +136,11 @@ def _packed_working_checkpoint(tmp_path, monkeypatch, *, pending_call=False):
     assert wc.save_round(limit, "pre_effect" if pending_call else "post_batch")
     checkpoint = wc.checkpoint_path(tmp_path, task_id, 1)
     expected = wc.read_working(tmp_path, task_id, 1)[1]["messages"]
+    legacy.as_an_earlier_body_wrote_it(tmp_path)  # only another task's pack can then hold the part
     part = _manifest(tmp_path, task_id)["shared_parts"][0]
-    packs.write_pack(tmp_path, "other-task", 1, [{key: part[key] for key in ("sha256", "kind", "size")}])
+    ref = {key: part[key] for key in ("sha256", "kind", "size")}
+    raw = packs.blob_bytes(tmp_path, {**ref, "encoding": "gzip"})
+    legacy.write_pack(tmp_path, "other-task", 1, [{**ref, "data": raw}])
     packs.ensure_index(tmp_path)
     (tmp_path / "observability" / "blobs" / f"{part['sha256']}.json.gz").unlink()
     assert wc.read_working(tmp_path, task_id, 1)[1]["messages"] == expected
@@ -174,7 +178,7 @@ def _index_cannot_answer(root, how):
     (packs.packs_dir(root) / packs.INDEX_NAME).unlink()
     with store.acquisition_budget(0):
         yield
-    packs.ensure_index(root)  # ``evidence_packer.pack_sweep``'s one builder
+    packs.ensure_index(root)  # the index builder, as the packing pass ran it
 
 
 @pytest.mark.parametrize("index", ["readable", "busy", "rebuild"],

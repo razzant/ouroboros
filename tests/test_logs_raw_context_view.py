@@ -18,6 +18,7 @@ import pytest
 from ouroboros.outcomes import public_task_result
 from tests._logs_raw_shared import client, preview, read, write
 from tests._store_shared import seed_result
+from tests._source_store_helpers import delete_source
 
 
 def _messages():
@@ -281,7 +282,7 @@ def test_a_receipt_that_does_not_match_leaves_the_stored_event_readable_with_an_
 
         rel = str(source["path"])
         raw = tss.get_source_bytes(tmp_path, "view-task", rel)
-        tss.delete_source(tmp_path, "view-task", rel)
+        delete_source(tmp_path, "view-task", rel)
         tss.put_source(tmp_path, "view-task", rel, raw.replace(b'"u2"', b'"u3"'), category="context_checkpoints", source_id="bad")
     response = read(http, row)
     assert response.status_code == 200, response.text
@@ -301,7 +302,7 @@ def test_a_missing_receipt_is_an_explicit_gap_over_the_still_readable_stored_eve
     rel = str(source["path"])
     kept = tss.get_source_bytes(tmp_path, "view-task", rel)
     assert isinstance(kept, bytes)
-    tss.delete_source(tmp_path, "view-task", rel)
+    delete_source(tmp_path, "view-task", rel)
     response = read(http, row)
     assert response.status_code == 200, response.text
     page = response.json()
@@ -318,10 +319,9 @@ def test_a_missing_receipt_is_an_explicit_gap_over_the_still_readable_stored_eve
 
 
 def test_a_reconstruction_with_nothing_absent_reads_no_receipt(tmp_path):
-    from ouroboros import task_source_store as tss
 
     _, source = stored_event(tmp_path, source_refs=["final"], selected_unit_ids=["final"])
-    tss.delete_source(tmp_path, "view-task", source["path"])
+    delete_source(tmp_path, "view-task", source["path"])
     http = client(tmp_path)
     page = read(http, context_row(preview(http))).json()
     assert (page["representation"], page["unavailable_fields"], page["unavailable_reason"]) == ("reconstructed", [], "")

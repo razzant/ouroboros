@@ -846,6 +846,7 @@ def test_a_packed_task_reads_its_selected_sources_from_its_own_packs(evidence_co
     import threading
 
     from ouroboros import artifacts, evidence_packs, store
+    from tests import _legacy_packs as legacy
 
     ctx = evidence_context
     full = "Full observed result\n" + "x" * 20000 + "\nDECISIVE_END"
@@ -856,12 +857,11 @@ def test_a_packed_task_reads_its_selected_sources_from_its_own_packs(evidence_co
     call.update(result=full[:100], result_partial=True, result_source_ref=primary_ref)
     (artifacts.task_artifact_dir_path(ctx.drive_root, ctx.task_id) / primary_ref["path"]).unlink()
     model_response(ctx, "after", "Recorded visible assessment")
-    members = evidence_packs.loose_members(ctx.drive_root, ctx.task_id)
-    pack, sidecar = evidence_packs.write_pack(ctx.drive_root, ctx.task_id, 1, members)
-    evidence_packs.ensure_index(ctx.drive_root)  # the pass's one rebuild, before its writer (``index_upsert``)
-    evidence_packs.index_upsert(ctx.drive_root, pack, sidecar)
+    members = legacy.task_members(ctx.drive_root, ctx.task_id)
+    pack, sidecar = legacy.write_pack(ctx.drive_root, ctx.task_id, 1, members)
+    legacy.index(ctx.drive_root, pack, sidecar)
     for member in members:
-        member["source"].unlink()
+        member["loose"][0].unlink()  # the copy the old writer read: the gzip, else the placement
     assert not any((ctx.drive_root / "observability" / "blobs").glob("*.gz"))
     held, release = threading.Event(), threading.Event()
 

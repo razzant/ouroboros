@@ -80,14 +80,14 @@ PACKS_PER_K = 3
 
 
 def _packed_history(root, k):
-    """``PACKS_PER_K`` settled tasks per unit, packed by the real packer (sidecars, packs, index)."""
-    from ouroboros import evidence_packer
+    """``PACKS_PER_K`` settled tasks per unit, packed as the retired writer left them (sidecars, packs, index)."""
+    from tests import _legacy_packs as legacy
     from tests.test_evidence_packs import _task
 
     for unit in range(k):
         for index in range(PACKS_PER_K):
             _task(root, f"hist-{unit}-{index}", blobs=2)
-    assert evidence_packer.run_pass(root)["faults"] == 0
+    assert legacy.pack_settled(root)["packed"] >= k * PACKS_PER_K
     return {}
 
 
@@ -143,8 +143,9 @@ def test_send_message_receipt_capture_is_flat_across_evidence_packs(tmp_path, mo
     ``journal`` is chosen before the first store exists and read back from each store's header:
     the store's own choice (WAL only on a fixed SQLite and a proven local filesystem) would give
     each host just one of the two."""
-    from ouroboros import dialogue_store, evidence_packer, evidence_packs, store
+    from ouroboros import dialogue_store, evidence_packs, store
     from supervisor import events_chat_delivery
+    from tests import _legacy_packs as legacy
 
     monkeypatch.setattr(store, "_journal_mode", lambda *_: journal)
 
@@ -161,7 +162,7 @@ def test_send_message_receipt_capture_is_flat_across_evidence_packs(tmp_path, mo
             with evidence_packs.open_index(root):
                 pass  # a reader of this process opened the bytes the packer left
         elif index == "stale":
-            evidence_packer.record_swept(root, "elsewhere", "[]")  # the packer's write of another task's sweep
+            legacy.index(root, *legacy.write_pack(root, "elsewhere", 1, [legacy.member(b'{"elsewhere": 1}')]))
         elif index == "damaged":
             (evidence_packs.packs_dir(root) / evidence_packs.INDEX_NAME).write_bytes(b"not a database")
         elif index == "contended":
@@ -466,13 +467,14 @@ def test_a_task_handle_is_answered_by_its_own_sidecars_only(tmp_path, monkeypatc
     """Another task's pack never joins the answer: an unreadable unrelated sidecar neither blocks a
     lookup nor turns an absence into an error, a dotted task id is told apart by the sidecar's own
     ``task_id``, and this task's own unreadable sidecar stays an explicit error."""
-    from ouroboros import evidence_packer, evidence_packs as packs
+    from ouroboros import evidence_packs as packs
+    from tests import _legacy_packs as legacy
     from tests.test_evidence_packs import _task
 
     monkeypatch.setenv("OUROBOROS_DATA_DIR", str(tmp_path))
     handles = {task: _task(tmp_path, task, blobs=1, handle=f"# focus {task}\n".encode())[1]
                for task in ("a", "a.2", "b")}
-    assert evidence_packer.run_pass(tmp_path)["faults"] == 0
+    assert legacy.pack_settled(tmp_path)["packed"] == 3
     (packs.packs_dir(tmp_path) / "b.members.json").write_text("{", encoding="utf-8")
     decoded = _spy_sidecars(monkeypatch)
     assert packs.handle_bytes(tmp_path, "a", handles["a"]["path"]) == b"# focus a\n"
@@ -490,17 +492,18 @@ def test_a_torn_generation_does_not_hide_the_next_one(tmp_path, monkeypatch):
     """A task's sidecars are probed by name, generation after generation: a pack published without
     its sidecar (a crash between the two) still occupies its generation, the packer moves past it,
     and so does the probe; the first generation holding neither name ends the task."""
-    from ouroboros import evidence_packer, evidence_packs as packs
+    from ouroboros import evidence_packs as packs
     from ouroboros.artifacts import store_actor_source_bytes, task_artifact_dir_path
+    from tests import _legacy_packs as legacy
     from tests.test_evidence_packs import _task
 
     monkeypatch.setenv("OUROBOROS_DATA_DIR", str(tmp_path))
     _refs, first = _task(tmp_path, "torn", blobs=1)
-    assert evidence_packer.run_pass(tmp_path)["faults"] == 0
+    assert legacy.pack_settled(tmp_path)["packed"] == 1
     (packs.packs_dir(tmp_path) / packs.pack_name("torn", 2)).write_bytes(b"a pack whose sidecar never landed")
     later = store_actor_source_bytes(tmp_path, "torn", category="context_checkpoints", source_id="focus_source_later",
                                      data=b"# later focus\n", extension="md")
-    assert evidence_packer.run_pass(tmp_path)["packed"] == 1
+    assert legacy.pack_settled(tmp_path)["packed"] == 1
     assert not (task_artifact_dir_path(tmp_path, "torn") / later["path"]).exists()  # only its pack holds it now
     assert list(packs._task_sidecar_names(tmp_path, "torn")) == ["torn.members.json", "torn.3.members.json"]
     assert packs.handle_bytes(tmp_path, "torn", later["path"]) == b"# later focus\n"
@@ -511,12 +514,13 @@ def test_a_torn_generation_does_not_hide_the_next_one(tmp_path, monkeypatch):
 def test_a_valid_index_keeps_a_placement_whose_own_sidecar_was_damaged(tmp_path, monkeypatch, index):
     """The packer's index outlives a damaged sidecar: only then is the existing cache asked (never
     rebuilt). Without a cache the damage stays explicit."""
-    from ouroboros import evidence_packer, evidence_packs as packs
+    from ouroboros import evidence_packs as packs
+    from tests import _legacy_packs as legacy
     from tests.test_evidence_packs import _task
 
     monkeypatch.setenv("OUROBOROS_DATA_DIR", str(tmp_path))
     _refs, handle = _task(tmp_path, "kept", blobs=1)
-    assert evidence_packer.run_pass(tmp_path)["faults"] == 0
+    assert legacy.pack_settled(tmp_path)["packed"] == 1
     (packs.packs_dir(tmp_path) / "kept.members.json").write_text("{", encoding="utf-8")
     if index == "absent":
         (packs.packs_dir(tmp_path) / packs.INDEX_NAME).unlink()
@@ -534,16 +538,17 @@ def test_a_handle_listing_beside_an_unreadable_generation_joins_the_valid_index(
     lists both (its readable sidecars may hold a generation the index does not yet): every handle, the damaged
     generation's one read exactly. An index that cannot answer leaves the readable generations' handles; with
     every sidecar readable the index is never asked (``test_a_handle_miss_and_an_ordering_hint_never_wait_...``)."""
-    from ouroboros import evidence_packer, evidence_packs as packs, store
+    from ouroboros import evidence_packs as packs, store
     from ouroboros.artifacts import store_actor_source_bytes
+    from tests import _legacy_packs as legacy
     from tests.test_evidence_packs import _task
 
     monkeypatch.setenv("OUROBOROS_DATA_DIR", str(tmp_path))
     _refs, first = _task(tmp_path, "two", blobs=1)
-    assert evidence_packer.run_pass(tmp_path)["faults"] == 0
+    assert legacy.pack_settled(tmp_path)["packed"] == 1
     later = store_actor_source_bytes(tmp_path, "two", category="context_checkpoints", source_id="focus_source_later",
                                      data=b"# later focus\n", extension="md")
-    assert evidence_packer.run_pass(tmp_path)["packed"] == 1  # its second generation
+    assert legacy.pack_settled(tmp_path)["packed"] == 1  # its second generation
     names = sorted(ref["path"].rsplit("/", 1)[-1] for ref in (first, later))
     assert packs.packed_handle_names(tmp_path, "two") == names
     (packs.packs_dir(tmp_path) / "two.members.json").write_text("{", encoding="utf-8")
@@ -558,13 +563,14 @@ def test_a_handle_miss_and_an_ordering_hint_never_wait_for_the_index_lock(tmp_pa
     sidecars and never asks the index; ``read_position`` names a blob its owner's sidecars hold the
     same way, and for one they do not hold asks the index without waiting (``EvidenceUnavailable``,
     busy; never ``StoreBusy``); a blob read under a zero acquisition budget waits no more."""
-    from ouroboros import evidence_packer, evidence_packs as packs, store
+    from ouroboros import evidence_packs as packs, store
+    from tests import _legacy_packs as legacy
     from tests.test_evidence_packs import _task
 
     monkeypatch.setenv("OUROBOROS_DATA_DIR", str(tmp_path))
     (ref, *_), handle = _task(tmp_path, "a", blobs=1)
     (foreign, *_), _ = _task(tmp_path, "b", blobs=1)
-    assert evidence_packer.run_pass(tmp_path)["faults"] == 0
+    assert legacy.pack_settled(tmp_path)["packed"] == 2
     held, release, waits, name_lock = threading.Event(), threading.Event(), [], store.name_lock
 
     def hold():
@@ -612,11 +618,12 @@ def test_a_place_that_cannot_answer_now_leaves_the_read_unknown_before_a_copy_s_
     import pathlib
 
     from ouroboros import evidence_packs as packs, store
+    from tests import _legacy_packs as legacy
     from tests.test_evidence_packs import _blob
 
     raw, other = (json.dumps({"result": text}).encode() for text in ("packed", "loose only"))
     ref, alone = _blob(tmp_path, raw), _blob(tmp_path, other)
-    packs.write_pack(tmp_path, "owner", 1, [{key: ref[key] for key in ("sha256", "kind", "size")}])
+    legacy.write_pack(tmp_path, "owner", 1, [legacy.member(raw)])
     packs.ensure_index(tmp_path)
     for blob, value in ((ref, raw), (alone, other)):
         with gzip.open(blob["path"], "wb") as handle:  # torn: a sound gzip of a short copy
@@ -650,6 +657,7 @@ def test_a_digest_many_packs_hold_is_read_from_one_copy_and_a_bad_copy_yields_th
 
     from ouroboros import evidence_packs as packs, store
     from tests._packed_read_probe import release_pack_readers
+    from tests import _legacy_packs as legacy
     from tests.test_evidence_packs import _blob
 
     raw, copies, roots, refs, connect = json.dumps({"result": "common"}).encode(), [], {}, {}, store.connect
@@ -668,7 +676,7 @@ def test_a_digest_many_packs_hold_is_read_from_one_copy_and_a_bad_copy_yields_th
         root = roots[k] = tmp_path / f"k{k:03d}"
         ref = refs[k] = _blob(root, raw)
         for n in range(k):
-            packs.write_pack(root, f"task-{n:02d}", 1, [{key: ref[key] for key in ("sha256", "kind", "size")}])
+            legacy.write_pack(root, f"task-{n:02d}", 1, [legacy.member(raw)])
         packs.ensure_index(root)
         pathlib.Path(ref["path"]).unlink()  # only the packs hold it now
         copies.append(0)
@@ -698,13 +706,14 @@ def test_exhausting_an_incomplete_blob_index_does_not_lose_its_typed_gap(tmp_pat
     from pathlib import Path
 
     from ouroboros import evidence_packs as packs
+    from tests import _legacy_packs as legacy
     from tests.test_evidence_packs import _blob
 
     raw = b'{"result":"ordinary packed data"}'
     ref = _blob(tmp_path, raw)
-    members = [{key: ref[key] for key in ("sha256", "kind", "size")}]
-    first, _ = packs.write_pack(tmp_path, "copy-a", 1, members)
-    second, _ = packs.write_pack(tmp_path, "copy-b", 1, members)
+    members = [legacy.member(raw)]
+    first, _ = legacy.write_pack(tmp_path, "copy-a", 1, members)
+    second, _ = legacy.write_pack(tmp_path, "copy-b", 1, members)
     sidecar = second.with_name(packs.sidecar_name("copy-b", 1))
     original = sidecar.read_bytes()
     sidecar.write_text("{", encoding="utf-8")
@@ -741,6 +750,7 @@ def test_a_verdict_on_the_blob_ends_its_copies_and_a_copy_s_wrong_record_yields_
     import pathlib
 
     from ouroboros import evidence_packs as packs
+    from tests import _legacy_packs as legacy
     from tests.test_evidence_packs import _blob
 
     raw, roots, refs, questions, real = json.dumps({"result": "common"}).encode(), {}, {}, [], packs._indexed_placements
@@ -748,7 +758,7 @@ def test_a_verdict_on_the_blob_ends_its_copies_and_a_copy_s_wrong_record_yields_
         roots[k] = tmp_path / f"k{k:03d}"
         refs[k] = _blob(roots[k], raw)
         for n in range(k):
-            packs.write_pack(roots[k], f"task-{n:02d}", 1, [{key: refs[k][key] for key in ("sha256", "kind", "size")}])
+            legacy.write_pack(roots[k], f"task-{n:02d}", 1, [legacy.member(raw)])
         packs.ensure_index(roots[k])
         pathlib.Path(refs[k]["path"]).unlink()  # only the packs hold it now
 
@@ -781,19 +791,20 @@ def test_a_task_s_own_sidecars_are_parsed_once_per_file_state_and_only_the_task_
     import os
     import pathlib
 
-    from ouroboros import evidence_packer, evidence_packs as packs
+    from ouroboros import evidence_packs as packs
+    from tests import _legacy_packs as legacy
     from tests.test_evidence_packs import _blob, _result, _task
 
     monkeypatch.setenv("OUROBOROS_DATA_DIR", str(tmp_path))
     monkeypatch.setattr(packs, "_KEPT", ("", {}))  # an earlier test may have read a task of this id in its own root
     refs = {task: _task(tmp_path, task, blobs=3)[0] for task in ("a", "a.2", "b")}
-    assert evidence_packer.run_pass(tmp_path)["faults"] == 0
+    assert legacy.pack_settled(tmp_path)["packed"] == 3
     for generation in range(2, 6):  # written terminal again with new evidence: four generations after a.2's name
         refs["a"].append(_blob(tmp_path, json.dumps({"message": {"content": f"answer {generation}"}}).encode()))
         (tmp_path / "observability" / "calls" / "a" / f"llm_{generation}9_response.json").write_text(
             json.dumps({"call_id": f"llm_{generation}9", "full_payload_ref": refs["a"][-1]}), encoding="utf-8")
         _result(tmp_path, "a", "completed")
-        assert evidence_packer.run_pass(tmp_path)["packed"] == 1
+        assert legacy.pack_settled(tmp_path)["packed"] == 1
     names = sorted(packs._task_sidecar_names(tmp_path, "a"))
     sidecar = packs.packs_dir(tmp_path) / "a.members.json"
     decoded = _spy_sidecars(monkeypatch)
@@ -827,7 +838,8 @@ def test_a_read_of_a_task_s_first_generation_opens_no_look_alike_sidecar(tmp_pat
     ``a.2`` ... (look-alikes) come up too: a blob its first generation holds is answered there, the walk ending at
     that hit, so no look-alike is opened beside 1 or 30 of them; a blob of its second own generation, past the
     look-alikes, is still read."""
-    from ouroboros import evidence_packer, evidence_packs as packs
+    from ouroboros import evidence_packs as packs
+    from tests import _legacy_packs as legacy
     from tests.test_evidence_packs import _blob, _result, _task
 
     decoded, opened = _spy_sidecars(monkeypatch), {}
@@ -837,12 +849,12 @@ def test_a_read_of_a_task_s_first_generation_opens_no_look_alike_sidecar(tmp_pat
         first = _task(root, "a", blobs=1)[0][0]
         for n in range(2, k + 2):
             _task(root, f"a.{n}", blobs=1)
-        assert evidence_packer.run_pass(root)["faults"] == 0
+        assert legacy.pack_settled(root)["packed"] == k + 1
         later = _blob(root, json.dumps({"message": {"content": "a later answer"}}).encode())
         (root / "observability" / "calls" / "a" / "llm_9_response.json").write_text(
             json.dumps({"call_id": "llm_9", "full_payload_ref": later}), encoding="utf-8")
         _result(root, "a", "completed")
-        assert evidence_packer.run_pass(root)["packed"] == 1  # its second own generation, past the look-alikes
+        assert legacy.pack_settled(root)["packed"] == 1  # its second own generation, past the look-alikes
         monkeypatch.setattr(packs, "_KEPT", ("", {}))
         decoded.clear()
         assert packs.blob_bytes(root, first, task_id="a")

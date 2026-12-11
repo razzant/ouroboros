@@ -1,6 +1,6 @@
-"""Evidence discovery runs in the maintenance child: the server's reconcile pass only reserves the
-child slot (no stamp walk on a server thread) while the child keeps its lifetime, exit census and
-packing authority."""
+"""Maintenance work runs in the maintenance child: the server's reconcile pass only reserves the child slot (no job
+runs on a server thread) while the child keeps its lifetime and exit census; the frozen evidence archives' owed index
+is found by the look from stats alone and rebuilt by the ``evidence_index`` job."""
 from __future__ import annotations
 
 import contextlib
@@ -13,7 +13,8 @@ import weakref
 
 import pytest
 
-from ouroboros import evidence_packer as packer, evidence_packs as packs, maintenance, store, store_switch
+from ouroboros import evidence_packs as packs, maintenance, store, store_switch
+from tests import _legacy_packs as legacy
 from tests._store_journal_shared import exclusive_hold
 from tests.test_evidence_packs import REPO, _FakeChild, _task, root as root
 
@@ -38,9 +39,9 @@ def test_reconcile_pass_reserves_the_child_and_walks_no_stamp_in_the_server(root
         assert threading.current_thread().name == "maintenance-child"
         entered.set()
         assert release.wait(10)
-        return ["evidence_packing"]
+        return ["evidence_index"]
 
-    monkeypatch.setattr(packer, "_stamp", lambda *a, **k: pytest.fail("a stamp walk ran on a server thread"))
+    monkeypatch.setattr(packs, "ensure_index", lambda *a, **k: pytest.fail("an index rebuild ran on a server thread"))
     monkeypatch.setattr(maintenance, "due", due)
     monkeypatch.setattr(maintenance, "child", unit)
     monkeypatch.setattr(server_maintenance, "DATA_DIR", root)
@@ -75,83 +76,39 @@ def test_reconcile_pass_reserves_the_child_and_walks_no_stamp_in_the_server(root
     assert spawns == [], "spawned after Stop"
 
 
-@pytest.mark.parametrize("count", [1, 128])
-def test_changed_discovery_short_circuits_but_quiet_install_still_scans(root, monkeypatch, count):
-    for n in range(count):
-        _task(root, f"task-{n:04}", blobs=1)
-    packs.ensure_index(root)  # a valid cache, as the packing pass leaves it, before measuring
-    calls, original = [], packer._stamp
-
-    def stamp(*args, **kwargs):
-        calls.append(args[1])
-        return original(*args, **kwargs)
-
-    monkeypatch.setattr(packer, "_stamp", stamp)
-    started, cpu = time.perf_counter(), time.process_time()
-    assert packer.packing_pending(root, lambda: False)
-    assert len(calls) == 1
-    first = {"elapsed": time.perf_counter() - started, "cpu": time.process_time() - cpu}
-    current = packer.changed_stamps(root)
-    for task, value in current.items():
-        packer.record_swept(root, task, value)
-    calls.clear()
-    started, cpu = time.perf_counter(), time.process_time()
-    assert not packer.packing_pending(root, lambda: False)
-    assert len(calls) == count
-    print(json.dumps({"tasks": count, "changed_stamps": 1, "quiet_stamps": count,
-                      "first": first, "quiet_elapsed": time.perf_counter() - started,
-                      "quiet_cpu": time.process_time() - cpu}))
-
-
-def test_archive_only_spawns_the_child_without_a_task_census_in_the_server(root, monkeypatch):
-    archive = root / packs.USAGE_ARCHIVE_REL
-    archive.mkdir(parents=True)
-    (archive / "segment_ep1_0001.jsonl").write_text("{}\n", encoding="utf-8")
-    maintenance.run_job(root, "evidence_packing")  # archives the waiting segment: quiet again
-    (archive / "segment_ep1_0002.jsonl").write_text("{}\n", encoding="utf-8")
-    monkeypatch.setattr(packer, "_loose_task_ids", lambda *a: pytest.fail("the server took a task census"))
-    calls = []
-    monkeypatch.setattr(maintenance, "spawn_maintenance_job", lambda *a: calls.append(a) or _FakeChild(_QUIET))
-    unit = maintenance.MaintenanceChild()
-    assert unit.tick(root, REPO)
-    _join(unit)
-    assert len(calls) == 1 and calls[0][2] == "maintenance"
-
-
 def test_discovery_does_not_rebuild_a_missing_index(root, monkeypatch):
     _task(root, "candidate", blobs=1)
     packs.packs_dir(root).mkdir(parents=True, exist_ok=True)
     monkeypatch.setattr(packs, "ensure_index", lambda *a: pytest.fail("discovery rebuilt cache"))
-    assert packer.packing_pending(root, lambda: False)
+    assert "evidence_index" in maintenance.due(root)
     assert not (packs.packs_dir(root) / packs.INDEX_NAME).exists()
 
 
 @pytest.mark.parametrize("damage", ["missing", "garbage"])
 def test_a_resting_install_owes_its_pass_the_index_rebuild_and_the_pass_streams_it_once(root, monkeypatch, damage):
-    """Only the packing pass rebuilds the cache, and the maintenance look opens nothing of the packs (on the
-    name tier no SQLite read may run beside a writer without the index lock): once the packer rests, an index
+    """Only the index job rebuilds the cache, and the maintenance look opens nothing of the packs (on the
+    name tier no SQLite read may run beside a writer without the index lock): once the archive rests, an index
     file gone makes its job due at once (a stat), an unreadable one only when a reader first needs it, which
-    answers ``evidence_unavailable`` (damaged) and leaves the damage mark. The pass rebuilds it from the
+    answers ``evidence_unavailable`` (damaged) and leaves the damage mark. The job rebuilds it from the
     sidecars one at a time, checks its own private file whole before publishing it (never the live one),
     records one ``storage_pack`` row of it, removes the mark and rests. The restore walks stream the sidecars
     the same way."""
     from tests._cost_meter import CostMeter, tagged
 
     refs = [_task(root, task, blobs=1)[0][0] for task in ("a", "b", "c", "d")]
-    for _ in range(2):  # packs, then the one more look that records the moved stamps
-        maintenance.run_job(root, "evidence_packing")
-    assert "evidence_packing" not in maintenance.due(root)
+    assert legacy.pack_settled(root)["packed"] == 4
+    assert "evidence_index" not in maintenance.due(root)
     index, mark = packs.packs_dir(root) / packs.INDEX_NAME, packs.packs_dir(root) / packs.DAMAGED_MARK
     index.unlink() if damage == "missing" else index.write_bytes(b"not a database")
     with CostMeter(root) as meter:
         due = tagged("look", lambda: maintenance.due(root))
     opened = {key: amount for key, amount in meter.snapshot("look")["counts"].items()
               if key.split(":")[0] in ("open", "os_open", "read_bytes", "connect") and key.endswith(":packs")}
-    assert not opened and ("evidence_packing" in due) == (damage == "missing"), (opened, due)
+    assert not opened and ("evidence_index" in due) == (damage == "missing"), (opened, due)
     if damage == "garbage":  # its first reader meets it and marks it for the pass
         with pytest.raises(packs.EvidenceUnavailable) as met:
             packs.blob_bytes(root, refs[0])
-        assert met.value.reason == "damaged" and mark.exists() and "evidence_packing" in maintenance.due(root)
+        assert met.value.reason == "damaged" and mark.exists() and "evidence_index" in maintenance.due(root)
     alive, peak, checked, read, connect = [0], [0], [], packs.read_sidecar, store.connect
 
     class Parsed(dict):
@@ -172,48 +129,47 @@ def test_a_resting_install_owes_its_pass_the_index_rebuild_and_the_pass_streams_
     monkeypatch.setattr(packs, "read_sidecar", counted)
     monkeypatch.setattr(store, "connect", traced)
     log = root / "logs" / "supervisor.jsonl"
-    seen = len(log.read_text(encoding="utf-8").splitlines())  # the first pass built the cache once, empty
-    assert maintenance.run_job(root, "evidence_packing")["state"] == "done"
+    seen = len(log.read_text(encoding="utf-8").splitlines())  # the archive's first build of the cache
+    assert maintenance.run_job(root, "evidence_index")["state"] == "done"
     rows = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()[seen:]]
     rebuilt = [row for row in rows if row.get("type") == "storage_pack" and row.get("phase") == "index_rebuilt"]
     assert [(row["sidecars"], row["unreadable"]) for row in rebuilt] == [(4, 0)]
     assert checked and all(name.startswith(".index.sqlite.tmp.") for name in checked), checked
     with packs.open_index(root) as conn:
         assert conn.execute("SELECT count(*) FROM packs").fetchone()[0] == 4
-    assert not mark.exists() and "evidence_packing" not in maintenance.due(root) and peak[0] <= 2, peak
+    assert not mark.exists() and "evidence_index" not in maintenance.due(root) and peak[0] <= 2, peak
     peak[0] = 0
-    assert packs.pending_restore_bytes(root) > 0 and packs.restore_checkpoint_handles(root)["handles"] == 4
+    assert packs.restore_checkpoint_handles(root)["handles"] == 4
     assert peak[0] <= 2, peak
 
 
 def test_page_damage_behind_a_sound_header_is_marked_where_it_is_met_and_healed_by_the_pass(root, monkeypatch):
     """Damage no O(1) fact sees surfaces as the SQLite error of the read that meets it: a read by sha alone
     answers ``evidence_unavailable`` (damaged) and leaves the damage mark beside the index, which makes the
-    packing job owe a rebuild; the pass rebuilds the cache, checks its own file, publishes it and removes the
+    index job owe a rebuild; the job rebuilds the cache, checks its own file, publishes it and removes the
     mark, and the same read answers again. A read naming its task answers from that task's sidecars
     throughout; a sound index, a merely held lock, a caller's failed statement and a reader's own failure to
     open the file (a non-busy ``OperationalError``: no descriptor left, an I/O error) leave no mark, so the
-    pass rebuilds nothing and the next read answers."""
+    job rebuilds nothing and the next read answers."""
     from tests._store_journal_shared import use_journal
 
     use_journal(monkeypatch, "PERSIST")  # the damaged page lies in the file itself, not in a WAL
     refs = {task: _task(root, task, blobs=1)[0][0] for task in ("a", "b", "c")}
-    for _ in range(2):  # packs, then the one more look that records the moved stamps
-        maintenance.run_job(root, "evidence_packing")
+    assert legacy.pack_settled(root)["packed"] == 3
     index, mark = packs.packs_dir(root) / packs.INDEX_NAME, packs.packs_dir(root) / ".index.sqlite.damaged"
     whole = packs.blob_bytes(root, refs["a"], task_id="a")
     assert packs.blob_bytes(root, refs["a"]) == whole
     with store.name_lock(root, packs.INDEX_LOCK_NAME, timeout_sec=0), store.acquisition_budget(0):
         with pytest.raises(packs.EvidenceUnavailable) as held:
             packs.blob_bytes(root, refs["a"])
-    assert held.value.reason == "busy" and not mark.exists() and "evidence_packing" not in maintenance.due(root)
+    assert held.value.reason == "busy" and not mark.exists() and "evidence_index" not in maintenance.due(root)
     for failed in ("SELEC 1", "SELECT nope FROM members", None):  # a caller's statement, as query_data runs the mind's
         with pytest.raises(sqlite3.DatabaseError), packs.open_index(root):
             with contextlib.closing(sqlite3.connect(index)) as other:
                 if failed is None:  # refused by its authorizer: exactly ``DatabaseError``, as damage is
                     other.set_authorizer(lambda *facts: sqlite3.SQLITE_DENY)
                 other.execute(failed or "SELECT 1")
-    assert not mark.exists() and "evidence_packing" not in maintenance.due(root)  # no fact about the file
+    assert not mark.exists() and "evidence_index" not in maintenance.due(root)  # no fact about the file
     connect, failed, built = store.connect, [], index.stat().st_ino
 
     def once(path, *args, **kwargs):  # this process cannot open the file once: no descriptor left
@@ -225,8 +181,8 @@ def test_page_damage_behind_a_sound_header_is_marked_where_it_is_met_and_healed_
     monkeypatch.setattr(store, "connect", once)
     with pytest.raises(packs.EvidenceUnavailable):
         packs.blob_bytes(root, refs["a"])
-    assert failed and not mark.exists() and "evidence_packing" not in maintenance.due(root)
-    assert packs.ensure_index(root) is None and index.stat().st_ino == built  # the pass's builder finds it usable
+    assert failed and not mark.exists() and "evidence_index" not in maintenance.due(root)
+    assert packs.ensure_index(root) is None and index.stat().st_ino == built  # the job's builder finds it usable
     assert packs.blob_bytes(root, refs["a"]) == whole
     with contextlib.closing(sqlite3.connect(index)) as conn:  # the members' key, behind a sound header and meta row
         page = conn.execute("SELECT rootpage FROM sqlite_master WHERE name='sqlite_autoindex_members_1'").fetchone()[0]
@@ -234,33 +190,33 @@ def test_page_damage_behind_a_sound_header_is_marked_where_it_is_met_and_healed_
     with open(index, "r+b") as handle:
         handle.seek((page - 1) * size)
         handle.write(b"\0" * size)
-    assert "evidence_packing" not in maintenance.due(root)  # no O(1) fact sees it
+    assert "evidence_index" not in maintenance.due(root)  # no O(1) fact sees it
     with pytest.raises(packs.EvidenceUnavailable) as damaged:
         packs.blob_bytes(root, refs["a"])
     assert damaged.value.reason == "damaged" and mark.exists()
     assert packs.blob_bytes(root, refs["a"], task_id="a") == whole  # its own sidecars still answer
-    assert "evidence_packing" in maintenance.due(root)
-    assert maintenance.run_job(root, "evidence_packing")["state"] == "done"
+    assert "evidence_index" in maintenance.due(root)
+    assert maintenance.run_job(root, "evidence_index")["state"] == "done"
     assert not mark.exists() and packs.blob_bytes(root, refs["a"]) == whole
-    assert "evidence_packing" not in maintenance.due(root)
+    assert "evidence_index" not in maintenance.due(root)
 
 
-@pytest.mark.parametrize("busy", ["facts", "packs", "packs_sql"])
+@pytest.mark.parametrize("busy", ["facts", "packs"])
 def test_real_contention_never_waits_and_discovery_defers_without_recording(root, monkeypatch, busy):
-    """The server's look never waits on a held store (it defers the spawn). In the child no contention advances the
-    census or leaves a quiet fact. The index's name lock, which another process holds, is recorded as its witness:
-    the job ends ``pending`` and rests while that very lock stays. Any other contention raises. Either way the job is
-    due again once the holder lets go."""
-    _task(root, "candidate", blobs=1)
-    packs.ensure_index(root)
+    """The server's look never waits on a held store (it defers the spawn). In the child the index's name lock,
+    which another process holds, is recorded as its witness: the job rests while that very lock stays. Either way
+    the job is due again once the holder lets go."""
+    legacy.write_pack(root, "candidate", 1, [legacy.member(b'"packed"')])  # a frozen archive whose index is owed
     spawns = []
     monkeypatch.setattr(maintenance, "spawn_maintenance_job", lambda *a: spawns.append(a) or _FakeChild(_QUIET))
     unit = maintenance.MaintenanceChild()
 
     def held():
-        if busy in {"facts", "packs_sql"}:
-            path = {"facts": root / "state/current.sqlite", "packs_sql": packs.packs_dir(root) / packs.INDEX_NAME}[busy]
-            return exclusive_hold(path)  # reads busy too, under WAL as under the rollback journal
+        if busy == "facts":
+            from ouroboros import maintenance_jobs
+
+            maintenance_jobs.record(root, "legacy_reconcile", state="done")  # the store exists
+            return exclusive_hold(root / "state/current.sqlite")  # reads busy too, under WAL as under rollback
         return None
 
     conn = held()
@@ -273,24 +229,19 @@ def test_real_contention_never_waits_and_discovery_defers_without_recording(root
             assert time.monotonic() - started < store.STORE_WAIT_SEC, "the look waited on a held store"
             if busy == "facts":
                 assert spawns == [], "a held fact store still spawned"
-            elif busy == "packs":
+            else:
                 from ouroboros import evidence_index_retry as index_retry, maintenance_jobs
 
                 held_lock = index_retry.lock_state(root / "state" / packs.INDEX_LOCK_NAME, packs._INDEX_LOCK_STALE_SEC)
-                assert maintenance.run_job(root, "evidence_packing") == {"state": "pending", "items": 0}
-                row = maintenance_jobs.job(root, "evidence_packing")
-                assert held_lock and row["index_retry"] == {"kind": "lock", "identity": held_lock}
-                assert row["state"] == "pending" and "census" not in row and "quiet" not in row
-                assert maintenance.due(root, lane="packing") == []
-            else:
-                with pytest.raises(Exception) as caught:
-                    maintenance.run_job(root, "evidence_packing")
-                assert maintenance._contention(caught.value), caught.value
+                assert maintenance.run_job(root, "evidence_index") == {"state": "done", "items": 0}
+                row = maintenance_jobs.job(root, "evidence_index")
+                assert held_lock and row["retry"] == {"kind": "lock", "identity": held_lock}
+                assert packs.index_owed(root) and "evidence_index" not in maintenance.due(root, lane="ordinary")
     finally:
         if conn is not None:
             conn.rollback()
             conn.close()
-    assert "evidence_packing" in maintenance.due(root), "a deferred discovery recorded a quiet fact"
+    assert "evidence_index" in maintenance.due(root), "a deferred look recorded a quiet fact"
     unit.stop()
     assert not unit.live_children()
 
@@ -301,21 +252,6 @@ class _null:
 
     def __exit__(self, *exc):
         return False
-
-
-def test_stop_during_directory_discovery_does_not_read_stores(root, monkeypatch):
-    _task(root, "candidate", blobs=1)
-    stopped = threading.Event()
-    original = packer._loose_task_ids
-
-    def ids(*args):
-        result = original(*args)
-        stopped.set()
-        return result
-
-    monkeypatch.setattr(packer, "_loose_task_ids", ids)
-    monkeypatch.setattr(store, "open_store", lambda *a, **k: pytest.fail("read after Stop"))
-    assert not packer.packing_pending(root, stopped.is_set)
 
 
 def test_actual_exit_consumers_keep_a_blocked_dispatch_visible_then_accept_exit(root, monkeypatch):
