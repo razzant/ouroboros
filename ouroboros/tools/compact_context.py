@@ -238,6 +238,8 @@ def record_context_view(ctx, messages, tool_schemas, *, physical_capture=_CANONI
 
         ref = getattr(physical_capture, "candidate_manifest_ref", None)
         observation["chronicle_lead_rule"] = ref.get("chronicle_lead_rule") if isinstance(ref, dict) else None
+        if (read := _cache_read(ctx, physical_capture)) is not None:
+            observation["cache_read"] = read  # the provider's counts of this very send (inspect's ``cached_prefix``)
         observation.update(exposed_units=[], exposure_version=PHYSICAL_EXPOSURE_VERSION, physical_source_status="unavailable")
         sent_mode = getattr(getattr(physical_capture, "physical_context", None), "rendered_mode", None)
         if memory and sent_mode == mode:  # whom this very view went to: a Max asked on it is theirs (``max_recipient``)
@@ -251,6 +253,49 @@ def record_context_view(ctx, messages, tool_schemas, *, physical_capture=_CANONI
                                physical_source_status="observed_projection",
                                physical_attempt_id=physical_capture.attempt_id, physical_source_ref=ref)
     publish_context_observation(ctx, observation)
+
+
+def _cache_read(ctx, capture) -> dict | None:
+    """The provider's own counts of the usable send ``capture`` records, as the loop kept them when it accepted that
+    answer (``_last_round_cache_usage``): its input and what of it was read from cache. None where the last accepted
+    call is another round's or the provider reported either count as unknown."""
+    from ouroboros.event_usage import event_token_counts
+
+    usage, physical = getattr(ctx, "_accumulated_usage", None) or {}, getattr(capture, "physical_context", None)
+    last, record = usage.get("_last_llm_call_meta") or {}, usage.get("_last_round_cache_usage") or {}
+    if not last.get("usable_solve_response") or last.get("round_id") != getattr(physical, "round_id", None):
+        return None
+    counts = event_token_counts(record)
+    if not counts["prompt_tokens"] or counts["cached_tokens"] is None:
+        return None
+    return {"round": record.get("round"), "input_tokens": counts["prompt_tokens"], "cached_tokens": counts["cached_tokens"]}
+
+
+def cached_prefix(observed: dict, units) -> dict | str:
+    """Where the provider's cache read of the observed send ended among the listed units: a fact, never advice.
+
+    ``cache_read`` holds that send's own provider counts (``_cache_read``); they are exact. The place is a host
+    estimate: the tool schemas and each row, sized by the request estimator and scaled to sum to the provider's input,
+    are counted back from the request's end until they hold the uncached tail. ``first_uncached_unit`` is the first
+    listed unit that read did not hold whole (None: it held them all) and ``uncached_units`` how many stand from it
+    on; all of them says the read ended before the first one, in the schemas, the system row or the start's rows.
+    ``"unknown"``: no send of this view reported both counts."""
+    from ouroboros.context_measurement import estimate_context_prompt_tokens, tool_schema_tokens
+
+    read = observed.get("cache_read")
+    if not isinstance(read, dict):
+        return "unknown"
+    rows = observed["messages"]
+    sizes = [estimate_context_prompt_tokens([row]) for row in rows]
+    whole = tool_schema_tokens(observed["tool_schemas"]) + sum(sizes)
+    tail, at = (read["input_tokens"] - read["cached_tokens"]) * whole / read["input_tokens"], len(rows)
+    while at and tail > 0:  # the rows from the end that hold the uncached tail
+        at -= 1
+        tail -= sizes[at]
+    uncached = [unit.unit_id for unit in units if unit.end >= at]
+    return {**read, "first_uncached_unit": uncached[0] if uncached else None, "uncached_units": len(uncached),
+            "basis": "provider counts of the observed send; the place is a host estimate (rows sized by the request "
+                     "estimator, scaled to the provider's input, counted from the end)"}
 
 
 def _producing_view(ctx):
@@ -844,6 +889,7 @@ def _inspect(ctx, observed: dict, *, offset: int, not_applied=()) -> str:
             if field := exposed.get((unit.unit_id, unit.raw_sha256)):  # a prior reasoning carrier not plainly replayed
                 row["replay_field"] = field
         rows.append(row)
+    notes = [row for row in rows if row["kind"] == "capsule" and "written" in row]
     from ouroboros.memory_floor import view_inventory
     from ouroboros.section_floor import own_view, shown_core
     plan, mode = getattr(ctx, "context_fit_plan", None), getattr(ctx, "active_context_mode", "") or "max"
@@ -881,6 +927,11 @@ def _inspect(ctx, observed: dict, *, offset: int, not_applied=()) -> str:
         "inventory": {"units": len(rows), "eligible": sum(row["eligible"] for row in rows),
                       "tokens": sum(tokens.values()),
                       "by_kind": {kind: {"units": counts[kind], "tokens": tokens[kind]} for kind in sorted(counts)}},
+        # Every note standing in the view in one place, whichever page its unit row lands on (a host source view
+        # is no note), and where the observed send's cache read ended among the listed units: facts, no advice.
+        "notes": {"count": len(notes), "tokens": sum(row["tokens"] for row in notes),
+                  "listed": [{key: row[key] for key in ("unit_id", "tokens", "written")} for row in notes]},
+        "cached_prefix": cached_prefix(observed, units),
         "origin_totals": origin,
         "schema_names": [s["function"]["name"] for s in observed["tool_schemas"]],
         "rule": ("This revision names the observed messages; schemas are listed separately. Units are complete tool "
@@ -897,8 +948,10 @@ def _inspect(ctx, observed: dict, *, offset: int, not_applied=()) -> str:
                  "one. A large menu lists counts and sample addresses. "
                  "Select complete unit IDs to keep and write a local working_note; "
                  "a restore_unit_refs entry is {checkpoint_ref: restore_checkpoint, unit_id, raw_sha256}. Earlier notes "
-                 "stay unless replace_note_ids names them (capsule rows show authorship and first_line, a note's also "
-                 "when it was written). Restored "
+                 "stay unless replace_note_ids names them (notes lists every note in view by unit_id, tokens and when "
+                 "it was written; capsule rows add authorship and first_line). cached_prefix is the provider's count of "
+                 "the observed send's input and cache read and, by host estimate, the first listed unit that read did "
+                 "not hold whole; unknown where no count was reported. Restored "
                  "sources and host emergency records follow keep_unit_ids; keep_last_n keeps all unnamed capsules. "
                  "view_address selects listed memory forms from this snapshot; a note's restore_view_address restores it whole. Core, governing words, the assignment "
                  "and newer owner/tool messages stay whole."),
