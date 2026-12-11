@@ -35,7 +35,8 @@ def _call(ctx, function, *args, **kwargs):
 def test_empty_commit_message_is_an_argument_refusal_before_git(producer, monkeypatch):
     from ouroboros.tools import git, git_review_cycle
 
-    monkeypatch.setattr(git, "_reset_commit_review_state", lambda _ctx, _frames=None: None)
+    # any reset signature (#5180 added this call's flag): the argument refusal is decided before review state matters
+    monkeypatch.setattr(git, "_reset_commit_review_state", lambda *_args, **_kwargs: None)
     ctx = SimpleNamespace()
     function = git._repo_commit_push if producer == "commit" else git_review_cycle._run_non_committing_review_cycle
     result = _call(ctx, function, "")

@@ -165,6 +165,17 @@ def stage_applied(target: pathlib.Path, paths: List[str], indexed: Dict[str, tup
     return failure, [] if failure else ignored
 
 
+def beyond_symlink(target: pathlib.Path, path: str) -> bool:
+    """Whether a directory on PATH's way (relative to TARGET) is a symbolic link, read top-down as Git reads it
+    (``has_symlink_leading_path``: the walk ends at the first name that is no directory). Git keeps no file beyond
+    such a link, and its pathspec commands (``add``, ``add --refresh``) refuse the name."""
+    parts = pathlib.PurePosixPath(path).parts[:-1]
+    for depth in range(1, len(parts) + 1):
+        if (found := work_domain.kind(target.joinpath(*parts[:depth]))) != "dir":
+            return found == "link"
+    return False
+
+
 def restore_index(target: pathlib.Path, paths: List[str], indexed: Dict[str, tuple]) -> str:
     """Return every path of PATHS whose index record differs from INDEXED to it, then prove it: all stages in
     one ``--index-info`` write (absent before means removed), the written entries' stat cache refreshed for
@@ -185,8 +196,10 @@ def restore_index(target: pathlib.Path, paths: List[str], indexed: Dict[str, tup
         if restore.returncode:
             return _git_failure(restore)
         specs = ["--literal-pathspecs", "add", "--pathspec-from-file=-", "--pathspec-file-nul"]
-        for args, group in (([*specs, "--refresh"], [path for path, record in before.items() if record
-                                                     and not {"+intent-to-add", "+skip-worktree"} & set(record)]),
+        # A name beyond a symbolic link has no file for Git to refresh, and its pathspec is refused.
+        fresh = [path for path, record in before.items() if record and not {"+intent-to-add", "+skip-worktree"}
+                 & set(record) and not beyond_symlink(target, path)]
+        for args, group in (([*specs, "--refresh"], fresh),
                             ([*specs, "-N", "-f"], [path for path, record in before.items() if "+intent-to-add" in record])):
             if group and (proc := _git_paths(target, args, group)).returncode:
                 return _git_failure(proc)

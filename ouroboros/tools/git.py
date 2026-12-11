@@ -144,6 +144,8 @@ def _free_cycle_gate(
     if reusable is not None:
         ctx._pending_review_attempt, ctx._review_reconcile_only = reusable, True
         return None
+    if getattr(ctx, "_unstaged_edits_held", False):
+        return None  # #5180: the cycle refuses or only collects; its ceiling is not read and no exhaustion or free replay is recorded
     ceiling = check_review_cycles_ceiling(ctx, root_task_id=root_task_id)
     if ceiling is None:
         return None
@@ -453,6 +455,7 @@ def _preflight_and_tests_gate(
     scope: str = "",
     review_only: bool = False,
     staged: Optional[dict] = None,
+    before_look=None, collected_look_paths=(),
 ) -> Optional[Dict[str, Any]]:
     """Ahead of the panel: the free deterministic checks, the tests preflight, then the author's
     preflight when one row was named (decision 3A). The checks and the tests block as before
@@ -469,7 +472,7 @@ def _preflight_and_tests_gate(
     _managed_needs_proof = _managed_candidate_needs_proof(ctx)
     # The retired advisory's own tests rule, for every commit: the suite runs unless the author
     # says skip_tests (documentation has tests too), and a managed resolution always pays it.
-    before = getattr(ctx, "_preflight_test_evidence", None)  # a run this call's runner starts replaces it
+    before = (getattr(ctx, "_preflight_test_disclosure", None), getattr(ctx, "_preflight_test_evidence", None))
     if not message and (not skip_tests or _managed_needs_proof):
         ctx.emit_progress_fn(
             "Managed candidate lacks a pre-commit test proof — running the mandatory hermetic suite before review..."
@@ -482,7 +485,9 @@ def _preflight_and_tests_gate(
         # recorded by the shared admission helper (commit_admission SSOT).
     elif not message:
         ctx.emit_progress_fn("Tests preflight skipped (skip_tests).")
-    from ouroboros.preflight_receipts import execution_exhibit, tests_this_call, with_author_request  # frozen exhibit
+    from ouroboros.preflight_receipts import execution_exhibit, observe_commit_tests, with_author_request
+    ctx._tests_gate_outcome, ctx._commit_tests_this_call = observe_commit_tests(
+        ctx, before, skip_tests, _managed_needs_proof, reason if message else "")
     if message and reason in {"preflight", "infra_failure"}:
         # This invocation never reached the tests, even if ctx holds an earlier proof.
         exhibit = {"status": "not_run", "reason": (
@@ -491,7 +496,6 @@ def _preflight_and_tests_gate(
         exhibit = execution_exhibit(ctx, staged=staged, otherwise="tests preflight did not pass" if reason == (
             "tests_preflight_blocked") else "skipped by the author (skip_tests)" if skip_tests and not _managed_needs_proof else "")
     ctx._preflight_execution = with_author_request(exhibit, ctx, skip_tests=skip_tests)
-    ctx._commit_tests_this_call = tests_this_call(ctx, before, skip_tests, _managed_needs_proof, reason if message else "")
     if message and cyber_review_authority():
         from ouroboros.tools.review import _handle_review_block_or_warning
 
@@ -504,8 +508,11 @@ def _preflight_and_tests_gate(
                                duration_sec=time.time() - commit_start, phase="preflight")
         return {"status": "blocked", "message": message, "block_reason": reason}
     if named:
+        if before_look is not None and (moved := before_look()):
+            return moved  # the informational look is paid too
         ctx._commit_preflight = run_commit_preflight(ctx, preflight_reviewer, commit_message=commit_message,
-                                                     goal=goal, scope=scope, review_rebuttal=review_rebuttal)
+                                                     goal=goal, scope=scope, review_rebuttal=review_rebuttal,
+                                                     **({"collected_paths": collected_look_paths} if collected_look_paths else {}))
     return None
 
 
@@ -1123,12 +1130,12 @@ def _repo_commit_push(ctx: ToolContext, commit_message: str,
                        author_disposition: Optional[dict] = None, root: str = "",
                        preflight_reviewer: str = "", reviewers: Optional[List[str]] = None, reason: str = "",
                        wake_on: Any = None, since_review: str = "", continue_seats: Optional[list] = None,
-                       frames: Optional[Dict[str, Any]] = None) -> str:
+                       frames: Optional[Dict[str, Any]] = None, stage_working_files: bool = False) -> str:
     """Stage, review, and commit files with unified pre-commit review."""
     from ouroboros import body_candidate  # lazy: the Git tools reach the candidate owner only when committing
     skip_advisory_pre_review = bool(skip_advisory_review or skip_advisory_pre_review)
     preflight_reviewer = str(preflight_reviewer or "").strip()
-    _reset_commit_review_state(ctx, frames)  # ``frames``: the author's, frozen by ``_commit_reviewed`` at intake
+    _reset_commit_review_state(ctx, frames, stage_working_files)  # the author's frames and this call's flag (#5180)
     ctx._review_since = str(since_review or "").strip()  # read when the wave prepares its history
     ctx._left_review_wait = None  # a new commit act is the author's explicit next choice
     continuation, collecting_reference = review_reference is not None or author_disposition is not None, review_reference is not None and author_disposition is None
@@ -1136,7 +1143,7 @@ def _repo_commit_push(ctx: ToolContext, commit_message: str,
     if collecting_reference or continue_seats is not None:
         source = collect_commit_reference(ctx, review_reference, commit_message=commit_message, continue_seats=continue_seats,
             mutations=(review_rebuttal, goal, scope, reviewers, reason, preflight_reviewer, ctx._review_since, author_disposition,
-                       frames))
+                       frames, ctx._stage_working_files))
         if isinstance(source, str):  # refused, or a settled outcome read back: no staging, no Git effect
             return source
         commit_message = source.commit_message
@@ -1250,29 +1257,26 @@ def _repo_commit_push(ctx: ToolContext, commit_message: str,
                 return authority_error
 
         if _managed_tx:
-            # PRIMARY conflict-marker leakage gate (a `git add`-ed marker file is a resolved
-            # entry that --diff-filter=U misses), then mark the crash-window phase before the
-            # native 2-parent commit (MERGE_HEAD is still set, so `git commit` records both
-            # parents — reviewed pre_update_sha + target).
+            # Check staged conflict markers (Git calls them resolved) and mark the two-parent commit before launch.
             from supervisor.update_merge import managed_assisted_marker_check
 
             _mok, _merr = managed_assisted_marker_check()
             if not _mok:
                 return _fail(_merr)
-            # Merge-write onto the FRESH durable tx: ``_managed_tx`` was
-            # snapshotted BEFORE the stage cycle, and the compensating tests
-            # preflight records ``tests_evidence`` into the durable marker
-            # mid-attempt — a wholesale snapshot write here would drop that
-            # record. A CORRUPT marker refuses the transition (F1): nothing
-            # has been committed yet, so fail closed like the preflight does.
+            # The phase writer merges onto the durable record so it keeps tests_evidence added during preflight.
             _phase_error = _managed_committing_phase_error(_managed_tx)
             if _phase_error:
                 return _fail(_phase_error)
 
         from ouroboros.owner_pause import OwnerPauseRefused, run_operation
+        from ouroboros.tools.git_plumbing import finish_kept_staging
 
+        staging = getattr(ctx, "_staged_selection", None)  # a started commit clears rollback, not recovery evidence
+        fingerprint = post_fingerprint.get("fingerprint", "")
         commit_sha, commit_error = _commit_reviewed_candidate(ctx, commit_message, _commit_start, _managed_tx)
         if commit_error:
+            if getattr(ctx, "_staged_selection", None) is None:
+                ctx._staging_left = finish_kept_staging(ctx, staging, fingerprint=fingerprint)
             return commit_error
         binding_ok, binding_detail = _verify_reviewed_commit_binding(
             pathlib.Path(ctx.repo_dir),
@@ -1280,6 +1284,7 @@ def _repo_commit_push(ctx: ToolContext, commit_message: str,
             post_fingerprint,
             verify_expected_tag=False,
         )
+        ctx._staging_left = finish_kept_staging(ctx, staging, fingerprint=fingerprint, confirmed=binding_ok)
         if not binding_ok:
             binding_msg = (
                 "⚠️ REVIEW_BINDING_FAILED: Git created a local commit, but its exact tree, "
@@ -1447,7 +1452,8 @@ def get_tools() -> List[ToolEntry]:
         **widening_properties(),
         "root": {"type": "string", "enum": ["system_repo"], "default": "system_repo", "description": "The reviewed commit lands in Ouroboros's own body only; review any other root with review_change and commit it with ordinary git."},
         "commit_message": {"type": "string"},
-        "paths": {"type": "array", "items": {"type": "string"}, "description": "Optional subset of task-attributed paths. Omitted computes candidates (with author_disposition: the reviewed paths); empty never stages the whole tree."},
+        "paths": {"type": "array", "items": {"type": "string"}, "description": "Optional subset of task-attributed paths. Omitted computes candidates (with author_disposition: the reviewed paths); empty never stages the whole tree. An entry the index already stages keeps its staged bytes, except a selected staged deletion recreated on disk, a release carrier the VERSION sync rewrites, a managed update's whole tree and this task's own unforced staging from its still-open review; when Git shows a kept entry's working file differs (beyond that sync's version projection), a new review stops at $0 with GIT_UNSTAGED_WORKTREE_EDITS_BLOCKED naming it and the selection's other unstaged paths (an already paid wave is only collected). A skip-worktree or assume-unchanged entry is no drift; it stays as the index holds it."},
+        "stage_working_files": {"type": "boolean", "default": False, "description": "For this call, stage the working versions named by GIT_UNSTAGED_WORKTREE_EDITS_BLOCKED, including deletions. A pending review keeps its staging for collection; a successful commit keeps the committed versions. A terminal handback without a commit restores prior entries only where safe. The working files remain. Repeat the flag with review_reference and author_disposition to stage today's files; later edits are not covered by the earlier review."},
         "skip_tests": {"type": "boolean", "default": False, "description": "Do not start the gate's own tests for this call, pre-commit or post-commit (a managed resolution and evolution still run theirs). Reviewers are told the gate did not run them and are shown your test_reason and the scripts/safe_test.py runs recorded in this task's or its copy owner's test evidence, unless a passing run of this process already covers the candidate: then they are told PASSED and shown no recorded run."},
         "review_rebuttal": {"type": "string", "default": "", "description": "A NEW content-hashed counter-argument buys one paid re-review within capacity; every later code review of this task reads it, whichever copy or checkout it reviews."},
         "preflight_reviewer": {"type": "string", "default": "", "description": "One ENABLED catalog row (id or handle; a review-pool member or not) for an early informational look at the worktree before the panel, a new look is bought only when the paid review allowance covers it beside a new panel wave; unknown or disabled, or named beside skip_advisory_review=True or an author continuation, is TOOL_ARG_ERROR before anything is staged."},

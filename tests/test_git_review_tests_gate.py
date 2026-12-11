@@ -6,9 +6,18 @@ before any commit to the body, a documentation-only diff included (owner answer 
 2026-10-08); ``skip_tests`` is the one exemption, and a managed resolution pays the suite
 even then. Skipping the look does not waive the tests.
 """
+import json
 import subprocess
 
 import pytest
+
+from tests.test_receptive_commit_review import (  # noqa: F401 -- ``author`` is the shared fixture
+    _closed_uncollected_wave,
+    _commit,
+    _join,
+    _tests_ran,
+    author,
+)
 
 
 def _make_staged_repo(tmp_path):
@@ -185,3 +194,126 @@ class TestCommitReviewedLandsInTheSystemRepository:
                    for kwargs in ({}, {"root": ""}, {"root": "system_repo"})}
         assert len(set(answers.values())) == 1, answers
         assert "commit_message must be non-empty" in next(iter(answers.values()))
+
+
+def _attempt(ctx, name, execution, *, returncode=None):
+    from ouroboros.preflight_inventory import record_failed_attempt
+
+    path = ctx.drive_root / name
+    ctx._preflight_test_evidence = str(path)
+    lanes = [] if returncode is None else [{"lane": "pytest", "returncode": returncode}]
+    record_failed_attempt(ctx, None, None, None, {"path": path, "execution": execution, "lanes": lanes})
+    return "test gate blocked"
+
+
+def _tests_handback(text):
+    return json.JSONDecoder().raw_decode(text, text.index("\n{") + 1)[0]["tests_exhibit"]
+
+
+class TestCollectedRecordTestsFact:
+    """What a record's ``tests`` fact says after later calls collect its wave at $0 (#5180): only what THIS call's
+    gate ran. A rerun that failed never reads as the earlier pass, a gate that executed no suite claims no reran
+    test, and a call that ran none leaves the record's own fact alone."""
+
+    @pytest.mark.parametrize("runner, execution, rc, policy, result, reason, label", [
+        ("red", "executed", 1, "run", "failed", "tests_preflight_blocked", "ran"),
+        ("no-start", "not_run", None, "NOT_RUN", "unknown", "tests_not_started", "not run: the runner failed"),
+        ("interrupted", "executed", 5, "run", "unknown", "tests_interrupted", "interrupted:"),
+        ("unknown", "attempted", None, "NOT_RUN", "unknown", "tests_execution_unavailable", "unknown:"),
+    ], ids=["red", "no-start", "interrupted", "unknown"])
+    def test_the_first_cyber_pro_wave_records_what_its_own_gate_observed(
+            self, author, monkeypatch, runner, execution, rc, policy, result, reason, label):  # noqa: F811
+        """The first record and its handback both say what the runner's attempt observed; neither reports a pass."""
+        from ouroboros import config, review_ledger
+        from tests.test_receptive_commit_review import _reference
+
+        a = author
+        config.reset_runtime_mode_baseline_for_tests()
+        config.initialize_runtime_mode_baseline("cyber_pro")
+        try:
+            monkeypatch.setattr(a.git, "_run_review_preflight_tests", lambda ctx, **_: _attempt(
+                ctx, f"test-{runner}", execution, returncode=rc))
+            a.reviewer.release()
+            outcome = {}
+            _join(_commit(a, outcome))
+            assert outcome["result"].startswith("Review outcome returned before commit."), outcome["result"]
+            record = review_ledger.load_record(review_ledger.ledger_root(a.ctx),
+                                               _reference(outcome["result"])["review_record_id"])
+            assert record["tests"] == {"policy": policy, "result": result, "reason": reason}
+            exhibit = _tests_handback(outcome["result"])
+            assert exhibit["status"] == "not_run" and exhibit["tests_this_call"].startswith(label)
+            assert sorted(a.reviewer.rounds) == ["m1", "m2"]
+        finally:
+            config.reset_runtime_mode_baseline_for_tests()
+            config.initialize_runtime_mode_baseline("pro")
+
+    def test_a_later_collection_reports_only_the_tests_it_ran(self, author, monkeypatch):  # noqa: F811
+        from ouroboros import config, review_ledger
+
+        a = author
+        monkeypatch.setattr(a.git, "_run_review_preflight_tests", _tests_ran)
+        _row, reference = _closed_uncollected_wave(a)
+        root = review_ledger.ledger_root(a.ctx)
+        passed = {"policy": "run", "result": "passed", "proof": "candidate_bound"}
+        failed = {"policy": "run", "result": "failed", "reason": "tests_preflight_blocked"}
+        unavailable = {"policy": "NOT_RUN", "result": "unknown", "reason": "tests_execution_unavailable"}
+
+        def record():
+            return review_ledger.load_record(root, reference["review_record_id"])
+
+        dispatch = record()
+        assert dispatch["tests"] == passed and dispatch["preflight_execution"]["status"] == "passed"
+        skipped = {}
+        _join(_commit(a, skipped, skip_tests=True))
+        assert record()["tests"] == passed, "a collection that runs no tests adds nothing and removes nothing"
+        assert _tests_handback(skipped["result"])["tests_this_call"] == "skipped by the author"
+
+        runs = []
+
+        def _red(ctx, *_args, **_kwargs):
+            runs.append(len(runs) + 1)
+            return _attempt(ctx, f"test-red-{len(runs)}", "executed", returncode=1)
+
+        config.reset_runtime_mode_baseline_for_tests()
+        config.initialize_runtime_mode_baseline("cyber_pro")  # collects on over a red suite
+        try:
+            monkeypatch.setattr(a.git, "_run_review_preflight_tests", _red)
+            before = record()
+            collected = {}
+            _join(_commit(a, collected))
+            settled = record()
+            assert collected["result"].startswith("Review outcome returned before commit."), collected["result"]
+            assert len(runs) == 1, "the wave is collected at $0 and its tests rerun once"
+            assert settled["tests"] == failed, "a rerun that failed never reads as the earlier pass"
+            assert settled["preflight_execution"] == dispatch["preflight_execution"], "the dispatch's frozen exhibit stays"
+            exhibit = _tests_handback(collected["result"])
+            assert (exhibit["status"], exhibit["tests_this_call"]) == ("passed", "ran")
+            assert settled["verdict"] == before["verdict"] and settled["state"] == before["state"]
+            assert [(row["seat_id"], row["answers"]) for row in settled["rows"]] == [
+                (row["seat_id"], row["answers"]) for row in before["rows"]], "the seats' answers are the review's"
+
+            _join(_commit(a, {}))
+            assert len(runs) == 2 and record()["tests"] == failed, "a second failure says the same, never a nested payload"
+
+            # The runner errored before recording an attempt of its own: the red row the call before left on the
+            # context is not this call's evidence, so this call claims no reran test.
+            monkeypatch.setattr(a.git, "_run_review_preflight_tests",
+                                lambda *_a, **_kw: "⚠️ Unexpected error running tests: the harness refused")
+            aborted = {}
+            _join(_commit(a, aborted))
+            assert record()["tests"] == unavailable
+            assert _tests_handback(aborted["result"])["tests_this_call"].startswith("unknown:")
+
+            # A no-op None (the policy-skip shape: ``OUROBOROS_PRE_PUSH_TESTS=0``, no suite) stamps no passed
+            # proof, so it claims no reran test either.
+            monkeypatch.setattr(a.git, "_run_review_preflight_tests", lambda *_a, **_kw: None)
+            _join(_commit(a, {}))
+            assert record()["tests"] == unavailable, "nothing executed: the last fact is kept, not restamped"
+
+            monkeypatch.setattr(a.git, "_run_review_preflight_tests", _tests_ran)
+            _join(_commit(a, {}))
+            assert record()["tests"] == passed, "an actual green rerun honestly replaces the fact"
+            assert sorted(a.reviewer.rounds) == ["m1", "m2"], "no failed collection ever bought a wave"
+        finally:
+            config.reset_runtime_mode_baseline_for_tests()
+            config.initialize_runtime_mode_baseline("pro")
