@@ -1,4 +1,3 @@
-import json
 import pathlib
 import threading
 from dataclasses import replace
