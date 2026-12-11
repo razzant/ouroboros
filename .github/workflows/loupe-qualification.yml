@@ -1,0 +1,112 @@
+# Temporary qualification branch only. The checkout under test is the product commit,
+# without this job. All case names come from that repository's synthetic test suite.
+name: Task map · reading and motion regression checks
+on:
+  push:
+    branches: ['qa/loupe-recheck-05484c88']
+permissions:
+  contents: read
+jobs:
+  browser:
+    runs-on: ubuntu-latest
+    timeout-minutes: 210
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: 'df3bd9a377eb401fbb1ed5425e41f96e544ec6f4'
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify checkout
+        run: |
+          test "$(git rev-parse HEAD)" = 'df3bd9a377eb401fbb1ed5425e41f96e544ec6f4'
+          test "$(git rev-parse HEAD^2)" = '05484c883c5fba3b67f7c3b8a6a1ea8d8235f07d'
+          test "$(git rev-parse HEAD^{tree})" = '59b60a0a11e413d8d8152ce1e0e88db393793662'
+      - uses: ./.github/actions/setup-python-env
+        id: setup
+        with:
+          interpreter: shipped
+          install-project: 'false'
+      - name: Check generated inventories
+        id: inventory
+        run: python scripts/regenerate_inventories.py --check
+      - name: Check size and request budgets against the actual second parent
+        id: sizes
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        timeout-minutes: 18
+        env:
+          OURO_SIZE_RATCHET_BASE_REF: '05484c883c5fba3b67f7c3b8a6a1ea8d8235f07d'
+          OURO_BOOK_GROWTH_MODE: block
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Measure this pair, not the push to the temporary branch.
+          env -u GITHUB_EVENT_NAME python -m pytest -o addopts= -q -rfEs --tb=short -m size_ratchet --ci-evidence-dir "$RUNNER_TEMP/ci-evidence/sizes" tests/test_smoke.py tests/test_reference_book_budgets.py tests/test_repo_health_smoke.py
+          python -I -c 'import json,sys;r=json.load(open(sys.argv[1]))["reports"]; ok={x["nodeid"] for x in r if x["phase"]=="call" and x["outcome"]=="passed"}; assert len(ok)==11 and not any(x["outcome"]!="passed" for x in r); print(f"All {len(ok)} size checks passed")' "$RUNNER_TEMP/ci-evidence/sizes/results.json"
+      - name: Install the lane's browsers and Node
+        id: browsers
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        timeout-minutes: 65
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/ui-browsers
+        run: python -I -S scripts/ci_browser_install.py --pinned-node chromium webkit
+      - name: Test the named UI and history cases
+        id: check
+        if: ${{ !cancelled() && steps.browsers.outcome == 'success' }}
+        timeout-minutes: 125
+        env:
+          OUROBOROS_RUN_UI_SMOKE: '1'
+          OUROBOROS_EXPECT_BROWSER_ENGINES: chromium,webkit
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/ui-browsers
+          PLAYWRIGHT_NODEJS_PATH: ${{ github.workspace }}/node-standalone/bin/node
+        shell: bash
+        run: |
+          set -euo pipefail
+          targets=(
+            'tests/test_card_model_browser.py::test_a_works_model_on_its_card_the_fallback_and_a_changed_main[chromium]'
+            'tests/test_card_model_browser.py::test_a_works_model_on_its_card_the_fallback_and_a_changed_main[webkit]'
+            'tests/test_task_map_browser.py::test_a_flight_runs_its_frames_and_newcomers_above_the_reader_keep_the_map[chromium]'
+            'tests/test_task_map_browser.py::test_a_flight_runs_its_frames_and_newcomers_above_the_reader_keep_the_map[webkit]'
+            tests/test_task_map_browser.py::test_a_token_says_what_its_card_says
+            'tests/test_task_map_browser.py::test_back_to_a_helpers_line_whose_work_went_on_in_a_project_lands_on_its_portal_shut[chromium-after leaving]'
+            'tests/test_task_map_browser.py::test_back_to_a_helpers_line_whose_work_went_on_in_a_project_lands_on_its_portal_shut[chromium-before leaving]'
+            'tests/test_task_map_browser.py::test_back_to_a_helpers_line_whose_work_went_on_in_a_project_lands_on_its_portal_shut[chromium-let go]'
+            'tests/test_task_map_browser.py::test_back_to_a_helpers_line_whose_work_went_on_in_a_project_lands_on_its_portal_shut[chromium-no address]'
+            'tests/test_task_map_browser.py::test_back_to_a_helpers_line_whose_work_went_on_in_a_project_lands_on_its_portal_shut[chromium-went on later]'
+            'tests/test_task_map_browser.py::test_back_to_a_helpers_line_whose_work_went_on_in_a_project_lands_on_its_portal_shut[webkit-after leaving]'
+            'tests/test_task_map_browser.py::test_back_to_a_helpers_line_whose_work_went_on_in_a_project_lands_on_its_portal_shut[webkit-let go]'
+            'tests/test_task_map_browser.py::test_back_to_a_helpers_line_whose_work_went_on_in_a_project_lands_on_its_portal_shut[webkit-no address]'
+            'tests/test_task_map_browser.py::test_back_to_a_helpers_line_whose_work_went_on_in_a_project_lands_on_its_portal_shut[webkit-went on later]'
+            tests/test_task_map_browser.py::test_each_member_keeps_its_own_details_through_other_picks_and_a_late_setting
+            'tests/test_task_map_browser.py::test_main_quotes_of_an_earlier_attempt_its_helper_and_a_line_land_without_a_read[chromium-1100-750]'
+            'tests/test_task_map_browser.py::test_main_quotes_of_an_earlier_attempt_its_helper_and_a_line_land_without_a_read[webkit-390-844]'
+            'tests/test_task_map_browser.py::test_the_read_helper_keeps_its_place_through_its_end_an_arrival_a_reply_and_a_quote[chromium-light-1100-750-False]'
+            'tests/test_task_map_browser.py::test_the_read_helper_keeps_its_place_through_its_end_an_arrival_a_reply_and_a_quote[webkit-dark-390-844-True]'
+            'tests/test_task_map_browser.py::test_words_selected_while_the_map_moves_to_a_pick_stay_selected_when_it_lands[chromium]'
+            'tests/test_task_map_browser.py::test_words_selected_while_the_map_moves_to_a_pick_stay_selected_when_it_lands[webkit]'
+            'tests/test_ui_smoke_playwright.py::test_ui_smoke_live_card_mutations_preserve_viewport[chromium]'
+            'tests/test_ui_smoke_playwright.py::test_ui_smoke_live_card_mutations_preserve_viewport[webkit]'
+            'tests/test_verification_check_row_browser.py::test_failed_check_row_live_expanded_finished_and_replayed[chromium]'
+            'tests/test_verification_check_row_browser.py::test_failed_check_row_live_expanded_finished_and_replayed[webkit]'
+            'tests/test_task_map_browser.py::test_back_to_a_helpers_line_whose_work_went_on_in_a_project_lands_on_its_portal_shut[webkit-before leaving]'
+            'tests/test_task_map_browser.py::test_back_to_a_helpers_line_whose_work_went_on_in_a_project_lands_on_its_portal_shut[chromium-let go, ended]'
+            'tests/test_task_map_browser.py::test_back_to_a_helpers_line_whose_work_went_on_in_a_project_lands_on_its_portal_shut[chromium-went on later, ended]'
+            'tests/test_task_map_browser.py::test_back_to_a_helpers_line_whose_work_went_on_in_a_project_lands_on_its_portal_shut[webkit-let go, ended]'
+            'tests/test_task_map_browser.py::test_back_to_a_helpers_line_whose_work_went_on_in_a_project_lands_on_its_portal_shut[webkit-went on later, ended]'
+            'tests/test_task_map_browser.py::test_a_late_parent_a_page_read_again_brings_keeps_the_keyboard_and_selection_inside_the_cards_it_takes_in[unseen-chromium]'
+            'tests/test_task_map_browser.py::test_a_late_parent_a_page_read_again_brings_keeps_the_keyboard_and_selection_inside_the_cards_it_takes_in[unseen-webkit]'
+            'tests/test_task_map_browser.py::test_main_quotes_into_an_earlier_attempt_whose_successor_moved_alone[chromium-1100-750]'
+            'tests/test_task_map_browser.py::test_main_quotes_into_an_earlier_attempt_whose_successor_moved_alone[webkit-390-844]'
+            'tests/test_task_map_cold_continue_browser.py::test_hidden_main_back_uses_only_a_delivered_continue_edge[delivered-chromium]'
+            'tests/test_task_map_cold_continue_browser.py::test_hidden_main_back_uses_only_a_delivered_continue_edge[delivered-webkit]'
+            'tests/test_task_map_cold_continue_browser.py::test_hidden_main_back_uses_only_a_delivered_continue_edge[no-edge-chromium]'
+            'tests/test_task_map_cold_continue_browser.py::test_hidden_main_back_uses_only_a_delivered_continue_edge[no-edge-webkit]'
+          )
+          test "${#targets[@]}" -eq 38
+          python -I -S scripts/safe_test.py --timeout 7200 --evidence-dir "$RUNNER_TEMP/loupe-raw" -- python -m pytest -o addopts= -q -rfEs --tb=short --timeout=240 --ci-evidence-dir "$RUNNER_TEMP/ci-evidence/loupe" "${targets[@]}"
+          python -I -c 'import json,sys;r=json.load(open(sys.argv[1]))["reports"]; wanted=set(sys.argv[2:]); got={x["nodeid"] for x in r if x["phase"]=="call" and x["outcome"]=="passed"}; assert got==wanted and not any(x["outcome"]!="passed" for x in r); print(f"All {len(got)} named UI and history cases passed")' "$RUNNER_TEMP/ci-evidence/loupe/results.json" "${targets[@]}"
+      - name: Retain case-level final outcomes
+        if: ${{ !cancelled() }}
+        uses: ./.github/actions/test-evidence
+        with:
+          name: task-map-browser
+          passes: sizes=${{ steps.sizes.outcome }} loupe=${{ steps.check.outcome }}
