@@ -731,7 +731,7 @@ def _attempt_measurement_slot(model: str, route: dict) -> _Waiter | None:
     except Exception:
         return None
     try:
-        if waiter.step():
+        if waiter.step() and waiter.acquired:  # a limit saved as zero or less meanwhile admits without a slot: none held
             return waiter
     except Exception:  # a passed deadline, a Stop/Pause fence or an unreadable queue drops the count; the work's own
         pass          # send still checks every one of those controls before it dispatches

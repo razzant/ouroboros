@@ -28,7 +28,8 @@ from ouroboros.context_anchor import (CONTEXT_REFUSAL_ROUND_KEY, _refusal_target
                                       _restore_context_fit_usage, _snapshot_context_fit_usage, cited_limit_refusal,
                                       main_input_anchor, measured_units, record_input_anchor, reservation_refusal,
                                       reserve_retry_smaller, retry_smaller, sent_reply_tokens)
-from ouroboros.context_budget import BOOK_YIELD_PASSES, MAIN_REPLY_RESERVE_TOKENS, REFUSAL_PASSES, WHOLE_CATEGORY  # one rung order; dispatch stays in this driver
+from ouroboros.context_budget import (  # one rung order; dispatch stays in this driver
+    BOOK_YIELD_PASSES, MAIN_REPLY_RESERVE_TOKENS, REFUSAL_PASSES, REQUIRED_BOOK_UNFIT_KEY, WHOLE_CATEGORY)
 from ouroboros.context_view_facts import FALLBACK_PRESEND_SIZE_KEY, FRESH_FACTS_KEY, SIZE_REFUSAL_KEY, remember_size_refusal
 from ouroboros.extension_late_result import return_account, return_processing_preference, take_letter_send
 from ouroboros.llm import LLMClient
@@ -41,8 +42,7 @@ from ouroboros.observability import new_execution_id
 from ouroboros.physical_attempt_context import shown_fields
 from ouroboros.primary_route_observation import (
     _record_authoring_handover as _record_authoring_handover, failed_attempt_facts, observe_authoring_response,
-    project_fallback_trial, tell_failed_attempt, tell_fallback_trial, unasked_refusal_row, with_refusal_facts,
-)
+    project_fallback_trial, tell_failed_attempt, tell_fallback_trial, unasked_refusal_row, with_refusal_facts)
 from ouroboros.tools.registry import ToolRegistry
 from ouroboros.transcript_prefix import (count_processed_send, forget_attempt_prefix, remember_attempt_prefix, rewrite_epoch,
                                          rewrite_view, with_attempt_prefix)
@@ -971,7 +971,7 @@ def _dispatch_round_model(
             replacing_max=replacement)
     capture = _loop().last_physical_attempt_capture()  # the answer's own receipt, as ``send_clock`` reads it
     if result[0] is not None:  # an accepted request is this conversation's next size anchor: the bytes it answered
-        for key in (CONTEXT_REFUSAL_ROUND_KEY, SIZE_REFUSAL_KEY):  # an answer ends the round's refusal (review r2)
+        for key in (CONTEXT_REFUSAL_ROUND_KEY, SIZE_REFUSAL_KEY, REQUIRED_BOOK_UNFIT_KEY):  # an answer ends the refusal
             ctx.accumulated_usage.pop(key, None)
         sent = admitted.get(capture.candidate_raw_sha256) if getattr(capture, "state", "") in {"settled", "dispatched"} else None
         record_input_anchor(ctx.accumulated_usage, ctx.context_fit_plan, round_idx=ctx.round_idx,
