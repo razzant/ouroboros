@@ -52,7 +52,6 @@ def opened(monkeypatch):
     monkeypatch.setattr("ouroboros.call_peers.close_hub", lambda call_id, reason: record["closed"].append(reason))
     monkeypatch.setattr("supervisor.message_bus.get_bridge", lambda: SimpleNamespace(broadcast=lambda *_: None))
     monkeypatch.setattr(door, "_configured_gate", lambda _root: SimpleNamespace(try_acquire=lambda _key: Lease()))
-    monkeypatch.setattr(door, "presence_turn_replay", lambda *args: None)
     monkeypatch.setattr(door.PROACTIVE_TURNS, "start_thread",
                         lambda task_id, **kw: (record["started"].append(task_id), (object(), True))[1])
     return record

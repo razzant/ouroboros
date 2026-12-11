@@ -77,6 +77,7 @@ _TRUNCATION_DECISIONS: dict[str, tuple[bool, str]] = {
     "provider_response_failed": (False, "tools/search.py: a web-search provider's failed or incomplete response is reported to the calling tool as its own error; the task continues, never a task terminal"),
     "authoring_handover_incomplete": (False, "loop_nudges.py: after a handover reminder the successor returned text without doing work or selecting the result; a degraded outcome, not a runtime cutoff"),
     "tool_failure": (False, "an unrecovered tool failure is a failed outcome; a legacy schedule retains its full report when confirmation is refused, not a cut-short trial"),
+    "cancelled": (False, "presence_recovery.py: an incoming call's Stop before its voice started is the owner's decision to end that attempt, not a benchmark rail cutting execution short"),
     # Logs reads refuse selectors, sources or byte ranges; no task is stopped.
     "invalid_view": (False, "gateway/logs.py unknown view (400); not a task terminal"),
     "invalid_log_source": (False, "gateway/logs.py scope/projection refusal (400); not execution truncation"),
