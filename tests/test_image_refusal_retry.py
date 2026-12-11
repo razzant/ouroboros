@@ -28,7 +28,7 @@ from dataclasses import replace
 import httpx
 import pytest
 
-from ouroboros import capability_evidence, fallback_cooldown, loop, loop_llm_call, usage_accounting as ua
+from ouroboros import capability_evidence, loop, loop_llm_call, usage_accounting as ua
 from ouroboros import vision_routing as vr
 from ouroboros.llm import LLMClient, ProviderPolicyRefusal
 from ouroboros.llm_attempt import _attempt_request, _candidate_before_dispatch
@@ -263,9 +263,8 @@ def test_refusal_then_text_retry_answers_on_the_same_model_and_remembers_only_th
     ctx = _round(root, provider, progress=progress, plan=_main_plan() if with_plan else None)
     if with_plan:
         ctx.active_model = ctx.context_fit_plan.model
-    chain, cooled = [], []
+    chain = []
     monkeypatch.setattr(loop, "_run_cross_model_fallback_chain", lambda **kw: chain.append(kw) or (None,) * 5)
-    monkeypatch.setattr(fallback_cooldown, "mark_cooldown", lambda *a, **kw: cooled.append(a))
     keyed, route_key = [], vr.image_route_key
 
     def spy(model, role="vision", pin=None):
@@ -292,7 +291,7 @@ def test_refusal_then_text_retry_answers_on_the_same_model_and_remembers_only_th
     loop._recover_failed_round(
         ctx, ctx.tools, msg, None, context_fit_plan=ctx.context_fit_plan, active_context_mode="max",
         emit_progress=progress.append)
-    assert chain == [] and cooled == []
+    assert chain == []
     store = root / "state" / "capability_evidence.json"
     assert not store.exists() or not capability_evidence._load(root).get(vr.EVIDENCE_NAMESPACE)
 

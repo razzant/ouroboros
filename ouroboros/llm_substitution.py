@@ -79,6 +79,7 @@ if TYPE_CHECKING:
     from ouroboros.context_window import WindowRecord
 
 _FAILED_PROFILE = contextvars.ContextVar("claudexor_failed_profile", default=())
+_AVOID_PROFILES: contextvars.ContextVar[tuple] = contextvars.ContextVar("claudexor_avoid_profiles", default=())
 _PROCESSING_REPLACEMENT: contextvars.ContextVar[tuple | None] = contextvars.ContextVar(
     "claudexor_processing_replacement", default=None)
 _PER_SUBJECT_REFUSALS = frozenset({
@@ -106,19 +107,33 @@ def replacing_processing_repair(key: tuple | None) -> Iterator[None]:
         _PROCESSING_REPLACEMENT.reset(token)
 
 
+def _profile_key(target: dict, parameters: dict) -> tuple:
+    return (parameters.get("cache_affinity"), target["source"], target["resolved_model"])
+
+
 def failed_account_preference(target: dict, parameters: dict) -> str:
-    """The account this route must not prefer right now, if one is remembered."""
     failed = _FAILED_PROFILE.get()
-    key = (parameters.get("cache_affinity"), target["source"], target["resolved_model"])
-    return failed[3] if len(failed) == 4 and failed[:3] == key else ""
+    return failed[3] if len(failed) == 4 and failed[:3] == _profile_key(target, parameters) else ""
 
 
 def take_failed_account_preference(target: dict, parameters: dict) -> str:
-    """Read that account and spend the fact: it names ONE next dispatch."""
     profile = failed_account_preference(target, parameters)
     if profile:
         _FAILED_PROFILE.set(())
     return profile
+
+
+def avoided_account_profiles(target: dict, parameters: dict, *, consume: bool = False) -> frozenset[str]:
+    key, saved = _profile_key(target, parameters), _AVOID_PROFILES.get()
+    profiles = saved[1] if len(saved) == 2 and saved[0] == key else frozenset()
+    legacy = (take_failed_account_preference if consume else failed_account_preference)(target, parameters)
+    return profiles | ({legacy} if legacy else frozenset())
+
+
+def clear_avoided_profiles(target: dict, parameters: dict) -> None:
+    saved = _AVOID_PROFILES.get()
+    if len(saved) == 2 and saved[0] == _profile_key(target, parameters):
+        _AVOID_PROFILES.set(())
 
 
 _IDENTITY = ("source", "model", "credentialProfileId", "accountFingerprint")
@@ -294,7 +309,7 @@ def send_account(target: dict, messages: list, parameters: dict, *, plan: Any = 
     role = parameters.get("model_role", "")
     pin = override.strip() if override is not None else model_role_option(  # a network send: no label makes it local
         MODEL_ACCOUNTS_KEY, role, model=target.get("usage_model"), use_local=False)
-    failed = (take_failed_account_preference if consume else failed_account_preference)(target, parameters)
+    avoided = avoided_account_profiles(target, parameters, consume=consume)
     answered = next((route for route in (((message.get("nativeContinuation") or {}).get("route") or {})
                                          for message in reversed(messages) if isinstance(message, dict))
                      if route.get("source") == target["source"] and route.get("model") == target["resolved_model"]), None)
@@ -305,7 +320,7 @@ def send_account(target: dict, messages: list, parameters: dict, *, plan: Any = 
         answered if answered is not None else {} if getattr(plan, "account_pin", "")
         else plan_account(plan, target, role, require_window_proof=False))
     profile = str(route.get("credentialProfileId") or "")
-    if not profile or profile == failed:
+    if not profile or profile in avoided:
         return {"mode": "auto"}, {}
     return {"mode": "auto", "preferredProfileId": profile}, _identity(route)
 
@@ -330,17 +345,17 @@ def says_nothing_about_the_account(error: Any) -> bool:
 
 
 def remember_failed_profile(target: dict, parameters: dict, error: Any) -> None:
-    if getattr(error, "stream_rejected", False):
-        return  # Local message normalization says nothing about account readiness.
-    if says_nothing_about_the_account(error):
+    if getattr(error, "stream_rejected", False) or says_nothing_about_the_account(error):
         return
-    route = error.route or {}
-    key = (parameters.get("cache_affinity"), route.get("source"), route.get("model"))
-    if (key == (parameters.get("cache_affinity"), target["source"], target["resolved_model"])
-            and key[0] and route.get("credentialProfileId")
-            and ((error.status_code == 0 and error.code not in _NON_PROVIDER_FAILURES)
-                 or error.code in _PER_SUBJECT_REFUSALS)):
-        _FAILED_PROFILE.set((*key, route["credentialProfileId"]))
+    from ouroboros.failure_classification import should_avoid_failed_profile
+    profile_id = should_avoid_failed_profile(
+        target, parameters, error,
+        non_provider_failures=_NON_PROVIDER_FAILURES, per_subject_refusals=_PER_SUBJECT_REFUSALS)
+    if profile_id:
+        expected = _profile_key(target, parameters)
+        saved = _AVOID_PROFILES.get()
+        prior = saved[1] if len(saved) == 2 and saved[0] == expected else frozenset()
+        _AVOID_PROFILES.set((expected, prior | {profile_id}))
 
 
 def same_route_refusal(accumulated_usage: dict, *, compare_output_limit: bool = False) -> bool:

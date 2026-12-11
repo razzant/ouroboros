@@ -619,25 +619,24 @@ def test_an_exhausted_candidate_after_an_unknown_primary_keeps_its_wait_and_its_
     assert "_pending_transport_outcome" not in usage  # the usable reply closed the unknown record
 
 
-@pytest.mark.parametrize("cooling", [True, False])
-def test_a_refusal_whose_configured_routes_all_cool_gets_its_own_row_once(tmp_path, no_sleep, monkeypatch, cooling):
-    """The real walk with its one configured route cooling asks nobody: the refusal's own feed row, once, with no
-    "Fallback" claim. When that route is asked, the walk's own rows name the refusal as before and none is added."""
-    from ouroboros import fallback_cooldown
+@pytest.mark.parametrize("no_fallback", [True, False])
+def test_a_refusal_with_no_configured_route_gets_its_own_row_once(tmp_path, no_sleep, monkeypatch, no_fallback):
+    """When no configured fallback route follows a content refusal, the refusal's own feed row appears once
+    with no "Fallback" claim. When a route is asked, the walk's own rows name the refusal as before."""
     from tests.test_completion_selection import finish
 
-    monkeypatch.setattr(fallback_cooldown, "is_cooling_down", lambda *_a: cooling)
     refusal = ({"role": "assistant", "content": "", "refusal": "Blocked here."},
                {"prompt_tokens": 5, "response_finish_reason": "content_filter"})
     tools = ({"role": "assistant", "content": "", "tool_calls": [{"id": "t1", "type": "function", "function": {
         "name": "chat_history", "arguments": "{}"}}]}, {"prompt_tokens": 1})
     done = (finish("done"), {"prompt_tokens": 1})
     notes = []
-    llm, result, _usage, _trace = _walk_loop(tmp_path, monkeypatch, *((refusal, done) if cooling else (refusal, tools, done)),
-                                             notes=notes)
+    llm, result, _usage, _trace = _walk_loop(
+        tmp_path, monkeypatch, *((refusal, done) if no_fallback else (refusal, tools, done)),
+        notes=notes, fallbacks=("" if no_fallback else "other/model"))
     primary, rows = llm.requests[0]["model"], [note for note in notes if note.startswith("⚠️ No usable reply")]
     assert result == "done"
-    if cooling:
+    if no_fallback:
         assert [request["model"] for request in llm.requests] == [primary, primary]  # the forced final, nobody else
         assert rows == [f'⚠️ No usable reply after {REFUSAL_WORDS} on {primary}. The provider said: "Blocked here."']
         assert not any("Fallback" in note or "trying" in note for note in notes)

@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import httpx
 import pytest
 
-from ouroboros import context, fallback_cooldown, loop, model_wait, usage_accounting as ua
+from ouroboros import context, loop, model_wait, usage_accounting as ua
 from ouroboros import llm_claudexor as transport
 from ouroboros.gateways.claudexor import ClaudexorUnavailable
 from ouroboros.llm import LLMClient
@@ -255,7 +255,6 @@ def _capacity_main(monkeypatch, ctx, owner, *, fallback_window, third=False):
     monkeypatch.delenv("USE_LOCAL_MAIN", raising=False)
     monkeypatch.delenv("USE_LOCAL_FALLBACK", raising=False)
     monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-a", "fallback": ["account-b", "account-c"] if third else ["account-b"]}))
-    monkeypatch.setattr(fallback_cooldown, "is_cooling_down", lambda *_args: False)
 
     def route_evidence(task, **_kwargs):
         role = task["model_role"]

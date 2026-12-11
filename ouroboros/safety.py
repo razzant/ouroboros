@@ -857,47 +857,43 @@ _SAFETY_RATE_LIMIT_BACKOFF_SEC = 2.0
 
 # Process-local storm latch: after a NON-fallback-lane check (remote, or a local
 # PRIMARY whose vLLM/proxy 429s) exhausted both attempts on a provider rate limit, every
-# safety check in this process skips the Supervisor's own route for this window WITHOUT a
-# provider call: to the owner's Fallback chain, else the same blocked SAFETY_UNAVAILABLE
-# answer (the mark/is-cooling shape of ouroboros/fallback_cooldown.py, kept apart from it so a
-# checker storm never reroutes Main; a chain route keeps its own window). The safety lane is the
-# highest-frequency LIGHT consumer — every guarded tool call on every in-process subagent
-# thread — so re-probing a storming route on each call would amplify the very storm it reports.
+# Binding-keyed storm latches for non-Auto routes (Claudexor Auto pools never latch: engine handles
+# account ordering via AccountObservationLedger). Vendor Retry-After overrides the 30s default.
 _SAFETY_STORM_COOLDOWN_SEC = 30.0
 _SAFETY_STORM_UNTIL = 0.0
-_CHAIN_STORMS: Dict[tuple, float] = {}  # a Fallback route's own storm window, by its complete binding
+_PRIMARY_STORMS: Dict[tuple, float] = {}
+_CHAIN_STORMS: Dict[tuple, float] = {}
 
 
 class _SafetyRateLimited(Exception):
-    """Both safety attempts hit a provider rate limit: the route answered nothing (the chain is tried next, else
-    the caller BLOCKS this one call with the typed SAFETY_UNAVAILABLE outcome; infrastructure, not a verdict).
-    ``latched`` marks the storm-window short-circuit shape: it carries no NEW storm
-    evidence, so the outcome must not extend the window (else the advised retry would
-    keep re-arming it forever). ``attempts`` is the PHYSICAL call count behind this
-    outcome (0 latched, 1 deadline-expired-before-retry, 2 full), so the durable audit
-    row can name what actually happened instead of always claiming a retry."""
+    """Both safety attempts hit a provider rate limit (infrastructure, not a verdict).
+    ``latched``: short-circuited without new storm evidence; ``attempts``: physical count (0/1/2)."""
 
-    def __init__(self, message: str, *, latched: bool = False, attempts: int = 2) -> None:
+    def __init__(self, message: str, *, latched: bool = False, attempts: int = 2,
+                 retry_after_sec: Optional[float] = None) -> None:
         super().__init__(message)
         self.latched = latched
         self.attempts = 0 if latched else attempts
+        self.retry_after_sec = retry_after_sec
 
 
-def _arm_storm_latch() -> None:
-    global _SAFETY_STORM_UNTIL
-    _SAFETY_STORM_UNTIL = time.time() + _SAFETY_STORM_COOLDOWN_SEC
+def _primary_storm_until(binding: tuple) -> float:
+    from ouroboros.failure_classification import safety_primary_storm_until
+    return safety_primary_storm_until(binding, _SAFETY_STORM_UNTIL, _PRIMARY_STORMS)
 
 
 def _mark_storm(error: BaseException, binding: tuple, *, own: bool, fail_open: bool) -> None:
-    """Close a route for the latch window after a CONFIRMED storm (both attempts 429ed): the Supervisor's own
-    route through the process latch (never on the fail-open local lane), a chain route through its own window.
-    A deadline-expired single 429 is one data point, and a latched skip carries no new evidence."""
-    if not isinstance(error, _SafetyRateLimited) or error.attempts < 2:
+    """Close a non-Auto route after a confirmed 2-attempt 429 storm (honoring vendor Retry-After)."""
+    from ouroboros.failure_classification import is_claudexor_auto_binding, safety_storm_window_sec
+    if not isinstance(error, _SafetyRateLimited) or error.attempts < 2 or is_claudexor_auto_binding(binding):
         return
+    until = time.time() + safety_storm_window_sec(error, _SAFETY_STORM_COOLDOWN_SEC)
     if not own:
-        _CHAIN_STORMS[binding] = time.time() + _SAFETY_STORM_COOLDOWN_SEC
+        _CHAIN_STORMS[binding] = until
     elif not fail_open:
-        _arm_storm_latch()
+        global _SAFETY_STORM_UNTIL
+        _PRIMARY_STORMS[binding] = until
+        _SAFETY_STORM_UNTIL = max(_SAFETY_STORM_UNTIL, until)
 
 
 def _is_throughput_rate_limit(kind: str, status_code: Optional[int], safe_error: str) -> bool:
@@ -954,14 +950,9 @@ def _rate_limited_outcome(
     first = first or {}
     before = f"{first['reason']}; on its one repair retry, " if first else ""
     if local_fallback:
-        log.warning(
-            "Safety local-fallback rate-limited for %s; proceeding with warning: %s",
-            tool_name, error,
-        )
-        _emit_durable_safety_event(ctx, {
-            "type": "safety_check_rate_limited", "tool": tool_name,
-            "action": "fail_open_local_fallback", "error": error, **first.get("facts", {}),
-        })
+        log.warning("Safety local-fallback rate-limited for %s; proceeding with warning: %s", tool_name, error)
+        _emit_durable_safety_event(ctx, {"type": "safety_check_rate_limited", "tool": tool_name,
+                                         "action": "fail_open_local_fallback", "error": error, **first.get("facts", {})})
         cause = f"{before}the local fallback Safety Supervisor was rate-limited: {error}"
         return _Assessment(True, _let_through(cause), status="UNAVAILABLE", cause=cause)
     return _safety_unavailable_blocked(ctx, tool_name, error, attempts=attempts, before=before, first=first)
@@ -987,15 +978,10 @@ def _safety_unavailable_blocked(
 
 def _subject_too_large_blocked(ctx: Optional[Any], tool_name: str, subject_chars: int) -> "_Assessment":
     'Over-budget subject: no reading, and never a truncated one (a partially read call must never run).'
-    log.error(
-        "Safety subject for %s is %d chars (budget %d); refusing the unreviewable call",
-        tool_name, subject_chars, _SAFETY_SUBJECT_CHAR_BUDGET,
-    )
-    _emit_durable_safety_event(ctx, {
-        "type": "safety_subject_too_large", "tool": tool_name,
-        "subject_chars": int(subject_chars),
-        "budget_chars": _SAFETY_SUBJECT_CHAR_BUDGET,
-    })
+    log.error("Safety subject for %s is %d chars (budget %d); refusing the unreviewable call",
+              tool_name, subject_chars, _SAFETY_SUBJECT_CHAR_BUDGET)
+    _emit_durable_safety_event(ctx, {"type": "safety_subject_too_large", "tool": tool_name,
+                                     "subject_chars": int(subject_chars), "budget_chars": _SAFETY_SUBJECT_CHAR_BUDGET})
     cause = (f"its arguments serialize to {subject_chars:,} characters, above the {_SAFETY_SUBJECT_CHAR_BUDGET:,} it "
              "reads in one prompt; nothing was truncated")
     return _Assessment(False, _unread(cause, "TOO_LARGE"), status="TOO_LARGE", cause=cause)
@@ -1024,18 +1010,22 @@ def _safety_model_call(
         if processing is None:
             processing = resolve_processing_preference("safety")
 
-    if latch and time.time() < _SAFETY_STORM_UNTIL:
+    from ouroboros.failure_classification import extract_retry_after_sec, safety_overload_fast_retry
+    binding = (light_model, use_local, account or "")
+    if latch and time.time() < _primary_storm_until(binding):
         raise _SafetyRateLimited("safety lane cooling down after a recent rate-limit storm; no attempt made", latched=True)
     with safety_check_wait(ctx, tool_name), checking():  # the tool waits on this check, its retry included
-        reason = ""
+        reason, fast_retry, last_retry_after, attempts = "", False, None, 0
         for attempt in range(attempts_limit):
             if attempt:
                 deadline = _safety_deadline_epoch(ctx)
                 if deadline is not None and time.time() >= deadline:
                     break  # the task deadline is spent: the retry would be a paid call past it
-                _safety_rate_limit_backoff(ctx)
-                if deadline is not None and time.time() >= deadline:
-                    break  # the backoff sleep itself consumed the deadline
+                if not fast_retry:
+                    _safety_rate_limit_backoff(ctx)
+                    if deadline is not None and time.time() >= deadline:
+                        break  # the backoff sleep itself consumed the deadline
+            fast_retry = False
             exc: Optional[Exception] = None
             msg: Dict[str, Any] = {}
             usage: Optional[Dict[str, Any]] = None
@@ -1074,15 +1064,17 @@ def _safety_model_call(
             rate_limited = _safety_rate_limit_reason(exc, usage, safe_error)
             on_usage(usage)
             if rate_limited is None:
+                if safety_overload_fast_retry(exc) and attempt < attempts_limit - 1:
+                    fast_retry = True
+                    log.warning("Safety check overloaded for %s (fast sibling retry): %s", tool_name, safe_error)
+                    continue
                 if exc is not None:
                     raise exc
                 return msg, usage
-            reason = rate_limited
-            attempts = attempt + 1
-            log.warning(
-                "Safety check rate-limited for %s (attempt %d/2): %s", tool_name, attempts, reason,
-            )
-        raise _SafetyRateLimited(reason, attempts=attempts)
+            reason, attempts = rate_limited, attempt + 1
+            last_retry_after = extract_retry_after_sec(exc) if exc is not None else last_retry_after
+            log.warning("Safety check rate-limited for %s (attempt %d/2): %s", tool_name, attempts, reason)
+        raise _SafetyRateLimited(reason, attempts=attempts, retry_after_sec=last_retry_after)
 
 
 def _safety_routes(model: str, use_local: bool, overrides: Optional[dict] = None) -> List[Tuple[str, bool, str, tuple]]:
@@ -1237,7 +1229,9 @@ def _run_llm_check(
                 stops = True  # an interruption, unknown outcome or unconfirmed server never moves to another route
                 try:
                     propagate_model_error(error)
-                    stops = outcome_unknown_on_chain(error) or getattr(error, "code", "") == SEND_REFUSAL
+                    from ouroboros.loop_llm_call import codex_content_policy_denial
+                    stops = (outcome_unknown_on_chain(error) or getattr(error, "code", "") == SEND_REFUSAL
+                             or codex_content_policy_denial(error))
                 finally:
                     if stops and skipped:
                         record_skips(None)

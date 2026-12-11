@@ -18,7 +18,6 @@ import pytest
 
 import ouroboros.loop as loop_mod
 import ouroboros.loop_transport as loop_transport
-from ouroboros import fallback_cooldown
 from ouroboros import usage_accounting as ua
 from ouroboros.llm_claudexor import ClaudexorModelNotDispatched
 from ouroboros.model_concurrency import ModelSlotTimeout
@@ -193,9 +192,7 @@ def loop_env(monkeypatch, slept):
     # No configured route unless a test sets one: bare pytest keeps an inherited owner value (conftest), and a spent
     # live-engine burst would then walk a real chain instead of entering the episode these tests measure.
     monkeypatch.delenv("OUROBOROS_MODEL_FALLBACKS", raising=False)
-    fallback_cooldown.reset_for_tests()
     yield episode_sleeps
-    fallback_cooldown.reset_for_tests()
 
 
 @pytest.mark.parametrize("failure", [_receipt, _prepare_failure])

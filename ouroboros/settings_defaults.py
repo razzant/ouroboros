@@ -359,10 +359,7 @@ SETTINGS_DEFAULTS = {**UPDATE_SETTINGS_DEFAULTS,
     "USE_LOCAL_CONSCIOUSNESS": False,
     "USE_LOCAL_FALLBACK": False,
     "OUROBOROS_FILE_BROWSER_DEFAULT": "",
-    # 429-aware cross-model fallback: process-local cooldown for transiently failing
-    # models (429/5xx/overloaded), passive heal-back. Owner-tunable; default-on, fail-soft.
-    "OUROBOROS_FALLBACK_COOLDOWN_ENABLED": True,
-    "OUROBOROS_FALLBACK_COOLDOWN_SEC": 120,
+    # Attempt ceiling (1..2) for each candidate in the cross-model fallback walk.
     "OUROBOROS_FALLBACK_ATTEMPTS_PER_MODEL": 1,
     # Delegated subagents. NARROW key, read ONLY by the subagent scheduler; deliberately absent from
     # provider_models.MODEL_SETTING_KEYS (see ARCHITECTURE "Delegated subagents"). Empty = delegation off AND
@@ -379,6 +376,10 @@ SETTINGS_DEFAULTS = {**UPDATE_SETTINGS_DEFAULTS,
 # an owner customization — which would otherwise leave a removed key living in data/settings.json
 # forever, still served by GET /api/settings. Retiring a key is a decision; its ghost is not.
 RETIRED_SETTING_KEYS: tuple[str, ...] = (
+    # Retired with ouroboros/fallback_cooldown.py (owner 2026-12-10 3A): vendor Retry-After
+    # and Claudexor's AccountObservationLedger replace the worker-local 120s cooldown timer.
+    "OUROBOROS_FALLBACK_COOLDOWN_ENABLED",
+    "OUROBOROS_FALLBACK_COOLDOWN_SEC",
     "OUROBOROS_GENERATIVE_PROBE",
     "OUROBOROS_GENERATIVE_PROBE_CHARS",
     # v6.87.7: the depth cap conflated how DEEP delegation nests with how STRONG a descendant is.

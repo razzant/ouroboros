@@ -49,8 +49,6 @@ def episode(tmp_path, monkeypatch, provider_catalog_offline):
     monkeypatch.setenv("USE_LOCAL_MAIN", "false")
     monkeypatch.setenv("USE_LOCAL_FALLBACK", "false")
     monkeypatch.setenv("OUROBOROS_REASONING_SUMMARY", "off")
-    from ouroboros import fallback_cooldown
-    monkeypatch.setattr(fallback_cooldown, "is_cooling_down", lambda *_a: False)
     (tmp_path / "evidence.txt").write_text("Verified predecessor evidence\n", encoding="utf-8")
     from ouroboros import context
     from tests.test_context_fit_integration import _plan

@@ -79,6 +79,7 @@ def failure_facts(usage: dict) -> dict:
 # What a failed call leaves as the turn's reason (``loop_llm_call._record_llm_call_error``, ``note_withheld_route``).
 TURN_REASON_KEYS = ("_last_llm_failure", "_last_llm_error", "_last_llm_resource_refusal", "_last_llm_error_kind",
                     "_last_llm_retry_same_request", "_last_llm_attempt_custody", "_last_llm_reset_at",
+                    "_last_llm_retry_after_sec", "_last_llm_other_clean_accounts",
                     "_last_llm_status_code", "_last_llm_provider_code", "_last_llm_route_withheld",
                     "_last_llm_provider_message", "_last_llm_provider_message_cut", "_last_llm_provider_answer",
                     "_last_llm_provider_fields", "_last_llm_provider_call_id")
@@ -306,6 +307,16 @@ def route_facts_text(tool_ctx, *, model: str, use_local: bool, role: str, failed
                  if failure.get("error") else "")
     acting = (route_binding(model, use_local, role, overrides=overrides) if own_call is None
               else (*call_route(own_call, model, use_local), call_account(own_call)))
+    from ouroboros.failure_classification import reopen_iso_from_retry_after
+    reopen = reopen_iso_from_retry_after(failure.get("retry_after_sec"))
+    other_clean = failure.get("other_clean_accounts_available")
+    sibling_note = ("; no clean sibling account reported" if other_clean is False
+                    else "; clean sibling account reported" if other_clean is True else "")
+    reopen_note = f" (vendor Retry-After until {reopen}{sibling_note})" if reopen else (
+        f" ({sibling_note.lstrip('; ')})" if sibling_note else "")
+    total_cost = usage.get("cost")
+    spend_note = (f" Task cumulative spend so far: ${float(total_cost):.4f}."
+                  if isinstance(total_cost, (int, float)) and not isinstance(total_cost, bool) and total_cost > 0 else "")
     from ouroboros.lead_fact import chooser_words, primary_basis
 
     chooser = chooser_words(primary_basis(tool_ctx), (getattr(tool_ctx, "task_metadata", None) or {}).get("lead"))
@@ -314,7 +325,7 @@ def route_facts_text(tool_ctx, *, model: str, use_local: bool, role: str, failed
             f"{label(acting, role)} "
             f"{'answered this round' if answered else 'is now acting without a usable answer this round'} after "
             f"{failure.get('model') or failed_model} failed with {code}{f' ({detail})' if detail else ''} at {failure.get('ts') or 'an unrecorded time'}"
-            f"{f' (its engine dated a reset at {reset})' if reset else ''}.{meaning}{error} {answer} {before} {_SPARE_CLOSING}")
+            f"{f' (its engine dated a reset at {reset})' if reset else ''}{reopen_note}.{meaning}{error} {answer}{spend_note} {before} {_SPARE_CLOSING}")
 
 
 #: How the host recognised a size refusal, in the continuing request's facts (``failed_attempt_facts``).
@@ -629,7 +640,11 @@ def terminal_display_cause(usage: dict, round_idx) -> str:
     cause = reported_failure_cause(failure)
     if server := server_refusal_cause(failure):
         # Keep the received server seam (including its Details) even when there is a finer diagnostic.
-        return ({"diagnostic:server_overloaded": "server_is_overloaded", "diagnostic:request_timeout": "server_timeout"}
+        return ({"diagnostic:server_overloaded": "server_is_overloaded",
+                 "diagnostic:server_is_overloaded": "server_is_overloaded",
+                 "diagnostic:overloaded_error": "server_is_overloaded",
+                 "diagnostic:service_unavailable_error": "server_is_overloaded",
+                 "diagnostic:request_timeout": "server_timeout"}
                 .get(cause, server) if server == "server_error" else server)
     code = str(failure.get("failure_code") or "")
     return cause or (code if code == "content_filter" or (code in _REFUSAL_CAUSES and received_terminal_failure(failure)) else "")

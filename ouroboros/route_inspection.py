@@ -675,6 +675,19 @@ def inspect_route(
         for key in ("request_kind", "configured", "start", "measurements", "availability", "execution_guaranteed", "engine", "computer"):
             if key in subagent_view:
                 result[key] = subagent_view[key]
+    if provider == "claudexor":
+        try:
+            from ouroboros.gateways.claudexor_routing import read_routing_observations
+            from ouroboros.llm_claudexor import metadata_gateway
+            gw = metadata_gateway(parsed.connection or "")
+            try:
+                obs = read_routing_observations(gw)
+                if obs is not None:
+                    result["claudexor_observations"] = obs
+            finally:
+                gw.close()
+        except Exception:
+            pass
     return result
 
 

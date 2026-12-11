@@ -93,8 +93,6 @@ def env(tmp_path, monkeypatch):
     monkeypatch.delenv("USE_LOCAL_FALLBACK", raising=False)
     monkeypatch.setattr(loop_mod, "_rebind_context_fit_plan", lambda plan, *_a, **_kw: (plan, "max"))
     monkeypatch.setattr(loop_mod, "_server_web_allowed_by_task", lambda _ctx: False)
-    from ouroboros import fallback_cooldown
-    monkeypatch.setattr(fallback_cooldown, "is_cooling_down", lambda *_a: False)
     sleeps = {"burst": [], "episode": []}
     monkeypatch.setattr(loop_llm_call, "time", _BurstOwnerTime(sleeps["burst"]))
     monkeypatch.setattr(loop_transport, "interruptible_wait_sleep",

@@ -102,14 +102,13 @@ def test_fallback_ladder_is_a_typed_view_of_the_chain_ssot(monkeypatch):
 def test_fallback_dispatch_lane_stays_the_global_flag(tmp_path, monkeypatch, captured_local):
     """Every candidate uses the task's shared fallback flag, including after a save."""
     from types import SimpleNamespace
-    from ouroboros import fallback_cooldown, loop, loop_model_call
+    from ouroboros import loop, loop_model_call
     from ouroboros.settings_integrity import task_settings_scope, task_settings_snapshot
 
     settings = {"USE_LOCAL_FALLBACK": str(captured_local).lower(),
                 "OUROBOROS_MODEL_FALLBACKS": "remote-model,other (local)"}
     snapshot = task_settings_snapshot(settings, settings)
     monkeypatch.setenv("USE_LOCAL_FALLBACK", str(not captured_local).lower())
-    monkeypatch.setattr(fallback_cooldown, "is_cooling_down", lambda *_: False)
     monkeypatch.setattr(loop, "_task_deadline_epoch", lambda _: None)
     monkeypatch.setattr(loop, "_rebind_context_fit_plan", lambda *a, **k: (None, "max"))
     dispatched = []
@@ -133,12 +132,11 @@ def test_fallback_dispatch_lane_stays_the_global_flag(tmp_path, monkeypatch, cap
 
 def test_an_attempt_carries_its_incident_reason_and_pin_and_only_adoption_names_the_active_route(tmp_path, monkeypatch):
     from types import SimpleNamespace
-    from ouroboros import fallback_cooldown, loop, loop_model_call
+    from ouroboros import loop, loop_model_call
 
     fallback = "claudexor::codex=fallback"
     monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", fallback)
     monkeypatch.setenv("OUROBOROS_MODEL_ACCOUNTS", '{"fallback":["account-a"]}')
-    monkeypatch.setattr(fallback_cooldown, "is_cooling_down", lambda *_: False)
     monkeypatch.setattr(loop, "_task_deadline_epoch", lambda _: None)
     monkeypatch.setattr(loop, "_rebind_context_fit_plan", lambda *a, **k: (None, "max"))
 
@@ -174,12 +172,10 @@ def test_each_attempt_names_the_candidate_that_just_failed_in_its_own_words(tmp_
     real owner, as the call owner stamps it beside the attempt's row); every attempt is announced
     before its dispatch and keeps its own toast key. Only the answering route is adopted, once."""
     from types import SimpleNamespace
-    from ouroboros import fallback_cooldown, loop, loop_model_call
+    from ouroboros import loop, loop_model_call
     from ouroboros.loop_transport import stamp_owner_provider_message
 
     monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", "alt-a,alt-b,alt-c")
-    monkeypatch.setattr(fallback_cooldown, "is_cooling_down", lambda *_: False)
-    monkeypatch.setattr(fallback_cooldown, "mark_cooldown", lambda *_a, **_k: None)
     monkeypatch.setattr(loop, "_task_deadline_epoch", lambda _: None)
     monkeypatch.setattr(loop, "_rebind_context_fit_plan", lambda *a, **k: (None, "max"))
     cut = ("The provider kept only the start of this sentence about the refused tool payload. " * 9)[:300]
@@ -249,11 +245,10 @@ def _walk(tmp_path, usage, progress, *, active_model="primary", tool_ctx=None, m
 def test_a_walk_nothing_adopted_ends_in_one_plain_row_on_its_last_attempt(tmp_path, monkeypatch, sentence):
     """Each failure opens the next attempt's row, so only the last one needs the end row. It reports that attempt
     alone, in its own words: no route claimed or denied, no reason the walk stopped, no incident or toast."""
-    from ouroboros import fallback_cooldown, loop
+    from ouroboros import loop
     from ouroboros.loop_transport import stamp_owner_provider_message
 
     monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", "alt-a,alt-b")
-    monkeypatch.setattr(fallback_cooldown, "is_cooling_down", lambda *_: False)
     monkeypatch.setattr(loop, "_task_deadline_epoch", lambda _: None)
     monkeypatch.setattr(loop, "_rebind_context_fit_plan", lambda *a, **k: (None, "max"))
     usage, progress = {"_last_llm_error_kind": "rate_limit"}, []
@@ -282,10 +277,9 @@ def test_a_clock_spent_before_the_next_route_is_no_cause_of_the_last_attempt(tmp
     """The walk's own pre-call clock stops it with nothing stamped: the row keeps to the last attempt's own failure."""
     import time
 
-    from ouroboros import fallback_cooldown, loop
+    from ouroboros import loop
 
     monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", "alt-a,alt-b")
-    monkeypatch.setattr(fallback_cooldown, "is_cooling_down", lambda *_: False)
     monkeypatch.setattr(loop, "_rebind_context_fit_plan", lambda *a, **k: (None, "max"))
     usage, progress, dialed = {"_last_llm_error_kind": "rate_limit"}, [], []
     monkeypatch.setattr(loop, "_task_deadline_epoch", lambda _: time.time() - 1 if dialed else None)
@@ -309,11 +303,10 @@ def test_the_walks_end_never_lends_the_last_route_an_earlier_routes_sentence(tmp
     before it: that sentence stays with its own route, and the refused route gets the minimal observation."""
     import time
 
-    from ouroboros import fallback_cooldown, loop
+    from ouroboros import loop
     from ouroboros.loop_llm_call import _deadline_not_dispatched
 
     monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", "alt-a,alt-b")
-    monkeypatch.setattr(fallback_cooldown, "is_cooling_down", lambda *_: False)
     monkeypatch.setattr(loop, "_task_deadline_epoch", lambda _: None)
     monkeypatch.setattr(loop, "_rebind_context_fit_plan", lambda *a, **k: (None, "max"))
     usage, progress, dispatched = {"_last_llm_error_kind": "bad_request", "_last_llm_provider_message": "Only primary said this.",
@@ -342,11 +335,9 @@ def test_the_walks_end_keeps_an_unknown_outcome_with_its_own_attempt(tmp_path, m
     """Each route's call ends with an outcome nobody knows. Fenced, the walk stops there and that operation may still
     be readable; eligible, the next attempt's row names the earlier attempt. The end row speaks of the last attempt
     alone: no ending, no earlier attempt, nothing unknown lent to the primary's known quota refusal."""
-    from ouroboros import fallback_cooldown, loop, loop_transport
+    from ouroboros import loop, loop_transport
 
     monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", "alt-a,alt-b")
-    monkeypatch.setattr(fallback_cooldown, "is_cooling_down", lambda *_: False)
-    monkeypatch.setattr(fallback_cooldown, "mark_cooldown", lambda *_a, **_k: None)
     monkeypatch.setattr(loop, "_task_deadline_epoch", lambda _: None)
     monkeypatch.setattr(loop, "_rebind_context_fit_plan", lambda *a, **k: (None, "max"))
     monkeypatch.setattr(loop_transport, "new_generation_after_unknown", lambda *_a, **_k: eligible)
@@ -375,11 +366,10 @@ def test_a_return_to_the_primary_and_a_spent_reply_say_so(tmp_path, monkeypatch,
     reply that spent its allowance is adopted too and is reported as no usable answer, never as an answer."""
     from types import SimpleNamespace
 
-    from ouroboros import fallback_cooldown, loop
+    from ouroboros import loop
     from ouroboros import loop_output_exhaustion as recovery
 
     monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", "alt-a,alt-b")
-    monkeypatch.setattr(fallback_cooldown, "is_cooling_down", lambda *_: False)
     monkeypatch.setattr(loop, "_task_deadline_epoch", lambda _: None)
     monkeypatch.setattr(loop, "_rebind_context_fit_plan", lambda *a, **k: (None, "max"))
     usage, progress = {"_last_llm_error_kind": "rate_limit"}, []
@@ -407,13 +397,10 @@ def test_a_route_already_spent_is_skipped_before_any_preparation(tmp_path, monke
     """Output recovery's own binding check, before and during the walk (a send claiming a later row's binding).
     A skipped route is neither announced nor prepared: the next attempt still follows the route really tried,
     and nothing of the skipped one reaches the transcript, the view, the cooldown or the usage record."""
-    from ouroboros import fallback_cooldown, loop
+    from ouroboros import loop
     from ouroboros import loop_output_exhaustion as recovery
 
     monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", "alt-a,alt-b,alt-c,alt-d")
-    monkeypatch.setattr(fallback_cooldown, "is_cooling_down", lambda *_: False)
-    cooled = []
-    monkeypatch.setattr(fallback_cooldown, "mark_cooldown", lambda *binding, **_k: cooled.append(binding[0]))
     monkeypatch.setattr(loop, "_task_deadline_epoch", lambda _: None)
     prepared, dialed = [], []
 
@@ -443,7 +430,6 @@ def test_a_route_already_spent_is_skipped_before_any_preparation(tmp_path, monke
         "Fallback: trying alt-d after a temporary provider failure on alt-b.",
         "Fallback: alt-d is now the active route; it answered.",
     ]
-    assert not {"alt-a", "alt-c"} & set(cooled)
     [notice] = [row["content"] for row in messages if "[Transport recovery]" in row["content"]]
     assert "the host is trying a configured alternative." in notice and not any(
         name in notice for name in ("alt-a", "alt-b", "alt-c", "alt-d")), "no route, skipped or tried, is named to the model"
@@ -455,14 +441,12 @@ def test_preparation_cannot_reenable_a_spent_fallback_binding(tmp_path, monkeypa
     """A live account edit during context preparation keeps the old recovery guard's semantics."""
     from types import SimpleNamespace
 
-    from ouroboros import fallback_cooldown, loop, loop_model_call
+    from ouroboros import loop, loop_model_call
     from ouroboros import loop_output_exhaustion as recovery
 
     model = "claudexor::codex=fallback"
     monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", model)
     monkeypatch.setenv("OUROBOROS_MODEL_ACCOUNTS", '{"main":"account-b","fallback":["account-a"]}')
-    monkeypatch.setattr(fallback_cooldown, "is_cooling_down", lambda *_: False)
-    monkeypatch.setattr(fallback_cooldown, "mark_cooldown", lambda *_a, **_k: None)
     monkeypatch.setattr(loop, "_task_deadline_epoch", lambda _: None)
     monkeypatch.setattr(loop, "last_physical_attempt_capture", lambda: None)
     monkeypatch.setattr(recovery, "_save", lambda _ctx: None)
@@ -503,7 +487,7 @@ def test_a_route_output_recovery_never_sent_borrows_no_earlier_row(tmp_path, mon
     model name on different accounts."""
     from types import SimpleNamespace
 
-    from ouroboros import fallback_cooldown, loop, loop_model_call
+    from ouroboros import loop, loop_model_call
     from ouroboros import loop_output_exhaustion as recovery
     from ouroboros.loop_transport import stamp_owner_provider_message
 
@@ -511,8 +495,6 @@ def test_a_route_output_recovery_never_sent_borrows_no_earlier_row(tmp_path, mon
     other = first if second == "same_model_other_account" else "claudexor::glm=fallback"
     monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", f"{first},{other}")
     monkeypatch.setenv("OUROBOROS_MODEL_ACCOUNTS", '{"fallback":["account-a","account-b"]}')
-    monkeypatch.setattr(fallback_cooldown, "is_cooling_down", lambda *_: False)
-    monkeypatch.setattr(fallback_cooldown, "mark_cooldown", lambda *_a, **_k: None)
     monkeypatch.setattr(loop, "_task_deadline_epoch", lambda _: None)
     monkeypatch.setattr(loop, "_rebind_context_fit_plan", lambda *a, **k: (None, "max"))
     monkeypatch.setattr(loop, "last_physical_attempt_capture", lambda: None)  # the claimed send was not refunded
@@ -548,13 +530,12 @@ def test_a_route_output_recovery_never_sent_borrows_no_earlier_row(tmp_path, mon
 def test_a_spent_reply_is_adopted_under_the_account_its_own_request_carried(tmp_path, monkeypatch):
     """A reply that spent its allowance is adopted with no usable answer. Its row names the account its request
     carried (the empty-response producer's row), never the pin the owner set while that reply was generated."""
-    from ouroboros import fallback_cooldown, loop
+    from ouroboros import loop
     from ouroboros import loop_output_exhaustion as recovery
 
     fallback = "claudexor::codex=fallback"
     monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", fallback)
     monkeypatch.setenv("OUROBOROS_MODEL_ACCOUNTS", '{"fallback":["account-a"]}')
-    monkeypatch.setattr(fallback_cooldown, "is_cooling_down", lambda *_: False)
     monkeypatch.setattr(loop, "_task_deadline_epoch", lambda _: None)
     monkeypatch.setattr(loop, "_rebind_context_fit_plan", lambda *a, **k: (None, "max"))
     usage, progress = {"_last_llm_error_kind": "rate_limit"}, []
@@ -583,10 +564,9 @@ def test_an_attempt_says_no_more_than_the_record_knows(tmp_path, monkeypatch, us
     """The class the table has no words for reads as the owner's generic words; the
     exception text and a typed code stay in the record, never on the notice."""
     from types import SimpleNamespace
-    from ouroboros import fallback_cooldown, loop, loop_model_call
+    from ouroboros import loop, loop_model_call
 
     monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", "alt-a")
-    monkeypatch.setattr(fallback_cooldown, "is_cooling_down", lambda *_: False)
     monkeypatch.setattr(loop, "_task_deadline_epoch", lambda _: None)
     monkeypatch.setattr(loop, "_rebind_context_fit_plan", lambda *a, **k: (None, "max"))
     monkeypatch.setattr(loop, "_call_round_model", lambda _ctx: ({"role": "assistant"}, 0, "max"))
@@ -614,13 +594,12 @@ def test_fallback_notice_names_the_account_the_task_override_binds(
 ):
     """A task-local wait override, not the configured value, is what the send uses."""
     from types import SimpleNamespace
-    from ouroboros import fallback_cooldown, loop, loop_model_call
+    from ouroboros import loop, loop_model_call
     from ouroboros.model_wait import task_model_wait_scope
 
     fallback = "claudexor::codex=fallback"
     monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", fallback)
     monkeypatch.setenv("OUROBOROS_MODEL_ACCOUNTS", '{"fallback":["account-a"]}')
-    monkeypatch.setattr(fallback_cooldown, "is_cooling_down", lambda *_: False)
     monkeypatch.setattr(loop, "_task_deadline_epoch", lambda _: None)
     monkeypatch.setattr(loop, "_rebind_context_fit_plan", lambda *a, **k: (None, "max"))
 
@@ -654,10 +633,9 @@ def test_fallback_notice_names_the_account_the_task_override_binds(
 
 def test_api_fallback_notice_omits_inapplicable_account_clause(tmp_path, monkeypatch):
     from types import SimpleNamespace
-    from ouroboros import fallback_cooldown, loop, loop_model_call
+    from ouroboros import loop, loop_model_call
 
     monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", "openai::alternate")
-    monkeypatch.setattr(fallback_cooldown, "is_cooling_down", lambda *_: False)
     monkeypatch.setattr(loop, "_task_deadline_epoch", lambda _: None)
     monkeypatch.setattr(loop, "_rebind_context_fit_plan", lambda *a, **k: (None, "max"))
     monkeypatch.setattr(loop, "_call_round_model", lambda _ctx: ({"role": "assistant"}, 0, "max"))

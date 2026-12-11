@@ -484,7 +484,7 @@ def test_a_failed_walk_names_each_size_refusal_with_its_own_route(round_call, mo
     addition, and subtracted only from that candidate's own admission (a prediction before sending), never from
     another route's view. The last failure's row and the acting route's own failure keep their meanings
     for their other readers."""
-    from ouroboros import fallback_cooldown, loop
+    from ouroboros import loop
     from ouroboros import loop_model_call as lmc
     from ouroboros.context_fit import _physical_context_for_fit
     from ouroboros.llm_attempt import refused_candidate_facts
@@ -539,8 +539,6 @@ def test_a_failed_walk_names_each_size_refusal_with_its_own_route(round_call, mo
     monkeypatch.setattr(loop, "last_physical_attempt_capture", lambda: sent[-1] if sent else None)
     monkeypatch.setattr(lmc, "_apply_refusal_pass", lambda *_a, **_kw: passes.append(1) or False)  # change nothing
     monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", fallback_plan.model)
-    monkeypatch.setattr(fallback_cooldown, "is_cooling_down", lambda *_a: False)
-    monkeypatch.setattr(fallback_cooldown, "mark_cooldown", lambda *_a, **_kw: None)
     monkeypatch.setattr(loop, "_rebind_context_fit_plan", lambda *_a, **_kw: (fallback_plan, "low"))
     usage = ctx.accumulated_usage
     assert loop._call_round_model(ctx)[0] is None

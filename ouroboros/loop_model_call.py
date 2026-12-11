@@ -105,19 +105,15 @@ def _run_cross_model_fallback_chain(
     outcome moves on with facts-only recovery input (a real, possibly charged generation); an ineligible
     one (an accepted operation still readable) or a spent deadline stops the walk. A round whose own
     failure is an outage or an unknown outcome keeps that failure as its wait when none answers."""
-    from ouroboros import fallback_cooldown as _fcd
+    from ouroboros.failure_classification import attempts_per_model, fallback_attempt_announcer
     from ouroboros.loop_transport import (append_unknown_recovery_input, fallback_last_attempt_words, fallback_reason_text,
                                           fallback_trial_evidence, received_terminal_failure, restorable_provider_failure)
     from ouroboros.model_slots import local_lane_label, route_binding, task_model_binding
     from ouroboros.model_wait import current_model_wait, owner_wait_allowed
-    from ouroboros.loop_llm_call import RETRY_ATTEMPTS_SPENT_KEY, RETRY_WALL_EXHAUSTED_KEY, _COOLDOWN_ERROR_KINDS as _cooldown_kinds
+    from ouroboros.loop_llm_call import RETRY_ATTEMPTS_SPENT_KEY, RETRY_WALL_EXHAUSTED_KEY
     from ouroboros.primary_route_observation import (failure_facts, fallback_adoption_text, fallback_route_words,
         own_call_record, route_facts_text, settle_unsent_walk, turn_reason)
     from ouroboros.route_choice import explicit
-
-    def _cooled(model: str, use_local: bool, role: str) -> None:
-        if str(accumulated_usage.get("_last_llm_error_kind") or "") in _cooldown_kinds:
-            _fcd.mark_cooldown(*route_binding(model, use_local, role, overrides=waiter.overrides if waiter else None))
 
     def _disclose_unknown(target: List[Dict[str, Any]], lead: str) -> None:
         # A NEW generation after an eligible unknown outcome names the unknown attempt it follows; each caller says what it sends.
@@ -141,9 +137,8 @@ def _run_cross_model_fallback_chain(
             "size": accumulated_usage.get(SIZE_REFUSAL_KEY) if kind == "context_overflow" else None}
 
     held_choices = dict(waiter.overrides) if (waiter := current_model_wait()) is not None else {}  # the entries, not copies
-    _cooled(active_model, active_use_local, str(getattr(context_fit_plan, "model_role", "") or "main"))
     primary_context_usage = _snapshot_context_fit_usage(accumulated_usage)
-    attempt_cap = _fcd.attempts_per_model()
+    attempt_cap = attempts_per_model()
     # The round's own outage or unknown outcome remains its wait if no route answers.
     entry_model, entry_kind = active_model, str(accumulated_usage.get("_last_llm_error_kind") or "")
     own_wait = entry_kind in _ROUND_WAIT_KINDS
@@ -231,8 +226,8 @@ def _run_cross_model_fallback_chain(
     msg, adopted, fresh, restore_cause, skip = None, False, True, False, None
     for index, (fallback_model, fallback_role, fallback_use_local, is_primary) in enumerate(rows):
         binding = route_binding(fallback_model, fallback_use_local, fallback_role, overrides=waiter.overrides if waiter else None)
-        if _fcd.is_cooling_down(*binding) or (recovering_output and not output_recovery.fallback_untried(accumulated_usage, binding)):
-            continue  # a skipped route is not announced or prepared, and leaves the walk's facts as they were
+        if recovering_output and not output_recovery.fallback_untried(accumulated_usage, binding):
+            continue  # an already-tried output-recovery route leaves the walk's facts as they were
         deadline = _loop()._task_deadline_epoch(tools)
         if deadline and time.time() >= deadline:
             break
@@ -246,7 +241,7 @@ def _run_cross_model_fallback_chain(
         if recovering_output and not output_recovery.fallback_untried(accumulated_usage, output_recovery.binding(candidate_call)):
             restore_acting_view()
             continue
-        announce = _fcd.fallback_attempt_announcer(
+        announce = fallback_attempt_announcer(
             emit_progress, f"⚡ Fallback: trying {asked}{' (primary)' if is_primary else ''}{previous}",
             task_id=task_id, round_idx=round_idx, model=fallback_model)
         setattr(candidate_call, "_on_presend_admit", announce)
@@ -296,7 +291,6 @@ def _run_cross_model_fallback_chain(
         if _walk_fenced(tools._ctx, accumulated_usage) or (not recovering_output and str(
                 accumulated_usage.get("_last_llm_error_kind") or "") == "llm_output_exhausted"):
             break  # an exhausted candidate replied unusably: its outcome is the round's, no further route is dialed
-        _cooled(fallback_model, fallback_use_local, fallback_role)
     if tried and not adopted:  # before any wait or re-aim
         route_name = local_lane_label(previous_model, previous_use_local)
         if skip:
@@ -683,14 +677,13 @@ class _RoundModelCallContext:
 
 
 def _route_follows(candidates: List[Tuple[str, str, bool, bool]], tried: Any = ()) -> bool:
-    from ouroboros import fallback_cooldown
     from ouroboros.model_slots import route_binding
     from ouroboros.model_wait import current_model_wait
 
     waiter = current_model_wait()
     bindings = [list(route_binding(model, use_local, role, overrides=waiter.overrides if waiter else None))
                 for model, role, use_local, _primary in candidates]
-    return any(binding not in tried and not fallback_cooldown.is_cooling_down(*binding) for binding in bindings)
+    return any(binding not in tried for binding in bindings)
 
 
 def _fallback_route_follows(ctx: _RoundModelCallContext, *, refused: bool = False, role: Optional[str] = None) -> bool:

@@ -104,6 +104,7 @@ class TransportWaitEpisode:
     continuation_granted: bool = False
     engine_unanswered: bool = False  # its latest failure: the own Claudexor daemon, before create (``engine_unanswered``)
     consent_unconfirmed: bool = False  # its latest failure: its server engine not confirmed (``consent_unconfirmed``)
+    vendor_retry_after_until: Optional[float] = None  # monotonic target from vendor Retry-After: zero early redials
     # A context-only place arrival shortens no backoff: it reaches the next round's drain at the scheduled redial.
     mailbox_peek: OwnerMailboxPeek = field(default_factory=lambda: OwnerMailboxPeek(waking_only=True), repr=False)
 
@@ -418,14 +419,15 @@ def reconcile_transport_wait(
     exactly as before. ``engine_unanswered`` and ``consent_unconfirmed`` follow each redial's own failure
     (a deadline refusal tries nothing and keeps them); the consent words are said whenever it begins.
     """
-    pending = dict((getattr(ctx, "_accumulated_usage", {}) or {}).get("_pending_transport_outcome") or {})
+    from ouroboros.failure_classification import format_wait_duration, vendor_retry_after_wait
+    usage_dict = getattr(ctx, "_accumulated_usage", None)
+    pending = dict((usage_dict or {}).get("_pending_transport_outcome") or {})
     unknown_again = error_kind == "provider_outcome_unknown" and new_generation_after_unknown(ctx)
-    refused = not msg_present and primary_refusal_wait(ctx, error_kind)
+    vendor_wait = None if msg_present else vendor_retry_after_wait(ctx, error_kind, usage_dict)
+    refused = not msg_present and (primary_refusal_wait(ctx, error_kind) or vendor_wait is not None)
     if refused and episode is not None:
-        # Catalog readiness is not generation recovery. Keep the existing episode's
-        # pacing, elapsed bound and prior unknown custody; only a real answer ends it.
-        # A received refusal is no silent daemon: the engine's words leave with that failure.
         episode.wait_cause, episode.continuation_granted = error_kind, False
+        episode.vendor_retry_after_until = (time.monotonic() + vendor_wait) if vendor_wait is not None else None
         episode.note_unsent(None)
         return episode
     if (episode is not None and not episode.continuation_granted and not msg_present and pending and not unknown_again
@@ -504,16 +506,18 @@ def reconcile_transport_wait(
             wait_bound_sec=float(get_task_idle_timeout_sec()) if interactive else None,
             engine_unanswered=engine_unanswered(getattr(ctx, "_accumulated_usage", None)),
             consent_unconfirmed=consent_unconfirmed(getattr(ctx, "_accumulated_usage", None)),
+            vendor_retry_after_until=(time.monotonic() + vendor_wait) if vendor_wait is not None else None,
         )
         emit_network_wait_event(
             drive_logs, task_id=task_id, phase="entered",
             elapsed_sec=0.0, redials=0, model=model, detail=error_kind if refused else "",
         )
         episode.last_note_monotonic = time.monotonic()
-        # Interactive notes keep their existing wording; direct-turn Stop is
-        # separately handled through its typed mailbox control.
         emit_progress(
-            ("🌐 The primary provider temporarily refused the request. Waiting as chosen, then continuing "
+            (f"🌐 The provider asked to wait ~{format_wait_duration(vendor_wait)} before retrying — "
+             "pacing to vendor Retry-After with no early redials; prior attempt costs remain recorded."
+             if vendor_wait is not None else
+             "🌐 The primary provider temporarily refused the request. Waiting as chosen, then continuing "
              "on the same primary with paced requests; prior attempt costs remain recorded." if refused else
              "🌐 Provider connection was lost after dispatch. The outcome and any unreported cost remain unknown. "
              "Waiting for connectivity, then continuing from saved work with a new attempt; another charge is possible."
@@ -741,44 +745,42 @@ def transport_wait_step(
         )
     if remaining is not None and remaining <= 0:
         return _ended("interactive_wait_window_exhausted" if bound_binds else "deadline_exhausted")
-    backoff = min(
-        NETWORK_WAIT_BACKOFF_START_SEC * (2.0 ** min(episode.wait_iterations, 4)),
-        _TRANSIENT_BACKOFF_CAP_SEC,
-    )
-    note_interval = max(
-        1.0,
-        min(float(NETWORK_WAIT_NOTE_INTERVAL_SEC), get_task_idle_timeout_sec() / 2.0),
-    )
-    # The sleep never exceeds the note interval, so waiting notes keep the idle
-    # rail alive even on owner-lowered idle timeouts.
+    note_interval = max(1.0, min(float(NETWORK_WAIT_NOTE_INTERVAL_SEC), get_task_idle_timeout_sec() / 2.0))
+    wake_fn = lambda: _owner_signal_pending(
+        incoming_messages, drive_root, task_id, owner_msg_seen,
+        getattr(getattr(tools, "_ctx", None), "task_attempt", None) or 1, episode.mailbox_peek)
+    def _emit_wait_slice(sec: float, rem: Optional[float]) -> None:
+        now_el = time.monotonic() - episode.started_monotonic
+        if time.monotonic() - episode.last_note_monotonic >= note_interval:
+            episode.last_note_monotonic = time.monotonic()
+            emit_progress(f"🌐 Still waiting for {waiting_for} — {now_el / 60.0:.0f} min elapsed, {episode.redials} " + (
+                "retries; the latest request was not sent" if unsent else "redials")
+                + ("; the work keeps its model" if episode.engine_unanswered or episode.consent_unconfirmed else "")
+                + "; will resume automatically.", incident=None)
+        emit_network_wait_event(drive_logs, task_id=task_id, phase="waiting", elapsed_sec=now_el,
+                                redials=episode.redials, model=model, next_sleep_sec=sec, window_remaining_sec=rem)
+    if episode.vendor_retry_after_until is not None:
+        from ouroboros.failure_classification import wait_until_vendor_retry_after
+        def _rem_now() -> tuple[Optional[float], bool]:
+            el = time.monotonic() - episode.started_monotonic
+            ds = None if deadline_ts is None else deadline_ts - max(0.0, float(get_finalization_grace_sec())) - time.time()
+            bs = None if episode.wait_bound_sec is None else episode.wait_bound_sec - el
+            bb = bs is not None and (ds is None or bs < ds)
+            r = bs if bb else ds
+            return (max(0.0, r) if r is not None else None), bb
+        res = wait_until_vendor_retry_after(
+            episode, note_interval=note_interval, remaining_fn=_rem_now,
+            sleep_fn=lambda s: interruptible_wait_sleep(s, wake_fn), on_slice=_emit_wait_slice, on_end=_ended)
+        if res is not None:
+            return res
+    backoff = min(NETWORK_WAIT_BACKOFF_START_SEC * (2.0 ** min(episode.wait_iterations, 4)), _TRANSIENT_BACKOFF_CAP_SEC)
     sleep_sec = min(backoff, note_interval)
     if remaining is not None and remaining < sleep_sec + _FINAL_REDIAL_MARGIN_SEC:
-        # One last free redial just before the binding window closes (Q14).
         sleep_sec = max(0.0, remaining - _FINAL_REDIAL_MARGIN_SEC)
         episode.final_redial_done = True
-    if time.monotonic() - episode.last_note_monotonic >= note_interval:
-        episode.last_note_monotonic = time.monotonic()
-        emit_progress(f"🌐 Still waiting for {waiting_for} — {elapsed / 60.0:.0f} min elapsed, {episode.redials} " + (
-            "retries; the latest request was not sent" if unsent else "redials")
-            + ("; the work keeps its model" if episode.engine_unanswered or episode.consent_unconfirmed else "")
-            + "; will resume automatically.",
-            incident=None)  # a periodic note is never a toast; the episode always passes incident=
-    emit_network_wait_event(
-        drive_logs, task_id=task_id, phase="waiting", elapsed_sec=elapsed,
-        redials=episode.redials, model=model, next_sleep_sec=sleep_sec,
-        window_remaining_sec=remaining,
-    )
+    _emit_wait_slice(sleep_sec, remaining)
     episode.wait_iterations += 1
-    interruptible_wait_sleep(
-        sleep_sec,
-        lambda: _owner_signal_pending(
-            incoming_messages, drive_root, task_id, owner_msg_seen,
-            # Same attempt key as the round-top drain (task_attempt or 1), so
-            # the peek never sees acks under a different namespace.
-            getattr(getattr(tools, "_ctx", None), "task_attempt", None) or 1,
-            episode.mailbox_peek,
-        ),
-    )
+    interruptible_wait_sleep(sleep_sec, wake_fn)
     episode.redials += 1
     return True
 

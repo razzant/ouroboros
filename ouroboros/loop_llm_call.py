@@ -389,8 +389,8 @@ def _cooldown_kind_for_empty_response(body_error: Dict[str, Any], event_type: st
 
 
 def _retry_backoff_sec(attempt: int, is_transient: bool) -> float:
-    """Seconds before retrying the same request; no reset instant ever schedules one."""
-    return min(2.0 ** attempt * 4, _TRANSIENT_BACKOFF_CAP_SEC if is_transient else 30.0)
+    from ouroboros.failure_classification import jittered_backoff_sec
+    return jittered_backoff_sec(min(2.0 ** attempt * 4, _TRANSIENT_BACKOFF_CAP_SEC if is_transient else 30.0))
 
 
 def _sleep_within_deadline(
@@ -571,7 +571,9 @@ _RATE_LIMIT_TEXT_MARKERS = ("rate limit", "rate_limit", "tokens per minute", "re
 _RATE_LIMIT_TEXT_PATTERN = re.compile(r"(?<![a-z0-9])(?:429|tpm|rpm)(?![a-z0-9])")
 # The second is OpenRouter's 402 for money held by requests still in flight (``error.metadata.limit_source``, its limits page of 13 Nov 2026): a pause.
 _RETRYABLE_PROVIDER_CODES = frozenset({"rate_limit_exceeded", "openrouter_in_flight_budget"})
-RECEIVED_SERVER_CODES = frozenset({"server_is_overloaded", "server_error"})
+RECEIVED_SERVER_CODES = frozenset({
+    "server_is_overloaded", "server_overloaded", "overloaded_error", "service_unavailable_error", "server_error",
+})
 
 
 def _is_rate_limit_text(text: str) -> bool:
@@ -674,19 +676,23 @@ def classify_llm_exception(exc: Exception, safe_error: str = "") -> LlmErrorClas
     if codex_content_policy_denial(exc):
         return LlmErrorClassification(CODEX_CONTENT_POLICY_DENIED, False, _exception_status_code(exc), exc.code)
     if getattr(exc, "code", "") == "model_substituted": return LlmErrorClassification("model_substituted", False, 0, exc.code)  # a well-formed request the route answered with another model: chain-eligible, never cools the requested one
+    from ouroboros.failure_classification import classify_claudexor_failure_fact, extract_retry_after_sec
+    status_code = _exception_status_code(exc)
+    if (cx := classify_claudexor_failure_fact(exc, status_code)) is not None:
+        return LlmErrorClassification(cx[0], cx[1], cx[2], cx[3], retry_after_sec=cx[4], reset_at=cx[5])
     if getattr(exc, "code", "") in {"unsupported_parameter", "invalid_continuation", "auth_changed", "model_unavailable", "model_source_unavailable", "model_catalog_identity_mismatch", "model_capability_refused", "model_retry_invalid"}:
-        return LlmErrorClassification("bad_request", False, _exception_status_code(exc), exc.code)
+        return LlmErrorClassification("bad_request", False, status_code, exc.code)
     if getattr(exc, "code", "") in {"auth_required", "auth_unavailable", "auth_refresh_failed"}:
-        return LlmErrorClassification("auth_error", False, _exception_status_code(exc), exc.code)
+        return LlmErrorClassification("auth_error", False, status_code, exc.code, retry_after_sec=extract_retry_after_sec(exc))
     if isinstance(exc, LocalContextTooLargeError):
         return LlmErrorClassification("context_overflow", False)
     # A reset forecast is evidence, not proof that an unavailable pool exhausted quota.
     wcode, reset_at = str(getattr(exc, "code", "") or ""), str(getattr(exc, "reset_at", "") or "")
+    retry_after = extract_retry_after_sec(exc)
     if wcode == SUBSCRIPTION_WINDOW_EXHAUSTED:
-        return LlmErrorClassification(wcode, False, _exception_status_code(exc), reset_at=reset_at)
+        return LlmErrorClassification(wcode, False, status_code, retry_after_sec=retry_after, reset_at=reset_at)
     if wcode == "credential_pool_exhausted" and reset_at:
-        return LlmErrorClassification("provider_error", False, _exception_status_code(exc), wcode, reset_at=reset_at)
-    status_code = _exception_status_code(exc)
+        return LlmErrorClassification("provider_error", False, status_code, wcode, reset_at=reset_at)
     # The final status sets the family: only a client refusal, or an answer with no status, is read for size.
     size_family = not status_code or status_code in SIZE_REFUSAL_STATUSES
     answer = provider_answer(exc)
@@ -696,14 +702,14 @@ def classify_llm_exception(exc: Exception, safe_error: str = "") -> LlmErrorClas
     # permanent by class — structural, and it outranks every prose heuristic below.
     if _is_provider_policy_refusal(exc):
         return LlmErrorClassification(PROVIDER_POLICY_REFUSAL, False, status_code, provider_code or PROVIDER_POLICY_REFUSAL)
-    # Claudexor's retained terminal, not its create/lookup error or a vendor word in prose.
+    # Legacy Claudexor fallback (engines predating problem.context.failure).
     vendor_code = str(getattr(exc, "type", None) or "").lower()
     if (wcode == "provider_failed" and getattr(exc, "provider_response_received", False) is True
             and vendor_code in RECEIVED_SERVER_CODES and (not status_code or 500 <= status_code <= 599)
-            and (getattr(exc, "retryable", False) is True or (not status_code  # SSE's engine flag depends on HTTP status
-                and isinstance(exc, ClaudexorModelError) and (exc.problem.get("context") or {}).get("stage") == "event"
+            and (getattr(exc, "retryable", False) is True or (not status_code
+                and isinstance(exc, ClaudexorModelError) and (exc.problem.get("context") or {}).get("stage") in {"event", "terminal"}
                 and getattr(physical_attempt_capture_from_exception(exc), "state", None) == "settled"))):
-        return LlmErrorClassification("provider_transient", True, status_code, vendor_code)
+        return LlmErrorClassification("provider_transient", True, status_code, vendor_code, retry_after_sec=retry_after)
     # Its current path's own words, else its printed form: an earlier upstream attempt never re-types the final answer.
     low = "\n".join([text for _speaker, text, history in answer.said if not history] or [safe]).lower()
     if size_family and provider_code.lower() in _STRUCTURED_CONTEXT_OVERFLOW_CODES:
@@ -723,9 +729,9 @@ def classify_llm_exception(exc: Exception, safe_error: str = "") -> LlmErrorClas
     if provider_kind and not generic_numeric_bad_request:
         return LlmErrorClassification(provider_kind, False, status_code, provider_code)
     if provider_code.lower() in _RETRYABLE_PROVIDER_CODES:
-        return LlmErrorClassification("provider_transient", True, status_code, provider_code)
+        return LlmErrorClassification("provider_transient", True, status_code, provider_code, retry_after_sec=retry_after)
     if status_code == 429 or (not status_code and _is_rate_limit_text(low)):
-        return LlmErrorClassification("provider_transient", True, status_code, provider_code)
+        return LlmErrorClassification("provider_transient", True, status_code, provider_code, retry_after_sec=retry_after)
     if size := size_refusal(answer, status_code, printed=safe):  # size evidence outranks output words on the same answer
         return LlmErrorClassification("context_overflow", False, status_code, size[1] or provider_code, basis=size[0], said=size[2:])
     # A refusal the provider's own code and wording explain is no untyped client refusal, so the secondary
@@ -759,7 +765,7 @@ def classify_llm_exception(exc: Exception, safe_error: str = "") -> LlmErrorClas
         }[status_code]
         return LlmErrorClassification(kind, False, status_code, provider_code, untyped=untyped)
     if status_code == 408 or (status_code is not None and 500 <= status_code <= 599):
-        return LlmErrorClassification("provider_transient", True, status_code, provider_code)
+        return LlmErrorClassification("provider_transient", True, status_code, provider_code, retry_after_sec=retry_after)
     if status_code is not None and 400 <= status_code <= 499:
         return LlmErrorClassification("provider_error", False, status_code, provider_code)
     capture = getattr(exc, "physical_attempt_capture", None)
@@ -787,8 +793,8 @@ def classify_llm_exception(exc: Exception, safe_error: str = "") -> LlmErrorClas
             "transport_unavailable", True, status_code, provider_code,
         )
     if any(marker in low for marker in _RETRYABLE_PROVIDER_MARKERS):
-        return LlmErrorClassification("provider_transient", True, status_code, provider_code)
-    return LlmErrorClassification("provider_error", True, status_code, provider_code)
+        return LlmErrorClassification("provider_transient", True, status_code, provider_code, retry_after_sec=retry_after)
+    return LlmErrorClassification("provider_error", True, status_code, provider_code, retry_after_sec=retry_after)
 
 
 def _scope_lineage() -> Dict[str, str]:
@@ -901,6 +907,14 @@ def _record_llm_call_error(
     ctx.accumulated_usage["_last_llm_failure"] = failure  # reuse this attempt's row, not the wait's kind
     ctx.accumulated_usage.update(_last_llm_error=failure["error"], _last_llm_resource_refusal=failure["resource_refusal"],
                                  _last_llm_error_kind=classification.kind, _last_llm_retry_same_request=will_retry, _last_llm_attempt_custody=custody_fields.get("attempt_custody_state", ""))
+    from ouroboros.failure_classification import claudexor_other_clean_accounts
+    other_clean = claudexor_other_clean_accounts(error)
+    for fkey, ukey, val in (("retry_after_sec", "_last_llm_retry_after_sec", classification.retry_after_sec),
+                            ("other_clean_accounts_available", "_last_llm_other_clean_accounts", other_clean)):
+        if val is not None:
+            failure[fkey] = ctx.accumulated_usage[ukey] = val
+        else:
+            ctx.accumulated_usage.pop(ukey, None)
     if classification.reset_at:  # a disclosed fact for the terminal hint, never a retry schedule
         ctx.accumulated_usage["_last_llm_reset_at"] = classification.reset_at
     else:
@@ -952,15 +966,13 @@ def _stop_after_llm_error(ctx: _LlmErrorContext, sent: Any = None) -> bool:
         return True
     if error_kind == "provider_outcome_unknown":
         return True
-    is_transient = error_kind in _TRANSIENT_RETRY_KINDS
-    timed_out = ctx.configured_api_child and failure.get("explicit_timeout") and failure.get("model_output_received")
-    # Non-transient retryables: max_retries capped by the loop ceiling (primary: no-op); a timeout after output: one.
-    attempt_budget = (min(ctx.transient_budget, ctx.attempt + 2) if timed_out else ctx.transient_budget if is_transient
-                      else min(ctx.max_retries, ctx.transient_budget))
-    backoff = (  # a resource refusal or spent window never resends nor sleeps to a reset
-        _retry_backoff_sec(ctx.attempt, is_transient)
-        if ctx.attempt < attempt_budget - 1 and not accumulated_usage.get("_last_llm_resource_refusal")
-        and error_kind != SUBSCRIPTION_WINDOW_EXHAUSTED else None
+    from ouroboros.failure_classification import decide_inline_retry_backoff
+    timed_out = bool(ctx.configured_api_child and failure.get("explicit_timeout") and failure.get("model_output_received"))
+    backoff, attempt_budget = decide_inline_retry_backoff(
+        attempt=ctx.attempt, round_id=ctx.round_id, max_retries=ctx.max_retries,
+        transient_budget=ctx.transient_budget, is_transient=(error_kind in _TRANSIENT_RETRY_KINDS),
+        timed_out=timed_out, error_kind=error_kind, accumulated_usage=accumulated_usage,
+        transient_cap_sec=_TRANSIENT_BACKOFF_CAP_SEC, subscription_window_kind=SUBSCRIPTION_WINDOW_EXHAUSTED,
     )
     if timed_out:  # recorded before any sleep: a repeat the loop ceiling or the deadline refuses still hands over
         first = dict(failure, provider_code="403") if recorded_stream_403(failure) else dict(failure)

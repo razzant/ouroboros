@@ -368,8 +368,8 @@ def test_an_operator_re_spelling_our_earlier_default_keeps_the_new_value_theirs(
 @pytest.mark.parametrize(("key", "spelled", "projected", "read"), [
     ("OUROBOROS_PRESENCE_MAX_ACTIVE", "03", "3", 3),
     ("OUROBOROS_PRESENCE_MAX_ACTIVE", "02", "2", 2),  # the default, spelled the operator's way
-    ("OUROBOROS_FALLBACK_COOLDOWN_ENABLED", "off", "False", False),
-    ("OUROBOROS_FALLBACK_COOLDOWN_ENABLED", "true", "True", True),  # the default
+    ("OUROBOROS_RETURN_REASONING", "off", "False", False),
+    ("OUROBOROS_RETURN_REASONING", "true", "True", True),  # the default
     ("OUROBOROS_MODEL_CONTEXT_WINDOWS", '{ "main" : 131072, "fallback" : [ 0, 65536 ] }',
      '{"fallback":[0,65536],"main":131072}', '{"fallback":[0,65536],"main":131072}'),
     ("OUROBOROS_EFFORT_TASK", "High", "high", "high"),

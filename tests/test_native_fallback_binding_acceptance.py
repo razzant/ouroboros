@@ -13,7 +13,7 @@ from types import SimpleNamespace
 import pytest
 import httpx
 
-from ouroboros import context, fallback_cooldown, llm_claudexor, loop
+from ouroboros import context, failure_classification, llm_claudexor, loop
 from ouroboros import loop_transport
 from ouroboros.gateways.claudexor import ClaudexorUnavailable
 from ouroboros.model_slots import MODEL_ACCOUNTS_KEY
@@ -56,7 +56,6 @@ def test_native_loop_fallback_then_symbolic_return_uses_real_role_account_and_fi
     pins = {"main": "decoy-main-pin", "consciousness": "decoy-consciousness-pin", "fallback": ["account-b"]}
     pins[role] = primary_account
     monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps(pins))
-    monkeypatch.setattr(fallback_cooldown, "is_cooling_down", lambda *_args: False)
     # The primary's own lost answer takes one upstream observation first; a miss walks the configured routes.
     monkeypatch.setattr(loop_transport, "upstream_transport_reachable", lambda *_args, **_kwargs: {})
     monkeypatch.setattr(loop_transport, "interruptible_wait_sleep", lambda *_args: False)
@@ -196,7 +195,6 @@ def test_lost_create_reply_without_operation_id_cannot_authorize_new_generation(
     monkeypatch.setenv("OUROBOROS_CONSCIOUSNESS_SAFETY_MODE", "off")
     monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", MODEL)
     monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-a", "fallback": ["account-b"]}))
-    monkeypatch.setattr(fallback_cooldown, "is_cooling_down", lambda *_args: False)
     monkeypatch.setattr(loop_transport, "upstream_transport_reachable",
                         lambda *_args, **_kwargs: pytest.fail("metadata cannot authorize a new generation"))
     tools = _loop_tools(ctx, owner)
@@ -239,7 +237,6 @@ def test_duplicate_model_slots_keep_their_distinct_native_accounts(main_call, mo
     monkeypatch.setenv("OUROBOROS_TASK_REVIEW_MODE", "off")
     monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", f"{MODEL},{MODEL}")
     monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-a", "fallback": ["account-b", "account-c"]}))
-    monkeypatch.setattr(fallback_cooldown, "is_cooling_down", lambda *_args: False)
     # The primary's own lost answer takes one upstream observation first; a miss walks both configured slots.
     monkeypatch.setattr(loop_transport, "upstream_transport_reachable", lambda *_args, **_kwargs: {})
     monkeypatch.setattr(loop_transport, "interruptible_wait_sleep", lambda *_args: False)
@@ -305,7 +302,6 @@ def test_primary_wait_honors_a_direct_api_access_refusal(main_call, monkeypatch,
         assert loop._call_round_model(ctx)[0] is None
         gateway.results = [_reply(ROUTE_B, {"role": "assistant", "content": "Alternative accepted the request."})]
         gateway.dispatch = ["response_received"]
-        fallback_cooldown.reset_for_tests()
         reply, *_ = _recover_failed_round(ctx, ctx.tools, None, None, context_fit_plan=ctx.context_fit_plan,
             active_context_mode="max", emit_progress=lambda *_a, **_k: None)
         assert reply["content"] == "Alternative accepted the request."
@@ -321,12 +317,11 @@ def test_primary_wait_honors_a_direct_api_access_refusal(main_call, monkeypatch,
 
 
 @pytest.mark.parametrize("primary_account,fallback_account", [("account-a", "account-b"), ("", "account-b"), ("account-a", "")])
-def test_transient_cooldown_keeps_other_native_account_available(main_call, monkeypatch, primary_account, fallback_account):
+def test_transient_fallback_keeps_other_native_account_available(main_call, monkeypatch, primary_account, fallback_account):
     from ouroboros import loop_model_call
 
     ctx, gateway, owner, _events, _decide, _observations = main_call
     monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", MODEL)
-    monkeypatch.setenv("OUROBOROS_FALLBACK_COOLDOWN_ENABLED", "true")
     monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": primary_account, "fallback": ["decoy"]}))
     owner.overrides["fallback:0"] = {"model_account_override": fallback_account}
     inner = ctx.tools._ctx
@@ -335,27 +330,19 @@ def test_transient_cooldown_keeps_other_native_account_available(main_call, monk
     gateway.results = [_reply(ROUTE_B, {"role": "assistant", "content": "Other account answered."})]
     gateway.dispatch = ["response_received"]
     _bounded_creates(monkeypatch, gateway, 1)
-    fallback_cooldown.reset_for_tests()
-    try:
-        reply, *_ = loop_model_call._run_cross_model_fallback_chain(
-            llm=ctx.llm, ctx=inner, tools=ctx.tools, messages=ctx.messages, active_model=MODEL,
-            active_use_local=False, tool_schemas=[], active_effort="high", max_retries=1,
-            drive_logs=ctx.drive_logs, task_id=inner.task_id, round_idx=1, event_queue=ctx.event_queue,
-            accumulated_usage=ctx.accumulated_usage, task_type="task", emit_progress=lambda *_a, **_k: None,
-            context_fit_plan=ctx.context_fit_plan, active_context_mode="max")
-        assert reply["content"] == "Other account answered."
-        sent = gateway.uploads[0][0]["account"]
-        if fallback_account:
-            assert sent == {"mode": "pin", "profileId": fallback_account}
-        else:
-            assert sent["mode"] == "auto" and "profileId" not in sent
-        assert fallback_cooldown.is_cooling_down(MODEL, False, primary_account)
-        assert not fallback_cooldown.is_cooling_down(MODEL, False, fallback_account)
-        # Resource-refusal deferral must use the same account key as the actual walk.
-        assert loop_model_call._route_follows([(MODEL, "fallback:0", False, False)])
-        assert not loop_model_call._route_follows([(MODEL, "main", False, True)])
-    finally:
-        fallback_cooldown.reset_for_tests()
+    reply, *_ = loop_model_call._run_cross_model_fallback_chain(
+        llm=ctx.llm, ctx=inner, tools=ctx.tools, messages=ctx.messages, active_model=MODEL,
+        active_use_local=False, tool_schemas=[], active_effort="high", max_retries=1,
+        drive_logs=ctx.drive_logs, task_id=inner.task_id, round_idx=1, event_queue=ctx.event_queue,
+        accumulated_usage=ctx.accumulated_usage, task_type="task", emit_progress=lambda *_a, **_k: None,
+        context_fit_plan=ctx.context_fit_plan, active_context_mode="max")
+    assert reply["content"] == "Other account answered."
+    sent = gateway.uploads[0][0]["account"]
+    if fallback_account:
+        assert sent == {"mode": "pin", "profileId": fallback_account}
+    else:
+        assert sent["mode"] == "auto" and "profileId" not in sent
+    assert loop_model_call._route_follows([(MODEL, "fallback:0", False, False)])
 
 
 @pytest.mark.parametrize(("primary_account", "choice"), [("account-a", "return"), ("", "wait")])
@@ -629,7 +616,6 @@ def _denial_main(monkeypatch, ctx, owner, *, fallbacks):
     monkeypatch.delenv("USE_LOCAL_MAIN", raising=False)
     monkeypatch.delenv("USE_LOCAL_FALLBACK", raising=False)
     monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-a", "fallback": ["account-b", "account-c"][:fallbacks]}))
-    monkeypatch.setattr(fallback_cooldown, "is_cooling_down", lambda *_args: False)
 
     def route_evidence(task, **_kwargs):
         configured = {"main": "account-a", "fallback:0": "account-b", "fallback:1": "account-c"}[task["model_role"]]
@@ -740,7 +726,7 @@ def test_native_fallback_local_size_is_not_the_rounds_deciding_failure(main_call
         gateway.results.extend([result(outcome="failed", route=ROUTE_B, problem={
             "code": "provider_failed", "message": "Synthetic service unavailable", "retryable": True,
             "context": {"httpStatus": 503},
-        })] * fallback_cooldown.attempts_per_model())
+        })] * failure_classification.attempts_per_model())
     gateway.dispatch = ["response_received"] * len(gateway.results)
     _bounded_creates(monkeypatch, gateway, len(gateway.results))
 

@@ -156,6 +156,9 @@ class ClaudexorModelError(RuntimeError):
         self.status_code = 0 if unknown else int(context.get("httpStatus") or 0)
         self.reset_at = str(context.get("resetsAt") or "")
         self.retryable = False if unknown else problem.get("retryable") is True
+        from ouroboros.failure_classification import claudexor_error_fields
+        self.failure, self.failure_cause, self.retry_after_sec, self.other_clean_accounts_available = (
+            claudexor_error_fields(problem, unknown=unknown))
         if self.code == "response_rejected":
             # Reconstructed process-boundary errors retain the same local
             # rejection: no unknown outcome or same-request wire repair.
@@ -273,7 +276,10 @@ DIAGNOSTIC_VENDOR_TYPES = {
     "resource_unavailable": "The provider reported that a requested resource was unavailable.",
     "request_timeout": "The provider reported that the request timed out.",
     "server_error": "The provider reported a server error.",
+    "server_is_overloaded": "The provider reported server overload.",
     "server_overloaded": "The provider reported server overload.",
+    "overloaded_error": "The provider reported server overload.",
+    "service_unavailable_error": "The provider reported server overload.",
 }
 
 
@@ -329,21 +335,15 @@ def _ends_on_content_denial(error: ClaudexorModelError, capability: CapabilityRe
 
 
 def propagate_model_error(error: Exception) -> None:
-    """Preserve control/resource waits and unknown custody across helper fallbacks.
-
-    A confirmed ordinary provider refusal still belongs to the helper's existing
-    retry or disclosed-unavailable path, just as it does for direct API calls.
-    """
+    """Preserve control/resource waits and unknown custody across helper fallbacks."""
     from ouroboros.model_wait import ModelWaitInterrupted, model_wait_reason
     from ouroboros.transport_custody import outcome_unknown_on_chain
 
-    if isinstance(error, ModelWaitInterrupted):
+    if isinstance(error, ModelWaitInterrupted) or (
+            isinstance(error, ClaudexorModelError) and (
+                error.code in {"model_outcome_unknown", "model_operation_interrupted"}
+                or model_wait_reason(error) or outcome_unknown_on_chain(error))):
         raise error
-    if isinstance(error, ClaudexorModelError):
-        if (error.code in {"model_outcome_unknown", "model_operation_interrupted"}
-                or model_wait_reason(error)
-                or outcome_unknown_on_chain(error)):
-            raise error
 
 
 class ModelTurnState:
@@ -1083,6 +1083,8 @@ class _ModelInvocation:
             # The engine proved this reply complete and no native continuation (message or turn) carries it: only
             # ordinary call admission reads this (``loop_output_exhaustion``). The finish stays unstated, as before.
             usage["claudexor"]["stateless_completed"] = True
+        from ouroboros.llm_substitution import clear_avoided_profiles
+        clear_avoided_profiles(self.target, self.parameters)
         message = copy.deepcopy(message)
         bind_continuation_engine(message, turn_engine_identity(self.gateway))
         return message, usage
