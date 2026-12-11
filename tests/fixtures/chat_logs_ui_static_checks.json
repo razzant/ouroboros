@@ -103,12 +103,6 @@
   },
   {
     "id": "test_chat_progress_updates_route_into_live_card",
-    "path": "web/modules/chat_reading_position.js",
-    "kind": "contains",
-    "value": "nearBottom: (threshold = 48) => feed.scrollHeight - feed.scrollTop - feed.clientHeight <= threshold"
-  },
-  {
-    "id": "test_chat_progress_updates_route_into_live_card",
     "path": "web/modules/chat.js",
     "kind": "contains",
     "value": "const isMounted = node.parentNode === messagesDiv;"

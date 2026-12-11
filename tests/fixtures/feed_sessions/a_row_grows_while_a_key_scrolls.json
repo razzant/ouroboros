@@ -1,0 +1,14 @@
+{
+  "about": "Main read back with Page Up, then Page Down from the same place three times: twice alone, and with the row above the line read growing 150 px right after the key's first step, while the engine still animates its page. The line travels by the key's own way: no frame draws it back, and at rest it stands where the same key alone took it, within what the two runs alone differ by, whether the engine would stop an animation at a write (WebKit) or not.",
+  "viewport": [1280, 860],
+  "rooms": {
+    "main": {"rows": [{"count": 70, "words": [40, 80]}]}
+  },
+  "events": [
+    {"open": "main"},
+    {"key": "PageUp", "expect": "reading"},
+    {"key": "PageUp", "expect": "reading"},
+    {"key": "PageUp", "expect": "reading"},
+    {"key": "PageDown", "grow": 150, "expect": "reading"}
+  ]
+}

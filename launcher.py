@@ -1450,7 +1450,7 @@ def main(argv=()):
 
     class MainApi(DesktopApi):  # alerts, shell facts and system notifications: launcher_background.DesktopApi
         _background = background
-        _shell_facts = _shell_facts()
+        _shell_facts, _private_pipe = _shell_facts(), staticmethod(lambda: (_generation_port or actual_port, _send_agent_stdin_line))
         @staticmethod
         def _native_confirm(title: str, message: str) -> bool:
             return bool(_webview_window and _webview_window.create_confirmation_dialog(title, message))

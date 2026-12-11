@@ -349,8 +349,9 @@ def test_ui_browser_mermaid_load_failure_retries(direct_server_with_data):  # no
 
 @pytest.mark.ui_browser
 @pytest.mark.parametrize('engine', ['chromium', 'webkit'])
-def test_ui_browser_early_reply_enhancement_keeps_formula_paragraph_selection(engine):
-    """Use the ordinary adopted bubble and vendored decorators, with no live server or external traffic."""
+def test_ui_browser_replayed_reply_keeps_formula_paragraph_selection(engine):
+    """A live reply mounted and read, then its saved row's canonical replay (the room's own text bubbles and vendored
+    decorators), with no live server or external traffic."""
     pytest.importorskip('playwright.sync_api')
     from playwright.sync_api import Error as PlaywrightError
     from playwright.sync_api import sync_playwright
@@ -391,20 +392,38 @@ def test_ui_browser_early_reply_enhancement_keeps_formula_paragraph_selection(en
                 const { createTextBubbles } = await import('/modules/chat_text_bubble.js');
                 const { enhanceChatMarkdown } = await import('/modules/chat_markdown.js');
                 const feed = document.querySelector('main');
-                const draw = createTextBubbles({ feed, chatMedia: { attachCopyControl() {} }, replies: { decorate() {} } });
+                const chatMedia = { attachCopyControl(node) {
+                    const copy = document.createElement('button');
+                    copy.className = 'chat-message-copy';
+                    node.append(copy);
+                    return copy;
+                } };
+                const draw = createTextBubbles({ feed, chatMedia, replies: { decorate() {}, syncDerivedQuestion: () => false } });
                 const text = 'total \\(x^2\\) and [guide](https://example.test/guide)';
-                const early = draw(text, 'assistant', { meta: {}, opts: { wordsOnly: true } }).bubble;
-                feed.append(early);
-                const link = early.querySelector('a[href]');
+                const reply = { row_address: 'row:1@2026-12-10T10:00:00+00:00#000000000001' };
+                // The live frame's reply, mounted and enhanced as the room does (chat.js addMessage), then read: its
+                // link focused, words of the formula's paragraph selected.
+                const live = draw(text, 'assistant', { meta: {}, opts: { reply } }).bubble;
+                feed.append(live);
+                enhanceChatMarkdown(live);
+                const copy = live.querySelector('.chat-message-copy');
+                const link = live.querySelector('a[href]');
                 link.focus();
-                const selected = early.querySelector('.message p').firstChild;
+                const selected = live.querySelector('.message p').firstChild;
                 const selection = document.getSelection();
                 selection.setBaseAndExtent(selected, 5, selected, 0);
-                const adopted = draw(text, 'assistant', { meta: {}, existing: early,
-                    opts: { historyId: 'saved', historyPosition: { source: 'chat', offset: 0 } } });
-                enhanceChatMarkdown(adopted.bubble);
-                const before = { words: String(selection), sameRange: selection.anchorNode === selected && selection.anchorOffset === 5,
-                    sameLink: early.querySelector('a[href]') === link };
+                // Its saved row's canonical replay takes the mounted node (addMessage -> reconcile) and redraws nothing;
+                // enhancing the node again keeps what the reader holds.
+                const redrawn = draw.reconcile(live, text, 'assistant', { meta: {}, opts: { reply, historyId: 'saved',
+                    historyPosition: { source: 'chat', offset: 0 } } });
+                enhanceChatMarkdown(live);
+                const before = {
+                    mounted: live.isConnected && live.parentNode === feed && feed.querySelectorAll('.chat-bubble').length === 1,
+                    redrawn, words: String(selection),
+                    sameRange: selection.anchorNode === selected && selection.anchorOffset === 5,
+                    sameLink: live.querySelector('a[href]') === link && document.activeElement === link,
+                    sameCopy: Boolean(copy) && live.querySelector('.chat-message-copy') === copy,
+                };
                 selection.removeAllRanges();
                 const plain = document.createElement('div');
                 plain.textContent = 'Ordinary assistant words';
@@ -415,7 +434,8 @@ def test_ui_browser_early_reply_enhancement_keeps_formula_paragraph_selection(en
                 try { enhanceChatMarkdown(plain); } finally { document.getSelection = getSelection; }
                 return { ...before, reads };
             }""")
-            assert result == {'words': 'total', 'sameRange': True, 'sameLink': True, 'reads': 0}
+            assert result == {'mounted': True, 'redrawn': False, 'words': 'total', 'sameRange': True, 'sameLink': True,
+                              'sameCopy': True, 'reads': 0}
             page.locator('.chat-bubble .katex').wait_for(timeout=5_000)
             # Both source blocks actually get replaced by the product. Read them through a range
             # before starting the enhancement, then release it and observe the real replacements.

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createRoomWork } from '../modules/room_work.js';
 import { emptyWorkState, reconcileWorkState } from '../modules/work_status.js';
-import { installDom, restoreDom } from './chat_dom_fixture.js';
+import { installDom, nextFrame, restoreDom } from './chat_dom_fixture.js';
 import { projection, room } from './work_fixture.js';
 
 // Main's bar as the product builds it: the title row (where the status goes), the end group with the consciousness chip.
@@ -40,6 +40,7 @@ test('in Telegram\'s shared row the consciousness chip is a row of the work list
             reading: { stick: true, cancel() {}, scroll() {} },
             works: () => reconcileWorkState(emptyWorkState(), { supervisor_ready: true, ...projection(1, [], room('online')) }, 1),
             liveCardRecords: new Map(), pendingSubmissions: new Map() });
+        nextFrame();
         const extras = header.querySelector('.rw-extras');
         assert.equal(chip.parentNode, extras, 'in Telegram\'s row the chip is a row of the work list');
         assert.equal(extras.children[0], chip, 'it comes before Restart and the budget');
@@ -49,23 +50,23 @@ test('in Telegram\'s shared row the consciousness chip is a row of the work list
         assert.deepEqual(controls().slice(1), ['cx-shade'], 'in the row the capsule names the chip\'s sheet too');
         // Telegram leaves fullscreen: the bar is the page's own again and the chip its capsule.
         root.dataset.telegramFullscreen = 'expanded';
-        work.update();
+        work.update(); nextFrame();
         assert.equal(chip.parentNode, group, 'outside the shared row the chip is the bar\'s capsule');
         assert.equal(controls().length, 1, 'and the capsule names its own list alone');
         assert.equal(group.children[0], chip, 'it leads the end group again');
         root.dataset.telegramFullscreen = 'active';
-        work.update();
+        work.update(); nextFrame();
         assert.equal(chip.parentNode, extras);
         // A docked column inside Telegram keeps its own bar: no shared row there.
         root.dataset.layout = 'docked';
-        work.update();
+        work.update(); nextFrame();
         assert.equal(chip.parentNode, group, 'a docked layout keeps the chip in its bar');
         root.dataset.layout = 'stack';
-        work.update();
+        work.update(); nextFrame();
         assert.equal(chip.parentNode, extras);
         // The room leaves the screen: the chip goes back to its bar, so the next room's list never carries it.
         page.hidden = true;
-        work.update();
+        work.update(); nextFrame();
         assert.equal(chip.parentNode, group, 'a hidden room takes its chip home');
     } finally {
         work?.destroy?.();
@@ -88,11 +89,12 @@ test('the bar follows Telegram\'s fullscreen when the host tells it, and a room 
             reading: { stick: true, cancel() {}, scroll() {} },
             works: () => reconcileWorkState(emptyWorkState(), { supervisor_ready: true, ...projection(1, [], room('online')) }, 1),
             liveCardRecords: new Map(), pendingSubmissions: new Map() });
+        nextFrame();
         const extras = header.querySelector('.rw-extras');
         assert.equal(chip.parentNode, group, 'not in fullscreen: the chip is the bar\'s capsule');
         assert.ok(heard.has('ouro:host-chrome'), 'the room listens to the host');
         root.dataset.telegramFullscreen = 'active';
-        heard.get('ouro:host-chrome')();
+        heard.get('ouro:host-chrome')(); nextFrame();
         assert.equal(chip.parentNode, extras, 'the host said fullscreen: the chip is a row of the work list');
         // A Project's bar outlives its rooms: a room destroyed while the chip is its row gives the chip back first.
         work.destroy();
@@ -128,9 +130,10 @@ test('in the shared row Main\'s title shows whole or not at all; elsewhere it ke
             reading: { stick: true, cancel() {}, scroll() {} },
             works: () => reconcileWorkState(emptyWorkState(), { supervisor_ready: true, ...projection(1, [], room('online')) }, 1),
             liveCardRecords: new Map(), pendingSubmissions: new Map() });
+        nextFrame();
         assert.equal(titleRow.dataset.title, 'off', 'a title the shared row would cut is not shown at all');
         root.dataset.telegramFullscreen = 'expanded';
-        heard.get('ouro:host-chrome')();
+        heard.get('ouro:host-chrome')(); nextFrame();
         assert.equal(titleRow.dataset.title, undefined, 'outside the shared row the title keeps its ellipsis');
     } finally {
         globalThis.window.addEventListener = realAdd;

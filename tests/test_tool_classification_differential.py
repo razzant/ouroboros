@@ -388,6 +388,9 @@ CURRENT_PRODUCER_CONTRACTS = {"WORLD_SIZE_NOTICE": (False, "ok"),  # the map's s
     "OUTPUT_NOT_UTF8": (False, "ok"),
     # Staging was refused before any effect; the producer must publish that refusal, not a successful warning.
     "GIT_INDEX_OUTSIDE_SELECTION_BLOCKED": (True, "blocked"),
+    # #5180: a new wave over staged entries whose working files differ is refused at $0 before any effect; the
+    # producer publishes that refusal as blocked, never as a successful warning.
+    "GIT_UNSTAGED_WORKTREE_EDITS_BLOCKED": (True, "blocked"),
     # commit_reviewed refused to switch branches under a staged merge (a checkout would drop it); nothing changed.
     "GIT_MERGE_IN_PROGRESS_BLOCKED": (True, "blocked"),
     # The new retained-review selection guard refuses a changed subject before dispatch or Git; no old answer exists.
