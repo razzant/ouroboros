@@ -20,7 +20,7 @@ from ouroboros.gateway.host_service import create_host_service_app
 from ouroboros.projects_registry import create_project, update_project
 from ouroboros.skill_loader import find_skill
 from supervisor import message_bus
-from tests.test_host_service_api import _seed_token
+from tests._host_service_shared import _seed_token
 
 
 class LostReply(Exception):
