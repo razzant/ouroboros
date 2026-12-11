@@ -90,7 +90,7 @@ const BY_HAND = 'Copy commands has the same steps to run by hand in PowerShell o
 const OUTCOMES = {
     uac_cancelled: () => ({ tone: 'warn', text: 'The Windows approval was cancelled, so its steps did not run.' }),
     policy_blocked: () => ({ tone: 'danger', copy: true, text: `Windows does not allow the approval prompt on this computer. ${BY_HAND} Or ask its administrator.` }),
-    elevation_failed: (op) => ({ tone: 'danger', copy: true, text: `Windows could not show the approval prompt (error ${op.error_code || 'unknown'}). ${BY_HAND}` }),
+    elevation_failed: (op) => ({ tone: 'danger', copy: true, text: `Windows could not show the approval prompt: error ${op.error_code || 'unknown'}. ${BY_HAND}` }),
     capability_install_failed: () => ({ tone: 'danger', copy: true, text: 'Windows could not install the OpenSSH Server. It comes from Windows Update; '
         + `a computer whose updates come from WSUS may not offer it. ${BY_HAND}` }),
     script_tampered: () => ({ tone: 'danger', text: 'The setup files changed before Windows ran them, so nothing ran. Try again; if it repeats, something on this computer is changing Ouroboros’s files.' }),
