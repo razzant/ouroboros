@@ -888,11 +888,14 @@ class ConversationHost:
                     meta = {"source": "live_call", "call_id": spec.call_id, **({"version_of": version} if version else {})}
                     meta.update({"spoken": {"call_id": spec.call_id, "item_id": item_id, "played_ms": played_ms, "status":
                         "interrupted" if interrupted else "played" if completed else "generated"}} if spoken else {"item_id": item_id})
-                    # Spoken evidence stays on the canonical row (the generic chat writer's metadata projection drops it).
+                    # Spoken evidence stays on the canonical row (the generic chat writer's metadata projection drops it),
+                    # with the attempt whose session generated the spoken words (its host-stamped owner; else none).
+                    said = getattr(self.ctx, "authoring_attempt", None) if spoken else None
                     row = {"ts": utc_now_iso(), "direction": "out", "chat_id": spec.chat_id, "task_id": self.ctx.task_id,
                            "text": text if spoken else "Heard in the call: " + text, "format": "markdown" if spoken else "",
                            "role": "assistant" if spoken else "system", "type": "model_narration" if spoken else "call_heard",
-                           "system_type": "model_narration" if spoken else "call_heard", "narration": spoken, **meta}
+                           "system_type": "model_narration" if spoken else "call_heard", "narration": spoken, **meta,
+                           **({} if said is None else {"reply_attempt": said})}
                     stored = dialogue_store.append(self.ctx.drive_root, "chat", row, idempotent=True, feed=True)
                 row = stored.row
                 retained.update(seq=stored.seq, address=chat_chain.format_address(chat_chain.row_address(row)))

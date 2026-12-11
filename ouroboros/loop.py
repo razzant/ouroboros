@@ -30,6 +30,7 @@ from ouroboros.model_wait import ModelWaitInterrupted, pause_control_kind
 from ouroboros.loop_completion_schema import append_ordinary_tool_reply, drain_before_completion, refused_door_end, resolve_completion_selection
 from ouroboros._usage_wait import receiver_abandonable
 from ouroboros.held_note_relay import revalidate_restored
+from ouroboros.reply_source import append_opening_reply
 from ouroboros import loop_output_exhaustion as output_recovery, working_checkpoint
 from ouroboros.context import build_user_content  # noqa: F401 -- the loop module keeps its historical import surface for the L-B leaves
 from ouroboros.context_compaction import compact_tool_history_llm, context_reclaim_transcript_sha256  # noqa: F401 -- the loop module keeps its historical import surface for the L-B leaves
@@ -727,7 +728,7 @@ def _reset_turn_state(ctx: Any) -> None:
     ctx._result_review_request_asked = []
     ctx._owner_reply_revision = ctx._answered_reply_rows = None  # no reply of an earlier turn answers this turn's rows
     ctx._delivery_candidate, ctx._delivery_candidate_revision, ctx._delivery_control_required = None, 0, False
-    ctx._selected_answer_context = ctx._recovered_tool_draft = None
+    ctx._selected_answer_context = ctx._recovered_tool_draft = ctx._delivery_author = None  # its writer too
     ctx._delivery_evidence_revision, ctx._delivery_evidence_fingerprint = 0, ""
     ctx.model_turn_state, ctx._authoring_handover, ctx._pending_handover_reason = ModelTurnState(), None, None
     ctx.route_wait_on_primary, ctx.active_role_override, ctx._switch_role, ctx._route_facts_pending = False, None, None, ""
@@ -783,6 +784,8 @@ def _resume_continuation(tools: Any, carriers: tuple, messages: list, trace: dic
         if carried is not None:
             carried.reentered(tools._ctx, messages)
         revalidate_restored(tools._ctx, messages)  # before any send: held-note source rows no accepted request carried
+        if saved or saved_pause or saved_working:  # a transcript saved before its opening's Reply source rode in it
+            append_opening_reply(messages, tools._ctx)
         from ouroboros.subagent_bootstrap import append_startup_receipt
         append_startup_receipt(tools._ctx, messages, getattr(tools._ctx, "_configured_startup_wake", ""), seen)
         from ouroboros.headless import reopen_capture_at_entry  # entered: an earlier capture becomes history
@@ -844,7 +847,7 @@ def run_llm_loop(
     """Run the tool loop."""
     ctx = tools._ctx
     _reset_turn_state(ctx)
-    _initialize_owner_directives(ctx, messages)
+    append_opening_reply(messages, ctx, _initialize_owner_directives(ctx, messages))  # beside the opening words
     (active_model, active_effort, active_use_local, _preferred_context_mode, active_context_mode,
      context_fit_plan) = _initial_round_route(ctx, llm, initial_effort)
     llm_trace: Dict[str, Any] = {"reasoning_notes": [], "tool_calls": []}

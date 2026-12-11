@@ -358,7 +358,7 @@ def presence_root_project_room(env_drive_root: Any, task: Dict[str, Any]) -> int
 def prepare_terminal_send_event(
     env_drive_root: Any, task: Dict[str, Any], text: str,
     usage: Dict[str, Any], send_event: Dict[str, Any],
-    *, presence: bool, custody_audit: Dict[str, Any] | None = None,
+    *, presence: bool, custody_audit: Dict[str, Any] | None = None, ctx: Any = None,
 ) -> Dict[str, Any]:
     """Preserve raw host salvage, then build the one live/replay projection."""
     timing = usage.get("_finalization_timing")
@@ -387,6 +387,9 @@ def prepare_terminal_send_event(
     if (not presence and task.get("_is_direct_chat") and origin == TERMINAL_ORIGIN_MODEL_FINAL
             and (work := usage.get("about_work_task_id"))):
         send_event.setdefault("progress_meta", {})["about_work_task_id"] = work
+    if not presence and origin == TERMINAL_ORIGIN_MODEL_FINAL and usage.get("wake_silent") is not True:
+        from ouroboros.delivery_facts import author_of  # its run's record of who wrote exactly these bytes, not us
+        send_event.update({} if (said := author_of(ctx, text)) is None else {"reply_attempt": said})
     notice = str(usage.get("terminal_provider_notice") or "")
     # One voice: the host disclosure stays a typed field OF THE RESULT (CLI
     # stderr, --jsonl, parent handoff, reviewers, synthesis, the child-result
@@ -466,6 +469,8 @@ def terminal_result_fields(usage: Dict[str, Any], *, existing: Dict[str, Any] | 
         if summary_names_run(metadata, task_contract) and not str(title or prior.get("title") or "").strip():
             fields["suggested_name"] = first_sentence(fields["wake_summary"])
         fields.update({"fold_read": True} if usage.get("fold_read") is True else {})  # it stands for what was read
+        from ouroboros.delivery_facts import own_summary  # whether this run's attempt staged its sentence
+        fields.update(own_summary(usage.get("wake_summary_own"), prior))
     from ouroboros.memory_reading import finish_stamp  # what this work was shown whole or read; empty: nothing
     fields["read_spans"] = finish_stamp(usage)
     if usage.get("owner_message_sent") is True:

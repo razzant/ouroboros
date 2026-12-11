@@ -20,7 +20,7 @@ from ouroboros.context_budget import HOST_CONTEXT_KIND_KEY, OWNER_WORDS_KIND, QU
 from ouroboros.deadline_utils import parse_deadline_ts
 from ouroboros.llm import LLMClient
 from ouroboros.loop_llm_call import REFUSED_CANDIDATE_KEY, RESTORED_UNKNOWN_ROUND_KEY
-from ouroboros.loop_messages import _append_addressed_reply_context, _append_reply_context
+from ouroboros.reply_source import addressed_target, append_reply_source
 from ouroboros.loop_tool_execution import prune_reclaim_trace_refs, reclaim_trace_refs
 from ouroboros.loop_transport import TransportWaitEpisode, finalize_now_transport_terminal as _finalize_now_transport_terminal
 from ouroboros.outcomes import REASON_OWNER_REQUESTED_FINALIZATION
@@ -118,11 +118,12 @@ def _append_direct_input(messages, owner_ctx, drive_root, task_id, injected):
     owner_content = _owner_content(injected, drive_root, task_id, attachment_facts=attachment_facts)
     ref = injected.get("origin_message_ref")
     held = _stamp_row(owner_ctx, injected)
-    target = _append_addressed_reply_context(messages, owner_ctx, drive_root, injected.get("reply_reference"),
-        owner_row=held if isinstance(ref, dict) and ref.get("row_sha256") else None)
+    owner_row = held if isinstance(ref, dict) and ref.get("row_sha256") else None
+    target, root = addressed_target(owner_ctx, drive_root, injected.get("reply_reference"), owner_row)
     _loop()._record_owner_directive(owner_ctx, source="direct_incoming", content=owner_content,
         origin=_arrival(held or injected, held=bool(held)), msg_id=str(injected.get("client_message_id") or injected.get("msg_id") or ""),
         reply_to=target or None)
+    append_reply_source(messages, owner_ctx, target, root, owner_row=owner_row, owner=True)  # now in the corpus
     _loop()._append_or_merge_user_content(messages, _loop()._owner_marked_content(owner_content), slot=owner_ctx, kind=OWNER_WORDS_KIND)
     from ouroboros.owner_held_state import stamp_input
 
@@ -288,7 +289,7 @@ def _drain_incoming_messages(
 
                         stage_live_letter(owner_ctx, entry)  # a finish holds only for one it owes (``owed_letter``)
                         continue  # only an addressed physical request may get this letter; no transcript ACK here
-                    _append_addressed_reply_context(messages, owner_ctx, drive_root, note.get("reply_reference"))
+                    append_reply_source(messages, owner_ctx, *addressed_target(owner_ctx, drive_root, note.get("reply_reference")))
                     controls["agent_note"] = True  # a fresh signed input earns consideration, not owner authority
                 arrival = entry.get("place_arrival") if isinstance(entry.get("place_arrival"), dict) else {}
                 if provenance == "place_event":
@@ -403,8 +404,7 @@ def _drain_incoming_messages(
                       or (held or {}).get("_owner_reply_target")
                       or reply_target(chats, entry.get("reply_reference")))
             ref = entry.get("origin_message_ref")
-            _append_reply_context(messages, target, owner_ctx, root=chats,
-                                  owner_row=held if isinstance(ref, dict) and ref.get("row_sha256") else None)
+            owner_row = held if isinstance(ref, dict) and ref.get("row_sha256") else None
             if isinstance(fallback := entry.get("work_reply_fallback"), dict) and fallback:
                 from ouroboros.work_reply import append_fallback_context
                 append_fallback_context(messages, fallback, reply_target=target, reply_reference=entry.get("reply_reference"))
@@ -424,6 +424,7 @@ def _drain_incoming_messages(
                 attachments=living.get("attachments") or (((held or {}).get("attachments")
                             or delivery_manifest_refs(entry.get("attachment_manifest"))) if fact else None),
             )
+            append_reply_source(messages, owner_ctx, target, chats, owner_row=owner_row, owner=True)  # in the corpus now
             arrivals.append(_append_owner_mail_input(messages, owner_ctx, entry, owner_content, fact, wordless=bool(fact and not model_msg)))
             stamp_input(owner_ctx, messages[arrivals[-1]], held, addressed=True)
             _note_owner_contribution(owner_ctx, messages[arrivals[-1]], "mailbox_input", attachment_facts, owner_words=not bool(fact and not model_msg))
@@ -477,14 +478,15 @@ def _note_owner_contribution(ctx, row, form, attachment_facts=None, *, owner_wor
 
 
 def _show_held_quote_handles(owner_ctx: Any, messages: List[Dict[str, Any]]) -> None:
-    """Show this turn's available quote handles when their list changes."""
+    """Show this turn's quote handles in a bound row of their own unless the newest such row already holds them."""
     if owner_ctx is not None and getattr(owner_ctx, "_held_owner_messages", None) and (
             getattr(owner_ctx, "task_metadata", None) or {}).get("delegation_role") != "subagent":
-        handles = list(owner_ctx._held_owner_messages)  # a helper has no verb that takes a handle: no list for it
-        if handles != getattr(owner_ctx, "_quote_handles_shown", None):
-            _loop()._append_or_merge_user_message(messages, "[Host fact: owner_quote_handles held by this turn]\n"
-                                                  + json.dumps(handles), slot=owner_ctx, bound=QUOTE_HANDLES_KIND)
-            owner_ctx._quote_handles_shown = handles
+        # A helper has no verb that takes a handle: no list for it. A fold keeps the newest row whole beside my
+        # human's words (``context_budget.owner_context_rows``); a restore or renewal without it shows it again.
+        text = "[Host fact: owner_quote_handles held by this turn]\n" + json.dumps(list(owner_ctx._held_owner_messages))
+        if text != next((row.get("content") for row in reversed(messages)
+                         if row.get(HOST_CONTEXT_KIND_KEY) == QUOTE_HANDLES_KIND), None):
+            _loop()._append_or_merge_user_message(messages, text, slot=owner_ctx, kind=QUOTE_HANDLES_KIND, bound=True)
 
 
 def _record_quiz_delivery(ctx, entry: dict, text: str) -> Tuple[str, Any]:
@@ -588,8 +590,8 @@ def _run_authored_context_view(messages, ctx, pending, selected_names):
 
     Two ``at_source`` counts point at the candidate receipt's address (``receipt_source``): the ``context_view`` event
     counts each structure equal to the retained receipt's (keys or elements) instead of repeating it; the receipt row
-    of an applied fold counts ``bodies_removed`` and ``notes_kept``, whose lists (and ``restore_checkpoint``) the
-    stored receipt carries; when that receipt could not be stored, the row carries them itself."""
+    of an applied fold counts what left (tool turns, calls, other rows) and stayed, and samples the removed turns
+    (``fold_facts_view``), whose lists the stored receipt carries; unstored, the row carries those lists itself."""
     from ouroboros.context_budget import ContextReclaimRequest, authored_view_fields
     from ouroboros.context_compaction import compact_tool_history_llm, context_reclaim_transcript_sha256
     from ouroboros.tool_policy import remember_nano_selection, request_tool_schema_selection, select_tool_schemas
@@ -757,14 +759,12 @@ def _run_authored_context_view(messages, ctx, pending, selected_names):
         if memory_price:
             notice["memory_view"] = memory_price
         if receipt["status"] == "applied":  # what the fold freed and kept; the next request's count measures its re-read
-            from ouroboros.tools.compact_context import FOLD_FACT_KEYS, residue_by_kind
-            # Counts only beside the receipt's address (its lists and restore checkpoint are there); without one, inline.
-            at_source = {key: len(receipt[key]) for key in ("bodies_removed", "notes_kept") if receipt.get(key)}
-            facts = (((key, receipt.get(key)) for key in FOLD_FACT_KEYS) if notice["receipt_source"] == "unavailable"
-                     else (("replaced_notes", receipt.get("replaced_notes")), ("at_source", at_source)))
+            from ouroboros.tools.compact_context import fold_facts_view, residue_by_kind
+            observed = proposal["observed"]["messages"] if pending is not None else None  # what the fold counted
+            facts = fold_facts_view(receipt, observed, stored=notice["receipt_source"] != "unavailable")  # else inline
             notice.update(reclaimed_tokens=receipt.get("reclaimed_tokens"), residue=residue_by_kind(candidate),
                           resulting_input_tokens=(receipt.get("fit") or {}).get("estimated_input_tokens"),
-                          basis="host estimates", **{key: value for key, value in facts if value})
+                          basis="host estimates", **{key: value for key, value in facts.items() if value})
         exceptions = receipt.get("request_exceptions") or []
         if receipt.get("inherited_selections_unapplied"):
             notice["inherited_selections_unapplied"] = receipt["inherited_selections_unapplied"]
@@ -774,7 +774,7 @@ def _run_authored_context_view(messages, ctx, pending, selected_names):
         with_receipt = [*candidate, receipt_row(notice)]
         try:
             final_fit = fit_candidate(copy.deepcopy(with_receipt), copy.deepcopy(schemas))
-            for detail in ("request_exceptions", "bodies_removed", "notes_kept"):
+            for detail in ("sample", "request_exceptions", "bodies_removed", "notes_kept"):
                 if final_fit.get("accepted") is True or detail not in notice:
                     continue  # optional detail must not undo a fitting view; the counted omission names the receipt
                 notice[f"{detail}_omitted"] = len(notice.pop(detail))  # an inline list (no address); notes stay in view

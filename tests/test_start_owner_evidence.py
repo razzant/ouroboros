@@ -195,6 +195,43 @@ def test_what_the_start_printed_is_not_said_again_and_the_next_message_is(tmp_pa
     assert work.live(by, "next") == {}  # delivered once
 
 
+@pytest.mark.parametrize("fail_match", [False, True], ids=["normal", "match-error"])
+def test_live_reply_is_delivered_even_if_start_matching_fails(tmp_path, monkeypatch, caplog, fail_match):
+    from ouroboros import delegated_owner_projection
+
+    draft = dialogue_store.append(tmp_path, "chat", {"chat_id": 1, "direction": "out",
+        "ts": "2026-10-04T05:30:00+00:00", "text": DRAFT}).row
+    source_address = format_address(row_address(draft))
+    work = _Work(tmp_path, monkeypatch)
+    _, result = work.start()
+    assert result["status"] == "started", result
+    later = _said(tmp_path, LATER, "later", 6, reply_to={"address": source_address, "chat_id": 1, "role": "assistant"})
+    address = format_address(row_address(later))
+    _mailed(tmp_path, later)
+    _drain(work.ctx)
+
+    with_card_facts = delegated_owner_projection.with_card_facts
+
+    def match(target, root):
+        if fail_match and target and target[0]["ref"] == source_address:
+            raise StoreError("synthetic START comparison read failed")
+        return with_card_facts(target, root)
+
+    monkeypatch.setattr(delegated_owner_projection, "with_card_facts", match)
+    caplog.clear()
+    frame = _one(work.live())
+    assert frame.count(LATER) == frame.count(DRAFT) == 1
+    assert source_address in frame and address in frame and ASKED not in frame
+    assert work.live() == {}  # the same run never receives another frame for it
+    warnings = [record for record in caplog.records if record.name == "ouroboros.delegate_message_store"]
+    if fail_match:
+        warning, = warnings
+        assert warning.levelname == "WARNING" and address in warning.getMessage()
+        assert warning.exc_info and warning.exc_info[0] is StoreError
+    else:
+        assert not warnings
+
+
 @pytest.mark.parametrize("moment", ["never", "between_the_print_and_the_fact", "after_the_fact"])
 @pytest.mark.parametrize("how", ["history_answers_again", "a_carried_letter"])
 def test_a_reply_whose_source_arrives_after_its_start_was_printed_is_framed_with_it(tmp_path, monkeypatch, how, moment):
@@ -364,6 +401,9 @@ def test_a_reply_only_its_frame_can_name_is_framed(tmp_path, monkeypatch, refere
     assert only_in_the_frame not in work.text
     frame = _one(work.live())
     assert only_in_the_frame in frame and LATER not in frame and work.live() == {}
+    shown = json.loads(frame.split("context, not the owner's words]\n", 1)[1])
+    assert shown[SOURCE_AVAILABLE] is False and shown["snippet"] == only_in_the_frame
+    assert not (shown.get("author") or shown.get("author_label") or shown.get("text"))
 
 
 @pytest.mark.parametrize("by", ["round_top", "receipt"])
@@ -396,8 +436,8 @@ def test_a_continuation_of_a_start_before_the_fact_gets_each_current_original_on
     monkeypatch.setattr(delegate, "start_owner_evidence", lambda *_printed: {})
     if before == "its_stamp_over_a_part":
         def part(*args):
-            text, rows = whole(*args)
-            return text.replace(LATER, LATER.split("\n")[0]), rows
+            prompt, text, rows = whole(*args)
+            return prompt, text.replace(LATER, LATER.split("\n")[0]), rows
         monkeypatch.setattr(delegate, "start_assignment", part)
     first, _payload = work.start()
     frozen = copy.deepcopy(first)
@@ -721,6 +761,222 @@ def _posts(work, outcome):
     stub = _install(work.monkeypatch, _Stub(result={"outcome": outcome, "reason": ""}))
     place_rows_into_runs(work.ctx)
     return [(wire["frame"]["message_id"], wire["text"]) for wire in (json.loads(post["text"]) for post in stub.posts)]
+
+
+def _project_reply(tmp_path):
+    card = {"chat_id": 1, "direction": "system", "type": "project_completion_summary",
+            "ts": "2026-10-04T05:30:00+00:00", "text": "Project completed", "completion_answer": PLAN}
+    dialogue_store.append(tmp_path, "chat", card)
+    return {"address": format_address(row_address(card)), "author_label": "Ouroboros"}
+
+
+@pytest.mark.parametrize("case", ["warm", "missing", "merged", "bad_digest"])
+def test_a_whole_reply_word_proof_does_not_attest_a_legacy_author(tmp_path, monkeypatch, case):
+    from ouroboros.chat_references import reply_target
+    from ouroboros.delegated_owner_projection import AUTHORED_SOURCE
+    from ouroboros.owner_words import FIELD, UNREAD_TARGET, _words_rows
+
+    source = dialogue_store.append(tmp_path, "chat", {"chat_id": 1, "direction": "out", "text": PLAN,
+        "ts": "2026-10-04T05:30:00+00:00", "task_id": "lead", "delegation_role": "subagent"}).row
+    address = format_address(row_address(source))
+    fresh = reply_target(tmp_path, {"address": address}, with_source=True)
+    assert fresh["author"] == "child lead" and fresh["text"] == PLAN
+    proof = {key: fresh[AUTHORED_SOURCE][key] for key in ("row_sha256", "sha256", "chars")}
+    if case == "bad_digest":
+        proof["sha256"] = "0" * 64
+    stale = {**fresh, AUTHORED_SOURCE: proof, "author": "Legacy caption", "author_label": "Legacy caption"}
+
+    def rows(target, carrier):
+        item = {"source": "owner_mailbox", "content": LATER, "msg_id": "saved-reply", "reply_to": target}
+        return _words_rows(item, carrier=carrier, task_id="root")
+
+    resolve = chat_chain.resolve_row
+    readable = case == "warm"
+
+    def read(root, at, **kwargs):
+        return (None, {"status": "row_missing"}) if at == address and not readable else resolve(root, at, **kwargs)
+
+    monkeypatch.setattr(chat_chain, "resolve_row", read)
+    work = _Work(tmp_path, monkeypatch, **{FIELD: rows(stale, "inherited")})
+
+    def add_fresh(ctx):
+        if case == "merged":
+            ctx._owner_directives.append({"source": "owner_mailbox", "content": LATER, "msg_id": "saved-reply",
+                                          "reply_to": fresh})
+
+    _, payload = work.start(before=add_fresh)
+    assert payload["status"] == "started"
+    start = work.text
+    _settle(tmp_path, "run-1", "root")
+    request, payload = work.start("run-2", again=True, prompt="go on", start_kwargs={"continue_from": "run-1"})
+    assert payload["status"] == "started"
+    author = fresh["author"] if case in {"warm", "merged"} else "author not recorded"
+    body = UNREAD_TARGET if case == "bad_digest" else PLAN
+    block = f"[{author}: the message my human replied to, not my human's words · {address}]\n{body}"
+    for text in (start, request["prompt"]):
+        assert text.count(block) == 1 and "Legacy caption" not in text
+    assert work.live() == {}, "a rebuilt copy gives the same Reply reading as the input just sent"
+
+    # An independent later Reply is delivered by the actual frame writer, using the same captured-source rule.
+    later = "Also set the map beside it."
+    quote = _said(tmp_path, later, "follow-up", 7, reply_to=fresh if case == "merged" else stale)
+    _mailed(tmp_path, quote)
+    _drain(work.ctx)
+    frame = _one(work.live(), "run-2")
+    shown = json.loads(frame.split("context, not the owner's words]\n", 1)[1])
+    assert (shown["address"], shown.get("text", "")) == (address, PLAN if case != "bad_digest" else "")
+    assert (shown.get("author", "author not recorded"), shown[SOURCE_AVAILABLE]) == (author, case in {"warm", "merged"})
+    assert "Legacy caption" not in frame and work.live() == {}
+    if case == "missing":
+        readable = True
+        repairs = work.live()["run-2"]
+        assert len(repairs) == 2, repairs  # the inherited Reply and the later one both get their source once
+        assert all('"author": "child lead"' in frame and '"source_available": true' in frame for frame in repairs)
+        assert work.live() == {}
+
+
+@pytest.mark.parametrize("unread", [False, True], ids=["read", "unread"])
+def test_a_compiled_order_freezes_the_visible_reply_without_rewriting_its_raw_corpus(tmp_path, monkeypatch, unread):
+    from ouroboros.owner_words import UNREAD_TARGET, task_governing_words
+    from ouroboros.tools import control
+    from tests._helper_owner_words_shared import _session_row, _settings
+
+    reply = _project_reply(tmp_path)
+    work = _Work(tmp_path, monkeypatch)
+    _mailed(tmp_path, _said(tmp_path, LATER, "later", 6, reply_to=reply))
+    work.start()
+    assert work.live() == {}
+    if unread:
+        resolve = chat_chain.resolve_row
+        monkeypatch.setattr(chat_chain, "resolve_row", lambda root, address, *args, **kwargs: (
+            (None, {"status": "row_missing"}) if address == reply["address"] else resolve(root, address, *args, **kwargs)))
+    monkeypatch.setattr(control, "load_settings", lambda: _settings(_session_row()))
+    _event, stored, helper = _schedule(work.ctx, subagent_id="session-builder", access="readonly")
+    render = compile_external_work_order(helper)
+    assert "Project completed" not in render and _copies(render, PLAN) == int(not unread)
+    view = stored["work_order_reply_views"][reply["address"]]
+    assert (view["text"], view[SOURCE_AVAILABLE]) == (("", False) if unread else (PLAN, True))
+    if unread:
+        assert f"[author not recorded: the message my human replied to, not my human's words · {reply['address']}]\n{UNREAD_TARGET}" in render
+    monkeypatch.setattr(chat_chain, "resolve_row", lambda *_a, **_k: pytest.fail("Work order was frozen by value"))
+    assert compile_external_work_order(helper) == render
+    assert [row["text"] for row in task_governing_words(helper)[0] if row.get("ref") == reply["address"]] == ["Project completed"]
+
+
+@pytest.mark.parametrize("reading", ["first", "locked", "absent"])
+def test_whole_project_reply_start_and_placement_share_the_visible_source(tmp_path, monkeypatch, reading):
+    reply = _project_reply(tmp_path)
+    resolve, unread = chat_chain.resolve_row, reading != "first"
+
+    def read(root, address, **kwargs):
+        if unread and address == reply["address"]:
+            if reading == "locked":
+                raise StoreError("history unavailable")
+            return None, {"status": "row_missing"}
+        return resolve(root, address, **kwargs)
+
+    monkeypatch.setattr(chat_chain, "resolve_row", read)
+    work = _Work(tmp_path, monkeypatch)
+    _mailed(tmp_path, _said(tmp_path, LATER, "later", 6, reply_to=reply))
+    work.start()
+    assert "Project completed" not in work.text
+    assert (_copies(work.text, PLAN), _copies(work.text, LATER)) == (int(not unread), 1)
+    assert work.live() == {}  # neither a known gap nor an already delivered source creates a repeated frame
+    if unread:
+        unread = False
+        frame = _one(work.live())
+        assert PLAN in json.loads(frame.split("context, not the owner's words]\n", 1)[1])["text"]
+        assert f'"address": "{reply["address"]}"' in frame and '"author": "Ouroboros"' in frame
+        assert LATER not in frame and "Project completed" not in frame
+        assert work.live() == {}
+    else:
+        unread = True
+        assert work.live() == {}  # a failed reread cannot un-deliver the exact source the START gave
+        unread = False
+        _settle(tmp_path, "run-1", "root")
+        request, _ = work.start("run-2", again=True, prompt="go on", start_kwargs={"continue_from": "run-1"})
+        assert _copies(request["prompt"], PLAN) == 1 and "Project completed" not in work.text
+        assert PLAN not in request["instructions"] and work.live() == {}
+
+
+def test_live_project_reply_uses_the_read_that_supplied_its_body_and_author(tmp_path, monkeypatch):
+    reply = _project_reply(tmp_path)
+    work = _Work(tmp_path, monkeypatch)
+    work.start()
+    _mailed(tmp_path, _said(tmp_path, LATER, "later", 6, reply_to=reply))
+    _drain(work.ctx)
+    resolve, attempts = chat_chain.resolve_row, []
+
+    def read(root, address, **kwargs):
+        if address == reply["address"]:
+            attempts.append(address)
+            if len(attempts) > 1:
+                raise StoreError("history unavailable after the first read")
+        return resolve(root, address, **kwargs)
+
+    monkeypatch.setattr(chat_chain, "resolve_row", read)
+    frame = _one(work.live())
+    shown = json.loads(frame.split("context, not the owner's words]\n", 1)[1])
+    assert (shown["text"], shown["author"], shown[SOURCE_AVAILABLE]) == (PLAN, "Ouroboros", True)
+    assert "author not recorded" not in frame
+    assert attempts == [reply["address"]] and LATER in frame and work.live() == {}
+
+
+def _told(tmp_path, reply):
+    """My human's Reply to ``reply`` held by another work on its own data root and relayed here by quote: the message
+    it answers is in that teller's store alone."""
+    from ouroboros.owner_relay import quote_rows, write_relay
+    from tests._owner_relay_shared import context
+
+    owner = {"chat_id": 1, "direction": "in", "source": "web", "user_id": 1, "ts": "2026-10-04T06:00:00+00:00",
+             "client_message_id": "told", "text": LATER, "reply_to": reply}
+    teller = context(tmp_path / "teller")
+    teller._held_owner_messages = {owner_row_address(owner): owner}
+    quotes, error = quote_rows(teller, [owner_row_address(owner)])
+    assert not error, error
+    write_relay(tmp_path, "root", relay_id="told", note="My human answered there.", quotes=quotes, chat_id=1,
+                teller_task_id="teller", canonical_root=tmp_path / "teller")
+
+
+@pytest.mark.parametrize("case", ["read_there", "read_here", "gone"])
+def test_a_relayed_reply_shows_its_visible_source_read_where_the_host_held_its_row(tmp_path, monkeypatch, case):
+    """A Reply relayed from a work on another data root: the message it answers is read where the host read the row
+    (``reply_source.held_reply_roots``), so the START and its continuation show the visible answer once and never the
+    stored notice; the raw read and Safety keep that notice under its own author. ``read_here`` is the read at the
+    receiver's root (a gap where the answer was visible); ``gone``, a source no store reads. Neither gap credits the
+    legacy reference's author label."""
+    from ouroboros.chat_references import reply_target
+    from ouroboros.owner_words import UNREAD_TARGET, safety_sources
+
+    (tmp_path / "teller").mkdir()
+    reply = _project_reply(tmp_path / "teller")
+    if case == "gone":
+        resolve = chat_chain.resolve_row
+        monkeypatch.setattr(chat_chain, "resolve_row", lambda root, address, *args, **kwargs: (
+            (None, {"status": "row_missing"}) if address == reply["address"] else resolve(root, address, *args, **kwargs)))
+    if case == "read_here":
+        monkeypatch.setattr("ouroboros.reply_source.held_reply_roots", lambda _ctx: {})
+    _told(tmp_path, reply)
+    work = _Work(tmp_path, monkeypatch)
+    work.start()
+    start = work.text
+    _settle(tmp_path, "run-1", "root")
+    request, _ = work.start("run-2", again=True, prompt="go on", start_kwargs={"continue_from": "run-1"})
+    stamp = f": the message my human replied to, not my human's words · {reply['address']}]"
+    for text in (start, request["prompt"]):
+        assert _copies(text, LATER) and "Project completed" not in text
+        if case == "read_there":
+            assert _copies(text, PLAN) == 1 and f"[Ouroboros{stamp}" in text and UNREAD_TARGET not in text
+        else:
+            assert PLAN not in text and f"[author not recorded{stamp}\n{UNREAD_TARGET}" in text
+            assert f"[Ouroboros{stamp}" not in text
+    sources = safety_sources(work.ctx)
+    assert PLAN not in json.dumps(sources), "Safety reads the stored notice, never the visible answer"
+    if case != "gone":
+        raw = reply_target(tmp_path / "teller", reply)
+        replied = [s["reply_to"] for s in sources if LATER in str(s.get("content")) and isinstance(s.get("reply_to"), dict)]
+        assert raw["text"] == "Project completed" and replied
+        assert all((got.get("text"), got.get("author")) == (raw["text"], raw["author"]) for got in replied)
 
 
 def _history(tmp_path, monkeypatch, text, selected=True):

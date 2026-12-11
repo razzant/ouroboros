@@ -229,6 +229,7 @@ def _chat_record(
     drive_root=None,
     require_write: bool = False,
     room_echo: bool = False,
+    reply_attempt: Optional[int] = None,  # the attempt that wrote an outgoing row's words, as its producer stamped it
 ) -> Tuple[Any, Optional[dict]]:
     """``(root, the chat row as every reader expects it)``; ``(None, None)`` without a data root."""
     from supervisor import message_bus
@@ -277,9 +278,7 @@ def _chat_record(
             if room_echo:
                 record["kind"] = "room_echo"
         if direction == "in" and client_message_id and require_write:  # a named acceptance: which process took it
-            from ouroboros.process_custody import current_custody_session_id
-
-            record["ingress_process"] = current_custody_session_id()  # message_ingress.accepted_here
+            record["ingress_process"] = _process()  # message_ingress.accepted_here
         # Media rows (e.g. delivered documents) carry a variable ``type`` plus
         # lightweight metadata so /api/chat/history can rebuild the bubble on
         # reload WITHOUT persisting base64. ``type`` is set from a variable (not a
@@ -321,6 +320,9 @@ def _chat_record(
             record["new_work"] = dict(meta["new_work"])  # what this acceptance assigned (``new_work_choice``)
         if direction == "out" and meta.get("logical_room_chat_id") == 1:
             record["logical_room_chat_id"] = 1
+        if (direction == "out" and record_type != "relay_entry" and record.get("role") != "system"
+                and type(reply_attempt) is int and reply_attempt >= 0):  # the host's words have no author attempt
+            record["reply_attempt"] = reply_attempt  # a first attempt's is 0 (``ToolContext.authoring_attempt``)
         if direction == "out" and task_id and record_type != "relay_entry" and "reply_to" not in meta:
             from ouroboros.chat_references import origin_reply
             meta["reply_to"] = origin_reply(root, task_id, meta, chat_id=chat_id, display_row={**meta, **record, "quiz": quiz})
@@ -878,7 +880,6 @@ def handle_web_message(
         return
     import uuid
 
-    from ouroboros.process_custody import current_custody_session_id
     from ouroboros.owner_relay import owner_row_source
 
     ts = utc_now_iso()
@@ -945,7 +946,7 @@ def handle_web_message(
             ts, attachments = str(row.get("ts") or ts), row.get("attachments")
             log_text, placeholder = str(row.get("text") or log_text), row.get("text_placeholder") is True
             handed, reply = dialogue_store.claim_dispatch_with_reply(bus.DATA_DIR, thread_id, message_id,
-                                                                    process=current_custody_session_id())
+                                                                    process=_process())
             if handed:
                 claim_refs(metadata.get("chat_attachments"), bus.DATA_DIR)  # the copies it stages are kept
         if handed:

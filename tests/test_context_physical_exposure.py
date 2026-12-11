@@ -1155,6 +1155,101 @@ def test_resumed_legacy_tail_choice_is_atomic_without_misclassifying_ordinary_ke
         assert receipt.status == "applied" and set(receipt.selected_unit_ids) == selected
 
 
+def _restored_fold_count(root, asked, saved, between=None):
+    """A continuation saved with the fold an earlier version queued for ``fold_last_n=asked`` over two tool turns: it
+    clamped a larger count to both, so its queue is the one today's tool queues for two, ``required_exposed_unit_ids``
+    included. ``between``: a row the batch's canonical history holds after its call row, before its results, beside a
+    ``view_image`` call of the same batch. Returns that queue, the saved transcript, and the restored context and
+    transcript."""
+    from ouroboros.owner_wait import continuation_state, restore_continuation_state
+    from ouroboros.tools.compact_context import _MAX_ASKED, _compact_context
+    from ouroboros.tools.tool_context import ToolContext
+
+    def context():
+        return ToolContext(repo_dir=root, drive_root=root, budget_drive_root=str(root), task_id="resume-count",
+                           active_context_mode="max")
+
+    view = [{"role": "user", "content": "Compare the two results."}, *source("first"), *source("second")]
+    ctx, note = context(), "Both results are compared."
+    ctx._last_context_observation = _observe_prepared(root, view, copy.deepcopy(view),
+                                                      task_id=ctx.task_id)._last_context_observation
+    output = _compact_context(ctx, working_note=note, fold_last_n=min(asked, 2))
+    queued = copy.deepcopy(ctx._pending_compaction)
+    if saved == "keep-only":  # the versions before the saved IDs wrote the keep list alone
+        del ctx._pending_compaction["required_exposed_unit_ids"]
+    look = [{"id": "look", "type": "function",
+             "function": {"name": "view_image", "arguments": '{"path": "chart.png"}'}}]
+    messages = [*view, {"role": "assistant", "tool_calls": [*(look if between else ()), {
+        "id": "queued-view", "type": "function", "function": {
+            "name": "compact_context", "arguments": json.dumps({"working_note": note, "fold_last_n": asked})}}]},
+        *((between, {"role": "tool", "tool_call_id": "look", "content": "Image attached."}) if between else ()),
+        {"role": "tool", "tool_call_id": "queued-view",
+         "content": output + (_MAX_ASKED.format(" with it, only if it applies") if saved == "max-ask" else "")}]
+    state = json.loads(json.dumps(continuation_state(ctx, messages, {}, {}, 3, [], set())))
+    restored, transcript = context(), []
+    restore_continuation_state(SimpleNamespace(_ctx=restored), state, transcript, {}, {}, set())
+    return queued, messages, restored, transcript
+
+
+def _attached_image(*extra):
+    """The row ``tools/vision.attach_local_image_to_context`` writes while its batch runs; ``extra`` blocks merged."""
+    from ouroboros.loop_messages import _append_or_merge_user_content
+
+    rows = [{"role": "assistant", "content": ""}]
+    _append_or_merge_user_content(rows, [{"type": "text", "text": "[image: chart.png]"}, {
+        "type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="},
+        "_caption": "[image: chart.png]", "_source_path": "/original/chart.png"}, *extra])
+    return rows.pop()
+
+
+@pytest.mark.parametrize("viewed", [False, True], ids=["alone", "beside-view-image"])
+@pytest.mark.parametrize("saved", ["saved-ids", "keep-only", "max-ask"])
+def test_a_restored_fold_count_an_earlier_version_clamped_is_refused_in_each_saved_form(tmp_path, saved, viewed):
+    """Versions before the refusal clamped ``fold_last_n`` above the foldable tool turns to all of them. The last of
+    them saved that queue with its ``required_exposed_unit_ids`` (``saved-ids``: kept exactly as queued), earlier ones
+    the keep list alone (``keep-only``), and an acknowledgement may continue past its first sentence with a Max ask
+    (``max-ask``). Restored, each is refused as today's tool refuses the count: nothing stays queued, its receipt
+    says why, and the transcript before it is unchanged. So too where the batch also viewed an image, which history
+    holds between the call row and its results (``beside-view-image``)."""
+    from ouroboros.tools.compact_context import RECEIPT_ROW_PREFIX
+
+    queued, messages, restored, transcript = _restored_fold_count(tmp_path, 4, saved,
+                                                                  _attached_image() if viewed else None)
+    turns = [unit.unit_id for unit in cc.context_units(messages[:5], scope="dialogue")
+             if cc.unit_kind(messages, unit) == "tool"]
+    assert len(turns) == 2 and queued["required_exposed_unit_ids"] == tuple(turns)
+    assert restored._pending_compaction is None and transcript[:len(messages)] == messages
+    head, body = transcript[-1]["content"].split("\n", 1)
+    receipt = json.loads(body)
+    assert head == RECEIPT_ROW_PREFIX and receipt["status"] == "selection_failed"
+    assert "fold_last_n=4 counts tool turns" in receipt["reason"] and "fold_last_n=2 folds them all" in receipt["reason"]
+
+
+@pytest.mark.parametrize("between", ["merged-words", "plain-notice"])
+def test_a_row_between_that_is_not_the_viewed_image_ends_the_batch_its_acknowledgment_is_read_in(tmp_path, between):
+    """Only the image a viewing call attached stands inside its batch (``context_renewal._image_attachment``): a row
+    holding other words, or a host notice, ends the batch the saved call's acknowledgment is matched in, so that call
+    is not recognized and its saved queue stays exactly as saved, the turns it required with it."""
+    row = (_attached_image({"type": "text", "text": "Also fold the second read."}) if between == "merged-words"
+           else {"role": "user", "content": "[Host: the batch was resumed after a pause.]"})
+    queued, messages, restored, transcript = _restored_fold_count(tmp_path, 4, "saved-ids", row)
+    pending = restored._pending_compaction
+    assert transcript == messages
+    assert list(pending["required_exposed_unit_ids"]) == list(queued["required_exposed_unit_ids"])
+
+
+@pytest.mark.parametrize("asked", [1, 2])
+@pytest.mark.parametrize("saved", ["saved-ids", "keep-only"])
+def test_a_restored_fold_count_that_fit_stays_queued_with_the_ids_it_saved(tmp_path, asked, saved):
+    """The negative branch: a count within the foldable turns stays queued as saved; the IDs a queue saved stay
+    exactly those, and a keep list saved alone gains the turns it leaves to fold."""
+    queued, messages, restored, transcript = _restored_fold_count(tmp_path, asked, saved)
+    pending = restored._pending_compaction
+    assert transcript == messages and pending["keep_unit_ids"] == list(queued["keep_unit_ids"])
+    assert list(pending["required_exposed_unit_ids"]) == list(queued["required_exposed_unit_ids"])
+    assert len(pending["required_exposed_unit_ids"]) == asked
+
+
 def _observe_native(root, view, *, sent=None, wire_edit=None, target=None, legacy=False, task_id="joined"):
     from ouroboros.anthropic_native_custody import anthropic_replay_scope
     from ouroboros.llm import LLMClient

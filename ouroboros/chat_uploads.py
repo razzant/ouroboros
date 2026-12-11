@@ -400,16 +400,6 @@ def attachment_ref_delivery_block(refs: Any) -> str:
                            if isinstance(ref, dict) and ref.get("unavailable") in DELIVERY_FAILURES and not ref.get("upload"))
 
 
-def attachment_reply_context(target: Any) -> str:
-    """An ordinary Reply's exact resolved source, only when it records a transport refusal."""
-    facts = attachment_ref_delivery_block(target.get("attachments"))
-    if not facts or not target.get("address"):
-        return ""
-    return "\n".join(part for part in (
-        f"[Reply source from {target.get('author') or 'author not recorded'} at {target['address']}]",
-        target.get("text"), facts) if part)
-
-
 def retained_attachments_note(files: Any) -> str:
     """Files named by the host under the row's words: name, type, size, staged path or delivered download URL,
     or the fact that the file was not given to this work. ``""`` for a row with none."""

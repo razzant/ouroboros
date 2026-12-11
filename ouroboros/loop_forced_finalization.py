@@ -144,8 +144,8 @@ def _record_forced_finalization(
     # answer (`_forced_final_answer`) and the no-spend host-fallback fence
     # path (`_handle_budget_exceeded` -> `_forced_fallback_result`).
     ctx.accumulated_usage.setdefault("terminal_origin", TERMINAL_ORIGIN_HOST_NOTICE)
-    ctx.accumulated_usage.pop("wake_summary", None)  # Only the accepting exit can publish the author's sentence.
-    ctx.accumulated_usage.pop("fold_read", None)  # and what it folds into it
+    for key in ("wake_summary", "wake_summary_own", "fold_read"):  # Only the accepting exit can publish the author's
+        ctx.accumulated_usage.pop(key, None)  # sentence, with the attempt that staged it and what it folds into it.
     # Every rail returns this candidate's bytes. A wake's quiet selection stays
     # internal here too (the pipeline publishes only the host's outcome notice);
     # an ordinary replacement or the host's own fallback text is speech.
@@ -1563,7 +1563,7 @@ def _forced_final_answer(
         # Stop can keep the same validated choice on the row, but does not send it.
         candidate = _publish_model_forced_candidate(
             ctx, llm_trace, extracted, reason_code, degraded_reason=control_degraded)
-        carry_forced_selection(tools_ctx, request, candidate)
+        carry_forced_selection(tools_ctx, request, candidate, retained=retained)
         if candidate is not None and (author := response_meta.get("author_model")) and (
                 request or not (retained or incomplete or control_degraded)):
             from ouroboros.loop_model_call import observe_authoring_response
@@ -1579,15 +1579,11 @@ def _forced_final_answer(
                 "Forced finalization received an invalid delivery-control object; preserved the retained complete answer.")
         _loop()._record_forced_finalization(ctx, llm_trace, reason_code=reason_code, source="model", candidate=candidate)
         if isinstance(request, dict):  # this accepting exit publishes the author's sentence and comparison
-            if request.get("wake_summary"):
-                ctx.accumulated_usage["wake_summary"] = request["wake_summary"]
-                if request.get("fold_read") is True:
-                    ctx.accumulated_usage["fold_read"] = True
-            # The confirmed reply target rides the forced terminal exactly as the ordinary one
-            # (loop_delivery's _completion_selected transfer): a deadline/budget wrap-up that
-            # accepted finish_task(about_work=…) must not lose the addressee of its answer.
-            if request.get("about_work_task_id"):
-                ctx.accumulated_usage["about_work_task_id"] = request["about_work_task_id"]
+            # through the ordinary transfer of the selection ``carry_forced_selection`` made: its gist and fold, with
+            # this attempt as the writer of a sentence its call wrote, and the confirmed reply target, so a
+            # deadline/budget wrap-up that accepted finish_task(about_work=…) never loses the addressee of its answer.
+            from ouroboros.delivery_facts import accepted_completion
+            accepted_completion(tools_ctx, ctx.accumulated_usage)
             from ouroboros.swarm_receipt import retain_comparison
             retain_comparison(tools_ctx)
         return candidate.full_text if candidate is not None else extracted, ctx.accumulated_usage, llm_trace

@@ -506,3 +506,16 @@ def test_a_finished_roots_sentence_and_its_fold_are_tail_facts_and_its_body_is_n
     assert "text" not in meta and "A long host summary body" not in json.dumps(meta)
     plain = ROW_META({key: value for key, value in finish.items() if key not in ("wake_summary", "fold_read")})
     assert "wake_summary" not in plain and "fold_read" not in plain
+    # What marks a reply's gist established is read from a gist row's facts too: the attempt its finish ended (the
+    # ``terminal_time`` witness, never the clock itself; a first direct turn's 0 is an attempt) and whether that
+    # attempt staged the sentence (``wake_summary_own``: True or absent). A reply's author is no tail fact: without
+    # its words it proves nothing, so it is read only from the row read by address.
+    ended = {"v": 1, "occurred_at": "2026-09-05T10:00:00+00:00", "source": "executor_terminal",
+             "attempt": {"task_attempt": 0, "_attempt": None, "started_at": "2026-09-05T09:00:00+00:00",
+                         "metadata_attempt": None, "metadata_task_attempt": None}}
+    gist = ROW_META({**finish, "terminal_time": ended, "wake_summary_own": True})
+    assert (gist["finish_attempt"], gist["wake_summary_own"]) == (0, True) and "terminal_time" not in gist
+    assert "finish_attempt" not in meta and "wake_summary_own" not in meta  # no witness, no proof: neither is a fact
+    reply = {"ts": "2026-09-05T09:30:00+00:00", "direction": "out", "task_id": "r1", "text": "said", "reply_attempt": 0}
+    bare = ROW_META({**reply, "terminal_time": ended})
+    assert not {"reply_attempt", "finish_attempt", "terminal_time"} & set(bare)  # no gist: no finish to name either

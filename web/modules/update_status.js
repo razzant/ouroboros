@@ -184,34 +184,37 @@ const plural = (count, word) => `${count} ${word}${count === 1 ? '' : 's'}`;
 const NOT_READ = 'Not read for this range: whether its commits landed over a review FAIL or no verdict is unknown.';
 
 /**
- * What a range brings over a review FAIL or no verdict, from its qualification: this install's own commits it
- * recorded so (`landed_over_review`, written when the check collected the range) and the first-parent merges whose
- * receipt observed it; a commit that is both counts once, as a commit. `line` is the one host sentence above the
- * description and `detail` the same with its items named, for Details; both say how many receipts were not read
- * (a range checked before every first-parent receipt was read) and are '' when the facts name nothing: absent is
- * unknown, never "clean".
- * @returns {{line: string, detail: string, names: string[], landed: object[]}}
+ * A range's review history, from its qualification, said once. `line` counts what it brings over a review FAIL or no
+ * verdict: this install's own commits recorded so (`landed_over_review`, written when the check collected the range)
+ * and the first-parent merges whose receipt observed it; a commit that is both counts once, as a commit. `made` and
+ * `merges` name those items, one Details row each; `notes` say what was not read (older receipts behind the body bound;
+ * this install's own rows, for a range checked before they were collected). Both surfaces keep it in Details only, the
+ * description first (DESIGN "What's new"). All empty when nothing is named or unread: absent is unknown, never "clean".
+ * @returns {{line: string, made: Array<{label: string, value: string}>, merges: Array<{label: string, value: string}>, notes: string[]}}
  */
 export function updateOverReview(facts) {
     const listed = Array.isArray(facts?.commits) ? facts.commits : [];
     const landed = Array.isArray(facts?.landed_over_review) ? facts.landed_over_review.filter((row) => row?.sha) : [];
     const own = new Set(landed.map((row) => row.sha));
-    const merges = listed.filter((commit) => !own.has(commit.sha) && OVER_REVIEW.has(commit.receipt?.review?.observed));
+    const merged = listed.filter((commit) => !own.has(commit.sha) && OVER_REVIEW.has(commit.receipt?.review?.observed));
     const unread = listed.filter((commit) => !commit.receipt && commit.body_read === false).length;
-    const parts = [...(merges.length ? [plural(merges.length, 'merge')] : []),
+    const parts = [...(merged.length ? [plural(merged.length, 'merge')] : []),
         ...(landed.length ? [`${plural(landed.length, 'commit')} Ouroboros made on this computer`] : [])];
-    const names = [...landed.map((row) => `${String(row.sha).slice(0, 8)} (made on this computer; ${row.outcome})`),
-        ...merges.map((commit) => `${String(commit.sha).slice(0, 8)} (merge; ${
-            commit.receipt.review.observed === 'FAIL' ? 'review FAIL' : 'no review verdict recorded'})`)];
-    const said = (items) => [items.length ? `Went in over a review FAIL or no verdict: ${items.join(', ')}.` : '',
-        unread ? `The review receipts of ${plural(unread, 'older commit')} were not read.` : ''].filter(Boolean);
-    const blind = facts && !Array.isArray(facts.landed_over_review) ? [`Made on this computer: ${NOT_READ}`] : [];
-    return { line: said(parts).join(' '), detail: [...said(names), ...blind].join(' '), names, landed };
+    // The short SHA names the row; the subject leads its value.
+    const item = (row, what) => ({ label: String(row.sha).slice(0, 8), value: `${row.subject ? `${row.subject}\n` : ''}${what}` });
+    return {
+        line: parts.length ? `Went in over a review FAIL or no verdict: ${parts.join(', ')}.` : '',
+        made: landed.map((row) => item(row, `Ouroboros made it on this computer; ${row.outcome}${/[.!?]"?$/.test(row.outcome) ? '' : '.'}`)),
+        merges: merged.map((commit) => item(commit, commit.receipt.review.observed === 'FAIL'
+            ? 'Merged over a review FAIL.' : 'Merged with no review verdict recorded.')),
+        notes: [unread ? `The review receipts of ${plural(unread, 'older commit')} were not read.` : '',
+            facts && !Array.isArray(facts.landed_over_review) ? `Made on this computer: ${NOT_READ}` : ''].filter(Boolean),
+    };
 }
 
 /**
- * The exact range's evidence as the confirmation's detail rows: this install's own commits recorded over a review
- * outcome (or that they were not read), every first-parent commit's receipt
+ * The exact range's evidence as the confirmation's detail rows: its review history counted once (updateOverReview),
+ * this install's own commits recorded over a review outcome (or that they were not read), every first-parent commit's receipt
  * (declarations stay labelled as such; each observed verdict keeps its own record state and request-time
  * relation), the post-merge read and each observed run. Missing, unread and non-green stay distinct;
  * nothing here becomes a verdict.
@@ -225,8 +228,10 @@ export function preflightEvidenceRows(preflight) {
     if (!facts || facts.base_sha !== plan.base_sha || facts.target_sha !== plan.target_sha) {
         return [range, { label: 'Checks', value: 'Qualification for this range is unknown.' }];
     }
-    const rows = [range, ...updateOverReview(facts).landed.map((row) => ({ label: String(row.sha).slice(0, 8),
-        value: `${row.subject ? `${row.subject}\n` : ''}Ouroboros made it on this computer; ${row.outcome}${/[.!?]"?$/.test(row.outcome) ? '' : '.'}` }))];
+    // The range's review history once: its count, then this install's own commits by name; each counted merge is named
+    // by its own receipt row below, and the rows for its commits and for this install's say what was not read.
+    const history = updateOverReview(facts);
+    const rows = [range, ...(history.line ? [{ label: 'Review history', value: history.line }] : []), ...history.made];
     if (!Array.isArray(facts.landed_over_review)) {
         rows.push({ label: 'Made on this computer', value: NOT_READ });
     }

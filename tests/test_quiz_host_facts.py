@@ -202,6 +202,8 @@ def test_the_supervisor_event_handler_forwards_host_facts_to_send_quiz(tmp_path)
     evt = {"type": "send_quiz", "chat_id": 1, "quiz_id": "q-5", "question": "Q?", "options": _OPTIONS,
            "assumption": "a", "task_id": "t-5", "host_facts": "Asked by task t-5, origin unknown."}
     _handle_send_quiz(evt, ctx)
-    _handle_send_quiz({**evt, "quiz_id": "q-6", "host_facts": ""}, ctx)
+    _handle_send_quiz({**evt, "quiz_id": "q-6", "host_facts": "", "task_attempt": 0}, ctx)
     assert sent[0][1]["host_facts"] == "Asked by task t-5, origin unknown."
     assert sent[1][1]["host_facts"] == ""
+    # A question is asked again by later attempts (a rejoin, a retry): its row names no author, whatever its frame carries.
+    assert not any("reply_attempt" in kwargs for _args, kwargs in sent)

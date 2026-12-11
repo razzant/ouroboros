@@ -695,19 +695,19 @@ def _send_user_message(ctx: ToolContext, text: str, reason: str = "", destinatio
             ), meta={"reason_code": "RELAY_RETURN_UNRESOLVED"}))
         reply_meta = {"reply_to": resolved, "reply_to_relay": relay["relay_id"]}
     from ouroboros.mermaid_repair import authoring_step, delivered_text, unshown
-    text = text if relay else delivered_text(ctx, text, field="message", step=authoring_step(ctx, emission=True))
-    from ouroboros.tools.owner_delivery import deliver_owner_event, publish_delivery_receipt, stamp_lineage
+    from ouroboros.tools.owner_delivery import deliver_owner_event, own_words, publish_delivery_receipt, stamp_lineage
     from ouroboros.utils import append_jsonl
     event = stamp_lineage(ctx, {
         "type": "send_message",
         "chat_id": chat_id,
-        "text": text,
+        "text": text if relay else delivered_text(ctx, text, field="message", step=authoring_step(ctx, emission=True)),
         "format": "markdown",
         "is_progress": False,
         "system_type": system_type,
         "progress_meta": reply_meta,
         "ts": utc_now_iso(),
-    })  # the producer before the debt and the dispatch: a replayed answer is the same work's
+    }, said=None if relay else own_words(ctx, "send_user_message", "text", text))  # the producer, before the debt
+    text = event["text"]  # and the dispatch; the call's own words shown unchanged name their author, a relay's none
     if relay:
         # A relay's answer is owed before the queue sees it (the terminal outbox, as Presence Main contact is):
         # a send that fails after enqueue is retried under this id, and the open return retires only once owed.
@@ -1580,7 +1580,8 @@ def _stage_checked_completion(ctx: ToolContext, checked: dict, *, source: str, r
     import copy
     import json
 
-    staged = {**checked, "source": source, "reply_later": reply_later,
+    staged = {**checked, "source": source, "reply_later": reply_later,  # _staged_by: the attempt that wrote its words
+              **({"_staged_by": by} if type(by := getattr(ctx, "authoring_attempt", None)) is int else {}),
               "observation": copy.deepcopy(getattr(ctx, "_completion_observation", {}))}
     previous = getattr(ctx, "_completion_request", None)
     if previous is not None and previous.get("observation") == staged["observation"] and previous != staged:
