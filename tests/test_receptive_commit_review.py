@@ -113,7 +113,7 @@ def author(tmp_path, monkeypatch):
     (repo / "VERSION").write_text("1.0.0\n", encoding="utf-8")
     _git(repo, "add", "change.py", "VERSION")
     _git(repo, "commit", "-m", "base")
-    (repo / "change.py").write_bytes(b"value = 2\n")  # the executable-entry handback checks this exact blob ID
+    (repo / "change.py").write_text("value = 2\n", encoding="utf-8")
     write_task_result(data, TASK, "running", chat_id=7)
     ctx = ToolContext(repo_dir=repo, drive_root=data, task_id=TASK, emit_progress_fn=lambda *a, **k: None)
     ctx.task_attempt, ctx.current_task_type, ctx._loop_mailbox_seen_ids = 1, "task", set()
@@ -576,6 +576,7 @@ def test_a_restarted_worker_returns_a_left_flagged_wave_s_staging_once(author, m
     a = author
     (a.repo / "notes.md").write_text("new doc\n", encoding="utf-8")
     _git(a.repo, "add", "--", "notes.md")
+    (a.repo / "change.py").write_bytes(b"value = 2\n")  # pin the executable entry's blob ID across platforms
     _git(a.repo, "add", "--chmod=+x", "--", "change.py")  # the hand-staged executable ``value = 2``
     (a.repo / "change.py").write_text("value = 3\n", encoding="utf-8")
     hand = _git(a.repo, "ls-files", "-s")
