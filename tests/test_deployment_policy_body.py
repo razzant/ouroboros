@@ -673,7 +673,7 @@ def test_settings_and_the_wizard_offer_only_what_the_policy_allows(tmp_path, mon
     else:
         monkeypatch.delenv(deployment_policy.POLICY_ENV, raising=False)
     deployment_policy.reset_for_tests()
-    monkeypatch.setattr("supervisor.git_ops.compute_managed_update_status", lambda fetch: {"managed": False})
+    monkeypatch.setattr("supervisor.git_ops.compute_managed_update_status", lambda fetch, **_: {"managed": False})
     monkeypatch.setattr("supervisor.update_merge.active_update_tx", lambda: None)
     try:
         bootstrap = build_setup_bootstrap({}, "web")

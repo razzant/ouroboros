@@ -950,6 +950,15 @@ export const apiClient = {
      */
     updateDescribeLatest: () => jsonPost('/api/update/description', { mode: 'latest' }, { requireBody: true })
         .then(body => descriptionReply(body, true)),
+    /**
+     * Describe this update: the offer the page shows, by its four fields, with no fetch (works offline). Answers
+     * as Check and describe does; 409 `offer_changed` once that offer is no longer the last check's.
+     * @returns {Promise<Omit<Object, 'update'> & {update: Object|null}>} — Python contract: `ouroboros/gateway/update_contracts.py::UpdateDescriptionLatestResponse`.
+     */
+    updateDescribeOffer: (key = {}) => jsonPost('/api/update/description', {
+        mode: 'offer', ...Object.fromEntries(['base_sha', 'target_sha', 'update_channel', 'target_ref']
+            .map(name => [name, String(key[name] || '')])),
+    }, { requireBody: true }).then(body => descriptionReply(body, true)),
     /** @returns {Promise<Object>} — Python contract: `ouroboros/gateway/update_contracts.py::UpdateApplySuccessResponse`. */
     updateApply: (strategy, plan = {}, { confirmRecovery = false } = {}) => jsonPost('/api/update/apply', {
         strategy,

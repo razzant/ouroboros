@@ -935,18 +935,19 @@ class CheckoutPreparationUnconfirmed(StagedDiffUnavailable):
 
 def _registration(root: str, checkout: pathlib.Path) -> str:
     """How Git in ``root`` lists ``checkout`` now (with its lock reason); ``unknown`` when the list is unreadable."""
-    rc, out, err = _git_bytes(root, ["worktree", "list", "--porcelain", "-z"])
-    if rc != 0:
-        return f"unknown (worktree list failed: {err or 'no detail'})"
-    target, found = os.path.realpath(checkout), None
-    for field in out.split(b"\0"):
-        if field.startswith(b"worktree "):
-            found = os.path.realpath(field[len(b"worktree "):].decode("utf-8", "surrogateescape")) == target
-        elif found and field.split(b" ", 1)[0] == b"locked":
-            return f"registered, locked ({field[len(b'locked '):].decode('utf-8', 'replace') or 'no reason'})"
-        elif found and not field:
-            return "registered"
-    return "registered" if found else "not listed"
+    from ouroboros.worktree_removal import listed_worktree
+
+    detail = ""
+
+    def git(args, _timeout):
+        nonlocal detail
+        rc, out, detail = _git_bytes(root, args)
+        return rc, os.fsdecode(out), detail
+
+    state, _path, lock = listed_worktree(pathlib.Path(root), checkout, git=git)
+    if state == "unknown":
+        return f"unknown (worktree list failed: {detail or 'no detail'})"
+    return f"registered, locked ({lock or 'no reason'})" if state == "registered" and lock != "" else state
 
 
 def _left_facts(root: str, checkout: pathlib.Path) -> str:
@@ -965,6 +966,9 @@ def _left_facts(root: str, checkout: pathlib.Path) -> str:
                  "writer ended" if _preparation_left(checkout.parent) else
                  "with no .git the retirement pass deletes only the folder, after the task ended and is not live; a "
                  "registration Git still lists stays")
+    elif _materialization_left(checkout.parent):
+        later = ("the retirement pass keeps it while its checkout.json records file materialization whose end no wave "
+                 "confirmed, whatever Git lists now")
     elif registration.startswith("registered, locked"):
         later = ("the retirement pass never releases a lock: after the task ended and is not live it asks Git, which "
                  "refuses while the lock is there, so it stays until its holder unlocks it")
@@ -1037,6 +1041,25 @@ def _preparation_left(checkout_root: pathlib.Path) -> str:
     if marker.get("preparing"):
         return (f"its checkout.json records a preparation begun at {marker.get('created_at') or 'an unrecorded time'} "
                 "whose end no wave confirmed")
+    return ""
+
+
+def _materialization_left(checkout_root: pathlib.Path) -> str:
+    """Why the checkout's file-writing phase (``worktree add`` and, split from it, ``reset``) has no confirmed end,
+    else ``""``. Unlike ``preparing``, this clears once those writers returned: a later interrupted ``apply`` leaves
+    ``preparing`` but no ``materializing``, so retirement may still end the copy through Git once its task is over."""
+    import json
+
+    try:
+        marker = json.loads((checkout_root / CHECKOUT_MARKER).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return ""
+    except (OSError, ValueError):
+        return "its checkout.json is unreadable"
+    if not isinstance(marker, dict):
+        return "its checkout.json is unreadable"
+    if marker.get("materializing"):
+        return "its checkout.json records file materialization whose end no wave confirmed"
     return ""
 
 
@@ -1180,6 +1203,7 @@ def _materialize_checkout(root: str, checkout_root: pathlib.Path, checkout: path
                           frozen: FrozenSubject, *, task_id: str = "") -> None:
     """Make the frozen subject's checkout at its path; the shared body of ``isolated_checkout`` and a restore, whose
     docstring says what each refusal leaves."""
+    from ouroboros import work_domain
     from ouroboros.utils import atomic_write_json, utc_now_iso
 
     def refused(reason: str, *, made: bool = True) -> StagedDiffUnavailable:
@@ -1215,6 +1239,8 @@ def _materialize_checkout(root: str, checkout_root: pathlib.Path, checkout: path
             raise CheckoutPreparationUnconfirmed(  # a Git child may still write there
                 f"{failure}: {exc!r}; its end is not confirmed, so it is " + _left_facts(root, checkout)) from exc
         if ended.returncode != 0:
+            with contextlib.suppress(OSError):  # its writer returned: a refused removal must not keep ``materializing``
+                atomic_write_json(checkout_root / CHECKOUT_MARKER, {**marker, "preparing": True})
             raise refused(f"{failure}: " + ((ended.stderr or b"").decode("utf-8", "replace").strip() or "no detail"))
         return ended.stdout or b""
 
@@ -1232,11 +1258,23 @@ def _materialize_checkout(root: str, checkout_root: pathlib.Path, checkout: path
     marker = {"task_id": str(task_id or ""), "created_at": utc_now_iso(), "schema_version": 1}
     try:  # first, so a crash below leaves the owner and the unfinished preparation a later wave and retirement read
         checkout_root.mkdir(parents=True, exist_ok=True)
-        atomic_write_json(checkout_root / CHECKOUT_MARKER, {**marker, "preparing": True})
+        atomic_write_json(checkout_root / CHECKOUT_MARKER, {**marker, "preparing": True, "materializing": True})
     except OSError as exc:
         raise refused(f"isolated checkout could not be created: checkout.json not written ({exc!r})", made=False) from exc
-    step("isolated checkout could not be created",
-         lambda: _git_run(root, ["worktree", "add", "--detach", str(checkout), frozen.parent_sha]), first=True)
+    # Git locks a new worktree ``initializing`` while ``add`` runs and a killed add leaves that lock for good (#5070):
+    # register without files, then write them unlocked. Across work domains one add still does both, so the
+    # repository's filters never run on the other side.
+    split = work_domain.is_work(root) == work_domain.is_work(checkout)
+    step("isolated checkout could not be created", lambda: _git_run(
+        root, ["worktree", "add", "--detach", *(["--no-checkout"] if split else []), str(checkout), frozen.parent_sha]),
+        first=True)
+    if split:
+        step("isolated checkout files could not be written",
+             lambda: _git_run(checkout, ["reset", "--hard", "--quiet", "--no-recurse-submodules"]))
+    try:  # the file-writing writers returned; a later apply may still leave ``preparing`` without ``materializing``
+        atomic_write_json(checkout_root / CHECKOUT_MARKER, {**marker, "preparing": True})
+    except OSError as exc:
+        raise refused(f"isolated checkout could not record materialization end ({exc!r})") from exc
     if frozen.patch.strip():
         # Capture and apply stay byte-paired (bytes in, bytes out): a text
         # round trip could normalize line endings the patch describes.

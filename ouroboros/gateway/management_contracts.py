@@ -1270,7 +1270,7 @@ class UpdateStatusResponse(TypedDict, total=False):
     running_sha: Required[str]
     current_version: str
     latest_version: str
-    official_tags: List[Dict[str, Any]]  # check only: {tag, sha, source}
+    official_tags: List[Dict[str, Any]]  # observed on a successful check: {tag, sha, source}; absent if unread
     update_tx: Required[UpdateTransactionState]
     update_progress: Required[UpdateProgress]
     letter: Optional[UpdateLetter]
