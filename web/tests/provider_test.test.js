@@ -89,7 +89,7 @@ test('the built-in compatible row keeps its facts only while its draft reaches t
 test('every provider test button warns that a short, bounded and charged test runs', () => {
     const html = renderSettingsPage();
     const buttons = [...html.matchAll(/data-provider-test="[^"]+"[^>]*>/g)];
-    assert.equal(buttons.length, 9);
+    assert.equal(buttons.length, 10);
     for (const [button] of buttons) {
         assert.match(
             button,
@@ -102,7 +102,7 @@ test('each key row docks Test beside its other actions and reports in its own li
     const html = renderSettingsPage();
     const rows = [...html.matchAll(/<div class="harness-account-row connection-row"[\s\S]*?data-connection-cache hidden><\/div>/g)]
         .map(([row]) => row);
-    assert.equal(rows.length, 9, 'one built-in key row per provider card');
+    assert.equal(rows.length, 10, 'one built-in key row per provider card');
     for (const row of rows) {
         const actions = row.slice(row.indexOf('harness-account-actions'), row.indexOf('connection-fields'));
         for (const action of ['data-connection-test', 'data-connection-toggle', 'data-connection-remove']) {

@@ -36,7 +36,11 @@ if __package__ in {None, ""}:
     sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[3]))
 
 from devtools.benchmarks.common.manifests import ACTIVE_MODEL_SLOT_KEYS, MODEL_SLOT_KEYS, runtime_attestation
-from devtools.benchmarks.common.secrets import isolated_credential_grants  # noqa: F401 (re-export)
+from devtools.benchmarks.common.secrets import (
+    STRIP_ONLY_PROVIDER_KEYS,
+    isolated_credential_grants,  # noqa: F401 (re-export)
+    omit_strip_only_credentials,
+)
 from ouroboros.context_mode_compat import normalize_context_mode_compat
 from ouroboros.platform_layer import (
     kill_pid_tree,
@@ -155,6 +159,7 @@ _AUTHORITATIVE_ENV_PREFIXES = (
     "MINIMAX_",
     "DEEPSEEK_",
     "ZAI_",
+    "AIMLAPI_",
     "CLOUDRU_",
     "GIGACHAT_",
     "CLAUDE_",
@@ -218,8 +223,8 @@ def build_isolated_settings(
     Credentials travel in whole GROUPS (``PROVIDER_CREDENTIAL_GROUPS``), so a key never
     arrives without the endpoint/auth fields it is useless without (GigaChat
     CREDENTIALS+PASSWORD+endpoint+scope, Cloud.ru key+base_url). An explicit override always
-    wins over the derived grant. Use ``isolated_credential_grants`` on the RESULT to record
-    what was granted."""
+    wins over the derived grant for supported providers; strip-only kinds have no grant.
+    Use ``isolated_credential_grants`` on the RESULT to record what was granted."""
     out: dict = {}
     for key, value in (live_cfg or {}).items():
         ks = str(key)
@@ -241,11 +246,12 @@ def build_isolated_settings(
         out,
         include_claude_sdk_defaults=include_claude_sdk_defaults,
     )["planned_keys"]:
-        if key in (overrides or {}):
+        if key in overrides or key in STRIP_ONLY_PROVIDER_KEYS:
             continue
         value = (live_cfg or {}).get(key)
         if value not in (None, ""):
             out[key] = value
+    omit_strip_only_credentials(out)
     return out
 
 

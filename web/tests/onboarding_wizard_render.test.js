@@ -604,7 +604,7 @@ test('the API section is badged by what is entered: a key or a local model reads
         let html = '';
         await withWizard({ ...BOOTSTRAP, initialState: { ...BOOTSTRAP.initialState, ...initialState } }, query,
             ({ doc }) => { html = doc.getElementById('root').innerHTML; });
-        return html.match(/<span class="selection-badge">([^<]*)<\/span>/)?.[1];
+        return html.match(/<span[^>]*class="selection-badge"[^>]*>([^<]*)<\/span>/)?.[1];
     };
     assert.equal(await badge('badge=nothing', {}), 'Optional');
     assert.equal(await badge('badge=key', { openrouterKey: 'sk-or-v1-abcdefghijklmnop' }), 'Configured');
@@ -614,6 +614,22 @@ test('the API section is badged by what is entered: a key or a local model reads
     await withWizard({ ...BOOTSTRAP, initialState: { ...BOOTSTRAP.initialState, localSource: '/models/local-test.gguf' } },
         'badge=local-open', ({ doc }) => { html = doc.getElementById('root').innerHTML; });
     assert.match(html, /data-collapse="api-access"\s+open>/);
+});
+
+test('typing a key or a local source updates the inner disclosure badges live; clearing it reverts the badge', async () => {
+    await withWizard(BOOTSTRAP, 'badge=live-typing', async ({ doc }) => {
+        const badgeText = (id) => doc.getElementById(id).textContent;
+        const type = (id, value) => { const input = doc.getElementById(id); input.value = value; input.fire('input'); };
+        // The outer Accounts badge is drawn by accessRowState (its own test); here the two inner ones, which
+        // used to stay as rendered until the next full render.
+        type('zai-key', 'zai-test-key-not-real');
+        assert.equal(badgeText('wizard-more-providers-badge'), 'Configured', 'typing a "more options" key live-badges that disclosure');
+        assert.equal(badgeText('wizard-local-model-badge'), 'Optional', 'unrelated to the local model disclosure');
+        type('zai-key', '');
+        assert.equal(badgeText('wizard-more-providers-badge'), 'Optional', 'clearing it by typing reverts the badge the same way');
+        type('local-source', '/models/local-test.gguf');
+        assert.equal(badgeText('wizard-local-model-badge'), 'Configured', 'typing a local source live-badges that disclosure');
+    });
 });
 
 test('setup says why the built-in model runs on the processor, offers Stop while it loads, and takes an 80,000 window', async () => {
@@ -1500,6 +1516,14 @@ test('Summary says what an exhausted subscription quota does, with and without a
     partly = [{ name: 'all model roles', condition: 'off_peak_usd' }, { name: 'Web search', condition: 'usd' }];
     const partial = await summary('limits-partly-counted', '', 'google/gemini-3.8-flash', 'sk-or-v1-test-not-a-secret');
     assert.match(partial.budget, /id="budget-gaps"[^>]*>Partly counted: all model roles \(text only, off-peak, USD only\); Web search \(USD only\)\.<\/div>/);
+    // AI/ML API: counted only when its reply states a price, so the line says so (and never "Not counted").
+    partly = [{ name: 'Main', condition: 'reported' }];
+    const reported = await summary('limits-aimlapi-reported', '', 'google/gemini-3.8-flash', 'sk-or-v1-test-not-a-secret');
+    assert.match(reported.budget, /id="budget-gaps"[^>]*>Partly counted: Main \(when AI\/ML API reports a price\)\.<\/div>/);
+    assert.doesNotMatch(reported.budget, /Not counted/);
+    partly = [{ name: 'Fallback', condition: 'off_peak_usd' }, { name: 'Fallback', condition: 'reported' }];
+    const mixed = await summary('limits-mixed-conditions', '', 'google/gemini-3.8-flash', 'sk-or-v1-test-not-a-secret');
+    assert.match(mixed.budget, /id="budget-gaps"[^>]*>Partly counted: Fallback \(text only, off-peak, USD only · when AI\/ML API reports a price\)\.<\/div>/);
 });
 
 // Review r1 (Astra M1): pressing Update on Accounts can bring a catalog row the first preview did not have (Luna). A

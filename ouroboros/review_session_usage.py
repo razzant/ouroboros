@@ -6,7 +6,6 @@ import copy
 from typing import Any, Dict, Tuple
 
 from ouroboros._usage_rows import REVIEW_ATTRIBUTION_KEYS
-from ouroboros._usage_response import _normalized_input_token_usage
 from ouroboros.event_usage import event_token_counts
 
 
@@ -22,7 +21,7 @@ def session_usage_facts(run_id: str, *, requested_route: str = "",
     sources), null when the harness disclosed none; the light verdict-extraction
     call reports its own usage, never these.
     """
-    from ouroboros.delegate_custody_usage import disclosed_cost
+    from ouroboros.delegate_custody_usage import disclosed_cost, disclosed_input_split
 
     observed = copy.deepcopy(observed_attempt) if isinstance(observed_attempt, dict) else {}
     summary = summary if isinstance(summary, dict) else {}
@@ -31,7 +30,7 @@ def session_usage_facts(run_id: str, *, requested_route: str = "",
     delegated_route = str(observed.get("harness_id") or "")
     receipt = {"run_id": str(run_id or ""), "requested_route": str(requested_route or ""),
                "delegated_route": delegated_route, "observed_attempt": copy.deepcopy(observed)}
-    split = _normalized_input_token_usage(summary.get("inputTokenUsage"))
+    split = disclosed_input_split(summary.get("inputTokenUsage"))
     if split is not None:
         receipt["usage_scope"] = "run"  # totals span attempts, not just observed_attempt
     return {

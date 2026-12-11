@@ -374,6 +374,9 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
         if (retry) Object.assign(retry, { hidden: access.retryHidden, disabled: false });
         const optional = root.querySelector('[data-collapse="api-access"] > summary .selection-badge');
         if (optional) Object.assign(optional, { textContent: access.badge, hidden: !access.badge });
+        for (const [id, set] of [['wizard-more-providers-badge', hasMoreProviderValue()], ['wizard-local-model-badge', hasLocalModel()]]) {
+            Object.assign(document.getElementById(id) || {}, { textContent: set ? 'Configured' : 'Optional' });
+        }
         const accessRow = document.getElementById('onboarding-access-row');
         if (accessRow) accessRow.hidden = Boolean(note?.hidden && retry?.hidden);
         const recover = document.getElementById('skip-presets-btn');
@@ -756,7 +759,7 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
             <details class="wizard-collapse" data-collapse="more-providers" ${moreProvidersOpen ? 'open' : ''}>
                 <summary>
                     <span>More options</span>
-                    <span class="selection-badge">${hasMoreProviderValue() ? 'Configured' : 'Optional'}</span>
+                    <span id="wizard-more-providers-badge" class="selection-badge">${hasMoreProviderValue() ? 'Configured' : 'Optional'}</span>
                 </summary>
                 <div class="wizard-collapse-body">
                     <div class="field-grid">
@@ -767,7 +770,7 @@ import { CONFIRMATION_FIELD, withRecipients } from './recipient_disclosure.js';
             <details class="wizard-collapse" data-collapse="local-model" ${localSourceOpen ? 'open' : ''}>
                 <summary>
                     <span>Local model settings</span>
-                    <span class="selection-badge">${hasLocalModel() ? 'Configured' : 'Optional'}</span>
+                    <span id="wizard-local-model-badge" class="selection-badge">${hasLocalModel() ? 'Configured' : 'Optional'}</span>
                 </summary>
                 <div class="wizard-collapse-body">
                     <div class="field-grid">

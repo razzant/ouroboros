@@ -771,7 +771,7 @@ def infer_api_key_type(model: str, provider: Optional[str] = None) -> str:
     model text never relabels it as an OpenRouter or Anthropic key, empty model included."""
     provider_name = str(provider or "").strip().lower()
     if provider_name in {"local", "openrouter", "openai", "anthropic", "openai-compatible", "cloudru", "gigachat",
-                         "minimax", "deepseek", "zai", "claudexor"}:
+                         "minimax", "deepseek", "zai", "aimlapi", "claudexor"}:
         return provider_name
     raw_model = str(model or "").strip()
     route = parse_model_route(raw_model)
@@ -976,13 +976,16 @@ def emit_llm_usage_event(
 def price_source(provider: Any, settings: Optional[Mapping[str, Any]] = None, model: str = "", *,
                  search: bool = False) -> str:
     """How a route's price is known: ``local`` (no charge), ``subscription`` (the plan's time, not money),
-    ``catalog`` (its provider's live catalog, ``get_pricing``), ``unknown`` (a call adds nothing to known spend), or
-    only under a condition its published entry for ``model`` (or its ``search``) sets (DeepSeek,
-    ``pricing_catalog.price_condition``): ``off_peak_usd`` (a call wholly off-peak, on a key billed in USD) or
-    ``usd`` (a search on a key billed in USD)."""
+    ``catalog`` (its provider's live catalog, ``get_pricing``), ``reported`` (AI/ML API: no table prices it; a call counts only when its reply states
+    its own price, ``_usage_response.response_reported_price``, and adds nothing to known spend when the reply carries no sum), ``unknown`` (a call
+    adds nothing to known spend), or only under a condition its published entry for ``model`` (or its ``search``)
+    sets (DeepSeek, ``pricing_catalog.price_condition``): ``off_peak_usd`` (a call wholly off-peak, on a key billed
+    in USD) or ``usd`` (a search on a key billed in USD)."""
     kind = str(provider or "").strip().lower()
     if kind in ("local", "claudexor"):
         return "local" if kind == "local" else "subscription"
+    if kind == "aimlapi":
+        return "reported"
     if kind == "deepseek":
         from ouroboros.pricing_catalog import price_condition
 
@@ -1039,8 +1042,10 @@ def spend_coverage(settings: Mapping[str, Any], subagents: Any = None) -> Tuple[
     configured ones has; the Safety Supervisor only while a Safety mode asks it), a leg of built-in web search (a
     later one runs when the earlier fails, as a fallback model does), enabled API helpers (``Agents``;
     ``subagents`` is the resolved list, else the document's). Partly counted, ``{name, condition}``: a group whose
-    every route is priced, some only under a ``price_source`` condition (``off_peak_usd`` outranks ``usd``).
-    ``off_peak_usd`` prices text input alone, so Vision, whose every call carries an image, is not counted there."""
+    every route is priced, some only under a ``price_source`` condition (``off_peak_usd`` outranks ``usd``;
+    ``reported``, a call whose reply states its price, stands beside either): a group under two conditions is named
+    once for each. ``off_peak_usd`` prices text input alone, so Vision, whose every call carries an image, is not
+    counted there."""
     from ouroboros.settings_scales import normalize_safety_mode
 
     def private_base(model: str) -> bool:
@@ -1064,19 +1069,20 @@ def spend_coverage(settings: Mapping[str, Any], subagents: Any = None) -> Tuple[
             return "unknown"
         return said
 
-    def condition(sources: List[str]) -> str:
-        return ("unknown" if "unknown" in sources else "off_peak_usd" if "off_peak_usd" in sources
-                else "usd" if "usd" in sources else "")
+    def conditions(sources: List[str]) -> List[str]:
+        if "unknown" in sources:
+            return ["unknown"]
+        return ([c for c in ("off_peak_usd", "usd") if c in sources][:1]) + (["reported"] if "reported" in sources else [])
 
     checks = any(normalize_safety_mode(settings.get(key)) != "off"
                  for key in ("OUROBOROS_SAFETY_MODE", "OUROBOROS_CONSCIOUSNESS_SAFETY_MODE"))
     routed = [(role, label, _role_routes(settings, role)) for role, label in _SPEND_ROLES if role != "safety" or checks]
-    routed = [(label, condition([("unknown" if said == "off_peak_usd" and role == "vision" else said)
-                                 for said in (source(model, local, role=role) for model, local in routes)]))
+    routed = [(label, conditions([("unknown" if said == "off_peak_usd" and role == "vision" else said)
+                                  for said in (source(model, local, role=role) for model, local in routes)]))
               for role, label, routes in routed if any(model for model, _ in routes)]
     groups: List[Tuple[str, str]] = []
-    for kind in ("unknown", "off_peak_usd"):
-        roles = [label for label, said in routed if said == kind]
+    for kind in ("unknown", "off_peak_usd", "reported"):
+        roles = [label for label, said in routed if kind in said]
         groups += [("all model roles", kind)] if len(roles) > 1 and len(roles) == len(routed) else [
             (label, kind) for label in roles]
     try:
@@ -1091,15 +1097,11 @@ def spend_coverage(settings: Mapping[str, Any], subagents: Any = None) -> Tuple[
             price = price_source(name, settings, search=True)
             route = connection_id(name, leg.get("connection", "")) + "::" + (leg.get("model") or "search")
             search_prices.append("unknown" if price == "catalog" and private_base(route) else price)
-    said = condition(search_prices)
-    if said:
-        groups.append(("Web search", said))
+    groups += [("Web search", said) for said in conditions(search_prices)]
     routes = [row.get("route") for row in _subagent_rows(subagents if subagents is not None
                                                         else settings.get("OUROBOROS_SUBAGENTS"))
               if row.get("enabled", True) is not False and isinstance(row.get("route"), Mapping)]
-    said = condition([source(str(route.get("target_id") or ""), None) for route in routes  # a row's label is its lane
-                      if route.get("kind") == "api_model"])
-    if said:
-        groups.append(("Agents", said))
+    groups += [("Agents", said) for said in conditions([source(str(route.get("target_id") or ""), None) for route in routes
+                                                        if route.get("kind") == "api_model"])]  # a row's label is its lane
     return ([name for name, kind in groups if kind == "unknown"],
             [{"name": name, "condition": kind} for name, kind in groups if kind != "unknown"])

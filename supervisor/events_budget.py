@@ -20,7 +20,8 @@ from typing import Any, Callable, Dict, Optional
 from ouroboros._usage_rows import REVIEW_ATTRIBUTION_KEYS
 from ouroboros.contracts.record_contract import RECORD_CONTRACT_VERSION
 from ouroboros.event_usage import event_token_counts
-from ouroboros._usage_response import _normalized_input_token_usage, provider_cost_value
+from ouroboros._usage_response import provider_cost_value
+from ouroboros.delegate_custody_usage import disclosed_input_split
 # Re-export the shared queue/money predicate and the historical hold key.
 from ouroboros.budget_pause import BUDGET_HOLD_KEY, budget_fence_selected  # noqa: F401
 from ouroboros.delegate_recovery import owner_restart_in_progress
@@ -90,7 +91,7 @@ def _handle_llm_usage(evt: Dict[str, Any], ctx: Any) -> None:
     # neither drops the event (dispatch_event would swallow it, losing the round) nor
     # claims the provider measured zero tokens.
     token_counts = event_token_counts(usage, evt)
-    input_split = _normalized_input_token_usage(usage.get("input_token_usage"))
+    input_split = disclosed_input_split(usage.get("input_token_usage"))
     prompt_cache_ttl = str(usage.get("prompt_cache_ttl") or evt.get("prompt_cache_ttl") or "")
     ledger_attempt_ids = [
         str(value)

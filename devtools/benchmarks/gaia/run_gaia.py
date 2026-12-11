@@ -29,7 +29,13 @@ from devtools.benchmarks.common.model_slots import (
     single_model_subagents_setting,
 )
 from devtools.benchmarks.common.run_roots import assert_outside_repo, run_root
+from devtools.benchmarks.common.secrets import (
+    STRIP_ONLY_PROVIDER_KEYS,
+    STRIP_ONLY_PROVIDER_KINDS,
+    omit_strip_only_credentials,
+)
 from ouroboros.config import SETTINGS_DEFAULTS
+from ouroboros.provider_models import CONNECTIONS_KEY
 from ouroboros.utils import truncate_review_artifact
 
 REPO = pathlib.Path(__file__).resolve().parents[3]
@@ -96,6 +102,8 @@ def _credential_keys_for_model(model: str) -> set[str]:
     from ouroboros.provider_models import PROVIDER_CREDENTIAL_GROUPS, parse_model_route
 
     route = parse_model_route(str(model or "").strip())  # tolerate "a, b"-split entries with leading spaces
+    if route.kind in STRIP_ONLY_PROVIDER_KINDS:
+        return set()  # no benchmark grant; do not treat it as an implicit OpenRouter route
     if route.kind == "openai":
         return {"OPENAI_API_KEY", "OPENAI_BASE_URL"}
     return set(PROVIDER_CREDENTIAL_GROUPS.get(route.kind) or ()) or {"OPENROUTER_API_KEY"}
@@ -114,7 +122,7 @@ _WEBSEARCH_BACKEND_KEYS: dict[str, tuple[str, ...]] = {
 
 
 def _sanitized_host_env(*models: str, websearch_backend: str = "") -> dict[str, str]:
-    blocked = set(SETTINGS_DEFAULTS) | _PROVIDER_ENV_KEYS
+    blocked = set(SETTINGS_DEFAULTS) | _PROVIDER_ENV_KEYS | STRIP_ONLY_PROVIDER_KEYS
     blocked.update(key for key in os.environ if key.startswith("USE_LOCAL_") or key.startswith("OUROBOROS_"))
     keep = {key: value for key, value in os.environ.items() if key not in blocked}
     # Preserve credential env for EVERY configured model-bearing knob (solve + vision +
@@ -192,6 +200,7 @@ def _render_run_settings(
     needed |= set(_WEBSEARCH_BACKEND_KEYS.get((websearch_backend or "").strip().lower(), ()))
     for _k, _v in _resolve_provider_keys(needed).items():
         settings[_k] = _v
+    omit_strip_only_credentials(settings)
     if (websearch_backend or "").strip().lower() == "openai":
         settings.pop("OPENAI_BASE_URL", None)  # official OpenAI web_search needs an EMPTY base_url
     # Dedicated Host-Service port: the default 8767 collides with a running desktop app and
@@ -222,7 +231,8 @@ def _settings_env(settings_path: pathlib.Path, solve_model: str, run_dir: pathli
     env = {
         k: str(v)
         for k, v in settings.items()
-        if k not in _PROVIDER_ENV_KEYS and k != "OUROBOROS_SUBAGENTS"
+        if k not in _PROVIDER_ENV_KEYS and k not in STRIP_ONLY_PROVIDER_KEYS
+        and k not in {"OUROBOROS_SUBAGENTS", CONNECTIONS_KEY}
         and v not in (None, "") and not isinstance(v, (list, dict))
     }
     for key in ACTIVE_MODEL_SLOT_KEYS:

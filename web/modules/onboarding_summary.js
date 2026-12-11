@@ -19,7 +19,7 @@ const trim = (value) => String(value || '').trim();
 const rowsHtml = (rows) => rows.map(([label, value]) => `<div class="summary-kv"><strong>${escapeHtml(label)}</strong><span>${escapeHtml(value)}</span></div>`).join('');
 // The keys a draft can hold, in Accounts' words; a value beside the label replaces «configured».
 const KEY_ROWS = [['anthropicKey', 'Anthropic'], ['zaiKey', 'Z.ai (GLM)'], ['deepseekKey', 'DeepSeek'], ['minimaxKey', 'MiniMax'],
-    ['cloudruKey', 'Cloud.ru'], ['openaiKey', 'OpenAI'], ['openrouterKey', 'OpenRouter']];
+    ['aimlapiKey', 'AI/ML API'], ['cloudruKey', 'Cloud.ru'], ['openaiKey', 'OpenAI'], ['openrouterKey', 'OpenRouter']];
 
 function localArtifact(draft) {
     // The direct file wins even if the draft still holds a filename from a Hub repository.

@@ -183,6 +183,10 @@ async def _fetch_openai_compatible_model_catalog(
         model_id = str(item.get("id", "") or "").strip()
         if not model_id:
             continue
+        # AI/ML API lists every surface (chat, Responses, Messages, images, video, speech) in one /models; the
+        # chat lane sends to /chat/completions, so only rows typed for it are choosable.
+        if provider_id == "aimlapi" and item.get("type") != "openai/chat-completions":
+            continue
         models.append(
             _build_model_catalog_entry(
                 provider_id,
@@ -284,7 +288,7 @@ async def _fetch_gigachat_model_catalog(
 
 # The catalog label of each kind's built-in items (OpenRouter items carry their vendor).
 _CATALOG_LABELS = {"openai": "OpenAI", "minimax": "MiniMax", "deepseek": "DeepSeek", "zai": "Z.ai (GLM)",
-                   "openai-compatible": "OpenAI Compatible", "cloudru": "Cloud.ru"}
+                   "aimlapi": "AI/ML API", "openai-compatible": "OpenAI Compatible", "cloudru": "Cloud.ru"}
 
 
 async def _no_listed_models(_client) -> list[dict]:

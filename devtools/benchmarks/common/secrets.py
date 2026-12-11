@@ -8,6 +8,9 @@ import os
 import pathlib
 from typing import Any, Iterable
 
+from ouroboros.provider_connections import connection_rows
+from ouroboros.provider_models import CONNECTIONS_KEY, PROVIDER_CREDENTIAL_GROUPS
+
 
 SECRET_KEYS = (
     "OPENROUTER_API_KEY",
@@ -18,6 +21,23 @@ SECRET_KEYS = (
     "ZAI_API_KEY",
     "GITHUB_TOKEN",
 )
+# These runtime providers have no benchmark credential grant, even on a pinned route.
+STRIP_ONLY_PROVIDER_KINDS = frozenset({"aimlapi"})
+STRIP_ONLY_PROVIDER_KEYS = frozenset(
+    key for kind in STRIP_ONLY_PROVIDER_KINDS for key in PROVIDER_CREDENTIAL_GROUPS[kind]
+)
+
+
+def omit_strip_only_credentials(settings: dict) -> None:
+    """Remove strip-only flat keys and named rows from a fresh benchmark settings projection."""
+    for key in STRIP_ONLY_PROVIDER_KEYS:
+        settings.pop(key, None)
+    if CONNECTIONS_KEY in settings:
+        raw = settings[CONNECTIONS_KEY]
+        rows = connection_rows(raw)
+        kept = [row for row in rows if str(row.get("kind") or "").strip() not in STRIP_ONLY_PROVIDER_KINDS]
+        if len(kept) != len(rows):
+            settings[CONNECTIONS_KEY] = json.dumps(kept, ensure_ascii=False) if isinstance(raw, str) else kept
 
 
 def settings_path(default_home: pathlib.Path | None = None) -> pathlib.Path:

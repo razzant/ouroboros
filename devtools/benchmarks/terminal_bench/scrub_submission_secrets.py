@@ -16,11 +16,12 @@ and swept by VALUE like any other secret.
 
 Two passes:
 1. Structural: every ``settings.json`` under an ``ouroboros-data`` directory
-   gets known secret fields (``common.secrets.SECRET_KEYS`` + extras) blanked.
+   gets known secret fields blanked, including credentials in named connection rows.
 2. Value sweep: every occurrence of every secret VALUE — collected from
-   ``--secrets-from`` sources AND from ``--env-passthrough`` — is replaced with
-   ``<REDACTED:NAME>`` in text files; a secret found inside a non-text file is a
-   hard error. The sweep walks the WHOLE tree, so harbor's written job config is
+   ``--secrets-from``, ``--env-passthrough``, and the same embedded settings fields
+   that are blanked — is replaced with ``<REDACTED:NAME>`` in text files;
+   a secret found inside a non-text file is a hard error. The sweep walks the
+   WHOLE tree, so harbor's written job config is
    covered by construction, with no filename special-case to keep in sync.
 
 "Occurrence" is NOT only the literal one. Harbor persists env values through JSON
@@ -34,10 +35,8 @@ A final independent verify pass re-scans the tree for every needle — literal a
 encoded — and exits non-zero on any hit, so "clean" can never be reported while a
 secret survives in any persisted form. Secret values are never printed.
 
-Fail-closed: an ``--env-passthrough`` value that cannot be swept safely (too
-short, or not credential-shaped, so replacing it could rewrite unrelated text)
-aborts the run BEFORE anything is modified — refusing to produce a submission is
-correct, uploading a maybe-scrubbed tree is not.
+Fail-closed: an unsafe ``--env-passthrough`` value (too short or not credential-shaped)
+or a too-short credential in an embedded settings field being blanked aborts before any write.
 
 Usage:
     python scrub_submission_secrets.py --root <job_dir_copy> \
@@ -52,18 +51,14 @@ import json
 import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+if __package__ in {None, ""}:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
-from common.secrets import SECRET_KEYS  # noqa: E402
+from ouroboros.provider_connections import connection_rows  # noqa: E402
+from ouroboros.provider_models import CONNECTIONS_KEY, PROVIDER_KINDS  # noqa: E402
 
-# Fields blanked in embedded settings.json files, beyond common.secrets.
-EXTRA_SECRET_FIELDS = (
-    "OPENAI_COMPATIBLE_API_KEY",
-    "CLOUDRU_FOUNDATION_MODELS_API_KEY",
-    "MINIMAX_API_KEY",
-    "DEEPSEEK_API_KEY",
-    "ZAI_API_KEY",
-    "GIGACHAT_PASSWORD",
+NON_PROVIDER_SECRET_FIELDS = (
+    "GITHUB_TOKEN",
     "OUROBOROS_NETWORK_PASSWORD",
     "TELEGRAM_BOT_TOKEN",
 )
@@ -164,6 +159,14 @@ def unsweepable_reason(value: str) -> str:
     return ""
 
 
+def _keep_needle(secrets: dict[str, str], label: str, needle: str) -> None:
+    """Keep a distinct value even if the label already names a different needle."""
+    key, suffix = label, 2
+    while secrets.get(key, needle) != needle:
+        key, suffix = f"{label}#{suffix}", suffix + 1
+    secrets[key] = needle
+
+
 def collect_env_passthrough(items: list[str]) -> tuple[dict[str, str], list[str]]:
     """Parse ``NAME=VALUE`` pairs exactly as passed to harbor's ``--ae`` / ``--ve``.
 
@@ -183,13 +186,6 @@ def collect_env_passthrough(items: list[str]) -> tuple[dict[str, str], list[str]
     secrets: dict[str, str] = {}
     refusals: list[str] = []
 
-    def keep(label: str, needle: str) -> None:
-        """Store ``needle`` under ``label``, never overwriting a DIFFERENT value."""
-        key, suffix = label, 2
-        while secrets.get(key, needle) != needle:
-            key, suffix = f"{label}#{suffix}", suffix + 1
-        secrets[key] = needle
-
     for item in items:
         name, sep, value = str(item).partition("=")
         name = name.strip()
@@ -201,11 +197,36 @@ def collect_env_passthrough(items: list[str]) -> tuple[dict[str, str], list[str]
         if reason:
             refusals.append(f"{name}: {reason}")
             continue
-        keep(name, value)
+        _keep_needle(secrets, name, value)
         partial = harbor_redacted_form(value)
         if partial:
-            keep(f"{name}:harbor-partial", partial)
+            _keep_needle(secrets, f"{name}:harbor-partial", partial)
     return secrets, refusals
+
+
+def _settings_secret_locations(settings: dict, rows):
+    """One set of fields for structural blanking and value-based removal."""
+    provider_keys = (flat for spec in PROVIDER_KINDS.values() for _, flat, secret in spec.fields if secret)
+    for key in dict.fromkeys((*provider_keys, *NON_PROVIDER_SECRET_FIELDS)):
+        yield settings, key, key
+    for row in rows:
+        spec = PROVIDER_KINDS.get(str(row.get("kind") or "").strip())
+        for field, flat, secret in spec.fields if spec else ():
+            if secret:
+                yield row, field, f"{CONNECTIONS_KEY}:{flat}"
+
+
+def _collect_settings_needles(settings: dict, secrets: dict[str, str]) -> list[str]:
+    """Collect the values before structural blanking, reporting unsweepable fields by name."""
+    too_short: list[str] = []
+    for owner, field, label in _settings_secret_locations(settings, connection_rows(settings.get(CONNECTIONS_KEY))):
+        value = owner.get(field)
+        if isinstance(value, str) and value:
+            if len(value) < MIN_SECRET_LEN:
+                too_short.append(label)
+            else:
+                _keep_needle(secrets, label, value)
+    return too_short
 
 
 def collect_secrets(sources: list[Path]) -> dict[str, str]:
@@ -214,7 +235,7 @@ def collect_secrets(sources: list[Path]) -> dict[str, str]:
 
     def add(name: str, value: object) -> None:
         if isinstance(value, str) and len(value) >= MIN_SECRET_LEN:
-            secrets[name] = value
+            _keep_needle(secrets, name, value)
 
     for src in sources:
         text = src.read_text(encoding="utf-8", errors="replace")
@@ -227,6 +248,7 @@ def collect_secrets(sources: list[Path]) -> dict[str, str]:
                 upper = key.upper()
                 if any(tag in upper for tag in ("KEY", "TOKEN", "PASSWORD", "SECRET")):
                     add(key, value)
+            _collect_settings_needles(data, secrets)
             continue
         for line in text.splitlines():
             if ":" not in line:
@@ -236,18 +258,29 @@ def collect_secrets(sources: list[Path]) -> dict[str, str]:
     return secrets
 
 
-def _blank_settings_fields(path: Path) -> int:
+def _read_embedded_settings(path: Path) -> dict | None:
     try:
         data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
     except (OSError, ValueError):
-        return 0
-    if not isinstance(data, dict):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _blank_settings_fields(path: Path) -> int:
+    data = _read_embedded_settings(path)
+    if data is None:
         return 0
     blanked = 0
-    for field in (*SECRET_KEYS, *EXTRA_SECRET_FIELDS):
-        if isinstance(data.get(field), str) and data[field]:
-            data[field] = ""
+    rows_changed = False
+    raw = data.get(CONNECTIONS_KEY)
+    rows = connection_rows(raw)
+    for owner, field, _label in _settings_secret_locations(data, rows):
+        if isinstance(owner.get(field), str) and owner[field]:
+            owner[field] = ""
             blanked += 1
+            rows_changed |= owner is not data
+    if rows_changed:
+        data[CONNECTIONS_KEY] = json.dumps(rows, ensure_ascii=False) if isinstance(raw, str) else rows
     if blanked:
         path.write_text(
             json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
@@ -310,16 +343,7 @@ def main() -> int:
               "that occurrence by hand and re-run to verify.)", file=sys.stderr)
         return 2
     for name, value in env_secrets.items():
-        key, suffix = name, 2
-        while key in secrets and secrets[key] != value:
-            key, suffix = f"{name}#{suffix}", suffix + 1
-        secrets[key] = value
-    if not secrets:
-        parser.error("no secret values collected from --secrets-from sources")
-    # Sweep AND verify against every form a JSON writer can have persisted the value in.
-    # Both passes must use the same expanded set: a verify narrower than the sweep would
-    # certify a tree it never fully inspected.
-    needles = expand_encoded_forms(secrets)
+        _keep_needle(secrets, name, value)
 
     # A symlink anywhere under --root breaks BOTH halves of this tool's promise, so it is
     # refused before a single byte is written — the same fail-closed discipline as the
@@ -354,11 +378,20 @@ def main() -> int:
         return 2
 
     files = [p for p in root.rglob("*") if p.is_file()]
-
-    blanked_fields = 0
-    for path in files:
-        if path.name == "settings.json" and "ouroboros-data" in path.parts:
-            blanked_fields += _blank_settings_fields(path)
+    embedded = [p for p in files if p.name == "settings.json" and "ouroboros-data" in p.parts]
+    too_short = set()
+    for path in embedded:
+        if (data := _read_embedded_settings(path)) is not None:
+            too_short.update(_collect_settings_needles(data, secrets))
+    if too_short:
+        print(f"REFUSING TO SCRUB: embedded credential fields shorter than {MIN_SECRET_LEN} chars: "
+              f"{', '.join(sorted(too_short))} (nothing was modified)", file=sys.stderr)
+        return 2
+    if not secrets:
+        parser.error("no secret values collected from sources or embedded settings")
+    # Sweep AND verify against the same literals and JSON-encoded forms.
+    needles = expand_encoded_forms(secrets)
+    blanked_fields = sum(_blank_settings_fields(path) for path in embedded)
 
     replacements = 0
     binary_failures: list[str] = []

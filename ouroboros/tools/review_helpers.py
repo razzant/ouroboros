@@ -180,11 +180,11 @@ def emit_review_usage(
     """
     try:
         from ouroboros.event_usage import event_token_counts
-        from ouroboros._usage_response import _normalized_input_token_usage
+        from ouroboros.delegate_custody_usage import disclosed_input_split
         from ouroboros.pricing import infer_api_key_type, infer_model_category, infer_provider_from_model
 
         usage_data = dict(usage or {})
-        split = _normalized_input_token_usage(usage_data.get("input_token_usage"))
+        split = disclosed_input_split(usage_data.get("input_token_usage"))
         session = isinstance(usage_data.get("claudexor"), dict) and usage_data["claudexor"].get("run_id")
         prompt_cache_ttl = str(usage_data.get("prompt_cache_ttl") or "")
         ledger_attempt_ids = [str(value) for value in (usage_data.get("ledger_attempt_ids") or []) if value]

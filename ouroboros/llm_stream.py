@@ -324,9 +324,10 @@ class _Accumulator:
 
 
 class ChatAccumulator(_Accumulator):
-    def __init__(self, expected_choices: int = 1, on_generation_id: Callable | None = None, *, attempt_id: str = ""):
+    def __init__(self, expected_choices: int = 1, on_generation_id: Callable | None = None, *, attempt_id: str = "", provider: str = ""):
         super().__init__()
         self.body: dict = {"object": "chat.completion"}
+        self.report_keys = ("usage", "total_cost_usd", "openrouter_metadata", *(("meta",) if provider == "aimlapi" else ()))
         self.choices: dict[int, dict] = {}
         self.expected_choices = expected_choices
         self.on_generation_id = on_generation_id
@@ -359,8 +360,7 @@ class ChatAccumulator(_Accumulator):
                                   if key not in {"choices", "usage", "object", "total_cost_usd"}})
             raise ProviderStreamError(chunk, usage=merge_usage_reports(self.body.get("usage"), chunk.get("usage")),
                                       prior_usage=self.usage_reports)
-        report = {key: chunk[key] for key in ("usage", "total_cost_usd", "openrouter_metadata")
-                  if chunk.get(key) is not None}
+        report = {key: chunk[key] for key in self.report_keys if chunk.get(key) is not None}
         for key, value in chunk.items():
             if key == "service_tier":
                 self.body[key] = value  # A later explicit null withdraws an earlier tier.
@@ -745,9 +745,9 @@ class _StreamAssembly:
         self.generation_binding_error = ""
         self.generation_bound = False
         attempt_id = self.reservation.attempt_id if self.reservation else ""
-        self.accumulator = (AnthropicAccumulator(attempt_id=attempt_id) if native else
-                            ResponsesAccumulator() if responses else
-                            ChatAccumulator(expected_choices, self.observe_generation, attempt_id=attempt_id))
+        self.accumulator = (AnthropicAccumulator(attempt_id=attempt_id) if native else ResponsesAccumulator() if responses
+                            else ChatAccumulator(expected_choices, self.observe_generation, attempt_id=attempt_id,
+                                                 provider=getattr(capture, "provider", "")))
         self.frames = _SSEFrames()
         self.raw: list[bytes] = []
         self._started_mono, self._ttft_ms = (time.monotonic() if started_mono is None else started_mono), None
@@ -793,6 +793,7 @@ class _StreamAssembly:
     def preserve_failure_usage(self, error: BaseException) -> None:
         """Money survives read/close/cancel errors independently of reply completeness."""
         self.attach_token_receipt(error)
+        error.stream_meta = copy.deepcopy(self.accumulator.body.get("meta"))  # every frame's, read on AI/ML API only
         usage = self.accumulator.body.get("usage")
         usage = usage if isinstance(usage, dict) else {}
         complete_usage = (self.accumulator.usage_final if isinstance(self.accumulator, AnthropicAccumulator)

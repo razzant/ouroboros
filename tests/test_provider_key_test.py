@@ -873,7 +873,7 @@ def test_response_log_and_accounting_expose_only_controlled_error(
 def test_provider_test_registry_is_derived_from_provider_defaults():
     assert provider_api._PROVIDER_TEST_KNOWN_IDS == {
         "openrouter", "openai", "anthropic", "cloudru", "gigachat", "minimax",
-        "deepseek", "zai", "openai-compatible",
+        "deepseek", "zai", "aimlapi", "openai-compatible",
     }
 
 

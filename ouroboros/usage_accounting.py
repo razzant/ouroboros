@@ -26,8 +26,8 @@ from typing import Any, Callable, Dict, Iterator, Literal, Optional, Tuple, get_
 from ouroboros.physical_attempt_context import PhysicalAttemptContext, dispatched as _observe_dispatched, with_dispatch_stamp
 from ouroboros.pricing import estimate_cost_optional, openrouter_has_conditional_media
 from ouroboros._usage_response import (
-    _normalized_input_token_usage, _reported_token_count, chat_usage_fields, observed_processing_mode, usage_from_failure, usage_from_response,
-    _plain, _provider_exception_facts, failure_settlement_price, physical_failure_evidence, physical_timing_fields, refusal_failure_payload, provider_cost_value, refusal_conflicts,
+    _reported_token_count, chat_usage_fields, observed_processing_mode, usage_from_failure, usage_from_response,
+    _plain, _provider_exception_facts, failure_settlement_price, failure_upstream, physical_failure_evidence, physical_timing_fields, refusal_failure_payload, provider_cost_value, refusal_conflicts,
 )
 from ouroboros.review_dispatch import invoke_bound_api_review_paid_stamp
 from ouroboros.transport_custody import (
@@ -898,7 +898,7 @@ def record_subscription_session(
     bound = _CURRENT_SCOPE.get() or UsageScope()
     root = _drive_root(drive_root or bound.drive_root)
     identity = hashlib.sha256(stable_id.encode("utf-8")).hexdigest()
-    from ouroboros.delegate_custody_usage import disclosed_cost, session_attempt_id
+    from ouroboros.delegate_custody_usage import disclosed_cost, disclosed_input_split, session_attempt_id
     attempt_id = session_attempt_id(stable_id)
     from ouroboros.usage_admission import settlement_billing_fields
 
@@ -906,7 +906,7 @@ def record_subscription_session(
     real_task = str(task_id or bound.task_id or "")
     real_root = str(root_task_id or (bound.root_task_id if not task_id else "") or real_task)
     billing = settlement_billing_fields(root, real_task, real_root)
-    input_counters = _normalized_input_token_usage(input_token_usage)
+    input_counters = disclosed_input_split(input_token_usage)
     split = input_counters or {}
     cost = provider_cost_value(spend_usd)
     cash = disclosed_cost({"spendUsd": cost, "spendEstimated": spend_estimated}, attempt_execution=attempt_execution)
@@ -1105,16 +1105,16 @@ def release_attempt(
         {"candidate_manifest_ref": candidate_manifest_ref} if candidate_manifest_ref else {}))
 
 
-def mark_unresolved(reservation: AttemptReservation, reason: str, *, token_source: Any = None) -> None:
+def mark_unresolved(reservation: AttemptReservation, reason: str, *, token_source: Any = None,
+                    response_provider: Optional[str] = None) -> None:
     try:
         from ouroboros.observability import redact_projection
 
-        safe_reason = str(redact_projection(
-            str(reason or "provider_outcome_unknown"),
-        ).value)
+        safe_reason = str(redact_projection(str(reason or "provider_outcome_unknown")).value)
     except Exception:
         safe_reason = "provider_outcome_unknown:redaction_failed"
-    _transition(reservation, "unresolved", reason=safe_reason[:500],
+    named = {"response_provider": response_provider} if response_provider else {}  # a label beside an unknown price
+    _transition(reservation, "unresolved", reason=safe_reason[:500], **named,
                 **chat_usage_fields(token_source, reservation.attempt_id), **physical_timing_fields(token_source, reservation.attempt_id))
 
 
@@ -1340,15 +1340,16 @@ def _terminalize_failed_attempt(reservation: AttemptReservation, exc: BaseExcept
     stream_usage = getattr(exc, "stream_usage", None)
     usage, _, _ = usage_from_failure(payload, stream_usage, opencode_go=reservation.opencode_go)  # Counters and invalid facts, not authority to settle a price.
     priced = failure_settlement_price(exc, payload, provider, opencode_go=reservation.opencode_go)
+    named = failure_upstream(exc, payload, provider)  # the serving label this attempt's own evidence gave, in any outcome
     if isinstance(exc, ProcessingNotStarted) and not tier_conflict and not (reservation.opencode_go and priced):
         _transition(reservation, "settled", cost_usd=priced[1] if priced else None,
-                    cost_final=priced is not None, settle_reason="processing_not_started",
+                    cost_final=priced is not None, settle_reason="processing_not_started", **named,
                     **chat_usage_fields(exc, reservation.attempt_id), **physical_timing_fields(exc, reservation.attempt_id))
         return "settled"
     if priced:
-        # A reconciled provider bill settles, a reported zero included, even with work evidence.
+        # A reconciled bill (zero included) settles with the reply's label ahead of the selected report's.
         usage, cost, final = priced
-        settle_attempt(reservation, usage, cost_usd=cost, cost_final=final, token_source=exc)
+        settle_attempt(reservation, {**usage, **named}, cost_usd=cost, cost_final=final, token_source=exc)
         return "settled"
     if provider == "openrouter" and not reservation.provider_reported_cost_only and not tier_conflict:
         from ouroboros._usage_settlement import _is_pre_routing_rejection, _is_tos_rejection
@@ -1363,14 +1364,14 @@ def _terminalize_failed_attempt(reservation: AttemptReservation, exc: BaseExcept
             # An estimate uses the frame's own facts and its bound send's TTL; an empty TTL means unbound.
             from ouroboros._usage_settlement import frame_estimate_ttl
 
-            settle_attempt(reservation, usage, cost_usd=None, cost_final=False, token_source=exc,
+            settle_attempt(reservation, {**named, **usage}, cost_usd=None, cost_final=False, token_source=exc,
                            estimate_cache_ttl=frame_estimate_ttl(reservation, request, exc))
             return "settled"
     from ouroboros.transport_custody import attempt_custody_event_fields
     cause = attempt_custody_event_fields(exc).get("transport_cause_type")
     suffix = f" [cause: {cause}]" if cause else ""
     # Suffix leads: a verbose provider body must not truncate it away (mark_unresolved keeps 500 chars).
-    mark_unresolved(reservation, f"{type(exc).__name__}{suffix}: {exc}", token_source=exc)
+    mark_unresolved(reservation, f"{type(exc).__name__}{suffix}: {exc}", token_source=exc, **named)
     return "unresolved"
 
 

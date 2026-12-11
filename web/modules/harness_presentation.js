@@ -53,7 +53,7 @@ const GENERIC_LABELS = Object.freeze({ copilot: 'GitHub Copilot' });
 // does not describe one, e.g. GigaChat). The contract's label wins wherever it exists.
 export const API_PROVIDER_LABELS = Object.freeze({
     openrouter: 'OpenRouter', openai: 'OpenAI', anthropic: 'Anthropic', deepseek: 'DeepSeek',
-    zai: 'Z.ai (GLM)', minimax: 'MiniMax', cloudru: 'Cloud.ru Foundation Models', gigachat: 'GigaChat',
+    zai: 'Z.ai (GLM)', minimax: 'MiniMax', aimlapi: 'AI/ML API', cloudru: 'Cloud.ru Foundation Models', gigachat: 'GigaChat',
     'openai-compatible': 'OpenAI-compatible endpoint',
 });
 

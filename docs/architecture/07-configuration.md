@@ -71,6 +71,7 @@ One row per key (`settings_defaults.py`). `unset`-default and `Env-only` rows ha
 | DEEPSEEK_API_KEY | "" | DeepSeek key (`deepseek::`) |
 | ZAI_API_KEY | "" | Z.ai key (`zai::`) |
 | ZAI_PLAN | "" | Endpoint: empty/`payg` or `coding` |
+| AIMLAPI_API_KEY | "" | AI/ML API key (`aimlapi::`) |
 | OUROBOROS_CONNECTIONS | [] | Extra direct-provider keys/URLs, never exported |
 | OUROBOROS_ENGINE_CONNECTIONS | [] | Named SSH engines (§6) |
 | OUROBOROS_ENGINE_TRUST | "{}" | Owner-confirmed engine store (§6) |
@@ -244,6 +245,7 @@ Direct prefixes hit official APIs while proxies/mirrors (and Z.ai's China host) 
 - **DeepSeek (`deepseek::`)**: `DEEPSEEK_BASE_URL`, `DEEPSEEK_REASONING_EFFORT_ALIASES`; forced tools disable thinking.
 - **MiniMax**: `MINIMAX_DIRECT_DEFAULTS` (saved choices stay); exact direct `MiniMax-M3.1-Flash` maps none/minimal→low, ultra→max (`MINIMAX_FLASH_EFFORT_ALIASES`); `reasoning_split=true` replays verbatim same-route (display-only details; live wire unverified). Move PAYG M2.7 pins before [18 Nov 2026](https://platform.minimax.io/docs/faq/models.md).
 - **Z.ai (`zai::`)**: GLM via `ZAI_PLAN`/`resolve_zai_base_url` and `ZAI_REASONING_EFFORT_ALIASES` (absent `reasoning_effort` runs at max); forced tool choice keeps its tier; 429 code 1113 is billing (Coding Plan keys on PAYG included), so Test reports `No credits`, not `Rate limited`.
+- **AI/ML API (`aimlapi::`)**: fixed `AIMLAPI_BASE_URL`; `/models` supplies `openai/chat-completions` ids. `AIMLAPI_DIRECT_DEFAULTS` has no deep-review slot. Requests use automatic routing, without a zero-retention requirement. Loop and ledger read a usable standard price first, then `meta.usage.usd_spent` (in a stream, the [final chunk](https://docs.aimlapi.com/capabilities/request-tracing-and-cost)); only an explicit amount establishes cost, including zero. `meta.provider`, when present, names the intermediary's reported upstream, not necessarily the ultimate provider ([contributor's live probes](https://github.com/razzant/ouroboros/pull/5240), 9 Dec 2026).
 - **GigaChat (`gigachat::`)**: native `gigachat` library (`llm_gigachat.py`, not compatible lane), one tool call/turn, omits `reasoning_effort` (hidden reasoning can exhaust the output budget and return empty content); with no live cost source, cost stays unknown, never a static tariff; scope rows retrieve on their own window (§6 Review stack).
 
 ---

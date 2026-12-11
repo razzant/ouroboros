@@ -423,6 +423,24 @@ def disclosed_tokens(raw: Any) -> Optional[int]:
         return None
 
 
+def disclosed_input_split(raw: Any) -> Optional[Dict[str, Any]]:
+    """A harness's normalized input split (total, cache read, cache write), complete or ``None``: each count a
+    nonnegative integer or null, never repaired from partial evidence."""
+    keys = ("total_tokens", "cache_read_tokens", "cache_write_tokens")
+    if not isinstance(raw, dict) or set(raw) != set(keys):
+        return None
+    normalized: Dict[str, Any] = {}
+    for key in keys:
+        value = raw[key]
+        if value is None:
+            normalized[key] = None
+        elif isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            return None
+        else:
+            normalized[key] = value
+    return normalized
+
+
 def is_terminal(detail: Dict[str, Any], terminal_states: frozenset[str]) -> bool:
     return str(summary_of(detail).get("state") or "") in terminal_states
 

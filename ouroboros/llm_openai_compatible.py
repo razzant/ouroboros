@@ -60,8 +60,8 @@ from ouroboros.config import runtime_setting
 from ouroboros._usage_response import (
     _RESPONSE_METADATA_LABEL_MAX_CHARS,  # noqa: F401 -- retained for the llm facade
     _bounded_response_metadata_label, _reported_token_count, cache_pricing_usage, cache_read_count, cache_write_total,
-    malformed_token_counts, normalize_go_price, observed_processing_mode, preserve_round_finish, response_reported_price,
-    sdk_choice_has_finish_reason, text_token_counts,
+    malformed_token_counts, normalize_go_price, observed_processing_mode, preserve_round_finish, reply_upstream,
+    response_reported_price, sdk_choice_has_finish_reason, text_token_counts,
 )
 from ouroboros.event_usage import REPORTED_TOKENS_KEY, event_token_counts
 from ouroboros.llm_stream import LATER_OUTPUT_LIMIT_USAGE_KEY, AssembledResponse
@@ -614,7 +614,8 @@ class _OpenAICompatibleLaneMixin:
         and terminal facts attached (``attach_reply_facts``); every other step is the one Chat takes."""
         responses_facts = None
         cost, cost_invalid, cost_basis = response_reported_price(
-            resp_dict, dict(resp_dict.get("usage") or {}), getattr(wire_completion, "total_cost_usd", None))
+            resp_dict, dict(resp_dict.get("usage") or {}), getattr(wire_completion, "total_cost_usd", None),
+            provider=str(target.get("provider") or ""))
         if responses_route(target):
             # Only an explicit incomplete_details.reason is a reported ending; completed Chat labels are synthesized.
             details = resp_dict.get("incomplete_details") if resp_dict.get("status") == "incomplete" else None
@@ -695,7 +696,7 @@ class _OpenAICompatibleLaneMixin:
         later = (usage.get("stream_receipt") or {}).get("later_output_limits") or {}
         if isinstance(wire_completion, AssembledResponse) and (label := later.get(str(first_choice.get("index")))):
             usage[LATER_OUTPUT_LIMIT_USAGE_KEY] = label
-        response_provider = _bounded_response_metadata_label(resp_dict.get("provider"))
+        response_provider = reply_upstream(resp_dict, str(target.get("provider") or ""))
         if response_provider is not None:
             # This optional upstream serving label never replaces the accounting
             # provider assigned below.

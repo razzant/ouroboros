@@ -169,7 +169,7 @@ def test_meta_lists_every_connection_as_the_picker_shows_it(monkeypatch):
     assert meta["gigachat@corp"]["display"] == "GigaChat · corp"
     assert meta["openai-compatible@ollama"]["configured"] is True
     unset = connections_meta({}, {})
-    assert {row["source"] for row in unset} == {"none"} and len(unset) == 9
+    assert {row["source"] for row in unset} == {"none"} and len(unset) == 10
 
 
 def test_references_name_rows_whose_connection_cannot_serve():

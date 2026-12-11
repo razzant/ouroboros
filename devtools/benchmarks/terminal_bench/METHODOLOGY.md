@@ -364,9 +364,9 @@ leaderboard" for the verified mechanics. Methodology-relevant consequences:
   review; flagged trials are zeroed at `/apply`).
 - Submitted jobs become **public**. Because campaign runs inject provider
   keys into task containers (disclosed limitation below), the submission copy
-  of a job MUST pass `scrub_submission_secrets.py` (structural blanking of
-  embedded settings + value sweep over the literal AND JSON-escaped forms +
-  zero-leftover verification over that same expanded set)
+  of a job MUST pass `scrub_submission_secrets.py` (blank the flat and named
+  credentials in embedded settings, sweep literal and JSON-escaped values, and
+  verify that neither form remains)
   before upload. Scrubbing only removes credential values; results, traces,
   and disclosure artifacts are uploaded unmodified.
 - Numbers submitted to the leaderboard must come from `leaderboard_valid`

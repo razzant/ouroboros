@@ -136,7 +136,7 @@ export const isLocalFilesystemSource = (value) => /^(?:[/~]|\\|[a-z]:[/\\]|\.\.?
 // Owner-facing order of the direct API providers. OpenRouter first because an
 // unprefixed model id routes through it; the rest follow the settings order.
 export const API_PROVIDER_ORDER = ['openrouter', 'openai', 'anthropic', 'deepseek',
-    'zai', 'minimax', 'cloudru', 'gigachat', 'openai-compatible'];
+    'zai', 'minimax', 'aimlapi', 'cloudru', 'gigachat', 'openai-compatible'];
 
 
 // Credential shapes that make a provider usable, mirroring the runtime's
@@ -152,6 +152,7 @@ const API_PROVIDER_CREDENTIALS = {
     deepseek: [['DEEPSEEK_API_KEY']],
     zai: [['ZAI_API_KEY']],
     minimax: [['MINIMAX_API_KEY']],
+    aimlapi: [['AIMLAPI_API_KEY']],
     cloudru: [['CLOUDRU_FOUNDATION_MODELS_API_KEY']],
     gigachat: [['GIGACHAT_CREDENTIALS'], ['GIGACHAT_USER', 'GIGACHAT_PASSWORD']],
     'openai-compatible': [['OPENAI_COMPATIBLE_BASE_URL'], ['OPENAI_BASE_URL', 'OPENAI_API_KEY']],
@@ -503,7 +504,8 @@ export const PRICE_UNKNOWN = 'Price unknown';
 
 // The conditions a published entry prices a call under (`pricing.price_source`): in the limits line, then under a role.
 // `off_peak_usd` prices text input alone: a call carrying an image stays unknown.
-const PRICE_CONDITIONS = { off_peak_usd: 'text only, off-peak, USD only', usd: 'USD only' };
+// `reported`: AI/ML API prices no model in a table; a call counts when its reply states its own price.
+const PRICE_CONDITIONS = { off_peak_usd: 'text only, off-peak, USD only', usd: 'USD only', reported: 'when AI/ML API reports a price' };
 const ROLE_CONDITIONS = { off_peak_usd: 'Estimated for text, off-peak · USD only' };
 
 /** What the limits cannot count, in the one line said under them (Dashboard › Costs, and the setup wizard's limits
@@ -512,14 +514,19 @@ const ROLE_CONDITIONS = { off_peak_usd: 'Estimated for text, off-peak · USD onl
  *  as not counted. '' when neither names any. */
 export function spendGapsWords(gaps, partial = []) {
     const unknown = (Array.isArray(gaps) ? gaps : []).map((name) => tx(String(name)));
-    const byCondition = new Map();
+    const conditions = new Map();  // a name under two conditions (an entry each) says both, once
     for (const entry of Array.isArray(partial) ? partial : []) {
         const name = tx(String(entry?.name || ''));
         const condition = PRICE_CONDITIONS[entry?.condition];
         if (!condition) unknown.push(name);
-        else byCondition.set(condition, [...(byCondition.get(condition) || []), name]);
+        else conditions.set(name, [...(conditions.get(name) || []), condition]);
     }
-    const groups = [...byCondition].map(([condition, names]) => `${names.join(', ')} (${tx(condition)})`);
+    const byCondition = new Map();
+    for (const [name, said] of conditions) {
+        const key = said.join('\n');
+        byCondition.set(key, [...(byCondition.get(key) || []), name]);
+    }
+    const groups = [...byCondition].map(([key, names]) => `${names.join(', ')} (${key.split('\n').map((words) => tx(words)).join(' · ')})`);
     return [unknown.length ? fmt('Not counted: {roles} (price unknown).', { roles: unknown.join(', ') }) : '',
         groups.length ? fmt('Partly counted: {groups}.', { groups: groups.join('; ') }) : ''].filter(Boolean).join(' ');
 }
