@@ -150,7 +150,7 @@ _WRITER_CASES = {
 
 def _ps_writer(path: pathlib.Path, add: str) -> int:
     exe = win_hosting.windows_paths()["powershell"]
-    script = (win_hosting_script.KEYS_PS + "\n"
+    script = ("$ErrorActionPreference = 'Stop'\n" + win_hosting_script.WRITE_PS + win_hosting_script.KEYS_PS + "\n"
               + f"$r = Update-KeysFile {win_hosting_script.ps_quote(str(path))} {win_hosting_script.ps_quote(add)} @()\n")
     return subprocess.run([exe, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand",
                            win_hosting_script.ps_encoded(script)], capture_output=True, timeout=60,

@@ -679,10 +679,11 @@ def test_config_block_keeps_the_files_bytes(tmp_path, bom):
     original = bom + b"# stock\r\nAllowGroups administrators\r\n"
     path.write_bytes(original)
     env = {"OURO_TEST_PATH": str(path)}
-    _ps(script.CONFIG_PS + "\n$out = Add-ConfigBlock $env:OURO_TEST_PATH", env=env)
+    config = script.WRITE_PS + script.CONFIG_PS
+    _ps(config + "\n$out = Add-ConfigBlock $env:OURO_TEST_PATH", env=env)
     block = ("\r\n".join(script.CONFIG_BLOCK) + "\r\n").encode("ascii")
     assert path.read_bytes() == bom + block + original[len(bom):]
-    _ps(script.CONFIG_PS + "\n$out = Remove-ConfigBlock $env:OURO_TEST_PATH", env=env)
+    _ps(config + "\n$out = Remove-ConfigBlock $env:OURO_TEST_PATH", env=env)
     assert path.read_bytes() == original
 
 
