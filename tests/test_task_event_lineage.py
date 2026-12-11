@@ -160,6 +160,41 @@ def test_the_conversation_carrier_endpoint_keeps_its_turn_stamps(monkeypatch, tm
     assert "root_task_id" not in captured[-1]["data"], "a turn without lineage stamps none"
 
 
+def test_a_turn_binds_its_context_on_its_own_catalog_and_the_worker_keeps_nothing_of_it(tmp_path):
+    """A turn's tool context holds its plan and its memory view. The worker's catalog is never bound to it: a producer
+    that outlives the turn keeps the turn's own catalog and context while the next turn binds another, and once that
+    producer is gone, so is the context."""
+    import gc
+    import weakref
+
+    from ouroboros.tools.registry import ToolContext, ToolRegistry
+    from supervisor.worker_process import run_worker_task
+
+    (tmp_path / "logs").mkdir()
+    _captured, inner = _capture()
+    agent = SimpleNamespace(tools=ToolRegistry(repo_dir=tmp_path, drive_root=tmp_path))
+    catalog, idle, late, contexts = agent.tools, agent.tools._ctx, {}, []
+
+    def handle_task(task):
+        ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path)
+        ctx.task_id = task["id"]
+        agent.tools.set_context(ctx)
+        late[task["id"]] = agent.tools  # what a tool thread outliving the turn holds
+        contexts.append(weakref.ref(ctx))
+        return []
+
+    agent.handle_task = handle_task
+    for task_id in ("first", "second"):
+        run_worker_task(agent, {"id": task_id, "chat_id": 42, "text": "Work",
+                                "_execution_owner": {"kind": "pooled", "lane": "project"}},
+                        wid=0, out_q=inner, repo_dir=str(tmp_path), drive_root=str(tmp_path))
+        assert agent.tools is catalog and catalog._ctx is idle
+    assert [late[task_id]._ctx.task_id for task_id in ("first", "second")] == ["first", "second"]
+    late.clear()
+    gc.collect()
+    assert [held() for held in contexts] == [None, None]
+
+
 def test_a_pooled_task_publishes_its_start_phases_until_its_first_call(tmp_path):
     """#2862: a pooled root's endpoint feeds the same start-phase producer as a carried turn (``TurnPhaseFrames``):
     one execution, its attempt, forward only, nothing after its body ended and no direct-turn receipt."""

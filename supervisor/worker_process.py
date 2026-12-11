@@ -619,6 +619,7 @@ def worker_main(wid: int, in_q: Any, out_q: Any, repo_dir: str, drive_root: str,
     custody_owed.bind_wake(lambda: in_q.put({"type": "custody_owed_wake"}))
     probe = None  # an idle-retirement token, answered only once no local producer is owed
     while True:
+        task = None  # the wait below holds nothing of the turn before it
         try:
             try:
                 # Only an outstanding probe or an owed custody write is rechecked, at the hold
@@ -695,6 +696,11 @@ def run_worker_task(agent: Any, task: dict, *, wid: int, out_q: Any, repo_dir: s
     task_queue = task_event_queue(out_q, task, **hooks)
     pool_queue = getattr(runner, "_event_queue", None)
     runner._event_queue = task_queue
+    # The turn binds its context on its own copy of the catalog: a producer that outlives the turn keeps reading the
+    # turn's own context, and the process keeps nothing of an ended turn (its plan and memory view go with it).
+    catalog = getattr(runner, "tools", None)
+    if hasattr(catalog, "copy_for"):
+        runner.tools = catalog.copy_for(catalog._ctx)
     try:
         try:
             with store_timing.metered() as meter:
@@ -745,6 +751,8 @@ def run_worker_task(agent: Any, task: dict, *, wid: int, out_q: Any, repo_dir: s
             task_queue.put(stamp_finalization_enqueue(e2))
     finally:
         task_queue.end_turn()  # after its returned events are stamped: late rows keep the address, the hooks go
+        if hasattr(catalog, "copy_for"):
+            runner.tools = catalog
     _drain_dialogue_retry()
     if task_drive_root != str(drive_root):
         _release_drive_stores(task_drive_root)
