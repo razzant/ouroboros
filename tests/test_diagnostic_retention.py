@@ -429,14 +429,17 @@ def test_a_nested_session_holds_a_report_in_the_outer_folder_only_under_that_fol
     if os.name != "nt":  # directory symlinks need a privilege on Windows
         (tmp_path / "link").symlink_to(outer, target_is_directory=True)
         assert folders.shared_active_folder(str(run), {**named, folders.ACTIVE_FOLDER_KEY: str(tmp_path / "link")}) == ""
-    saved = folders.custody.folder, folders.custody.owner
+    saved = folders.custody.token, folders.custody.folder, folders.custody.owner
     try:
         folders.custody.folder, folders.custody.owner = str(outer), str(run)
-        assert {key: folders.child_env()[key] for key in named} == named
+        folders.custody.token = folders.custody_prefix() + "active"
+        assert folders.child_env() == {folders.custody.token: "1", **named}
+        folders.custody.token = ""
+        assert folders.child_env() == named
         folders.custody.folder = ""
-        assert folders.ACTIVE_OWNER_KEY not in folders.child_env()
+        assert folders.child_env() == {}
     finally:
-        folders.custody.folder, folders.custody.owner = saved
+        folders.custody.token, folders.custody.folder, folders.custody.owner = saved
 
 
 def test_two_explicit_reports_in_one_test_folder_are_both_readable_after_release(tmp_path):

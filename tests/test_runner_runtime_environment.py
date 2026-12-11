@@ -320,7 +320,7 @@ def _unselected_parent() -> Path:
 
     chosen, former = expected_bulky_parent(), Path("/tmp")
     if chosen is None:
-        pytest.skip("findmnt (util-linux) gives no answer for /tmp or /var/tmp on this host")
+        pytest.skip("stat -f names no known filesystem for /tmp or /var/tmp on this host")
     if chosen != former:
         try:
             os.rmdir(tempfile.mkdtemp(prefix="ob-probe-", dir=chosen))
@@ -338,6 +338,23 @@ def test_an_explicit_safe_test_parent_that_cannot_be_allocated_is_never_replaced
                             cwd=REPO, text=True, capture_output=True, timeout=120, env=env)
     assert result.returncode != 0 and "SAFE_TEST_" not in result.stdout + result.stderr, result.stderr  # no root made
 
+
+
+def test_an_unselected_root_that_cannot_be_made_names_the_temp_parent_option(tmp_path):
+    """When no default parent can hold a root (both refused, or both allocations failed), the launcher stops before
+    any root or command and tells its user how to choose one: ``--temp-parent DIR``. The refusal is the copied
+    helper's own, so no real parent is judged or written."""
+    repo = tmp_path / "repo"
+    for source in ("scripts/safe_test.py", "ouroboros/test_environment.py"):
+        (repo / source).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(REPO / source, repo / source)
+    with (repo / "ouroboros/test_environment.py").open("a", encoding="utf-8") as helper:
+        helper.write("\n\ndef bulky_temp_dir(*_args, **_kwargs):\n"
+                     "    raise OSError('the default temp parent /tmp is refused for this probe')\n")
+    result = subprocess.run([sys.executable, "-I", "-S", str(repo / "scripts/safe_test.py"),
+                             "--", sys.executable, "-c", "pass"], cwd=repo, text=True, capture_output=True, timeout=120)
+    assert result.returncode == 2 and "refused for this probe" in result.stderr, result.stderr
+    assert "--temp-parent DIR" in result.stderr and "SAFE_TEST_" not in result.stdout + result.stderr
 
 def test_a_pending_body_adoption_is_refused_before_any_root_is_made(tmp_path):
     repo, parent = tmp_path / "repo", tmp_path / "parent"

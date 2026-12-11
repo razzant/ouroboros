@@ -1180,7 +1180,7 @@ def test_a_gate_keeps_its_former_temp_even_inside_a_git_tree(tmp_path, monkeypat
 
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="reads this host's own Linux mounts")
 def test_on_this_linux_host_the_choice_follows_the_mounts_serving_each_folder_and_falls_back_without_them(monkeypatch):
-    """The expected parent is read here from the mounts ``findmnt`` finds serving each folder and from the folders
+    """The expected parent is read here from the filesystem ``statfs`` finds serving each folder and from the folders
     themselves, apart from the selector under test (``tests._shared.expected_bulky_parent``): /var/tmp only when
     /tmp keeps files in memory and /var/tmp is a writable, executable local disk outside Git with the documented
     peak free; /tmp otherwise, and also when no mount can be read."""
@@ -1188,7 +1188,7 @@ def test_on_this_linux_host_the_choice_follows_the_mounts_serving_each_folder_an
 
     expected = expected_bulky_parent()
     if expected is None:
-        pytest.skip("findmnt (util-linux) gives no answer for /tmp or /var/tmp on this host")
+        pytest.skip("stat -f names no known filesystem for /tmp or /var/tmp on this host")
     assert test_environment.bulky_temp_parent() == expected
     assert test_environment.bulky_temp_parent(mountinfo="") == Path("/tmp")  # no line to judge by: the former parent
 
@@ -1197,6 +1197,22 @@ def test_on_this_linux_host_the_choice_follows_the_mounts_serving_each_folder_an
 
     monkeypatch.setattr(test_environment, "_mount_id", unreadable)
     assert test_environment.bulky_temp_parent() == Path("/tmp")
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="reads this host's own Linux mounts")
+def test_the_independent_reading_expects_tmp_when_the_free_room_of_var_tmp_cannot_be_read(monkeypatch):
+    """The oracle the host tests compare the selector with (``tests._shared.expected_bulky_parent``) answers /tmp,
+    not an error, when ``statvfs`` refuses, even where /tmp is in memory and /var/tmp on disk: the selector's own
+    answer then is /tmp too (``test_a_disk_alternate_is_judged_by_the_mount_its_opened_folder_reports``)."""
+    from tests import _shared
+
+    def refused(_path):
+        raise OSError("statvfs refused")
+
+    names = {"/tmp": frozenset({"tmpfs"})}
+    monkeypatch.setattr(_shared, "visible_filesystem", lambda path: names.get(str(path), frozenset({"ext2", "ext3"})))
+    monkeypatch.setattr(os, "statvfs", refused)
+    assert _shared.expected_bulky_parent() == Path("/tmp")
 
 
 def test_a_parent_inside_a_checkout_or_any_git_tree_is_refused_and_a_plain_one_is_not(tmp_path):

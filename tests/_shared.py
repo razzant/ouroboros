@@ -55,39 +55,43 @@ def base_interpreter() -> str:
     return base if os.name == "nt" else os.path.realpath(base)
 
 
-def visible_mount(path):
-    """``(fstype, options)`` of the Linux mount serving PATH as util-linux ``findmnt -T`` finds it (by the devices
-    PATH's own folders report, so a mount hidden under a later one is not taken); None without ``findmnt`` or an
-    answer. A source apart from the ``mountinfo`` and mount ID ``test_environment.disk_alternate`` reads."""
+def visible_filesystem(path):
+    """The type names of the Linux filesystem PATH itself opens to, as coreutils ``stat -f -c %T`` reads it with
+    ``statfs`` on PATH (``ext2/ext3`` split in two): the one that serves it, whatever a mount table lists at that
+    path, a mount hidden under a later one included. None without ``stat`` or with no known name. Apart from the
+    ``mountinfo`` and mount ID ``test_environment.disk_alternate`` reads."""
     import shutil
     import subprocess
 
-    findmnt = shutil.which("findmnt")
-    if findmnt is None:
+    stat = shutil.which("stat")
+    if stat is None:
         return None
-    result = subprocess.run([findmnt, "-n", "-r", "-o", "FSTYPE,OPTIONS", "-T", str(path)],
-                            capture_output=True, text=True, timeout=30)
-    fields = (result.stdout.splitlines() or [""])[0].split()
-    return (fields[0], frozenset(fields[1].split(","))) if result.returncode == 0 and len(fields) == 2 else None
+    result = subprocess.run([stat, "-f", "-c", "%T", str(path)], capture_output=True, text=True, timeout=30)
+    name = result.stdout.strip()
+    return None if result.returncode or not name or name.startswith("UNKNOWN") else frozenset(name.split("/"))
 
 
 def expected_bulky_parent():
     """Where new bulky scratch should go on this host (#5072), read apart from the selector under test: the real
     ``/var/tmp`` on Linux when ``/tmp`` is served by a memory filesystem and ``/var/tmp`` by a local disk one
-    (``visible_mount``) mounted without ``ro``/``noexec``, writable and enterable, outside Git, short enough for the
-    deepest socket and with ``BULKY_PEAK_BYTES`` free to an unprivileged writer (``statvfs``); ``/tmp`` otherwise.
-    None on a Linux host whose mounts ``findmnt`` cannot tell (the caller skips)."""
+    (``visible_filesystem``) mounted without ``ro``/``noexec``, writable and enterable, outside Git, short enough for
+    the deepest socket and with ``BULKY_PEAK_BYTES`` free to an unprivileged writer (``statvfs``, whose refusal keeps
+    ``/tmp`` as it does for the selector); ``/tmp`` otherwise. None on a Linux host whose filesystems ``stat`` cannot
+    name (the caller skips)."""
     from ouroboros import test_environment as te
 
     former = pathlib.Path("/tmp")
     if not sys.platform.startswith("linux"):
         return former
-    held, other = visible_mount("/tmp"), visible_mount("/var/tmp")
+    alternate = pathlib.Path(os.path.realpath("/var/tmp"))
+    held, other = visible_filesystem(os.path.realpath(former)), visible_filesystem(alternate)
     if held is None or other is None:
         return None
-    alternate = pathlib.Path(os.path.realpath("/var/tmp"))
-    room = os.statvfs(alternate)
-    if (held[0] in te.MEMORY_FILESYSTEMS and other[0] in te.DISK_FILESYSTEMS and not {"ro", "noexec"} & other[1]
+    try:
+        room = os.statvfs(alternate)
+    except OSError:
+        return former
+    if (held & te.MEMORY_FILESYSTEMS and other & te.DISK_FILESYSTEMS and not room.f_flag & (os.ST_RDONLY | os.ST_NOEXEC)
             and os.access(alternate, os.W_OK | os.X_OK) and te.git_ancestor(alternate) is None
             and len(os.fsencode(str(alternate))) <= te.SUN_PATH - 1 - len(te.SOCKET_LAYOUT)
             and room.f_bavail * room.f_frsize >= te.BULKY_PEAK_BYTES):

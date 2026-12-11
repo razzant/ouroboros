@@ -42,8 +42,9 @@ def begin() -> None:
 
 
 def child_env() -> dict:
+    """An idle xdist controller has no test token; never export an empty environment name."""
     return {key: value for key, value in ((custody.token, "1"), (ACTIVE_FOLDER_KEY, custody.folder),
-                                          (ACTIVE_OWNER_KEY, custody.folder and custody.owner)) if value}
+                                          (ACTIVE_OWNER_KEY, custody.folder and custody.owner)) if key and value}
 
 
 def shared_active_folder(run_root, env=None) -> str:

@@ -131,8 +131,8 @@ def main() -> int:
     else:
         try:
             root = Path(environment["bulky_temp_dir"]("ob-", ".noindex", repo=repo))
-        except OSError as exc:
-            parser.error(str(exc))
+        except OSError as exc:  # a parent the caller names is used as given (above)
+            parser.error(f"no temporary root could be made by default: {exc}; name a parent with --temp-parent DIR")
     # Short on purpose: server sockets live several levels below this root and
     # macOS caps an AF_UNIX path at 104 bytes. Born `.noindex`: Spotlight never
     # registers the fixtures below it (fake `Ouroboros.app` bundles among them).
