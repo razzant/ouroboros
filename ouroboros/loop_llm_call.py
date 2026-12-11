@@ -973,6 +973,7 @@ def _stop_after_llm_error(ctx: _LlmErrorContext, sent: Any = None) -> bool:
         transient_budget=ctx.transient_budget, is_transient=(error_kind in _TRANSIENT_RETRY_KINDS),
         timed_out=timed_out, error_kind=error_kind, accumulated_usage=accumulated_usage,
         transient_cap_sec=_TRANSIENT_BACKOFF_CAP_SEC, subscription_window_kind=SUBSCRIPTION_WINDOW_EXHAUSTED,
+        floor_backoff_fn=_retry_backoff_sec,
     )
     if timed_out:  # recorded before any sleep: a repeat the loop ceiling or the deadline refuses still hands over
         first = dict(failure, provider_code="403") if recorded_stream_403(failure) else dict(failure)

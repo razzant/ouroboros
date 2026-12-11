@@ -577,7 +577,9 @@ def test_primary_refusal_wait_paces_real_requests_without_catalog_recovery(
     attempts = len(gateway.creates) if wire == "managed" else len(sent)
     assert attempts == (failures + 2 if ending == "answer" else 7)
     assert waits == ([4.0, 8.0] if ending == "answer" else [4.0])
-    assert bursts == [4.0, 8.0, 16.0, 32.0, 60.0] * (2 if ending == "answer" else 1)
+    expected_bursts = [4.0, 8.0, 16.0, 32.0, 60.0] * (2 if ending == "answer" else 1)
+    assert len(bursts) == len(expected_bursts) and all(
+        0.75 * b <= s <= 1.25 * b for s, b in zip(bursts, expected_bursts))
     assert not owner.waits  # no immediate resource_available row/new paid call loop
     if wire == "managed":
         assert all(payload["account"] == {"mode": "pin", "profileId": "account-a"} for payload, _ in gateway.uploads)

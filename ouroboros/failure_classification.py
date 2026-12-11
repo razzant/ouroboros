@@ -341,6 +341,7 @@ def decide_inline_retry_backoff(
     accumulated_usage: dict,
     transient_cap_sec: float,
     subscription_window_kind: str,
+    floor_backoff_fn: Optional[Callable[[int, bool], float]] = None,
 ) -> Tuple[Optional[float], int]:
     """Compute `(inline_retry_backoff_or_None, attempt_budget)` for the inline retry wall.
 
@@ -367,6 +368,8 @@ def decide_inline_retry_backoff(
         return 0.0, budget
     if isinstance(retry_after, (int, float)) and retry_after > 0.0:
         return float(retry_after), budget
+    if floor_backoff_fn is not None:
+        return float(floor_backoff_fn(attempt, is_transient)), budget
     return jittered_backoff_sec(min(2.0 ** attempt * 4, transient_cap_sec if is_transient else 30.0)), budget
 
 

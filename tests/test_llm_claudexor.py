@@ -1393,7 +1393,7 @@ def test_daemon_read_timeout_repeats_only_before_create(setup, monkeypatch, phas
     rows = ledger(root)
     if phase == "upload":
         assert len(sends) == len(set(sends)) == len(rows) == 3
-        assert slept == [4.0, 8.0]
+        assert len(slept) == 2 and all(0.75 * b <= s <= 1.25 * b for s, b in zip(slept, (4.0, 8.0)))
         assert {row["state"] for row in rows} == {"released"}
         assert usage["_last_llm_failure"]["operation_id"] == ""
         assert usage["_last_llm_error_kind"] == "transport_unavailable"
