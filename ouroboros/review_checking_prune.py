@@ -234,6 +234,8 @@ def _checkout_hold(data_root: Any, entry: pathlib.Path, *, rounds: tuple, source
     repo = unindexed(entry, "repo").resolve(strict=False)
     if marker is not None and marker.get("preparing") and not (repo / ".git").is_file():
         return "preparation_unconfirmed"  # its writer may still run, and no .git lets Git show or end it (#2602)
+    if marker is not None and marker.get("materializing"):
+        return "preparation_unconfirmed"  # add/reset may still write even though .git and an unlocked registration exist
     if not task_id:
         return "owner_unknown"
     if is_kept(data_root, task_id):
@@ -273,11 +275,14 @@ def _checkout_hold(data_root: Any, entry: pathlib.Path, *, rounds: tuple, source
 
 def _checkout_registration_gone(repo: pathlib.Path) -> bool:
     """A deleted subject leaves a Git pointer to an absent registration; unreadable is not absent."""
-    pointer = (repo / ".git").read_text(encoding="utf-8").strip()
-    if not pointer.startswith("gitdir: ") or not pointer[8:]:
+    from ouroboros.worktree_removal import worktree_gitdir
+
+    try:
+        pointer = worktree_gitdir(repo)
+    except (OSError, ValueError):
         return False
     try:
-        (repo / pointer[8:]).stat()
+        pointer.stat()
     except FileNotFoundError:
         return True
     return False
@@ -311,25 +316,29 @@ def _remove_checkout(entry: pathlib.Path) -> str:
     """Remove this checkout after Git unregisters it or its registration is already gone. One with no ``.git`` whose
     marker does not say its preparation ended stays: Git shows nothing that could prove its writer ended."""
     from ouroboros.subagent_worktrees import _force_rmtree
-    from ouroboros.tools.review_subject import _git_bytes, _preparation_left
+    from ouroboros.tools.review_subject import _git_bytes, _git_run, _materialization_left, _preparation_left
+    from ouroboros.worktree_removal import remove_worktree_registration
 
+    if left := _materialization_left(entry):
+        return f"{entry.name}: {left}"
     repo, common = unindexed(entry, "repo"), None
-    if (repo / ".git").is_file():
+    gitfile = repo / ".git"
+    if os.path.lexists(gitfile):
+        if gitfile.is_symlink() or not gitfile.is_file():
+            return f"{entry.name}: Git link is not a regular file"
         rc, out, err = _git_bytes(repo, ["rev-parse", "--git-common-dir"])
-        text = out.decode("utf-8", "replace").strip()
+        text = os.fsdecode(out).removesuffix("\r\n" if os.name == "nt" and out.endswith(b"\r\n") else "\n")
         common = (repo / text).resolve(strict=False) if rc == 0 and text else None
         if common is None or not common.is_dir():
             if not _checkout_registration_gone(repo):
                 return f"{entry.name}: Git common directory unavailable: {err.strip()}"
         else:
-            from ouroboros.worktree_removal import remove_worktree
-            git = lambda *args: _git_bytes(common, ["--git-dir", str(common), *args])  # noqa: E731
-            if _preparation_left(entry):  # a preparation may still be writing: Git's plain removal, never forced out
-                rc, _out, err = git("worktree", "remove", "--force", str(repo))
-            else:
-                rc, err = remove_worktree(repo, git=git)
-            if rc:
-                return f"{entry.name}: Git worktree removal failed: {err.strip()}"
+            def git(args, _timeout):
+                result = _git_run(common, ["--git-dir", str(common), *args])
+                return result.returncode, os.fsdecode(result.stdout or b""), os.fsdecode(result.stderr or b"")
+
+            if why := remove_worktree_registration(common, repo, git=git, override_initializing=not _preparation_left(entry)):
+                return f"{entry.name}: Git worktree removal failed: {why}"
     elif left := _preparation_left(entry):
         return f"{entry.name}: no .git, and {left}"
     _force_rmtree(entry)

@@ -22,6 +22,7 @@ import os
 import pathlib
 import re
 import threading
+from time import monotonic
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 
@@ -121,8 +122,10 @@ def advance_colab_recovery_point(repo: pathlib.Path, served_sha: str, result: di
 
 
 def list_versions(max_count: int = 50) -> List[Dict[str, Any]]:
-    """Return list of annotated git tags sorted newest-first."""
-    rc, raw, _ = _go().git_capture([
+    """Read tags newest-first. Restore displays a name but addresses its peeled SHA."""
+    from supervisor.update_source import capture_ref_output
+
+    rc, raw, _ = capture_ref_output([
         "git", "tag", "-l", "--sort=-creatordate",
         "--format=%(refname:short)\t%(creatordate:iso-strict)\t"
         "%(objectname)\t%(*objectname)\t%(subject)",
@@ -130,19 +133,20 @@ def list_versions(max_count: int = 50) -> List[Dict[str, Any]]:
     if rc != 0 or not raw.strip():
         return []
     versions: List[Dict[str, Any]] = []
-    for line in raw.splitlines()[:max_count]:
-        parts = line.split("\t", 4)
-        if len(parts) >= 1:
+    for line in raw.split("\n"):
+        parts = line.removesuffix("\r").split("\t", 4)
+        if parts[0]:
             # An annotated tag's commit is the peeled *objectname; a
             # lightweight tag's objectname IS the commit already.
             peeled = parts[3] if len(parts) > 3 else ""
             versions.append({
-                "tag": parts[0],
+                "tag": parts[0].encode("utf-8", "backslashreplace").decode("utf-8"),
                 "date": parts[1] if len(parts) > 1 else "",
                 "sha": peeled or (parts[2] if len(parts) > 2 else ""),
-                "message": parts[4] if len(parts) > 4 else "",
+                "message": parts[4].encode("utf-8", "surrogateescape").decode("utf-8", "replace")
+                if len(parts) > 4 else "",
             })
-    return versions
+    return versions[:max_count]
 
 
 def list_commits(max_count: int = 30) -> List[Dict[str, Any]]:
@@ -206,30 +210,30 @@ def ensure_official_update_remote() -> Tuple[bool, str]:
     return rc == 0, err
 
 
-def list_official_update_tags(max_count: int = 30) -> List[Dict[str, Any]]:
-    """Return official tags from the official managed remote, separate from local/user tags."""
-    remote_name = _go()._managed_remote_name()
-    if not _go()._has_remote(remote_name):
-        return []
-    rc, raw, _err = _go()._git_network_bounded([
-        "ls-remote", "--tags", "--refs", "--sort=-version:refname",
-        remote_name, "refs/tags/v*",
+def list_official_update_tags(max_count: int = 30) -> Optional[List[Dict[str, Any]]]:
+    """The newest official version tags as the last fetch mirrored them, never the owner's ``refs/tags``.
+
+    Local only: the check that shows them has just fetched ``refs/ouroboros-managed/tags``
+    (``git_fetch_bounded``), so listing adds no network wait. ``None`` means the list could not
+    be read (no managed remote, or Git refused); ``[]`` means it was read and holds no release.
+    ``sha`` is the tag ref's own object, an annotated tag's tag object included.
+    """
+    from supervisor.update_source import MANAGED_TAG_NAMESPACE, _is_version_tag, capture_ref_output
+
+    if not _go()._has_remote(_go()._managed_remote_name()):
+        return None
+    rc, raw, _err = capture_ref_output([
+        "git", "for-each-ref", "--sort=-version:refname",
+        "--format=%(objectname) %(refname:strip=3)", f"{MANAGED_TAG_NAMESPACE}/v*",
     ])
     if rc != 0:
-        return []
+        return None
     tags: List[Dict[str, Any]] = []
-    for line in raw.splitlines():
-        parts = line.split()
-        if len(parts) != 2:
-            continue
-        tags.append({
-            "tag": parts[1].rsplit("/", 1)[-1],
-            "sha": parts[0],
-            "source": "official",
-        })
-        if len(tags) >= max_count:
-            break
-    return tags
+    for line in raw.split("\n"):
+        sha, _space, name = line.removesuffix("\r").partition(" ")
+        if _is_version_tag(name):
+            tags.append({"tag": name, "sha": sha, "source": "official"})
+    return tags[:max_count]
 
 
 def _public_repo_url(url: str) -> str:
@@ -335,7 +339,6 @@ def _initial_status(
         "check_ok": None if not fetch else False, "available": False, "safe_to_apply": False,
     }
 
-
 def _read_local_checkout(state: Dict[str, Any]) -> bool:
     """Populate HEAD branch, SHA, and clean/dirty tree status without locking the Git index."""
     rc, branch, err = _go().git_capture(["git", "rev-parse", "--abbrev-ref", "HEAD"])
@@ -412,6 +415,7 @@ def probe_managed_update_status(
     check-and-describe checks and to owner updates.
     Returns ``(status, aborted_reason, published)``: ``published`` is true only when the state store
     committed this probe's record, whether or not the feed's tip changed."""
+    from ouroboros.git_observation import local_git_objects
     from ouroboros.update_channels import get_update_channel
     from supervisor import state as sup_state
     from supervisor.git_ops_reset import _foreign
@@ -442,8 +446,9 @@ def probe_managed_update_status(
         branch_ref=branch_ref, update_channel=update_channel, fetch=True,
         official_repo_url=_public_repo_url(remote_url),
     )
-    if not _read_local_checkout(state) or state["current_branch"] != branch_dev:
-        return {}, "", False
+    with local_git_objects():
+        if not _read_local_checkout(state) or state["current_branch"] != branch_dev:
+            return {}, "", False
     probe_read, serving_read = _go()._update_source.probe_readers()
     target_ref, latest_sha, _err = _go()._update_source.resolve_managed_update_target(
         remote_name, remote_branch, branch_ref,
@@ -493,20 +498,21 @@ def probe_managed_update_status(
     return state, "", published
 
 
-def compute_managed_update_status(fetch: bool = False) -> Dict[str, Any]:
+def compute_managed_update_status(fetch: bool = False, *, git_deadline: float | None = None) -> Dict[str, Any]:
     """Return current managed-remote divergence for the UI Update panel.
 
     ``ahead``/``behind`` count commits (history); ``local_changes`` says whether
     HEAD carries content of its own (``local_changes_since_shared_base``), and
     only that or uncommitted work makes an available update unsafe to apply
-    blindly. The apply path plans from Git on its own (``merge_plan``)."""
+    blindly. The apply path plans from Git on its own (``merge_plan``).
+    A manual check passes a deadline it also uses for the description's Git reads."""
     if fetch:
         with fetching_update_check():
-            return _compute_managed_update_status(fetch=True)
+            return _compute_managed_update_status(fetch=True, git_deadline=git_deadline)
     return _compute_managed_update_status(fetch=False)
 
 
-def _compute_managed_update_status(*, fetch: bool) -> Dict[str, Any]:
+def _compute_managed_update_status(*, fetch: bool, git_deadline: float | None = None) -> Dict[str, Any]:
     branch_dev, _branch_stable = _go().managed_branch_defaults()
     from ouroboros.update_channels import get_update_channel
     from supervisor.git_ops_reset import _foreign
@@ -538,7 +544,12 @@ def _compute_managed_update_status(*, fetch: bool) -> Dict[str, Any]:
             state["managed"] = False
             return state
         if fetch:
-            rc, _out, err = _go().git_fetch_bounded(remote_name)
+            remaining = git_deadline - monotonic() if git_deadline is not None else None
+            if remaining is not None and remaining <= 0:
+                rc, err = _go().FETCH_TIMEOUT_RC, "The check's Git time ran out before fetching."
+            else:
+                bound = {} if remaining is None else {"timeout": remaining}
+                rc, _out, err = _go().git_fetch_bounded(remote_name, update_channel=update_channel, **bound)
             if rc != 0:
                 fetch_failed = True
                 state["warnings"].append(f"fetch_error:{err or 'unknown error'}")
@@ -618,6 +629,8 @@ def _compute_managed_update_status(*, fetch: bool) -> Dict[str, Any]:
             except Exception:
                 counts_rc, cached_ahead, cached_behind = 1, 0, 0
             divergence_validated = not cached_sha or consumed or counts_rc == 0
+            if identity_matches and not divergence_validated:
+                state["warnings"].append("status_error:The last checked update could not be read from local Git.")
             if identity_matches and divergence_validated and str(cache.get("checked_at") or ""):
                 # Additive truthfulness: the passive read discloses WHEN the
                 # official channel was last actually checked, even when the
@@ -668,6 +681,7 @@ def _compute_managed_update_status(*, fetch: bool) -> Dict[str, Any]:
                     state.update(local_changes_since_shared_base(
                         state["current_sha"], cached_sha, cached_ahead, capture=serving_read))
         except Exception:
+            state["warnings"].append("status_error:The last official check could not be read.")
             log.debug("managed update status cache overlay failed", exc_info=True)
         return state
     if not _go()._has_remote(remote_name):

@@ -3,11 +3,26 @@
 from __future__ import annotations
 
 import codecs
+from contextlib import contextmanager
+from contextvars import ContextVar
 import os
 import re
 from typing import Callable, Dict, Iterable, Iterator, Optional, Sequence, Union
 
 from ouroboros import argv_budget
+
+
+_local_objects_only = ContextVar("git_local_objects_only", default=False)
+
+
+@contextmanager
+def local_git_objects(*, enabled: bool = True) -> Iterator[None]:
+    """Read the objects already on disk; do not change the process environment or another thread's fetch."""
+    token = _local_objects_only.set(_local_objects_only.get() or enabled)
+    try:
+        yield
+    finally:
+        _local_objects_only.reset(token)
 
 
 def numstat_paths(output: Union[str, bytes], command: Sequence[str],
@@ -89,6 +104,8 @@ def host_git_env(env: Optional[Dict[str, str]] = None) -> Dict[str, str]:
     """
     result = dict(os.environ if env is None else env)
     result.update(LC_ALL="C", LANG="C", GIT_OPTIONAL_LOCKS="0")
+    if _local_objects_only.get():  # older Git may try lazy fetch, but no transport is permitted
+        result.update(GIT_NO_LAZY_FETCH="1", GIT_ALLOW_PROTOCOL="")
     count = result.get("GIT_CONFIG_COUNT") or "0"
     # Git parses an ASCII decimal with strtoul, not Python's Unicode/underscore
     # integer syntax. Preserve invalid input for Git's own diagnostic.

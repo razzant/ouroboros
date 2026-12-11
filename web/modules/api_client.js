@@ -573,9 +573,6 @@ export function updateStrategyForPlan(plan = {}) {
 /** Storage actions may have started when the answer is cut: an unreadable OK body is an error, not a reply. */
 const STORAGE_READ = { requireBody: true };
 
-// One fetching check in flight per declared channel selection: callers that believe the same selection share a
-// running answer; another selection (the channel just changed) fetches its own, so no answer for an old selection is
-// attributed to the new one.
 const updateCheckInFlight = new Map();
 
 function hasUpdateStatus(body) {
@@ -917,11 +914,8 @@ export const apiClient = {
     /** @returns {Promise<Object>} — Python contract: `ouroboros/gateway/management_contracts.py::UpdateStatusResponse`. */
     updateStatus: (init = {}) => fetchJson('/api/update/status', { cache: 'no-store', ...init }, { requireBody: true }).then(readUpdateStatus),
     /**
-     * One fetching check for every surface (Dashboard → Updates, the sidebar's version), coalesced per declared
-     * channel `selection` (the caller's latest status's `update_channel`, '' when it knows none): a call while one
-     * runs for the same selection shares its answer instead of fetching again; one for another selection fetches its
-     * own, so an answer for an old selection is never attributed to the new one.
-     * @param {string} [selection]
+     * The dashboard and sidebar share an in-flight check for the same selection; a different selection fetches its own answer.
+     * @param {string} [selection] — the caller's last observed `update_channel`, or '' if unknown.
      * @returns {Promise<Object>} — Python contract: `ouroboros/gateway/management_contracts.py::UpdateStatusResponse`.
      */
     updateCheck: (selection = '') => {
@@ -943,10 +937,8 @@ export const apiClient = {
         return fetchJson(`/api/update/remote-impact${query ? `?${query}` : ''}`, { cache: 'no-store' });
     },
     /**
-     * The owner's Write/Rewrite: one ordinary Main task describes this exact range.
-     * An answer that arrives unreadable is an unknown outcome (no HTTP status), never a reply: the server may
-     * already have admitted that writer, so the press says the outcome is unknown instead of returning in
-     * silence.
+     * Write/Rewrite asks one ordinary Main task for this exact range. An unreadable answer has no HTTP status;
+     * the press reports an unknown outcome because the server may already have admitted the writer.
      * @param {'write'|'rewrite'} mode
      * @returns {Promise<Object>} — Python contract: `ouroboros/gateway/update_contracts.py::UpdateDescriptionResponse`.
      */
@@ -955,12 +947,20 @@ export const apiClient = {
     }, { requireBody: true }).then(body => descriptionReply(body, false)),
     /**
      * Check and describe: the server checks the channel, then asks for the range that check found at most once.
-     * An answer that arrives unreadable is an unknown outcome (no HTTP status), never a reply.
      * A usable task receipt survives an unreadable update snapshot; only its update field becomes null.
      * @returns {Promise<Omit<Object, 'update'> & {update: Object|null}>} — Python contract: `ouroboros/gateway/update_contracts.py::UpdateDescriptionLatestResponse`.
      */
     updateDescribeLatest: () => jsonPost('/api/update/description', { mode: 'latest' }, { requireBody: true })
         .then(body => descriptionReply(body, true)),
+    /**
+     * Describe this update: the offer the page shows, by its four fields, with no fetch (works offline). Answers
+     * as Check and describe does; 409 `offer_changed` once that offer is no longer the last check's.
+     * @returns {Promise<Omit<Object, 'update'> & {update: Object|null}>} — Python contract: `ouroboros/gateway/update_contracts.py::UpdateDescriptionLatestResponse`.
+     */
+    updateDescribeOffer: (key = {}) => jsonPost('/api/update/description', {
+        mode: 'offer', ...Object.fromEntries(['base_sha', 'target_sha', 'update_channel', 'target_ref']
+            .map(name => [name, String(key[name] || '')])),
+    }, { requireBody: true }).then(body => descriptionReply(body, true)),
     /** @returns {Promise<Object>} — Python contract: `ouroboros/gateway/update_contracts.py::UpdateApplySuccessResponse`. */
     updateApply: (strategy, plan = {}, { confirmRecovery = false } = {}) => jsonPost('/api/update/apply', {
         strategy,

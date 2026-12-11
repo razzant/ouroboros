@@ -634,7 +634,7 @@ def _boot_chain(tmp_path, monkeypatch, *, fixture=None):
     monkeypatch.setattr(git_ops, "sync_runtime_dependencies", lambda **_kw: (True, "fixture"))
     monkeypatch.setattr(git_ops, "import_test", lambda: {"ok": True})
     monkeypatch.setattr(git_ops, "compute_managed_update_status", lambda **_kw: {"available": False})
-    monkeypatch.setattr(update_letter, "refresh_after_check", lambda *_a: None)
+    monkeypatch.setattr(update_letter, "refresh_after_check", lambda *_a, **_kw: None)
     monkeypatch.setattr(update_letter, "runtime_status", lambda value: value)
     monkeypatch.setattr(evolution_lifecycle, "disable_evolution_projection", lambda: None)
     monkeypatch.setattr(evolution_lifecycle, "pause_evolution_campaign", lambda *_a: None)
