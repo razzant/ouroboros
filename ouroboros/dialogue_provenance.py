@@ -890,9 +890,9 @@ def program_reply_text(target: Mapping[str, Any], *, root: Any = None,
     if kind not in PROGRAM_REPLY_SOURCES or not address:
         return ""
     if kind != "late_result":
-        return excerpt_citation(target) or (
-            f"[Program message from {target['author']} at {address}; reply preview, not owner words]\n{target['snippet']}"
-            if target.get("author") and target.get("snippet") else program_reply_locator(target))
+        from ouroboros.chat_references import program_reply_preview
+
+        return program_reply_preview(target)
     accepted = _mapping(_mapping(owner_row).get("reply_to"))
     selection, missing = _mapping(accepted.get("excerpt")), program_reply_locator(target)
     if not (root is not None and type(room) is int and _mapping(owner_row).get("chat_id") == room

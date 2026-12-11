@@ -463,6 +463,58 @@ def test_a_reply_sends_only_the_quoted_rows_address(project_chat, tmp_path):
     assert page.evaluate("() => sentFrames.at(-1).reply_to") == "task:creation"
 
 
+@pytest.mark.parametrize("project_chat", [("chromium", "light", 1360)], indirect=True, ids=["chromium"])
+@pytest.mark.parametrize("chat_id", [7], ids=["room"])
+def test_project_notice_reply_names_the_skill_and_previews_its_words(project_chat, chat_id, tmp_path):
+    from ouroboros import dialogue_store
+    from ouroboros.chat_references import projection_fields, resolve_reply
+    from ouroboros.host_notice import project_notice_display
+
+    page, expect = project_chat["page"], project_chat["expect"]
+    author, words = 'Program "parcel-note" (host-signed skill)', "A parcel is ready for pickup."
+    receipt = "Notice · parcel-note"
+    notice = {"chat_id": chat_id, "role": "system", "direction": "system", "type": "project_notice",
+              "ts": "2026-10-08T13:57:00Z", "client_message_id": "project-notice:test",
+              "source": "parcel-note", "text": receipt, "agent_note_text": words}
+    dialogue_store.append(tmp_path, "chat", notice)
+    source = {**projection_fields(notice), "system_type": notice["type"], "role": "system", "chat_id": chat_id,
+              "ts": notice["ts"], "history_id": "notice-0", "text": project_notice_display(notice)}
+    ordinary = {**source, "system_type": "ordinary", "reply_author_label": "System", "history_id": "notice-1",
+                "ts": "2026-10-08T13:57:01Z", "row_address": "row:7@2026-10-08T13:57:01Z#111111111111"}
+    _room_history(project_chat, [ordinary])
+    page.reload()
+    strip = page.locator('.chat-quote--composer')
+
+    def preview(row, label, snippet):
+        bubble = page.locator(f'.chat-bubble[data-row-address={json.dumps(row["row_address"])}]')
+        bubble.locator('.chat-message-reply').click()
+        expect(strip.locator('.chat-quote-author')).to_have_text(label)
+        expect(strip.locator('.chat-quote-text')).to_have_text(snippet)
+
+    preview(ordinary, "System", receipt)
+    page.evaluate("row => emit('chat', {...row, content: row.text, project_thread: true})", source)
+    preview(source, author, words)
+    _room_history(project_chat, [source, ordinary])
+    page.reload()
+    preview(source, author, words)
+    page.screenshot(path=_evidence(tmp_path, project_chat, "skill-notice-reply"), animations="disabled")
+    page.fill('#chat-input', "When can I pick it up?")
+    page.locator('#chat-send').click()
+    frame = page.evaluate("() => sentFrames.at(-1)")
+    assert frame["reply_to"] == source["row_address"] and "reply_excerpt" not in frame
+    reply = resolve_reply(tmp_path, frame["reply_to"])
+    assert reply["snippet"] == receipt and reply["author_label"] == author
+    owner = {"chat_id": chat_id, "direction": "in", "ts": "2026-10-08T13:57:02Z", "reply_to": reply,
+             "client_message_id": frame["client_message_id"], "text": frame["content"]}
+    page.evaluate("row => emit('chat', row)", {**projection_fields(owner, tmp_path), "role": "user", "chat_id": chat_id,
+                                             "client_message_id": frame["client_message_id"], "content": frame["content"]})
+    echo = page.locator(f'.chat-bubble.user[data-client-message-id={json.dumps(frame["client_message_id"])}]')
+    expect(echo).to_have_attribute("data-row-address", projection_fields(owner)["row_address"])
+    expect(echo.locator('.chat-quote-author')).to_have_text(author)
+    expect(echo.locator('.chat-quote-text')).to_have_text(words)
+    page.screenshot(path=_evidence(tmp_path, project_chat, "skill-notice-saved-quote"), animations="disabled")
+
+
 SUCCESSOR = "creation-cnext"
 WORK = "Review runner › integration"  # the work's first name: the ended episode's own
 # DESIGN "Work portal": each episode has its own name, time and past outcome on one meta line (task_episodes.js

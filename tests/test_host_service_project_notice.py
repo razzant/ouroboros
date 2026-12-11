@@ -372,6 +372,27 @@ def test_a_later_project_turn_reads_the_notice_as_the_signed_skills_addressed_da
     assert "A parcel is ready for pickup." in rendered
 
 
+def test_chat_history_substring_distinguishes_identical_notices_by_signed_skill(mailbox):
+    from ouroboros.tools.control_runtime import _chat_history
+
+    _grant(mailbox)
+    _seed_token(mailbox.root, skill="synthetic-dispatch", token="dispatch-token",
+                manifest_permissions=["project_notice"], permissions=["project_notice"])
+    first, second = SyntheticMailbox("mail"), SyntheticMailbox("mail")
+    words = first.pending["text"]
+    assert first.deliver(mailbox.host).status_code == 200
+    assert second.deliver(mailbox.host, token="dispatch-token").status_code == 200
+    addresses = [frame["row_address"] for frame in mailbox.frames]
+    assert len(set(addresses)) == 2
+    ctx = SimpleNamespace(drive_root=mailbox.root, task_metadata={}, pending_events=[], task_id="notice-search")
+    quotes = [f'[Program "{name}" (host-signed skill); {address}] {words}'
+              for name, address in zip(("synthetic-mailbox", "synthetic-dispatch"), addresses)]
+    for query, expected in [("SYNTHETIC-MAILBOX", quotes[:1]), ("synthetic-dispatch", quotes[1:]), ("pickup", quotes)]:
+        lines = [line for line in str(_chat_history(ctx, search=query)).splitlines() if words in line]
+        assert len(lines) == len(expected)
+        assert all(any(line.endswith(quote) for line in lines) for quote in expected)
+
+
 def test_reply_and_search_share_the_committed_notice_address(mailbox, monkeypatch):
     from ouroboros.agent import Env
     from ouroboros.chat_chain import resolve_row
@@ -430,6 +451,40 @@ def test_reply_and_search_share_the_committed_notice_address(mailbox, monkeypatc
     source, _ = resolve_row(mailbox.root, address)
     assert source["text"] == "Notice · synthetic-mailbox" and source["agent_note_text"] == words
     assert row_meta(source)["text_chars"] == len(words)
+
+
+def test_saved_notice_reply_keeps_author_and_address_but_no_quote_when_source_cannot_be_read(mailbox, monkeypatch):
+    from ouroboros import chat_chain, chat_references
+    from ouroboros.dialogue_provenance import program_reply_text
+    from ouroboros.store import StoreBusy
+
+    _grant(mailbox)
+    skill = SyntheticMailbox("mail")
+    words = skill.pending["text"]
+    assert skill.deliver(mailbox.host).status_code == 200
+    chat = mailbox.project["chat_id"]
+    address = mailbox.frames[-1]["row_address"]
+    ref = chat_references.resolve_reply(mailbox.root, address)
+    assert ref["snippet"] == "Notice · synthetic-mailbox"  # receipt as seen by old readers
+    owner = {"chat_id": chat, "ts": "2026-12-11T00:00:00Z", "direction": "in", "text": "When?", "reply_to": ref}
+    author = ref["author_label"]
+
+    def unavailable(*args):
+        raise StoreBusy("test source temporarily unreadable")
+
+    with monkeypatch.context() as fault:
+        fault.setattr(chat_chain, "resolve_row", unavailable)
+        fault.setattr(chat_references, "resolve_row", unavailable)
+        current = chat_references.reply_target(mailbox.root, ref, with_source=True)
+        assert current["source_available"] is False and not current.get("snippet")
+        expected = f"[Reply to {author} at {address}; original text not available in this read]"
+        assert program_reply_text(current) == program_reply_text(ref) == expected
+        projected = chat_references.projection_fields(owner, mailbox.root)["reply_to"]
+        assert projected == {**ref, "unresolved": True, "snippet": ""}
+
+    assert chat_references.projection_fields(owner, mailbox.root)["reply_to"] == {**ref, "snippet": words}
+    assert chat_references.projection_fields(owner)["reply_to"]["snippet"] == "Notice · synthetic-mailbox"
+    assert words in program_reply_text(chat_references.reply_target(mailbox.root, ref))
 
 
 def test_live_notice_uses_the_committed_project_when_thread_lens_is_unavailable(mailbox, monkeypatch):

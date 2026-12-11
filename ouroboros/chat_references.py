@@ -95,7 +95,13 @@ def reply_target(drive_root: Any, reference: Any, *, with_source: bool = False) 
     if kind == "late_result":
         return {**base, "program_source": kind}
     if kind:
-        base.update(program_source=kind, snippet=_snippet(quote_words(row)) if row else reference.get("snippet", ""))
+        base["program_source"] = kind
+        if row:
+            base["snippet"] = _snippet(quote_words(row))
+        elif reference.get("project_notice") is True:
+            base["project_notice"] = True  # the stored preview is a receipt, not the program's words
+        else:
+            base["snippet"] = reference.get("snippet", "")
     if not row:
         held = reference.get("text")
         by_value = ({"text": held, **({"attachments": reference["attachments"]} if reference.get("attachments") else {})}
@@ -234,6 +240,19 @@ def _snippet(text) -> str:
     return words if len(words) <= 160 else words[:159].rstrip() + "…"
 
 
+def program_reply_preview(target: Mapping[str, Any]) -> str:
+    """A proved program preview, or a locator: a Project notice's stored receipt contains no quoted words."""
+    from ouroboros.dialogue_provenance import excerpt_citation, program_reply_locator
+
+    address = target["address"]
+    if target.get("project_notice") is True:
+        author = target.get("author") or target.get("author_label") or "a program"
+        return f"[Reply to {author} at {address}; original text not available in this read]"
+    return excerpt_citation(target) or (
+        f"[Program message from {target['author']} at {address}; reply preview, not owner words]\n{target['snippet']}"
+        if target.get("author") and target.get("snippet") else program_reply_locator(target))
+
+
 def drawn_words(text) -> str:
     """The words a question card draws of its Markdown ``text`` (chat_markdown.js), read by the host from the stored
     row, never a client's account: ``markdown_source.markdown_words``. A question's Reply preview and the quote over a
@@ -262,11 +281,11 @@ def _project_notice_preview(root, reply):
 
     try:
         row, _ = resolve_row(root, str(reply.get("address") or ""))
-        if row is not None and project_notice_skill(row):
-            return {**reply, **_preview(project_notice_words(row))}
+        if row is not None and project_notice_skill(row) and (body := project_notice_words(row)):
+            return {**reply, **_preview(body)}
     except (OSError, StoreError, ValueError):
-        pass  # absence or an unreadable source leaves the existing receipt visible
-    return reply
+        pass
+    return {**reply, "snippet": "", "unresolved": True}
 
 
 def project_answer_text(row: dict) -> str:
