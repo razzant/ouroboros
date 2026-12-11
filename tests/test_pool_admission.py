@@ -246,6 +246,32 @@ def test_room_admits_k_starts_and_starting_processes_of_both_lanes_take_their_sh
         4 * GIB, GIB, GIB, 2, 1, "memory_room")
 
 
+def test_a_starts_price_is_its_worker_and_the_view_job_that_loads_it(assigning, monkeypatch):
+    """A start reads its memory view in a job that is gone when the read is (``memory_view_job``), so no process's own
+    size holds it: the job's peak rides its worker's size reading under that reading's own checks, and a start is
+    priced ``T`` plus the largest a live worker reported. ``T`` itself stays the workers' size; a reading of another
+    process, an earlier read or a dead process sizes nothing."""
+    slot = assigning.original
+    slot.rss = {"rss_bytes": GIB, "rss_measure": "current"}
+    machine(monkeypatch, 1 + 6)
+    assert starts() == 6 and pool_admission.view_job_size(workers.WORKERS.values()) == 0
+    assert "view_job_bytes" not in pool_admission.facts()
+    conversation_lane.note_carrier_rss(slot, {"rss_bytes": GIB, "rss_measure": "current", "view_job_bytes": 2 * GIB}, "owner")
+    assert starts() == 2  # 6 GiB of room hold two starts of 1 + 2 GiB
+    facts = pool_admission.facts()
+    assert (facts["typical_worker_bytes"], facts["view_job_bytes"]) == (GIB, 2 * GIB), "two measures, never one sum"
+    # macOS: the first loaded reading after a build carries that build's job; it replaces by the read's own time.
+    reading = {"rss_bytes": GIB, "rss_measure": "current", "loaded": True, "pid": slot.proc.pid, "at": 10.0}
+    conversation_lane.note_loaded_rss(slot, {**reading, "view_job_bytes": GIB}, slot.busy_task_id, handoff(slot))
+    assert pool_admission.view_job_size(workers.WORKERS.values()) == GIB
+    conversation_lane.note_loaded_rss(slot, {**reading, "at": 9.0, "view_job_bytes": 5 * GIB}, slot.busy_task_id, handoff(slot))
+    conversation_lane.note_carrier_rss(slot, {**reading, "pid": 7, "at": 11.0, "phase_generation": handoff(slot),
+                                              "view_job_bytes": 4 * GIB}, slot.busy_task_id, generation=handoff(slot))
+    assert pool_admission.view_job_size(workers.WORKERS.values()) == GIB, "an earlier read or another process sizes nothing"
+    slot.proc.alive = False
+    assert pool_admission.view_job_size(workers.WORKERS.values()) == 0, "a dead process reports nothing"
+
+
 def test_confirmed_critical_pressure_admits_no_start_and_an_unread_verdict_admits_as_before(assigning, monkeypatch):
     """Pressure refuses only a new process. A confirmed critical verdict admits none, the floor included (owner
     choice, 2026-11-14); without it the floor (nothing acting, nothing starting) still admits exactly one, with room

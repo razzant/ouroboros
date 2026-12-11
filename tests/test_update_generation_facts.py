@@ -243,10 +243,27 @@ def test_memory_is_measured_now_and_an_unmapped_block_leaves_it(monkeypatch):
     assert held - freed >= 64 << 20  # a lifetime high-water mark never falls; this measure does
 
 
+@pytest.mark.skipif(sys.platform != "darwin", reason="the kernel's own footprint high-water mark")
+def test_the_macos_footprint_peak_keeps_what_the_current_footprint_gives_back():
+    import mmap
+
+    block = mmap.mmap(-1, 128 << 20)
+    for offset in range(0, len(block), mmap.PAGESIZE):
+        block[offset] = 1
+    held = facts._footprint()
+    block.close()
+    assert held - facts._footprint() >= 64 << 20  # the current measure falls
+    assert facts._footprint(peak=True) >= held  # its lifetime mark does not
+
+
 @pytest.mark.skipif(os.name == "nt", reason="POSIX: Windows ships psutil")
 def test_psutil_or_the_platform_measures_now_and_otherwise_the_peak_is_named_peak(monkeypatch, tmp_path):
     process = SimpleNamespace(memory_info=lambda: SimpleNamespace(rss=7 << 20))
     monkeypatch.setitem(sys.modules, "psutil", SimpleNamespace(Process=lambda: process))
+    monkeypatch.setattr(facts, "sys", SimpleNamespace(platform="darwin"))
+    monkeypatch.setattr(facts, "_footprint", lambda: 9 << 20)
+    assert _MEASURED() == (9 << 20, "footprint")  # macOS with psutil too: its resident size leaves compressed pages out
+    monkeypatch.setattr(facts, "sys", SimpleNamespace(platform="linux"))
     assert _MEASURED() == (7 << 20, "current")
     monkeypatch.setitem(sys.modules, "psutil", None)
     statm = tmp_path / "statm"

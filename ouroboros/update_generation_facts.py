@@ -34,12 +34,18 @@ _STATM = "/proc/self/statm"  # Linux: this process's sizes in pages; the second 
 def _rss() -> tuple[int | None, str]:
     """This process's memory, measured in-process and named for what it is.
 
-    No subprocess or census on a direct/duty producer. psutil (shipped on Windows) gives the current
-    resident size; macOS the current physical footprint (``_footprint``: what the kernel charges the
-    process, compressed pages included, so pressure never hides it), labelled ``footprint``; Linux the
+    No subprocess or census on a direct/duty producer. macOS gives the current physical footprint
+    (``_footprint``: what the kernel charges the process, compressed pages included, so pressure never
+    hides it), labelled ``footprint``, whether or not psutil is installed there (its resident size leaves
+    the compressed pages out); psutil (shipped on Windows) the current resident size; Linux the
     current resident size (``_STATM``). Elsewhere, or when that read fails, the stdlib's lifetime
     high-water mark is labelled ``peak``, never presented as current.
     """
+    try:
+        if sys.platform == "darwin":
+            return _footprint(), "footprint"
+    except (OSError, AttributeError):
+        pass
     try:
         import psutil
         return psutil.Process().memory_info().rss, "current"
@@ -48,8 +54,6 @@ def _rss() -> tuple[int | None, str]:
     except Exception:
         return None, "unobserved"
     try:
-        if sys.platform == "darwin":
-            return _footprint(), "footprint"
         if sys.platform.startswith("linux"):
             return int(pathlib.Path(_STATM).read_bytes().split()[1]) * os.sysconf("SC_PAGE_SIZE"), "current"
     except (OSError, ValueError, IndexError, AttributeError):
