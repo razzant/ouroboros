@@ -348,13 +348,15 @@ def _record_and_emit_empty_response(
     else:
         status = "infra_failed" if (is_provider_glitch and not permanent) else "failed"
         reason = event_type
-        # Cooldown signal for the F1 fallback gate (see helper; not a retry change); exhaustion never cools.
+        # Failure kind surfaced to recovery on empty/body-error replies; exhaustion never triggers transient recovery.
         kind = ("llm_output_exhausted" if exhausted else "content_filter" if refused
                 else _cooldown_kind_for_empty_response(body_error, event_type))
     accumulated_usage.update({
         "_last_llm_error": _short_error_text(log_msg), "execution_status": status,
         "reason_code": reason, "_last_llm_error_kind": kind, "_last_llm_attempt_custody": "",  # a response arrived
     })
+    accumulated_usage.pop("_last_llm_retry_after_sec", None)
+    accumulated_usage.pop("_last_llm_other_clean_accounts", None)
     if exhausted:  # this attempt's own facts for the next round's host fact (loop.run_llm_loop)
         capture = last_physical_attempt_capture()  # the response's own receipt, read as send_clock reads it
         sent = capture.max_completion_tokens if capture is not None and capture.state in {"settled", "dispatched"} else None
@@ -373,14 +375,8 @@ def _record_and_emit_empty_response(
 
 
 def _cooldown_kind_for_empty_response(body_error: Dict[str, Any], event_type: str) -> str:
-    """Pick the kind exposed as ``_last_llm_error_kind`` for the F1 fallback-chain cooldown
-    gate on an empty/body-error response, from the caller's validated body error ({} when
-    there is none). PREFER the provider body-error kind (a 429 surfaces as ``rate_limit``)
-    so a rate-limited model cools down regardless of finish_reason; otherwise fall back to
-    ``event_type`` (``provider_incomplete_response`` cools; ``provider_body_error`` /
-    ``llm_empty_response`` are not in the cooldown set, so they correctly do not). Purely
-    the cooldown SIGNAL — it does not change the same-model transient-retry layering (the
-    primary keeps its full plan-preserved budget; cooldown is the second layer)."""
+    """Pick the failure kind exposed on an empty/body-error response, preferring the validated
+    provider body-error kind (e.g. `rate_limit` / `provider_transient`) over `event_type`."""
     body_kind = str(body_error.get("kind") or "")
     if body_error:
         if _output_or_body_size_message(str(body_error.get("message") or "")):
@@ -390,7 +386,8 @@ def _cooldown_kind_for_empty_response(body_error: Dict[str, Any], event_type: st
 
 def _retry_backoff_sec(attempt: int, is_transient: bool) -> float:
     from ouroboros.failure_classification import jittered_backoff_sec
-    return jittered_backoff_sec(min(2.0 ** attempt * 4, _TRANSIENT_BACKOFF_CAP_SEC if is_transient else 30.0))
+    cap = _TRANSIENT_BACKOFF_CAP_SEC if is_transient else 30.0
+    return jittered_backoff_sec(min(2.0 ** attempt * 4, cap), cap_sec=cap)
 
 
 def _sleep_within_deadline(
@@ -678,7 +675,15 @@ def classify_llm_exception(exc: Exception, safe_error: str = "") -> LlmErrorClas
     if getattr(exc, "code", "") == "model_substituted": return LlmErrorClassification("model_substituted", False, 0, exc.code)  # a well-formed request the route answered with another model: chain-eligible, never cools the requested one
     from ouroboros.failure_classification import classify_claudexor_failure_fact, extract_retry_after_sec
     status_code = _exception_status_code(exc)
+    if _is_provider_policy_refusal(exc):
+        answer = provider_answer(exc)
+        pcode = _exception_provider_code(typed_values(exc, answer), answer.own_codes(), not status_code or status_code in SIZE_REFUSAL_STATUSES)
+        return LlmErrorClassification(PROVIDER_POLICY_REFUSAL, False, status_code, pcode or PROVIDER_POLICY_REFUSAL)
     if (cx := classify_claudexor_failure_fact(exc, status_code)) is not None:
+        if cx[0] == "context_overflow":
+            ans = provider_answer(exc)
+            said = (size_refusal(ans, status_code, [cx[3]]) or (*[""] * 2, *ans.innermost()))[2:]
+            return LlmErrorClassification("context_overflow", False, cx[2], cx[3], basis="typed", said=said)
         return LlmErrorClassification(cx[0], cx[1], cx[2], cx[3], retry_after_sec=cx[4], reset_at=cx[5])
     if getattr(exc, "code", "") in {"unsupported_parameter", "invalid_continuation", "auth_changed", "model_unavailable", "model_source_unavailable", "model_catalog_identity_mismatch", "model_capability_refused", "model_retry_invalid"}:
         return LlmErrorClassification("bad_request", False, status_code, exc.code)
@@ -718,7 +723,7 @@ def classify_llm_exception(exc: Exception, safe_error: str = "") -> LlmErrorClas
     if getattr(exc, "qwencloud_attempt", False):  # this send's own target was QwenCloud's (ouroboros.qwencloud)
         vendor, vendor_code = qwencloud_refusal(status_code, values)
         if vendor:  # its token-rate quota waits like any rate limit; its billing refusals are final
-            return LlmErrorClassification("provider_transient" if vendor == "rate" else "quota_exhausted", vendor == "rate", status_code, vendor_code)
+            return LlmErrorClassification("provider_transient" if vendor == "rate" else "quota_exhausted", vendor == "rate", status_code, vendor_code, retry_after_sec=retry_after if vendor == "rate" else None)
     provider_kind = _provider_code_kind(provider_code)
     # Named codes and numeric auth/quota codes are typed authority. Only a
     # numeric code that maps to generic bad_request defers to the semantic body
@@ -907,14 +912,8 @@ def _record_llm_call_error(
     ctx.accumulated_usage["_last_llm_failure"] = failure  # reuse this attempt's row, not the wait's kind
     ctx.accumulated_usage.update(_last_llm_error=failure["error"], _last_llm_resource_refusal=failure["resource_refusal"],
                                  _last_llm_error_kind=classification.kind, _last_llm_retry_same_request=will_retry, _last_llm_attempt_custody=custody_fields.get("attempt_custody_state", ""))
-    from ouroboros.failure_classification import claudexor_other_clean_accounts
-    other_clean = claudexor_other_clean_accounts(error)
-    for fkey, ukey, val in (("retry_after_sec", "_last_llm_retry_after_sec", classification.retry_after_sec),
-                            ("other_clean_accounts_available", "_last_llm_other_clean_accounts", other_clean)):
-        if val is not None:
-            failure[fkey] = ctx.accumulated_usage[ukey] = val
-        else:
-            ctx.accumulated_usage.pop(ukey, None)
+    from ouroboros.failure_classification import stamp_failure_classification_fields
+    stamp_failure_classification_fields(error, classification, failure, ctx.accumulated_usage)
     if classification.reset_at:  # a disclosed fact for the terminal hint, never a retry schedule
         ctx.accumulated_usage["_last_llm_reset_at"] = classification.reset_at
     else:
@@ -966,14 +965,19 @@ def _stop_after_llm_error(ctx: _LlmErrorContext, sent: Any = None) -> bool:
         return True
     if error_kind == "provider_outcome_unknown":
         return True
+    if error_kind == "provider_transient" and accumulated_usage.get(TRANSPORT_WAIT_REDIAL_KEY):
+        return True  # an open wait episode paces one physical send per redial, not a fresh 6-attempt burst
     from ouroboros.failure_classification import decide_inline_retry_backoff
+    from ouroboros.loop_transport import inline_presence
+    tool_ctx = getattr(current_model_wait(), "tool_context", None)
+    can_wait = not bool(getattr(tool_ctx, "exact_model_route", False) or inline_presence(tool_ctx))
     timed_out = bool(ctx.configured_api_child and failure.get("explicit_timeout") and failure.get("model_output_received"))
     backoff, attempt_budget = decide_inline_retry_backoff(
         attempt=ctx.attempt, round_id=ctx.round_id, max_retries=ctx.max_retries,
         transient_budget=ctx.transient_budget, is_transient=(error_kind in _TRANSIENT_RETRY_KINDS),
         timed_out=timed_out, error_kind=error_kind, accumulated_usage=accumulated_usage,
         transient_cap_sec=_TRANSIENT_BACKOFF_CAP_SEC, subscription_window_kind=SUBSCRIPTION_WINDOW_EXHAUSTED,
-        floor_backoff_fn=_retry_backoff_sec,
+        can_episode_wait=can_wait, is_pinned=bool(ctx.requested_profile), floor_backoff_fn=_retry_backoff_sec,
     )
     if timed_out:  # recorded before any sleep: a repeat the loop ceiling or the deadline refuses still hands over
         first = dict(failure, provider_code="403") if recorded_stream_403(failure) else dict(failure)
@@ -1197,6 +1201,7 @@ def _take_response_facts(usage: Dict[str, Any], msg: Dict[str, Any], accumulated
     accumulated_usage["_model_substitutions"] = model_facts.get("substituted") or []
     for stale in ("_last_llm_error", "_last_llm_error_kind", "_last_llm_failure", "_acting_route_failure", "_last_llm_retry_same_request",
                   "_last_llm_status_code", "_last_llm_provider_code", "_last_llm_provider_message",
+                  "_last_llm_retry_after_sec", "_last_llm_other_clean_accounts", "_round_retry_budget",
                   "_last_llm_provider_fields", "_last_llm_provider_answer", "_last_llm_provider_message_cut", "_last_llm_provider_call_id", "_last_llm_resource_refusal",
                   "_last_llm_output_exhausted", "_last_llm_attempt_custody", "_last_llm_size_refusal"):
         accumulated_usage.pop(stale, None)
@@ -1317,7 +1322,7 @@ def call_llm_with_retry(
     _replace_response_meta(response_meta_out)
     drive_root = pathlib.Path(drive_logs).parent
     for key in (RETRY_WALL_EXHAUSTED_KEY, RETRY_ATTEMPTS_SPENT_KEY, REFUSED_CANDIDATE_KEY, REBOUND_PHYSICAL_CONTEXT_KEY,
-                MAX_ASK_ATTEMPTS_KEY):
+                MAX_ASK_ATTEMPTS_KEY, "_last_llm_retry_after_sec", "_last_llm_other_clean_accounts"):
         accumulated_usage.pop(key, None)  # last-invocation markers (see the keys)
     execution_id = str(accumulated_usage.setdefault("execution_id", new_execution_id()))
     round_id = f"{execution_id}:round:{round_idx}"

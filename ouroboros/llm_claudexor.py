@@ -35,7 +35,7 @@ from ouroboros.send_clock import stamp_clock_note
 from ouroboros.llm_substitution import (
     CONTINUATION_ENGINE_KEY, AccountRotation, CapabilityRetry, SubstitutionBudget,
     _PROCESSING_REPLACEMENT, _processing_replacement_key, replacing_processing_repair as replacing_processing_repair,
-    binds_continuations, capability_refusal_text, sought_continuation, substitution_fact, send_account)
+    binds_continuations, capability_refusal_text, clear_avoided_profiles, sought_continuation, substitution_fact, send_account)
 from ouroboros.model_wait import (ModelWaitInterrupted, accepted_operation_scope, current_model_wait,
                                   dispatch_deadline_remaining_sec, prepared_call_scope)
 from ouroboros.observability import persist_call, update_call_manifest_metadata
@@ -1083,8 +1083,6 @@ class _ModelInvocation:
             # The engine proved this reply complete and no native continuation (message or turn) carries it: only
             # ordinary call admission reads this (``loop_output_exhaustion``). The finish stays unstated, as before.
             usage["claudexor"]["stateless_completed"] = True
-        from ouroboros.llm_substitution import clear_avoided_profiles
-        clear_avoided_profiles(self.target, {"cache_affinity": (self.payload.get("options") or {}).get("cacheKey")})
         message = copy.deepcopy(message)
         bind_continuation_engine(message, turn_engine_identity(self.gateway))
         return message, usage
@@ -1356,7 +1354,9 @@ def chat_claudexor(target: dict, messages: list, tools: list | None, **parameter
                         payload = _request(target, payload["messages"], payload["tools"], {**(prepared or parameters), "_no_account_preference": True})
                         continue
                     adopt_turn_state((prepared or parameters).get("model_turn_state"), invocation.payload, result)
-                return capability.disclose(rotation.disclose(substitution.disclose(invocation.finish(result))))
+                out = capability.disclose(rotation.disclose(substitution.disclose(invocation.finish(result))))
+                clear_avoided_profiles(target, parameters)
+                return out
         except ClaudexorModelNotDispatched as error:
             all_operations_not_started &= getattr(getattr(error, "physical_attempt_capture", None), "state", None) == "released"
             error.presence_all_operations_not_started = all_operations_not_started
@@ -1532,7 +1532,9 @@ async def chat_claudexor_async(target: dict, messages: list, tools: list | None,
                         payload = _request(target, payload["messages"], payload["tools"], {**(prepared or parameters), "_no_account_preference": True})
                         continue
                     adopt_turn_state((prepared or parameters).get("model_turn_state"), invocation.payload, result)
-                return capability.disclose(rotation.disclose(substitution.disclose(await invocation.offload(invocation.finish, result))))
+                out = capability.disclose(rotation.disclose(substitution.disclose(await invocation.offload(invocation.finish, result))))
+                clear_avoided_profiles(target, parameters)
+                return out
         except ClaudexorModelNotDispatched as error:
             all_operations_not_started &= getattr(getattr(error, "physical_attempt_capture", None), "state", None) == "released"
             error.presence_all_operations_not_started = all_operations_not_started

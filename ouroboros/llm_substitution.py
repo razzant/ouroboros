@@ -79,7 +79,7 @@ if TYPE_CHECKING:
     from ouroboros.context_window import WindowRecord
 
 _FAILED_PROFILE = contextvars.ContextVar("claudexor_failed_profile", default=())
-_AVOID_PROFILES: contextvars.ContextVar[tuple] = contextvars.ContextVar("claudexor_avoid_profiles", default=())
+_AVOID_PROFILES: contextvars.ContextVar[Optional[dict]] = contextvars.ContextVar("claudexor_avoid_profiles", default=None)
 _PROCESSING_REPLACEMENT: contextvars.ContextVar[tuple | None] = contextvars.ContextVar(
     "claudexor_processing_replacement", default=None)
 _PER_SUBJECT_REFUSALS = frozenset({
@@ -110,11 +110,9 @@ def replacing_processing_repair(key: tuple | None) -> Iterator[None]:
 def _profile_key(target: dict, parameters: dict) -> tuple:
     return (parameters.get("cache_affinity"), target["source"], target["resolved_model"])
 
-
 def failed_account_preference(target: dict, parameters: dict) -> str:
     failed = _FAILED_PROFILE.get()
     return failed[3] if len(failed) == 4 and failed[:3] == _profile_key(target, parameters) else ""
-
 
 def take_failed_account_preference(target: dict, parameters: dict) -> str:
     profile = failed_account_preference(target, parameters)
@@ -122,18 +120,30 @@ def take_failed_account_preference(target: dict, parameters: dict) -> str:
         _FAILED_PROFILE.set(())
     return profile
 
+@contextlib.contextmanager
+def avoid_profiles_scope():
+    """Re-entrant round-scoped multi-key avoidance map so retries never snap back and failed rounds never leak."""
+    if _AVOID_PROFILES.get() is not None:
+        yield
+        return
+    token = _AVOID_PROFILES.set({})
+    try:
+        yield
+    finally:
+        _AVOID_PROFILES.reset(token)
 
 def avoided_account_profiles(target: dict, parameters: dict, *, consume: bool = False) -> frozenset[str]:
-    key, saved = _profile_key(target, parameters), _AVOID_PROFILES.get()
-    profiles = saved[1] if len(saved) == 2 and saved[0] == key else frozenset()
+    key, scope = _profile_key(target, parameters), _AVOID_PROFILES.get()
+    profiles = scope.get(key, frozenset()) if isinstance(scope, dict) else frozenset()
     legacy = (take_failed_account_preference if consume else failed_account_preference)(target, parameters)
     return profiles | ({legacy} if legacy else frozenset())
 
-
 def clear_avoided_profiles(target: dict, parameters: dict) -> None:
-    saved = _AVOID_PROFILES.get()
-    if len(saved) == 2 and saved[0] == _profile_key(target, parameters):
-        _AVOID_PROFILES.set(())
+    key, scope = _profile_key(target, parameters), _AVOID_PROFILES.get()
+    if isinstance(scope, dict) and key in scope:
+        _AVOID_PROFILES.set({k: v for k, v in scope.items() if k != key})
+    if failed_account_preference(target, parameters):
+        _FAILED_PROFILE.set(())
 
 
 _IDENTITY = ("source", "model", "credentialProfileId", "accountFingerprint")
@@ -351,11 +361,14 @@ def remember_failed_profile(target: dict, parameters: dict, error: Any) -> None:
     profile_id = should_avoid_failed_profile(
         target, parameters, error,
         non_provider_failures=_NON_PROVIDER_FAILURES, per_subject_refusals=_PER_SUBJECT_REFUSALS)
-    if profile_id:
-        expected = _profile_key(target, parameters)
-        saved = _AVOID_PROFILES.get()
-        prior = saved[1] if len(saved) == 2 and saved[0] == expected else frozenset()
-        _AVOID_PROFILES.set((expected, prior | {profile_id}))
+    if not profile_id:
+        return
+    expected = _profile_key(target, parameters)
+    scope = _AVOID_PROFILES.get()
+    if isinstance(scope, dict):
+        _AVOID_PROFILES.set({**scope, expected: scope.get(expected, frozenset()) | {profile_id}})
+    else:
+        _FAILED_PROFILE.set((*expected, profile_id))
 
 
 def same_route_refusal(accumulated_usage: dict, *, compare_output_limit: bool = False) -> bool:

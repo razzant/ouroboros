@@ -644,8 +644,21 @@ def project_declared_system_prefix(
     return projected
 
 
-def reset_native_messages(messages: list, route: dict, *, source: str, model: str) -> tuple[list, list]:
-    """Apply an already-authorized account reset without replacing source content."""
+def _has_canonical_turn_content(message: dict) -> bool:
+    """True when stripping `nativeContinuation` leaves canonical text/tool calls (or non-assistant row)."""
+    if message.get("role") != "assistant":
+        return True
+    content = message.get("content")
+    if isinstance(content, str) and content.strip():
+        return True
+    if isinstance(content, list) and any(bool(item) for item in content):
+        return True
+    return bool(message.get("tool_calls"))
+
+
+def reset_native_messages(messages: list, route: dict, *, source: str, model: str) -> tuple[list, list | None]:
+    """Apply an already-authorized account reset without replacing source content.
+    Fails closed (`changed=None`) if any affected assistant row is opaque-only (no canonical content/tools)."""
     changed = []
     prepared = copy.deepcopy(messages)
     for message in prepared:
@@ -657,36 +670,38 @@ def reset_native_messages(messages: list, route: dict, *, source: str, model: st
                 and route.get("model") in (None, model)
                 and any(route.get(key) and old.get(key) and route[key] != old[key]
                         for key in ("credentialProfileId", "accountFingerprint"))):
+            if not _has_canonical_turn_content(message):
+                return prepared, None
             changed.append({"old_route": old, "new_route": route})
             message.pop("nativeContinuation")
     return prepared, changed
 
 
-def drop_source_native_messages(messages: list, *, source: str) -> tuple[list, list]:
+def drop_source_native_messages(messages: list, *, source: str) -> tuple[list, list | None]:
     """Send one source's history without its continuations, keeping the content.
-
-    The account-reset above answers a route that MOVED. This answers a route
-    that refused its own continuation while standing still — an engine that
-    binds a continuation to the model that produced it cannot replay it once
-    another model answered on the same account. The canonical content and tool
-    calls are the message either way, so nothing the caller said is lost.
-    """
+    Fails closed (`changed=None`) if any affected assistant row is opaque-only."""
     changed = []
     prepared = copy.deepcopy(messages)
     for message in prepared:
         native = message.get("nativeContinuation")
         if isinstance(native, dict) and (native.get("route") or {}).get("source") == source:
+            if not _has_canonical_turn_content(message):
+                return prepared, None
             changed.append({"old_route": native.get("route") or {}, "new_route": {}})
             message.pop("nativeContinuation")
     return prepared, changed
 
 
 def reset_native_payload(payload: dict, route: dict, *, source: str, model: str, turn_state: Any = None):
-    """Apply an authorized no-start reset to both continuation surfaces."""
+    """Apply an authorized no-start reset to both continuation surfaces; fail closed on opaque-only turns."""
     messages, changed = reset_native_messages(
         payload["messages"], route, source=source, model=model)
+    if changed is None:
+        return None
     if not changed:
         messages, changed = drop_source_native_messages(payload["messages"], source=source)
+        if changed is None:
+            return None
     slot = payload.get("nativeContinuation")
     if not changed and not isinstance(slot, dict):
         return None

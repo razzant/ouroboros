@@ -144,8 +144,9 @@ def test_spent_daemon_burst_waits_on_its_model_instead_of_walking(env, tmp_path,
 
     assert text == f"answer from {PRIMARY}"
     assert llm.sent == [PRIMARY] * 6  # the same-route burst of three, then one send per free redial
-    # The burst's 4 s and 8 s waits wake for owner words like the episode's three redial waits that follow.
-    assert env.sleeps["burst"] == [] and env.sleeps["episode"][:2] == [4.0, 8.0] and len(env.sleeps["episode"]) == 5
+    # The burst's ~4 s and ~8 s waits (+-25% jitter) wake for owner words like the episode's three redial waits that follow.
+    assert (env.sleeps["burst"] == [] and len(env.sleeps["episode"]) == 5
+            and all(0.75 * b <= s <= 1.25 * b for s, b in zip(env.sleeps["episode"][:2], (4.0, 8.0))))
     assert _wait_phases(tmp_path) == ["entered", "waiting", "waiting", "waiting", "recovered"]
     assert not any("Fallback" in note for note in notes)  # no candidate was announced, prepared or adopted
     assert getattr(registry._ctx, "route_wait_on_primary", False) is False  # no declared wait was invented

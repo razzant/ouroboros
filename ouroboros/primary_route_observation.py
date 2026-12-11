@@ -307,8 +307,13 @@ def route_facts_text(tool_ctx, *, model: str, use_local: bool, role: str, failed
                  if failure.get("error") else "")
     acting = (route_binding(model, use_local, role, overrides=overrides) if own_call is None
               else (*call_route(own_call, model, use_local), call_account(own_call)))
+    from ouroboros.deadline_utils import parse_deadline_ts
     from ouroboros.failure_classification import reopen_iso_from_retry_after
-    reopen = reopen_iso_from_retry_after(failure.get("retry_after_sec"))
+    reopen = str(failure.get("retry_after_until_iso") or "")
+    if not reopen and failure.get("retry_after_sec"):
+        ts_dt = parse_deadline_ts(failure.get("ts"))
+        reopen = reopen_iso_from_retry_after(
+            failure.get("retry_after_sec"), now_ts=ts_dt.timestamp() if ts_dt is not None else None)
     other_clean = failure.get("other_clean_accounts_available")
     sibling_note = ("; no clean sibling account reported" if other_clean is False
                     else "; clean sibling account reported" if other_clean is True else "")
@@ -649,7 +654,7 @@ def terminal_display_cause(usage: dict, round_idx) -> str:
 
 def unasked_refusal_row(usage: dict, model: str, use_local: bool) -> str:
     """The feed's row for the acting route's content refusal when no configured route is asked after it (none
-    configured, every one cooling, an exact route, a declared wait): the refusal and its words, no attempt claimed."""
+    configured, an exact route, a declared wait): the refusal and its words, no attempt claimed."""
     from ouroboros.loop_transport import fallback_reason_text
 
     kept = (usage.get(ROUND_REFUSALS_KEY) or [{}])[-1]

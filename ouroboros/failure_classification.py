@@ -4,8 +4,7 @@ Single SSOT shared by Main (`loop_llm_call`, `loop_model_call`, `loop_transport`
 Safety (`safety`), and route observation (`primary_route_observation`). Reads
 Claudexor's adapter-owned `problem.context.failure` when present and extracts
 vendor `Retry-After` / `retry-after-ms` across all providers (Claudexor, OpenRouter,
-OpenAI, Anthropic, local HTTP 503). Pure facts and physical pacing bounds — no
-semantic heuristics or cooldown timers.
+OpenAI, Anthropic, QwenCloud, local HTTP 503). Pure facts and physical pacing bounds.
 """
 
 from __future__ import annotations
@@ -22,8 +21,7 @@ from ouroboros.config import runtime_setting
 
 # Physical upper bound for parsed vendor Retry-After values (1 year).
 _MAX_RETRY_AFTER_SEC = 365.0 * 86_400.0
-# Physical upper clamp for one interruptible vendor Retry-After wait step (15 min).
-MAX_VENDOR_WAIT_SEC = 15.0 * 60.0
+_MAX_RETRY_AFTER_MS = int(_MAX_RETRY_AFTER_SEC * 1000)
 _NONNEG_NUM_RE = re.compile(r"^\d+(?:\.\d+)?$")
 _SIGNED_NUM_RE = re.compile(r"^[+-]?\d+(?:\.\d+)?$")
 _ALPHA_RE = re.compile(r"[A-Za-z]")
@@ -45,17 +43,14 @@ CLAUDEXOR_FAILURE_CAUSES = frozenset({
     "unknown",
 })
 
-# Display sentences for typed failure causes when legacy diagnosticVendorType is absent.
-FAILURE_CAUSE_DISPLAY = {
-    "overload": "The provider reported server overload.",
-    "server_error": "The provider reported a server error.",
-    "rate_limit": "The provider reported a rate limit.",
-    "quota": "The provider reported that its usage limit was reached.",
-    "auth": "The provider rejected the account credentials.",
-    "billing": "The provider reported a billing limit.",
-    "capability": "The selected account cannot serve the requested model.",
-    "context_overflow": "The provider reported that the request exceeded the context window.",
-}
+# Canonical overload wire codes normalized to `server_is_overloaded` at display boundaries.
+OVERLOAD_WIRE_CODES = frozenset({
+    "server_is_overloaded",
+    "server_overloaded",
+    "overloaded_error",
+    "service_unavailable_error",
+    "overload",
+})
 
 
 def _header_value(headers: Any, name: str) -> Optional[str]:
@@ -87,7 +82,10 @@ def parse_retry_after_header(headers: Any, *, now_ts: Optional[float] = None) ->
     """
     ms_raw = _header_value(headers, "retry-after-ms")
     if ms_raw and _NONNEG_NUM_RE.match(ms_raw):
-        val = float(ms_raw) / 1000.0
+        try:
+            val = float(ms_raw) / 1000.0
+        except OverflowError:
+            return _MAX_RETRY_AFTER_SEC
         if math.isfinite(val) and val >= 0.0:
             return min(val, _MAX_RETRY_AFTER_SEC)
 
@@ -95,7 +93,10 @@ def parse_retry_after_header(headers: Any, *, now_ts: Optional[float] = None) ->
     if not raw:
         return None
     if _NONNEG_NUM_RE.match(raw):
-        val = float(raw)
+        try:
+            val = float(raw)
+        except OverflowError:
+            return _MAX_RETRY_AFTER_SEC
         if math.isfinite(val) and val >= 0.0:
             return min(val, _MAX_RETRY_AFTER_SEC)
         return None
@@ -114,26 +115,45 @@ def parse_retry_after_header(headers: Any, *, now_ts: Optional[float] = None) ->
 def _ms_to_sec(value: Any) -> Optional[float]:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    if not math.isfinite(value) or value < 0:
+    if isinstance(value, int):
+        if value < 0:
+            return None
+        if value >= _MAX_RETRY_AFTER_MS:
+            return _MAX_RETRY_AFTER_SEC
+        return float(value) / 1000.0
+    if not math.isfinite(value) or value < 0.0:
         return None
     return min(float(value) / 1000.0, _MAX_RETRY_AFTER_SEC)
 
 
+def _is_claudexor_error(exc: Any) -> bool:
+    from ouroboros.llm_claudexor import ClaudexorModelError
+    return isinstance(exc, ClaudexorModelError)
+
+
+def _valid_failure_dict(raw: Any) -> dict:
+    if not isinstance(raw, dict):
+        return {}
+    cause = raw.get("cause")
+    return raw if isinstance(cause, str) and cause in CLAUDEXOR_FAILURE_CAUSES else {}
+
+
 def claudexor_failure_fact(exc: Any) -> dict:
-    """Return the validated `problem.context.failure` dict from a Claudexor error, else `{}`."""
-    direct = getattr(exc, "failure", None)
-    if isinstance(direct, dict) and direct.get("cause") in CLAUDEXOR_FAILURE_CAUSES:
+    """Return the validated `problem.context.failure` dict from a settled/known Claudexor error, else `{}`."""
+    if not _is_claudexor_error(exc) or getattr(exc, "code", "") == "model_outcome_unknown":
+        return {}
+    direct = _valid_failure_dict(getattr(exc, "failure", None))
+    if direct:
         return direct
     problem = getattr(exc, "problem", None)
     context = problem.get("context") if isinstance(problem, dict) else None
-    failure = context.get("failure") if isinstance(context, dict) else None
-    if isinstance(failure, dict) and failure.get("cause") in CLAUDEXOR_FAILURE_CAUSES:
-        return failure
-    return {}
+    return _valid_failure_dict(context.get("failure") if isinstance(context, dict) else None)
 
 
 def claudexor_other_clean_accounts(exc: Any) -> Optional[bool]:
-    """Return `otherCleanAccountsAvailable` boolean when asserted by Claudexor, else None."""
+    """Return `otherCleanAccountsAvailable` boolean when asserted by a known Claudexor error, else None."""
+    if not _is_claudexor_error(exc) or getattr(exc, "code", "") == "model_outcome_unknown":
+        return None
     val = getattr(exc, "other_clean_accounts_available", None)
     if isinstance(val, bool):
         return val
@@ -143,30 +163,39 @@ def claudexor_other_clean_accounts(exc: Any) -> Optional[bool]:
 
 
 def extract_retry_after_sec(exc: Any, *, now_ts: Optional[float] = None) -> Optional[float]:
-    """Extract finite nonnegative vendor Retry-After seconds from any provider exception."""
+    """Extract vendor `Retry-After` delay (seconds) across ALL providers:
+    1. Known Claudexor `error.retry_after_sec` / `problem.context.failure.retryAfterMs` / `context.retryAfterMs`
+    2. Direct exception `retry_after_sec` attribute (e.g. OllamaRouteUnsettledError)
+    3. HTTP response headers (`response.headers` or `headers`) on OpenRouter/OpenAI/Anthropic/local errors.
+    """
+    if getattr(exc, "code", "") == "model_outcome_unknown":
+        return None
     direct = getattr(exc, "retry_after_sec", None)
-    if isinstance(direct, (int, float)) and not isinstance(direct, bool) and math.isfinite(direct) and direct >= 0:
+    if isinstance(direct, (int, float)) and not isinstance(direct, bool) and math.isfinite(direct) and direct >= 0.0:
         return min(float(direct), _MAX_RETRY_AFTER_SEC)
-    fact = claudexor_failure_fact(exc)
-    if (sec := _ms_to_sec(fact.get("retryAfterMs"))) is not None:
-        return sec
-    problem = getattr(exc, "problem", None)
-    context = problem.get("context") if isinstance(problem, dict) else None
-    if isinstance(context, dict) and (sec := _ms_to_sec(context.get("retryAfterMs"))) is not None:
-        return sec
+
+    if _is_claudexor_error(exc):
+        fact = claudexor_failure_fact(exc)
+        if (sec := _ms_to_sec(fact.get("retryAfterMs"))) is not None:
+            return sec
+        problem = getattr(exc, "problem", None)
+        context = problem.get("context") if isinstance(problem, dict) else None
+        if isinstance(context, dict) and (sec := _ms_to_sec(context.get("retryAfterMs"))) is not None:
+            return sec
+
     response = getattr(exc, "response", None)
     headers = getattr(response, "headers", None) if response is not None else getattr(exc, "headers", None)
-    return parse_retry_after_header(headers, now_ts=now_ts)
+    if headers is not None:
+        return parse_retry_after_header(headers, now_ts=now_ts)
+    return None
 
 
 def classify_claudexor_failure_fact(
-    exc: Any, status_code: Optional[int],
+    exc: Any,
+    status_code: Optional[int],
 ) -> Optional[Tuple[str, bool, Optional[int], str, Optional[float], str]]:
-    """Classify a Claudexor error from its adapter-owned `problem.context.failure`.
-
-    Returns `(kind, retry_same_request, status_code, provider_code, retry_after_sec, reset_at)`
-    or `None` when the exception carries no typed failure fact (older/remote engine fallback).
-    """
+    """Map Claudexor's typed `problem.context.failure` to `(kind, retry_same, status, provider_code, retry_after_sec, reset_at)`.
+    Returns None when absent, unknown, or `context_overflow` (so the size-refusal classifier preserves `basis="typed"` and `said`)."""
     fact = claudexor_failure_fact(exc)
     cause = str(fact.get("cause") or "")
     if not cause or cause == "unknown":
@@ -203,11 +232,14 @@ def classify_claudexor_failure_fact(
     return None
 
 
-def jittered_backoff_sec(base_sec: float) -> float:
-    """Apply bounded +-25% jitter to blind exponential floor backoff (never to vendor Retry-After)."""
+def jittered_backoff_sec(base_sec: float, *, cap_sec: Optional[float] = None) -> float:
+    """Apply bounded +-25% jitter to blind exponential floor backoff, clamped to `cap_sec`."""
     if base_sec <= 0.0:
         return 0.0
-    return round(float(base_sec) * random.uniform(0.75, 1.25), 3)
+    val = float(base_sec) * random.uniform(0.75, 1.25)
+    if cap_sec is not None and cap_sec > 0.0:
+        val = min(val, float(cap_sec))
+    return round(val, 3)
 
 
 def reopen_iso_from_retry_after(retry_after_sec: Optional[float], *, now_ts: Optional[float] = None) -> str:
@@ -251,7 +283,7 @@ def claudexor_error_fields(problem: dict, *, unknown: bool) -> Tuple[dict, str, 
     if unknown or not isinstance(problem, dict):
         return {}, "", None, None
     context = problem.get("context") or {}
-    raw_failure = context.get("failure") if isinstance(context, dict) and isinstance(context.get("failure"), dict) else {}
+    raw_failure = _valid_failure_dict(context.get("failure") if isinstance(context, dict) else None)
     cause = str(raw_failure.get("cause") or "")
     retry_sec = _ms_to_sec(raw_failure.get("retryAfterMs", context.get("retryAfterMs") if isinstance(context, dict) else None))
     other = raw_failure.get("otherCleanAccountsAvailable")
@@ -271,38 +303,37 @@ def should_avoid_failed_profile(
     non_provider_failures: Any,
     per_subject_refusals: Any,
 ) -> str:
-    """Return `profile_id` to add to round-scoped avoidance, or `''` to keep current binding.
+    """Return `profile_id` to avoid on Auto retry, or `''` to keep the current warm binding.
 
-    Implements approved 1A: preserves warm bound account when `otherCleanAccountsAvailable`
-    is explicitly False on overload/server_error; matches `route.model` OR `context.requestedModel`.
+    Implements approved 1A: on typed overload/server_error, drops bound Auto preference ONLY
+    when an affirmative clean sibling exists (`otherCleanAccountsAvailable is True`), keeping
+    warm prefix & continuation when no sibling exists or sibling availability is unproven.
+    Independently matches `route.model` or `context.requestedModel` against `resolved_model`.
     """
-    fact = claudexor_failure_fact(error)
-    cause = str(fact.get("cause") or "")
-    if cause in {"overload", "server_error"} and claudexor_other_clean_accounts(error) is False:
+    if getattr(error, "code", "") == "model_outcome_unknown":
         return ""
     route = getattr(error, "route", None) or {}
     problem = getattr(error, "problem", None)
     context = problem.get("context") if isinstance(problem, dict) else None
-    err_model = route.get("model") or (context.get("requestedModel") if isinstance(context, dict) else None)
+    requested_model = context.get("requestedModel") if isinstance(context, dict) else None
+    resolved = target["resolved_model"]
+    model_matches = resolved in (route.get("model"), requested_model)
     affinity = parameters.get("cache_affinity")
     profile_id = str(route.get("credentialProfileId") or "")
-    if (not affinity or not profile_id
-            or (route.get("source"), err_model) != (target["source"], target["resolved_model"])):
+    if not affinity or not profile_id or route.get("source") != target["source"] or not model_matches:
         return ""
-    if (cause in {"overload", "server_error", "rate_limit", "quota", "auth"}
-            or (getattr(error, "status_code", 0) == 0 and getattr(error, "code", "") not in non_provider_failures)
+    fact = claudexor_failure_fact(error)
+    cause = str(fact.get("cause") or "")
+    if cause:
+        if cause in {"overload", "server_error"}:
+            return profile_id if claudexor_other_clean_accounts(error) is True else ""
+        if cause in {"rate_limit", "quota", "auth", "capability"} or fact.get("scope") == "account":
+            return profile_id
+        return ""
+    if ((getattr(error, "status_code", 0) == 0 and getattr(error, "code", "") not in non_provider_failures)
             or getattr(error, "code", "") in per_subject_refusals):
         return profile_id
     return ""
-
-
-def safety_primary_storm_until(binding: tuple, global_until: float, storms: Mapping[tuple, float]) -> float:
-    """Binding-keyed storm lookup with Auto exemption and legacy `_SAFETY_STORM_UNTIL` test compat."""
-    if global_until <= 0.0:
-        return 0.0
-    if global_until > 1e11:
-        return global_until
-    return 0.0 if is_claudexor_auto_binding(binding) else float(storms.get(binding, 0.0))
 
 
 def is_claudexor_auto_binding(binding: tuple) -> bool:
@@ -313,17 +344,139 @@ def is_claudexor_auto_binding(binding: tuple) -> bool:
     return provider_for_model(str(binding[0] or ""), use_local=False) == "claudexor"
 
 
+def safety_primary_storm_until(
+    binding: tuple,
+    global_until: float,
+    last_marked: float,
+    storms: dict,
+) -> float:
+    """Binding-keyed storm lookup with Auto exemption, expired-entry pruning, and external-reset detection."""
+    if is_claudexor_auto_binding(binding):
+        return 0.0
+    if global_until != last_marked:
+        if global_until <= 0.0:
+            storms.clear()
+            return 0.0
+        return float(global_until)
+    now = time.time()
+    until = float(storms.get(binding, 0.0))
+    if until and until <= now:
+        storms.pop(binding, None)
+        return 0.0
+    return until
+
+
 def safety_storm_window_sec(error: BaseException, default_sec: float) -> float:
-    """Honor vendor `Retry-After` on a non-Auto safety storm latch (bounded 1..300s)."""
+    """Honor vendor `Retry-After` on a non-Auto safety storm latch (`0.0` = no latch, positive clamped 1..900s)."""
     retry_after = getattr(error, "retry_after_sec", None)
-    if isinstance(retry_after, (int, float)) and not isinstance(retry_after, bool) and retry_after > 0:
-        return min(max(float(retry_after), 1.0), 300.0)
+    if isinstance(retry_after, (int, float)) and not isinstance(retry_after, bool) and math.isfinite(retry_after):
+        if retry_after <= 0.0:
+            return 0.0
+        return min(max(float(retry_after), 1.0), 900.0)
     return default_sec
 
 
-def safety_overload_fast_retry(exc: Optional[BaseException]) -> bool:
-    """True when a Safety call hit a Claudexor overload with a clean sibling likely available."""
+def safety_mark_storm_entry(
+    error: BaseException,
+    binding: tuple,
+    *,
+    own: bool,
+    fail_open: bool,
+    default_sec: float,
+    primary_storms: dict,
+    chain_storms: dict,
+    current_global_until: float,
+) -> Optional[float]:
+    """Update binding-keyed storm map for a confirmed 2-attempt non-Auto 429 storm.
+    Returns the new global primary storm watermark if updated, else None."""
+    if getattr(error, "attempts", 0) < 2 or is_claudexor_auto_binding(binding):
+        return None
+    win = safety_storm_window_sec(error, default_sec)
+    if win <= 0.0:
+        return None
+    now = time.time()
+    until = now + win
+    if not own:
+        chain_storms[binding] = until
+        return None
+    if fail_open:
+        return None
+    for k in [k for k, v in primary_storms.items() if v <= now]:
+        primary_storms.pop(k, None)
+    primary_storms[binding] = until
+    return max(current_global_until, until)
+
+
+def safety_rate_limit_backoff_delay(
+    deadline: Optional[float],
+    default_backoff_sec: float,
+    retry_after_sec: Optional[float] = None,
+) -> Optional[float]:
+    """Compute bounded delay before Safety's retry, or None to abort retry when vendor delay exceeds deadline/15s."""
+    if retry_after_sec is not None and retry_after_sec >= 0.0:
+        delay = float(retry_after_sec)
+        if delay > 15.0 or (deadline is not None and time.time() + delay >= float(deadline)):
+            return None
+        return delay
+    delay = default_backoff_sec
+    if deadline is not None:
+        delay = min(delay, max(0.0, float(deadline) - time.time()))
+    return delay
+
+
+def is_throughput_rate_limit(kind: str, status_code: Optional[int], safe_error: str, *, body_rate_limit_kind: str = "rate_limit") -> bool:
+    """True only for provider throttling (429 or bare statusless throttling text), never plain 408/5xx."""
+    if kind == body_rate_limit_kind:
+        return True
+    if kind != "provider_transient":
+        return False
+    from ouroboros.loop_llm_call import is_rate_limit_text
+    return status_code == 429 or (status_code is None and is_rate_limit_text(safe_error))
+
+
+def safety_claudexor_rate_limit_override(exc: Optional[BaseException], safe_error: str) -> Tuple[bool, Optional[str]]:
+    """Inspect Claudexor `failure.cause` before legacy Safety 429 checks.
+    Returns `(handled, reason_or_None)`: overload -> `(True, None)` (fast sibling retry),
+    rate_limit -> `(True, reason)` (even statusless SSE), else `(False, None)`."""
     if exc is None:
+        return False, None
+    cause = str(claudexor_failure_fact(exc).get("cause") or "")
+    if cause == "overload":
+        return True, None
+    if cause == "rate_limit":
+        return True, f"provider_transient: {safe_error}"[:300]
+    return False, None
+
+
+def stamp_failure_classification_fields(
+    error: Any,
+    classification: Any,
+    failure: dict,
+    accumulated_usage: dict,
+) -> None:
+    """Stamp typed Claudexor failure facts, vendor Retry-After epoch/ISO, and sibling flags on `failure` + usage."""
+    cx_fact = claudexor_failure_fact(error)
+    for fk, ck in (("failure_cause", "cause"), ("failure_scope", "scope"), ("failure_generation", "generation")):
+        if isinstance(cx_fact.get(ck), str) and cx_fact[ck]:
+            failure[fk] = cx_fact[ck]
+    other_clean = claudexor_other_clean_accounts(error)
+    if classification.retry_after_sec is not None:
+        now_ep = time.time()
+        failure["retry_after_sec"] = accumulated_usage["_last_llm_retry_after_sec"] = classification.retry_after_sec
+        if classification.retry_after_sec > 0.0:
+            failure["retry_after_until_ts"] = now_ep + float(classification.retry_after_sec)
+            failure["retry_after_until_iso"] = reopen_iso_from_retry_after(classification.retry_after_sec, now_ts=now_ep)
+    else:
+        accumulated_usage.pop("_last_llm_retry_after_sec", None)
+    if other_clean is not None:
+        failure["other_clean_accounts_available"] = accumulated_usage["_last_llm_other_clean_accounts"] = other_clean
+    else:
+        accumulated_usage.pop("_last_llm_other_clean_accounts", None)
+
+
+def safety_overload_fast_retry(exc: Optional[BaseException], *, binding: tuple) -> bool:
+    """True when an Auto Safety call hit a Claudexor overload with a clean sibling likely available."""
+    if exc is None or not is_claudexor_auto_binding(binding):
         return False
     fact = claudexor_failure_fact(exc)
     return str(fact.get("cause") or "") == "overload" and claudexor_other_clean_accounts(exc) is not False
@@ -341,36 +494,50 @@ def decide_inline_retry_backoff(
     accumulated_usage: dict,
     transient_cap_sec: float,
     subscription_window_kind: str,
+    can_episode_wait: bool = True,
+    is_pinned: bool = False,
     floor_backoff_fn: Optional[Callable[[int, bool], float]] = None,
 ) -> Tuple[Optional[float], int]:
     """Compute `(inline_retry_backoff_or_None, attempt_budget)` for the inline retry wall.
 
-    Preserves monotonic per-round attempt budget, immediate 0s sibling re-ask when another
-    clean subscription account exists, immediate handoff to fallback/TransportWaitEpisode when
-    no clean sibling exists (or vendor delay exceeds inline cap), exact vendor `Retry-After`
-    when short, and bounded +-25% jitter on blind floor backoff.
+    Preserves monotonic per-round attempt budget (isolated from 1-attempt fallback trials and
+    checkpoint-safe), immediate 0s sibling re-ask on Auto when another clean account exists,
+    immediate handoff to fallback/TransportWaitEpisode when an eligible caller receives a long
+    or sole-account vendor `Retry-After`, exact short vendor delays (including `0.0`), and
+    capped +-25% jittered blind floor backoff.
     """
     computed = (min(transient_budget, attempt + 2) if timed_out else transient_budget if is_transient
                 else min(max_retries, transient_budget))
     prev = accumulated_usage.get("_round_retry_budget")
-    budget = min(transient_budget, max(int(prev[1]), computed)) if (
-        isinstance(prev, tuple) and prev[0] == round_id and not timed_out) else computed
-    accumulated_usage["_round_retry_budget"] = (round_id, budget)
+    if (isinstance(prev, (tuple, list)) and len(prev) == 2 and prev[0] == round_id
+            and not timed_out and transient_budget > 1):
+        budget = min(transient_budget, max(int(prev[1]), computed))
+    else:
+        budget = computed
+    if transient_budget > 1 and not timed_out:
+        accumulated_usage["_round_retry_budget"] = [round_id, budget]
     can_retry = (attempt < budget - 1 and not accumulated_usage.get("_last_llm_resource_refusal")
                  and error_kind != subscription_window_kind)
-    retry_after = accumulated_usage.get("_last_llm_retry_after_sec")
-    other_clean = accumulated_usage.get("_last_llm_other_clean_accounts")
     if not can_retry:
         return None, budget
-    if retry_after and (other_clean is False or (other_clean is not True and float(retry_after) > transient_cap_sec)):
-        return None, budget
-    if other_clean is True:
+    retry_after = accumulated_usage.get("_last_llm_retry_after_sec")
+    other_clean = accumulated_usage.get("_last_llm_other_clean_accounts")
+    has_retry = isinstance(retry_after, (int, float)) and not isinstance(retry_after, bool) and math.isfinite(retry_after)
+    if other_clean is True and not is_pinned:
         return 0.0, budget
-    if isinstance(retry_after, (int, float)) and retry_after > 0.0:
-        return float(retry_after), budget
+    if has_retry:
+        delay = float(retry_after)
+        if delay <= 0.0:
+            return 0.0, budget
+        if can_episode_wait and (other_clean is False or delay > transient_cap_sec):
+            return None, budget
+        if delay > transient_cap_sec:
+            return None, budget
+        return delay, budget
     if floor_backoff_fn is not None:
         return float(floor_backoff_fn(attempt, is_transient)), budget
-    return jittered_backoff_sec(min(2.0 ** attempt * 4, transient_cap_sec if is_transient else 30.0)), budget
+    cap = transient_cap_sec if is_transient else 30.0
+    return jittered_backoff_sec(min(2.0 ** attempt * 4, cap), cap_sec=cap), budget
 
 
 def wait_until_vendor_retry_after(
@@ -381,9 +548,10 @@ def wait_until_vendor_retry_after(
     sleep_fn: Callable[[float], bool],
     on_slice: Callable[[float, Optional[float]], None],
     on_end: Callable[[str], bool],
+    stop_check: Optional[Callable[[], bool]] = None,
 ) -> Optional[bool]:
     """Pace an active `TransportWaitEpisode` to `vendor_retry_after_until` in interruptible slices
-    with zero early redials. Returns True to redial, False to end, or None if no vendor timer."""
+    with zero early redials. Returns True to redial/drain, False to end, or None if no vendor timer."""
     target = getattr(episode, "vendor_retry_after_until", None)
     if target is None:
         return None
@@ -404,23 +572,52 @@ def wait_until_vendor_retry_after(
         episode.wait_iterations += 1
         if sleep_fn(slice_sec):
             episode.vendor_retry_after_until = None
+            if not (stop_check and stop_check()):
+                episode.redials += 1
             return True
 
 
-def vendor_retry_after_wait(ctx: Any, error_kind: str, usage: Any) -> Optional[float]:
-    """Return clamped positive vendor Retry-After wait seconds when the round should enter
-    an interruptible TransportWaitEpisode (1-account / no-fallback or declared primary wait),
-    else None. Inline Presence and exact-route actors never block on a long episode wait."""
-    if error_kind != "provider_transient" or not isinstance(usage, dict):
+def vendor_retry_after_wait(
+    ctx: Any,
+    error_kind: str,
+    usage: Any,
+    *,
+    active_model: str = "",
+) -> Optional[float]:
+    """Return remaining positive vendor `Retry-After` wait seconds for the ACTING route's own
+    transient refusal when the round should enter an interruptible `TransportWaitEpisode`, else None.
+
+    Reads strictly from the acting route's own failure record (never a failed fallback candidate
+    and never stale usage keys from an earlier round). Excludes exact-route actors and inline
+    Presence, and avoids opening unbounded wait episodes on short non-sole-account delays.
+    """
+    if not isinstance(usage, dict):
         return None
     if getattr(ctx, "exact_model_route", False):
         return None
     from ouroboros.loop_transport import inline_presence
     if inline_presence(ctx):
         return None
-    if usage.get("_last_llm_other_clean_accounts") is True:
+    acting = usage.get("_acting_route_failure")
+    failure = acting if isinstance(acting, dict) else usage.get("_last_llm_failure")
+    if not isinstance(failure, dict):
         return None
-    raw = usage.get("_last_llm_retry_after_sec")
-    if isinstance(raw, (int, float)) and not isinstance(raw, bool) and math.isfinite(raw) and raw > 0.0:
-        return min(float(raw), MAX_VENDOR_WAIT_SEC)
+    if active_model and failure.get("model") and failure.get("model") != active_model:
+        return None
+    if str(failure.get("failure_code") or "") != "provider_transient":
+        return None
+    other_clean = failure.get("other_clean_accounts_available")
+    if other_clean is True:
+        return None
+    until_ts = failure.get("retry_after_until_ts")
+    if isinstance(until_ts, (int, float)) and not isinstance(until_ts, bool) and math.isfinite(until_ts):
+        remaining = float(until_ts) - time.time()
+    else:
+        raw = failure.get("retry_after_sec")
+        remaining = float(raw) if isinstance(raw, (int, float)) and not isinstance(raw, bool) and math.isfinite(raw) else 0.0
+    if remaining <= 0.0:
+        return None
+    from ouroboros.runtime_limits import TRANSIENT_BACKOFF_CAP_SEC
+    if other_clean is False or remaining > float(TRANSIENT_BACKOFF_CAP_SEC) or getattr(ctx, "route_wait_on_primary", False):
+        return min(remaining, _MAX_RETRY_AFTER_SEC)
     return None

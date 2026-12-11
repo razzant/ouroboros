@@ -10,14 +10,16 @@ from __future__ import annotations
 
 
 def test_backoff_doubled_with_cap():
-    """Backoff stays exponential (x4 base) and per-class capped: 30s for
-    generic retryable errors, the transient cap for provider classes."""
+    """Backoff stays exponential (x4 base, +-25% jitter) and per-class capped: 30s for
+    generic retryable errors, the transient cap for provider classes (never exceeding cap)."""
     from ouroboros.loop_llm_call import _TRANSIENT_BACKOFF_CAP_SEC, _retry_backoff_sec
 
-    assert _retry_backoff_sec(0, False) == 4.0
-    assert _retry_backoff_sec(1, False) == 8.0
-    assert _retry_backoff_sec(2, False) == 16.0
-    assert _retry_backoff_sec(3, False) == 30.0
-    assert _retry_backoff_sec(4, False) == 30.0
-    assert _retry_backoff_sec(0, True) == min(4.0, _TRANSIENT_BACKOFF_CAP_SEC)
-    assert _retry_backoff_sec(10, True) == float(_TRANSIENT_BACKOFF_CAP_SEC)
+    assert 3.0 <= _retry_backoff_sec(0, False) <= 5.0
+    assert 6.0 <= _retry_backoff_sec(1, False) <= 10.0
+    assert 12.0 <= _retry_backoff_sec(2, False) <= 20.0
+    assert 22.5 <= _retry_backoff_sec(3, False) <= 30.0
+    assert 22.5 <= _retry_backoff_sec(4, False) <= 30.0
+    low0 = 0.75 * min(4.0, _TRANSIENT_BACKOFF_CAP_SEC)
+    high0 = min(1.25 * min(4.0, _TRANSIENT_BACKOFF_CAP_SEC), float(_TRANSIENT_BACKOFF_CAP_SEC))
+    assert low0 <= _retry_backoff_sec(0, True) <= high0
+    assert 0.75 * float(_TRANSIENT_BACKOFF_CAP_SEC) <= _retry_backoff_sec(10, True) <= float(_TRANSIENT_BACKOFF_CAP_SEC)

@@ -134,43 +134,44 @@ def test_bound_auto_overload_rotates_on_clean_sibling_and_never_snaps_back_on_at
     assert acct == {"mode": "auto", "preferredProfileId": "acct-1"}
 
     # Attempt 1 fails on acct-1 with overload + clean sibling available + route.model omitted (fallback to requestedModel!).
-    err1 = llm_claudexor.ClaudexorModelError(
-        {
-            "code": "provider_failed",
-            "message": "Server overloaded",
-            "retryable": True,
-            "context": {
-                "requestedModel": "gpt-6.2-astra",
-                "failure": {"cause": "overload", "retryAfterMs": 120_000, "otherCleanAccountsAvailable": True},
+    with llm_substitution.avoid_profiles_scope():
+        err1 = llm_claudexor.ClaudexorModelError(
+            {
+                "code": "provider_failed",
+                "message": "Server overloaded",
+                "retryable": True,
+                "context": {
+                    "requestedModel": "gpt-6.2-astra",
+                    "failure": {"cause": "overload", "retryAfterMs": 120_000, "otherCleanAccountsAvailable": True},
+                },
             },
-        },
-        route={"source": "codex", "credentialProfileId": "acct-1"},
-    )
-    llm_substitution.remember_failed_profile(target, params, err1)
-    acct2, _ = llm_substitution.send_account(target, messages, params, plan=None, consume=True)
-    assert acct2 == {"mode": "auto"}
+            route={"source": "codex", "credentialProfileId": "acct-1"},
+        )
+        llm_substitution.remember_failed_profile(target, params, err1)
+        acct2, _ = llm_substitution.send_account(target, messages, params, plan=None, consume=True)
+        assert acct2 == {"mode": "auto"}
 
-    # Attempt 2 fails on acct-2 with clean sibling -> Attempt 3 MUST NOT snap back to acct-1!
-    err2 = llm_claudexor.ClaudexorModelError(
-        {
-            "code": "provider_failed",
-            "message": "Server overloaded",
-            "retryable": True,
-            "context": {
-                "requestedModel": "gpt-6.2-astra",
-                "failure": {"cause": "overload", "retryAfterMs": 120_000, "otherCleanAccountsAvailable": True},
+        # Attempt 2 fails on acct-2 with clean sibling -> Attempt 3 MUST NOT snap back to acct-1!
+        err2 = llm_claudexor.ClaudexorModelError(
+            {
+                "code": "provider_failed",
+                "message": "Server overloaded",
+                "retryable": True,
+                "context": {
+                    "requestedModel": "gpt-6.2-astra",
+                    "failure": {"cause": "overload", "retryAfterMs": 120_000, "otherCleanAccountsAvailable": True},
+                },
             },
-        },
-        route={"source": "codex", "model": "gpt-6.2-astra", "credentialProfileId": "acct-2"},
-    )
-    llm_substitution.remember_failed_profile(target, params, err2)
-    acct3, _ = llm_substitution.send_account(target, messages, params, plan=None, consume=True)
-    assert acct3 == {"mode": "auto"}
+            route={"source": "codex", "model": "gpt-6.2-astra", "credentialProfileId": "acct-2"},
+        )
+        llm_substitution.remember_failed_profile(target, params, err2)
+        acct3, _ = llm_substitution.send_account(target, messages, params, plan=None, consume=True)
+        assert acct3 == {"mode": "auto"}
 
-    # Successful completion clears round-scoped avoidance so future turns can stay warm.
-    llm_substitution.clear_avoided_profiles(target, params)
-    acct_after, _ = llm_substitution.send_account(target, messages, params, plan=None, consume=False)
-    assert acct_after == {"mode": "auto", "preferredProfileId": "acct-1"}
+        # Successful completion clears round-scoped avoidance so future turns can stay warm.
+        llm_substitution.clear_avoided_profiles(target, params)
+        acct_after, _ = llm_substitution.send_account(target, messages, params, plan=None, consume=False)
+        assert acct_after == {"mode": "auto", "preferredProfileId": "acct-1"}
 
 
 def test_bound_auto_overload_keeps_warm_account_when_no_clean_sibling_exists(monkeypatch):
@@ -274,6 +275,7 @@ def test_fallback_cooldown_is_deleted_and_settings_retired():
 
 def test_safety_transport_auto_exempt_binding_keyed_retry_after_and_overload_fast_retry(monkeypatch):
     monkeypatch.setattr(safety, "_SAFETY_STORM_UNTIL", 0.0)
+    monkeypatch.setattr(safety, "_LAST_MARKED_STORM_UNTIL", 0.0)
     safety._PRIMARY_STORMS.clear()
     safety._CHAIN_STORMS.clear()
 
@@ -293,7 +295,7 @@ def test_safety_transport_auto_exempt_binding_keyed_retry_after_and_overload_fas
     assert t0 + 70.0 <= safety._primary_storm_until(binding_a) <= t0 + 80.0
     assert safety._primary_storm_until(binding_b) == 0.0
 
-    # Overload fast sibling retry triggers ONLY when clean sibling is not explicitly False.
+    # Overload fast sibling retry triggers ONLY on Auto bindings when clean sibling is not explicitly False.
     ov_sibling = llm_claudexor.ClaudexorModelError(
         {"code": "provider_failed", "message": "Overloaded", "retryable": True,
          "context": {"failure": {"cause": "overload", "otherCleanAccountsAvailable": True}}},
@@ -302,8 +304,8 @@ def test_safety_transport_auto_exempt_binding_keyed_retry_after_and_overload_fas
         {"code": "provider_failed", "message": "Overloaded", "retryable": True,
          "context": {"failure": {"cause": "overload", "otherCleanAccountsAvailable": False}}},
     )
-    assert fc.safety_overload_fast_retry(ov_sibling) is True
-    assert fc.safety_overload_fast_retry(ov_sole) is False
+    assert fc.safety_overload_fast_retry(ov_sibling, binding=auto_binding) is True
+    assert fc.safety_overload_fast_retry(ov_sole, binding=auto_binding) is False
 
 
 def test_routing_evidence_observations_fallback_and_route_facts_enrichment():
@@ -338,7 +340,9 @@ def test_routing_evidence_observations_fallback_and_route_facts_enrichment():
 
         def _request(self, method, path):
             if "includeObservations" in path:
-                raise RuntimeError("400 unknown query param")
+                err = RuntimeError("400 unknown query param")
+                err.status_code = 400
+                raise err
             return {"capabilities": [{"profileId": "p1"}]}
 
     modern = read_capability_marks(_ModernGateway(), include_observations=True)
@@ -373,3 +377,255 @@ def test_routing_evidence_observations_fallback_and_route_facts_enrichment():
     assert "vendor Retry-After until " in facts
     assert "no clean sibling account reported" in facts
     assert "$0.4200" not in facts  # [ROUTE FACTS] never borrows task-wide total cost
+
+
+def test_wave1_regressions_opaque_fail_closed_round_scope_multi_key_and_unknown_guard(monkeypatch):
+    from ouroboros import llm_messages
+
+    # 1. Opaque-only assistant turn fails closed on native reset (Astra #2 / approved 1A).
+    opaque_payload = {
+        "messages": [
+            {"role": "user", "content": "hi"},
+            {
+                "role": "assistant",
+                "content": "",
+                "nativeContinuation": {
+                    "format": "codex.responses.v1",
+                    "route": {"source": "codex", "model": "m", "credentialProfileId": "acct-1", "accountFingerprint": "fp-1"},
+                },
+            },
+        ],
+    }
+    sibling_route = {"source": "codex", "model": "m", "credentialProfileId": "acct-2", "accountFingerprint": "fp-2"}
+    assert llm_messages.reset_native_payload(opaque_payload, sibling_route, source="codex", model="m") is None
+
+    # Canonical text/tool assistant turn still resets cleanly.
+    canonical_payload = {
+        "messages": [
+            {"role": "user", "content": "hi"},
+            {
+                "role": "assistant",
+                "content": "prior answer",
+                "nativeContinuation": {
+                    "format": "codex.responses.v1",
+                    "route": {"source": "codex", "model": "m", "credentialProfileId": "acct-1", "accountFingerprint": "fp-1"},
+                },
+            },
+        ],
+    }
+    res = llm_messages.reset_native_payload(canonical_payload, sibling_route, source="codex", model="m")
+    assert res is not None and "nativeContinuation" not in res[0]["messages"][1]
+
+    # 2. Multi-key round-scoped avoidance: fallback failure never wipes primary's avoided accounts,
+    #    and exiting the round scope clears everything (Neon #1, Astra #6, Opus #H1).
+    primary = {"source": "codex", "resolved_model": "gpt-6.2-astra", "usage_model": "claudexor::codex=gpt-6.2-astra"}
+    fallback = {"source": "codex", "resolved_model": "gpt-6.2-sol", "usage_model": "claudexor::codex=gpt-6.2-sol"}
+    p_params = {"cache_affinity": "shared-key"}
+    f_params = {"cache_affinity": "shared-key-fb"}
+    p_msgs = [{"role": "assistant", "content": "ok", "nativeContinuation": {
+        "format": "codex.responses.v1",
+        "route": {"source": "codex", "model": "gpt-6.2-astra", "credentialProfileId": "acct-1", "accountFingerprint": "fp-1"},
+    }}]
+    monkeypatch.setattr(model_slots, "model_role_option", lambda *_a, **_kw: "")
+    with llm_substitution.avoid_profiles_scope():
+        err_p = llm_claudexor.ClaudexorModelError(
+            {"code": "provider_failed", "message": "Overloaded", "retryable": True,
+             "context": {"requestedModel": "gpt-6.2-astra", "failure": {"cause": "overload", "otherCleanAccountsAvailable": True}}},
+            route={"source": "codex", "model": "other-served", "credentialProfileId": "acct-1"},
+        )
+        err_f = llm_claudexor.ClaudexorModelError(
+            {"code": "provider_failed", "message": "Overloaded", "retryable": True,
+             "context": {"requestedModel": "gpt-6.2-sol", "failure": {"cause": "overload", "otherCleanAccountsAvailable": True}}},
+            route={"source": "codex", "model": "gpt-6.2-sol", "credentialProfileId": "acct-fb"},
+        )
+        llm_substitution.remember_failed_profile(primary, p_params, err_p)
+        llm_substitution.remember_failed_profile(fallback, f_params, err_f)
+        acct_p, _ = llm_substitution.send_account(primary, p_msgs, p_params, plan=None, consume=True)
+        assert acct_p == {"mode": "auto"}
+    # Outside round scope: automatically cleared!
+    acct_after, _ = llm_substitution.send_account(primary, p_msgs, p_params, plan=None, consume=False)
+    assert acct_after == {"mode": "auto", "preferredProfileId": "acct-1"}
+
+    # 3. Unknown-outcome errors never leak untrusted problem.context.failure (Neon #7).
+    unk = llm_claudexor.ClaudexorModelError(
+        {"code": "provider_failed", "message": "Lost", "retryable": True,
+         "context": {"failure": {"cause": "overload", "retryAfterMs": 90_000, "otherCleanAccountsAvailable": False}}},
+        unknown=True,
+    )
+    assert fc.claudexor_failure_fact(unk) == {}
+    assert fc.extract_retry_after_sec(unk) is None
+    assert fc.claudexor_other_clean_accounts(unk) is None
+
+    # 4. Malformed cause / 400-digit retryAfterMs never raise host exceptions (Astra #22).
+    bad = llm_claudexor.ClaudexorModelError(
+        {"code": "provider_failed", "message": "Bad", "retryable": True,
+         "context": {"httpStatus": 503, "failure": {"cause": ["bad"], "retryAfterMs": 10 ** 400}}},
+    )
+    assert bad.failure_cause == "" and bad.retry_after_sec == fc._MAX_RETRY_AFTER_SEC
+
+
+def test_wave1_context_overflow_basis_fallback_attribution_and_overload_incidents():
+    from ouroboros import primary_route_observation as pro, task_finalization as tf
+
+    # 1. Claudexor 6.7.0 context_overflow preserves basis='typed' (Neon #3, Astra #14).
+    cases = _load_fixture_cases()
+    overflow_err = llm_claudexor.ClaudexorModelError(cases["http_400_context_length_exceeded"]["problem"])
+    found = loop_llm_call.classify_llm_exception(overflow_err)
+    assert found.kind == "context_overflow" and found.basis == "typed"
+
+    # 2. Failed fallback's Retry-After NEVER hijacks a permanently refused primary (Astra #1, Neon #4, Opus #M2).
+    ctx = SimpleNamespace(exact_model_route=False, route_wait_on_primary=False)
+    usage_mismatch = {
+        "_acting_route_failure": {"model": "primary-a", "failure_code": "bad_request"},
+        "_last_llm_failure": {"model": "fallback-b", "failure_code": "provider_transient", "retry_after_sec": 120.0},
+    }
+    assert fc.vendor_retry_after_wait(ctx, "provider_transient", usage_mismatch, active_model="primary-a") is None
+
+    # 3. Exact-route / inline Presence short sole-account Retry-After retries inline instead of 0 retries (Astra #9, Neon #4).
+    usage_short = {"_last_llm_retry_after_sec": 5.0, "_last_llm_other_clean_accounts": False}
+    assert fc.decide_inline_retry_backoff(
+        attempt=0, round_id="r-exact", max_retries=3, transient_budget=3, is_transient=True,
+        timed_out=False, error_kind="provider_transient", accumulated_usage=usage_short,
+        transient_cap_sec=60.0, subscription_window_kind="subscription_window_exhausted",
+        can_episode_wait=False,
+    ) == (5.0, 3)
+
+    # 4. Explicit Retry-After: 0 returns 0.0 (not blind jittered backoff) (Astra #23).
+    usage_zero = {"_last_llm_retry_after_sec": 0.0}
+    assert fc.decide_inline_retry_backoff(
+        attempt=0, round_id="r-zero", max_retries=3, transient_budget=3, is_transient=True,
+        timed_out=False, error_kind="provider_transient", accumulated_usage=usage_zero,
+        transient_cap_sec=60.0, subscription_window_kind="subscription_window_exhausted",
+    ) == (0.0, 3)
+
+    # 5. All overload wire codes normalize to server_is_overloaded -> provider_overloaded incident (Neon #6, Astra #17).
+    for code in ("server_is_overloaded", "server_overloaded", "overloaded_error", "service_unavailable_error", "overload"):
+        row = {"failure_code": "provider_transient", "provider_code": code, "status_code": 503, "attempt_end_known": True}
+        assert loop_transport.server_refusal_cause(row) == "server_is_overloaded"
+        assert pro.terminal_display_cause(row) == "server_is_overloaded"
+        assert tf._provider_incident("server_is_overloaded")[0] == "provider_overloaded"
+
+
+def test_wave1_safety_overload_deadline_and_fallback_cyber_policy_preserves_local_fail_open(monkeypatch, tmp_path):
+    # 1. Safety overload + expired deadline re-raises the overload (never fake _SafetyRateLimited(attempts=0)) (Neon #2, Astra #24, Opus #M4).
+    ov = llm_claudexor.ClaudexorModelError(
+        {"code": "provider_failed", "message": "Overloaded", "retryable": True,
+         "context": {"failure": {"cause": "overload", "otherCleanAccountsAvailable": True}}},
+    )
+    now = [1000.0]
+    monkeypatch.setattr(safety, "_SAFETY_STORM_UNTIL", 0.0)
+    monkeypatch.setattr(safety, "_LAST_MARKED_STORM_UNTIL", 0.0)
+    monkeypatch.setattr(safety, "_PRIMARY_STORMS", {})
+    monkeypatch.setattr(safety, "_safety_deadline_epoch", lambda _ctx: 1001.0)
+    monkeypatch.setattr(safety.time, "time", lambda: now[0])
+
+    def fail_then_expire(*_a, **_kw):
+        now[0] = 1005.0  # deadline spent during first call
+        raise ov
+
+    monkeypatch.setattr("ouroboros.llm_observability.chat_observed", fail_then_expire)
+    with pytest.raises(llm_claudexor.ClaudexorModelError) as exc_info:
+        safety._safety_model_call(
+            client=SimpleNamespace(), ctx=SimpleNamespace(drive_root=tmp_path, task_id="t1"),
+            tool_name="run_shell", light_model="claudexor::codex=gpt-6.2-sol", use_local=False,
+            call_type="safety_supervisor", user_prompt="check", on_usage=lambda _u: None, account="",
+        )
+    assert exc_info.value is ov
+
+    # 2. Pinned Safety account does NOT get Auto fast sibling retry (Astra #7, Opus #M4).
+    assert fc.safety_overload_fast_retry(ov, binding=("claudexor::codex=gpt-6.2-sol", False, "acct-pin")) is False
+    assert fc.safety_overload_fast_retry(ov, binding=("claudexor::codex=gpt-6.2-sol", False, "")) is True
+
+    # 3. Explicit Retry-After: 0 does NOT arm a 30s storm latch (Astra #5).
+    b_api = ("openai/gpt-5.2", False, "")
+    safety._mark_storm(safety._SafetyRateLimited("429", attempts=2, retry_after_sec=0.0), b_api, own=True, fail_open=False)
+    assert b_api not in safety._PRIMARY_STORMS
+
+    # 4. Statusless SSE rate_limit is recognized as rate-limited; overload on 429 goes to fast retry (Astra #12).
+    sse_rl = llm_claudexor.ClaudexorModelError(
+        {"code": "rate_limited", "message": "Rate limited", "retryable": True,
+         "context": {"failure": {"cause": "rate_limit", "retryAfterMs": 5000}}},
+    )
+    assert safety._safety_rate_limit_reason(sse_rl, None, "Rate limited") is not None
+    ov_429 = llm_claudexor.ClaudexorModelError(
+        {"code": "provider_failed", "message": "Overloaded", "retryable": True,
+         "context": {"httpStatus": 429, "failure": {"cause": "overload", "otherCleanAccountsAvailable": True}}},
+    )
+    assert safety._safety_rate_limit_reason(ov_429, None, "Overloaded") is None
+
+    # 5. Inherited local fail-open + fallback Codex cyber_policy stops walking further fallbacks AND keeps fail_open=True (Astra #3).
+    denial = llm_claudexor.ClaudexorModelError(
+        {"code": "provider_content_refused", "message": "Declined", "retryable": False,
+         "context": {"vendorCode": "cyber_policy", "failure": {"cause": "content_refusal"}}},
+    )
+    denial.content_policy_denial = True
+    called_models = []
+    monkeypatch.setattr(safety, "_safety_routes", lambda *_a, **_kw: [
+        ("local-model", True, "safety", ("local-model", True, "")),
+        ("claudexor::codex=gpt-6.2-sol", False, "fallback:0", ("claudexor::codex=gpt-6.2-sol", False, "")),
+        ("openai/never-reached", False, "fallback:1", ("openai/never-reached", False, "")),
+    ])
+    def fake_call(**kw):
+        called_models.append(kw["light_model"])
+        if kw["light_model"] == "local-model":
+            raise RuntimeError("local offline")
+        raise denial
+    monkeypatch.setattr(safety, "_safety_model_call", fake_call)
+    monkeypatch.setattr(safety, "_emit_durable_safety_event", lambda *_a, **_kw: None)
+    assessment = safety._run_llm_check(
+        client=SimpleNamespace(), ctx=SimpleNamespace(drive_root=tmp_path, task_id="t2"),
+        tool_name="run_shell", prompt="check", light_model="local-model", use_local_light=True,
+        fail_open=True, system_prompt="sys",
+    )
+    assert called_models == ["local-model", "claudexor::codex=gpt-6.2-sol"]
+    assert assessment.allowed is True and assessment.status == "UNAVAILABLE"
+
+
+def test_wave1_transport_wait_elapsed_and_vendor_paced_ending(tmp_path):
+    # Elapsed time in _ended() uses live monotonic clock, and vendor_paced redial failure never says "Provider connection restored" (Neon #5, Astra #25, Opus #M3/L5).
+    now = [2000.0]
+    notes = []
+    orig_mono = loop_transport.time.monotonic
+    orig_fc_mono = fc.time.monotonic
+    loop_transport.time.monotonic = lambda: now[0]
+    fc.time.monotonic = lambda: now[0]
+    try:
+        ep = loop_transport.TransportWaitEpisode(
+            wait_cause="provider_transient",
+            started_monotonic=2000.0,
+            interactive=True,
+            wait_bound_sec=180.0,
+            vendor_retry_after_until=2364.0,
+            vendor_paced=True,
+        )
+        orig_sleep = loop_transport.interruptible_wait_sleep
+        loop_transport.interruptible_wait_sleep = lambda s, _w: (now.__setitem__(0, now[0] + s), False)[1]
+        try:
+            tools = SimpleNamespace(_ctx=SimpleNamespace(task_metadata={}, task_attempt=1, _accumulated_usage={}))
+            cont = loop_transport.transport_wait_step(
+                ep, tools=tools, error_kind="provider_transient", drive_root=tmp_path, drive_logs=tmp_path,
+                task_id="t-wait", model="claudexor::codex=gpt-6.2-astra",
+                emit_progress=lambda txt, **_kw: notes.append(txt), incoming_messages=None, owner_msg_seen=set(),
+            )
+        finally:
+            loop_transport.interruptible_wait_sleep = orig_sleep
+        assert cont is False
+        assert any("after 3.0 min" in n for n in notes)
+
+        # Redial failure without fresh Retry-After on vendor_paced episode uses honest wording (not "Provider connection restored").
+        notes2 = []
+        ep2 = loop_transport.TransportWaitEpisode(
+            wait_cause="provider_transient", started_monotonic=1640.0, interactive=True, vendor_paced=True,
+        )
+        ctx2 = SimpleNamespace(exact_model_route=False, route_wait_on_primary=False, _accumulated_usage={})
+        ended_ep = loop_transport.reconcile_transport_wait(
+            ep2, ctx2, msg_present=False, error_kind="provider_transient",
+            drive_logs=tmp_path, task_id="t-wait2", model="claudexor::codex=gpt-6.2-astra",
+            emit_progress=lambda txt, **_kw: notes2.append(txt),
+        )
+        assert ended_ep is None
+        assert notes2 and "Provider connection restored" not in notes2[0] and "Retry-After" in notes2[0]
+    finally:
+        loop_transport.time.monotonic = orig_mono
+        fc.time.monotonic = orig_fc_mono
+

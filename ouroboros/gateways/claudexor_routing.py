@@ -34,8 +34,8 @@ def read_capability_marks(gateway: Any, *, include_observations: bool = False) -
     query = "?includeCapabilities=true&includeObservations=true" if include_observations else "?includeCapabilities=true"
     try:
         body = gateway._request("GET", ROUTING_EVIDENCE_PATH + query)
-    except Exception:
-        if not include_observations:
+    except Exception as exc:
+        if not include_observations or getattr(exc, "status_code", None) not in (400, 404):
             raise
         body = gateway._request("GET", ROUTING_EVIDENCE_PATH + "?includeCapabilities=true")
     if not isinstance(body, dict) or not isinstance(body.get("capabilities"), list):
@@ -44,16 +44,18 @@ def read_capability_marks(gateway: Any, *, include_observations: bool = False) -
 
 
 def read_routing_observations(gateway: Any) -> Dict[str, Any] | None:
-    """Passive optional read of overload marks and duplicate-identity disclosures, 400/404-safe on older engines."""
+    """Passive optional read of overload marks and duplicate-identity disclosures.
+    Returns None when unadvertised or on 400/404; raises on malformed modern bodies or transport faults."""
+    ops = gateway.operations()
+    if not observation_marks_supported(ops):
+        return None
     try:
-        ops = gateway.operations()
-        if not observation_marks_supported(ops):
-            return None
         body = gateway._request("GET", ROUTING_EVIDENCE_PATH + "?includeObservations=true")
-    except Exception:
+    except Exception as exc:
+        if getattr(exc, "status_code", None) in (400, 404):
+            return None
+        raise
+    if (not isinstance(body, dict) or not isinstance(body.get("overloads"), list)
+            or not isinstance(body.get("duplicateIdentities"), list)):
         return None
-    if not isinstance(body, dict):
-        return None
-    overloads = body.get("overloads") if isinstance(body.get("overloads"), list) else []
-    dups = body.get("duplicateIdentities") if isinstance(body.get("duplicateIdentities"), list) else []
-    return {"overloads": overloads, "duplicate_identities": dups}
+    return {"overloads": body["overloads"], "duplicate_identities": body["duplicateIdentities"]}

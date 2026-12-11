@@ -678,8 +678,12 @@ def inspect_route(
     if provider == "claudexor":
         try:
             from ouroboros.gateways.claudexor_routing import read_routing_observations
-            from ouroboros.llm_claudexor import metadata_gateway
-            gw = metadata_gateway(parsed.connection or "")
+            if parsed.connection:
+                from ouroboros import remote_engines
+                gw = remote_engines.gateway(parsed.connection, new_work=False, timeout_sec=3.0, attach=False)
+            else:
+                from ouroboros.llm_claudexor import metadata_gateway
+                gw = metadata_gateway("", timeout_sec=3.0)
             try:
                 obs = read_routing_observations(gw)
                 if obs is not None:
@@ -687,7 +691,7 @@ def inspect_route(
             finally:
                 gw.close()
         except Exception:
-            pass
+            result["claudexor_observations"] = {"failed_at": utc_now_iso()}
     return result
 
 

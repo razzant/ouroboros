@@ -105,6 +105,7 @@ class TransportWaitEpisode:
     engine_unanswered: bool = False  # its latest failure: the own Claudexor daemon, before create (``engine_unanswered``)
     consent_unconfirmed: bool = False  # its latest failure: its server engine not confirmed (``consent_unconfirmed``)
     vendor_retry_after_until: Optional[float] = None  # monotonic target from vendor Retry-After: zero early redials
+    vendor_paced: bool = False  # True when entered for vendor Retry-After rather than owner-selected primary="wait"
     # A context-only place arrival shortens no backoff: it reaches the next round's drain at the scheduled redial.
     mailbox_peek: OwnerMailboxPeek = field(default_factory=lambda: OwnerMailboxPeek(waking_only=True), repr=False)
 
@@ -423,11 +424,12 @@ def reconcile_transport_wait(
     usage_dict = getattr(ctx, "_accumulated_usage", None)
     pending = dict((usage_dict or {}).get("_pending_transport_outcome") or {})
     unknown_again = error_kind == "provider_outcome_unknown" and new_generation_after_unknown(ctx)
-    vendor_wait = None if msg_present else vendor_retry_after_wait(ctx, error_kind, usage_dict)
+    vendor_wait = None if msg_present else vendor_retry_after_wait(ctx, error_kind, usage_dict, active_model=model)
     refused = not msg_present and (primary_refusal_wait(ctx, error_kind) or vendor_wait is not None)
     if refused and episode is not None:
         episode.wait_cause, episode.continuation_granted = error_kind, False
         episode.vendor_retry_after_until = (time.monotonic() + vendor_wait) if vendor_wait is not None else None
+        episode.vendor_paced = vendor_wait is not None and not primary_refusal_wait(ctx, error_kind)
         episode.note_unsent(None)
         return episode
     if (episode is not None and not episode.continuation_granted and not msg_present and pending and not unknown_again
@@ -507,6 +509,7 @@ def reconcile_transport_wait(
             engine_unanswered=engine_unanswered(getattr(ctx, "_accumulated_usage", None)),
             consent_unconfirmed=consent_unconfirmed(getattr(ctx, "_accumulated_usage", None)),
             vendor_retry_after_until=(time.monotonic() + vendor_wait) if vendor_wait is not None else None,
+            vendor_paced=vendor_wait is not None and not primary_refusal_wait(ctx, error_kind),
         )
         emit_network_wait_event(
             drive_logs, task_id=task_id, phase="entered",
@@ -554,17 +557,17 @@ def reconcile_transport_wait(
         error_kind not in ("transport_unavailable", "deadline_exhausted")
         and not (error_kind == "provider_outcome_unknown" and episode.wait_cause == "provider_outcome_unknown")
     ):
-        # The redial got past the connect phase and failed differently: the
-        # transport is provably passable, so ordinary failure policy resumes.
+        detail = "vendor_retry_after_failed" if episode.vendor_paced else f"error_kind_changed:{error_kind}"
         emit_network_wait_event(
             drive_logs, task_id=task_id, phase="ended", elapsed_sec=elapsed,
-            redials=episode.redials, model=model,
-            detail=f"error_kind_changed:{error_kind}",
+            redials=episode.redials, model=model, detail=detail,
         )
         if episode.interactive:  # a managed task keeps its durable row and ordinary progress
             emit_progress(
-                f"🌐 Provider connection restored after {elapsed / 60.0:.1f} min — the redial "
-                f"got past the connect phase and failed as {error_kind}; ordinary failure policy resumes.",
+                (f"🌐 Retry after vendor Retry-After wait ({elapsed / 60.0:.1f} min) failed as {error_kind}; "
+                 "ordinary failure policy resumes." if episode.vendor_paced else
+                 f"🌐 Provider connection restored after {elapsed / 60.0:.1f} min — the redial "
+                 f"got past the connect phase and failed as {error_kind}; ordinary failure policy resumes."),
                 incident=None,
             )
         return None
@@ -668,6 +671,15 @@ def _owner_signal_pending(
         return False
 
 
+def _episode_remaining_window(deadline_ts: Optional[float], episode: TransportWaitEpisode) -> tuple[Optional[float], bool]:
+    el = time.monotonic() - episode.started_monotonic
+    ds = None if deadline_ts is None else deadline_ts - max(0.0, float(get_finalization_grace_sec())) - time.time()
+    bs = None if episode.wait_bound_sec is None else episode.wait_bound_sec - el
+    bb = bs is not None and (ds is None or bs < ds)
+    rem = bs if bb else ds
+    return (max(0.0, rem) if rem is not None else None), bb
+
+
 def transport_wait_step(
     episode: TransportWaitEpisode,
     *,
@@ -692,42 +704,24 @@ def transport_wait_step(
     percentage reserve is deliberately NOT a wait ceiling (Q18), and the
     supervisor's optional task lifetime stays an external rail, not duplicated here.
     """
-    elapsed = time.monotonic() - episode.started_monotonic
-    # Signed windows (negative = how long ago that rail expired) decide the
-    # attribution: the rail that expired EARLIER binds even when a process stall
-    # inside a sleep overshot both — clamping first would erase the ordering.
-    # Only the value used for sleeping and telemetry is clamped. An exact tie
-    # keeps the deadline's detail (measure-zero; the owner window is the
-    # stronger claim). The positive deadline case equals
-    # ``dispatch_window_remaining_sec(deadline_ts, reserve=grace)``.
     deadline_ts = task_deadline_epoch(tools)
-    deadline_signed = (
-        None if deadline_ts is None
-        else deadline_ts - max(0.0, float(get_finalization_grace_sec())) - time.time()
-    )
-    bound_signed = (
-        None if episode.wait_bound_sec is None else episode.wait_bound_sec - elapsed
-    )
-    bound_binds = bound_signed is not None and (
-        deadline_signed is None or bound_signed < deadline_signed
-    )
-    remaining = bound_signed if bound_binds else deadline_signed
-    if remaining is not None:
-        remaining = max(0.0, remaining)
+    remaining, bound_binds = _episode_remaining_window(deadline_ts, episode)
     capacity = capacity_refusal(getattr(getattr(tools, "_ctx", None), "_accumulated_usage", None))
     # The latest request was not sent: no slot, no own daemon, or no confirmation to send to its server engine.
     unsent = capacity or episode.engine_unanswered or episode.consent_unconfirmed
     waiting_for = ("a free local model slot" if capacity else "the local Claudexor engine" if episode.engine_unanswered
                    else "a confirmation to send to its server engine" if episode.consent_unconfirmed
+                   else "the provider Retry-After window" if episode.vendor_paced
                    else "the primary provider" if episode.wait_cause in PRIMARY_REFUSAL_KINDS else "a provider connection")
 
     def _ended(detail: str) -> bool:
+        now_el = time.monotonic() - episode.started_monotonic
         emit_network_wait_event(
-            drive_logs, task_id=task_id, phase="ended", elapsed_sec=elapsed,
+            drive_logs, task_id=task_id, phase="ended", elapsed_sec=now_el,
             redials=episode.redials, model=model, detail=detail,
         )
         if episode.interactive:
-            emit_progress(f"🌐 Stopped waiting for {waiting_for} after {elapsed / 60.0:.1f} min — " + (
+            emit_progress(f"🌐 Stopped waiting for {waiting_for} after {now_el / 60.0:.1f} min — " + (
                 "its last request was not sent, and this turn ends without an answer." if unsent
                 else "this turn ends as an outage."), incident=None)
         return False
@@ -761,16 +755,11 @@ def transport_wait_step(
                                 redials=episode.redials, model=model, next_sleep_sec=sec, window_remaining_sec=rem)
     if episode.vendor_retry_after_until is not None:
         from ouroboros.failure_classification import wait_until_vendor_retry_after
-        def _rem_now() -> tuple[Optional[float], bool]:
-            el = time.monotonic() - episode.started_monotonic
-            ds = None if deadline_ts is None else deadline_ts - max(0.0, float(get_finalization_grace_sec())) - time.time()
-            bs = None if episode.wait_bound_sec is None else episode.wait_bound_sec - el
-            bb = bs is not None and (ds is None or bs < ds)
-            r = bs if bb else ds
-            return (max(0.0, r) if r is not None else None), bb
         res = wait_until_vendor_retry_after(
-            episode, note_interval=note_interval, remaining_fn=_rem_now,
-            sleep_fn=lambda s: interruptible_wait_sleep(s, wake_fn), on_slice=_emit_wait_slice, on_end=_ended)
+            episode, note_interval=note_interval,
+            remaining_fn=lambda: _episode_remaining_window(deadline_ts, episode),
+            sleep_fn=lambda s: interruptible_wait_sleep(s, wake_fn), on_slice=_emit_wait_slice, on_end=_ended,
+            stop_check=lambda: transport_repeat_stop_requested(getattr(tools, "_ctx", None)))
         if res is not None:
             return res
     backoff = min(NETWORK_WAIT_BACKOFF_START_SEC * (2.0 ** min(episode.wait_iterations, 4)), _TRANSIENT_BACKOFF_CAP_SEC)
@@ -1301,16 +1290,19 @@ def fallback_trial_evidence(usage, before_size, first_ref, before_capture, captu
 
 def server_refusal_cause(failure: dict) -> str:
     """The server's own refusal, or its typed timeout frame without a known end."""
+    from ouroboros.failure_classification import OVERLOAD_WIRE_CODES
     from ouroboros.loop_llm_call import RECEIVED_SERVER_CODES
 
     if failure.get("reported_stream_timeout") is True:
         return "server_timeout"
     if failure.get("failure_code") != "provider_transient" or not ended_provider_failure(failure):
         return ""
-    code = failure.get("provider_code")
+    code = str(failure.get("provider_code") or "").lower()
     status = failure.get("status_code") or failure.get("provider_body_status_code")
     if status in {408, 504}:  # the server's own timeout reply, not an overload, size or unknown outcome
         return "server_timeout"
+    if code in OVERLOAD_WIRE_CODES and (not status or type(status) is int and 500 <= status < 600):
+        return "server_is_overloaded"
     if code in RECEIVED_SERVER_CODES and (not status or type(status) is int and 500 <= status < 600):
         return code
     return "server_error" if type(status) is int and 500 <= status < 600 else ""
