@@ -1,0 +1,219 @@
+# Branch-only, one-shot check for #5072. Never merged. This file is the whole QA commit.
+name: qual-5072-final-check
+
+on:
+  push:
+    branches: ['qual/5072-final-check']
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: ${{ matrix.leg }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { leg: linux-disk, os: ubuntu-24.04 }
+          - { leg: linux-tmpfs, os: ubuntu-24.04 }
+          - { leg: windows, os: windows-latest }
+          - { leg: macos, os: macos-latest }
+          - { leg: final-tree, os: ubuntu-24.04 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    env:
+      LEG: ${{ matrix.leg }}
+      FINAL: 0c7c04332db2abb8eba4687501433bdb174cc4ee
+      TREE: 469107df0aa1e4aae8f3127ca8bf2d8614e7886c
+      BASE: 078c0a0801fc2c7a00ec409f4753fa286077138f
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 3 # QA commit, final merge, its parents
+          persist-credentials: false
+      - uses: ./.github/actions/setup-python-env
+        id: env
+        with:
+          install-project: 'false'
+          interpreter: shipped
+
+      - name: Source identity and exact product checkout
+        shell: bash
+        run: |
+          set -euo pipefail
+          die() { echo "$LEG: FAIL identity:$1" | tee -a "$GITHUB_STEP_SUMMARY"; exit 1; }
+          base="$RUNNER_TEMP/q5072"
+          [ "$RUNNER_OS" != Windows ] || base="$(cygpath -m "$base")"
+          read -r -a head <<<"$(git rev-list --parents -n 1 HEAD)"
+          [ "${#head[@]}" = 2 ] && [ "${head[1]}" = "$FINAL" ] || die qa_not_one_commit_above_final
+          [ "$(git rev-parse "$FINAL^{tree}")" = "$TREE" ] || die final_tree
+          read -r -a merge <<<"$(git rev-list --parents -n 1 "$FINAL")"
+          [ "${#merge[@]}" -ge 3 ] || die final_is_not_a_merge
+          case " ${merge[*]:1} " in *" $BASE "*) ;; *) die official_base_not_a_parent ;; esac
+          [ "$(git diff --no-renames --name-only "$FINAL" HEAD)" = .github/workflows/qual-5072-final-check.yml ] || die qa_commit_files
+          mkdir -p "$base/out/home"
+          git worktree add --detach "$base/product" "$FINAL" >/dev/null 2>&1 || die worktree
+          echo "$LEG: source qa=$(git rev-parse HEAD) final=$FINAL tree=$TREE" | tee -a "$GITHUB_STEP_SUMMARY"
+
+          cat > "$base/check.py" <<'PY'
+          import re, sys, xml.etree.ElementTree as ET
+
+          label, code, junit, *ids = sys.argv[1:]
+
+          def key(node):
+              path, *middle, name = node.split("::")
+              return ".".join([path[:-3].replace("/", "."), *middle]), name
+
+          try:
+              cases = list(ET.parse(junit).getroot().iter("testcase"))
+          except (OSError, ET.ParseError):
+              cases = []
+          seen, bad = set(), {}
+          for case in cases:
+              k = (case.get("classname", ""), case.get("name", ""))
+              seen.add(k)
+              for tag in ("error", "failure", "skipped"):
+                  found = case.find(tag)
+                  if found is not None:  # only the outcome word and a source line leave the runner
+                      at = re.findall(r"tests[\\/]\w+\.py:\d+", found.text or "")
+                      bad[k] = tag + (f" at {at[-1]}" if at and tag != "skipped" else "")
+          wanted = {key(node): node for node in ids}
+          ok = code == "0" and bool(cases) and not bad
+          if ids:
+              ok = ok and len(cases) == len(ids) == len(wanted) and seen == set(wanted)
+          print(f"{label}: {'PASS' if ok else 'FAIL'} exit={code} cases={len(cases)} "
+                f"selected={len(ids) or 'modules'} not_passed={len(bad)}")
+          for k, node in wanted.items():
+              print(f"- {bad.get(k) or ('passed' if k in seen else 'missing')}: {node}")
+          if not ids:
+              for (cls, name), state in sorted(bad.items())[:40]:
+                  print(f"- {state}: {cls}::{name}")
+          sys.exit(0 if ok else 1)
+          PY
+
+      - name: Exact selected cases through the product's safe_test
+        if: matrix.leg != 'final-tree'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python="$(python -c 'import sys; print(sys.executable)')"
+          base="$RUNNER_TEMP/q5072"
+          [ "$RUNNER_OS" != Windows ] || base="$(cygpath -m "$base")"
+          out="$base/out"
+
+          cat > "$out/ids" <<'IDS'
+          tests/test_test_storage.py::test_empty_defaults_go_only_through_unlinked_folders_of_the_run[plain]
+          tests/test_test_storage.py::test_empty_defaults_go_only_through_unlinked_folders_of_the_run[kept]
+          tests/test_test_storage.py::test_empty_defaults_go_only_through_unlinked_folders_of_the_run[linked]
+          tests/test_test_storage.py::test_empty_defaults_go_only_through_unlinked_folders_of_the_run[unreadable]
+          tests/test_test_storage.py::test_empty_defaults_go_only_through_unlinked_folders_of_the_run[linked root]
+          tests/test_runner_runtime_environment.py::test_an_unselected_root_that_cannot_be_made_names_the_temp_parent_option
+          tests/test_runner_runtime_environment.py::test_an_explicit_safe_test_parent_that_cannot_be_allocated_is_never_replaced
+          tests/test_diagnostic_retention.py::test_a_nested_session_holds_a_report_in_the_outer_folder_only_under_that_folders_run_owner
+          IDS
+          case "$LEG" in linux-*) cat >> "$out/ids" <<'IDS'
+          tests/test_test_environment.py::test_the_independent_reading_expects_tmp_when_the_free_room_of_var_tmp_cannot_be_read
+          tests/test_test_environment.py::test_on_this_linux_host_the_choice_follows_the_mounts_serving_each_folder_and_falls_back_without_them
+          IDS
+          ;; esac
+          [ "$LEG" != linux-disk ] || echo 'tests/test_test_environment.py::test_every_pytest_process_takes_a_short_sibling_session_root[launcher]' >> "$out/ids"
+          ids=()
+          while IFS= read -r id; do ids+=("$id"); done < "$out/ids"
+
+          if [ "$RUNNER_OS" = Windows ]; then
+            clean=(env PYTHONUTF8=1 OUROBOROS_PREFLIGHT_REQUIRE_PLUGINS=1)
+          else
+            clean=(env -i HOME="$out/home" LANG=C.UTF-8 OUROBOROS_PREFLIGHT_REQUIRE_PLUGINS=1
+                   PATH="$(dirname "$python"):/usr/local/bin:/usr/bin:/bin")
+          fi
+          [ "$RUNNER_OS" != macOS ] || clean+=(TMPDIR=/tmp)
+
+          wrap=()
+          want=
+          case "$LEG" in linux-*)
+            fs=tmpfs; want=/tmp
+            if [ "$LEG" = linux-disk ]; then fs=ext4; want=/var/tmp; fi
+            mkdir -p "$base/var-tmp"
+            chmod 1777 "$base/var-tmp"
+            # Root only to mount, inside a namespace that dies with this command; tests run as the runner user.
+            wrap=(sudo unshare --mount --propagation private -- bash -euo pipefail -c '
+              fs=$1 disk=$2 uid=$3 gid=$4
+              shift 4
+              mount -t tmpfs -o mode=1777,size=2g tmpfs /tmp
+              if [ "$fs" = ext4 ]; then mount --bind "$disk" /var/tmp
+              else mount -t tmpfs -o mode=1777,size=2g tmpfs /var/tmp; fi
+              [ "$(findmnt -n -o FSTYPE -T /tmp)" = tmpfs ] || exit 91
+              [ "$(findmnt -n -o FSTYPE -T /var/tmp)" = "$fs" ] || exit 92
+              exec setpriv --reuid="$uid" --regid="$gid" --clear-groups -- "$@"
+            ' mount-and-drop "$fs" "$base/var-tmp" "$(id -u)" "$(id -g)")
+          ;; esac
+
+          code=0
+          ( cd "$base/product" && ${wrap[@]+"${wrap[@]}"} "${clean[@]}" OUROBOROS_AGENT_PYTHON="$python" "$python" -I -S scripts/safe_test.py \
+              --evidence-dir "$out/evidence" -- \
+              "$python" -m pytest -o addopts= -p no:cacheprovider -q --junitxml="$out/junit.xml" "${ids[@]}" \
+          ) > "$out/log" 2>&1 || code=$?
+
+          status=0
+          "$python" -I -S "$base/check.py" "$LEG" "$code" "$out/junit.xml" "${ids[@]}" \
+            | tee -a "$GITHUB_STEP_SUMMARY" || status=1
+          last="$(grep -E '^SAFE_TEST_(RELEASED|RETAINED) ' "$out/log" | tail -n 1 || true)"
+          echo "$LEG: launcher_end=${last%% *}" | tee -a "$GITHUB_STEP_SUMMARY"
+          if [ -n "$want" ]; then
+            case "$last" in
+              *" $want/ob-"*) echo "$LEG: launcher_parent=$want" ;;
+              *) echo "$LEG: FAIL launcher_parent_not_$want"; status=1 ;;
+            esac | tee -a "$GITHUB_STEP_SUMMARY"
+            case "$last" in *" $want/ob-"*) ;; *) status=1 ;; esac
+          fi
+          exit "$status"
+
+      - name: Docs, structure, size ratchet and Ruff F on the final tree
+        if: matrix.leg == 'final-tree'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python="$(python -c 'import sys; print(sys.executable)')"
+          base="$RUNNER_TEMP/q5072"
+          out="$base/out"
+          clean=(env -i HOME="$out/home" LANG=C.UTF-8 PYTHONDONTWRITEBYTECODE=1
+                 OURO_SIZE_RATCHET_BASE_REF="$BASE" OURO_BOOK_GROWTH_MODE=block
+                 PATH="$(dirname "$python"):$(dirname "$(command -v node)"):/usr/local/bin:/usr/bin:/bin")
+          cd "$base/product"
+          status=0
+          say() { echo "$*" | tee -a "$GITHUB_STEP_SUMMARY"; }
+          lane() {
+            local name=$1 code=0
+            shift
+            "${clean[@]}" "$python" -m pytest -o addopts= -p no:cacheprovider -q \
+              --junitxml="$out/$name.xml" "$@" > "$out/$name.log" 2>&1 || code=$?
+            "$python" -I -S "$base/check.py" "$name" "$code" "$out/$name.xml" \
+              | tee -a "$GITHUB_STEP_SUMMARY" || status=1
+          }
+
+          lane structure tests/test_docs_sync.py tests/test_domain_manifest.py tests/test_domain_report.py \
+            tests/test_architecture_facts.py tests/test_generated_inventories.py
+
+          "${clean[@]}" "$python" -c 'from pathlib import Path
+          from scripts.post_merge_check import size_modules
+          print("\n".join(size_modules(Path.cwd()) or []))' > "$out/size-modules" 2>/dev/null || : > "$out/size-modules"
+          size=()
+          while IFS= read -r module; do [ -z "$module" ] || size+=("$module"); done < "$out/size-modules"
+          if [ "${#size[@]}" -gt 0 ]; then lane size -m size_ratchet "${size[@]}"
+          else say "size: FAIL size_modules_unavailable"; status=1; fi
+
+          files=()
+          while IFS= read -r file; do files+=("$file"); done \
+            < <(git diff --no-renames --name-only --diff-filter=d "$BASE" "$FINAL" -- '*.py')
+          if [ "${#files[@]}" -gt 0 ]; then
+            code=0
+            "${clean[@]}" "$python" -m ruff check --select F --no-cache --output-format concise "${files[@]}" \
+              > "$out/ruff.log" 2>&1 || code=$?
+            say "ruff-f: exit=$code touched_files=${#files[@]}"
+            { grep -Eo '^[^:]+:[0-9]+:[0-9]+: F[0-9]+' "$out/ruff.log" || true; } | tee -a "$GITHUB_STEP_SUMMARY"
+            [ "$code" = 0 ] || status=1
+          else say "ruff-f: FAIL no_touched_files"; status=1; fi
+
+          [ -z "$(git status --porcelain --untracked-files=all)" ] || { say "final-tree: FAIL dirty_checkout"; status=1; }
+          exit "$status"
