@@ -670,8 +670,9 @@ def test_wave3_own_reply_restores_primary_binding_first_wait_copy_pending_unknow
     )
     assert ep is not None and ep.vendor_paced is True and usage_v["_transport_wait_vendor_paced"] is True
     term_text = loop_transport._provider_terminal_text(
-        usage_v, "provider_transient", is_transport_wait=True, is_context_overflow=False,
-        is_deadline_exhausted=False, wait_cause="provider_transient", waited_sec=300.0,
+        usage_v, failure=usage_v["_acting_route_failure"], unknown=False,
+        is_context_overflow=False, is_transport_wait=True, waited_sec=300.0,
+        is_deadline_exhausted=False, wait_cause="provider_transient",
     )
     assert "until its Retry-After wait ended" in term_text and "selected wait" not in term_text
 
