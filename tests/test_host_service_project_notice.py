@@ -149,6 +149,15 @@ def test_scope_and_text_only(mailbox):
     assert _history(mailbox, mailbox.project["chat_id"]) == []
 
 
+def test_denied_destination_has_one_public_response(mailbox):
+    for project_id in ("mail", "other", "not-created"):
+        denial = SyntheticMailbox(project_id).deliver(mailbox.host)
+        assert denial.status_code == 403
+        assert denial.json()["error"] == "Project notice access is unavailable"
+    assert _history(mailbox, mailbox.project["chat_id"]) == []
+    assert _history(mailbox, mailbox.other["chat_id"]) == []
+
+
 def test_concurrent_retries_publish_once(mailbox):
     _grant(mailbox)
     with ThreadPoolExecutor(max_workers=2) as pool:

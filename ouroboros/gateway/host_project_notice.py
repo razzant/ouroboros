@@ -24,12 +24,13 @@ from supervisor.message_ingress import _chat_record
 
 log = logging.getLogger(__name__)
 _DELIVERY_KEY = re.compile(r"[A-Za-z0-9_.:-]{1,128}")
+_PROJECT_ACCESS_DENIED = "Project notice access is unavailable"
 
 
 def _active_project(root, project_id):
     project = get_reserved_project(root, project_id, strict=True)
     if not project or project["lifecycle"] != PROJECT_ACTIVE or "closed" in project:
-        raise HostServiceAuthError("Project notice access is unavailable")
+        raise HostServiceAuthError(_PROJECT_ACCESS_DENIED)
     return project
 
 
@@ -54,10 +55,10 @@ def _deliver(ctx, skill_name, token_payload, project_id, key, text):
         skill = ctx.recheck_token(skill_name, token_payload)
         fresh = _active_project(root, project_id)
         if any(fresh.get(field) != project.get(field) for field in ("chat_id", "routing_incarnation", "created_at")):
-            raise HostServiceAuthError("Project changed during notice delivery")
+            raise HostServiceAuthError(_PROJECT_ACCESS_DENIED)
         with project_notice_grant(root, skill, fresh) as granted:
             if not granted:
-                raise HostServiceAuthError("skill lacks a current grant for this Project")
+                raise HostServiceAuthError(_PROJECT_ACCESS_DENIED)
             yield
 
     # Lifecycle edits use this same writer lock. Take it before the dialogue
