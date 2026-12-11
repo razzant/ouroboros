@@ -1,8 +1,9 @@
 """Shared fixtures of the owner-words flows: a root holding my human's words, one real schedule of an API helper,
-one mailbox drain, and the count of whole bodies a model input shows."""
+the child's run that schedule starts, one mailbox drain, and the count of whole bodies a model input shows."""
 from __future__ import annotations
 
 import json
+import pathlib
 import queue
 
 import pytest
@@ -66,6 +67,16 @@ def _schedule(ctx, objective="Collect the Q3 figures", subagent_id="api-builder"
     payload = build_scheduled_task_payload({**event, "tid": event["task_id"], "parent_id": ctx.task_id,
                                             "text": event["objective"], "desc": event["objective"]})
     return event, stored, payload
+
+
+def _child(tmp_path, payload):
+    """The child's run as its worker builds it: metadata from the payload, corpus from its first user turn."""
+    ctx = ToolContext(repo_dir=tmp_path, drive_root=pathlib.Path(payload["drive_root"]),
+                      budget_drive_root=str(tmp_path), current_task_type="task")
+    ctx.task_id, ctx.task_depth, ctx.event_queue = payload["id"], payload["depth"], queue.Queue()
+    ctx.task_metadata, ctx.task_contract = dict(payload["metadata"]), payload["task_contract"]
+    _initialize_owner_directives(ctx, [{"role": "user", "content": payload["text"]}])
+    return ctx
 
 
 def _drain(ctx, messages=None):

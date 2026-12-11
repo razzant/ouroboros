@@ -251,40 +251,111 @@ _PLACED_ATTACHMENTS = ("[Host fact: the attachments named above are retained by 
                        "this session holds them and can be asked for them.]")
 
 
-def placement_text(quote: dict, address: str, went: str) -> tuple:
+def projected_reply(quote: dict, root: Any) -> dict:
+    """Pass-local source view for both the placement decision and its frame; never edits the retained owner row."""
+    from ouroboros.delegated_owner_projection import AUTHORED_SOURCE
+    from ouroboros.owner_relay import with_reply_source
+    from ouroboros.reply_source import session_target
+
+    row = quote["owner_row"]
+    target = row.get("_owner_reply_target") or row.get("reply_to")
+    if not isinstance(target, dict) or not target:
+        return quote
+    if target.get("excerpt"):
+        shown = with_reply_source(row, root, again=True).get("_owner_reply_target") or target
+    else:
+        if proof := quote.get(AUTHORED_SOURCE):
+            target = {**target, AUTHORED_SOURCE: proof}
+        shown = session_target(target, row.get("_owner_source_root") or root)
+    return {**quote, "projected_reply": shown}
+
+
+def placement_text(quote: dict, address: str, went: str, root: Any = None) -> tuple:
     """``(text, owner_words)`` of one row's frame: its words whole under the carried line (``_quote_body``), the
     attachments' host fact when it carries files, and the frame's marker of the row (address, room, time): ``unread`` when
-    the read of the source its words reply to found it unavailable (``owner_relay.reply_source_available``: the typed
-    fact, never its text), ``completes`` the frame this one gives that source for."""
-    from ouroboros.owner_relay import _quote_body, carried_quote_line, reply_source_available, with_reply_source
+    the read of the source its words reply to found it unavailable (``source_available``: the typed fact, never its
+    text), ``completes`` the frame this one gives that source for. The source is shown as my human saw
+    it (``projected_reply``), from the row's own source root, else ``root``: the
+    tree's reader its placer took the row from (``delegate_interactions._owed``, as ``completing``). The held row keeps
+    the stored notice the checks read."""
+    from ouroboros.delegated_owner_projection import AUTHORED_SOURCE
+    from ouroboros.owner_relay import SOURCE_AVAILABLE, _quote_body, carried_quote_line
 
-    row = with_reply_source(quote["owner_row"], whole=True)  # read once: the body below shows this very read
+    shown = (quote if "projected_reply" in quote else projected_reply(quote, root)).get("projected_reply") or {}
+    row = quote["owner_row"]
+    if shown:
+        row = {**row, "_owner_reply_target": {k: v for k, v in shown.items() if k != AUTHORED_SOURCE}}
     text = _quote_body(row, carried_quote_line(quote, address=address, fact={"went_to": went}), once=True)
     text += f"\n{_PLACED_ATTACHMENTS}" if quote.get("attachments") else ""
-    more = {"unread": reply_source_available(row) is False, "completes": quote.get("completes")}
+    more = {"unread": shown.get(SOURCE_AVAILABLE) is False, "completes": quote.get("completes")}
     return text, {"address": address, "chat_id": quote["source"]["chat_id"], "ts": quote["source"]["ts"],
                   **{key: value for key, value in more.items() if value}}
+
+
+def start_remainder(started: tuple[set, list], seen: dict, i: int, root: Any, row: tuple) -> dict | None:
+    """Suppress only a START-attested version under this row's own identity, including what it answers. Otherwise
+    place the same source reading we compared, with any live-only preview or card facts. Words START showed whole
+    point to its stamp (``started_words``); a rebuilt row's event is its corpus copy, not its generated digest."""
+    from ouroboros.delegated_owner_projection import frame_version, reply_coverage, started_words, with_card_facts
+    from ouroboros.owner_quiz import answer_card_facts
+    from ouroboros.owner_relay import SOURCE_AVAILABLE, origin_files
+    from ouroboros.owner_words import _chat_words, answered_card_source
+
+    (frames, bodies), (identities, address, quote, went) = started, row[:4]
+    if i not in seen:
+        quote = projected_reply(quote, root)
+        try:
+            held = quote["owner_row"]
+            source_root = held.get("_owner_source_root") or root
+            if reply := quote.get("projected_reply"):
+                held = {**held, "_owner_reply_target": {**reply, "author": reply.get("author") or reply.get("author_label")}}
+            words, *target = _chat_words(held, key=address, carrier=f"went to {went}" if went else "", source="owner_mailbox",
+                                         root=source_root, attachments=origin_files(held, root))
+            closed, (block, asker) = with_card_facts(target, root), answered_card_source(held, source_root)
+            adds = closed != target or not answer_card_facts(block, str(asker or ""))  # else the frame alone says it
+            target = closed
+            named_by = [one for one in identities if isinstance(one, tuple) and one[0] in ("row_sha256", "governing_word")]
+            reply = {} if words.get("reply_beside") else held.get("_owner_reply_target") or held.get("reply_to") or {}
+            if target and target[0]["ref"] == reply.get("address") and SOURCE_AVAILABLE in reply and not reply.get("excerpt"):
+                target[0][SOURCE_AVAILABLE] = reply[SOURCE_AVAILABLE]
+            named = adds and (not reply or bool(target) and bool(target[0]["text"] or not (reply.get("text") or reply.get("snippet"))))
+            versions = {frame_version(words, *target[:1], identity=one) for one in named_by} if named else set()
+            if adds and target and target[0].get(SOURCE_AVAILABLE) is False:
+                versions.update(reply_coverage(words, target[0], one) for one in named_by)
+            if held.get("_owner_corpus_rebuilt"):  # its generated digest is no event
+                words.pop("row_sha256", None)
+            seen[i] = (versions, {**words, **(held.get("_owner_corpus_copy") or {})}, quote)
+        except Exception:  # noqa: BLE001
+            log.warning("owner words frame for %s not matched to its START; it is placed", address, exc_info=True)
+            seen[i] = (set(), {}, quote)
+    versions, words, quote = seen[i]
+    if frames and not frames.isdisjoint(versions):
+        return None
+    text = started_words(words, bodies) if words else ""  # the session holds them: the frame gives what is new
+    return {**quote, "owner_row": {**quote["owner_row"], "text": text}} if text else quote
 
 
 def completing(last: dict, quote: dict, root: Any) -> dict | None:
     """The quote of the one frame that may follow a frame a session took (``delivered``, ``accepted``: taken, not proven
     read) while the source its words reply to (a passage's, or an ordinary Reply's whole message) was unavailable (its
     marker's ``unread``, the typed fact of that read): that source alone, once a new read finds it available
-    (``owner_relay.reply_source_available``; never its text), under the same row's handle; one the run was not there to
+    (``projected_reply``; never its text), under the same row's handle; one the run was not there to
     take is made again. A completion that may already be delivered (``PLACEMENT_REPLAYS``) stays owed whatever a read
     finds now: ``place_frame`` replays its own id and bytes. ``None`` for any other ended frame: declined, unsupported, a
     completion that ended, or nothing newly available."""
-    from ouroboros.owner_relay import reply_source_available, with_reply_source
+    from ouroboros.owner_relay import SOURCE_AVAILABLE
 
     marker, outcome = last["frame"]["owner_words"], str(last.get("outcome") or "")
     pending = outcome in PLACEMENT_REPLAYS and bool(marker.get("completes"))
     taken = outcome in ("delivered", "accepted") and marker.get("unread") and last["frame"]["message_id"]
     completes = taken or outcome not in PLACEMENT_ENDED and marker.get("completes")
-    row = with_reply_source(quote["owner_row"], root, again=True, whole=True) if completes else {}
-    if not completes or not pending and reply_source_available(row) is not True:
+    if not completes:
+        return None
+    quote = projected_reply(quote, root) if not pending else quote
+    if not pending and (quote.get("projected_reply") or {}).get(SOURCE_AVAILABLE) is not True:
         return None
     return {**quote, "attachments": [], "completes": completes, "owner_row": {
-        **row, "attachments": [], "text": "(Host: these words reached you in an earlier frame; the message they reply to, "
+        **quote["owner_row"], "attachments": [], "text": "(Host: these words reached you in an earlier frame; the message they reply to, "
                                           "which could not be read then, is below.)"}}
 
 

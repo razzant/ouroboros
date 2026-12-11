@@ -500,7 +500,7 @@ def _delegate_start(ctx: ToolContext, prompt: str, max_seconds: Optional[int] = 
                     override_plan_readiness=override_plan_readiness, plan_answers=_plan_answers)
                 if refusal:
                     return refusal
-            assignment, start_rows = start_assignment(ctx, text, actor, actor_facts, continuation.owner_rows)
+            start_prompt, assignment, start_rows = start_assignment(ctx, text, actor, actor_facts, continuation.owner_rows if continuation_token else None)
             instructions = _host_instructions(
                 authority, assignment, payload_skill=payload_skill, coordination_context="" if continuation_token else _coordination_context)
             inputs, refusal = start_inputs(ctx, authority, invocation_id, input_files, _prepared_inputs, continuation.folder, configured_order=bool(actor.get("compiled_work_order")), scope_paths=scope_paths)
@@ -580,7 +580,7 @@ def _delegate_start(ctx: ToolContext, prompt: str, max_seconds: Optional[int] = 
                     execution_root or scope_root, inputs.selection_note, _named_notes[0], memory, linked_sources)
                 prompt = continuation.prompt
             else:
-                prompt = text
+                prompt = start_prompt
             request_body = _start_request(ctx, route, authority, scope_root, prompt,
                                           seconds, instructions, execution_root, continuation=continuation.request, ephemeral=ephemeral, service_roots=service.roots,
                                           **({"directory_options": directory_options} if directory_options else {}))

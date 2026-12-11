@@ -102,9 +102,16 @@ def test_private_host_key_never_erases_real_names_or_nested_native_fields(monkey
 
 
 def _row_provenance(producer):
-    """Rows as their producers write row-only provenance: a selected Reply's source binding (``_append_reply_context``),
+    """Rows as their producers write row-only provenance: a selected Reply's source binding (``append_reply_source``),
     my human's rendered words stamped with their full source row and standing (the drain's ``stamp_input``), or a timely
     return's row bound to the start it completes (``start_lease.return_changes``)."""
+    if producer == "owner_reply_citation":
+        from ouroboros.context_budget import OWNER_REPLY_CITATION_KEY, append_reply_citation
+
+        rows = []
+        append_reply_citation(rows, f'The replied draft. Literal "{OWNER_REPLY_CITATION_KEY}" stays text.', owner=True)
+        assert len(rows) == 1 and rows[0][OWNER_REPLY_CITATION_KEY] is True
+        return OWNER_REPLY_CITATION_KEY, rows
     if producer == "return_start":
         from types import SimpleNamespace
 
@@ -119,7 +126,7 @@ def _row_provenance(producer):
         assert len(rows) == 2 and key in rows[1]
         return key, rows
     if producer == "reply_source":
-        from ouroboros.loop_round_limits import _append_reply_context
+        from ouroboros.reply_source import append_reply_source
 
         key = context_budget.REPLY_SOURCE_SHA_KEY
         source = {"address": "row:1@source#0123456789ab", "author": "Mira",
@@ -127,7 +134,7 @@ def _row_provenance(producer):
                   "attachments": [{"name": "map.pdf", "mime": "application/pdf", "size": 55}]}
         rows = []
         for text, offset in (("North", 0), ("trail", 6)):
-            _append_reply_context(rows, {**source, "excerpt": {"text": text, "start_utf16": offset}}, None)
+            append_reply_source(rows, None, {**source, "excerpt": {"text": text, "start_utf16": offset}})
         assert len(rows) == 3 and rows[1][key] == rows[2][key] == rows[0][context_budget.HOST_TEXT_SHA_KEY]
         return key, rows
     from ouroboros.loop_messages import _append_or_merge_user_content, _owner_marked_content
@@ -142,7 +149,7 @@ def _row_provenance(producer):
     return key, rows
 
 
-@pytest.mark.parametrize("producer", ["reply_source", "owner_input", "return_start"])
+@pytest.mark.parametrize("producer", ["reply_source", "owner_reply_citation", "owner_input", "return_start"])
 @pytest.mark.parametrize("projection", ["physical", "wire", "wire-delivery", "claudexor", "estimate", "compact"])
 def test_row_only_host_provenance_stays_canonical_and_never_enters_send_copies(monkeypatch, projection, producer):
     """Row-only provenance leaves every send copy, estimate and compact view of its outer row, and only there."""
@@ -157,8 +164,9 @@ def test_row_only_host_provenance_stays_canonical_and_never_enters_send_copies(m
     tools = [{"type": "function", "function": {"name": "reader", "parameters": {
               "type": "object", "properties": {key: {"type": "string"}}}}}]
     before = deepcopy(rows)
-    expected = [{name: value for name, value in row.items()
-                 if name not in {key, context_budget.HOST_CONTEXT_KIND_KEY, context_budget.HOST_TEXT_SHA_KEY}} for row in rows]
+    marks = {key, context_budget.OWNER_REPLY_CITATION_KEY,  # a Reply's rows are marked whose Reply they serve
+             context_budget.HOST_CONTEXT_KIND_KEY, context_budget.HOST_TEXT_SHA_KEY}
+    expected = [{name: value for name, value in row.items() if name not in marks} for row in rows]
     if projection == "physical":
         payload = _physical_candidate({"messages": rows, "tools": tools, "nativeContinuation": native})
         sent = payload["messages"]
