@@ -5,6 +5,7 @@ import asyncio
 import json
 import queue
 import socket
+import sys
 import threading
 from contextlib import asynccontextmanager
 from datetime import datetime
@@ -23,6 +24,7 @@ from ouroboros.skill_loader import (
     find_skill, requested_skill_permissions, save_enabled, save_skill_grants, skill_state_dir_path,
 )
 from tests._extension_loader_shared import _clear_loader_state, _prepare_extension  # noqa: F401
+from tests._socket_seal import block_network_except_socketpair
 from tests.conversation_carrier_support import host_lane
 
 REPO = Path(__file__).resolve().parents[1]
@@ -85,6 +87,41 @@ def register_fixture_voice(api):
                           default=True),), (SETTING,)))
 
 
+def _seal_network(monkeypatch):
+    """Refuse connections except the numeric loopback connect inside ``socketpair``."""
+    def no_network(*args, **kwargs):
+        pytest.fail("A keyless Presence call must not open a network connection")
+
+    monkeypatch.setattr(socket, "getaddrinfo", no_network)
+    monkeypatch.setattr(socket, "create_connection", no_network)
+    block_network_except_socketpair(monkeypatch, no_network)
+
+
+def test_the_network_seal_passes_only_the_windows_self_pipe(monkeypatch):
+    """The call fixture allows asyncio's self-pipe on each thread without opening other connections."""
+    if sys.platform != "win32":
+        fallback = getattr(socket, "_fallback_socketpair", None)
+        if fallback is None:
+            pytest.skip("this interpreter carries no TCP socketpair fallback to exercise")
+        monkeypatch.setattr(socket, "socketpair", fallback)
+    _seal_network(monkeypatch)
+    assert asyncio.run(asyncio.sleep(0, result="ran")) == "ran"
+    loops = []
+    portal = threading.Thread(target=lambda: loops.append(asyncio.run(asyncio.sleep(0, result="thread"))))
+    portal.start()
+    portal.join(TIMEOUT)
+    assert loops == ["thread"]
+    with pytest.raises(pytest.fail.Exception):
+        socket.create_connection(("192.0.2.1", 9))
+    with socket.socket() as arbitrary:
+        with pytest.raises(pytest.fail.Exception):
+            arbitrary.connect(("127.0.0.1", 9))
+        with pytest.raises(pytest.fail.Exception):
+            arbitrary.connect_ex(("::1", 9))
+    with pytest.raises(pytest.fail.Exception):
+        socket.getaddrinfo("fixture.invalid", 443)
+
+
 @pytest.fixture
 def call_world(tmp_path, monkeypatch):
     from ouroboros import config, live_usage
@@ -92,12 +129,7 @@ def call_world(tmp_path, monkeypatch):
     from ouroboros.presence_executions import PresenceTurnExecutions
     from supervisor import message_bus, workers
 
-    def no_network(*args, **kwargs):
-        pytest.fail("A keyless Presence call must not open a network connection")
-
-    monkeypatch.setattr(socket, "getaddrinfo", no_network)
-    monkeypatch.setattr(socket.socket, "connect", no_network)
-    monkeypatch.setattr(socket.socket, "connect_ex", no_network)
+    _seal_network(monkeypatch)
     # The catalog price feed is not under test; no connection or response has a vendor tariff.
     monkeypatch.setattr(live_usage, "warm_quote", lambda **_: None)
     monkeypatch.setenv("OUROBOROS_TRUST_NATIVE_SEEDED_SKILLS", "true")
