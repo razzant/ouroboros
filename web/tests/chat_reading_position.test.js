@@ -4475,6 +4475,53 @@ test('a narrower width that wraps a long paragraph anew keeps the words read at 
     }
 });
 
+test('a hidden history write keeps the words on the first show after they wrap', t => {
+    for (const scrollEcho of [false, true]) {
+        const { feed, reading, frame, heard, bubble, wordTop, show, addRow } = paragraphRoom(t, { bottom: 300 });
+        reading.remember(true); frame(); heard.resized();
+        assert.equal(wordTop(45), 0);
+        const top = feed.scrollTop;
+        show(false);
+        const appended = reading.mutate(() => {
+            feed.scrollHeight += 30;
+            return addRow({ historyId: 'chat:new', y: bubble.y + bubble.height, height: 30 });
+        }, { remoteContent: true });
+        const oldHeight = bubble.height;
+        feed.clientWidth = feed.offsetWidth = 300;
+        feed.scrollHeight += bubble.height - oldHeight;
+        appended.y += bubble.height - oldHeight;
+        if (scrollEcho) reading.reflow();  // resize already notified the owner of the new width, but while hidden
+        frame(); frame();
+        assert.equal(feed.scrollTop, top, 'the hidden write and resize did not scroll');
+        assert.equal(wordTop(45), 40, 'the same word moved down by two lines before restoration');
+        if (scrollEcho) reading.observe();  // a layout scroll event with no reader motion, still unread on show
+        show(true); reading.shown();
+        assert.equal(wordTop(45), 0, 'return puts back the same word before the next frame');
+        frame(); frame();
+        assert.equal(wordTop(45), 0, 'later frames keep it there');
+        assert.equal(reading.pending, false, 'the live passage is not a saved bookmark');
+    }
+});
+
+test('a paragraph removed by a hidden write falls back to its live row', t => {
+    const { feed, reading, frame, heard, bubble, show } = paragraphRoom(t, { bottom: 300 });
+    reading.remember(true); frame(); heard.resized();
+    const rowTop = bubble.getBoundingClientRect().top, scrollTop = feed.scrollTop;
+    show(false);
+    reading.mutate(() => {
+        const [paragraph] = bubble.children;
+        paragraph.isConnected = paragraph.childNodes[0].isConnected = false;
+        bubble.children = [];
+        bubble.y += 25; feed.scrollHeight += 25;
+    });
+    assert.equal(feed.scrollTop, scrollTop, 'a missing paragraph never writes while hidden');
+    show(true); reading.shown();
+    assert.equal(bubble.getBoundingClientRect().top, rowTop, 'the surviving row keeps its old top');
+    frame(); frame();
+    assert.equal(feed.scrollTop, scrollTop + 25, 'there was one correction, with no bookmark pending');
+    assert.equal(reading.pending, false);
+});
+
 test('the words read move with a step read only after a turn, and stay those through the widths after it', t => {
     // A swipe's last step (two lines toward older) is read only once the phone has turned (HTML runs the resize first):
     // the words read before it are moved by as much, not found anew in lines no reflow has laid out. Those words stay

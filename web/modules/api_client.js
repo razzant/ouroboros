@@ -606,10 +606,9 @@ export const apiClient = {
     cancelHarnessMaintenance,
     /** Read a recent window, replay a room-bound page, or read around a task or exact row address.
      * Independently of socket readiness, a scoped document consumes only a match from the serving generation.
-     * `requestedAt` (Date.now() as it was asked for) dates the rows: a question's delivery a live frame stated since
-     * is newer than they are (chat_decision observe). `tags` say why the read is made (`reason`, `mode`, `decision`,
-     * `detail`): the server counts them, nothing more. */
-    chatHistory: async ({ chatId = 1, cursor = null, around = null, repair = '', signal, tags = null } = {}) => {
+     * `requestedAt` is Date.now() at request time; later live question deliveries outrank these rows (chat_decision observe).
+     * `tags` explain the read (`reason`, `mode`, `decision`, `detail`); the server only counts them. */
+    chatHistory: async ({ chatId = 1, cursor = null, around = null, limit = null, repair = '', signal, tags = null } = {}) => {
         const requestedAt = Date.now();
         const readOrder = nextRevisionOrder();
         const scope = documentScope(globalThis.document);
@@ -617,6 +616,7 @@ export const apiClient = {
         if (chatId !== 1) params.set('chat_id', String(chatId));
         if (cursor) params.set('cursor', cursor);
         if (around) params.set('around', around);  // `task:<id>` or canonical `row:…`
+        if (limit !== null) for (const key of ['n_human', 'n_progress']) params.set(key, String(limit));
         if (repair) params.set('repair', repair);  // the `repairs` its caller applies (CLIENT_CONTRACT "Reading history")
         for (const name of ['reason', 'mode', 'decision', 'detail']) if (tags?.[name]) params.set(name, tags[name]);
         const query = params.toString();
