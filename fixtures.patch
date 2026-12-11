@@ -1,0 +1,31 @@
+diff --git a/tests/test_win_hosting_keys.py b/tests/test_win_hosting_keys.py
+index 819a524748c16f700611ffcdfc79ec25bdd336f2..bcc2f1faf444dad24837c37eab345ecbb208fd9a 100644
+--- a/tests/test_win_hosting_keys.py
++++ b/tests/test_win_hosting_keys.py
+@@ -150,7 +150,7 @@ _WRITER_CASES = {
+ 
+ def _ps_writer(path: pathlib.Path, add: str) -> int:
+     exe = win_hosting.windows_paths()["powershell"]
+-    script = (win_hosting_script.KEYS_PS + "\n"
++    script = ("$ErrorActionPreference = 'Stop'\n" + win_hosting_script.WRITE_PS + win_hosting_script.KEYS_PS + "\n"
+               + f"$r = Update-KeysFile {win_hosting_script.ps_quote(str(path))} {win_hosting_script.ps_quote(add)} @()\n")
+     return subprocess.run([exe, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand",
+                            win_hosting_script.ps_encoded(script)], capture_output=True, timeout=60,
+diff --git a/tests/test_win_hosting_windows.py b/tests/test_win_hosting_windows.py
+index 80749ace8885249b1337cbd2013951a4ec602299..5b791117c8710f132cb8fc02b1e305fe2ff631a8 100644
+--- a/tests/test_win_hosting_windows.py
++++ b/tests/test_win_hosting_windows.py
+@@ -679,10 +679,11 @@ def test_config_block_keeps_the_files_bytes(tmp_path, bom):
+     original = bom + b"# stock\r\nAllowGroups administrators\r\n"
+     path.write_bytes(original)
+     env = {"OURO_TEST_PATH": str(path)}
+-    _ps(script.CONFIG_PS + "\n$out = Add-ConfigBlock $env:OURO_TEST_PATH", env=env)
++    config = script.WRITE_PS + script.CONFIG_PS
++    _ps(config + "\n$out = Add-ConfigBlock $env:OURO_TEST_PATH", env=env)
+     block = ("\r\n".join(script.CONFIG_BLOCK) + "\r\n").encode("ascii")
+     assert path.read_bytes() == bom + block + original[len(bom):]
+-    _ps(script.CONFIG_PS + "\n$out = Remove-ConfigBlock $env:OURO_TEST_PATH", env=env)
++    _ps(config + "\n$out = Remove-ConfigBlock $env:OURO_TEST_PATH", env=env)
+     assert path.read_bytes() == original
+ 
+ 

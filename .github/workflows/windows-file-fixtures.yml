@@ -1,0 +1,44 @@
+name: Windows file-writer fixtures
+on:
+  push:
+    branches: [qa/windows-peer-fixtures]
+permissions:
+  contents: read
+jobs:
+  fixture-comparison:
+    runs-on: windows-2025
+    timeout-minutes: 15
+    env:
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: qa
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          path: product
+          ref: 94ae798d136ffe9ba583488d9fd63ccd89bb96c3
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9
+        with:
+          version: '0.13.13'
+      - name: Install locked test dependencies
+        working-directory: product
+        run: uv sync --locked --group dev --no-install-project --python (Get-Command python).Source
+      - name: Compare the standalone test scripts on temporary text files
+        shell: pwsh
+        run: |
+          Remove-Item Env:PSModulePath -ErrorAction SilentlyContinue
+          & .\product\.venv\Scripts\python.exe .\qa\check_fixtures.py
+          exit $LASTEXITCODE
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: file-fixture-results
+          path: file-fixture-results.json
+          retention-days: 7
+          if-no-files-found: error
