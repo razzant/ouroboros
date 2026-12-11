@@ -113,7 +113,7 @@ def author(tmp_path, monkeypatch):
     (repo / "VERSION").write_text("1.0.0\n", encoding="utf-8")
     _git(repo, "add", "change.py", "VERSION")
     _git(repo, "commit", "-m", "base")
-    (repo / "change.py").write_text("value = 2\n", encoding="utf-8")
+    (repo / "change.py").write_bytes(b"value = 2\n")  # the executable-entry handback checks this exact blob ID
     write_task_result(data, TASK, "running", chat_id=7)
     ctx = ToolContext(repo_dir=repo, drive_root=data, task_id=TASK, emit_progress_fn=lambda *a, **k: None)
     ctx.task_attempt, ctx.current_task_type, ctx._loop_mailbox_seen_ids = 1, "task", set()
@@ -1515,10 +1515,10 @@ def test_an_exact_reissue_while_the_left_wave_runs_waits_receptively_and_collect
     assert sorted(a.reviewer.rounds) == ["m1", "m2"] and _commit_count(a) == 1
 
 
-def test_a_later_pause_on_the_rejoin_claims_no_addressed_message(author):
-    """What an author left is per call: after a mail yield, the same unchanged call rejoins and
-    is then detached by Pause; it says no message reached it and arms no settlement wait."""
-    from ouroboros import owner_pause
+@pytest.mark.parametrize("by_reference", [False, True], ids=["unchanged", "reference"])
+def test_a_later_pause_on_the_rejoin_claims_no_addressed_message(author, monkeypatch, by_reference):
+    """After reading the first letter, rejoin the exact wave and Pause the new wait without new mail."""
+    from ouroboros import owner_pause, review_custody
 
     a, outcome = author, {}
     thread = _commit(a, outcome)
@@ -1526,20 +1526,43 @@ def test_a_later_pause_on_the_rejoin_claims_no_addressed_message(author):
     write_owner_message(a.data, "Status?", TASK)
     _join(thread)
     assert "An addressed message reached you" in outcome["result"]
+    reference = _payload(outcome["result"])["review_reference"]
+    retry_key = load_state(a.data).attempts[-1].review_retry_key
     _read_mail(a)
+    waiting = threading.Event()
+    detaches = review_custody.author_detaches
+
+    def observe(operation, pending):
+        result = detaches(operation, pending)
+        if not result and operation.retry_key == retry_key:
+            waiting.set()
+        return result
+
+    monkeypatch.setattr(review_custody, "author_detaches", observe)
+    request = {"review_reference": reference} if by_reference else {}
     again = {}
-    rejoin = _commit(a, again)
-    rejoin.join(0.8)
-    assert rejoin.is_alive()
+    rejoin = _commit(a, again, **request)
+    until(lambda: waiting.is_set() or not rejoin.is_alive(), timeout=60)
+    assert waiting.is_set() and rejoin.is_alive(), again.get("result", "did not enter the original review's drain")[:400]
     owner_pause.install_fence(a.data, TASK, request_id="pause-on-rejoin")
     try:
         _join(rejoin)
         assert "reviewers are still running" in again["result"], again["result"]
-        assert "An addressed message" not in again["result"], "an earlier call's mail is not this call's"
-        assert a.ctx._left_review_wait is None
+        assert {row["reason"] for row in a.ctx._review_detached_operations} == {"owner_pause"}
+        if not by_reference:
+            assert a.ctx._left_review_wait is None  # an unchanged reissue arms no new mail wait
+        assert "An addressed message" not in again["result"], again["result"].splitlines()[0]
+        assert "a [Review settled] notice follows" not in again["result"].splitlines()[0]
+        assert _payload(again["result"])["review_reference"]["review_record_id"] == reference["review_record_id"]
+        assert a.reviewer.rounds == ["m1"], "Pause did not dispatch a new reviewer or release unsent preparation"
     finally:
         owner_pause.release_fence(a.data, TASK, reason="owner_resume")
-    assert _commit_count(a) == 1
+    a.reviewer.release()
+    result = {}
+    _join(_commit(a, result, **request))
+    assert result["result"].startswith("Review outcome returned before commit."), result["result"].splitlines()[0]
+    assert _payload(result["result"])["review_reference"]["review_record_id"] == reference["review_record_id"]
+    assert a.reviewer.rounds == ["m1"] and _commit_count(a) == 1 and not a.pushes
 
 
 def test_a_seat_outside_live_custody_is_never_announced_as_settled():

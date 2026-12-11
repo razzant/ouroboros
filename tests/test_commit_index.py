@@ -79,8 +79,8 @@ def task(tmp_path, monkeypatch):
                  ("config", "core.autocrlf", "false")):
         _git(repo, *args)
     for name in ("own.txt", "gone.txt", "old.txt", "foreign.txt", "a.txt", "b.txt"):
-        (repo / name).write_text("base\n", encoding="utf-8")
-    (repo / "VERSION").write_text("1.0.0\n", encoding="utf-8")  # the reviewed-commit binding reads it
+        (repo / name).write_bytes(b"base\n")  # also the exact bytes several tests restore to HEAD
+    (repo / "VERSION").write_bytes(b"1.0.0\n")  # the reviewed-commit binding reads it
     _git(repo, "add", "-A")
     _git(repo, "commit", "-qm", "base")
     ctx = ToolContext(repo_dir=repo, drive_root=drive, task_id="task-index", emit_progress_fn=lambda *a: None)
@@ -2150,7 +2150,7 @@ def test_an_author_continuation_keeps_a_reviewed_carrier_from_the_sync_unless_fl
     _git(repo, "add", "pyproject.toml")
     _git(repo, "commit", "-qm", "version carrier")
     reviewed = b'[project]\nname = "ouroboros"\nversion = "1.0.1"\n'
-    (repo / "VERSION").write_text("1.0.1\n", encoding="utf-8")
+    (repo / "VERSION").write_bytes(b"1.0.1\n")
     (repo / "pyproject.toml").write_bytes(reviewed)
     _git(repo, "add", "VERSION", "pyproject.toml")
     first = _commit(task, monkeypatch, ["VERSION", "pyproject.toml"], land=False)
@@ -2422,17 +2422,22 @@ def test_a_submodule_set_to_ignore_all_still_shows_its_staged_gitlink(task, monk
     _git(repo, "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(lib), name)
     _git(repo, "-C", name, "checkout", "-q", old)
     _git(repo, "config", "-f", ".gitmodules", f"submodule.{name}.ignore", "all")
-    _git(repo, "add", ".gitmodules", name)
+    _git(repo, "add", ".gitmodules")
+    # Submodule add staged the newest commit. Establish the old baseline entry even on Git that honours ignore=all at add.
+    _git(repo, "update-index", "--cacheinfo", f"160000,{old},{name}")
     _git(repo, "commit", "-qm", "submodule")
+    assert _git(repo, "rev-parse", f"HEAD:{name}").strip() == old
     _baseline(task)
     _git(repo, "-C", name, "checkout", "-q", new)
     _git(repo, "update-index", "--cacheinfo", f"160000,{new},{name}")
+    assert _git(repo, "rev-parse", f":{name}").strip() == new
     assert _git(repo, "diff", "--cached", "--name-only") == "", "Git's own diff hides it"
     (repo / "own.txt").write_bytes(b"task change\n")
-    head = _git(repo, "rev-parse", "HEAD")
+    head, calls = _git(repo, "rev-parse", "HEAD"), []
 
-    refused = _commit(task, monkeypatch, ["own.txt"])
-    assert name in refused and "OK: committed" not in refused and _git(repo, "rev-parse", "HEAD") == head, refused
+    refused = _commit(task, monkeypatch, ["own.txt"], calls=calls)
+    assert "GIT_INDEX_OUTSIDE_SELECTION_BLOCKED" in refused and name in refused and calls == [], refused
+    assert _git(repo, "rev-parse", "HEAD") == head and _git(repo, "rev-parse", f":{name}").strip() == new
     _git(repo, "add", "own.txt")
     for base in ("", head.strip()):
         subject = freeze_subject(task, ReviewSubjectSpec("system_repo", str(repo), "index", base=base))
