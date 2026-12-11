@@ -116,7 +116,7 @@ export function createChatDecision({
     const held = card => foreignProfile() || isMain && !connected || card.dataset.authorityStale === '1';
     // A look is the owner's unbroken view of this room: its window shown and focused, its socket open (`look`; `lookAt` is
     // when the current one began). A card is trusted while what showed it open was asked for within the current look (a
-    // history read by its start, a live frame by its arrival, a press's own read): `trustedAt`. A break (the room left,
+    // history read with a verified state by its start, a live frame by its arrival, a press's own read): `trustedAt`. A break (the room left,
     // its socket closed or opened) also voids a press's read still out (`breaks`); a hide or blur meanwhile does not.
     const trustedAt = new WeakMap();
     const checking = new WeakMap();
@@ -1070,10 +1070,11 @@ export function createChatDecision({
         return written;
     }
 
-    // `requestedAt`: the start of the history read that carried this row, a full read of the question's record (observe).
+    // `requestedAt`: when history asked. Its row can carry the saved ask even when the current state was not read.
     // A live frame, a copy's repaint or an already observed detail result names none.
     function buildQuizCard(msg, mirror = null, requestedAt = undefined, replacing = null) {
-        const freshAt = requestedAt ?? msg[READ_AT] ?? Date.now();
+        const freshAt = requestedAt === undefined ? msg[READ_AT] ?? Date.now()
+            : msg.quiz?.state_verified === true ? requestedAt : undefined;
         const quiz = normalizeQuiz(msg);
         quiz.projectId = String(msg.project_id || mirror?.row.project_id || projectId || '');
         // A Main mirror keeps its way to the Project even while its row cannot carry the whole

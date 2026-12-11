@@ -1632,12 +1632,12 @@ its Retry while it is true.
 A room opens at its newest arrival. Back in the same page session it follows the
 fresh end or keeps the older passage, disclosures and selection (unless dismissed),
 ↓ marked and arrivals unread. It catches up as on reconnect: a slow gap shows
-`Updating…`. Hidden, the room reads nothing: it settles send echoes and keeps its
-own frames undrawn. Shown, those paint immediately, with Copy and links. Show or
-focus quietly reconciles the newest page; loss of socket/profile proof or overflow
-needs gap recovery. On return, the first answer, close or secret cancellation checks
-its question unless a newer read covered it; an old routing choice checks its saved
-row in this profile. A late read can inform a new press, never send by itself.
+`Updating…`. A hidden room settles send echoes and keeps its frames without reading
+or painting. On show they appear at once, with Copy and links. Show or focus quietly
+reconciles the newest page; loss of socket/profile proof or overflow needs recovery.
+After return, the first answer, close or secret cancellation needs a fresh read of
+the question’s state, not the saved ask. An old routing choice checks its row in this
+profile. A late read informs a new press; it never sends one.
 History owns order, controls and read credit. A mirrored question, exact quote,
 search match or work row takes priority: its bounded page becomes the room's
 history, `Load more history` goes older, ↓ goes to the present.

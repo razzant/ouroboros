@@ -69,6 +69,7 @@ class ChatHistoryQuiz(TypedDict, total=False):
     stake: str
     assumption: str
     state: str
+    state_verified: bool  # true only when this read found this state in the task's current quiz block
     wait_for_answer: bool
     wait_ended_at: str
     presence_contact: PresenceContact

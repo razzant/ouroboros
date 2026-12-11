@@ -846,6 +846,7 @@ def _collect_chat_rows(
             elif entry.get("type") == "quiz" and isinstance(entry.get("quiz"), dict):
                 from ouroboros.chat_uploads import answer_files, public_quiz_block
                 quiz = saved(public_quiz_block(entry["quiz"]))  # as published: whatever delivery it then owed, only its block says now
+                quiz.pop("state_verified", None)  # only this read can attest a current block
                 _qtid = str(entry.get("task_id") or "")
                 if _qtid:
                     _qid = str(quiz.get("quiz_id") or "")
@@ -854,6 +855,9 @@ def _collect_chat_rows(
                         from ouroboros.owner_quiz import CLOSURE_FIELDS, SECRET_FIELDS, question_delivery_now
                         quiz.update(question_delivery_now(_live))
                         quiz["state"] = str(_live.get("state") or quiz.get("state") or "open")
+                        block = _quiz_source(_qtid)["quizzes"].get(_qid)
+                        if isinstance(block, dict) and block.get("state") == quiz["state"]:
+                            quiz["state_verified"] = True
                         for key in ("answered_index", "comment", "wait_ended_at", *CLOSURE_FIELDS, "materials", *SECRET_FIELDS):
                             if key in _live:
                                 quiz[key] = _live[key]

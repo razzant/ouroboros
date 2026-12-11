@@ -2419,7 +2419,7 @@ export function createChatInstance({
     // joined; the sticky hydration answers a covered one (project_read_state.js).
     const newestFacts = { delivered: id => retainedHistoryIds().has(id), nodes: id => historyNodes(id),
         viewport: messagesDiv, header: pageHeader, composer: inputArea };
-    // A message this room shares with another is read once wherever it was shown whole (read_ahead.js).
+    const canRefreshRoom = () => !destroyed && isInstanceVisible() && !page.hidden;
     const sharedRead = createSharedReadTracker({ chatId, feed: messagesDiv, band,
         shown: () => !destroyed && !leaving && !page.hidden && attended() });
     const RECEIPT = { reason: 'read_receipt' };  // its reads and the pages its opening walks
@@ -2429,7 +2429,7 @@ export function createChatInstance({
                 || historyPager.read({ whole, ...RECEIPT, ...why, current, decision: 'latest_unknown' }));
             return lastHistorySyncSucceeded && !catchUp.owed;
         },
-        isShown: () => !destroyed && isInstanceVisible() && !page.hidden && !archive?.active,
+        isVisible: canRefreshRoom, isShown: () => canRefreshRoom() && !archive?.active,
         // A place still being restored is not where the reader is.
         isReadingLatest: latest => !archive?.active && !destroyed && !catchUp.owed && !reading.pending && !replies.revealing && attended() && isAtNewestMessage(latest, {
             ...newestFacts, atBottom: () => reading.nearBottom() && !historyPager.getState().canNewer,
