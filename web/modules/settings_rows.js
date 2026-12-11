@@ -527,7 +527,7 @@ export const HAND_WRITTEN = [
     { id: 'models:safety', keys: ['OUROBOROS_MODEL_SAFETY'], page: 'models', name: 'Safety Supervisor',
         meta: 'Checks selected actions before they run. Empty uses the Light model.', aliases: ['Safety model', 'Supervisor model'], writer: 'checker' },
     { id: 'models:vision', keys: ['OUROBOROS_MODEL_VISION'], page: 'models', name: 'Vision model',
-        meta: 'Describes images for models without vision.', aliases: ['Vision'], writer: 'generic' },
+        meta: 'Reads images for models that cannot; empty uses Main. A separate model gets video, audio and PDF files only when chosen here.', aliases: ['Vision'], writer: 'generic' },
     { id: 'models:consciousness', keys: ['OUROBOROS_MODEL_CONSCIOUSNESS', 'USE_LOCAL_CONSCIOUSNESS'], page: 'models', name: 'Consciousness',
         meta: 'Thinks between your tasks.', aliases: ['Consciousness model'], writer: 'generic' },
     { id: 'models:websearch', keys: ['OUROBOROS_WEBSEARCH_BACKEND', 'OUROBOROS_WEBSEARCH_MODEL'], page: 'models', name: 'Web search',

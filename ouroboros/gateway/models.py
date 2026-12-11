@@ -109,6 +109,7 @@ async def _fetch_openrouter_model_catalog(
     client: httpx.AsyncClient,
     api_key: str, base_url: str,
     cache_ttl: str = "",
+    record_image_input: bool = False,
 ) -> list[dict]:
     base = normalized_openrouter_api_base(base_url)
     if not base:
@@ -119,6 +120,14 @@ async def _fetch_openrouter_model_catalog(
     response.raise_for_status()
     data = response.json()
     raw_models = data.get("data", []) or []
+
+    if record_image_input:  # a saved connection's read states its route's image, video, audio and file inputs
+        from ouroboros.vision_routing import record_catalog_image_input
+
+        # The scope is the reader's: one record for every key of OpenRouter's public API, the key's own of a
+        # private endpoint of that kind. The record keeps a digest of the key, never the key.
+        await asyncio.to_thread(record_catalog_image_input, "openrouter", base, raw_models,
+                                source="the OpenRouter /models catalog", api_key=api_key)
 
     models: list[dict] = []
     for item in raw_models:
@@ -295,7 +304,9 @@ def _connection_loader(kind: str, target: dict, record_image_input: bool, cache_
     """Read ``/models`` using one resolved key and endpoint."""
     key, base = str(target.get("api_key") or "").strip(), str(target.get("base_url") or "")
     if kind == "openrouter":
-        return lambda client: _fetch_openrouter_model_catalog(client, key, base, cache_ttl)
+        # Public OpenRouter answers every key alike (one record, as the boot read writes it); a private
+        # endpoint of that kind is read with its key and records under that key.
+        return lambda client: _fetch_openrouter_model_catalog(client, key, base, cache_ttl, record_image_input=record_image_input)
     if kind == "anthropic":
         return lambda client: _fetch_anthropic_model_catalog(client, key, record_image_input=record_image_input)
     if kind == "gigachat":

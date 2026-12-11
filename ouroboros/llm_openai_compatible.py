@@ -41,6 +41,7 @@ from ouroboros.llm_capability_policy import (
 from ouroboros.llm_routing import _resolve_or_provider, openrouter_chat_routing
 from ouroboros.openrouter_attribution import (
     apply_chat_compression_policy,
+    apply_pdf_engine_policy,
     disable_context_compression,
     is_public_openrouter_api,
     seal_openrouter_session_id,
@@ -475,6 +476,7 @@ class _OpenAICompatibleLaneMixin:
                 if isinstance(_eb, dict):
                     _eb["cache"] = {"no-cache": True}
             apply_chat_compression_policy(target.get("base_url"), kwargs)
+            apply_pdf_engine_policy(target.get("base_url"), kwargs)
             apply_processing_preference(target, kwargs)
             return kwargs
 
@@ -580,6 +582,7 @@ class _OpenAICompatibleLaneMixin:
         if routing:
             extra_body["provider"] = routing
         apply_chat_compression_policy(target.get("base_url"), kwargs)
+        apply_pdf_engine_policy(target.get("base_url"), kwargs)
         apply_processing_preference(target, kwargs)
         seal_openrouter_session_id(target, kwargs)
         if (allow_message_cache and cache_model.startswith("anthropic/")

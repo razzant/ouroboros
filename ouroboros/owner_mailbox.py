@@ -435,6 +435,7 @@ def write_owner_message(
     work_reply_fallback: Optional[Dict[str, Any]] = None,
     raise_on_unconfirmed: bool = False,
     once: bool = False,
+    attachment_route: Optional[Dict[str, Any]] = None,
 ) -> bool:
     """Write an owner message or typed control entry to a task's mailbox.
 
@@ -498,6 +499,8 @@ def write_owner_message(
         if isinstance(attachment_manifest, list):
             from ouroboros.artifacts import attachment_manifest_projection
             entry.update(attachment_manifest_projection(drive_root, task_id, attachment_manifest))
+            if attachment_route:
+                entry["_attachment_route"] = dict(attachment_route)
         if not _append_mail(drive_root, task_id, path, entry, admit=admit,
                             raise_on_unconfirmed=raise_on_unconfirmed, once=once):
             log.warning("Owner message for task %s not appended (refused by its admission or not durable)", task_id)
@@ -937,6 +940,8 @@ def drain_owner_entries(
                     ]
                 if entry.get("attachment_manifest_ref"):
                     drained["attachment_manifest_ref"] = dict(entry["attachment_manifest_ref"])
+                if isinstance(entry.get("_attachment_route"), dict):
+                    drained["_attachment_route"] = dict(entry["_attachment_route"])
                 if attempt_key is not None and kind in {KIND_OWNER_TEXT, "relay_entry"}:
                     drained["_owner_attempt_key"] = attempt_key
                 if kind == KIND_TASK_MESSAGE:

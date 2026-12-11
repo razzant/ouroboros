@@ -685,7 +685,9 @@ def _record_transcript_prefix(ctx, messages, round_idx, accumulated_usage,
     """
     from ouroboros.memory_reading import note_view
     from ouroboros.tools.compact_context import record_context_view
+    from ouroboros.tools.vision_media import settle_media_seen
 
+    settle_media_seen(accumulated_usage, ctx, messages)  # what this answer read of each original, before observing it
     # Before the view replaces it: a restored slot's baseline is its context observation.
     fact = _observe_transcript_send(ctx, messages, round_idx=round_idx, tools=tool_schemas, usage=accumulated_usage)
     record_context_view(ctx, messages, tool_schemas, physical_capture=getattr(ctx, "_usable_main_capture", None),

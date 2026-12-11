@@ -89,6 +89,19 @@ def sanction_rewrite(slot: Any, by: str = "compaction", scope: str = "messages")
         setattr(slot, SCOPED_SANCTION_ATTR, {**(getattr(slot, SCOPED_SANCTION_ATTR, None) or {}), scope: by})
 
 
+def declare_row_changed(slot: Any, messages: Sequence[Mapping[str, Any]], index: int, by: str) -> None:
+    """A seam that changed how an already-sent row went out while its canonical text stayed the same (an attached
+    original carried as bytes, later as a note): the record of that row no longer matches what was read, so the
+    next observation counts the change at that row, named ``by``, instead of reading an append."""
+    previous, tools = _baseline(slot) if slot is not None else (None, None)  # a restored slot's too
+    if (not isinstance(previous, list) or not 0 <= index < min(len(previous), len(messages))
+            or previous[index] != message_digest(messages[index])):
+        return  # never sent, or already seen as changed
+    setattr(slot, DIGEST_ATTR, [*previous[:index], f"{by}:{previous[index]}", *previous[index + 1:]])
+    setattr(slot, TOOLS_DIGEST_ATTR, tools)
+    sanction_rewrite(slot, by)
+
+
 def rewrite_view(slot: Any, task_id: str, by: str, scope: str = "system") -> None:
     """A seam that rebuilds the sent system view or tool list: drop the cached splits and name the change."""
     from ouroboros.usage_accounting import invalidate_task_cache_splits
@@ -691,20 +704,39 @@ def with_attempt_prefix(physical: Any, usage: Any, ctx: Any = None, messages: An
 
 def refresh_attempt_prefix(physical: Any, usage: Any, model: Any, use_local: Any) -> Any:
     """Before each physical attempt of one call (``loop_llm_call``): when this route answered the same candidate since
-    its fact was bound (a reply the loop retries), the retry extends that answered request, dated by its answer."""
+    its fact was bound (a reply the loop retries), the retry extends that answered request, dated by its answer. A
+    prepared copy that carries as a note an original an answered request carried as bytes departs at its row, whatever
+    the authored rows say (``vision_media.changed_media_rows``); one only its dispatch makes, ``_attempt_request``'s."""
     try:
-        count, route, at = _answer(usage)
-        if (getattr(physical, "prefix", None) is None or not isinstance(usage, dict) or at is None
-                or route != route_key(model, use_local) or count <= int(usage.get(ANSWER_SEEN_KEY) or 0)):
-            return physical
         from dataclasses import replace
 
-        usage[ANSWER_SEEN_KEY] = count
-        return replace(physical, prefix={"departs": "append", "base_at": at, **{
-            key: physical.prefix[key] for key in ("bare_retry",) if key in physical.prefix}})
+        count, route, at = _answer(usage)
+        if not (getattr(physical, "prefix", None) is None or not isinstance(usage, dict) or at is None
+                or route != route_key(model, use_local) or count <= int(usage.get(ANSWER_SEEN_KEY) or 0)):
+            usage[ANSWER_SEEN_KEY] = count
+            physical = replace(physical, prefix={"departs": "append", "base_at": at, **{
+                key: physical.prefix[key] for key in ("bare_retry",) if key in physical.prefix}})
+        from ouroboros.tools.vision_media import changed_media_rows
+
+        return with_media_departure(physical, changed_media_rows(usage))
     except Exception:  # a record of the send, never a condition of it
         log.debug("attempt prefix refresh unavailable", exc_info=True)
         return physical
+
+
+def with_media_departure(physical: Any, rows: Any) -> Any:
+    """``physical`` whose prefix departs at the first of ``rows``: rows whose attached original an answered request
+    carried as bytes and this one as a note, whether its prepared copy or its dispatch (``llm_attempt``) noted it.
+    An unmeasured prefix, or one departing earlier (system, tools, an earlier row), stays as it is."""
+    prefix = getattr(physical, "prefix", None)
+    if not rows or not isinstance(prefix, Mapping) or prefix.get("departs") not in ("append", "messages") or (
+            prefix.get("departs") == "messages" and int(prefix.get("index") or 0) <= min(rows)):
+        return physical
+    from dataclasses import replace
+
+    return replace(physical, prefix={**{key: value for key, value in prefix.items() if key != "of"},
+                                     "departs": "messages", "index": min(rows),
+                                     "origins": list(dict.fromkeys([*(prefix.get("origins") or ()), "media_original"]))})
 
 
 def retire_unbound_reasoning(slot: Any, messages: List[Dict[str, Any]], tools: Any) -> Optional[Dict[str, Any]]:

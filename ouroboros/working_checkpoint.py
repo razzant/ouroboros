@@ -894,8 +894,12 @@ def resume_from_working(tools: Any, state: Dict[str, Any], messages: list, trace
         "acceptance": {}}, messages, trace, usage, seen, context_source_task_id=source_task)
     # A new ID inherits an armed Resume fence, never a grant. A timeout repeat keeps its remaining allowance, caption memo and failure owners, not old spend.
     saved = state.get("usage") or {}
-    if not same_id and legacy_resume_send(saved, state["round_idx"]) is not None:
-        usage.update({key: saved[key] for key in (LEGACY_RESUME_SEND_KEY, RESTORED_UNKNOWN_ROUND_KEY) if key in saved})
+    if not same_id:
+        from ouroboros.tools.vision_media import restore_media_seen
+
+        restore_media_seen(usage, saved)
+        if legacy_resume_send(saved, state["round_idx"]) is not None:
+            usage.update({key: saved[key] for key in (LEGACY_RESUME_SEND_KEY, RESTORED_UNKNOWN_ROUND_KEY) if key in saved})
     from ouroboros.loop_llm_call import TIMEOUT_REPEAT_KEY
     if record := saved.get(TIMEOUT_REPEAT_KEY):
         usage[TIMEOUT_REPEAT_KEY] = {**record, "recovered": True, **({} if same_id else {

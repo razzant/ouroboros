@@ -324,11 +324,9 @@ def exact_view_fits(view, schemas, usable: Optional[int], start: Any) -> bool:
 
 def _bounded_prompt_rows(rows):
     """Normalize estimator rows without consulting a provider or touching the source."""
-    from ouroboros.anthropic_native_custody import (
-        context_custody_proxy,
-        custody_private_key,
-    )
+    from ouroboros.anthropic_native_custody import context_custody_proxy, custody_private_key
     from ouroboros.context_budget import IMAGE_BLOCK_CHAR_EQUIVALENT
+    from ouroboros.tools.vision_media import media_token_proxy
 
     def project(value: Any, *, part: bool = False, envelope: bool = False) -> Any:
         if isinstance(value, list):
@@ -343,8 +341,9 @@ def _bounded_prompt_rows(rows):
         if part and (value.get("type") in ("image", "image_url", "input_image")
                      or isinstance(media, dict) and str(media.get("mimeType") or "").startswith("image/")):
             return {"type": value.get("type") or "image", "image_token_proxy": "#" * IMAGE_BLOCK_CHAR_EQUIVALENT}
-        # Descend through chat content and the two realtime event envelopes. Function arguments,
-        # tool schemas and other JSON are opaque even when their keys resemble an image block.
+        if part and (tokens := media_token_proxy(value)):  # inline original, not text
+            return {"type": value["type"], "media_token_proxy": "#" * (4 * tokens)}
+        # Only descend through known Chat/realtime envelopes; arguments and other JSON stay opaque.
         row = dict(value)
         row.pop("_context_capsule", None)
         # A provider's sealed setup may carry a Chat-shaped messages envelope

@@ -561,13 +561,41 @@ def _load_local_image_payload(ctx: ToolContext, file_path: str, *, retain_origin
 
 
 def _vlm_query(ctx: ToolContext, prompt: str, image_url: str = "", image_base64: str = "", image_mime: str = "image/png", file_path: str = "", model: str = "") -> str:
-    """Analyze one image from uploads file_path, public URL, or base64."""
+    """Analyze one image from uploads file_path, public URL, or base64; a video, audio or PDF
+    file_path goes as its original bytes to the one chosen route (``vision_media``)."""
     if not image_url and not image_base64 and not file_path:
         return _refuse(ctx, "⚠️ Provide one of: file_path, image_url, or image_base64.")
+    from ouroboros.tools.vision_media import (
+        load_media_original, media_route, media_route_key, no_media_route, pin_required_original)
 
+    chosen: Dict[str, str] = {}
+
+    def route(_kind: str) -> str:  # decided before the original is read, encoded or handed to a child
+        from ouroboros.route_choice import live_route_scope
+
+        try:  # the route and its destination (endpoint, key or account) from one settings reading
+            with live_route_scope():
+                chosen["model"], chosen["basis"], why = media_route(ctx, model)
+                chosen["key"] = media_route_key(chosen["model"]) if chosen["model"] else ""
+        except Exception as exc:
+            return f"the chosen Vision route could not be read ({type(exc).__name__})"
+        if not why and not chosen["key"]:
+            why = f"the connection of {chosen['model']} ({chosen['basis']}) could not be confirmed"
+        return why
+
+    media, refused = load_media_original(ctx, file_path, route) if file_path else (None, "")
+    if refused:
+        return refused
     images: List[Dict[str, Any]] = []
     try:
-        if file_path:
+        if media is not None:
+            vlm_model, basis = chosen["model"], chosen["basis"]
+            # The destination chosen before the read (endpoint, key or account) is the only one the child sends to;
+            # its dispatch refuses another (``vision_media.bind_projected_originals``).
+            part = pin_required_original(media.part, vlm_model, chosen["key"])
+            if part is None:
+                return no_media_route(ctx, media, f"the connection of {vlm_model} ({basis}) could not be confirmed")
+        elif file_path:
             payload, err = _load_local_image_payload(ctx, file_path)
             if err:
                 return err
@@ -578,9 +606,10 @@ def _vlm_query(ctx: ToolContext, prompt: str, image_url: str = "", image_base64:
             images.append(_image_payload_from_base64(image_base64, image_mime))
 
         client = _get_llm_client()
-        vlm_model = _resolve_vlm_model(client, model, ctx=ctx, images=images)
-        if not vlm_model:
-            return _no_image_route(ctx, client, model, images)
+        if media is None:
+            vlm_model = _resolve_vlm_model(client, model, ctx=ctx, images=images)
+            if not vlm_model:
+                return _no_image_route(ctx, client, model, images)
         operation_id = new_call_id("vlm_query")
         emit_cognitive_operation_event(
             getattr(ctx, "event_queue", None),
@@ -592,9 +621,10 @@ def _vlm_query(ctx: ToolContext, prompt: str, image_url: str = "", image_base64:
         )
         text, usage = _vision_query_with_timeout(
             client,
-            prompt=prompt,
+            prompt=media.prompt(prompt) if media else prompt,
             images=images,
             model=vlm_model,
+            **({"media": [part]} if media else {}),
             reasoning_effort=resolve_effort("task"),
             timeout=_vision_timeout_for_context(ctx),
             **_vision_deadline_kwargs(ctx),
@@ -610,7 +640,12 @@ def _vlm_query(ctx: ToolContext, prompt: str, image_url: str = "", image_base64:
 
         _emit_usage(ctx, usage, vlm_model)
 
-        return _vlm_response(text, usage)
+        if media is None:
+            return _vlm_response(text, usage)
+        # The model the dispatched request was prepared for (``LLMClient.vision_query``'s receipt), never a guess.
+        sent_to = str((usage.get("_vision_query_receipt") or {}).get("model") or "")
+        return media.reply(text, sent_to, basis if sent_to == vlm_model else
+                           "the vision route the owner chose while this call waited")
     except Exception as e:
         from ouroboros.llm_claudexor import propagate_model_error
         if "operation_id" in locals():
@@ -623,6 +658,9 @@ def _vlm_query(ctx: ToolContext, prompt: str, image_url: str = "", image_base64:
                 task_attempt=getattr(ctx, "task_attempt", None),
             )
         propagate_model_error(e)
+        for code in ("VLM_MEDIA_RECIPIENT_CHANGED", "VLM_NO_MEDIA_ROUTE"):  # raised before dispatch, in the child
+            if media is not None and code in str(e):
+                return _refuse(ctx, "⚠️ " + str(e)[str(e).index(code):], code="VLM_ERROR")
         log.warning("vlm_query failed: %s", e, exc_info=True)
         return _vlm_failure(ctx, "VLM_QUERY_FAILED", e, locals().get("vlm_model") or model, images)
 
@@ -759,13 +797,14 @@ def get_tools() -> List[ToolEntry]:
             schema={
                 "name": "vlm_query",
                 "description": (
-                    "Ask a vision model, in a separate call, to analyze one image (not your own native view; see view_image). "
-                    "Provide one of: file_path (local file, preferred — avoids large base64 in arguments), "
-                    "image_url (public URL), or image_base64 (base64-encoded PNG/JPEG). "
-                    "Use file_path for files already on disk (e.g. data/uploads/ attachments). "
-                    "Use for: analyzing charts, reading diagrams, understanding screenshots, checking UI. "
-                    "NOTE: this DELEGATES to a separate vision model — when you are vision-capable "
-                    "yourself, prefer view_image (native inline vision, no second-model handoff) for "
+                    "Ask a vision model, in a separate call, about one image, video, audio or PDF file. "
+                    "Give one of: file_path (a local file such as an attachment; preferred), "
+                    "image_url (public URL) or image_base64 (PNG/JPEG). "
+                    "A video, audio or PDF file_path goes unchanged only to the owner's Vision model (see model); "
+                    "you get its answer, not the file. "
+                    "Use for: charts, diagrams, screenshots, UI, what a recording shows or sounds like. "
+                    "NOTE: this DELEGATES to a separate model — when you are vision-capable yourself, "
+                    "prefer view_image (native inline vision, no second-model handoff) for "
                     "anything you need to REASON about rather than merely describe."
                 ),
                 "parameters": {
@@ -777,7 +816,7 @@ def get_tools() -> List[ToolEntry]:
                         },
                         "file_path": {
                             "type": "string",
-                            "description": "Local image path (preferred — avoids base64 in arguments): relative to the active workspace, or absolute inside the workspace, the uploads directory (data/uploads/), the skill-state tree (data/state/skills, e.g. a computer-use screenshot) or the task's artifact_store/task_drive (e.g. artifact_store/video_frames frames, artifact_store/attachments staged files).",
+                            "description": "Local image, video, audio or PDF path (preferred — avoids base64 in arguments): relative to the active workspace, or absolute inside the workspace, the uploads directory (data/uploads/), the skill-state tree (data/state/skills, e.g. a computer-use screenshot) or the task's artifact_store/task_drive (e.g. artifact_store/video_frames frames, artifact_store/attachments staged files).",
                         },
                         "image_url": {
                             "type": "string",
@@ -793,7 +832,7 @@ def get_tools() -> List[ToolEntry]:
                         },
                         "model": {
                             "type": "string",
-                            "description": "VLM model to use. Empty uses the active/vision slot resolution (OUROBOROS_MODEL_VISION empty->Main, then light/main/fallback candidates).",
+                            "description": "VLM model to use. Empty: an image uses the active/vision slot resolution (OUROBOROS_MODEL_VISION empty->Main, then light/main/fallback candidates); a video, audio or PDF goes only to the owner's Vision model (Settings or a wait): a name must be it, else nothing is sent.",
                         },
                     },
                     "required": ["prompt"],

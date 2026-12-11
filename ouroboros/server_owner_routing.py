@@ -527,6 +527,7 @@ def _deliver_to_reader(
                             else None
                         ),
                         attachment_manifest=staged_manifest if staged_manifest else None,
+                        attachment_route=(task_metadata or {}).get("_attachment_route"),
                         late_answer=(
                             task_metadata.get("late_answer") if isinstance(task_metadata, dict) else None
                         ),

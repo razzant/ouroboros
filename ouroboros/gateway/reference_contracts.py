@@ -43,6 +43,11 @@ class ChatInbound(TypedDict):
     # itself, and refuses the frame (``reason_code: model_choice_changed``) when that choice is no longer the one
     # named; the accepted row keeps what it assigned, and a repeat of its id takes that. Never a model of its own.
     new_work: NotRequired[str]
+    # With attachments: the model the room's capsule showed when Send was pressed (``{model, use_local, witness}``),
+    # before any upload; ``witness`` is the state body's ``media_recipients`` word for that route. A video, audio or
+    # PDF original goes natively only when the acceptance reads that same model and recipient as the room's
+    # (``composer_cognition.accepted_web_choices``); otherwise the message is kept and its original withheld.
+    attachment_recipient: NotRequired[dict]
 
 
 class ConnectionProfileOutbound(TypedDict):

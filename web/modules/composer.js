@@ -344,6 +344,9 @@ export function createComposer({ page, byId, ws, replies, chatSessionId, isMain,
         const staged = replies.frameField(reply?.reply_to || null);
         const files = attachments.snapshot(), hasAttachments = files.length > 0;
         if (!text && !hasAttachments) return;
+        // The model the capsule shows as Send is pressed, before a settings save or upload: the host gives an
+        // original to that model only (another window may move the room's model meanwhile).
+        const shownRecipient = hasAttachments ? ownerControls.model?.shownRoute() || null : null;
         if (ownerControls.hasPendingSave()) {  // the room's settings land before the next message
             setSendBusy(true, 'Saving');
             try { if (!(await ownerControls.pendingSave())) return; } finally { setSendBusy(false); }
@@ -398,6 +401,7 @@ export function createComposer({ page, byId, ws, replies, chatSessionId, isMain,
             ...(hasAttachments ? { attachments: uploadedAttachments.map(({ filename, display_name, mime }) => ({ filename, display_name, mime })) } : {}),
             ...staged,
             ...(picked ? { new_work: picked.token } : {}),
+            ...(shownRecipient ? { attachment_recipient: shownRecipient } : {}),
             ...clientSurfaceField(),
         };
         const requireConnection = hasAttachments;

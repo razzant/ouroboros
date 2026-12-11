@@ -1164,6 +1164,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/tools/verify.py" = "D05"
 "ouroboros/tools/imagegen.py" = "D05"
 "ouroboros/tools/vision.py" = "D05"
+"ouroboros/tools/vision_media.py" = "D05"
 "ouroboros/tools/vision_process.py" = "D05"
 "ouroboros/tools/write_shape.py" = "D13"
 "ouroboros/transcript_prefix.py" = "D01"

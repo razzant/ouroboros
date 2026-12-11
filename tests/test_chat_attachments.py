@@ -29,6 +29,7 @@ from starlette.testclient import TestClient
 
 from ouroboros import chat_uploads, confined_files
 from tests._dialogue import healthy_main_fixture as healthy_main_fixture  # noqa: F401
+from tests._web_chat import _send_web, _web_bridge  # noqa: F401 - shared with other chat tests
 
 PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 56
 JPEG = b"\xff\xd8\xff\xe0" + b"\x00" * 60
@@ -586,32 +587,6 @@ def test_same_message_compares_words_and_ordered_attachment_identity():
 
 
 # --- every attachment, the owner's words, one message per web id ---------------------
-
-def _web_bridge(tmp_path, monkeypatch):
-    from ouroboros.gateway import ws
-    from supervisor import message_bus
-
-    monkeypatch.setattr(message_bus, "DATA_DIR", tmp_path)
-    monkeypatch.setattr(ws, "DATA_DIR", tmp_path)
-    bridge = message_bus.LocalChatBridge()
-    echoes = []
-    bridge._broadcast_fn = echoes.append
-    return bridge, echoes
-
-
-def _send_web(bridge, text, uploads, cmid="cm-1", **extra):
-    """One composer frame through the socket's own acceptance (``ws._accept_with_attachments``)."""
-    from ouroboros.gateway import ws
-
-    frame = [{"filename": item["filename"], "display_name": item["display_name"], "mime": item["mime"]}
-             for item in uploads]
-    send_kwargs = dict(broadcast=True, sender_session_id="s", client_message_id=cmid, chat_id=1,
-                       task_metadata={"chat_attachment_uploads": ws._chat_attachment_uploads(frame)}, **extra)
-    if frame:
-        ws._accept_with_attachments(bridge, text, send_kwargs, frame)
-    else:
-        bridge.ui_send(text, **send_kwargs)
-
 
 def _rows(tmp_path):
     from tests._dialogue import chat_rows

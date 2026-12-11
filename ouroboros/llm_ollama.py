@@ -678,6 +678,10 @@ def prospective_request(target, messages, tools, effort, max_tokens, stream, *, 
             return None
     from dataclasses import replace
     from ouroboros.send_clock import alternating_layout
+    from ouroboros.tools.vision_media import omit_unmapped_originals
+    # The native send's own copy (``_chat_remote``): an original this read found no native form for is priced as its
+    # note, read from the bound target's history as the send reads it; pricing records nothing, the send its own.
+    messages = omit_unmapped_originals(messages, "native Ollama chat", target, record=False)
     args = messages, tools, effort, max_tokens, "auto", None, stream, None, window
     request = _prepare(target, *args, tools_optional=tools_optional)[1]  # with or without the catalogue, as sent
     if names_go_template(target):  # a named Go template joins turns itself: its ordinary form is the one admitted
