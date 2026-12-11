@@ -523,11 +523,12 @@ export function createChatDecision({
         const fullReadAt = partial ? undefined : requestedAt;
         const seenAt = Number.isFinite(requestedAt) ? requestedAt
             : requestedAt === undefined && !canonical && !stale && !partial ? Date.now() : -Infinity;
+        const readAt = ANSWERABLE_QUIZ_STATES.includes(msg.state || msg.quiz_state) ? seenAt : -Infinity;
         if (prior) {
             if (canonical && seenAt > lookAt && connected) {
                 prior.needsValidation = false; prior.offered = true; delete prior.card.dataset.authorityStale;
             }
-            if (Number.isFinite(seenAt) && ANSWERABLE_QUIZ_STATES.includes(msg.state || msg.quiz_state)) prior.readAt = Math.max(prior.readAt, seenAt);
+            prior.readAt = Math.max(prior.readAt, readAt);
             updateMirror(prior, msg, false, fullReadAt);
             if (ANSWERABLE_QUIZ_STATES.includes(prior.row.quiz_state)) trust(prior.card, prior.readAt);
             if (prior.needsValidation && prior.revalidationFailed && !prior.revalidationPending)
@@ -549,7 +550,7 @@ export function createChatDecision({
         // left: the reopen's census or the copy's own read decides it (setConnected).
         const needsValidation = stale || !connected || (!canonical && forgotten);
         // `offered`: the owner has had this copy's live form. One mounted withheld has not, until proven.
-        const view = { key, row: {}, observedAt: Date.now(), readAt: Number.isFinite(seenAt) ? seenAt : -Infinity, timer: null,
+        const view = { key, row: {}, observedAt: Date.now(), readAt, timer: null,
             needsValidation, offered: !needsValidation,
             revalidationPending: false, revalidationFailed: false };
         mirrorRow(view, msg, false, fullReadAt);
