@@ -544,12 +544,18 @@ def _wave_context(ctx: ToolContext, wave: _Wave) -> Iterator[None]:
                 stack.enter_context(review_pause.receptive_author(review_pause.rejoin_binding(ctx, wave.record_id)))
             yield
     finally:
+        left = getattr(ctx, "_review_detached_operations", None)  # the seats this wave's author left
         for name, value in saved.items():
             if value is missing:
                 with contextlib.suppress(AttributeError):
                     delattr(ctx, name)
             else:
                 setattr(ctx, name, value)
+        if left:  # keep the outer list's identity and the inner wave's keyed rows
+            if isinstance(outer := getattr(ctx, "_review_detached_operations", None), list):
+                outer.extend(row for row in left if row not in outer)
+            else:
+                ctx._review_detached_operations = left
 
 
 def _dispatch(ctx: ToolContext, wave: _Wave) -> Dict[str, Any]:
@@ -1357,6 +1363,7 @@ def _handle_new_review_change(
     from ouroboros.review_continuation import ContinuationRefused
 
     ctx._left_review_wait = None  # a new review act is the author's explicit next choice
+    ctx._review_detached_operations = []
     if str(subject or "").strip() == SKILL or str(surface or "").strip() == SKILL:
         return argument_refusal(ctx, "TOOL_ARG_ERROR (review_change)",
                                 ["subject=skill is skill_review's own: call skill_review(skill=...) for a skill payload"],
@@ -1366,7 +1373,7 @@ def _handle_new_review_change(
         exhibit = execution_exhibit(ctx)
         # The tool's interactive author may leave the wave on an addressed message (the
         # operator script's synchronous entry binds nothing).
-        from ouroboros.review_waiting import select_helpers
+        from ouroboros.review_waiting import left_wake_message, select_helpers
         state = select_helpers(ctx, wake_on)
         if str(subject or "").strip() == "system" and any((wake_on or {}).values()):
             raise ValueError("wake_on requires retained review custody; subject=system uses a synchronous report wait")
@@ -1385,9 +1392,8 @@ def _handle_new_review_change(
     except ValueError as exc:
         return argument_refusal(ctx, "TOOL_ARG_ERROR (review_change)", [str(exc)], effect="No reviewer was dispatched.")
     result.pop("usage", None)
-    if (getattr(ctx, "_left_review_wait", None) or {}).get("surface") in {"change", RESULT, SKILL}:
-        event = ("A selected outcome or wake time was ready" if any(row.get("reason") in {"helper_result", "review_result", "wake_at"} for row in
-                 getattr(ctx, "_review_detached_operations", []) or []) else "An addressed message reached you")
+    left = getattr(ctx, "_left_review_wait", None) or {}
+    if left.get("surface") in {"change", RESULT, SKILL} and (event := left_wake_message(ctx, left.get("retry_key"))):
         result["message"] = (event + " while the reviewers ran: this call returned and their paid work continues "
                              "separately; " + left_wave_terms() + " " + str(result.get("message") or ""))
     text = json.dumps(result, ensure_ascii=False, indent=2, default=str)

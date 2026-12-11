@@ -914,6 +914,7 @@ calls and runtime behaviours:
 | `inject_chat` | With the owner's `inject_chat` grant, `POST /chat/inject` accepts text, an inline image or `attachments` (`[{path, name?, mime?}]`: up to 25 regular files confined to the skill's state root, copied without the former 50 MiB cap to `data/uploads` and staged for the task; file-only messages need no text). The bundled Telegram owner bridge may send a failed download as `{name, mime?, size?, unavailable, limit_bytes?}` instead of a file (`unavailable` is `too_large` or `download_failed`), without a path or bytes and with an optional caption. Optional `reply_to` names a row or `task:<task_id>` as a reference (routing only for the bundled [Telegram bridge](../skills/telegram/SKILL.md)'s Project Reply). For one authored row, sibling `reply_excerpt: {text, start_utf16}` is the sender’s rendered citation (CLIENT_CONTRACT §5). Optional `ui_control` (`{name}`) marks text one of the skill's controls composed (an inline button's command): the press is the owner's and the words are not, so the host writes no owner message for it (it takes no `client_message_id`; `owner_text`, malformed or combined: `400`). The same grant lets the skill relay the owner's decision-card answer through `POST /chat/decision` (`{request_id, decision_id, option_index?, comment?}`, the `POST /api/decisions` contract); only the bundled Telegram bridge may add `surface` (`{kind: "telegram", conversation_id, bot_id}`) to retain the reply address of a late answer (other skills: 400; malformed: ignored), and `attachments` (one `/chat/inject` item: its parked file or failed-download fact) so a Reply answers with its file and verbatim caption, or the file alone (other skills: 400). The host stores it like any owner upload and records it only with that request's own winner: a replayed request or a losing one keeps no copy, and the answer reaches the asking work with the file staged or the reason it never arrived. The bridge's `{request_id, decision_id, rejoin: true}` reads, writing and delivering nothing, whether that very request is the recorded answer (200 with the receipt a replay returns, else 404 `request_not_recorded`; 503 when unreadable): the first lookup of an ordinary Reply to a question is the read that decides receiving, and only an authoritative `request_not_recorded` for an open question lets the bridge receive the file — an unreadable or unreachable read downloads and submits nothing, sends one notice that the receipt could not be confirmed and never replays that question by itself, while ordinary polling goes on; a redelivered update rejoins its answer without receiving it again, a known answered or closed card is final before any download, and an unknown outcome is settled by request, never by equal words or bytes. A message that carries a `client_message_id` becomes an addressable operation: the host answers with its `operation_ref` (`<chat_id>:<client_message_id>`) on 202, 200 and 504; a repeated delivery of the same message — matching words, ordered attachments (byte identity or delivery failure facts), Reply address, and excerpt text and UTF-16 offset — rejoins it instead of enqueueing again (a different message under a reused id is refused with 409; a `reply_excerpt` with no readable authored source with 400, named or not); `503` with `code: "not_accepted"` allows the same delivery to retry, not a delivery with unknown outcome; an inline image and the attachments also appear in the owner's chat bubble from the host's stored copy, while the image still reaches the model as before (inline bytes that are not a proven image are kept as an ordinary file and never sent as an image; base64 over 50 MiB decoded is refused with 413); `GET /chat/operations/{operation_ref}` reports the skill's own accepted message (`pending`, `running` with its task or turn, the durable answer (a host notice's is its phrase, with its `notice`: code, step, raw details and line), a terminal task status, or `lost` after a host restart or when the host's own acceptance write failed); and `POST /chat/cancel` (`{operation_ref, reason?}`) runs the existing cancellation owner on work that message started, answering `cancelled`, `already_terminal`, `unresolved` or `cancel_unsupported` — never a cancellation that did not happen. |
 | `presence` | A reviewed transport skill may submit authenticated non-owner conversation events to the Host Service Presence boundary and poll only their correlated late work. Requires an explicit content-hash-bound owner grant. |
 | `notify_owner` | The skill may tell the owner one thing through `POST /notify` after an explicit owner permission grant (see "Telling the owner something" below): one bounded plain sentence the host shows in the owner's chat as a System row signed with the skill's name. It wakes no model; narrower than `inject_chat`. |
+| `project_notice` | With the owner's grant, the skill may leave one signed line in an open Project it names through `POST /project-notice` (see "Leaving a note in a Project" below). It wakes no model and is not mirrored. |
 
 `chat.typing` is a start/resume/activity-change wake, not proof of an active
 reply or an exactly-once start. The bundled Telegram bridge reads the internal
@@ -1045,14 +1046,14 @@ re-seed, an update before its review or Skip). A granted key is read as currentl
 value the owner saved, rotated or deleted during a running task, while that task keeps
 its own model, account and review settings; a value your code already copied or cached,
 a running companion's environment included, is not refreshed for you ("Asking the owner for a secret"). Host permissions such as `inject_chat`, `presence`,
-`notify_owner` and chat event subscriptions also require explicit owner consent for the accepted version. The
+`notify_owner`, `project_notice` and chat event subscriptions also require explicit owner consent for the accepted version. The
 desktop launcher's owner-grant bridge records these grants.
 
 Grants bind to exact bytes. A Repair started from Skills for the same local or Hub installation can keep
 explicitly granted, still-requested keys after a verified text edit and a clean or warnings review of those files.
 Revoked keys, host permissions, reinstalls and catalog updates do not inherit grants this way. Off stays Off.
-An extension's `notify_owner` granted to the earlier files is only held: the extension loads with its keys, and
-`POST /notify` refuses until it is granted for the repaired files. A script's missing permission still refuses its run.
+An extension's `notify_owner` or `project_notice` granted to the earlier files is only held: the extension loads
+with its keys, and `POST /notify` or `/project-notice` refuses until it is granted for the repaired files. A script's missing permission still refuses its run.
 Old grants still cover their unchanged files. Without a proven link, use **Grant access** after review if auto-grants
 are off; no value needs re-entering. That explicit grant can follow the next verified Repair.
 
@@ -1061,7 +1062,7 @@ UTF-8 stdio setting where the host starts the process itself — a Python script
 extension's own Python process ("Manifest schema", script stdio).
 
 Missing host permissions, protected core keys and keys covered by the last grant decision block enablement
-(`toggle_skill` returns `SKILL_TOGGLE_ERROR`, `code: "grants"`). Pending fields and a held `notify_owner` do not. The
+(`toggle_skill` returns `SKILL_TOGGLE_ERROR`, `code: "grants"`). Pending fields and a held `notify_owner` or `project_notice` do not. The
 Skills card offers **Grant access**; granting, enabling and recording who wrote the files are separate.
 
 `OUROBOROS_AUTO_GRANT_REVIEWED_SKILLS` defaults on (Settings → Permissions and checks). Executable review,
@@ -2065,6 +2066,43 @@ at the moment you chose (a calendar keeps its own clock).
 
 Prefer `inject_chat` when the event needs Ouroboros to think or act (it starts a
 turn); `notify_owner` is for facts the owner should simply see.
+
+## Leaving a note in a Project (`POST /project-notice`)
+
+A skill that files short facts into the owner's Projects (a mailbox's "Delivery
+moved to Friday" in the Project it routes mail to) declares `project_notice`.
+It is an ordinary permission of the accepted files, like `notify_owner`: the
+reviewed-skill auto-grant gives it, or the owner presses **Grant access**; Off
+and Repair treat it as any grant. It covers every open Project, one created
+later included. The skill names the destination, from its own settings:
+
+```json
+{"project_id":"mail","delivery_key":"mailbox:42","text":"A parcel is ready for pickup."}
+```
+
+These three fields form the request. `text` is one plain line up to 400
+characters; `delivery_key` is your stable id of 1–128 ASCII letters, digits or
+`_.:-`. An ID that names no open Project (unknown, closed, or Main) returns `403`
+and writes nothing, never a row in Main. `GET /identity` advertises
+`project_notice_version: 1`.
+
+The host writes one System row (`system_type: "project_notice"`) signed
+`Notice · <skill>` in that Project alone. A Reply names the skill; memory reads
+its words as program data. Older kernels see only the receipt line. No mirror,
+task or model turn starts on delivery.
+
+The token authenticates the skill on entry. After reading the body and waiting
+for the writer, the host rechecks enablement, executable acceptance, content
+hash and current grant (`403` on refusal). A started write settles even if
+the client leaves. No grant lock: later Off or update does not retract admission.
+A Project close before commit refuses the write; a later close leaves it intact.
+
+Only `200 {ok, chat_id, ts, notice_ref}` confirms the row; then drop the queue
+entry. After a timeout, disconnect, `429` or `503`, retry the same key and text.
+An admitted retry returns the original `notice_ref` and `ts`, even after restart
+or an update with its own grant. On `403` stop automatic retries: an earlier
+attempt may already have committed. Changed text with the same key in that
+Project returns `409`; invalid input returns `400`.
 
 ## Iterative skill development
 

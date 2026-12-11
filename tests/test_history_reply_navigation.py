@@ -437,6 +437,21 @@ def test_an_open_or_closed_question_names_no_answer_row(tmp_path):
     assert card["quiz"]["state"] == "closed" and "answer_row_address" not in card["quiz"]
 
 
+def test_history_verifies_quiz_state_only_from_the_current_block(tmp_path):
+    from ouroboros.task_results import write_task_result
+
+    ds.append(tmp_path, "chat", {"ts": _ts(0), "direction": "out", "chat_id": 1, "task_id": "asker", "type": "quiz",
+                                 "text": "Merge?", "quiz": {**QUESTION, "state_verified": True}})
+    for current in (None, "open", "closed"):
+        if current:
+            write_task_result(tmp_path, "asker", "running", owner_quiz={"qz-1": {**QUESTION, "state": current}})
+        status, page = _read(tmp_path)
+        assert status == 200 and not validate_ingress(page, ChatHistoryResponse)
+        quiz = _question(page)["quiz"]
+        assert quiz["state"] == (current or "open")
+        assert quiz.get("state_verified") is (True if current else None)
+
+
 def test_an_answer_far_from_its_question_pages_at_the_question_and_keeps_its_own_identity(tmp_path):
     _say(tmp_path, 0, 5)
     asked, answer, address = _card(tmp_path, 5, 60)

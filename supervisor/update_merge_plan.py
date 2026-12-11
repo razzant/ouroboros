@@ -20,7 +20,8 @@ owner modules (e.g. ``update_merge.managed_update_constitution_present``,
 from __future__ import annotations
 
 import os
-from typing import Any, Dict, List, Optional, Tuple
+import subprocess
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from supervisor import git_ops as _g
 from supervisor import update_candidate as _uc
@@ -46,6 +47,7 @@ def _build_clean_merge_commit(
     *,
     fast_forwardable: bool,
     local_dirty_count: int,
+    write_git: Callable[..., Tuple[int, str, str]],
 ) -> Tuple[str, Optional[Dict[str, Any]]]:
     """Build the durable merge commit for a CLEAN plan inside the temp worktree.
 
@@ -56,16 +58,17 @@ def _build_clean_merge_commit(
     target) implies clean(base, target) for ordinary hunk overlaps, but
     file/directory-type collisions CAN break the implication — a conflicting
     base re-merge is returned as ``{"base_conflicts": [...]}`` so the caller
-    routes it to the assisted lane. Returns (merge_commit, failure|None)."""
+    routes it to the assisted lane. Returns (merge_commit, failure|None). The planner
+    supplies its custody-aware Git writer, including for nested carrier writes."""
     if local_dirty_count:
         if fast_forwardable:
             # Base is an ancestor of the target: pure official history,
             # no merge commit needed at all.
             return target_sha, None
-        rc_r, _ro, reset_error = _uc._git_run(["git", "-C", tmp_wt, "reset", "--hard", base_sha])
+        rc_r, _ro, reset_error = write_git(["git", "-C", tmp_wt, "reset", "--hard", base_sha])
         if rc_r != 0:
             return "", {"error": reset_error or "could not reset plan worktree to base"}
-        rc_bm, _bo, base_merge_error = _uc._git_run(
+        rc_bm, _bo, base_merge_error = write_git(
             ["git", *_uc._MERGE_NEUTRAL_FLAGS, "-C", tmp_wt, "merge", "--no-commit", "--no-ff", target_sha]
         )
         if rc_bm == 1:
@@ -83,7 +86,7 @@ def _build_clean_merge_commit(
             # base conflict confined to declared version-carrier spans adopts
             # the official side of the span and stays on the clean path;
             # anything else routes to the assisted lane exactly as before.
-            resolution = resolve_carrier_conflicts(tmp_wt, base_conflicts, prefer="theirs")
+            resolution = resolve_carrier_conflicts(tmp_wt, base_conflicts, prefer="theirs", stage_git=write_git)
             carrier_resolved = set(resolution["resolved"])
             remaining = [path for path in base_conflicts if path not in carrier_resolved]
             if remaining:
@@ -94,13 +97,13 @@ def _build_clean_merge_commit(
     # tokens inside the temp worktree before serializing the merge commit, so a
     # clean divergence can never ship the fork's version token. Typed failure —
     # never a silently half-projected commit.
-    ok_p, _p_note, p_error = _uc.project_version_carriers(target_sha, cwd=tmp_wt)
+    ok_p, _p_note, p_error = _uc.project_version_carriers(target_sha, cwd=tmp_wt, write_git=write_git)
     if not ok_p:
         return "", {"error": f"carrier projection failed: {p_error}"}
-    rc_mt, merged_tree, _mte = _uc._git_run(["git", "-C", tmp_wt, "write-tree"])
+    rc_mt, merged_tree, _mte = write_git(["git", "-C", tmp_wt, "write-tree"])
     if rc_mt != 0 or not merged_tree:
         return "", {"error": "could not build merged tree"}
-    rc_mc, built, commit_error = _uc._git_run([
+    rc_mc, built, commit_error = write_git([
         "git", "commit-tree", merged_tree,
         "-p", base_sha, "-p", target_sha,
         "-m", f"Merge official Ouroboros update {target_sha[:12]} (auto)",
@@ -110,14 +113,34 @@ def _build_clean_merge_commit(
     return built, None
 
 
+def _release_planning_worktree(tmp_wt: str, ended: bool) -> None:
+    """Release exactly this registration then its folder, only with custody of every writer settled."""
+    import shutil
+
+    from ouroboros.worktree_removal import remove_worktree_registration
+
+    if not ended:
+        _g.log.warning("Update-planning worktree %s kept: the end of the Git that wrote into it is not proven", tmp_wt)
+        return
+
+    def tracked(args, timeout=None):
+        return _g.git_capture(["git", *args], timeout=timeout, require_settled=True)
+
+    why = remove_worktree_registration(_g.REPO_DIR, tmp_wt, git=tracked, override_initializing=True)
+    if why:
+        _g.log.warning("Update-planning worktree %s kept (Git still lists it): %s", tmp_wt, why)
+        return
+    shutil.rmtree(os.path.dirname(tmp_wt), ignore_errors=True)
+
+
 def plan_managed_update_merge(
     fetch: bool = False, branch: Optional[str] = None, build: bool = False
 ) -> Dict[str, Any]:
     """Dry-run the managed update as a REAL 3-way merge in an ISOLATED temp worktree and
     classify the result (P2). NEVER touches the live worktree or index. Returns a
-    ``merge_plan`` dict: available/kind/auto_mergeable, the doc/code conflict labels,
-    target_sha/base_sha, local_dirty_count, recommended_strategy. Best-effort:
-    always cleans up the temp index + worktree; classification uses update_merge_policy.
+    ``merge_plan`` dict with pins, conflict labels and recommended strategy. A writer
+    that timed out or died by a signal fails the plan; its scratch tree goes only once
+    that writer's whole tree was measured gone, else it stays (``_release_planning_worktree``).
 
     When ``build=True`` AND the merge is clean, the merged tree is committed as a real
     merge commit (parents = [reviewed HEAD, target]; a fast-forwardable base lands the
@@ -126,7 +149,6 @@ def plan_managed_update_merge(
     ``apply_managed_merge_update`` to land on the live repo. Dirty local work is used
     only to CLASSIFY conflicts (via the synthetic snapshot); it never enters the built
     commit — the apply path stashes and restores it (owner decision Q1=C)."""
-    import shutil
     import tempfile
 
     from ouroboros.update_channels import get_update_channel
@@ -167,7 +189,7 @@ def plan_managed_update_merge(
                 "error": remote_error or "could not configure official update remote",
                 **identity,
             }
-        fetch_rc, _fetch_out, fetch_error = _g.git_fetch_bounded(remote_name)
+        fetch_rc, _fetch_out, fetch_error = _g.git_fetch_bounded(remote_name, update_channel=update_channel)
         if fetch_rc != 0:
             return {
                 "available": False,
@@ -231,16 +253,14 @@ def plan_managed_update_merge(
             **pins,
         }
 
+    def unknown_offer(error: str) -> Dict[str, Any]:
+        return {"available": True, "kind": "unknown", "error": error, **pins}
+
     fast_forward_rc, _ff_out, fast_forward_error = _g.git_capture(
         ["git", "merge-base", "--is-ancestor", base_sha, target_sha]
     )
     if fast_forward_rc not in (0, 1):
-        return {
-            "available": True,
-            "kind": "unknown",
-            "error": fast_forward_error or "could not compare HEAD with target",
-            **pins,
-        }
+        return unknown_offer(fast_forward_error or "could not compare HEAD with target")
     if fast_forward_rc == 0 and local_dirty_count == 0:
         return {
             "available": True,
@@ -256,7 +276,22 @@ def plan_managed_update_merge(
             **pins,
         }
 
-    tmp_wt = None
+    tmp_wt, ended = None, False
+
+    def write_git(cmd, **kwargs):
+        nonlocal ended
+        ended = False
+        try:
+            result = _uc._git_run(cmd, **kwargs, require_settled=True)
+        except subprocess.SubprocessError as exc:
+            ended = getattr(exc, "tree_ended", False) is True  # a failed plan, but its scratch may go
+            raise
+        except Exception as exc:
+            # The carrier resolver degrades ordinary per-file errors, never an escaped writer.
+            raise subprocess.SubprocessError(f"Git writer did not return: {exc}") from exc
+        ended = True
+        return result
+
     try:
         # A clean, diverged branch can merge directly from HEAD. A synthetic
         # snapshot commit is needed only when it is the sole durable carrier of
@@ -266,59 +301,40 @@ def plan_managed_update_merge(
         if local_dirty_count:
             local_tree, snapshot_error = _uc.worktree_snapshot_tree("HEAD")
             if not local_tree:
-                return {
-                    "available": True,
-                    "kind": "unknown",
-                    "error": snapshot_error or "worktree snapshot failed",
-                    **pins,
-                }
+                return unknown_offer(snapshot_error or "worktree snapshot failed")
             rc_ct, local_snapshot, _ce = _uc._git_run(
                 ["git", "commit-tree", local_tree, "-p", base_sha,
                  "-m", "ouroboros local snapshot (update merge plan)"],
             )
             if rc_ct != 0 or not local_snapshot:
-                return {"available": True, "kind": "unknown", "error": "commit-tree failed", **pins}
+                return unknown_offer("commit-tree failed")
 
         # 2. Isolated temp worktree at the snapshot; merge the target THERE (never live).
         #    Use a NON-existent child path (git worktree add refuses an existing dir).
         tmp_wt = os.path.join(tempfile.mkdtemp(prefix="ouro-update-wt-"), "wt")
-        rc_add, _ao, add_err = _g.git_capture(["git", "worktree", "add", "--detach", tmp_wt, local_snapshot])
+        try:
+            rc_add, _ao, add_err = _g.git_capture(
+                ["git", "worktree", "add", "--detach", tmp_wt, local_snapshot], require_settled=True)
+        except subprocess.SubprocessError as exc:
+            ended = getattr(exc, "tree_ended", False) is True
+            raise
+        ended = True
         if rc_add != 0:
-            return {
-                "available": True,
-                "kind": "unknown",
-                "error": f"worktree add failed: {add_err}",
-                **pins,
-            }
+            return unknown_offer(f"worktree add failed: {add_err}")
         # --no-commit --no-ff: leave the merged/conflicted index in place to inspect.
-        merge_rc, _merge_out, merge_error = _uc._git_run(
+        merge_rc, _merge_out, merge_error = write_git(
             ["git", *_uc._MERGE_NEUTRAL_FLAGS, "-C", tmp_wt, "merge", "--no-commit", "--no-ff", target_sha]
         )
         if merge_rc not in (0, 1):
-            return {
-                "available": True,
-                "kind": "unknown",
-                "error": merge_error or f"git merge failed with exit {merge_rc}",
-                **pins,
-            }
+            return unknown_offer(merge_error or f"git merge failed with exit {merge_rc}")
         rc_u, unmerged_out, unmerged_error = _uc._git_run(
             ["git", "-C", tmp_wt, "diff", "--name-only", "--diff-filter=U"]
         )
         if rc_u != 0:
-            return {
-                "available": True,
-                "kind": "unknown",
-                "error": unmerged_error or "could not inspect merge conflicts",
-                **pins,
-            }
+            return unknown_offer(unmerged_error or "could not inspect merge conflicts")
         unmerged = [ln.strip() for ln in unmerged_out.splitlines() if ln.strip()]
         if (merge_rc == 0 and unmerged) or (merge_rc == 1 and not unmerged):
-            return {
-                "available": True,
-                "kind": "unknown",
-                "error": "git merge result and conflict inventory disagree",
-                **pins,
-            }
+            return unknown_offer("git merge result and conflict inventory disagree")
 
         # Carrier engine insertion point 1 of 3 (spec §1.9-10, owner batch №8
         # answer 6=A): the planner merge, applied BEFORE classification and
@@ -329,7 +345,7 @@ def plan_managed_update_merge(
         # every other conflict classifies exactly as before.
         carrier_resolved: List[str] = []
         if unmerged:
-            resolution = resolve_carrier_conflicts(tmp_wt, unmerged, prefer="theirs")
+            resolution = resolve_carrier_conflicts(tmp_wt, unmerged, prefer="theirs", stage_git=write_git)
             carrier_resolved = list(resolution["resolved"])
             if carrier_resolved:
                 unmerged = [path for path in unmerged if path not in set(carrier_resolved)]
@@ -338,11 +354,14 @@ def plan_managed_update_merge(
         kind = str(plan["kind"])
         merge_commit = ""
         if build and kind == "clean":
+            ended = False  # an escaping synchronous builder also preserves its scratch
             built, failure = _build_clean_merge_commit(
                 tmp_wt, base_sha, target_sha,
                 fast_forwardable=(fast_forward_rc == 0),
                 local_dirty_count=local_dirty_count,
+                write_git=write_git,
             )
+            ended = True
             if failure is not None:
                 if failure.get("base_conflicts"):
                     # Exotic but real (e.g. file/directory collisions): the local
@@ -364,8 +383,7 @@ def plan_managed_update_merge(
                         "recommended_strategy": "assisted",
                         **pins,
                     }
-                return {"available": True, "kind": "unknown", **pins,
-                        "error": failure.get("error") or "could not build merge commit"}
+                return unknown_offer(failure.get("error") or "could not build merge commit")
             merge_commit = built
         return {
             "available": True,
@@ -384,17 +402,10 @@ def plan_managed_update_merge(
         }
     except Exception as exc:  # pragma: no cover — planning is best-effort
         _g.log.warning("plan_managed_update_merge failed", exc_info=True)
-        return {
-            "available": True,
-            "kind": "unknown",
-            "error": f"{type(exc).__name__}: {exc}",
-            **pins,
-        }
+        return unknown_offer(f"{type(exc).__name__}: {exc}")
     finally:
         if tmp_wt:
-            _g.git_capture(["git", "worktree", "remove", "--force", tmp_wt])
-            shutil.rmtree(os.path.dirname(tmp_wt), ignore_errors=True)
-            _g.git_capture(["git", "worktree", "prune"])
+            _release_planning_worktree(tmp_wt, ended)
 
 
 def materialize_assisted_merge_live(

@@ -13,13 +13,29 @@ from ouroboros.dialogue_provenance import (
 from ouroboros.place_arrivals import heard_attention
 from ouroboros.places import PlaceError, owner_confirmed_row, place_owner_accounts, row_place_id
 from ouroboros.presence_call import call_utterance
+from ouroboros.presence_recovery import CALL_START_FAILED
 from ouroboros.presence_message_facts import non_text_items
 from ouroboros.store import StoreError
+
+
+def call_start_notice(entry):
+    """The one System line a call's failed start left (``terminal_projection._project_row``), by its typed facts:
+    the attempt's own task and the arrival that opened its call. Its words stay the row's own, never classified."""
+    facts, provenance = entry.get('presence_recovery'), entry.get('presence_provenance')
+    if (entry.get('direction') == 'system' and isinstance(facts, dict) and isinstance(provenance, dict)
+            and facts.get('code') == CALL_START_FAILED and facts.get('reason_code') == CALL_START_FAILED
+            and isinstance(facts.get('call_id'), str) and facts['call_id']
+            and entry.get('task_id') and facts.get('turn_ref') == entry.get('task_id')
+            and facts.get('source_event_id') and facts['source_event_id'] == provenance.get('source_event_id')):
+        return {'kind': CALL_START_FAILED}
+    return None
 
 
 def record_facts(entry):
     kind, direction = entry.get('type', ''), entry.get('direction')
     transport = entry.get('transport') or {}
+    if kind == 'terminal_incident':
+        return call_start_notice(entry)  # only that attempt's notice; a Stop and other incidents stay out
     if not isinstance(transport, dict):
         return None
     if kind in {'place_notice', 'presence_delivery'}:

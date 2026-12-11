@@ -28,8 +28,8 @@ def dead_addresses(text):
     text = re.sub(r'''["']\s*\n\s*[furb]*["']''',
                   lambda match: "\n" * match.group().count("\n"), text)
     for match in ADDRESS.finditer(text):
-        # macOS System Settings is a different product, not an Ouroboros address.
-        if re.search(r"\bSystem\s+$", text[:match.start()]):
+        # macOS System Settings and Windows Settings are other products, not Ouroboros addresses.
+        if re.search(r"\b(?:System|Windows)\s+$", text[:match.start()]):
             continue
         if not PAGE.match(text, match.end()):
             line = text.count("\n", 0, match.start()) + 1
@@ -40,7 +40,7 @@ def test_written_settings_addresses_name_living_pages():
     # MCP servers are in Extensions. The old Tools route still opens them, but no Settings row bears that name. This
     # computer is the old name of Host computer: search still finds the page by it, a written address names it anew.
     broken = "Settings→Behavior; Settings › Advanced; Settings > Secrets; Settings->Providers; Settings → Accounts; Settings › Review; Settings > Runtime Limits; Settings → Tools; Settings › Computers; Settings › This computer › About"
-    living = "Settings→Models; Settings › Agents; Settings > Your rules; Settings->Permissions and checks; Settings → Accounts and keys; Settings › Claudexor engines › Add engine; Settings › Extensions; Settings > Appearance; Settings->Notifications; Settings → Voice and calls; Settings › Host computer › Advanced; System Settings → Privacy & Security"
+    living = "Settings→Models; Settings › Agents; Settings > Your rules; Settings->Permissions and checks; Settings → Accounts and keys; Settings › Claudexor engines › Add engine; Settings › Extensions; Settings > Appearance; Settings->Notifications; Settings → Voice and calls; Settings › Host computer › Advanced; System Settings → Privacy & Security; Windows Settings → System → Optional features"
     # The five pages Settings opens in place are addresses of Settings too; a page it never had stays dead beside them.
     shared = "Settings › Consciousness; Settings → Evolution; Settings > Costs › Total budget; Settings->Updates; Settings › Storage"
     assert len(list(dead_addresses(broken))) == 10

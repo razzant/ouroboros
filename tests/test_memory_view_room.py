@@ -894,6 +894,38 @@ def test_a_project_root_reads_its_humans_sealed_rows_whole_under_the_actor_frame
     assert _HEADINGS["root"] not in kid_text and _kid.room["project_words"] is None
 
 
+def test_a_sealed_row_left_unanswered_carries_the_fact_under_it_once_and_only_there(tmp_path):
+    """The root's sealed section reuses the open rows' one receipt read (``unanswered_owner_mail``): a sealed row
+    whose receipt says the turn that took it ended without finishing carries the same host fact under its words,
+    once, whole (its dated fold stays as written); a sealed row with no such receipt carries none, before the
+    receipt and beside it."""
+    from ouroboros.chat_annotations import append_chat_annotation
+    from ouroboros.owner_words import _HEADINGS
+    from ouroboros.tools.chronicle import page_covers
+
+    rooms, rows = _install(tmp_path)
+    alpha, task = str(rooms["alpha"]), {"id": "ra1", "chat_id": rooms["alpha"]}
+    second = shared.msg(_ts(30), "alpha asked again", chat_id=rooms["alpha"], client_message_id="a2")
+    shared.append(tmp_path / "logs" / "chat.jsonl", second)
+    covers = page_covers(tmp_path, alpha, from_addr=_addr(rows[11]), to_addr=_addr(second))["covers"]
+    assert ChronicleStore(tmp_path).publish_page(room_id=alpha, text="alpha asked", covers=covers,
+                                                 author=shared.MIND).ok
+    fact = "[Host fact: Turn ta0. Not answered: the turn ended before finishing.]"
+    clean, clean_text = _view(tmp_path, task)
+    assert [item["ref"] for item in clean.room["project_words"]] == [f"chat {alpha} / a1", f"chat {alpha} / a2"]
+    assert all(fact not in item["line"] for item in clean.room["project_words"]) and fact not in clean_text
+
+    append_chat_annotation(tmp_path, "a1", source_chat_id=int(alpha), source_row_address=_addr(rows[11]),
+                           action="mailbox_delivery", target="ta0", status="unanswered",
+                           reason="turn_ended_before_finishing", cause="Not answered: the turn ended before finishing")
+    snapshot, text = _view(tmp_path, task)
+    first, other = snapshot.room["project_words"]
+    assert fact in first["line"] and fact not in first["short"]  # the whole row; the dated fold stays as written
+    assert fact not in other["line"] and fact not in other["short"]
+    section = _section(text, _HEADINGS["root"])
+    assert section.count(fact) == 1 and section.count("alpha words") == 1 and section.count("alpha asked again") == 1
+
+
 def test_main_room_page_shows_the_room_less_retellings_whole_to_a_nanny_and_the_story_to_everyone_else(tmp_path):
     """The flat summary and a room-less era predate rooms and were Main's memory: whole in the story of every
     focus that carries one (Main's integrator, a root bound elsewhere, a wake, a child), under their own label,

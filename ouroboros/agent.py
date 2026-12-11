@@ -69,6 +69,7 @@ from ouroboros.settings_setup_contract import resolve_total_budget_usd
 from ouroboros.usage_origin import payer_root
 from ouroboros.project_placement import live_card_origin_meta
 from ouroboros.subagent_messages import subagent_message_meta
+from ouroboros.realtime_turn import prepare_turn_step, recovery_refusal, refuse_call_authority
 
 
 _worker_boot_logged = False
@@ -668,7 +669,6 @@ class OuroborosAgent:
             authority_refusal = validate_task_authority_sources(self.env, task)
         if authority_refusal:
             return None, [], {"authority_source_unavailable": authority_refusal}
-        from ouroboros.realtime_turn import recovery_refusal  # a call resumes only in its admitting process
         if realtime_refusal := recovery_refusal(task, getattr(self, "_realtime_turn", None)):
             return None, [], {"realtime_refusal": realtime_refusal}
         drive_logs = self.env.drive_path("logs")
@@ -1013,6 +1013,9 @@ class OuroborosAgent:
                 self._release_turn()
                 if _worker_immediate_stop(exc, waiter):
                     return []  # as in the body: the supervisor's cancellation kills and settles this task
+                if task.get("_presence_turn"):
+                    from ouroboros.presence_call import raise_call_preparation_failure
+                    raise_call_preparation_failure(getattr(self, "_realtime_turn", None), task, exc)
                 raise
             with task_settings_scope(settings_snapshot), usage_scope(scope):
                 return self._handle_task_scoped(task)
@@ -1126,7 +1129,7 @@ class OuroborosAgent:
         self._pending_events = []
         authority_refusal = validate_task_authority_sources(self.env, task)
         if not authority_refusal:
-            _persist_early_origin_stub(self.env.drive_root, task)
+            prepare_turn_step(self, task, _persist_early_origin_stub, self.env.drive_root, task)
         self._emit_live_log(
             "task_started",
             task_id=self._current_task_id or "",
@@ -1138,7 +1141,7 @@ class OuroborosAgent:
         drive_logs = self.env.drive_path("logs")
         heartbeat_stop = self._start_task_heartbeat_loop(str(task.get("id") or ""))
         try:
-            ctx, messages, cap_info = self._prepare_task_context(task, authority_refusal)
+            ctx, messages, cap_info = prepare_turn_step(self, task, self._prepare_task_context, task, authority_refusal)
             budget_remaining = cap_info.get("budget_remaining")
 
             usage: Dict[str, Any] = {}
@@ -1159,6 +1162,7 @@ class OuroborosAgent:
             authority_refusal = cap_info.get("authority_source_unavailable")
             if isinstance(authority_refusal, dict) and authority_refusal:
                 task["_skip_post_task_synthesis"] = True
+                refuse_call_authority(self, task, authority_refusal)
                 text, usage, llm_trace = _authority_source_terminal(authority_refusal, prepared=ctx is not None)
             elif str(cap_info.get("executor_blocked_reason") or ""):
                 text, usage, llm_trace = _blocked_executor_terminal(cap_info, task)

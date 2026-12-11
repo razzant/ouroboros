@@ -60,20 +60,43 @@ test('a room read further up is painted but not read until the reader reaches th
     assert.equal(arrivals, 2, 'leaving and returning is a new arrival');
 });
 
-test('a hidden document paints but does not read; showing it again reports the reader once', async (t) => {
+test('a hidden document neither paints nor reads; showing it again reports the reader once', async (t) => {
     let arrivals = 0;
     const r = room(t, { onReadingLatest: () => { arrivals += 1; } });
     r.server.rows = [row(1)];
     await r.instance.refreshHistory({ revision: 1 });
+    const before = r.reads.length;
     r.setHidden(true);
     r.server.rows = [row(1), row(2)];
     const hidden = await r.instance.refreshHistory({ revision: 2 });
-    assert.equal(hidden.read, false, 'nobody can see a hidden window');
+    assert.deepEqual(hidden, { painted: false, revision: 2 }, 'without paint there is no read credit');
+    assert.deepEqual([r.reads.length, r.shown()], [before, ['chat:1']], 'no history HTTP or new row while hidden');
     r.scroll(r.messages.scrollHeight);
     assert.equal(arrivals, 0, 'scrolling a hidden window is not arriving');
     r.setHidden(false);
     nextFrame();  // the place is put back over two frames (chat_reading_position.js position), then read
     assert.equal(arrivals, 1, 'the window shown at the newest messages retries the acknowledgement');
+    const shown = await r.instance.refreshHistory({ revision: 2 });
+    assert.deepEqual(shown, { painted: true, read: true, revision: 2 });
+    assert.deepEqual(r.reads.at(-1), ['chat:1', 'chat:2'], 'the shown receipt covers the new arrival');
+    assert.ok(r.shown().includes('chat:2'));
+});
+
+// Owner 2026-12-10: a window on screen beside another app's shows what comes at once; read credit is the owner's own.
+test('an unfocused window paints but does not read; focused again it reports the reader once', async (t) => {
+    let arrivals = 0;
+    const r = room(t, { onReadingLatest: () => { arrivals += 1; } });
+    r.server.rows = [row(1)];
+    await r.instance.refreshHistory({ revision: 1 });
+    r.setFocused(false);
+    r.server.rows = [row(1), row(2)];
+    const beside = await r.instance.refreshHistory({ revision: 2 });
+    assert.deepEqual([beside.painted, beside.read], [true, false], 'shown beside another app, read by no one yet');
+    assert.ok(r.shown().includes('chat:2'));
+    r.scroll(r.messages.scrollHeight);
+    assert.equal(arrivals, 0, 'nor is a scroll there arriving');
+    r.setFocused(true);
+    assert.equal(arrivals, 1, 'focused at the newest messages, the acknowledgement is retried');
     assert.equal((await r.instance.refreshHistory({ revision: 2 })).read, true);
 });
 
@@ -826,18 +849,39 @@ for (const [name, close] of [['closed', (r) => r.instance.destroy()], ['hidden',
 
 test('a window hidden during the reach ends it as a hidden room does: shown again, no page, jump or read', async (t) => {
     const { r, open, hold, arrivals } = deepRoom(t, chain(3));
+    const feed = r.messages;
+    feed.clientHeight = 40;
+    r.chrome({ viewport: [0, 40], below: [40, 80] });
+    // This feed actually scrolls. Like the browser, assigning scrollHeight goes only as far as the live edge.
+    const end = () => feed.scrollHeight - feed.clientHeight;
+    let top = 0;
+    Object.defineProperties(feed, {
+        scrollHeight: { get: () => Math.max(feed.clientHeight, feed.children.length * 20), set() {} },
+        scrollTop: { get: () => Math.min(top, end()), set: value => { top = Math.max(0, Math.min(value, end())); } },
+    });
     const release = hold(2);
     await open();
     await until(() => r.pageReads.length === 2);
+    assert.ok(end() > 0, 'the live edge is distinct from the top throughout the reach');
+    assert.equal(feed.scrollTop, end(), 'the opening is still at the live edge');
+    const before = feed.scrollTop;
     r.setHidden(true);
+    const recentReads = r.reads.length;
+    const hidden = await r.instance.refreshHistory({ revision: 4 });
+    assert.equal(Boolean(hidden.read), false);
+    assert.equal(r.reads.length, recentReads, 'no new recent read while hidden');
     release();
     await quiet();
     assert.deepEqual(r.pageReads, [1, 2], 'the page already asked for is drawn; nothing more is asked');
+    assert.ok(r.shown().includes('chat:199'), 'the in-flight page is applied');
+    assert.equal(feed.scrollTop, before, 'the hidden page does not move the feed');
     r.setHidden(false);
     const later = await r.instance.refreshHistory({ revision: 4 });
     await quiet();
-    assert.deepEqual([r.pageReads, r.messages.scrollTop, later.read, arrivals()], [[1, 2], r.messages.scrollHeight, false, 0],
-        'the spent opening neither pages nor lands; the dot stays');
+    assert.ok(end() > 0);
+    assert.ok(!r.shown().includes('chat:9'), 'the requested row remains outside the loaded pages');
+    assert.deepEqual([r.pageReads, feed.scrollTop, later.read, arrivals()], [[1, 2], end(), false, 0],
+        'the spent opening neither pages nor lands; it follows the live edge and the dot stays');
 });
 
 test('a failed page ends the reach at the bottom; its repair later moves no one', async (t) => {

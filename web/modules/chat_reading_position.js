@@ -662,7 +662,7 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
     const mountedOrdinaryRow = (anchor) => {
         const node = anchor?.node;
         return node?.isConnected && node.parentElement === feed && !anchor.cardChain?.length
-            && (anchor.historyId || node.matches?.('.chat-bubble:is(.user,.assistant):not(.progress):not([data-system-type]):not([data-window-words])'));
+            && (anchor.historyId || node.matches?.('.chat-bubble:is(.user,.assistant):not(.progress):not([data-system-type])'));
     };
     // A nested/card bookmark, a missing row, or a clamp that moves it yields to the normal anchor owner.
     const rowStillPlaced = (anchor) => {
@@ -756,7 +756,7 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
             // Rows a width wrapped anew that no reflow has laid out yet (chat.js hears the size a frame later) are read
             // nowhere. HTML runs a resize before the scroll steps, so a step the reader's gesture took before the width
             // moved is read only now: it moved the place read in the old rows by as much.
-            const unlaid = width !== feed.clientWidth && widthMoved();
+            const unlaid = (!own && !reveal && lastPlace?.size === null) || (width !== feed.clientWidth && widthMoved());
             const across = unlaid && Boolean(dragging) && Math.abs(travel) > 0.5 && !pulled && Boolean(viewportAnchor);
             state.top = top;
             if (across) { viewportTop = null; shiftPlace(travel); if (lastPlace) lastPlace.top = top; }
@@ -764,7 +764,7 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
                 && !heldByLimit(viewportAnchor)) state.remember(relayout);
             else viewportTop = null;
         }
-        see();
+        if (lastPlace?.size !== null || own || reveal) see();
         if (drawn(kept?.node) && lastPlace?.size === kept.size) lastPlace = { ...kept, anchor: lastPlace.anchor };
         if (wrote && !kept && !dragging && !intent) tookBack = viewportTop = reached();
         scrolledTo = reached();
@@ -869,7 +869,8 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
             const nextOrigin = feedOrigin();
             if (nextOrigin !== anchorOrigin && viewportAnchor) shiftPlace(nextOrigin - anchorOrigin);
             anchorOrigin = nextOrigin;
-            const heightOnly = writeGeometry && previousRowsWidth === rowsWidth && width === feed.clientWidth && !lazy && !dragging;
+            const heightOnly = writeGeometry && lastPlace?.size !== null && previousRowsWidth === rowsWidth
+                && width === feed.clientWidth && !lazy && !dragging;
             // A follower held (a finger, a press) has the passage kept as any reader's, and the end once that lets go.
             const follow = following();
             const kept = heightOnly && !follow && rowStillPlaced(viewportAnchor);
@@ -941,7 +942,10 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
             if (!alive()) return false;
             if (mutationDepth) return write();
             if (intent || !visible()) {
-                lastPlace = null;  // written with no place kept: nothing since is geometry to take back
+                // A pending bookmark owns placement. A hidden write keeps the live passage (words and fallbacks),
+                // but invalidates its observed box: reflow, not a size report or a scroll echo, puts it back.
+                if (intent) lastPlace = null;
+                else if (lastPlace) lastPlace.size = null;
                 const result = batch(write, afterWrite); afterWrite();
                 if (remoteContent && result && !state.stick) activity();
                 return result;
@@ -1294,6 +1298,15 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
             return () => { state.cancel(); intent = saved; unlisten(); state.position(); };
         },
         suspend() { if (scrollQueued) readFrame(); pay(); unlisten(); },
+        // Showing the mounted feed is not a saved-place request. Its live line and gesture still own layout.
+        shown() {
+            if (intent) return state.position();
+            if (!visible()) return;
+            catchUp(); keepEdge();
+            // A hidden write may have moved the passage inside or above its row, or its words may have wrapped anew.
+            if (!lastPlace?.size && !following()) state.reflow();
+            listen(); restAgain();
+        },
         /** An unread room opened (`claim(true)`) lands once on its newest message, `measure()`
          * px from the bottom, unless the reader moved first; `token` is that opening's
          * own claim, so a superseded one spends nothing. Nothing to move (on screen
@@ -1334,7 +1347,10 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
             const apply = () => {
                 if (token !== generation) return;
                 if (!visible() || !ready()) { scheduled = false; return; }
-                if (target.stick) feed.scrollTop = feed.scrollHeight;
+                // A passive return can meet a hold between its frames. Keep the passage now and let rest follow the end.
+                const heldFollow = target.stick && holding();
+                if (heldFollow) edgeOwed = true;
+                else if (target.stick) feed.scrollTop = feed.scrollHeight;
                 else {
                     const exact = anchors.restore(target.historyAnchor, { exact: true });
                     approximate = !exact && Boolean(target.historyAnchor);
@@ -1345,7 +1361,7 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
                         }
                     }
                 }
-                if (++passes < 2) { requestAnimationFrame(apply); return; }
+                if (!heldFollow && ++passes < 2) { requestAnimationFrame(apply); return; }
                 state.top = feed.scrollTop;
                 state.stick = target.stick !== false;
                 intent = null; scheduled = false;

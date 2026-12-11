@@ -1369,11 +1369,7 @@ def _call_round_model_once(ctx: _RoundModelCallContext) -> Tuple[Any, float, str
     _project_wake_input(ctx)
     disposition = take_max(ctx, _loop()._measure_round_main_fit(ctx, automatic_pass_used=False))  # my ask, decided here
     shown, mode = (ctx.messages[0] if ctx.messages else None), ctx.active_context_mode  # the view this round sends
-    msg, cost = _loop()._dispatch_round_model(
-        ctx,
-        disposition,
-        attempt_cap=ctx.attempt_cap,
-    )
+    msg, cost = _loop()._dispatch_round_model(ctx, disposition, attempt_cap=ctx.attempt_cap)
     if msg is None and TIMEOUT_REPEAT_KEY in ctx.accumulated_usage:
         return msg, cost, ctx.active_context_mode  # its timeout repeat is spent: no image or size retry either
     from ouroboros.vision_routing import retry_refused_image_round  # the capture is read right after the send
@@ -1410,7 +1406,9 @@ def _call_round_model_once(ctx: _RoundModelCallContext) -> Tuple[Any, float, str
     from ouroboros.context_input_selection import exact_start_unread, project_start_input
     from ouroboros.context_sections import refresh_runtime_for_overflow
     from ouroboros.local_request_pages import ONE_NOTICE_STEP, paged_capture  # a paged copy: the one notice first
-    prepared = (WAKE_DELIVERY_STEP if _project_wake_input(ctx, overflowed=True) else  # Astra r26: refresh, then move
+    from ouroboros.vision_routing import withhold_media_for_fit
+    prepared = withhold_media_for_fit(ctx.accumulated_usage, refused) or (  # its originals explain it: same words, noted
+                WAKE_DELIVERY_STEP if _project_wake_input(ctx, overflowed=True) else  # Astra r26: refresh, then move
                 REFRESHED_INPUT_STEP if exact_start_unread(ctx) and refresh_runtime_for_overflow(ctx, only_if_smaller=False) else
                 INPUT_POINTER_STEP if project_start_input(ctx) else REBOUND_VIEW_STEP if rebound else
                 RESERVE_REPLY_STEP if sent_reply_tokens(failed_capture) > MAIN_REPLY_RESERVE_TOKENS else
@@ -1418,10 +1416,6 @@ def _call_round_model_once(ctx: _RoundModelCallContext) -> Tuple[Any, float, str
     return _recover_context_overflow(ctx, failed_capture, cost, prepared=prepared, sized=sized)
 
 
-# Size recovery (owner revision, 20.10.2026; sizing 06.11.2026): a known-window prediction of no result room or the
-# provider's typed size refusal starts the model-free passes of ``REFUSAL_PASSES`` (order and sizes there), each
-# earning one strictly smaller check/retry. Each runs once per round whatever the route, so a configured fallback
-# receives the view as applied and walks nothing again. The fallback chain and the end of the path follow in the caller.
 WAKE_DELIVERY_STEP = "wake_delivery"  # the change applied before the passes, when there was one
 INPUT_POINTER_STEP = "input_pointer"  # or owner-Nano's exact input pointer beside a view its start counted exactly
 REFRESHED_INPUT_STEP = "refreshed_input"  # or, before that pointer, its whole input beside the Runtime's fresh facts
@@ -1431,14 +1425,11 @@ RESERVE_REPLY_STEP = "reserve_reply"  # or, its reply raised past the reserve (#
 
 def _recover_context_overflow(ctx: _RoundModelCallContext, failed_capture: Any, cost: float, *,
                               prepared: str = "", sized: bool = False) -> Tuple[Any, float, str]:
-    """Run the refusal passes: each pass that changed the candidate earns one strictly smaller retry.
+    """Retry the prepared change, then the once-per-round refusal passes and handbook yields. A smaller
+    refused candidate can now fit by withholding originals even if the initial text alone overfilled it.
+    An exact-count-admitted unread start retries whole with fresh facts before its pointer takes its place."""
+    from ouroboros.vision_routing import withhold_media_for_fit
 
-    ``prepared`` names a change the caller already made without a model (a wake's stored-source delivery, owner-Nano's
-    exact input pointer, the view a route rebind narrowed after the refusal, or a refused raised reply lowered to the
-    reserve): it is retried first, then the passes, then the required handbook's yields (``BOOK_YIELD_PASSES``). An
-    unread input its start's exact count admitted whole is moved only after the Runtime's fresh facts, at any length,
-    retried it whole (``REFRESHED_INPUT_STEP``, exact tokens of one instance); the pointer takes the refresh's place.
-    """
     def _skipped(reason: str) -> Tuple[Any, float, str]:
         _emit_overflow_retry_skipped(ctx, reason)
         return None, cost, ctx.active_context_mode
@@ -1455,7 +1446,9 @@ def _recover_context_overflow(ctx: _RoundModelCallContext, failed_capture: Any, 
     if hold_round_change(ctx) and (told := _loop()._measure_round_main_fit(ctx, automatic_pass_used=False)):
         target, fit = None if target is None else target + told.measurement.estimated_input_tokens - fit.measurement.estimated_input_tokens, told
     provider_started = getattr(failed_capture, "predicted_free_tokens", None) is None
-    for steps in ((prepared,),) * bool(prepared) + (("runtime_refresh",),) + REFUSAL_PASSES + BOOK_YIELD_PASSES:
+    pending, passes = prepared, iter((("runtime_refresh",),) + REFUSAL_PASSES + BOOK_YIELD_PASSES)
+    while steps := (pending,) if pending else next(passes, ()):
+        ready, pending = bool(pending), ""
         if steps == ("runtime_refresh",):
             from ouroboros.context_input_selection import project_start_input
             from ouroboros.context_sections import refresh_runtime_for_overflow
@@ -1465,7 +1458,7 @@ def _recover_context_overflow(ctx: _RoundModelCallContext, failed_capture: Any, 
                 steps = (INPUT_POINTER_STEP,)
             elif not refresh_runtime_for_overflow(ctx):
                 continue
-        elif steps != (prepared,):
+        elif not ready:
             key = (fit.measurement.round_id, "+".join(steps))
             if key in done or steps in BOOK_YIELD_PASSES and not book_yield_due(ctx):
                 continue
@@ -1502,6 +1495,8 @@ def _recover_context_overflow(ctx: _RoundModelCallContext, failed_capture: Any, 
         ctx.accumulated_usage.pop(REFUSED_CANDIDATE_KEY, None)
         if not _failed_capture_is_comparable(failed_capture):
             return _skipped("failed_candidate_not_comparable")
+        if refused or getattr(failed_capture, "state", None) == "settled":
+            pending = withhold_media_for_fit(ctx.accumulated_usage, refused)
         fit = _loop()._measure_round_main_fit(ctx, automatic_pass_used=True) or fit
         target, slack = _refusal_target(ctx, fit, failed_capture)
         fit = (_loop()._measure_round_main_fit(ctx, automatic_pass_used=True) or fit) if ctx.refused_density else fit

@@ -47,6 +47,12 @@ class MessageTransportError(RuntimeError):
     """The physical send failed after its durable dialogue append."""
 
 
+def _with_durable_addresses(msg: Dict[str, Any], canonical: str, compat: str) -> Dict[str, Any]:
+    """The durable addresses ride the LIVE frame too: without them a packaged desktop shell can only save
+    this media after a history reload (the bridge cannot be handed a data: URI)."""
+    return {**msg, **{key: url for key, url in (("download_url", canonical), ("download_url_compat", compat)) if url}}
+
+
 def _chat_media_download_url(task_id: str, data: bytes, mime: str) -> Tuple[str, str]:
     """Return ``(canonical_url, compat_url)`` for stored outbound chat media.
 
@@ -431,6 +437,7 @@ class LocalChatBridge:
         system_type: str = "",
         *,
         local_only: bool = False,
+        committed_project_chat_id: Optional[int] = None,
     ) -> Tuple[bool, str]:
         """Send text to UI, A2A subscribers, and host event stream.
 
@@ -438,6 +445,8 @@ class LocalChatBridge:
         carries its typed role end to end — live WebSocket frame, CHAT_OUTBOUND
         skill event — so it can never be rendered as Ouroboros's own speech
         (Q4 non-mimicry). Absent = the historical assistant framing.
+        A local-only publisher may pass its Project admission bound to the committed chat id;
+        a live frame for that same room need not read the registry again.
         """
         # Text rides VERBATIM end to end: the live frame carries the same
         # bytes as the durable chat.jsonl row, and plain-vs-rich presentation
@@ -486,7 +495,10 @@ class LocalChatBridge:
                 payload.update(meta)
             # Last writer on the FINAL chat_id: meta cannot spoof/erase the stamp.
             payload.pop("project_thread", None)
-            stamp_project_thread(DATA_DIR, payload)
+            if local_only and committed_project_chat_id == chat_id == payload["chat_id"]:
+                payload["project_thread"] = True
+            else:
+                stamp_project_thread(DATA_DIR, payload)
             self._broadcast_fn(payload)
         if not local_only and not is_a2a_chat_id(chat_id):
             event = {
@@ -668,13 +680,14 @@ class LocalChatBridge:
         caption: str = "",
         mime: str = "image/png",
         task_id: str = "",
+        reply_attempt: Optional[int] = None,
     ) -> Tuple[bool, str]:
         """Send photo to UI and host event subscribers."""
         if is_a2a_chat_id(chat_id):
             return True, "ok"
         download_url, download_url_compat = _chat_media_download_url(task_id, photo_bytes, mime)
         b64_str = base64.b64encode(photo_bytes).decode("ascii")
-        msg = {
+        msg = _with_durable_addresses({
             "type": "photo",
             "role": "assistant",
             "image_base64": b64_str,
@@ -683,21 +696,14 @@ class LocalChatBridge:
             "ts": utc_now_iso(),
             "chat_id": int(chat_id or 0),
             "task_id": str(task_id or ""),
-        }
-        # The durable addresses ride the LIVE frame too: without them a
-        # packaged desktop shell can only save this media after a history
-        # reload (the bridge cannot be handed a data: URI).
-        if download_url:
-            msg["download_url"] = download_url
-        if download_url_compat:
-            msg["download_url_compat"] = download_url_compat
+        }, download_url, download_url_compat)
         stored = log_chat(
             "out",
             int(chat_id or 0),
             _owner_id(),
-            caption or "Photo attachment",
+            caption or "Photo attachment",  # uncaptioned, the host's label: no one's words name a writer
             ts=msg["ts"],
-            task_id=str(task_id or ""),
+            task_id=str(task_id or ""), reply_attempt=reply_attempt if caption else None,
             record_type="photo", feed=True,
             mime=str(mime or ""),
             download_url=download_url,
@@ -730,13 +736,14 @@ class LocalChatBridge:
         caption: str = "",
         mime: str = "video/mp4",
         task_id: str = "",
+        reply_attempt: Optional[int] = None,
     ) -> Tuple[bool, str]:
         """Send video to UI and host event subscribers."""
         if is_a2a_chat_id(chat_id):
             return True, "ok"
         download_url, download_url_compat = _chat_media_download_url(task_id, video_bytes, mime)
         b64_str = base64.b64encode(video_bytes).decode("ascii")
-        msg = {
+        msg = _with_durable_addresses({
             "type": "video",
             "role": "assistant",
             "video_base64": b64_str,
@@ -745,21 +752,14 @@ class LocalChatBridge:
             "ts": utc_now_iso(),
             "chat_id": int(chat_id or 0),
             "task_id": str(task_id or ""),
-        }
-        # The durable addresses ride the LIVE frame too: without them a
-        # packaged desktop shell can only save this media after a history
-        # reload (the bridge cannot be handed a data: URI).
-        if download_url:
-            msg["download_url"] = download_url
-        if download_url_compat:
-            msg["download_url_compat"] = download_url_compat
+        }, download_url, download_url_compat)
         stored = log_chat(
             "out",
             int(chat_id or 0),
             _owner_id(),
-            caption or "Video attachment",
+            caption or "Video attachment",  # uncaptioned, the host's label: no one's words name a writer
             ts=msg["ts"],
-            task_id=str(task_id or ""),
+            task_id=str(task_id or ""), reply_attempt=reply_attempt if caption else None,
             record_type="video", feed=True,
             mime=str(mime or ""),
             download_url=download_url,
@@ -796,6 +796,7 @@ class LocalChatBridge:
         task_id: str = "",
         file_ref: Optional[Dict[str, Any]] = None,
         download_url_compat: str = "",
+        reply_attempt: Optional[int] = None,
     ) -> Tuple[bool, str]:
         """Send an arbitrary document/file to UI and host event subscribers."""
         if is_a2a_chat_id(chat_id):
@@ -836,9 +837,9 @@ class LocalChatBridge:
             _owner_id(),
             # The default text is UTF-8 prose: a POSIX byte name is spelled by path_for_prose, while the
             # structured filename below and every wire frame keep the exact name as received.
-            caption or f"📎 {path_for_prose(safe_name)}",
+            caption or f"📎 {path_for_prose(safe_name)}",  # uncaptioned, the host's label: no writer named
             ts=ts,
-            task_id=str(task_id or ""),
+            task_id=str(task_id or ""), reply_attempt=reply_attempt if caption else None,
             record_type="document", feed=True,
             filename=safe_name,
             mime=str(mime or ""),
@@ -878,6 +879,7 @@ class LocalChatBridge:
         actions: List[Dict[str, str]],
         title: str = "",
         task_id: str = "",
+        reply_attempt: Optional[int] = None,
     ) -> Tuple[bool, str]:
         """Send validated HTTP(S) and place actions to UI and host event subscribers."""
         safe_title = str(title or "")[:240]
@@ -897,10 +899,10 @@ class LocalChatBridge:
             "chat_id": int(chat_id or 0),
             "task_id": str(task_id or ""),
         }
-        stored = log_chat(
+        stored = log_chat(  # only the sender's whole title names its writer: none for no title or a cut one
             "out", int(chat_id or 0), _owner_id(), safe_title, ts=ts,
-            task_id=str(task_id or ""), record_type="links", feed=True,
-            actions=validated, title=safe_title,
+            task_id=str(task_id or ""), reply_attempt=reply_attempt if title and safe_title == title else None,
+            record_type="links", feed=True, actions=validated, title=safe_title,
         )
         from ouroboros.chat_references import delivery_transport, projection_fields
         from ouroboros.sign_in_offers import note as note_sign_in_offers
@@ -1026,8 +1028,7 @@ class LocalChatBridge:
         stored = log_chat(
             "out", int(chat_id or 0), _owner_id(), payload["question"], ts=ts,
             task_id=str(task_id or ""), record_type="quiz", feed=True,
-            client_message_id=f"quiz_publication:{task_id}:{qid}",
-            require_write=True,
+            client_message_id=f"quiz_publication:{task_id}:{qid}", require_write=True,
             quiz={
                 "quiz_id": qid,
                 **lifecycle,
@@ -1036,6 +1037,7 @@ class LocalChatBridge:
                 **{key: payload[key] for key in ("options", "stake", "assumption")},
                 "state": str(state or "open"),
                 **({"host_facts": str(host_facts)} if host_facts else {}),
+                "computer_offer": bool(block.get("computer_offer")),  # row-only provenance; no fingerprint
             },
         )
         from ouroboros.chat_references import delivery_transport, projection_fields
@@ -1261,7 +1263,7 @@ def send_with_budget(chat_id: int, text: str, log_text: Optional[str] = None,
                      require_write: bool = False,
                      ensure_record_boundary: bool = False,
                      replay_delivery_id: str = "",
-                     *, local_only: bool = False) -> Dict[str, Any] | bool:
+                     *, local_only: bool = False, reply_attempt: Optional[int] = None) -> Dict[str, Any] | bool:
     """Send an owner-visible row with one voice and timestamp for history and live.
 
     Narration True means model speech, False host speech; absent legacy rows keep
@@ -1275,6 +1277,7 @@ def send_with_budget(chat_id: int, text: str, log_text: Optional[str] = None,
     retain this send's room even if task placement changes around the send.
     Replay records dispatch only after those writes, before transport; False
     means its outbox debt no longer permits sending. First live sends are unchanged.
+    ``reply_attempt``: the attempt that wrote these words, as their producer stamped the frame; the chat row alone.
     """
     producer_owned = require_write and not (progress_meta or {}).get("delivery_id")
     with (contextlib.nullcontext() if producer_owned
@@ -1284,6 +1287,7 @@ def send_with_budget(chat_id: int, text: str, log_text: Optional[str] = None,
         _text = str(text or "")
         msg_ts = ts or utc_now_iso()
         meta = dict(progress_meta or {})
+        meta.pop("stored_history_id", None)  # only the append receipt can name a physical row
         if narration is not None:
             meta["narration"] = bool(narration)
         meta.setdefault("narration", False)
@@ -1362,12 +1366,13 @@ def send_with_budget(chat_id: int, text: str, log_text: Optional[str] = None,
                 ts=msg_ts,
                 fmt=fmt,
                 source=str(meta.get("source") or ""),
-                task_id=task_id,
+                task_id=task_id, reply_attempt=reply_attempt,
                 record_type=system_type,
                 message_meta={k: v for k, v in progress_meta.items() if k != "convertible_to_project"} if progress_meta else progress_meta,
                 require_write=require_write,
                 ensure_record_boundary=ensure_record_boundary,
                 feed=feed,
+                on_stored=lambda receipt: meta.update(stored_history_id=f"chat:{receipt.seq}"),
             )
 
         if not is_progress and stored:

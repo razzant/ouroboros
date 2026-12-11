@@ -134,6 +134,10 @@ CALL_SITE_ALIASES = {
     # work domain's own folder outside the data root. The service's own cache is the
     # other branch (:697), which the scan spells as `state/skills/*/dependency_cache`.
     ("ouroboros/marketplace/isolated_deps.py", "dependency_cache"): (),
+    # _carried_file (tools/git_plumbing.py) spells `ctx.task_drive_root() / "carried_staging" /
+    # f"{digest}.json"`; ToolContext.task_drive_root returns `drive_root / "task_drives" / <task>`,
+    # a call whose name matches the `drive_root` marker but whose return the scan cannot expand.
+    ("ouroboros/tools/git_plumbing.py", "carried_staging/*.json"): ("task_drives/*/carried_staging/*.json",),
 }
 
 # The same human promise for a parameter whose NAME is the audited root, read

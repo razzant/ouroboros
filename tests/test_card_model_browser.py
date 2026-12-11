@@ -75,6 +75,9 @@ class Stand:
         self.room = {"id": "p7", "name": "Research", "chat_id": 7, "pinned": False, "lifecycle": "active",
                      "cognition": COGNITION, "model_choice": {"kind": "model", **_route(KIMI)}}
         self.writes: list = []
+        # The works' published processing facts, as a newer state body carries them (works[].processing: the work's
+        # tier and its last call's receipt, what fills the sheet's held line while the sheet is open).
+        self.processing: dict = {}
         self.recents = [_route(GLM), _route(KIMI)]  # the owner's recent model routes, as the preferences read gives them
         rows = [{"activity_id": task, "kind": "managed_task", "chat_id": 1, "phase": phase, "task_name": name}
                 for task, name, phase, _ in self.TASKS]
@@ -94,6 +97,8 @@ class Stand:
             work["name"] = names[task]  # the server names a work from its stored record; this stand has none
             if task in self.leads:
                 work["lead"] = self.leads[task]
+            if task in self.processing:
+                work["processing"] = copy.deepcopy(self.processing[task])
             if task in offered:
                 work["controls"] = [*work["controls"], {"action": "model", "target": task}]
         return body
@@ -211,8 +216,11 @@ _CARDS = """() => {
         const summary = card.querySelector(':scope > .chat-live-summary-button');
         const actionBtn = card.querySelector(':scope > .chat-live-foot .chat-live-actions button');
         const factBox = fact?.getBoundingClientRect() || null;
+        const actionBox = actionBtn?.getBoundingClientRect() || null;
         const summaryGap = factBox && summary ? Math.round((factBox.top - summary.getBoundingClientRect().bottom) * 10) / 10 : null;
-        const actionGap = factBox && actionBtn ? Math.round((actionBtn.getBoundingClientRect().top - factBox.bottom) * 10) / 10 : null;
+        // An action below the fact: the rows' gap; one on the fact's own row: the gap beside it.
+        const actionGap = factBox && actionBox ? Math.round((actionBox.top >= factBox.bottom - 0.5 ? actionBox.top - factBox.bottom
+            : Math.max(actionBox.left - factBox.right, factBox.left - actionBox.right)) * 10) / 10 : null;
         cards[card.dataset.taskId] = {
             fact: fact?.textContent.replace(/\\s+/g, ' ').trim() || null,
             label: fact?.getAttribute('aria-label'), tag: fact?.tagName || null, basis: part?.dataset.basis || null,
@@ -326,7 +334,7 @@ def _walk(page, url: str, shots: pathlib.Path, tag: str, transcript: int | None)
     assert cards["t-own"]["label"] == "kimi-k3-thinking-preview, moonshotai/kimi-k3-thinking-preview, OpenRouter, you chose it, this work's model", cards["t-own"]
     assert cards["t-queued"]["tag"] == "BUTTON" and cards["t-queued"]["fact"] == "gpt-6-astra", cards["t-queued"]
     fell = cards["t-fallback"]
-    assert fell["fact"].startswith("fallback from Settings · claude-opus-5.5 · since 02:14"), fell
+    assert fell["fact"].startswith("fallback from Settings claude-opus-5.5 since 02:14"), fell
     assert (fell["why"], fell["basis"], fell["amber"], fell["warnBtn"]) == ("left Main (gpt-6-astra)", "fallback", True, True), fell
     assert not any(cards[task]["amber"] for task in ("t-follow", "t-own", "t-queued", "t-plain")), "only a fallback is amber"
     assert "$" not in fell["fact"] + fell["why"], "no money on the amber line"
@@ -468,6 +476,8 @@ def test_a_works_model_on_its_card_the_fallback_and_a_changed_main(direct_server
 
 
 VPS = "claudexor@vps::codex=gpt-6-astra"  # a route on a server engine (`remote:vps:codex`)
+# A valid long server name that cannot stand whole on the 282-px card.
+REMOTE_BOX = "claudexor@provider-auto-build-box-000001::codex=gpt-6-astra"
 _DIALOG = """() => {
     const dialog = document.querySelector('.confirm-dialog');
     return dialog && {sends: [...dialog.querySelectorAll('.recipient-send-name')].map((node) => node.textContent),
@@ -516,7 +526,15 @@ def test_the_route_a_work_is_on_on_a_server_engine_asks_its_own_confirmation_on_
 
             page.route("**/api/tasks/*/model", task)
             _open(page, direct_server_with_data["url"], tag, 581)
-            assert page.evaluate(_CARDS)["cards"]["t-own"]["why"] == "this room's initial model"
+
+            def on_room_initial() -> dict:
+                # The room's initial model is the routine basis: the face says none, the fact's name keeps it
+                # (DESIGN principle 7).
+                own = page.evaluate(_CARDS)["cards"]["t-own"]
+                assert own["why"] == "" and "this room's initial model" in (own["label"] or ""), own
+                return own
+
+            on_room_initial()
             row = f'.ui-popup.model-sheet .chat-model-row[data-row="route|{VPS}"] .chat-model-cell'
 
             def choose_again() -> dict:
@@ -541,7 +559,7 @@ def test_the_route_a_work_is_on_on_a_server_engine_asks_its_own_confirmation_on_
             assert [act for kind, _task, act in stand.writes if kind == "task"] == [
                 {"action": "set", "model": VPS, "use_local": False}], stand.writes
             # The dialog took the focus, so the floating sheet closed as for any press outside it; nothing changed.
-            assert page.evaluate(_CARDS)["cards"]["t-own"]["why"] == "this room's initial model"
+            on_room_initial()
             choose_again()
             page.click(".confirm-dialog [data-confirm-ok]")
             _said(page, NEXT_STEP)
@@ -728,8 +746,9 @@ def test_exact_model_citations_on_panes_phone_and_telegram_host(direct_server_wi
 
 @pytest.mark.parametrize('engine', ['chromium', 'webkit'])
 def test_card_model_error_color_tier_remote_details_and_fallback_height(direct_server_with_data, engine, tmp_path):  # noqa: F811
-    """Verify red tool-error emphasis + neutral separator, compact pill tier + outside servedWords,
-    remote computer glyph, expanded Details Agent model row, 28px 1-line fallback height, long fallback ID wrap,
+    """Verify error emphasis, a compact tier word with a served-otherwise exception beside it, receipts in Details,
+    remote computer glyph, the pressable label standing on the plain fact's column (≤1 CSS px, its border),
+    expanded Details Agent model row, 28px 1-line fallback height, long fallback ID wrap,
     and hidden model row on finished history cards — capturing screenshots across light and dark themes."""
     pytest.importorskip('playwright.sync_api', reason='Playwright is not installed')
     from playwright.sync_api import sync_playwright
@@ -781,9 +800,12 @@ def test_card_model_error_color_tier_remote_details_and_fallback_height(direct_s
                     const err = own?.querySelector('.chat-live-meta-text.chat-live-meta-error');
                     const sep = err?.querySelector('.chat-live-meta-sep');
                     const ownBtn = own?.querySelector('button.card-model-fact');
+                    const ownModel = ownBtn?.querySelector('.card-model-id');
                     const fbBtn = card('t-fallback')?.querySelector('button.card-model-fact');
                     const rem = card('t-follow')?.querySelector('.card-model-computer');
                     const doneModel = card('t-done')?.querySelector('[data-live-model]');
+                    const plainMark = card('t-plain')?.querySelector('span.card-model-fact > .card-model-mark');
+                    const ownMark = ownBtn?.querySelector('.card-model-mark');
                     const probe = document.createElement('span');
                     probe.style.color = 'var(--status-error-fg)';
                     own.appendChild(probe);
@@ -798,19 +820,29 @@ def test_card_model_error_color_tier_remote_details_and_fallback_height(direct_s
                         errToken, secToken,
                         pillTier: own?.querySelector('.card-model-pill-tier')?.innerText?.trim() || '',
                         outsideTier: own?.querySelector('.card-model-tier')?.innerText?.trim() || '',
+                        ownModelFits: Boolean(ownModel) && ownModel.scrollWidth <= ownModel.clientWidth + 1,
                         ownBtnH: ownBtn ? Math.round(ownBtn.getBoundingClientRect().height * 10) / 10 : 0,
                         fbBtnH: fbBtn ? Math.round(fbBtn.getBoundingClientRect().height * 10) / 10 : 0,
                         remoteHidden: rem ? rem.hidden : true,
                         remoteHasMark: Boolean(rem?.querySelector('.computer-mark')),
+                        columnGap: (ownMark && plainMark)
+                            ? Math.round((ownMark.getBoundingClientRect().left - plainMark.getBoundingClientRect().left) * 10) / 10
+                            : null,
                         doneHidden: doneModel ? doneModel.hidden : null,
                         overflow: document.documentElement.scrollWidth > innerWidth,
                     };
                 }""")
                 assert metrics['errColor'] == metrics['errToken'] and metrics['errColor'] != metrics['secToken'], (theme, metrics)
                 assert metrics['sepColor'] == metrics['secToken'], (theme, metrics)
-                assert 'Flex' in metrics['pillTier'] and 'Flex asked' in metrics['outsideTier'], (theme, metrics)
+                # The face names the tier and, beside it, that the call was served otherwise; the whole receipt is
+                # Details' (below) and the sheet's.
+                assert 'Flex' in metrics['pillTier'] and metrics['outsideTier'] == 'Flex asked · served Standard', (theme, metrics)
+                assert metrics['ownModelFits'], (theme, metrics)
                 assert metrics['fbBtnH'] >= 27.5 and metrics['ownBtnH'] >= 27.5, (theme, metrics)
                 assert metrics['remoteHidden'] is False and metrics['remoteHasMark'] is True, (theme, metrics)
+                # The control's label stands on the plain fact's column: only its own 1px border may sit before the
+                # mark. A start inset on the box (the misplaced glyph the review measured at ~8px) fails this.
+                assert metrics['columnGap'] is not None and 0 <= metrics['columnGap'] <= 1, (theme, metrics)
                 assert metrics['doneHidden'] is True and metrics['overflow'] is False, (theme, metrics)
                 page.screenshot(path=str(shots / f'21-rich-states-{engine}-desk581-{theme}.png'), animations='disabled')
             # Expand Details on t-own to verify enriched Agent model provenance row visually & programmatically.
@@ -819,11 +851,14 @@ def test_card_model_error_color_tier_remote_details_and_fallback_height(direct_s
             _show(page, 't-own')
             page.locator('.chat-live-card[data-task-id="t-own"] > .chat-live-summary-button [data-live-disclosure]').click()
             page.wait_for_selector('.chat-live-card[data-task-id="t-own"][data-expanded="1"] .chat-live-facts')
-            agent_fact = page.evaluate("""() => {
-                const rows = [...document.querySelectorAll('.chat-live-card[data-task-id="t-own"] .chat-live-fact')];
-                return rows.map((r) => r.innerText.replace(/\\s+/g, ' ').trim()).find((t) => t.startsWith('Agent model')) || '';
+            facts = page.evaluate("""() => {
+                const rows = [...document.querySelectorAll('.chat-live-card[data-task-id="t-own"] .chat-live-fact')]
+                    .map((r) => r.innerText.replace(/\\s+/g, ' ').trim());
+                return { agent: rows.find((t) => t.startsWith('Agent model')) || '', processing: rows.find((t) => t.startsWith('Processing')) || '' };
             }""")
+            agent_fact = facts['agent']
             assert 'OpenRouter' in agent_fact and KIMI in agent_fact and 'you chose it' in agent_fact, agent_fact
+            assert 'Flex · last call: asked Flex · sent Flex · served Standard' in facts['processing'], facts
             page.screenshot(path=str(shots / f'22-details-provenance-{engine}-desk581-light.png'), animations='disabled')
         finally:
             browser.close()
@@ -838,20 +873,233 @@ def test_card_model_error_color_tier_remote_details_and_fallback_height(direct_s
             _show(page, 't-fallback')
             wrap = page.evaluate("""() => {
                 const id = document.querySelector('.chat-live-card[data-task-id="t-fallback"] .card-model-id');
+                const fact = id?.closest('.card-model-fact');
+                const caret = fact?.querySelector('.card-model-caret');
                 return {
                     whiteSpace: id ? getComputedStyle(id).whiteSpace : '',
                     scrollW: id ? id.scrollWidth : 0,
                     clientW: id ? id.clientWidth : 0,
                     text: id?.innerText?.trim() || '',
+                    caretInside: !!caret && caret.getBoundingClientRect().right <= fact.getBoundingClientRect().right + 0.5,
                     overflow: document.documentElement.scrollWidth > innerWidth,
                 };
             }""")
             assert wrap['whiteSpace'] == 'normal' and wrap['scrollW'] <= wrap['clientW'] + 1, wrap
-            assert 'Local · Llama-3.3-70B-Instruct-Q4_K_M.gguf' in wrap['text'] and not wrap['overflow'], wrap
+            assert 'Local · Llama-3.3-70B-Instruct-Q4_K_M.gguf' in wrap['text'] and wrap['caretInside'] and not wrap['overflow'], wrap
             for theme in ('light', 'dark'):
                 page.evaluate('(t) => window.ouroTheme.set(t)', theme)
                 page.wait_for_function('(t) => document.documentElement.dataset.theme === t', arg=theme)
                 page.wait_for_timeout(120)
                 page.screenshot(path=str(shots / f'23-long-local-fallback-{engine}-desk282-{theme}.png'), animations='disabled')
+        finally:
+            browser.close()
+
+
+@pytest.mark.parametrize("engine", ["chromium", "webkit"])
+def test_a_receipt_arriving_with_the_sheet_open_moves_nothing_and_a_long_ordinary_name_yields(
+        direct_server_with_data, engine, tmp_path):  # noqa: F811
+    """The regressions the reviews measured on the real page, without new frames.
+
+    One: a work's first receipt may arrive with its Model sheet open on Standard too — the sheet's held line keeps
+    every choice and the tier strip where they were (the defect was the rows and the modes shifting 20.2 px).
+    Two: a long ordinary name yields on a narrow card after the source lead, keeping the mark, the tier pill and
+    the caret, with the whole name still in the fact's accessible name.
+    Three: a short remote model beside a server engine's long saved name — the device text yields into its own
+    ellipsis while the short model itself stays whole (a proportional flex back would clip the model instead).
+    """
+    pytest.importorskip("playwright.sync_api", reason="Playwright is not installed")
+    from playwright.sync_api import sync_playwright
+
+    url = direct_server_with_data["url"]
+    with sync_playwright() as pw:
+        browser, page = _launch(pw, engine, viewport={"width": 1000, "height": 900})
+        try:
+            stand = Stand()
+            page.unroute_all()
+            _serve(page, stand)
+            _open(page, url, f"{engine}-receipt-geometry", 581)
+            geometry = """() => {
+                const popup = document.querySelector('.ui-popup.model-sheet');
+                const place = (node) => { const box = node.getBoundingClientRect();
+                    return [Math.round(box.top * 10) / 10, Math.round(box.left * 10) / 10]; };
+                return {
+                    head: [place(popup.querySelector('.card-model-head'))],
+                    served: [place(popup.querySelector('.card-model-served'))],
+                    rows: [...popup.querySelectorAll('.chat-model-row')].map(place),
+                    tiers: [...popup.querySelectorAll('.model-tier-seg')].filter((seg) => !seg.hidden).map(place),
+                };
+            }"""
+
+            def moved(before: dict, after: dict) -> list:
+                out = []
+                for key in ("head", "served", "rows", "tiers"):
+                    if len(before[key]) != len(after[key]):
+                        out.append((key, len(before[key]), len(after[key])))
+                        continue
+                    out += [(key, one, two) for one, two in zip(before[key], after[key])
+                            if abs(one[0] - two[0]) > 0.5 or abs(one[1] - two[1]) > 0.5]
+                return out
+
+            for task in ("t-own", "t-follow"):  # a choice of the owner's, and an inherited one: the same held line
+                _quiet(page)  # no toast sits over the next sheet when it opens
+                _show(page, task)
+                page.click(_fact(task))
+                page.wait_for_selector(".ui-popup.model-sheet .chat-model-row", timeout=10_000)
+                page.wait_for_timeout(450)  # the sheet's own opening motion ends before anything is measured
+                before = page.evaluate(geometry)
+                assert before["served"][0][0] > before["head"][0][0], (task, before)  # the held line is there
+                assert page.evaluate(
+                    "() => document.querySelector('.ui-popup.model-sheet .card-model-served').textContent") == ""
+                # The work's first receipt arrives on the page's next read of the state, with the sheet still open:
+                # the held line fills, and nothing below it moves.
+                stand.processing[task] = {"choice": "", "source": "", "resolved": "standard",
+                    "last": {"requested": "standard", "submitted": "standard", "observed": "standard"}}
+                page.wait_for_function(
+                    "(words) => document.querySelector('.ui-popup.model-sheet .card-model-served')?.textContent === words",
+                    arg="asked Standard · sent Standard · served Standard", timeout=15_000)
+                page.wait_for_timeout(150)
+                after = page.evaluate(geometry)
+                assert not moved(before, after), (task, before, after)
+                page.keyboard.press("Escape")
+                page.wait_for_function(_GONE)
+            # On a phone (360 px) the receipt box is held at the longest ordinary receipt's height: a short Standard
+            # receipt, then a long one that wraps to two lines there (R3 moved the first row 15.5 px), each lands with
+            # the sheet open and nothing below its box moves; every word of it stays said in the sheet.
+            page.set_viewport_size({"width": 360, "height": 800})
+            page.wait_for_timeout(400)
+            task = "t-own"
+            stand.processing[task] = {"choice": "", "source": "", "resolved": "standard"}
+            page.wait_for_function(
+                "(sel) => document.querySelector(sel)?.getClientRects().length > 0", arg=_fact(task), timeout=15_000)
+            _quiet(page)
+            _show(page, task)
+            page.click(_fact(task))
+            page.wait_for_selector(".ui-popup.model-sheet .chat-model-row", timeout=10_000)
+            page.wait_for_timeout(450)
+            before = page.evaluate(geometry)
+            for words, last in (
+                    ("asked Standard · sent Standard · served Standard",
+                     {"requested": "standard", "submitted": "standard", "observed": "standard"}),
+                    ("asked Fast · sent Fast · served as the provider reported (auto)",
+                     {"requested": "fast", "submitted": "fast", "observed": "unknown", "observedNative": ["auto"]})):
+                stand.processing[task] = {"choice": "", "source": "", "resolved": "standard", "last": last}
+                page.wait_for_function(
+                    "(words) => document.querySelector('.ui-popup.model-sheet .card-model-served')?.innerText === words",
+                    arg=words, timeout=15_000)
+                page.wait_for_timeout(150)
+                after = page.evaluate(geometry)
+                assert not moved(before, after), (words, before, after)
+            receipt = page.locator(".ui-popup.model-sheet .card-model-served")
+            assert receipt.evaluate("el => el.scrollHeight <= el.clientHeight + 1")
+            assert receipt.get_attribute("tabindex") is None
+            lines = page.evaluate(
+                "() => { const range = document.createRange();"
+                " range.selectNodeContents(document.querySelector('.ui-popup.model-sheet .card-model-served'));"
+                " return new Set([...range.getClientRects()].map((r) => Math.round(r.top))).size; }")
+            assert lines >= 2, lines  # the long receipt's words do wrap here: the box held its height for them
+            native = "sample-" * 40
+            stand.processing[task]["last"]["observedNative"] = [native]
+            page.wait_for_function("(word) => document.querySelector('.card-model-served').textContent.includes(word)",
+                                   arg=native, timeout=15_000)
+            assert not moved(before, page.evaluate(geometry))
+            page.get_by_role("region", name="Call receipt", exact=True).wait_for(timeout=5_000)
+            assert receipt.get_attribute("tabindex") == "0"
+            assert receipt.evaluate("el => el.scrollHeight > el.clientHeight")
+            page.locator(".ui-popup.model-sheet .chat-model-query").focus()
+            page.keyboard.press("Shift+Tab")
+            assert receipt.evaluate("el => el.ownerDocument.activeElement === el")
+            # Prove native keyboard scrolling; WebKit need not give ArrowDown a line step in a two-line scrollport.
+            page.keyboard.press("PageDown")
+            page.wait_for_function("() => document.querySelector('.card-model-served').scrollTop > 0", timeout=5_000)
+            page.keyboard.press("Escape")
+            page.wait_for_function(_GONE)
+        finally:
+            browser.close()
+        # A long ordinary name on a narrow card: the Local lead stays whole, the id takes the ellipsis, the mark,
+        # the tier pill and the caret keep their sizes and their place, and the whole name stays accessible.
+        stand = Stand()
+        stand.leads["t-own"] = {"model": "Llama-3.3-70B-Instruct-Q4_K_M.gguf", "use_local": True, "basis": "owner"}
+        stand.processing["t-own"] = {"choice": "economy", "source": "owner", "resolved": "economy"}
+        browser, page = _launch(pw, engine, viewport={"width": 360, "height": 900})
+        try:
+            _serve(page, stand)
+            _open(page, url, f"{engine}-longname282", 282)
+            _show(page, "t-own")
+            name = page.evaluate("""() => {
+                const fact = document.querySelector('.chat-live-card[data-task-id="t-own"] .card-model-fact');
+                const id = fact.querySelector('.card-model-id');
+                const lead = fact.querySelector('.card-model-lead');
+                const pill = fact.querySelector('.card-model-pill-tier');
+                const caret = fact.querySelector('.card-model-caret');
+                const mark = fact.querySelector('.card-model-mark');
+                const box = fact.getBoundingClientRect();
+                const inside = (node) => { const r = node.getBoundingClientRect(); return r.right <= box.right + 0.5; };
+                return {
+                    factH: Math.round(box.height * 10) / 10,
+                    idStyle: [getComputedStyle(id).whiteSpace, getComputedStyle(id).textOverflow],
+                    idCut: id.scrollWidth > id.clientWidth + 1,
+                    // The lead's own words, not its clipped box: on a narrow card the source prefix yields before the
+                    // model (DESIGN "One edge"), so innerText is engine-divergent there (WebKit: '' when fully
+                    // clipped; Chromium: the words with their separator). textContent is the said whole, either way.
+                    leadText: (lead.textContent || '').replaceAll('\\u00a0', ' ').trim(),
+                    pillHidden: pill.hidden, pillInside: inside(pill), pillText: pill.innerText.trim(),
+                    caretInside: inside(caret), caretW: Math.round(caret.getBoundingClientRect().width * 10) / 10,
+                    markW: Math.round(mark.getBoundingClientRect().width * 10) / 10,
+                    label: fact.getAttribute('aria-label'),
+                    overflow: document.documentElement.scrollWidth > window.innerWidth,
+                };
+            }""")
+            assert name["idStyle"] == ["nowrap", "ellipsis"], name
+            assert name["idCut"], name  # the long name itself gave way, not its neighbours
+            assert name["leadText"] == "Local ·", name  # the source lead is still said whole, its box may yield
+            assert name["label"].startswith("Local · "), name  # and its words still lead the fact's accessible name
+            assert (not name["pillHidden"]) and name["pillInside"] and "Flex" in name["pillText"], name
+            assert name["caretInside"] and name["caretW"] > 0, name
+            assert name["markW"] > 0, name
+            assert "Llama-3.3-70B-Instruct-Q4_K_M.gguf" in name["label"], name  # the whole name stays accessible
+            assert name["factH"] < 32 and not name["overflow"], name  # one capsule line, nothing wider than the screen
+            # The same card, the same stand and the same cached catalog hold a short remote model beside a server
+            # engine whose saved name is long: the device text is pressed into its own ellipsis while the short
+            # model itself stays whole with the mark, the tier pill and the caret inside — the earlier proportional
+            # flex between the name and the device clipped this short model instead, which these assertions catch.
+            stand.leads["t-own"] = _lead(REMOTE_BOX, "owner")
+            page.evaluate("() => window.dispatchEvent(new Event('focus'))")  # the next poll repaints the fact at once
+            page.wait_for_function(
+                f"""(model) => document.querySelector('{_fact("t-own")} .card-model-id')?.textContent.trim() === model""",
+                arg="gpt-6-astra", timeout=15_000)
+            _show(page, "t-own")
+            device_name = REMOTE_BOX.split("@", 1)[1].split("::", 1)[0]
+            remote = page.evaluate("""() => {
+                const fact = document.querySelector('.chat-live-card[data-task-id="t-own"] .card-model-fact');
+                const id = fact.querySelector('.card-model-id');
+                const pill = fact.querySelector('.card-model-pill-tier');
+                const computer = fact.querySelector('.card-model-computer');
+                const device = computer?.querySelector('.computer-mark-name');
+                const caret = fact.querySelector('.card-model-caret');
+                const mark = fact.querySelector('.card-model-mark');
+                const box = fact.getBoundingClientRect();
+                const inside = (node) => {
+                    const r = node?.getBoundingClientRect();
+                    return Boolean(r && r.width > 0 && r.left >= box.left - 0.5 && r.right <= box.right + 0.5);
+                };
+                const clipped = (node) => node && node.scrollWidth > node.clientWidth + 1;
+                return {
+                    model: (id.textContent || '').trim(),
+                    idStyle: [getComputedStyle(id).whiteSpace, getComputedStyle(id).textOverflow],
+                    modelFits: id.scrollWidth <= id.clientWidth + 1, modelInside: inside(id),
+                    computerShown: !computer.hidden && inside(computer.querySelector('.computer-mark svg')),
+                    deviceText: (device?.textContent || '').trim(),
+                    deviceYields: Boolean(device) && (clipped(device) || clipped(computer)),
+                    markInside: inside(mark), caretInside: inside(caret), pillInside: inside(pill),
+                    factH: Math.round(box.height * 10) / 10,
+                    overflow: document.documentElement.scrollWidth > window.innerWidth,
+                };
+            }""")
+            assert remote["model"] == "gpt-6-astra" and remote["idStyle"] == ["nowrap", "ellipsis"], remote
+            assert remote["modelFits"] and remote["modelInside"], remote  # the short model stays whole on the device's card
+            assert remote["computerShown"] and remote["deviceText"] == device_name, remote  # the device's said whole
+            assert remote["deviceYields"], remote  # the long device text gives way, into its own ellipsis
+            assert remote["markInside"] and remote["caretInside"] and remote["pillInside"], remote
+            assert remote["factH"] < 32 and not remote["overflow"], remote  # one capsule line, nothing wider than the screen
         finally:
             browser.close()

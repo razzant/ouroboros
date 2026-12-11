@@ -366,6 +366,9 @@ def test_the_contract_is_served_derived_and_self_consistent(tmp_path):
     assert "served_ui" in document["schemas"]["StateResponse"]["properties"]
     history = document["schemas"]["ChatHistoryResponse"]["properties"]["messages"]["items"]
     assert {"text", "role", "ts", "is_progress", "system_type", "task_id"} <= set(history["required"])
+    reply = history["properties"]["reply_to"]
+    assert reply["properties"]["project_notice"] == {"enum": [True]}
+    assert "project_notice" not in reply.get("required", ())
 
 
 def test_published_update_status_letter_matches_the_real_projection(tmp_path):

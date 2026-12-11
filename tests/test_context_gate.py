@@ -173,3 +173,37 @@ def test_cli_acquires_preimport_owner_before_running_gate(tmp_path, monkeypatch)
     bootstrap = command[command.index("-c") + 1]
     assert "run_path" in bootstrap and "['main']" in bootstrap
     assert command[-2:] == args[-2:]
+
+
+_CONTEXT_GATE = '''
+import importlib.util, pathlib, sys
+spec = importlib.util.spec_from_file_location("context_gate", sys.argv[1])
+gate = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(gate)
+# The gate's own evidence path selection and launch; only its test list is replaced by one write of a report.
+gate.command = lambda root, evidence, workers=0: [sys.executable, "-c",
+    "import pathlib, sys; pathlib.Path(sys.argv[1], 'report.txt').write_text('context gate report')", str(evidence)]
+raise SystemExit(gate.main([]))
+'''
+
+
+def test_an_unselected_context_gate_report_is_readable_at_its_printed_path_after_its_owner(tmp_path):
+    """#5072: under safe_test the report goes beside the owner's evidence, outside the scratch it releases."""
+    import os
+    import subprocess
+    import sys
+
+    parent, evidence = tmp_path / "parent", tmp_path / "evidence"
+    for path in (parent, evidence):
+        path.mkdir()
+    env = {key: value for key, value in os.environ.items()
+           if key not in {"OUROBOROS_TEST_TEMP_ROOT", "OUROBOROS_TEST_EVIDENCE_ROOT", "PYTEST_XDIST_WORKER"}}
+    result = subprocess.run([sys.executable, "-I", "-S", str(ROOT / "scripts" / "safe_test.py"), "--temp-parent",
+                             str(parent), "--evidence-dir", str(evidence), "--", sys.executable, "-c", _CONTEXT_GATE,
+                             str(ROOT / "scripts" / "context_gate.py")],
+                            cwd=ROOT, text=True, capture_output=True, timeout=300, env=env)
+    assert result.returncode == 0, result.stdout + result.stderr
+    (printed,) = [line.split(": ", 1)[1] for line in result.stdout.splitlines() if line.startswith("Context gate evidence: ")]
+    assert any(line.startswith("SAFE_TEST_RELEASED ") for line in result.stderr.splitlines()), result.stderr
+    assert (Path(printed) / "report.txt").read_text() == "context gate report"
+    assert Path(printed).parent.parent == evidence.resolve() and Path(printed).name.startswith("context-gate-")

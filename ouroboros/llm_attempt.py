@@ -677,6 +677,8 @@ def _attempt_request(
     from ouroboros.context_fit import bounded_prompt_tokens_for_payload
     from ouroboros.context_window import signed_first_contact
     from ouroboros.physical_attempt_context import with_dispatch_account, with_sent_start
+    from ouroboros.tools.vision_media import DEPARTED_TARGET_KEY
+    from ouroboros.transcript_prefix import with_media_departure
 
     bounded_tokens = bounded_prompt_tokens_for_payload(image_context or prompt_payload, prompt_chars)
     request_source = source
@@ -745,11 +747,11 @@ def _attempt_request(
         candidate_context_sha256=hashlib.sha256(context).hexdigest(),
         candidate_context_size_bytes=len(context),
         candidate_measurement_kind="canonical_json_v1",
-        physical_context=with_sent_start(with_dispatch_account(  # the account it names and the binding of the target it resolved
+        physical_context=with_media_departure(with_sent_start(with_dispatch_account(  # the account it names and the binding of the target it resolved
             signed_first_contact(current_physical_attempt_context(), target, payload, reply_cap)
             or helper_context_for(target, image_context or payload), str(target.get("dispatch_account") or ""),
             recipient_scope(target)),
-            _sent_start(payload, layout.get("system_parts"))),
+            _sent_start(payload, layout.get("system_parts"))), target.get(DEPARTED_TARGET_KEY)),  # noted at dispatch
         route_is_loopback=is_loopback_base_url(target.get("base_url")),
         prompt_tokens_bounded_estimate=bounded_tokens,
         prompt_tokens_exact=measured.get("input_tokens"),

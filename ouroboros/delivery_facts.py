@@ -129,11 +129,103 @@ def select_answer(tools: Any, ctx: Any, trace: dict, text: str, request: dict, e
     else:  # full bytes, or a repeated selection after the changed evidence was shown
         candidate = _loop()._replace_delivery_candidate(tools, ctx, trace, text, control="selected")
     candidate.quiet = bool(request.get("wake_silent"))
+    if draft or not by_hash:  # a draft is its offer's words, also with the kept answer's bytes; a literal its staging
+        from ouroboros.loop_completion_schema import written_by  # attempt's (none if bound); a held response, none
+
+        offered = getattr(tools._ctx, "_completion_offered", None) or {}
+        note_author(tools._ctx, candidate.content_sha256, offered.get("attempt") if draft
+                    else written_by(tools._ctx, request, "answer") if "answer" in request else None)
     note_checked(tools._ctx, text, checked=again, kept=True)
     _loop()._publish_delivery_candidate(tools, candidate, trace)
     if emit_progress is not None:
         show_replaced_answer(prior, was_noted, candidate, emit_progress, trace)
     return candidate
+
+
+def note_author(tool_ctx: Any, answer_sha256: str, attempt: Any) -> None:
+    """Record the attempt that wrote the answer whose bytes are ``answer_sha256``, or that none is known. The record
+    names its bytes and rides the continuation (``owner_wait.continuation_state``): a later attempt that publishes
+    them unchanged names their writer (``author_of``), never itself."""
+    tool_ctx._delivery_author = ({"answer_sha256": answer_sha256, "attempt": attempt}
+                                 if type(attempt) is int and attempt >= 0 else None)
+
+
+def forced_selection(tool_ctx: Any, request: dict | None, candidate: Any, *, retained: bool = False) -> None:
+    """A forced request that selected ``candidate``'s bytes: its silence travels with them, as
+    ``consume_completion_request``'s does, and its writers are named as ``select_answer`` and ``accepted_completion``
+    name a staged one's. The forced call is this attempt's own act (``_staged_by``, though nothing was staged), so a
+    literal and a summary it carries are its words unless the ceiling fixed them (``written_by``), even when the
+    kept answer has the same bytes; an offered draft it chose names its offer's writer. Only the kept answer the host
+    returned (``retained``: chosen by its digest, or kept where no request selected) keeps the record its candidate
+    left (``loop_delivery._replace_delivery_candidate``). The latest whole held response chosen by its digest names
+    no writer, as in ``select_answer``, and neither does fresh forced prose without a request, even with the bytes an
+    earlier attempt wrote: equal bytes do not record which send wrote them."""
+    from ouroboros.loop_completion_schema import written_by
+
+    if not isinstance(request, dict):
+        if tool_ctx is not None and not retained:
+            note_author(tool_ctx, candidate.content_sha256, None)
+        return
+    candidate.quiet = bool(request.get("wake_silent"))
+    if tool_ctx is None:
+        return
+    if type(attempt := getattr(tool_ctx, "authoring_attempt", None)) is int:
+        request["_staged_by"] = attempt
+    offered = getattr(tool_ctx, "_completion_offered", None) or {}
+    if request.get("_requires_offered_source") and offered.get("answer") == candidate.full_text:
+        note_author(tool_ctx, candidate.content_sha256, offered.get("attempt"))
+    elif "answer" in request:
+        note_author(tool_ctx, candidate.content_sha256, written_by(tool_ctx, request, "answer"))
+    elif not retained:  # the latest whole held response, chosen by its digest: nothing recorded which send wrote it
+        note_author(tool_ctx, candidate.content_sha256, None)
+
+
+def retained_author(tool_ctx: Any, answer_sha256: str, *, fresh: bool) -> None:
+    """A new candidate's writer: prose this attempt wrote now (``fresh``) is its own; other bytes keep a record that
+    already names exactly them (a forced or stale preserve of the same answer), else none."""
+    if fresh:
+        note_author(tool_ctx, answer_sha256, getattr(tool_ctx, "authoring_attempt", None))
+    elif author_of(tool_ctx, None, answer_sha256=answer_sha256) is None:
+        tool_ctx._delivery_author = None
+
+
+def author_of(tool_ctx: Any, text: Any, *, answer_sha256: str = "") -> int | None:
+    """The attempt recorded as the writer of exactly ``text`` (or of the bytes ``answer_sha256`` names): other bytes
+    (a host suffix, a repair) have none."""
+    record = getattr(tool_ctx, "_delivery_author", None)
+    if not isinstance(record, dict) or record.get("answer_sha256") != (answer_sha256 or _digest(str(text))):
+        return None
+    return record["attempt"] if type(record.get("attempt")) is int and record["attempt"] >= 0 else None
+
+
+def accepted_completion(tool_ctx: Any, usage: Dict[str, Any]) -> None:
+    """What an accepted selection, ordinary or forced, leaves on the run's usage: its gist, with the attempt that
+    staged or forced that sentence (``wake_summary_own``, proven own only beside the terminal's owner:
+    ``task_finalization``; none for a bound one), the work it answers, its fold and the sends that already spoke."""
+    from ouroboros.loop_completion_schema import written_by
+
+    selected = getattr(tool_ctx, "_completion_selected", None) or {}
+    for key, value in selected.items():
+        if (key in {"wake_summary", "about_work_task_id"} and value) or (key == "fold_read" and value is True):
+            usage[key] = value
+    if selected.get("wake_summary"):
+        usage.pop("wake_summary_own", None)
+        if (by := written_by(tool_ctx, selected, "summary")) is not None:
+            usage["wake_summary_own"] = by
+    for flag in ("owner_message_sent", "main_message_sent", "main_message_sent_latest"):
+        if getattr(tool_ctx, f"_{flag}", False):
+            usage[flag] = True
+
+
+def own_summary(staged_by: Any, prior: Dict[str, Any]) -> Dict[str, Any]:
+    """A terminal's proof that its accepted gist's sentence was staged by the attempt it ends: ``True`` beside the
+    run's own host-stamped owner (``prior``, its RUNNING row). A sentence carried from another attempt, or one
+    whose stager is unknown, proves nothing (never ``False``) and clears an earlier finish's proof."""
+    from ouroboros.terminal_time import execution_owner_attempt
+
+    if type(staged_by) is int and staged_by == execution_owner_attempt(prior.get("task_id"), prior.get("execution_owner")):
+        return {"wake_summary_own": True}
+    return {"wake_summary_own": None} if prior.get("wake_summary_own") else {}
 
 
 def _digest(text: str) -> str:

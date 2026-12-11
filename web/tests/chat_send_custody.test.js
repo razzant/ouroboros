@@ -421,6 +421,56 @@ for (const [kind, facts] of [['dispatched', {}], ['ended-host', { ingress_dispat
     });
 }
 
+// A live routing receipt retires `Sending…` only for OUR send: the same client id, in this room, naming our saved row's
+// address or none at all (an older frame). A host that states no row (`source_row_address: ""`), another room, another
+// row and another client id leave the wait in place. (chat.js onWs('message_annotation'): isRoutingAck + routingSend.)
+// The room is Main: it mirrors unknown positive chats, so there only routingSend compares a receipt's room with ours.
+{
+    const ownAddress = 'row:1@2026-11-26T10:00:01Z#aaaaaaaaaaaa';
+    const liveRoom = async (t) => {
+        const r = makeRoom(t, { chatId: 1, asPanel: false });
+        await until(() => r.reads.length === 1);
+        await quiet();
+        const cmid = r.send('Route me');
+        r.rawWs.emit('chat', {
+            role: 'user', chat_id: 1, source: 'web', content: 'Route me', text: 'Route me',
+            client_message_id: cmid, sender_session_id: r.sessionIdOf(cmid), row_address: ownAddress,
+            ingress_accepted: true, ingress_pending: true, ts: isoAt(1),
+        });
+        await quiet();
+        assert.equal(r.status(), 'Sending', 'the saved row alone does not retire Sending');
+        const ack = (cmid, extra = {}) => r.rawWs.emit('message_annotation', {
+            annotation_type: 'routing_ack', chat_id: 1, client_message_id: cmid, status: 'routed', action: 'new_task',
+            source_row_address: ownAddress, ...extra });
+        return { r, cmid, ack };
+    };
+
+    test('a live routing receipt that is not ours, or that states no row, keeps Sending', async (t) => {
+        const { r, cmid, ack } = await liveRoom(t);
+        const kept = [
+            ['an empty address is the host\'s "no row wears this"', { source_row_address: '' }],
+            ['another physical row', { source_row_address: 'row:1@2026-11-26T10:00:02Z#bbbbbbbbbbbb' }],
+            ['another client id', { client_message_id: 'cm-other' }],
+            ['another room, with no address to tell it apart', { chat_id: 99, source_row_address: undefined }],
+        ];
+        for (const [why, extra] of kept) {
+            ack(cmid, extra);
+            await quiet();
+            assert.equal(r.status(), 'Sending', why);
+        }
+    });
+
+    for (const [name, extra] of [['names our saved row', {}], ['names no address (an older frame)', { source_row_address: undefined }]]) {
+        test(`a live routing receipt that ${name} retires Sending`, async (t) => {
+            const { r, cmid, ack } = await liveRoom(t);
+            ack(cmid, extra);
+            await quiet();
+            // Only a panel seeds host readiness at mount; this Main was told none, so a retired wait reads Starting….
+            assert.equal(r.status(), 'Starting…');
+        });
+    }
+}
+
 test('failed, cut, and source_unavailable reads never settle; unrelated receipt Retry settles on clean newest', async (t) => {
     const r = makeRoom(t);
     await until(() => r.reads.length === 1);

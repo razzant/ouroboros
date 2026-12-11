@@ -286,8 +286,13 @@ def route_work_reply(ctx, reply, source_ref, accepted):
     args = dict(note="", quotes=[quote], chat_id=int(source_ref["chat_id"]), teller_task_id="",
                 canonical_root=ctx.DRIVE_ROOT, client_surface=accepted.get("client_surface") if accepted else None)
     relay_id = f"work-reply:{source_ref['row_sha256']}"
+    from ouroboros.tools.vision_media import addressed_media_route
+
+    # The proven addressed work's route receives a fresh original; the context copy below carries none.
+    pin = addressed_media_route(task, tid, (quote.get("owner_row") or {}).get("attachments"))
     try:
-        entry, fresh = write_relay(drive, tid, relay_id=relay_id, work_reply=True, admit=still_reading, **args)
+        entry, fresh = write_relay(drive, tid, relay_id=relay_id, work_reply=True, admit=still_reading,
+                                   attachment_route=pin, **args)
     except RelayWriteUnconfirmed:
         log.warning("Addressed Reply mailbox outcome unconfirmed for %s", tid, exc_info=True)
         result.outcome, result.room = "unconfirmed", room

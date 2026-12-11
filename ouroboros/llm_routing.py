@@ -405,11 +405,17 @@ def _reply_dict(response: Any, target: Dict[str, Any]) -> Dict[str, Any]:
     return body
 
 
+class OriginalNotHeld(ProviderNotDispatched):
+    """No client that refuses redirects could be built for a send carrying an attached original; nothing was sent
+    (``LLMClient._client_holding_originals``)."""
+
+
 def _remote_http_client(target: Dict[str, Any], *, async_client: bool = False) -> Tuple[Any, Dict[str, str]]:
     """The keepalive client and default headers for ``target``'s SDK client.
 
     Dedicated OpenRouter binds credentials and identity to its endpoint; OpenCode Go
-    cannot omit its conversation header. Only other routes keep the old unlabelled
+    cannot omit its conversation header; a send carrying an attached original goes to the
+    resolved address or nowhere. Only other routes keep the old unlabelled
     SDK fallback if a redirect-free transport cannot be built. A route to the person's own model takes a client whose
     sends can be cut (``net_transport.sdk_http_client``)."""
     from ouroboros.net_transport import sdk_http_client
@@ -421,6 +427,11 @@ def _remote_http_client(target: Dict[str, Any], *, async_client: bool = False) -
     if http_client is None and refuses:
         if single_send:
             raise ProviderNotDispatched("the OpenAI SDK cannot build a redirect-free client for this single send")
+        from ouroboros.tools.vision_media import INLINE_ORIGINAL_TARGET_KEY
+
+        if target.get(INLINE_ORIGINAL_TARGET_KEY):  # an original reaches the resolved address or none
+            raise OriginalNotHeld("the OpenAI SDK cannot build a redirect-free client for a send that carries "
+                                  "an attached original; nothing was sent")
         if target.get("provider") == "openrouter":
             raise RuntimeError("the OpenAI SDK cannot build a redirect-free client for OpenRouter")
         if opencode_go.is_go_chat_route(target.get("provider"), target.get("base_url")):
@@ -431,6 +442,17 @@ def _remote_http_client(target: Dict[str, Any], *, async_client: bool = False) -
             "openai SDK cannot build a client that refuses redirects; OpenRouter app attribution omitted")
         headers = {key: value for key, value in headers.items() if key not in OPENROUTER_APP_HEADERS}
     return http_client, headers
+
+
+def _sdk_client(target: Dict[str, Any], *, async_client: bool = False) -> Any:
+    """``target``'s SDK client, sync or async (``LLMClient`` caches each), on the keepalive transport, which keeps the
+    SDK's pool limits and a proxy-routed install's mounts (``net_transport.keepalive_http_client``)."""
+    from ouroboros.net_transport import new_openai_client
+
+    http_client, headers = _remote_http_client(target, async_client=async_client)
+    given = {"http_client": http_client, "base_url": target.get("base_url") or None, "default_headers": headers or None}
+    return new_openai_client(target, async_client=async_client, api_key=str(target.get("api_key") or ""), max_retries=0,
+                             **{key: value for key, value in given.items() if value is not None})
 
 
 def _kind_target(provider: str, get: Any, connection: str, configured: Any) -> Dict[str, Any]:
@@ -662,13 +684,15 @@ class _ProviderRoutingMixin:
 
         from ouroboros.llm_ollama import OllamaProgramChanged, chat_ollama, is_ollama, route_notices
         if is_ollama(target, no_proxy=no_proxy, before_send=True):
-            try:
-                return chat_ollama(target, messages, tools, reasoning_effort, max_tokens, tool_choice, temperature,
+            from ouroboros.tools.vision_media import omit_unmapped_originals, restore_unsent_notes
+
+            try:  # an original this send's own read found no native form for stays a note, text and images intact
+                return chat_ollama(target, omit_unmapped_originals(messages, "native Ollama chat", target), tools, reasoning_effort, max_tokens, tool_choice, temperature,
                                    no_proxy=no_proxy, timeout=timeout, stream=stream, response_format=response_format,
                                    model_role=model_role, window=configured_window(target),
                                    **({"tools_optional": tools_optional} if tools_optional else {}))
-            except OllamaProgramChanged:
-                pass  # the confirmed replacement serves this request on /v1 below
+            except OllamaProgramChanged:  # the confirmed replacement serves this request on /v1 below, originals and all
+                restore_unsent_notes(target)
 
         if no_proxy:
             _oa_client, _http_client = self._make_no_proxy_client(target, timeout=timeout)
@@ -707,7 +731,7 @@ class _ProviderRoutingMixin:
                 except Exception:
                     pass
 
-        client = self._get_remote_client(target)
+        client, messages, target = self._client_holding_originals(self._get_remote_client, target, messages)
         kwargs = self._build_remote_kwargs(
             target, messages, reasoning_effort, max_tokens, tool_choice, temperature, tools,
             allow_server_web_search=allow_server_web_search,
@@ -870,35 +894,36 @@ class _ProviderRoutingMixin:
 
     @staticmethod
     def _new_remote_client(target: Dict[str, Any]):
-        # The keepalive transport carries SDK-equivalent pool limits (an
-        # explicit transport ignores the Client-level limits); proxy-routed
-        # installs keep their proxy mounts (see keepalive_http_client).
-        from ouroboros.net_transport import new_openai_client
-
-        kwargs: Dict[str, Any] = {
-            "api_key": str(target.get("api_key") or ""),
-            "max_retries": 0,
-        }
-        http_client, headers = _remote_http_client(target)
-        if http_client is not None:
-            kwargs["http_client"] = http_client
-        base_url = str(target.get("base_url") or "")
-        if base_url:
-            kwargs["base_url"] = base_url
-        if headers:
-            kwargs["default_headers"] = headers
-        return new_openai_client(target, **kwargs)
+        return _sdk_client(target)
 
     @staticmethod
     def _remote_client_key(target: Dict[str, Any]) -> tuple:
         """What one cached SDK client (sync or async) is built from: a QwenCloud profile row's client (its own class
-        and redirect policy, ``qwencloud``) is never another row's at the same address and key, nor theirs its."""
+        and redirect policy, ``qwencloud``) is never another row's at the same address and key, nor theirs its; nor
+        is a client that refuses redirects (``follow_redirects`` False, as for an inline original) one that follows, nor
+        one a send without an original built under the SDK's fallback one that carries an original."""
         from ouroboros.net_transport import extra_ca_bundle
+        from ouroboros.tools.vision_media import INLINE_ORIGINAL_TARGET_KEY
 
         headers = tuple(sorted((str(k), str(v)) for k, v in dict(target.get("default_headers") or {}).items()))
         return (str(target.get("provider") or ""), str(target.get("base_url") or ""), str(target.get("api_key") or ""),
                 headers, extra_ca_bundle(), bool(target.get("keyless")), single_physical_send_active(),
-                tuple(sorted((target.get("sdk_account") or {}).items())), qwencloud.is_qwencloud_target(target))
+                tuple(sorted((target.get("sdk_account") or {}).items())), qwencloud.is_qwencloud_target(target),
+                target.get("follow_redirects") is False, bool(target.get(INLINE_ORIGINAL_TARGET_KEY)))
+
+    @staticmethod
+    def _client_holding_originals(get: Any, target: Dict[str, Any], messages: List[Dict[str, Any]]):
+        """``(get(target), messages, target)``: the SDK client a send takes and what it sends. Where that client is
+        built, before anything is sent, a send whose original no redirect-free client can hold (``OriginalNotHeld``)
+        goes on once as text on the route's ordinary client, each original a note naming why; a ``vlm_query`` original
+        refuses instead (``vision_media.release_unheld_originals``)."""
+        try:
+            return get(target), messages, target
+        except OriginalNotHeld:
+            from ouroboros.tools.vision_media import release_unheld_originals
+
+            messages, target = release_unheld_originals(messages, target)
+            return get(target), messages, target
 
     def _get_remote_client(self, target: Dict[str, Any]):
         cache_key = self._remote_client_key(target)
@@ -944,26 +969,10 @@ class _ProviderRoutingMixin:
         return client
 
     def _get_async_remote_client(self, target: Dict[str, Any]):
-        base_url, api_key = str(target.get("base_url") or ""), str(target.get("api_key") or "")
         cache_key = self._remote_client_key(target)
-        client = self._async_remote_clients.get(cache_key)
-        if client is None:
-            from ouroboros.net_transport import new_openai_client
-
-            kwargs: Dict[str, Any] = {
-                "api_key": api_key,
-                "max_retries": 0,
-            }
-            http_client, sent_headers = _remote_http_client(target, async_client=True)
-            if http_client is not None:
-                kwargs["http_client"] = http_client
-            if base_url:
-                kwargs["base_url"] = base_url
-            if sent_headers:
-                kwargs["default_headers"] = sent_headers
-            client = new_openai_client(target, async_client=True, **kwargs)
-            self._async_remote_clients[cache_key] = client
-        return client
+        if cache_key not in self._async_remote_clients:
+            self._async_remote_clients[cache_key] = _sdk_client(target, async_client=True)
+        return self._async_remote_clients[cache_key]
 
     @staticmethod
     def _no_proxy_timeout(read_timeout: Optional[float] = None):

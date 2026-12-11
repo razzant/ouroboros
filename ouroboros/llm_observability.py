@@ -435,12 +435,15 @@ def record_main_request(
     call_ids: Dict[str, Any], context_fit_event_fields: Dict[str, Any],
     persist: Any = persist_observed_call, writer: Any = persist_call, now: Any = utc_now_iso,
 ) -> Dict[str, Any]:
-    """Persist the Main call's request projection and return its manifest reference."""
+    """Persist the Main call's request projection and return its manifest reference. An attached original's bytes
+    stay out of it: its reference text names the file and digest (``tools/vision_media.media_record_view``)."""
+    from ouroboros.tools.vision_media import media_record_view
+
     return persist(
         drive_root, task_id=task_id, call_id=f"{llm_call_id}_request", call_type="llm_request",
         payload={
             "messages": _without_working_fold_holds(messages),
-            "send_messages": _without_working_fold_holds(send_messages),  # equal elements are stored once
+            "send_messages": _without_working_fold_holds(media_record_view(send_messages)),  # equal elements are stored once
             "tools": tools or [],
             "model": model,
             "reasoning_effort": effort,

@@ -608,6 +608,14 @@ def env_proxies_configured() -> bool:
     return any(scheme in ("http", "https", "all") for scheme in proxies)
 
 
+def redirect_free_sdk_client() -> bool:
+    """Whether this openai SDK has the Default client classes, sync and async, that ``keepalive_http_client`` and
+    ``local_http_client`` build to refuse redirects; without them the SDK's own client serves, which follows one."""
+    import openai
+
+    return all(getattr(openai, name, None) is not None for name in ("DefaultHttpxClient", "DefaultAsyncHttpxClient"))
+
+
 def keepalive_http_client(async_client: bool = False, *, follow_redirects: bool = True):
     """openai Default(Async)HttpxClient on the keepalive transport, or None.
 
@@ -735,6 +743,15 @@ _SDK_ACCOUNT_ENV = {"organization": "OPENAI_ORG_ID", "project": "OPENAI_PROJECT_
 _SDK_ACCOUNT_HEADERS = {"openai-organization": "organization", "openai-project": "project"}
 
 
+def _sdk_header_lines():
+    """``OPENAI_CUSTOM_HEADERS`` as the SDK itself parses it while building a client: each line with a colon is a
+    header, name and value stripped (a later line of the same name replaces an earlier one)."""
+    for line in os.environ.get("OPENAI_CUSTOM_HEADERS", "").split("\n"):
+        colon = line.find(":")
+        if colon >= 0:
+            yield line[:colon].strip(), line[colon + 1:].strip()
+
+
 def openai_sdk_account() -> Dict[str, str]:
     """The organization and project the openai SDK itself would send, only where set (blank is sent as blank).
 
@@ -742,15 +759,34 @@ def openai_sdk_account() -> Dict[str, str]:
     ``OPENAI_CUSTOM_HEADERS`` over them; a line naming either header, in any case, decides it (the last such line).
     The direct OpenAI target carries the result (``sdk_account``), so its client, the client cache and the digested
     recipient (``context_window.bound_target_scope``) share one read. Values stay in the target, as its key does."""
-    import os
-
     account = {field: os.environ[name] for field, name in _SDK_ACCOUNT_ENV.items() if name in os.environ}
-    for line in os.environ.get("OPENAI_CUSTOM_HEADERS", "").split("\n"):  # the SDK's own parse of the variable
-        colon = line.find(":")
-        field = _SDK_ACCOUNT_HEADERS.get(line[:colon].strip().lower()) if colon >= 0 else None
-        if field:
-            account[field] = line[colon + 1:].strip()
+    for name, value in _sdk_header_lines():
+        if field := _SDK_ACCOUNT_HEADERS.get(name.lower()):
+            account[field] = value
     return account
+
+
+def sdk_environment_identity(target: Dict[str, Any]) -> list:
+    """What the openai SDK would add to ``target``'s requests from this process's environment beyond the account the
+    target resolved, by name only (values are never read out): each ``OPENAI_CUSTOM_HEADERS`` line, and
+    ``OPENAI_ORG_ID``/``OPENAI_PROJECT_ID`` where the target resolved no ``sdk_account``. A gateway may read any of
+    them as another account or tenant, so a send carrying an attached original goes only when none is listed
+    (``vision_media._unbound_transport``); nothing is stripped. Not listed: the direct OpenAI target's own
+    organization and project (``openai_sdk_account``), a header the route passes itself (it wins), the
+    ``Authorization`` a keyless endpoint omits from every request, and anything on QwenCloud."""
+    from ouroboros.qwencloud import is_qwencloud_target
+
+    if is_qwencloud_target(target):
+        return []  # its client drops the SDK's environment (``qwencloud.qwencloud_client_class``)
+    direct, routed = target.get("sdk_account") is not None, target.get("default_headers") or {}
+    keyless = bool(target.get("keyless")) and not str(target.get("api_key") or "").strip()
+    added = [] if direct else [name for name in _SDK_ACCOUNT_ENV.values() if name in os.environ]
+    for name, _value in _sdk_header_lines():
+        lower = name.lower()
+        if name and name not in routed and not (direct and lower in _SDK_ACCOUNT_HEADERS) and not (
+                keyless and lower == "authorization"):
+            added.append("OPENAI_CUSTOM_HEADERS")
+    return list(dict.fromkeys(added))
 
 
 def new_openai_client(target: Dict[str, Any], *, async_client: bool = False, **kwargs: Any):

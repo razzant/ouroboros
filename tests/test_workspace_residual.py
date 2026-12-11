@@ -149,7 +149,7 @@ def test_locked_worktree_removal_and_real_gate_root_preflight_sweep(tmp_path, mo
     # Exact lock reason check: "initializing manually" is NOT treated as initializing.
     manual_wt = tmp_path / "manual_locked_wt"
     _git(repo, "worktree", "add", "--lock", "--reason", "initializing manually", "-B", "b-manual", str(manual_wt))
-    assert not worktree_removal.is_initializing_worktree_lock(manual_wt, "fatal: ... lock reason: initializing manually")
+    assert worktree_removal.listed_worktree(repo, manual_wt)[2] == "initializing manually"
 
     checkout_entry = tmp_path / "checkouts" / "seat-1"
     checkout_wt = checkout_entry / "repo.noindex"
@@ -168,9 +168,17 @@ def test_locked_worktree_removal_and_real_gate_root_preflight_sweep(tmp_path, mo
     dead_w = test_environment.gate_root()
     dead_container = dead_w.parent
     _git(repo, "worktree", "add", "--lock", "--reason", "initializing", "-B", "b-dead", str(dead_w / "repo"))
-    (dead_container / test_environment.PREFLIGHT_OWNER_MARKER).write_text(
-        json.dumps({"pid": 99999999, "birth": "dead"}), encoding="utf-8",
-    )
+    (dead_container / test_environment.PREFLIGHT_OWNER_MARKER).write_text(json.dumps(
+        {"pid": 99999999, "birth": "dead", "materializing": False}), encoding="utf-8")
+
+    # The owner is dead, but its add runs in its own session: unmeasured (legacy, or still materializing), it is kept.
+    held_adds = []
+    for name, phase in (("legacy", {}), ("materializing", {"materializing": True})):
+        w = test_environment.gate_root()
+        _git(repo, "worktree", "add", "--lock", "--reason", "initializing", "-B", f"b-{name}-add", str(w / "repo"))
+        (w.parent / test_environment.PREFLIGHT_OWNER_MARKER).write_text(json.dumps(
+            {"pid": 99999999, "birth": "dead", **phase}), encoding="utf-8")
+        held_adds.append(w.parent)
 
     live_w = test_environment.gate_root()
     live_container = live_w.parent
@@ -193,7 +201,7 @@ def test_locked_worktree_removal_and_real_gate_root_preflight_sweep(tmp_path, mo
     )
 
     old = time.time() - 7200.0
-    for c in (dead_container, live_container, retained_container, manual_container):
+    for c in (dead_container, live_container, retained_container, manual_container, *held_adds):
         os.utime(c, (old, old))
 
     walked, walk = [], test_environment.retention_markers
@@ -204,8 +212,47 @@ def test_locked_worktree_removal_and_real_gate_root_preflight_sweep(tmp_path, mo
     assert live_container.is_dir()
     assert retained_container.is_dir()
     assert manual_container.is_dir()
+    for held in held_adds:
+        assert held.is_dir() and worktree_removal.listed_worktree(repo, held / test_environment.SCRATCH_WORKSPACE / "repo")[2] == "initializing"
     from tests._shared import retire_synthetic_retention
     assert retire_synthetic_retention(retained_w, "keep w marker")
+
+
+def test_an_add_its_dead_owner_never_measured_gone_holds_its_container_in_every_phase(tmp_path, monkeypatch):
+    """``materializing`` holds from before Git starts: no registration yet, its ``initializing`` lock, or a finished
+    registration while the add's tree may still run. The owner's death proves nothing of Git's; a gitless control
+    where no add began, or one measured gone, goes by ownership as before."""
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    temp_parent = tmp_path / "tmp_parent"
+    temp_parent.mkdir()
+    monkeypatch.setattr(test_environment, "default_temp_parent", lambda: temp_parent)
+    monkeypatch.setattr(test_environment, "session_scratch_parent", lambda: temp_parent)
+    monkeypatch.delenv("OUROBOROS_TEST_TEMP_ROOT", raising=False)
+
+    def container(phase, lock=None):
+        w = test_environment.gate_root()
+        (w.parent / test_environment.PREFLIGHT_OWNER_MARKER).write_text(json.dumps(
+            {"pid": 99999999, "birth": "dead", "repo": str(repo), **phase}), encoding="utf-8")
+        if lock is not None:
+            _git(repo, "worktree", "add", "-q", "--detach", *(("--lock", "--reason", lock) if lock else ()),
+                 str(w / "repo"))
+        return w.parent
+
+    unregistered = container({"materializing": True})  # spawned, no registration yet: the list does not name it
+    locked = container({"materializing": True}, "initializing")
+    unlocked = container({"materializing": True}, "")  # Git dropped its lock; the add's tree may still write
+    not_begun, measured = container({}), container({"materializing": False})
+    old = time.time() - 7200.0
+    for c in (unregistered, locked, unlocked, not_begun, measured):
+        os.utime(c, (old, old))
+    assert test_evidence.sweep_abandoned_preflight_trees(repo, min_age_sec=3600.0) == 2
+    assert unregistered.is_dir() and locked.is_dir() and unlocked.is_dir()
+    assert not not_begun.exists() and not measured.exists()
+    work = test_environment.SCRATCH_WORKSPACE
+    assert worktree_removal.listed_worktree(repo, locked / work / "repo")[2] == "initializing" and (unlocked / work / "repo" / ".git").is_file()
+    from ouroboros.worktree_removal import listed_worktree
+    assert listed_worktree(repo, unlocked / work / "repo")[0] == "registered"
 
 
 def _ignored_copy(data: Path, repo: Path, wtroot: Path, task_id: str) -> tuple:
@@ -732,16 +779,21 @@ def test_sweep_refuses_foreign_locked_worktree_captures_detached_merge_bundle_an
     (foreign_c / SCRATCH_CONTAINER_MARKER).write_text("x", encoding="utf-8")
     (foreign_c / PREFLIGHT_OWNER_MARKER).write_text(json.dumps({"pid": 99999996, "birth": "dead"}), encoding="utf-8")
     _git(repo_a, "worktree", "add", "--lock", "--reason", "operator_hold", "-B", "hold-a", str(foreign_c / SCRATCH_WORKSPACE / "repo"))
-    gitless_c = temp_parent / "obs-preflight-gitless"
-    (gitless_c / SCRATCH_WORKSPACE / "repo").mkdir(parents=True)
-    (gitless_c / SCRATCH_CONTAINER_MARKER).write_text("x", encoding="utf-8")
-    (gitless_c / PREFLIGHT_OWNER_MARKER).write_text(json.dumps({"pid": 99999995, "birth": "dead"}), encoding="utf-8")
+    gitless = {}
+    for name, recorded in (("gitless", {"repo": str(repo_b)}), ("gitless-a", {"repo": str(repo_a)}), ("legacy", {})):
+        gitless[name] = c = temp_parent / f"obs-preflight-{name}"
+        (c / SCRATCH_WORKSPACE / "repo").mkdir(parents=True)
+        (c / SCRATCH_CONTAINER_MARKER).write_text("x", encoding="utf-8")
+        (c / PREFLIGHT_OWNER_MARKER).write_text(json.dumps({"pid": 99999995, "birth": "dead", **recorded}),
+                                                encoding="utf-8")
     old = time.time() - 7200.0
-    for c in (foreign_c, gitless_c):
+    for c in (foreign_c, *gitless.values()):
         os.utime(c, (old, old))
     assert test_evidence.sweep_abandoned_preflight_trees(repo_b, min_age_sec=3600.0) == 1
     assert foreign_c.is_dir() and (foreign_c / SCRATCH_WORKSPACE / "repo").is_dir()
-    assert not gitless_c.exists()
+    assert not gitless["gitless"].exists()
+    # Repo B's list cannot answer for repo A's (or an unrecorded) registration under the same temp parent.
+    assert gitless["gitless-a"].is_dir() and gitless["legacy"].is_dir()
 
     # 2. Detached review seat with merge-only resolution captures verified bundle and recovers resolved file.
     data = tmp_path / "data"
@@ -1711,13 +1763,13 @@ def test_dead_owner_preflight_tree_retained_for_a_reaped_runner_failure_is_swept
             test_evidence.stamp_preflight_owner(w.parent)
         elif owner:
             (w.parent / test_environment.PREFLIGHT_OWNER_MARKER).write_text(
-                json.dumps({"pid": 99999996, "birth": "dead"}), encoding="utf-8")
+                json.dumps({"pid": 99999996, "birth": "dead", "repo": str(repo)}), encoding="utf-8")
         for reason in reasons:
             assert test_environment.retain_tree(w.parent, reason)
         return w.parent
 
     reaped = ("git worktree removal failed: fatal: cannot remove", "scratch release failed: busy")
-    swept = tree(*reaped)
+    swept = tree(reaped[1])  # a genuinely Git-less container whose filesystem release failed
     young = tree(reaped[0])
     kept = tree(reaped[0], "explicit preflight debug retention")
     diagnostic = tree("explicit diagnostic destination inside scratch: KEY")
@@ -1739,3 +1791,61 @@ def test_dead_owner_preflight_tree_retained_for_a_reaped_runner_failure_is_swept
     for container, reasons in held.items():
         assert container.is_dir(), container
         assert retire_synthetic_retention(container, *reasons)
+
+
+def test_dead_owner_preflight_sweep_keeps_registrations_without_a_gitfile(tmp_path, monkeypatch, caplog):
+    from tests._shared import retire_synthetic_retention
+
+    repo, other_repo = tmp_path / "repo", tmp_path / "other_repo"
+    _init_repo(repo)
+    _init_repo(other_repo)
+    temp_parent = tmp_path / "scratch"
+    temp_parent.mkdir()
+    monkeypatch.setattr(test_environment, "default_temp_parent", lambda: temp_parent)
+    monkeypatch.setattr(test_environment, "session_scratch_parent", lambda: temp_parent)
+    monkeypatch.delenv("OUROBOROS_TEST_TEMP_ROOT", raising=False)
+
+    def recorded_worktree(origin, lock):
+        w = test_environment.gate_root()
+        container, wt = w.parent, w / "repo"
+        (container / test_environment.PREFLIGHT_OWNER_MARKER).write_text(json.dumps({
+            "pid": 99999996, "birth": "dead", "repo": str(origin), "materializing": False}),
+            encoding="utf-8")
+        _git(origin, "worktree", "add", "-q", "--detach", "--lock", "--reason", lock, str(wt))
+        return container, wt
+
+    lost_link, wt = recorded_worktree(repo, "operator_hold")
+    (wt / ".git").unlink()  # the working files remain; the Git registry retains the exact path
+    lost_dir, missing_wt = recorded_worktree(repo, "operator_hold")
+    (missing_wt / ".git").unlink()
+    for path in missing_wt.iterdir():  # fixture has only a committed file below the gitfile
+        path.unlink()
+    missing_wt.rmdir()
+    foreign, foreign_wt = recorded_worktree(other_repo, "operator_hold")
+    (foreign_wt / ".git").unlink()
+    neighbour, neighbour_wt = recorded_worktree(repo, "operator_hold")
+    removable, _removable_wt = recorded_worktree(repo, "initializing")
+    held = (lost_link, lost_dir, foreign, neighbour)
+    reason = "git worktree removal failed: Git could not list its worktrees"
+    marked = (lost_link, foreign)  # the missing checkout independently exercises Git's registry without a marker
+    for container in marked:
+        assert test_environment.retain_tree(container, reason)
+    old = time.time() - 25 * 3600.0
+    for container in (*held, removable):
+        os.utime(container, (old, old))
+
+    try:
+        removed = test_evidence.sweep_abandoned_preflight_trees(repo)
+        assert removed == 1, {str(container): container.exists() for container in (*held, removable)}
+        assert not removable.exists()
+        assert all(container.is_dir() for container in held)
+        rows = _git(repo, "worktree", "list", "--porcelain", "-z").split("\0")
+        for registered in (wt, missing_wt, neighbour_wt):
+            assert f"worktree {registered.as_posix()}" in rows
+        assert rows.count("locked operator_hold") == 3
+        assert _git(other_repo, "worktree", "list", "--porcelain", "-z").split("\0").count("locked operator_hold") == 1
+        assert all(str(container) in caplog.text for container in (lost_link, lost_dir, foreign))
+    finally:
+        for container in marked:
+            if container.exists():
+                assert retire_synthetic_retention(container, reason)

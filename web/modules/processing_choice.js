@@ -292,7 +292,7 @@ export async function confirmChatUltrafast({ model = '', source = '', explain = 
 }
 
 /**
- * What the newest call came to, beside what was chosen (the card's fact and its sheet); '' when nothing says, or when
+ * What the newest call came to, beside what was chosen on the live card face; '' when nothing says, or when
  * it was sent and served as asked. `last` is the work's `processing.last` receipt (`_usage_response.processing_receipt`).
  * Three things read apart: a tier sent as another one (a native setting of the route, or the host's Standard
  * continuation: `sent as Standard`) or not sent at all (`sent with no tier`, never called Standard); a tier the

@@ -1,6 +1,8 @@
 """How an answered card reads to every reader: my human's press is an act, their words are theirs.
 
-A card's labels and details are the asking task's text, written when it asked. A press without words is my human's
+A card's labels and details are the asking task's text, written when it asked. A card the host wrote for that task (a
+secret request, a computer confirmation: ``host_written_card``) holds the program's words instead, and no quote takes
+them as the task's (``question_parts``). A press without words is my human's
 act of choosing one of them, never their words. Its corpus row carries ``owner_words.OWNER_PRESS``: still their
 input (counted by ``owner_input_revision``, owed a reply, carried to the same foci, read by Safety's card check),
 never cited or rendered as their words. Every model-facing text of an answer is built here and names whose text the
@@ -658,6 +660,63 @@ def bound_card_facts(block: Any, asker: Any) -> dict[str, str]:
 def is_answered_card(reply: Any) -> bool:
     """Whether a corpus row's ``reply_to`` is a card my human answered (``answered_card_reply``), not a chat message."""
     return isinstance(reply, Mapping) and str(reply.get("address") or "").startswith("quiz ")
+
+
+def host_written_card(block: Any) -> bool:
+    """Whether the host, not the asking task, wrote a card's question and labels, though the card is published
+    under that task: a secret request (``secret_request``, kept on the card and on its chat row) or the confirmation
+    to run a job once on a named computer (``computer_offer``: fingerprint on the task's card, neutral bool on
+    the chat row only; ``owner_quiz.ComputerOffer``)."""
+    return isinstance(block, Mapping) and bool(block.get("secret_request") or block.get("computer_offer"))
+
+
+def _card_words(row: Mapping[str, Any], quiz: Mapping[str, Any]) -> tuple[str, ...]:
+    """A published card's question (its row's ``text`` when the card kept none), then each option's ``label``."""
+    options = quiz.get("options") if isinstance(quiz.get("options"), list) else []
+    return (str(quiz.get("question") or row.get("text") or ""),
+            *(str(option.get("label") or "").strip() if isinstance(option, Mapping) else str(option)
+              for option in options))
+
+
+def question_text(row: Mapping[str, Any], quiz: Mapping[str, Any]) -> str:
+    """A quiz card as text: question, each option's ``label`` and the recommendation. The card's id, the numbers
+    and the recommendation are the host's rendering around the card's own words (``question_parts``)."""
+    question, *labels = _card_words(row, quiz)
+    recommended = quiz.get("recommended_index")
+    if type(recommended) is not int and labels:
+        recommended = next((index for index, option in enumerate(quiz["options"])
+                            if isinstance(option, Mapping) and option.get("recommended") is True), None)
+    listed = " ".join(f"({index}) {label}" for index, label in enumerate(labels, start=1))
+    return (f"[question {str(quiz.get('quiz_id') or '').strip()}] {question} — options: {listed}"
+            + (f"; recommended ({recommended + 1})" if type(recommended) is int else ""))
+
+
+def question_parts(row: Mapping[str, Any], root: Any = None) -> tuple[str, ...] | None:
+    """The asking task's own words on the quiz card a chat ``row`` published, one exact source per field
+    (``chronicle_quotes``, ``memory_mark``): the question, then each option's ``label``.
+
+    Known host authorship gives ``()``; a press remains my human's act, never their words. The row decides from
+    ``secret_request`` or the bool ``computer_offer``; wording proves nothing. Only older unmarked rows need the
+    task document under ``root``. A readable document can lack an evicted ordinary card (computer offers are kept).
+    An absent or unreadable document gives ``None``: unknown authorship also leaves the last own words unknown."""
+    quiz = _mapping(row.get("quiz"))
+    if host_written_card(quiz):
+        return ()
+    if quiz.get("computer_offer") is False:
+        return _card_words(row, quiz)
+    if root is None or not row.get("task_id") or not quiz.get("quiz_id"):
+        return None
+    from ouroboros.store import StoreError
+    from ouroboros.task_store import read_document
+
+    try:
+        document = read_document(root, str(row["task_id"]))
+    except (StoreError, OSError, ValueError, TypeError):
+        return None
+    if not isinstance(document, Mapping):
+        return None
+    card = _mapping(document.get("owner_quiz")).get(str(quiz["quiz_id"]))
+    return () if host_written_card(card) else _card_words(row, quiz)
 
 
 # A living card keeps one address while its author revises it, so a body joined to a submission by that address alone

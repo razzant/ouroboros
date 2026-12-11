@@ -12,8 +12,8 @@ from ouroboros.gateway.reference_contracts import (  # noqa: F401 -- public cont
     ChatInbound, ChatReferenceFields, ConnectionProfileOutbound, HostNoticeField, ReplyExcerpt, SharedRowFrame,
 )
 from ouroboros.storage import (  # noqa: F401 -- public re-exports
-    StorageCount, StorageCounting, StorageError, StoragePart, StoragePlace, StorageResponse, StorageRest,
-    StorageVolume, StorageRemover,
+    StorageAttempt, StorageCount, StorageCounting, StorageError, StorageMeasured, StoragePart, StoragePlace,
+    StorageResponse, StorageRest, StorageVolume, StorageRemover,
 )
 from ouroboros.owner_keep import OwnerKeepRequest, OwnerKeepResponse  # noqa: F401 -- public re-exports
 from ouroboros.launch_custody import (  # noqa: F401 -- public re-exports
@@ -136,6 +136,7 @@ class ChatOutbound(ChatReferenceFields, SharedRowFrame, HostNoticeField, AgentNo
     role: Literal["user", "assistant", "system"]
     content: str
     ts: str
+    stored_history_id: NotRequired[str]  # This append's physical row; identity across text revisions, not coverage.
     ingress_accepted: NotRequired[bool]  # Canonical inbound row saved; not processing/start proof.
     ingress_dispatched: NotRequired[bool]  # This live host process accepted the row and entered its dispatch. Absence after a host restart is unknown.
     ingress_pending: NotRequired[bool]  # This live host process accepted the row and has entered or refused neither yet. A later echo or history read determines whether dispatch occurred or was refused.
@@ -1587,8 +1588,8 @@ __all__ = [
     "TaskHurryRequest", "TaskHurryResponse",
     "OwnerHurryProjection",
     "EffortRange", "OwnerEffortRangeResponse", "OwnerSubagentsModeResponse", "LogTailResponse",
-    "StorageCount", "StorageCounting", "StorageError", "StoragePart", "StoragePlace", "StorageResponse",
-    "StorageRest", "StorageVolume", "StorageRemover",
+    "StorageAttempt", "StorageCount", "StorageCounting", "StorageError", "StorageMeasured", "StoragePart",
+    "StoragePlace", "StorageResponse", "StorageRest", "StorageVolume", "StorageRemover",
     "StorageActiveProject", "StorageDeletedFolder", "StorageDeletedProject", "StorageDeletedProjects", "StorageFolderPart",
     "StorageFree", "StorageFreeEntry", "StorageFreeGroup", "StorageFreeItem", "StorageFreeItemsResponse", "StorageFreeKept",
     "StorageFreePool", "StorageFreeRequest", "StorageFreeRun", "OwnerKeepRequest", "OwnerKeepResponse",

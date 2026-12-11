@@ -100,9 +100,13 @@ def test_the_named_scratch_parent_is_the_one_safe_test_accepts_and_an_in_git_par
 
     plain = tmp_path / "plain"
     plain.mkdir()
+    chosen = tmp_path / "chosen"
+    chosen.mkdir()
     monkeypatch.setattr(test_environment, "default_temp_parent", lambda: plain)
-    assert scratch_fact(launcher=True) == f"safe_test's default temp parent on this host is {plain}"
-    assert scratch_fact() == f"for example under {plain}"
+    monkeypatch.setattr(test_environment, "bulky_temp_parent", lambda **_: chosen)
+    # The fact names the parent the launcher's unselected root starts from, not the former one.
+    assert scratch_fact(launcher=True) == f"safe_test's default temp parent on this host is {chosen}"
+    assert scratch_fact() == f"for example under {chosen}"
     probe = [sys.executable, "-c", "print('ran')"]
     accepted = subprocess.run(_LAUNCHER + ["--temp-parent", str(plain), "--evidence-dir", str(tmp_path / "evidence-ok"),
                                            "--"] + probe, cwd=REPO, text=True, capture_output=True, timeout=120)
@@ -113,6 +117,7 @@ def test_the_named_scratch_parent_is_the_one_safe_test_accepts_and_an_in_git_par
     nested = checkout / "tmp"
     nested.mkdir()
     monkeypatch.setattr(test_environment, "default_temp_parent", lambda: nested)
+    monkeypatch.setattr(test_environment, "bulky_temp_parent", lambda **_: nested)
     fact, generic = scratch_fact(launcher=True), scratch_fact()
     assert f"inside the Git working tree {checkout.resolve()}" in fact and "--temp-parent" in fact
     assert (f"{nested} is inside the Git working tree {checkout.resolve()}: choose a place outside every "
@@ -122,6 +127,21 @@ def test_the_named_scratch_parent_is_the_one_safe_test_accepts_and_an_in_git_par
     assert refused.returncode == 2 and "must not be inside a Git working tree" in refused.stderr
     assert "ran" not in refused.stdout and list(nested.iterdir()) == []
     assert not (tmp_path / "evidence-no").exists()  # refused before anything was written
+
+
+def test_scratch_fact_names_the_fallback_parent_when_the_bulky_one_is_inside_git(tmp_path, monkeypatch):
+    from ouroboros import test_environment
+
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    checkout = tmp_path / "checkout"
+    subprocess.run(["git", "init", str(checkout)], check=True, capture_output=True)
+    nested = checkout / "tmp"
+    nested.mkdir()
+    monkeypatch.setattr(test_environment, "default_temp_parent", lambda: plain)
+    monkeypatch.setattr(test_environment, "bulky_temp_parent", lambda **_: nested)
+    assert scratch_fact(launcher=True) == f"safe_test's default temp parent on this host is {plain}"
+    assert scratch_fact() == f"for example under {plain}"
 
 
 def test_safe_test_writes_named_evidence_into_a_checkout_while_scratch_stays_outside(tmp_path):

@@ -177,7 +177,8 @@ def file_media(path: pathlib.Path) -> Tuple[str, str]:
 def detect_media(head: bytes, name: str) -> Tuple[str, str]:
     """``(mime, kind)`` from the first bytes; ``kind`` is image/video/audio only for a
     recognized media signature. Anything else — SVG, HTML, PDF, archives, unknown —
-    is ``file`` with its extension's MIME as a label (never served inline)."""
+    is ``file`` with its extension's MIME as a label (never served inline); a ``%PDF-`` signature labels a PDF
+    whatever its name, as every later reader of the file judges it (``tools/vision_media.media_kind``)."""
     head = bytes(head or b"")[:_HEAD_BYTES]
     ext = pathlib.PurePosixPath(str(name or "")).suffix.lower()
     signatures = ((b"\x89PNG\r\n\x1a\n", "image/png"), (b"\xff\xd8\xff", "image/jpeg"),
@@ -185,6 +186,8 @@ def detect_media(head: bytes, name: str) -> Tuple[str, str]:
     for magic, mime in signatures:
         if head.startswith(magic):
             return mime, "image"
+    if head.startswith(b"%PDF-"):
+        return "application/pdf", "file"
     detected: Optional[Tuple[str, str]] = None
     if head[:4] == b"RIFF" and head[8:12] in {b"WEBP", b"WAVE"}:
         detected = ("image/webp", "image") if head[8:12] == b"WEBP" else ("audio/wav", "audio")
@@ -398,16 +401,6 @@ def attachment_ref_delivery_block(refs: Any) -> str:
     return _delivery_block(delivery_failure_line(ref.get("name") or "attachment", ref["unavailable"], ref.get("ordinal", ordinal), ref)
                            for ordinal, ref in enumerate(refs if isinstance(refs, list) else [])
                            if isinstance(ref, dict) and ref.get("unavailable") in DELIVERY_FAILURES and not ref.get("upload"))
-
-
-def attachment_reply_context(target: Any) -> str:
-    """An ordinary Reply's exact resolved source, only when it records a transport refusal."""
-    facts = attachment_ref_delivery_block(target.get("attachments"))
-    if not facts or not target.get("address"):
-        return ""
-    return "\n".join(part for part in (
-        f"[Reply source from {target.get('author') or 'author not recorded'} at {target['address']}]",
-        target.get("text"), facts) if part)
 
 
 def retained_attachments_note(files: Any) -> str:

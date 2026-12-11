@@ -18,7 +18,7 @@ import time
 
 from ouroboros.process_containment import ProcessContainer
 from ouroboros.test_environment import (
-    isolated_environment, kept_facts, release_except_retained, retain_tree, retained_folders,
+    _linked, isolated_environment, kept_facts, release_except_retained, retain_tree, retained_folders,
 )
 from ouroboros.test_evidence import (
     EVIDENCE_DEFAULT_ENV, EVIDENCE_ENV, EVIDENCE_POINTER, FileOutput, describe_gaps, evidence_directory,
@@ -28,11 +28,15 @@ from ouroboros.test_evidence import (
 _GRACE_SEC = 10  # an INT root's export window; SIGTERM to forced reap (GNU timeout --kill-after)
 _TIMEOUT_STATUS = 124  # GNU timeout's status for an expired deadline
 _LISTED_MARKERS = 5  # release diagnostics name a few markers, never grant deletion
+_ROOT_UNCONFIRMED = "scratch root is a link or unreadable: nothing released, marked or unlinked through it"
 
 
 def release_scratch(root: Path) -> dict:
     """Release declared *direct* children, never unknown command data or symlinks. A retention marker
-    keeps its own folder, and at the top of ``root`` all of it (``retained_folders``)."""
+    keeps its own folder, and at the top of ``root`` all of it (``retained_folders``). A root that is itself a link
+    or unreadable (``_unlinked_within``) is neither walked nor released."""
+    if not _unlinked_within(root, root):
+        return {"released": [], "retained": [str(root)], "reason": _ROOT_UNCONFIRMED}
     kept = retained_folders(root)
     if root in kept:
         markers = [found for held in kept.values() for found in held]
@@ -49,13 +53,29 @@ def release_scratch(root: Path) -> dict:
     skeleton = {Path(value) for value in defaults.values()
                 if os.path.isabs(value) and Path(value).is_relative_to(root)}
     for path in sorted(skeleton | {root}, key=lambda path: len(path.parts), reverse=True):
-        if path.is_symlink():
+        if not _unlinked_within(root, path):
             continue
         try:
-            path.rmdir()
+            os.rmdir(path)
         except OSError:
             pass
     return {"released": released, "retained": [str(root)] if root.exists() else [], "kept": kept_facts(kept)}
+
+
+def _unlinked_within(root: Path, path: Path) -> bool:
+    """Whether PATH is reached from ROOT through no link: ROOT and each component below it, PATH included, read by
+    its own lstat (``_linked``: a symlink, or a Windows junction or other name-surrogate reparse point). A ``..``
+    or metadata that cannot be read is no answer, so no: an empty folder somewhere else is not this run's (#5072)."""
+    rest = path.relative_to(root).parts
+    if ".." in rest:
+        return False
+    steps = [root]
+    for name in rest:
+        steps.append(steps[-1] / name)
+    try:
+        return not any(_linked(step) for step in steps)
+    except OSError:
+        return False
 
 
 class _LiveDisplay(threading.Thread):
@@ -251,7 +271,8 @@ def main(root, repo, command, evidence_parent=None, keep=False, timeout=None, ow
                  "source_gap": source_gap, "scratch": str(root), "execution": execution, "stopped": stopped,
                  "interrupt_escalation": escalation, "evidence_fallback": fallback,
                  "elapsed_seconds": round(time.monotonic() - began, 1)}
-        if evidence is not None and not why:
+        rooted = _unlinked_within(root, root)  # no pointer, release or marker through a linked or unreadable root
+        if evidence is not None and not why and rooted:
             # Commit the result before deleting anything it describes. A failed
             # evidence write is itself a reason to keep the source tree.
             try:
@@ -261,7 +282,9 @@ def main(root, repo, command, evidence_parent=None, keep=False, timeout=None, ow
                 why = cleanup.get("reason", "")
             except OSError as exc:
                 why = evidence_error = f"evidence/cleanup incomplete: {exc}"
-        if why:
+        if not rooted:
+            why = f"{why}; {_ROOT_UNCONFIRMED}" if why else _ROOT_UNCONFIRMED
+        elif why:
             retain_tree(root, why)  # a marker beneath the root already holds its own folder, and only that
         kept = cleanup.pop("kept", None)
         if kept is None:  # the root's own hold: nothing was walked, and only its reason matters

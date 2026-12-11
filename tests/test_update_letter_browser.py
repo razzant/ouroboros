@@ -61,6 +61,7 @@ def test_next_update_description_is_scoped_to_its_offer(engine, width, tmp_path)
                  "revision_at_request": 2, "replaces_revision": 2}
     current = {"status": status("", old), "checked": None, "preflight_letter": None}
     held, checks, posts = [], [], []
+    FAILED_CHECK = "The last check did not finish. Showing the last successful check."
 
     class Handler(SimpleHTTPRequestHandler):
         def log_message(self, *_args):
@@ -81,7 +82,7 @@ def test_next_update_description_is_scoped_to_its_offer(engine, width, tmp_path)
     def respond(route):
         path = urlparse(route.request.url).path
         if path == "/api/update/description":
-            assert route.request.method == "POST" and json.loads(route.request.post_data) == {"mode": "latest"}
+            assert route.request.method == "POST"
             posts.append(route.request.post_data_json)
             held.append(route)
             return
@@ -144,7 +145,7 @@ def test_next_update_description_is_scoped_to_its_offer(engine, width, tmp_path)
                 date = page.locator("#updates-letter-meta")
                 action = page.locator("#updates-letter-action")
                 rewrite = page.locator("#updates-letter-rewrite")
-                primary = page.locator("#btn-update-primary")
+                primary, check = page.locator("#btn-update-primary"), page.locator("#btn-update-check")
                 dialog = page.get_by_role("dialog")
                 expect(body).to_have_text(old["text"])
                 expect(date).to_be_visible()
@@ -173,7 +174,7 @@ def test_next_update_description_is_scoped_to_its_offer(engine, width, tmp_path)
                 wait_held()
                 held.pop().fulfill(json={"status": "check_failed", "checked_key": None, "update": {
                     **status("", old), "check_ok": False, "warnings": ["fetch_error:offline"]}})
-                expect(hint).to_have_text("The last check failed: fetch_error:offline")
+                expect(hint).to_have_text(FAILED_CHECK)
                 expect(primary).to_have_text("Check and describe")
                 expect(body).to_have_text(old["text"])
                 expect(date).to_be_visible()
@@ -185,7 +186,7 @@ def test_next_update_description_is_scoped_to_its_offer(engine, width, tmp_path)
                 expect(body).to_have_text(old["text"])
 
                 refresh(failed_offer)
-                expect(action).to_have_text("Check and describe")
+                expect(action).to_have_text("Describe this update")
                 installed_is_hidden()
                 expect(note).to_contain_text("Refresh failed")
                 details.click()
@@ -194,17 +195,20 @@ def test_next_update_description_is_scoped_to_its_offer(engine, width, tmp_path)
                 details.click()
                 assert posts == [{"mode": "latest"}] * 2 and not checks
 
-                action.click()
-                expect(action).to_have_text("Checking…")
+                # Check again beside Update fails: a real failed fetch names no update, so C is read back under the failure.
+                failure = {**status("", old), "check_ok": False, "warnings": ["fetch_error:offline"], "checked_at": None}
+                checking = []
+                page.route("**/api/update/check", lambda route: checking.append(route), times=1)
+                check.click()
+                expect(check).to_have_text("Checking…")
+                expect(check).to_be_disabled()
                 expect(action).to_be_disabled()
                 expect(primary).to_have_text("Update to 7.5.2")
                 expect(primary).to_be_enabled()
                 installed_is_hidden()
-                wait_held()
-                failure = {**status("", old), "check_ok": False, "warnings": ["fetch_error:offline"]}
-                held.pop().fulfill(json={"status": "check_failed", "update": failure, "checked_key": None})
-                expect(hint).to_have_text("The last check failed: fetch_error:offline")
-                expect(action).to_have_text("Check and describe")
+                checking.pop().fulfill(json=failure)
+                expect(hint).to_have_text(FAILED_CHECK)
+                expect(action).to_have_text("Describe this update")
                 expect(action).to_be_enabled()
                 expect(primary).to_have_text("Update to 7.5.2")
                 expect(primary).to_be_enabled()
@@ -212,29 +216,32 @@ def test_next_update_description_is_scoped_to_its_offer(engine, width, tmp_path)
 
                 # A subsequent WS-triggered status read cannot restore A..B or erase the failed press.
                 refresh(failed_offer)
-                expect(hint).to_have_text("The last check failed: fetch_error:offline")
+                expect(hint).to_have_text(FAILED_CHECK)
                 expect(primary).to_have_text("Update to 7.5.2")
                 expect(primary).to_be_enabled()
-                expect(action).to_have_text("Check and describe")
+                expect(action).to_have_text("Describe this update")
                 installed_is_hidden()
-                assert posts == [{"mode": "latest"}] * 3 and not checks
+                assert posts == [{"mode": "latest"}] * 2 and not checks
 
+                # Describing the offer shown checks nothing, so the failed check stays said until one succeeds.
                 action.click()
+                expect(action).to_have_text("Requesting…")
                 answer_queued(request_c, status(c, old, request_c))
                 expect(note).to_contain_text("waiting to run")
-                expect(hint).to_be_hidden()
-                expect(action).to_have_text("Check")
+                expect(hint).to_have_text(FAILED_CHECK)
+                expect(action).to_be_hidden()
                 current["checked"] = status(d, old, {**request_c, "status": "running"})
-                action.click()
+                check.click()
                 expect(note).to_contain_text("writing the description of bbbbbbbb → cccccccc")
-                assert checks == ["POST"] and posts == [{"mode": "latest"}] * 4
+                expect(hint).to_be_hidden()
+                assert checks == ["POST"] and posts[2:] == [{"mode": "offer", **earlier}]
 
                 # C was pinned by its own press and saved late. While D's check has not judged C inside D (as on a
                 # rewritten branch), nothing proves C is part of D: its text hides like an unrelated one.
                 refresh(status(d, previous, {**request_c, "status": "completed", "saved": True}))
                 expect(body).to_be_hidden()
                 expect(note).to_have_text("No description of this update yet.")
-                expect(action).to_have_text("Check and describe")
+                expect(action).to_have_text("Describe this update")
                 # D's check judged C inside its range: the finished text of C reads as part of D.
                 previous_d = status(d, previous, {**request_c, "status": "completed", "saved": True}, grown)
                 refresh(previous_d)
@@ -245,7 +252,7 @@ def test_next_update_description_is_scoped_to_its_offer(engine, width, tmp_path)
                 page.screenshot(path=str(output / f"earlier-{engine}-{width}.png"), full_page=True)
                 current["preflight_letter"] = {**previous, "description_current": True}
                 primary.click()
-                expect(dialog).to_contain_text("No description is available for this exact preflight range.")
+                expect(dialog).to_contain_text("This update (bbbbbbbb → dddddddd) has no description yet.")
                 expect(dialog).not_to_contain_text(previous["text"])
                 dialog.get_by_role("button", name="Cancel", exact=True).click()
                 expect(body).to_have_text(previous["text"])
@@ -263,10 +270,10 @@ def test_next_update_description_is_scoped_to_its_offer(engine, width, tmp_path)
                 refresh(previous_d)
                 expect(action).to_have_text("Update description")
 
-                # An explicit replacement hides C while its single latest request is unresolved.
+                # An explicit replacement hides C while its single request for D is unresolved.
                 action.click()
                 expect(body).to_be_hidden()
-                expect(note).to_contain_text("Checking the official channel")
+                expect(action).to_have_text("Requesting…")
                 wait_held()
                 held.pop().fulfill(status=503, json={"reason": "record_busy", "error": "No author was requested."})
                 expect(note).to_contain_text("Could not request a description")
@@ -274,7 +281,7 @@ def test_next_update_description_is_scoped_to_its_offer(engine, width, tmp_path)
                 expect(body).to_have_text(previous["text"])
                 expect(action).to_be_enabled()
 
-                # The check finds D while another window's writer rewrites C itself. The press asked nothing new: the
+                # The press asks for D while another window's writer rewrites C itself. The press asked nothing new: the
                 # unread status keeps C as last shown, with no control of its own; the receipt is not the status read.
                 older_writer = {**request_c, "task_id": "rewrite-c", "mode": "rewrite", "status": "running",
                                 "revision_at_request": 2}
@@ -312,7 +319,8 @@ def test_next_update_description_is_scoped_to_its_offer(engine, width, tmp_path)
                 settled["letter"]["checked_key"] = earlier  # The live offer advanced even though its facts did not save.
                 refresh(settled)
                 expect(body).to_have_text(exact["text"])
-                assert posts == [{"mode": "latest"}] * 7 and checks == ["POST"]
+                asked = [{"mode": "latest"}] * 2 + [{"mode": "offer", **earlier}] + [{"mode": "offer", **offered}] * 3
+                assert posts == asked and checks == ["POST"]
 
                 current["preflight_letter"] = exact
                 primary.click()
@@ -321,20 +329,21 @@ def test_next_update_description_is_scoped_to_its_offer(engine, width, tmp_path)
                 dialog.get_by_role("button", name="Cancel", exact=True).click()
                 expect(body).to_have_text(exact["text"])
 
-                # Rechecking the same exact range reuses its saved text; it neither buys a writer nor remounts prose.
-                expect(action).to_have_text("Check and describe")
+                # A described update leaves only its check: the same range found again keeps its text and buys no writer.
+                expect(action).to_be_hidden()
+                expect(check).to_have_text("Check again")
                 page.evaluate("window.savedBody=document.querySelector('#updates-letter-body').firstChild")
-                action.click()
-                expect(action).to_have_text("Checking…")
+                current["checked"] = settled
+                with page.expect_response("**/api/update/check") as answered:
+                    check.click()
+                answered.value.finished()
+                expect(check).to_have_text("Check again")
+                expect(check).to_be_enabled()
                 expect(primary).to_be_enabled()
-                assert page.evaluate("window.savedBody===document.querySelector('#updates-letter-body').firstChild")
-                wait_held()
-                held.pop().fulfill(json={"status": "current", "key": offered, "checked_key": offered, "update": settled})
-                dismiss_notice("Description is up to date.")
                 expect(hint).to_be_hidden()
                 expect(body).to_have_text(exact["text"])
                 assert page.evaluate("window.savedBody===document.querySelector('#updates-letter-body').firstChild")
-                assert posts == [{"mode": "latest"}] * 8 and checks == ["POST"]
+                assert posts == asked and checks == ["POST"] * 2
                 page.screenshot(path=str(output / f"exact-{engine}-{width}.png"), full_page=True)
                 assert page.evaluate("document.documentElement.scrollWidth<=document.documentElement.clientWidth")
                 assert errors == []

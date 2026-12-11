@@ -320,10 +320,10 @@ def _run_post_task_processing_async(
                 log.warning("Post-task result publication remains owed for %s", stage_task_id, exc_info=True)
             _release_owner()  # The following owner-Pause census must see the phase's physical return.
             if not in_worker_process():
-                # Pooled completion still owes child files and accepted inputs.
-                # Its terminal owner cleans up after the first save attempt.
+                # Pooled completion still owes child files and accepted inputs; its terminal owner cleans up.
+                from supervisor.message_bus import try_get_bridge  # #5099: receipts moved here reach surfaces live
                 from supervisor.terminal_delivery import cleanup_settled_owner_mailbox
-                cleanup_settled_owner_mailbox(intent_root, stage_task_id, task_snapshot)
+                cleanup_settled_owner_mailbox(intent_root, stage_task_id, task_snapshot, bridge=try_get_bridge())
                 from supervisor.owner_pause_control import late_phase_settled
                 late_phase_settled(intent_root, stage_task_id)
 
@@ -986,7 +986,7 @@ def emit_task_results(
         # on a nearby progress row that may age out independently.
         send_event["progress_meta"] = dict(_message_meta)
     send_event = prepare_terminal_send_event(env.drive_root, task, text if legacy_schedule else published, usage, send_event,
-                                             presence=not (_ordinary or _room_owed), custody_audit=custody_audit)
+                                             presence=not (_ordinary or _room_owed), custody_audit=custody_audit, ctx=ctx)
     if notice:  # the host's words, never the model's: a System row with its own delivery identity
         from supervisor.terminal_delivery import project_terminal_result_event
 

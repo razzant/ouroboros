@@ -425,6 +425,40 @@ def _wave(subject):
         pytest.fail("no wave reads an unprepared checkout")
 
 
+def test_a_checkout_cut_off_while_writing_files_holds_the_round_without_a_permanent_git_lock(subject, monkeypatch):
+    """#5070: files are written after the registration's ``initializing`` lock is gone; ``materializing`` still holds
+    the round and retirement, even with a valid ``.git`` and an unlocked registration."""
+    from ouroboros import work_domain
+    from ouroboros.tools.review_subject import CheckoutPreparationUnconfirmed
+
+    real = work_domain.run
+
+    def run(cmd, **kwargs):
+        if str(cmd[1]) == "reset":
+            raise subprocess.TimeoutExpired(cmd, 300)
+        return real(cmd, **kwargs)
+    monkeypatch.setattr(work_domain, "run", run)
+    entry = subject.data / "state" / "review_checkouts" / subject.name
+    with pytest.raises(CheckoutPreparationUnconfirmed, match="files could not be written: TimeoutExpired") as first:
+        _wave(subject)
+    assert "Git registration registered)" in str(first.value), first.value
+    assert json.loads((entry / CHECKOUT_MARKER).read_text(encoding="utf-8"))["preparing"] is True
+    with pytest.raises(CheckoutPreparationUnconfirmed, match="records a preparation begun at"):
+        _wave(subject)
+    (entry / "repo.noindex" / "still-writing").write_bytes(b"a reset child may still write here")
+    write_task_result(subject.data, TASK, "completed", result="done")
+    report = _prune(subject)
+    assert report["checkouts_removed"] == 0 and not report["errors"], report
+    assert report["holds"] == [{"class": "preparation_unconfirmed", "count": 1, "example": entry.name}]
+    assert (entry / "repo.noindex" / "still-writing").read_bytes() == b"a reset child may still write here"
+    assert entry / "repo.noindex" in _registered(subject.repo)
+    assert json.loads((entry / CHECKOUT_MARKER).read_text(encoding="utf-8"))["materializing"] is True
+    assert rp._remove_checkout(entry).endswith("file materialization whose end no wave confirmed")
+    _git(subject.repo, "worktree", "remove", "--force", str(entry / "repo.noindex"))
+    force_rmtree(entry)
+    assert entry / "repo.noindex" not in _registered(subject.repo)
+
+
 def test_an_unconfirmed_preparation_is_left_to_its_writer_by_the_wave_a_rerun_and_retirement(subject, monkeypatch):
     from ouroboros.tools.review_subject import CheckoutPreparationUnconfirmed
 
@@ -444,7 +478,8 @@ def test_an_unconfirmed_preparation_is_left_to_its_writer_by_the_wave_a_rerun_an
     assert ["worktree", "add"] not in calls and ["worktree", "remove"] not in calls
     write_task_result(subject.data, TASK, "completed", result="done")
     report = _prune(subject)
-    assert report["checkouts_removed"] == 0 and "initializing" in " ".join(report["errors"]), report
+    assert report["checkouts_removed"] == 0 and not report["errors"], report
+    assert report["holds"] == [{"class": "preparation_unconfirmed", "count": 1, "example": entry.name}]
     assert (entry / "repo.noindex" / "still-writing").is_file() and json.loads(
         (entry / CHECKOUT_MARKER).read_text(encoding="utf-8"))["task_id"] == TASK
 
@@ -537,7 +572,8 @@ def test_an_apply_that_returned_is_confirmed_either_way(subject, monkeypatch, en
         assert not entry.exists() and entry / "repo.noindex" not in _registered(subject.repo)
         return
     entry = _retain(subject)
-    assert "preparing" not in json.loads((entry / CHECKOUT_MARKER).read_text(encoding="utf-8"))
+    marker = json.loads((entry / CHECKOUT_MARKER).read_text(encoding="utf-8"))
+    assert "preparing" not in marker and "materializing" not in marker
     with isolated_checkout(subject.ctx, subject.spec, retain=lambda: {"seats": ["late seat"]},
                            token=lambda _identity: subject.name) as again:
         assert pathlib.Path(again.checkout) == entry / "repo.noindex"
@@ -730,7 +766,8 @@ def test_a_restore_after_a_removal_outside_git_unregisters_through_git_and_a_ref
 
 
 def _fault(monkeypatch, verb, act, *, times=1):
-    """Replace the first ``times`` runs of one Git verb (``worktree remove``, ``worktree add``, ``apply``, ``write-tree``)
+    """Replace the first ``times`` runs of one Git verb (``worktree remove``, ``worktree add``, ``reset``, ``apply``,
+    ``write-tree``)
     by ``act(real run)``; every other command is real. Returns the verbs run."""
     from ouroboros import work_domain
     from ouroboros.tools import review_subject
@@ -759,10 +796,11 @@ def _raises(exc):
 
 
 def _index_sha(checkout) -> str:
+    """``""`` while there is no index yet: the add registers without files."""
     import hashlib
 
-    return hashlib.sha256(pathlib.Path(_git(checkout, "rev-parse", "--path-format=absolute", "--git-path", "index")
-                                       ).read_bytes()).hexdigest()
+    index = pathlib.Path(_git(checkout, "rev-parse", "--path-format=absolute", "--git-path", "index"))
+    return hashlib.sha256(index.read_bytes()).hexdigest() if index.exists() else ""
 
 
 @pytest.mark.parametrize("refusal", ["locked", "never_started", "list_unreadable"])
@@ -906,7 +944,7 @@ def test_an_add_that_never_started_keeps_its_marker_while_git_may_list_the_copy(
     assert not {"worktree add", "worktree remove"} & set(calls) and (entry / CHECKOUT_MARKER).read_bytes() == marker
 
 
-@pytest.mark.parametrize("step", ["worktree add", "apply", "write-tree"])
+@pytest.mark.parametrize("step", ["worktree add", "reset", "apply", "write-tree"])
 @pytest.mark.parametrize("end", ["timeout", "unsettled", "os_error"])
 @pytest.mark.parametrize("caller", ["wave", "restore"])
 def test_a_step_whose_end_is_unknown_keeps_its_preparation_and_the_identical_call_does_not_repeat_it(
@@ -944,8 +982,29 @@ def test_a_step_whose_end_is_unknown_keeps_its_preparation_and_the_identical_cal
     assert "worktree remove" not in calls
     calls.clear()
     assert "whose end no wave confirmed" in attempt()
-    assert not {"worktree add", "apply", "worktree remove"} & set(calls)
+    assert not {"worktree add", "reset", "apply", "worktree remove"} & set(calls)
     assert _index_sha(checkout) == index and (entry / CHECKOUT_MARKER).read_bytes() == marker
+
+
+def test_a_reset_that_returned_an_error_ends_materializing_even_if_the_removal_is_refused_once(subject, monkeypatch):
+    """A ``reset`` whose Git returned nonzero has ended: the copy keeps ``preparing`` (and with it the round's refusal),
+    but not ``materializing``, so a removal Git refused once does not hold retirement for good."""
+    from ouroboros.tools.review_subject import CheckoutPreparationUnconfirmed
+
+    entry = subject.data / "state" / "review_checkouts" / subject.name
+    calls = _fault(monkeypatch, "reset", lambda _real: subprocess.CompletedProcess([], 128, b"", b"fatal: disk full"))
+    _fault(monkeypatch, "worktree remove", lambda _real: subprocess.CompletedProcess([], 128, b"", b"fatal: busy"))
+    with pytest.raises(CheckoutPreparationUnconfirmed, match="files could not be written: fatal: disk full"):
+        _wave(subject)
+    assert calls.count("reset") == 1
+    marker = json.loads((entry / CHECKOUT_MARKER).read_text(encoding="utf-8"))
+    assert marker["preparing"] is True and "materializing" not in marker, marker
+    assert entry / "repo.noindex" in _registered(subject.repo)
+    monkeypatch.undo()
+    write_task_result(subject.data, TASK, "completed", result="done")
+    report = _prune(subject)
+    assert report["checkouts_removed"] == 1 and not report["holds"] and not report["errors"], report
+    assert not entry.exists() and entry / "repo.noindex" not in _registered(subject.repo)
 
 
 def test_a_known_refusal_git_will_not_unregister_stays_with_both_reasons(subject, monkeypatch):

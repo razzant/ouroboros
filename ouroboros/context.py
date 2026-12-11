@@ -199,11 +199,11 @@ def _build_attachment_image_blocks(task: Dict[str, Any], *, facts=None) -> List[
     shape ``_view_image`` uses. At most MAX_LIVE_IMAGE_BLOCKS images are injected
     live; the rest stay manifest-readable via read_file(root='artifact_store', ...).
     Never raises — a per-file error skips just that image."""
-    entries = task.get("attachment_images")
+    entries = task.get("attachment_manifest") or task.get("attachment_images")
     drive_root, task_id = task.get("drive_root"), task.get("id")
     if not drive_root or not task_id:
         return []
-    contract = task.get("task_contract") or {}
+    contract = task.get("task_contract") or task
     if "attachment_manifest_ref" in contract:
         from ouroboros.artifacts import resolve_attachment_manifest
         try:
@@ -212,7 +212,7 @@ def _build_attachment_image_blocks(task: Dict[str, Any], *, facts=None) -> List[
             if facts is not None:
                 facts['manifest_unavailable'] = True
             return [{"type": "text", "text": f"Attachment source unavailable: {exc}. The inline rows are not the complete input set."}]
-    if not isinstance(entries, list) or not entries:
+    if not isinstance(entries, list):
         return []
     if facts is not None:
         facts['manifest_items'] = len(entries)
@@ -233,11 +233,11 @@ def _build_attachment_image_blocks(task: Dict[str, Any], *, facts=None) -> List[
     blocks: List[Dict[str, Any]] = []
     injected = 0
     for index, entry in enumerate(entries):
-        if injected >= MAX_LIVE_IMAGE_BLOCKS and (facts is None or index >= selection.limit):
-            selection.omit_remaining(len(entries) - index)
-            break
         if not isinstance(entry, dict) or not entry.get("is_image") or entry.get("path_only"):
-            selection.record(index, "not_selected_as_image" if isinstance(entry, dict) else "unreadable_entry")
+            media = _attachment_media_block(entry, artifact_dir, task) if isinstance(entry, dict) else None
+            selection.record(index, "media_original" if media else
+                             "not_selected_as_image" if isinstance(entry, dict) else "unreadable_entry")
+            blocks.extend([media] if media else [])
             continue
         if injected >= MAX_LIVE_IMAGE_BLOCKS:
             selection.record(index, "image_count_limit")
@@ -286,6 +286,28 @@ def _build_attachment_image_blocks(task: Dict[str, Any], *, facts=None) -> List[
     if facts is not None:
         facts['manifest_pixels'] = injected
     return blocks
+
+
+def _attachment_media_block(entry: Dict[str, Any], artifact_dir: pathlib.Path, task: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """A staged original's path, digest and admitted recipient, never its bytes."""
+    relpath = str(entry.get("relpath") or "").strip()
+    if entry.get("path_only") or entry.get("status", "staged") != "staged" or not relpath:
+        return None
+    from ouroboros.tools.vision_media import ADMITTED_ROUTE_KEY, attachment_reference
+
+    metadata = task.get("metadata") if isinstance(task.get("metadata"), dict) else {}
+    admitted = metadata.get(ADMITTED_ROUTE_KEY) or task.get(ADMITTED_ROUTE_KEY)
+
+    label = str(entry.get("label") or pathlib.Path(relpath).name).strip()
+    try:
+        path = (artifact_dir / relpath).resolve(strict=True)
+        if not path.is_relative_to(artifact_dir.resolve()) or (artifact_dir / relpath).is_symlink():
+            raise ValueError("the original escapes its staged artifact owner")
+        return attachment_reference(path, label, str(entry.get("sha256") or ""), admitted, entry.get("size"))
+    except OSError:
+        return None  # an unreadable file of unknown kind stays a manifest row, as before
+    except ValueError as exc:
+        return {"type": "text", "text": f"[attachment: {label}] Original unavailable: {exc}. artifact_store/{relpath}."}
 
 
 def _scheduled_tasks_digest(env: Any, task: Optional[Dict[str, Any]] = None, *, limit: int = 8) -> Optional[Dict[str, Any]]:
@@ -505,17 +527,18 @@ def build_runtime_section(env: Any, task: Dict[str, Any], *, ctx: Any = None, sc
         notes = [] if declared else [row for row in (predecessor_notes_message(task, drive_root=canonical_root),
                                                      late_answer_notes_message(task, drive_root=canonical_root)) if row]
         supplementary_messages_out.extend([*notes, *supplemental])
-        from ouroboros.chat_uploads import attachment_reply_context
-        from ouroboros.context_budget import REPLY_CITATION_KIND, bound_host_row
+        from ouroboros.context_budget import OWNER_REPLY_CITATION_KEY, REPLY_CITATION_KIND, bound_host_row
         from ouroboros.dialogue_provenance import program_reply_text
+        from ouroboros.reply_source import owner_opening, reply_source_text, source_reader
 
         source = program_reply_text(target, root=canonical_root, room=task.get("chat_id"),
                                     owner_row=_fresh_reply_owner(task, _meta, canonical_root)
                                     if target.get("program_source") == "late_result" else None)
         if not source and isinstance(reply, dict) and reply.get("attachment_failures") and not reply.get("excerpt"):
-            source = attachment_reply_context(target)
-        if source:
-            supplementary_messages_out.append(bound_host_row(REPLY_CITATION_KIND, source))
+            source = reply_source_text(target, reader=source_reader(ctx, target, getattr(ctx, "current_chat_id", None)))
+        if source:  # my human's opening keeps it through folds (``reply_source``)
+            supplementary_messages_out.append(bound_host_row(REPLY_CITATION_KIND, source, extra={
+                OWNER_REPLY_CITATION_KEY: owner_opening(ctx, _meta)}))
     if declared:
         runtime_data["task_constraint"] = task.get("task_constraint") or getattr(ctx, "task_constraint", {})
     runtime_data["operational_reality_rule"] = (

@@ -65,6 +65,7 @@ from ouroboros.chronicle_store import ChronicleStore, capture, capture_memo, dra
 from ouroboros.context_timing import counted, timed_section
 from ouroboros.dialogue_provenance import (agent_note_text, declared_author, in_reading_order, place_message_facts,
                                            recorded_person, rooms_read_by_time, row_class, row_provenance)
+from ouroboros.host_notice import project_notice_skill
 
 # The key of the memory view's last-capture fact in a task's ``llm_trace``.
 VIEW_TRACE_KEY = "memory_view"
@@ -84,7 +85,8 @@ _META_FIELDS = ("chat_id", "ts", "type", "kind",  # ``kind``: the display stamp 
                 "result_ref", "presence", "presence_provenance", "host_fact", "historical_import", "source_order", "terminal_origin",
                 "wake_summary",  # a finished root's closing sentence: how my other conversations know that turn
                 "fold_read",  # and that its sentence stands for what it read there (``finish_task(fold_read=true)``)
-                "read_spans")  # what that work was shown whole of its room: what its acts there count as read
+                "read_spans",  # what that work was shown whole of its room: what its acts there count as read
+                "wake_summary_own")  # that its finishing attempt staged that sentence (``task_finalization``)
 _MEMBERSHIP_FIELDS = ("chat_id", "ts", "type", "task_id", "parent_task_id", "root_task_id", "source_keys")
 # ``telegram_room_chat_id``: the room the host decided for the bundled bridge's Reply (``room_membership``); no
 # stored prefix lacks it wrongly, since no released body wrote it before it joined this list.
@@ -119,7 +121,8 @@ _TRANSPORT_NESTED = {
 # 13: an agent's note keeps its size and comparison facts on its literal body (``agent_note_text``), never the
 # neutral receipt fact, and is no owner source (``declared_author``).
 # 14: standalone host System rows keep ``role`` and ``card_row`` for lane placement.
-_META_VERSION = 14
+# 15: a gist row's ``finish_attempt`` and ``wake_summary_own`` (``memory_view_work.gists``); a reply's author never.
+_META_VERSION = 15
 
 Entry = Tuple[Dict[str, Any], Dict[str, Any], int]
 
@@ -138,7 +141,9 @@ def row_meta(row: Mapping[str, Any]) -> Dict[str, Any]:
         meta["transport"] = _transport_facts(meta["transport"])
     # An agent's note is compared and sized by its literal body as program data (the one projection every reader
     # shares, ``agent_note_text``), never the neutral receipt fact its ``text`` keeps for older readers.
-    note = declared_author(row)
+    # A tail cached by an older kernel can still count a Project notice's receipt in metadata-only totals;
+    # the model view prices every shown program body from its original row (``memory_view._spoken``).
+    note = declared_author(row) or project_notice_skill(row)
     words = agent_note_text(row) if note else str(row.get("text") or "")
     meta["text_chars"] = len(words)
     if row.get("wake_silent") is True:
@@ -146,6 +151,10 @@ def row_meta(row: Mapping[str, Any]) -> Dict[str, Any]:
 
         # Canonical terminal projections already carry the verdict before they drop delivery fields.
         meta["quiet_finish"] = (row["quiet_effective"] is True if "quiet_effective" in row else quiet_finish(dict(row)))
+    if row.get("wake_summary"):  # the attempt whose finish that gist row records (``memory_view_work.gists``)
+        from ouroboros.project_completion_facts import recorded_attempt
+        if (attempt := recorded_attempt({"task_id": row.get("task_id"), "terminal_time": row.get("terminal_time")})) is not None:
+            meta["finish_attempt"] = attempt
     if row.get("type") == "project_closure" and row.get("delivery_id"):  # the closing page that names it links it
         meta["delivery_id"] = str(row["delivery_id"])  # (``memory_sealing.closure_notices``)
     quiz = row.get("quiz") if isinstance(row.get("quiz"), dict) else {}

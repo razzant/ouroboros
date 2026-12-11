@@ -257,6 +257,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/capability_evidence.py" = "D03"
 "ouroboros/density_probe.py" = "D03"
 "ouroboros/response_limits.py" = "D03"
+"ouroboros/reply_source.py" = "D03"  # the row a Reply answers, beside the words that reply: one path for every Reply
 "ouroboros/claudexor_daemon.py" = "D07"
 "ouroboros/remote_engines.py" = "D07"  # named remote Claudexor engines: attach-only SSH tunnel, gateway, binding
 "ouroboros/remote_fact_mirror.py" = "D07"  # a remote run's fact files: one return allowance per read, snapshots the run readers open
@@ -500,6 +501,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/gateway/host_service.py" = "D11"
 "ouroboros/gateway/host_late_result.py" = "D11"
 "ouroboros/gateway/host_notify.py" = "D11"
+"ouroboros/gateway/host_project_notice.py" = "D11"
 "ouroboros/gateway/logs.py" = "D11"
 "ouroboros/gateway/marketplace.py" = "D11"
 "ouroboros/gateway/mcp.py" = "D11"
@@ -792,6 +794,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/process_scope.py" = "D09"
 "ouroboros/project_admission.py" = "D17"
 "ouroboros/project_dialogue.py" = "D17"
+"ouroboros/unanswered_owner_mail.py" = "D17"  # the receipt and view fact of owner words a turn left unfinished (#5099)
 "ouroboros/tool_error_words.py" = "D17"
 "ouroboros/room_membership.py" = "D17"
 "ouroboros/room_appearances.py" = "D17"  # the dialogue store's derived appearance index: writer facts and catch-up job
@@ -1162,6 +1165,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/tools/verify.py" = "D05"
 "ouroboros/tools/imagegen.py" = "D05"
 "ouroboros/tools/vision.py" = "D05"
+"ouroboros/tools/vision_media.py" = "D05"
 "ouroboros/tools/vision_process.py" = "D05"
 "ouroboros/tools/write_shape.py" = "D13"
 "ouroboros/transcript_prefix.py" = "D01"
@@ -1714,6 +1718,8 @@ lazy_only = [
   "D19->D08",
   "D19->D20",
   "D20->D01",
+  "D20->D02",
+  "D20->D03",
   "D20->D06",
   "D20->D07",
   "D20->D08",

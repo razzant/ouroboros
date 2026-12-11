@@ -524,6 +524,10 @@ def _terminal_refusal(stored: Mapping[str, Any]) -> str:
     metadata = stored.get("metadata") if isinstance(stored.get("metadata"), dict) else {}
     if isinstance(metadata.get("presence_unknown_outcome"), dict):
         return "presence_attempt_outcome_unknown"
+    from ouroboros.presence_recovery import call_start_failure
+
+    if failure := call_start_failure(stored):
+        return failure["code"]
     return ""
 
 
@@ -1205,6 +1209,7 @@ def run_presence_turn(
     carrier_owner: Mapping[str, Any] | None = None,
     event_sink: Callable[[list], None] | None = None,
     request_waits: bool | None = None,
+    settle_failed_start: Callable[[Exception], bool] | None = None,
 ) -> PresenceTurnResult:
     """Run one bounded turn; adapters retain durable provider custody.
 
@@ -1256,7 +1261,19 @@ def run_presence_turn(
             _LIVE_PRESENCE_TASKS.add(live_key)
         try:
             lease.bind_author(task_id)
-            return _run_current()
+            try:
+                return _run_current()
+            except BaseException as exc:
+                if settle_failed_start is None:
+                    raise
+                from ouroboros.presence_call import PresenceCallPreparationFailed
+
+                if (isinstance(exc, PresenceCallPreparationFailed) and exc.call_id == live_turn.spec.call_id
+                        and settle_failed_start(exc)):
+                    return PresenceTurnResult(outcome="silent", text="", task_id=task_id,
+                                              delivery_reporting_version=event.delivery_reporting_version)
+                _notify_unresolved_turn(Path(drive_root), task_id)
+                raise
         finally:
             kept = False
             try:
@@ -1379,6 +1396,7 @@ def run_presence_turn(
         from ouroboros.task_status import execution_owner_record
 
         from ouroboros.place_arrivals import heard_replay, intake_lock, retain_focus_source
+        start_bound = False
         try:
             with intake_lock(drive_root, event.conversation_key):
                 heard = heard_replay(drive_root, task_id, identity, event.continuation_version)
@@ -1393,9 +1411,14 @@ def run_presence_turn(
                 if str(start.get("status") or "") != STATUS_RUNNING or (
                         start.get("metadata") or {}).get("presence_event_identity") != identity:
                     raise ValueError("Presence start record was not bound to this event")
+                start_bound = True
                 if admission.place is not None:
                     retain_focus_source(drive_root, _task_id(admission, event))
         except (OSError, ValueError, StoreError) as exc:
+            if start_bound and settle_failed_start is not None:
+                from ouroboros.presence_call import raise_call_preparation_failure
+
+                raise_call_preparation_failure(live_turn, task, exc)
             raise PresenceTurnError("presence_start_unwritable", "source_event_id", turn_ref=task_id) from exc
         try:
             from supervisor.worker_chat_lane import name_wake_on_admission
@@ -1427,7 +1450,8 @@ def run_presence_turn(
             from ouroboros.presence_owner_contact import flush_owner_events
             flush_owner_events(Path(drive_root), events, sink=event_sink)
         except BaseException:  # its executor ended without a terminal: record that end, never a re-run
-            _notify_unresolved_turn(Path(drive_root), task_id)
+            if settle_failed_start is None:
+                _notify_unresolved_turn(Path(drive_root), task_id)
             raise
         from ouroboros.presence_carrier import park_moved_turn
 

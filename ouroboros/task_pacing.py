@@ -834,11 +834,13 @@ def prospective_wrapup_attempt_request(
     from ouroboros.usage_accounting import AttemptRequest, _merge_scope
     from ouroboros.model_slots import processing_on_target, resolve_processing_preference
     from ouroboros.tools.tool_discovery import schema_reader_for
+    from ouroboros.tools.vision_media import bind_for_target, bind_projected_originals
 
     processing_preference = resolve_processing_preference(model_role, override=processing_preference)
     if use_local:
+        # The copy the send dispatches: an original bound to its destination, the marker off (``LLMClient.chat``).
         target, candidate = llm._prepared_local_candidate(
-            messages, tools, MAIN_LOOP_MAX_TOKENS, "auto", processing_preference, reasoning_effort,
+            bind_projected_originals(messages, model, {}, False), tools, MAIN_LOOP_MAX_TOKENS, "auto", processing_preference, reasoning_effort,
             model_role=work_role or model_role, paged=True)  # the form its send takes
         return _merge_scope(_attempt_request(target, candidate, source="llm.local"))[0]
 
@@ -859,6 +861,9 @@ def prospective_wrapup_attempt_request(
             force_unknown_reservation=True,
         ))[0]
 
+    # priced, never dispatched: the send's binding (``LLMClient.chat``), its record untouched, so a wire read only
+    # now (native Ollama) notes each original from the history the send's own notes read
+    messages, resolved = bind_for_target(messages, model, resolved, record=False)
     processing_preference = processing_on_target(resolved, processing_preference, processing_connection)
     target = {**resolved, "processing_preference": processing_preference,
               "chat_conversation_id": task_chat_conversation_id(task_id)}

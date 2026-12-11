@@ -2897,6 +2897,11 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
     text-overflow: ellipsis;
     white-space: nowrap;
 }
+.msg-routing-annotation[data-annotation-status="unanswered"] {
+    overflow: visible;
+    white-space: normal;
+    overflow-wrap: anywhere;
+}
 /* The receipt that names a room carries the Project reference on its own line, not in a second padded row. */
 .msg-routing-annotation.has-reference {
     display: flex;
@@ -3460,10 +3465,11 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
     min-height: calc(var(--space-5) + var(--space-1));
 }
 
-/* The root card's band: facts left, the command cluster right on the controls' height; when the two do not fit the
-   cluster wraps whole under the facts, so no fact is ever stranded under a button. It sits 12px under the card's
-   line and keeps the card's 16px inset below. With no receipt, fact or command it closes the card on its summary
-   (`> *`, never `:empty`, inside `:has()`: WebKit re-matches that when a late Continue lands). */
+/* The root card's band: facts left (the work's model first, then the telemetry line), the command cluster right on the
+   controls' height; when the two do not fit the cluster wraps whole under the facts, so no fact is ever stranded under
+   a button. It sits 12px under the card's line and keeps the card's 16px inset below. With no receipt, fact or command
+   it closes the card on its summary (`> *`, never `:empty`, inside `:has()`: WebKit re-matches that when a late
+   Continue lands). */
 .chat-live-card:not(.subagent):not([data-portal="1"]) > .chat-live-foot {
     flex-direction: row;
     flex-wrap: wrap;
@@ -3483,22 +3489,28 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
     margin-inline-start: auto;
 }
 
-/* The work's model fact stands on its own full-width row in the foot, above the telemetry and actions band
-   (card_model.js; DESIGN "A work's model on its card"). Hidden when the card has no live model fact, so
-   finished history cards keep one compact line. */
+/* The work's model is the first fact of the facts row, in its own slot just before the telemetry line (card_model.js;
+   DESIGN "A work's model on its card"), so a repaint of that line never moves it or the sheet it opened. Hidden when
+   the card has no live model fact: a finished card's telemetry line names its model in the same place. */
 .chat-live-model {
-    flex: 0 0 100%;
     display: flex;
     flex-wrap: wrap;
     align-items: center;
-    gap: var(--space-1) var(--space-2);
+    inline-size: max-content;
     min-width: 0;
+    max-width: 100%;
     font-size: var(--type-meta);
     line-height: var(--line-meta);
 }
 
 .chat-live-model[hidden] {
     display: none;
+}
+
+/* The band's own gap stands between the model and the telemetry line, so a wrap leaves no separator at a line's end.
+   A remote session's line keeps its own row above them. */
+.chat-live-card:not(.subagent):not([data-portal="1"]) > .chat-live-foot > .remote-session-line:has(~ .chat-live-model:not([hidden])) {
+    flex: 0 0 100%;
 }
 
 /* A Swarm root's receipt stays one line of its own, first in the foot (DESIGN "Composer owner controls"), the band under
@@ -4818,7 +4830,6 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
     right: var(--space-2);
 }
 .md-code-copy.is-copied { color: var(--status-ok-fg); }
-[data-window-words] .md-code-copy { display: none; }
 
 .md-code-block .hljs-comment,
 .md-code-block .hljs-quote { color: #8b8294; font-style: italic; }
@@ -6499,17 +6510,25 @@ body.keyboard-open .model-sheet[data-sheet="bottom"] {
 /* A fact line in the shared confirm dialog's content: what an Ultrafast is asked for (processing_choice.js). */
 .chat-model-sheet-fact { margin: 0 0 2px; color: var(--text-secondary); font-size: var(--type-meta); line-height: var(--line-meta); }
 
-/* A work's model on its card (card_model.js; DESIGN "A work's model on its card"): its own row in the foot above
-   the telemetry and actions band. Where the server offers the control it uses the shared `.btn.btn-sm.btn-default`
-   capsule (`.btn-warn` while on an amber fallback); without the control it is plain text. On a narrow card what
-   leads (the source, when shown) gives way before the model's name. */
+/* A work's model on its card (card_model.js; DESIGN "A work's model on its card"): the first fact of the facts row.
+   Where the server offers the control it is the shared quiet control, `.btn.btn-sm.btn-ghost`: its words stand on
+   the card's column and its body shows only under the pointer and the press (`.btn-warn` while on an amber
+   fallback). Without the control it is plain text. Dots join single-line source and tier labels; gaps part the
+   wrapping facts. On a narrow card the computer's label gives way before the model's name, and the source before it. */
 .chat-live-meta-part.card-model {
     display: inline-flex;
     flex-wrap: wrap;
     align-items: center;
-    gap: var(--space-1) var(--space-2);
+    gap: var(--space-1) var(--space-3);
     max-width: 100%;
     min-width: 0;
+}
+.card-model-run { display: inline-flex; align-items: center; min-width: 0; max-width: 100%; }
+button.card-model-fact.btn-ghost {
+    /* Keep the hover body symmetric; offset it into the gutter while its words stay in the facts column. */
+    --control-pad-x: var(--space-2);
+    position: relative;
+    inset-inline-start: calc(-1 * var(--space-2));
 }
 .card-model-fact {
     display: inline-flex;
@@ -6547,18 +6566,24 @@ button.card-model-fact {
 .card-model-mark { display: inline-flex; flex: 0 0 auto; color: var(--text-secondary); }
 .card-model[data-basis="fallback"] .card-model-mark { color: currentColor; }
 .card-model-mark .model-source-mark { width: 13px; height: 13px; }
-.card-model-name { display: flex; column-gap: var(--space-1); min-width: 0; white-space: nowrap; }
+/* The name shares a narrow card's deficit only after the computer label has yielded (its mark's own ellipsis,
+   clipped at its box): then the name itself gives way in the fact's row, its own source lead before its id, never
+   the mark, the tier pill or the caret. The whole device name stays in the fact's accessible name and Details' Agent row. */
+.card-model-name { display: flex; column-gap: var(--space-1); flex: 0 1 auto; max-width: 100%; min-width: 0; white-space: nowrap; }
 .card-model-lead { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--text-secondary); font-weight: 400; }
 .card-model[data-basis="fallback"] .card-model-lead { flex-shrink: 0; color: currentColor; font-weight: inherit; }
 .card-model-id { flex: 0 0 auto; min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
 .card-model-tail { flex: 0 0 auto; }
 .card-model-pill-tier { flex: 0 0 auto; white-space: nowrap; color: var(--text-secondary); font-weight: 400; }
-.card-model-computer { display: inline-flex; align-items: center; gap: var(--space-1); flex: 0 1 auto; min-width: 0; white-space: nowrap; color: var(--text-secondary); font-weight: 400; }
+/* A device name uses the room left by the model; keep two meta ems for its separator and glyph. */
+.card-model-computer { display: inline-flex; align-items: center; gap: var(--space-1); flex: 1 1 0; min-inline-size: 2em; max-inline-size: max-content; overflow: hidden; white-space: nowrap; color: var(--text-secondary); font-weight: 400; }
 .card-model-computer .computer-mark { min-width: 0; }
 .card-model[data-basis="fallback"] .card-model-computer { color: currentColor; }
 /* A fallback's line is read whole: it wraps instead of giving way, keeping 28px height on 1 line. */
 .card-model[data-basis="fallback"] .card-model-name {
+    flex-shrink: 1; /* A long name wraps in the space left by the mark and caret. */
     flex-wrap: wrap;
+    column-gap: var(--space-2);
     min-height: calc(var(--control-h-sm) - 2 * var(--space-1) - 2px);
     align-items: center;
 }
@@ -6581,15 +6606,17 @@ button.card-model-fact {
     overflow-wrap: anywhere;
 }
 .card-model-pop-line { margin: 0; }
-.card-model-served {
+/* A sample holds the receipt line open. A longer provider report scrolls in place instead of moving the choices. */
+.card-model-servedbox { position: relative; flex: 0 0 auto; padding: 0 var(--space-3) var(--space-1); }
+.card-model-served, .card-model-served-sizer {
     margin: 0;
-    padding: 0 var(--space-3) var(--space-1);
     color: var(--text-meta);
     font-size: var(--type-meta);
     line-height: var(--line-meta);
     overflow-wrap: anywhere;
 }
-.card-model-served:empty::before { content: "\00a0"; }  /* a held line keeps its height until its receipt arrives */
+.card-model-served { position: absolute; inset-block: 0 var(--space-1); inset-inline: var(--space-3); overflow: auto; }
+.card-model-served-sizer { visibility: hidden; }
 .card-model-cited { color: var(--user-sender); white-space: pre-wrap; }
 .card-model-cited-note { display: block; margin-top: var(--space-1); }
 /* An expanded quotation scrolls within the popover, leaving its toggle and model choices reachable. */
@@ -7310,9 +7337,11 @@ html[data-layout="stack"] .logs-card { padding: 0; background: none; box-shadow:
     line-height: var(--line-meta);
 }
 .storage-progress > .status-mark { align-self: flex-start; margin-top: calc((var(--type-meta) * var(--line-meta) - var(--mark-fact)) / 2); }
-/* The places a first count has already finished, under its progress line: nothing is summed yet. */
-.storage-first-count { display: grid; gap: var(--space-1); margin: var(--space-2) 0 0; padding: 0; list-style: none; }
-.storage-first-count > li { display: flex; justify-content: space-between; gap: var(--space-3); color: var(--text-meta); font-size: var(--type-meta); line-height: var(--line-meta); }
+/* What a running or unfinished count has measured, under the saved count's legend: nothing is summed. */
+[data-storage-bar]:not(:empty) + [data-storage-status] > :first-child { margin-top: var(--space-3); }
+.storage-measured { display: grid; gap: var(--space-1); margin: var(--space-2) 0 0; padding: 0; list-style: none; }
+.storage-measured > li { display: flex; justify-content: space-between; gap: var(--space-3); color: var(--text-meta); font-size: var(--type-meta); line-height: var(--line-meta); }
+.storage-measured > li > :last-child { flex-shrink: 0; white-space: nowrap; }  /* a long name wraps, never the size */
 
 /* The bar: five group shares of a finished count, a 2 px surface gap between neighbours (a 1 px
    card-colour border is invisible in light), no track: a finished count fills it. */
@@ -11296,7 +11325,7 @@ html[data-layout="stack"] .project-panel {
 /* The update description: Ouroboros's own account of the update this panel
    offers, kept after it lands as "What changed in this version". A fact block,
    so it is separated from the headline the way Recovery is — a rule, not a
-   card, with one small action (Check and describe, Write for the update just
+   card, with one small action (Describe this update, Write for the update just
    applied, or Check while a description is written); Rewrite waits in Details. */
 .updates-letter {
     display: flex;
@@ -11352,12 +11381,15 @@ html[data-layout="stack"] .project-panel {
     line-height: var(--line-meta);
     color: var(--text-meta);
 }
-/* What the update on offer brings over a review FAIL or no verdict: one host status sentence (`.ui-status`, warn)
-   above the prose, in the panel and in the Apply confirmation; ordinary wrapping text, never clipped. */
+/* The offer's review history, in the description's Details only (the Apply confirmation keeps its own in its Details):
+   one host status sentence (`.ui-status`, warn when it counts what went in over a review FAIL or no verdict), then
+   those items by name in the Updates facts list, a subject over its line; ordinary wrapping text, never clipped. */
 .updates-letter-over {
     margin: var(--space-2) 0 0;
     overflow-wrap: anywhere;
 }
+.updates-letter-over-names { margin-top: var(--space-2); }
+.updates-letter-over-names dd { white-space: pre-line; }
 .updates-letter-details {
     margin-top: var(--space-3);
     font-size: var(--type-meta);

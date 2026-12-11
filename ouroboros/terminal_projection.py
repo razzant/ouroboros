@@ -647,6 +647,18 @@ def _project_row(tid: str, row: dict, event: dict, ready: dict, *, delivery: dic
     role = str(row.get("role") or ("root" if is_root else "child"))
     parent = str(lineage["parent_task_id"] or "")
     chat_id = int(ready.get("chat_id", row.get("chat_id", event.get("chat_id", 0))) or 0)
+    from ouroboros.presence_recovery import call_start_failure, retained_turn_facts
+
+    if failure := call_start_failure(row):
+        from ouroboros.dialogue_provenance import presence_provenance_fields
+
+        # This room needs a visible System line, not a task card or an authored answer.
+        return {"ts": utc_now_iso(), "type": "terminal_incident", "direction": "system", "text": failure["detail"],
+                "task_id": tid, "chat_id": chat_id, "status": row["status"],
+                "summary_id": ready["summary_id"], "summary_kind": "terminal_root_projection",
+                "terminal_projection_token": ready["token"], "terminal_time": ready["terminal_time"],
+                "presence_recovery": retained_turn_facts(row, tid),
+                **presence_provenance_fields(row)}
     delivery = {key: value for key, value in (delivery or {}).items()
                 if key in ("state", "delivery_id", "chat_id", "preserved_path", "scope", "registry")}
     # Honest delivery state (owner 20:48): an exhausted or unknown delivery is a
@@ -702,8 +714,8 @@ def _project_row(tid: str, row: dict, event: dict, ready: dict, *, delivery: dic
         "status": row["status"], "outcome": outcome, "outcome_phase": phase, "outcome_final": True,
         "wake_silent": row.get("wake_silent") is True, "quiet_effective": quiet,
         **recorded_task_name(row),
-        **{key: row[key] for key in ("wake_summary", "fold_read", "read_spans", "schedule_name")
-           if row.get(key) and not (report and key == "wake_summary")},
+        **{key: row[key] for key in ("wake_summary", "wake_summary_own", "fold_read", "read_spans", "schedule_name")
+           if row.get(key) and not (report and key.startswith("wake_summary"))},
         **({} if report else summary_name_word(row)),  # from the whole result, which this row does not keep
         "outcome_authority": "canonical_task_result_after_finalization",
         # Memory stamps copy the recorded objective; readers interpret it using answer provenance.
@@ -1120,9 +1132,10 @@ def settle_terminal_projection(drive_root: Any, task_id: str, *, task: dict | No
                 return SETTLEMENT_DEFERRED
             effective = {**(task or {}), **stored, "id": tid}
             done = {**(event or {}), **stored, "ts": ready["task_done_ts"], "chat_id": ready["chat_id"]}
+            from ouroboros.presence_recovery import call_start_failure
             from ouroboros.task_finalization import quiet_finish
 
-            already_quiet = quiet_finish(stored)
+            already_quiet = bool(call_start_failure(stored)) or quiet_finish(stored)
             if not already_quiet:
                 source_delivery = current_answer_delivery(
                     drive_root, {**stored, "task_id": tid}, stored.get("terminal_delivery"), receipts=receipts,

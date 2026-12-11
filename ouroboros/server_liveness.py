@@ -340,12 +340,19 @@ def _release_delivery(event_q: Any, evt: Any) -> None:
 
     A bus without the membership (a plain queue in a test, an older proxy) or a
     broken manager connection must not turn a handled event into a loop error;
-    the replay duty reads an unobservable membership as unknown anyway."""
+    the replay duty reads an unobservable membership as unknown anyway. The same
+    receipt releases the send's derived answer key (``outstanding_answers_task``),
+    so the membership an unanswered-words settlement reads covers queued and
+    handled exactly as long as the handler could still be writing the row."""
+    from supervisor.event_observation import outstanding_answers_task
+
     delivery_id = str(evt.get("delivery_id") or "") if isinstance(evt, dict) else ""
-    if not delivery_id:
-        return
+    task_id = outstanding_answers_task(evt) if isinstance(evt, dict) else ""
     try:
-        event_q.release_delivery(delivery_id)
+        if delivery_id:
+            event_q.release_delivery(delivery_id)
+        if task_id:
+            event_q.release_answers_delivery(task_id)
     except Exception as exc:
         failure_class = type(exc).__name__
         if failure_class not in _RELEASE_FAILURES_SEEN:

@@ -472,7 +472,7 @@ def test_rejoined_private_main_contact_keeps_the_revision_it_answered(tmp_path, 
 
     monkeypatch.setattr("ouroboros.task_store.patch_document", fake_patch)
     monkeypatch.setattr("ouroboros.tool_access.canonical_data_root", lambda _ctx: tmp_path)
-    monkeypatch.setattr(owner_delivery, "stamp_lineage", lambda *_a: None)
+    monkeypatch.setattr(owner_delivery, "stamp_lineage", lambda *_a, **_kw: None)
     monkeypatch.setattr(owner_delivery, "lands_with_my_human", lambda *_a: True)
     ctx = types.SimpleNamespace(task_id="t", messages=[], pending_events=[], event_queue=queue.Queue(),
                                 drive_root=tmp_path, task_metadata={},

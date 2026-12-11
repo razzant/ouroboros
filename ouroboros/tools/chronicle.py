@@ -79,6 +79,7 @@ from ouroboros.tool_call_log import chronicle_lead_metadata
 from ouroboros.tools.arg_feedback import with_argument_notes
 from ouroboros.tools.registry import ToolEntry
 from ouroboros.tools.tool_result import ToolResult, _publish_tool_result, completed_local_read
+from ouroboros.unanswered_owner_mail import unanswered_row_facts
 from ouroboros.utils import utc_now_iso
 
 _ORDER = "older to newer"
@@ -357,8 +358,8 @@ def host_stamp(root: Any, task_ids: Iterable[Any], *, rows: Iterable[Any] = ()) 
 
 def _quote_resolver(root: Path, lineage: Dict[str, Any],
                     positions: Optional[Dict[str, int]] = None) -> QuoteResolver:
-    """``address -> (the row's quotable words, author kind)`` for ``verify_quotes``; reads chat, takes no lock.
-    The words are ``quote_words``: never a host label rendered beside a typed reaction carrier's own text."""
+    """``address -> (sources, author kind)`` for ``verify_quotes``; reads chat, takes no lock. The sources are
+    ``quote_parts``, one per field, ``()`` when the row holds none of its speaker's words (a press, a host's card)."""
     def resolve(address: Any) -> Optional[Tuple[QuoteSource, str]]:
         try:
             row, found = chat_chain.resolve_row(root, address)
@@ -868,6 +869,7 @@ def _read_rows(root: Path, room: str, bounds: Dict[str, Any], start: int, limit:
         return header + " " + body
 
     kept, texts, exhausted = _collect(source, render, limit)
+    texts = unanswered_row_facts(root, kept, texts)  # #5099: the host fact beside my human's words
     if not kept and (offset or fingerprint):
         raise ValueError("row window no longer resolves; restart from start=0 without fingerprint")
     if gaps:
@@ -1229,14 +1231,18 @@ def _source_texts(ctx: Any, root: Path, ref: Dict[str, Any]) -> List[str]:
     return texts
 
 
-def _task_final_text(root: Path, task_id: str) -> str:
-    """The task's last outgoing row in chat: its final words to people (``quote_words``). A wordless reaction
-    receipt is a gesture, no words, so the words before it stay final."""
-    final = ""
+def _task_final_quote_parts(root: Path, task_id: str) -> tuple[str, ...]:
+    """The task's last own words, a quiz's fields apart; skip known host cards, not quizzes of unknown authorship."""
+    from ouroboros.answer_facts import question_parts  # D15->D09 is lazy-only
+
+    final = ()
     for _address, row, _pos in chat_chain.iter_rows(root):
         if (str(row.get("task_id") or "") == task_id and str(row.get("direction") or "") in ("out", "outgoing")
                 and not wordless_reaction(row)):
-            final = quote_words(row, root)
+            if row.get("type") != "quiz":
+                final = (quote_words(row, root),)
+            elif (parts := question_parts(row, root)) != ():
+                final = parts or ()
     return final
 
 
@@ -1256,7 +1262,7 @@ def _mark_target(ctx: Any, root: Path, store: ChronicleStore, a: Dict[str, Any])
             return None, None, "quote_mismatch"
         return found["address"], None, ""
     if a["task_id"]:
-        if quote and quote not in _task_final_text(root, str(a["task_id"])):
+        if quote and not any(quote in part for part in _task_final_quote_parts(root, str(a["task_id"]))):
             return None, None, "quote_mismatch"
         return {"kind": "task", "task_id": str(a["task_id"])}, None, ""
     ref = a["source_ref"]

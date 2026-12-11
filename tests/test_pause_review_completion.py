@@ -462,7 +462,9 @@ def direct_commit(paused_env, monkeypatch):
     """Real commit handler/stage/parallel review; preparation and Git effects are inert.
 
     The model still crosses the physical-attempt ledger and final sender handoff.
-    No subprocess, commit, tag, push, provider or production state is touched.
+    No commit, tag, push, provider or production state is touched. The candidate is a real Git checkout whose index
+    stages ``candidate.py`` as its working file holds it: the stage cycle's own read-only check that the selected
+    working files still match the index (#5180) reads Git, and fails closed where it cannot.
     """
     from types import SimpleNamespace
 
@@ -470,10 +472,12 @@ def direct_commit(paused_env, monkeypatch):
     from ouroboros.tools import git, parallel_review, review
     from ouroboros.tools.scope_review_contract import SCOPE_REQUIRED_ITEMS
     from ouroboros.triad_review import REVIEW_TWO_PART_OBJECT_CONTRACT
+    from tests._workspace_git import git as run_git, git_repository
 
     f = paused_env
-    f.ctx.repo_dir = f.root / "candidate"
-    f.ctx.repo_dir.mkdir()
+    f.ctx.repo_dir = git_repository(f.root / "candidate")
+    (f.ctx.repo_dir / "candidate.py").write_text("value = 1\n", encoding="utf-8")
+    run_git(f.ctx.repo_dir, "add", "candidate.py")
     f.ctx.current_task_type = "task"
     f.ctx.emit_progress_fn = lambda *_a, **_kw: None
     effects, records, locks = [], [], []
