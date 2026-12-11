@@ -217,6 +217,47 @@ test('a part that scrolls inside the feed is a reading moment; dispose ends it',
     assert.equal(listeners.length, 0);
 });
 
+// Laid out inside a scroll event, WebKit can drop that part's own scroll anchoring: the part's scroll is read on its
+// frame, once for the scrolls before it. A room that hides or goes first (chat.js leave, destroy) takes that moment as
+// it begins, while it still shows; what it says then is the room's (`shown`, as chat.js answers it: false once it has
+// left), so a room already out of sight is credited nothing. Disposal reads nothing.
+test('a part\'s scroll is read on its frame, once; a room leaving takes it while it still shows, and disposal reads nothing', () => {
+    const frames = new Map();
+    let ids = 0;
+    const prior = [globalThis.requestAnimationFrame, globalThis.cancelAnimationFrame];
+    globalThis.requestAnimationFrame = (fn) => { frames.set(++ids, fn); return ids; };
+    globalThis.cancelAnimationFrame = (id) => frames.delete(id);
+    try {
+        for (const [ending, read] of [['frame', true], ['leaving', true], ['out of sight', false], ['disposed', false]]) {
+            const { posted, post } = recorder();
+            const block = wideBlock({ scrollWidth: 700 });
+            const view = feedOf([{ address: 'row:1@s#scrolled', revisions: { 1: 24, 5551: 14 }, top: 150, height: 260, parts: [block] }]);
+            const listeners = [];
+            view.feed.addEventListener = (type, listener) => listeners.push(listener);
+            view.feed.removeEventListener = () => listeners.splice(0);
+            let shows = true, measured = 0;
+            const rect = view.feed.getBoundingClientRect;
+            view.feed.getBoundingClientRect = () => { measured++; return rect(); };
+            const tracker = createSharedReadTracker({ chatId: 5551, feed: view.feed, band: view.band, shown: () => shows, post });
+            tracker.sample();
+            block.scrollLeft = 140;
+            listeners[0]({ target: view.feed });
+            assert.equal(frames.size, 0, 'the feed\'s own scroll is the receipt\'s moment');
+            listeners[0]({ target: block });
+            listeners[0]({ target: block });
+            assert.deepEqual({ posted, frames: frames.size }, { posted: [], frames: 1 }, 'nothing is read inside the event');
+            const before = measured;
+            if (ending === 'frame') for (const [id, fn] of [...frames]) { frames.delete(id); fn(); }
+            if (ending === 'leaving') { tracker.flush(); shows = false; }
+            if (ending === 'out of sight') { shows = false; tracker.flush(); }
+            if (ending === 'disposed') tracker.dispose();
+            assert.deepEqual({ posted, frames: frames.size }, { posted: read ? ['row:1@s#scrolled'] : [], frames: 0 }, ending);
+            if (!read) assert.equal(measured, before, `${ending}: nothing measured`);
+            tracker.dispose();
+        }
+    } finally { [globalThis.requestAnimationFrame, globalThis.cancelAnimationFrame] = prior; }
+});
+
 test('an older preferences answer arriving last never takes back a message read in full', () => {
     const dispose = onReadAheadChange(() => {});
     noteReadAhead({ read_ahead_revisions: { 1: [[30, 30]], 7001: [[5, 5]] } });   // the newer answer (m3 read)

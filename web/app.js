@@ -235,6 +235,7 @@ function commitPage(pageName, options = {}) {
         // Main behind another page: a document it opened closes, what it plays goes on; a Project over it keeps its
         // selection now, as the page shown next takes focus (which ends a selection in WebKit).
         if (state.activePage === 'chat') { mainChat?.closeTransient?.(); rooms.suspend(mainChat); rooms.rememberSelection(projectInstances.get(navState.activeProjectId)); }
+        restorePlaces.take();  // the scrolls of the page going, still waiting for their frame (page_places.js)
         document.querySelectorAll('.page').forEach(p => p.classList.remove('active'));
         document.getElementById(`page-${pageName}`)?.classList.add('active');
         state.activePage = pageName;
@@ -1522,7 +1523,7 @@ ws.on('projects_changed', (msg) => {
 setInterval(function pollShownRoomState() { if (state.activePage === 'chat' && !document.hidden) refreshProjectsNav(false); }, 3000);
 setInterval(() => { if (!document.hidden && state.activePage !== 'chat') refreshProjectsNav(false); }, 20000);
 settingsControls = initSettings({ ...ctx, layers });
-dashboardControls = initDashboard({ ...ctx, layers });
+dashboardControls = initDashboard({ ...ctx, layers, places: restorePlaces });
 logsControls = initLogs({ ...ctx, mount: document.getElementById('dashboard-panel-logs'), setControls: dashboardControls.setControls });
 evolution = initEvolution({ ...ctx, mount: document.getElementById('dashboard-panel-evolution') });
 const tabAnswer = (tab) => (answer) => dashboardControls.setTabAnswer(tab, answer);

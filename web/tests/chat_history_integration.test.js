@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createChatInstance } from '../modules/chat.js';
-import { installDom, restoreDom, ElementStub, PREVIEW_SCOPE, toastMessages, walkCard } from './chat_dom_fixture.js';
+import { installDom, nextFrame, restoreDom, ElementStub, PREVIEW_SCOPE, toastMessages, walkCard } from './chat_dom_fixture.js';
 import { previewEntryKey, PREVIEW_FAMILY, PREVIEW_KEY, PREVIEW_RECORD } from '../modules/chat_preview.js';
 import { roomSocket } from '../modules/room_retire.js';
 
@@ -2691,6 +2691,7 @@ test('a repeated physical down returns again after passive focus scrolling witho
     assert.equal(atBottom(f), true);
     f.messages.scrollTop = 0; // focus/selection autoscroll: no wheel, swipe or navigation key
     for (const handler of f.messages.listeners.get('scroll')) handler({ target: f.messages });
+    nextFrame();  // that scroll is read on its frame: a move away from the newest message, never pulled back to it
     assert.equal(atBottom(f), false);
     pressLatest(); await drain();
     const returned = atBottom(f);

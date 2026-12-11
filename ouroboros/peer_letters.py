@@ -670,7 +670,8 @@ def _speech_check(root: Any, place_id: str, *, link_id: str = "", kind: str = "o
     ``unknown`` (a store, the control or the rules cannot be read now), ``link_gone`` (no link of this place names
     this one any more: unconnected, revoked, another link), ``link_paused`` (its link carries no words now: Paused,
     its code unconfirmed, not marked mine), ``link_silent`` (the place is not Active) or ``panic_hold``."""
-    from ouroboros.peer_links import CONNECTOR, PeerLinkError, effective_permissions, link_of_place
+    from ouroboros.peer_link_store import PeerLinkError
+    from ouroboros.peer_links import CONNECTOR, effective_permissions, link_of_place
     from ouroboros.place_projection import linked_speech_switch_state
     from ouroboros.places import STATE_ACTIVE, PlaceError, place_records
 
@@ -842,7 +843,7 @@ def note_reply_approved(root: Any, place: Any, task_id: str, text: str, before: 
     read ahead of it, ``reply_basis``), so it leaves only under those rules and a restart still finds it owed. Rules
     that changed during the reading (``after`` differs) or could not be read leave the words unapproved, as does a
     record that cannot be written: held at their send, never sent unread."""
-    from ouroboros.peer_links import PeerLinkError, record_owed
+    from ouroboros.peer_link_store import PeerLinkError, record_owed
 
     if not text or not task_id:
         return

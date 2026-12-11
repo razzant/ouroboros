@@ -327,6 +327,7 @@ export function createChatInstance({
     let visit = 0, historyReadAbort = null, outageAway = null;
     const isInstanceVisible = () =>
         !leaving && Boolean(messagesDiv) && messagesDiv.offsetParent !== null && !document.hidden;
+    const isProtected = (node) => historyNodeIsProtected(node, messagesDiv);
     const LIVE_CARD_CAP = 200;
     const liveCardBound = createLiveCardBound(LIVE_CARD_CAP);
     const liveCardRecords = new Map();
@@ -512,8 +513,9 @@ export function createChatInstance({
         forget: forgetLiveCard, show: ensureLiveCardVisible, expanded: setLiveCardExpanded,
         renamed: (record) => (portals.relabel(record), syncCardHeadline(record)), activity: currentActivity,
         expand: (record) => { setLiveCardExpanded(record, true); hydrateShownDetails(record); revealChildDetails(record); }, meta: renderLiveCardMeta });
+    const flowTop = (node) => reading.flowTop(node);
     const rowMenu = createChatRowMenu({ feed: messagesDiv, replies, cardOf: (id) => liveCardRecords.get(id),
-        readControls: cardOffer, afterAction: reread, addressRow: chatDecision.addressRow });
+        readControls: cardOffer, afterAction: reread, addressRow: chatDecision.addressRow, flowTop });
 
     let childHoldRead = false;
     async function refreshChildProjectHolds() {
@@ -594,7 +596,7 @@ export function createChatInstance({
 
     const band = () => readBand(messagesDiv, pageHeader, inputArea);
     const { captureVisibleTimelineAnchor, restoreVisibleTimelineAnchor, serializeTimelineAnchor, anchorOwnersReady } =
-        createTimelineAnchors({ messagesDiv, liveCardRecords, band });
+        createTimelineAnchors({ messagesDiv, liveCardRecords, band, flowTop });
     // Far rows skipped once laid out (style.css); a restyle may change every row's size at once, and the reading owner
     // places the passage again.
     let rowSleep = createRowSleep({ feed: messagesDiv, onRestyle: () => reading.reflow() });
@@ -609,6 +611,7 @@ export function createChatInstance({
         anchors: { serialize: serializeTimelineAnchor, restore: restoreVisibleTimelineAnchor, capture: captureVisibleTimelineAnchor },
         // A settled place is where the reader is (the read receipt).
         changed: () => { syncLoadOlderControl(); updateScrollButton(); readReceipt.note({ discrete: true }); },
+        afterScroll: () => { settleHistoryViewport(); readReceipt.note(); },
     });
 
     function withStableViewport(mutate, options) { return reading.mutate(mutate, options); }
@@ -1029,7 +1032,7 @@ export function createChatInstance({
     }
 
     // A bubble whose row a card takes leaves; one the reader holds waits for its release.
-    function leaveBubble(row, old, held = historyNodeIsProtected(old, messagesDiv)) {
+    function leaveBubble(row, old, held = isProtected(old)) {
         if (held) return !pendingHistoryUpserts.set(row.history_id, row);
         pendingHistoryUpserts.delete(row.history_id);
         releaseMessageNode(old); seenMessageKeys.delete(`history:${row.history_id}`);
@@ -2066,7 +2069,7 @@ export function createChatInstance({
                     // A retained successor still owns this physical episode's content/controller.
                     || record.episodeDisclosure?.isConnected
                     || (!record.finished && !record.historicalUnavailable)
-                    || historyNodeIsProtected(record.root, messagesDiv));
+                    || isProtected(record.root));
         });
         for (const id of due) {
             forgetLiveCard(id);
@@ -2459,13 +2462,12 @@ export function createChatInstance({
     }
     // Dynamic CSS reserve keeps the absolute composer from covering messages.
 
-    // Scroll events observe position; only positive navigation changes follow intent.
-    messagesDiv?.addEventListener('scroll', () => { reading.scroll(); settleHistoryViewport(); readReceipt.note(); }, { passive: true });
-    // An image's load reflows in the next frame, after its scroll events: a load between a move (a wheel step, a
-    // scrollIntoView) and the scroll event it still owes would else restore the anchor of the place just left.
+    // A scroll is read on its frame (reading.observe); only navigation changes follow intent.
+    messagesDiv?.addEventListener('scroll', reading.observe, { passive: true });
+    // An image's load reflows next frame, once its scrolls were read, unless the place holds (reading.held).
     let loadReflowQueued = false;
     messagesDiv?.addEventListener('load', () => {
-        if (loadReflowQueued) return;
+        if (loadReflowQueued || reading.held) return;
         loadReflowQueued = true;
         requestAnimationFrame(() => { loadReflowQueued = false; if (!destroyed) reading.reflow(); });
     }, true);
@@ -2661,11 +2663,11 @@ export function createChatInstance({
         ...[...pageHistoryIds.values()].flatMap(ids => [...ids])]);
     function isHistoryPageProtected(descriptor) {
         const ids = pageHistoryIds.get(descriptor.id) || new Set();
-        if (historyStamps(messagesDiv).some(([id, node]) => ids.has(id) && historyNodeIsProtected(node, messagesDiv))) return true;
+        if (historyStamps(messagesDiv).some(([id, node]) => ids.has(id) && isProtected(node))) return true;
         return [...liveCardRecords.values()].some(record =>
             [...(record.historyIds || [])].some(id => ids.has(id))
             && (Boolean(record.modelEl?.querySelector?.('[aria-expanded="true"]'))
-                || [record.summaryButtonEl, record.footEl, record.reviewsHostEl, record.episodeDisclosure].some(node => historyNodeIsProtected(node, messagesDiv))));
+                || [record.summaryButtonEl, record.footEl, record.reviewsHostEl, record.episodeDisclosure].some(isProtected)));
     }
 
     // One retirement path per message node: media, decision views and markdown go with it.
@@ -2685,7 +2687,7 @@ export function createChatInstance({
         const kept = keepSelection(document);
         const heldCards = new Set([...liveCardRecords].filter(([, record]) => ([...(record.historyIds || [])].some(key => due.has(key))
             || record.items.some(item => due.has(item.historyId || item.sourceHistoryId)))
-            && [record.root, record.episodeDisclosure].some(node => historyNodeIsProtected(node, messagesDiv))).map(([id]) => id));
+            && [record.root, record.episodeDisclosure].some(isProtected)).map(([id]) => id));
         for (const id of ids) {
             if (retained.has(id)) { pendingHistoryEvictions.delete(id); continue; }
             const nodes = byId.get(id) || [];
@@ -2841,7 +2843,7 @@ export function createChatInstance({
         settleHistoryViewport();
         const snapshot = historyPager.getState();
         if (snapshot.loading || snapshot.error || !snapshot.initialized) return;
-        if (direction < 0 && messagesDiv.scrollTop < 80 && snapshot.canOlder) void historyPager.edge('older');
+        if (direction < 0 && reading.fromStart < 80 && snapshot.canOlder) void historyPager.edge('older');
         else if (direction > 0 && snapshot.canNewer) {
             // Only an unambiguous page-owned island has a physical edge. A
             // mixed card has no chronological boundary: use the same button.
@@ -2859,7 +2861,7 @@ export function createChatInstance({
     function retryHistoricalUpserts() {
         if (destroyed || leaving) return;
         const ready = [...pendingHistoryUpserts.values()].filter(row =>
-            !historyNodes(row.history_id).some(node => historyNodeIsProtected(node, messagesDiv)));
+            !historyNodes(row.history_id).some(isProtected));
         if (ready.length) applyHistoryMessages(ready, { archived: true });
     }
     document.addEventListener('selectionchange', retryHistoricalUpserts);
@@ -3362,6 +3364,7 @@ export function createChatInstance({
         forgetWindowReturn,
         leave: (windowHidden = false) => {
             if (leaving) return;
+            sharedRead.flush();
             if (windowHidden) windowReturn.hold(windowFollower() && reading.nearBottom(), presentHeld());
             roomProfile.left();  // copies shown on the core's word leave the feed, kept (chat_preview.js)
             catchUp.cancel();  // its return reads, and says so, anew
@@ -3371,6 +3374,7 @@ export function createChatInstance({
             roomWork?.leave(); keepPlace(); leaving = true; visit += 1; historyControls.hideNotice();
             readReceipt.cancel(); historyReadAbort?.abort(); historyPager.suspend(); historyResyncScheduler.cancel();
             rowSleep.destroy(); chatResizeObserver?.disconnect(); reviewHydrator.suspend(); replies.search.close();
+            reading.suspend();
         },
         stay: () => {
             if (!leaving || destroyed) return;
@@ -3388,6 +3392,7 @@ export function createChatInstance({
         // Release resources before removing the DOM; late callbacks see `destroyed`.
         destroy() {
             if (destroyed) return;
+            sharedRead.flush();
             windowReturn.drop(); earlyRows.destroy();
             destroyed = true;
             catchUp.cancel();

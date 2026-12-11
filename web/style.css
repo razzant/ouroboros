@@ -2479,6 +2479,10 @@ html[data-layout="stack"] :is(.project-panel, .chat-instance-panel) {
     --chat-feed-top: calc(var(--chat-top-reserve, var(--chat-header-reserve, 56px)) + var(--chat-find-reserve, 0px));
     padding-top: var(--chat-feed-top);
     scroll-padding-top: var(--chat-feed-top);
+    /* The place read is one owner's (chat_reading_position.js): whatever changes size (a picture's bytes, a card, any
+       part), the line read is kept by as much as it moved, so no engine's scroll anchoring picks a line of its own, and
+       none is missing where an engine has none (DESIGN "History edges"). A box inside the feed keeps its own. */
+    overflow-anchor: none;
     scroll-padding-bottom: max(var(--chat-input-reserve, 108px),
         var(--chat-composer-height, 92px) + var(--control-h-float) + var(--space-2) - var(--composer-air, 24px));
     padding-bottom: 0;
@@ -2506,6 +2510,18 @@ html[data-layout="stack"] :is(.project-panel, .chat-instance-panel) {
     contain-intrinsic-size: auto 160px;
 }
 
+/* While a key's page or a finger still moves the feed, the reading owner keeps the place by moving the feed's content,
+   not its scroll, as a write would stop that move: an empty first box takes it (--feed-owed, set on the feed until it
+   rests, then written into its scroll in that task), its margin below giving back the column's gap. In the flow, so
+   the feed's end moves with its rows: a move run on to the end meets the end it shows, nothing to settle there (rows
+   drawn by a transform leave the end where they lie in the flow). */
+:is(#chat-messages, .chat-messages)::before {
+    content: '';
+    flex: 0 0 0;
+    margin-top: var(--feed-owed, 0px);
+    margin-bottom: calc(-1 * var(--chat-feed-gap));
+}
+
 /* Lazy rows while the column's width keeps moving (a live window resize, the sidebar's or a Project panel's handle):
    chat_reading_position.js marks the feed [data-resizing], and the browser lays out only the rows near the screen;
    every other row keeps the size it was last laid out at (the `auto` above remembers it; 160px stands in only for a
@@ -2517,9 +2533,9 @@ html[data-layout="stack"] :is(.project-panel, .chat-instance-panel) {
 
 /* Rows asleep at rest (chat_row_sleep.js; owner 20.10, 3A): a bubble or work card laid out at the feed's width with
    everything in it, and more than a screen from the view, is skipped and keeps that size, its own; a row that
-   changes, comes near the view, a new width, theme or fonts wake it. Only such rows: a row that takes its real size
-   only as it nears the screen moves the passage being read in WebKit, as does a contained row near the view (WebKit's
-   scroll anchoring then fails); landings, history pages and the bottom are measured against exact rows
+   changes, comes near the view, a new width, theme or fonts wake it. Only such rows: a row that took its real size
+   only as it neared the screen would change the feed's geometry each time the reader came near it, and a contained
+   row near the view clips what reaches past it; landings, history pages and the bottom are measured against exact rows
    (tests/test_chat_lazy_rows_browser.py, tests/test_chat_row_sleep_browser.py). With the rows far away skipped,
    moving the room card under the drawer no longer restyles and repaints the whole feed. */
 :is(#chat-messages, .chat-messages) > [data-laid] {
@@ -8562,9 +8578,12 @@ dialog .confirm-dialog.is-simple {
     max-height: none;
 }
 
+/* A token with no break in it (a key fingerprint the owner compares) wraps inside the dialog's measure, its characters
+   as they are, never past the phone's edge. */
 .confirm-dialog .ui-modal-body p {
     margin: 0;
     white-space: pre-line;
+    overflow-wrap: anywhere;
 }
 
 /* A dialog carrying rendered prose (the update description before Apply) reads at a wider
