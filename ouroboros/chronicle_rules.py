@@ -5,29 +5,32 @@ batch's earlier records included) and answers a ``PublishResult`` refusal or Non
 (``conflict_ids``), the current revision or room head and a short ``detail``; it never carries record text.
 
 The class holds no state and reads the journal's projection only through the store that inherits it, which
-supplies ``_get``, ``_status``, ``_revisions``, ``_unfolded``, ``_by_sequence``, ``_interpret`` and
-``_source_version`` over the same connection. The vocabulary the rules check lives here: the record kinds, the
-author kinds, which focus roles are delegated, and what marks a late review.
+supplies ``_get``, ``_status``, ``_revisions``, ``_unfolded``, ``_by_sequence``, ``_interpret``,
+``_source_version`` and ``_holders`` over the same connection. The vocabulary the rules check lives here: the
+record kinds, the author kinds, which focus roles are delegated, and what marks a late review.
 """
 from __future__ import annotations
 
 import json
-from typing import Any, Dict, Mapping, NamedTuple, Optional, Tuple
+from typing import Any, Dict, Iterable, Mapping, NamedTuple, Optional, Tuple
 
 KINDS = frozenset({"page", "part", "note", "correction", "decision", "mark", "mark_view", "mark_release",
-                   "legacy", "gap", "activation", "account", "selection"})
+                   "legacy", "gap", "activation", "account", "selection", "telling"})
 AUTHOR_KINDS = frozenset({"mind", "helper", "host", "legacy_helper", "source_author"})
-CORRECTABLE = frozenset({"page", "part", "note", "legacy", "gap", "account"})
+CORRECTABLE = frozenset({"page", "part", "note", "legacy", "gap", "account", "telling"})
+DRAFTABLE = ("page", "part", "telling")  # written by the mind or drafted by a helper; a decision accepts or withdraws one
 _FOLDABLE = frozenset({"page", "part", "legacy"})
-_TEXT_KINDS = frozenset({"page", "part", "note", "correction", "mark", "account"})
+# What a telling stands over by id (``over.tellings``); rows and notes go by ref, each in its room (``over.rooms``).
+_HOLDABLE = frozenset({"page", "part", "legacy", "account", "telling"})
+_TEXT_KINDS = frozenset({"page", "part", "note", "correction", "mark", "account", "telling"})
 _CHUNK = 500
 
 
 class PublishResult(NamedTuple):
     """Outcome of one publication; ``reason`` is ``saved``, ``unchanged`` or a typed refusal.
 
-    Refusals: ``revision_required``, ``revision_conflict``, ``already_sealed``,
-    ``already_folded``, ``quote_mismatch``, ``target_missing``, ``not_integrator``, ``invalid``. A
+    Refusals: ``revision_required``, ``revision_conflict``, ``already_sealed``, ``already_folded``,
+    ``already_held``, ``quote_mismatch``, ``target_missing``, ``not_integrator``, ``invalid``. A
     refusal names ids (``conflict_ids``), the current revision or room head, and
     a short ``detail``; it never carries record text.
     """
@@ -64,6 +67,15 @@ def is_late_review_mark(mark: Any) -> bool:
     return isinstance(author, Mapping) and author.get("kind") == "host" and author.get("operation") == LATE_REVIEW_OPERATION
 
 
+def offers(author: Any, members: Iterable[Any]) -> bool:
+    """A delegated child's or nanny's telling over a record the mind wrote is an offer (``metadata.candidate``): it
+    takes nothing until an integrating focus accepts it. Over rows, notes, legacy sections and helpers' drafts it
+    acts at once, as its pages do; so does a helper without a delegated focus (the Light writer), as its parts do."""
+    return (mapping(author).get("kind") == "helper"
+            and mapping(mapping(author).get("focus")).get("role") in DELEGATED_FOCUS_ROLES
+            and any(mapping(mapping(member).get("author")).get("kind") == "mind" for member in members))
+
+
 def _author_problem(author: Any, kind: Any = None) -> str:
     if not isinstance(author, dict) or author.get("kind") not in AUTHOR_KINDS:
         return "author.kind is one of " + ", ".join(sorted(AUTHOR_KINDS))
@@ -90,10 +102,11 @@ class RecordRules:
             return refuse("invalid", "metadata.transfer is only valid on legacy records")
         if kind in _TEXT_KINDS and not nonblank(record.get("text")):
             return refuse("invalid", f"a {kind} needs text")
-        if kind in ("page", "part") and record["author"]["kind"] not in ("mind", "helper"):
+        if kind in DRAFTABLE and record["author"]["kind"] not in ("mind", "helper"):
             return refuse("invalid", f"a {kind} is written by the mind, or drafted by a helper")
-        if kind in ("page", "part", "account") and record.get("quotes") and not quotes_verified:
-            return refuse("quote_mismatch", "quotes are verified by publish_page/publish_part/publish_account")
+        if kind in (*DRAFTABLE, "account") and record.get("quotes") and not quotes_verified:
+            return refuse("quote_mismatch", "quotes are verified by the record's own publisher (publish_page, "
+                          "publish_part, publish_account, publish_telling)")
         rule = getattr(self, "_rule_" + kind, None)
         return rule(db, record) if rule else None
 
@@ -115,17 +128,23 @@ class RecordRules:
                 isinstance(refs, list) and refs and all(nonblank(ref) for ref in refs) for refs in rooms.values())
                 and {ref for refs in rooms.values() for ref in refs} == set(rows)):
             return refuse("invalid", "covers.rooms maps each room of a conversation page to its refs, together its rows")
-        sealed = set()
-        for each, refs in (rooms or {room: rows}).items():
-            for start in range(0, len(refs), _CHUNK):
-                chunk = refs[start:start + _CHUNK]
-                sealed.update(page for (page,) in db.execute(
-                    "SELECT DISTINCT page_id FROM page_rows WHERE room=? AND row_ref IN (%s)" % ",".join("?" * len(chunk)),
-                    (str(each), *chunk)))
+        sealed = self._sealers(db, rooms or {room: rows})
         if sealed:
             return refuse("already_sealed", "the page's set intersects rows another page of this room seals",
                           conflict_ids=self._by_sequence(db, sealed))
         return None
+
+    @staticmethod
+    def _sealers(db, rooms) -> set:
+        """Ids of the acting records that seal any of these refs, each in its room (``page_rows``)."""
+        sealed = set()
+        for room, refs in rooms.items():
+            for start in range(0, len(refs), _CHUNK):
+                chunk = refs[start:start + _CHUNK]
+                sealed.update(page for (page,) in db.execute(
+                    "SELECT DISTINCT page_id FROM page_rows WHERE room=? AND row_ref IN (%s)" % ",".join("?" * len(chunk)),
+                    (str(room), *chunk)))
+        return sealed
 
     def _rule_part(self, db, record):
         covers, room = record.get("covers"), record["room_id"]
@@ -145,6 +164,11 @@ class RecordRules:
             "SELECT part_id FROM folded WHERE member_id IN (%s)" % ",".join("?" * len(ids)), ids)}
         if holders:
             return refuse("already_folded", "a member is already folded into a part",
+                          conflict_ids=self._by_sequence(db, holders))
+        holders = {telling for (telling,) in db.execute(
+            "SELECT holder_id FROM held_by WHERE member_id IN (%s)" % ",".join("?" * len(ids)), ids)}
+        if holders:
+            return refuse("already_held", "a member stands under a telling: it is no longer its room's to fold",
                           conflict_ids=self._by_sequence(db, holders))
         run = self._unfolded(db, room, kinds.pop())
         places = sorted(run.index(i) for i in ids)
@@ -170,12 +194,13 @@ class RecordRules:
         if target is None:
             return refuse("target_missing", conflict_ids=(str(record.get("target_id", "")),))
         if target["kind"] not in CORRECTABLE or target["room_id"] != record["room_id"]:
-            return refuse("invalid", "a correction targets a page, part, note, legacy or gap record of its room")
+            return refuse("invalid", "a correction targets a page, part, telling, account, note, legacy or gap "
+                          "record of its room")
         return None
 
     def _rule_decision(self, db, record):
         if mapping(record["author"].get("focus")).get("role") in DELEGATED_FOCUS_ROLES:
-            return refuse("not_integrator", "only the integrating mind decides or withdraws a page or part")
+            return refuse("not_integrator", "only the integrating mind decides or withdraws a page, part or telling")
         if record["author"]["kind"] != "mind" or not nonblank(record.get("reason")):
             return refuse("invalid", "a decision is the mind's, with a reason")
         if not isinstance(record.get("accepted"), bool):
@@ -183,17 +208,17 @@ class RecordRules:
         target = self._get(db, record.get("target_id", ""))
         if target is None:
             return refuse("target_missing", conflict_ids=(str(record.get("target_id", "")),))
-        if (target["kind"] not in ("page", "part") or target.get("author", {}).get("kind") not in ("mind", "helper")
+        if (target["kind"] not in DRAFTABLE or target.get("author", {}).get("kind") not in ("mind", "helper")
                 or target["room_id"] != record["room_id"]):
-            return refuse("invalid", "a decision targets a mind's or helper's page or part of its room")
+            return refuse("invalid", "a decision targets a mind's or helper's page, part or telling of its room")
         status = self._status(db, target)
         if status == "rejected" or record["accepted"] and status not in ("draft", "candidate"):
             prior = db.execute("SELECT id FROM records WHERE target=? AND kind='decision' ORDER BY sequence DESC LIMIT 1",
                                (target["id"],)).fetchone()
             return refuse("invalid", "only an undecided draft can be accepted; a withdrawn record stays withdrawn",
                           conflict_ids=(prior[0],) if prior else ())
-        if record["accepted"] and target.get("metadata", {}).get("candidate"):
-            return self._rule_page(db, target)  # adoption must still have exclusive coverage
+        if record["accepted"] and target.get("metadata", {}).get("candidate"):  # adoption must still have exclusive coverage
+            return self._telling_claims(db, target) if target["kind"] == "telling" else self._rule_page(db, target)
         holder = db.execute("SELECT part_id FROM folded WHERE member_id=?", (target["id"],)).fetchone()
         if holder and not record["accepted"]:
             return refuse("already_folded", "the record is folded into a part: withdraw that part first",
@@ -206,12 +231,65 @@ class RecordRules:
         refs = record.get("sources")
         if not isinstance(refs, list) or not refs or len({str(mapping(r).get("id")) for r in refs}) != len(refs):
             return refuse("invalid", "sources is a non-empty list of distinct source versions (publish_account fills them)")
+        return self._unfrozen(db, refs)
+
+    def _unfrozen(self, db, refs) -> Optional[PublishResult]:
+        """A source reference that is not the record's own frozen version: a hand-made one is checked, never trusted."""
         for ref in refs:
             frozen, refusal = self._source_version(db, ref)
             if refusal is not None:
                 return refusal
-            if {key: mapping(ref).get(key) for key in frozen} != frozen:  # a hand-made reference is checked, never trusted
+            if {key: mapping(ref).get(key) for key in frozen} != frozen:
                 return refuse("invalid", f"source {frozen['id']}: kind, room, sha256 and status are the record's own")
+        return None
+
+    def _rule_telling(self, db, record):
+        """A telling stands over rows (``over.rooms``: each ref in its room, as a conversation page's) and over records
+        (``over.tellings``: frozen as an account's sources are), and may cite records it leaves in place (``cite``)."""
+        author, over, cite = record["author"], record.get("over"), record.get("cite", [])
+        rooms, held = (over.get("rooms"), over.get("tellings")) if isinstance(over, dict) else (None, None)
+        if not (isinstance(rooms, dict) and all(isinstance(refs, list) and refs and all(nonblank(ref) for ref in refs)
+                                                and len(set(refs)) == len(refs) for refs in rooms.values())):
+            return refuse("invalid", "over.rooms maps each room to its non-empty list of distinct row refs")
+        if not isinstance(held, list) or not isinstance(cite, list) or "cite" in record and not cite:
+            return refuse("invalid", "over.tellings and cite are lists of source versions (publish_telling fills "
+                          "them); a telling that cites nothing carries no cite")
+        ids = [str(mapping(ref).get("id")) for ref in (*held, *cite)]
+        if len(set(ids)) != len(ids):
+            return refuse("invalid", "over.tellings and cite name distinct records: one is stood over or cited, not both")
+        if not (rooms or held or cite):
+            return refuse("invalid", "a telling stands over rows or records, or cites the records it stands beside")
+        if not isinstance(over.get("left", {}), dict):
+            return refuse("invalid", "over.left is an object: what was left where it stood, and why")
+        if (refusal := self._unfrozen(db, (*held, *cite))) is not None:
+            return refusal
+        candidate = mapping(record.get("metadata")).get("candidate")
+        if candidate and author["kind"] != "helper":
+            return refuse("invalid", "a candidate is a signed helper draft awaiting the mind's decision")
+        if not candidate and offers(author, [self._get(db, ident) for ident in ids[:len(held)]]):
+            return refuse("not_integrator", "a delegated helper's telling over a record the mind wrote is an offer "
+                          "the integrating mind takes or leaves: it carries metadata.candidate and takes nothing")
+        return self._telling_claims(db, record)
+
+    def _telling_claims(self, db, record) -> Optional[PublishResult]:
+        """What a telling takes is free and acts: one holder at a time, for a row and for a record. Checked when the
+        telling is published and again when an offer is accepted, as a candidate page's rows are."""
+        over = record["over"]
+        sealed = self._sealers(db, over["rooms"])
+        if sealed:
+            return refuse("already_sealed", "the telling names rows another acting record seals",
+                          conflict_ids=self._by_sequence(db, sealed))
+        ids = [str(ref["id"]) for ref in over["tellings"]]
+        members = [self._get(db, ident) for ident in ids]
+        if any(member["kind"] not in _HOLDABLE for member in members):
+            return refuse("invalid", "a telling stands over pages, parts, legacy sections, accounts and tellings by id; "
+                          "rows and notes go by ref in over.rooms")
+        if any(self._status(db, member) in ("rejected", "candidate") for member in members):
+            return refuse("invalid", "a withdrawn record or a pending offer does not act and cannot be stood over")
+        holders = {holder for ident in ids for holder in self._holders(db, ident)}
+        if holders:
+            return refuse("already_held", "a record stands under another acting record: to take it, stand over its holder",
+                          conflict_ids=self._by_sequence(db, holders))
         return None
 
     def _rule_selection(self, db, record):

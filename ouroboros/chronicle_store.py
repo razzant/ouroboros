@@ -37,6 +37,17 @@ corrected like any record; neither is rewritten. What changed in a source since 
 account was written is read at interpretation time (``_source_state``), never written
 back into the account.
 
+A ``telling`` is one text that stands in place of what it retells: rows of any rooms (``over.rooms``, sealed in
+``page_rows`` beside the pages') and earlier records of any kind that tells (``over.tellings``, frozen as an
+account's sources are and held in ``held_by``). A row and a record stand under one acting holder at a time: a
+telling that names what another holds is refused ``already_sealed`` / ``already_held`` with the holders' ids, and
+to take what is held one stands over its holder. ``cite`` names records read that keep their own place. The
+mind's telling acts at once, and so does a helper's draft; a delegated helper's telling over a record the mind
+wrote is an offer (``metadata.candidate``) that takes nothing until a ``decision`` accepts it. ``accepted=false``
+withdraws a telling: its rows open and what it held stands at the top again, while a record under an acting
+telling can be corrected or withdrawn without it (the telling reads the change, ``_source_state``). ``holder_of``
+reads the one holder of any record: ``held_by``, else ``folded``, else the selection precedence of ``told``.
+
 Every precondition (``chronicle_rules.RecordRules``) is checked inside the same publication lock, and a refusal
 is a typed ``PublishResult`` (not an exception) carrying the current revision
 or room head and the conflicting ids, never their text. The room head is the
@@ -59,17 +70,19 @@ from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Tuple
 from ouroboros import store, store_timing
 from ouroboros.chronicle_quotes import QuoteResolver, quote_refusal
 from ouroboros.chronicle_rules import (AUTHOR_KINDS, CORRECTABLE, DELEGATED_FOCUS_ROLES,  # noqa: F401  (the store's import surface)
-                                       KINDS, LATE_REVIEW_OPERATION, PublishResult, RecordRules,
-                                       is_late_review_mark, mapping, refuse)
+                                       DRAFTABLE, KINDS, LATE_REVIEW_OPERATION, PublishResult, RecordRules,
+                                       is_late_review_mark, mapping, offers, refuse)
 from ouroboros.context_timing import counted, timed
 from ouroboros.platform_layer import (acquire_exclusive_file_lock, kernel_file_locks_enforced,
                                       release_exclusive_file_lock)
 from ouroboros.utils import append_jsonl, assert_test_data_path, utc_now_iso
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
+# What a story reader lists by default. A telling is listed only where it is asked for by kind, until the view draws it.
 STORY_KINDS = ("page", "part", "note", "legacy", "gap", "account")
 # An account or its selection changes the common view, not what one room's story says: neither moves a room head.
-HEAD_KINDS = ("page", "part", "note", "correction", "decision", "legacy", "gap")
+# A telling moves its home room's, as a page does (a conversation page's too, whose rows lie in other rooms).
+HEAD_KINDS = ("page", "part", "note", "correction", "decision", "legacy", "gap", "telling")
 _SOURCE_FIELDS = ("id", "kind", "room_id", "revision", "sha256")  # what an account freezes of each source
 _NO_BLOCK = float("inf")
 
@@ -97,9 +110,11 @@ _SCHEMA = """
     CREATE TABLE IF NOT EXISTS told (record TEXT NOT NULL, account TEXT NOT NULL, sequence INTEGER NOT NULL,
                                      PRIMARY KEY (record, account));
     CREATE INDEX IF NOT EXISTS told_account ON told(account);
+    CREATE TABLE IF NOT EXISTS held_by (member_id TEXT PRIMARY KEY, holder_id TEXT NOT NULL);
+    CREATE INDEX IF NOT EXISTS held_by_holder ON held_by(holder_id);
 """
-_RESET = ("DELETE FROM records; DELETE FROM state; DELETE FROM active_marks; DELETE FROM page_rows; "
-          "DELETE FROM folded; DELETE FROM tail_rows; DELETE FROM told; DELETE FROM sqlite_sequence WHERE name='records'; "
+_RESET = ("DELETE FROM records; DELETE FROM state; DELETE FROM active_marks; DELETE FROM page_rows; DELETE FROM folded; "
+          "DELETE FROM tail_rows; DELETE FROM told; DELETE FROM held_by; DELETE FROM sqlite_sequence WHERE name='records'; "
           f"PRAGMA user_version={SCHEMA_VERSION};")
 
 
@@ -183,6 +198,20 @@ class _IndexLookups:
         row = self.db.execute("SELECT part_id FROM folded WHERE member_id=?", (str(record_id),)).fetchone()
         return row[0] if row else None
 
+    def under(self, record_id):
+        """``(the part that folds a record, the telling that holds it)``; None where none does."""
+        return tuple(self.db.execute("SELECT (SELECT part_id FROM folded WHERE member_id=?1), "
+                                     "(SELECT holder_id FROM held_by WHERE member_id=?1)", (str(record_id),)).fetchone())
+
+    def tellers(self, record_id):
+        """``(account, selection sequence)`` of each acting shown selection that names a record (``told``), oldest first."""
+        return self.db.execute("SELECT account,sequence FROM told WHERE record=? ORDER BY sequence",
+                               (str(record_id),)).fetchall()
+
+    def helper_tellings(self):
+        """``[sequence, room, id, ts, metadata.candidate]`` of the tellings a helper signed, in order; no body read whole."""
+        return sorted(json.loads(self.db.execute(_HELPER_TELLINGS).fetchone()[0] or "[]"))
+
     def rows(self, room=None, kinds=(), after=0, limit=-1, author_kind=None, unfolded=False):
         """``(sequence, stored body)`` of at most ``limit`` records after ``after`` (one room's, of ``kinds``, of one
         author kind, none a part folds), in order."""
@@ -229,10 +258,11 @@ class _IndexLookups:
         return json.loads(self.db.execute(_ACTING_PARTS).fetchone()[0] or "[]")
 
     def members_of(self, record_id):
-        """A part's member ids (its ``covers.member_ids``), read without its body; none for any other record."""
-        row = self.db.execute("SELECT json_extract(body,'$.covers.member_ids') FROM records WHERE id=? AND kind='part'",
-                              (str(record_id),)).fetchone()
-        return [str(member) for member in json.loads(row[0] or "[]")] if row else []
+        """The ids a part names (its ``covers.member_ids``) or a telling does (its ``over.tellings``), read without
+        its body; none for any other record."""
+        row = self.db.execute("SELECT json_extract(body,'$.covers.member_ids'), json_extract(body,'$.over.tellings') "
+                              "FROM records WHERE id=? AND kind IN ('part','telling')", (str(record_id),)).fetchone()
+        return _member_ids(*map(json.loads, (row[0] or "[]", row[1] or "[]"))) if row else []
 
 
 # One page of the stored tail facts after a position (``_tail_rows``): its rows [pos, seq, row_sha256, legacy, meta,
@@ -248,6 +278,10 @@ _ACTING_PAGES = ("SELECT json_group_array(json_array(sequence,room,id,json_extra
                  "WHERE kind='page' AND EXISTS (SELECT 1 FROM page_rows WHERE page_id=records.id)")
 _ACTING_PARTS = ("SELECT json_group_array(json_array(id,json_extract(body,'$.author.kind'),"
                  "json_extract(body,'$.metadata.candidate'))) FROM records WHERE id IN (SELECT part_id FROM folded)")
+# The tellings a helper signed: a draft that acts at once, or an offer (``metadata.candidate``). No body is read whole.
+_HELPER_TELLINGS = ("SELECT json_group_array(json_array(sequence,room,id,json_extract(body,'$.ts'),"
+                    "json_extract(body,'$.metadata.candidate'))) FROM records "
+                    "WHERE kind='telling' AND json_extract(body,'$.author.kind')='helper'")
 # A chunk of tail rows in ONE statement (one step), as a page is read: [pos, seq, sha, legacy text, meta text, terminal].
 _TAIL_INSERT = ("INSERT OR IGNORE INTO tail_rows SELECT json_extract(value,'$[0]'), json_extract(value,'$[1]'), "
                 "json_extract(value,'$[2]'), json_extract(value,'$[3]'), json_extract(value,'$[4]'), "
@@ -257,7 +291,8 @@ _SNAPSHOT_SQL = ("SELECT json_group_array(json_array(sequence,id,kind,room,targe
                  "SELECT json_group_array(json_array(member_id,part_id)) FROM folded",
                  "SELECT json_group_array(json_array(room,row_ref)) FROM page_rows",
                  "SELECT json_group_array(json_array(sequence,room,scope,body)) FROM active_marks",
-                 "SELECT json_group_array(json_array(key,value)) FROM state", _ACTING_PAGES, _ACTING_PARTS)
+                 "SELECT json_group_array(json_array(key,value)) FROM state", _ACTING_PAGES, _ACTING_PARTS,
+                 "SELECT json_group_array(json_array(member_id,holder_id)) FROM held_by", _HELPER_TELLINGS)
 _TAIL_SCOPES = {"all": False, "terminal": True, "none": None}  # a view's tail: every row, terminal rows only, none
 
 
@@ -267,6 +302,22 @@ def _page_refs(record: Mapping[str, Any]) -> List[Tuple[str, str, str]]:
     covers = record["covers"]
     rooms = covers.get("rooms") if isinstance(covers.get("rooms"), dict) else {record["room_id"]: covers["rows"]}
     return [(str(room), str(record["id"]), str(ref)) for room, refs in rooms.items() for ref in refs]
+
+
+def _claims(record: Mapping[str, Any]) -> Tuple[List[Tuple[str, str, str]], List[Tuple[str, str]]]:
+    """What an acting record takes: ``(room, holder id, row ref)`` of the rows it seals and ``(member id, holder id)``
+    of the records it holds. A page seals its rows (``_page_refs``); a telling seals ``over.rooms`` and holds
+    ``over.tellings``."""
+    if record["kind"] != "telling":
+        return _page_refs(record), []
+    over, holder = record["over"], str(record["id"])
+    return ([(str(room), holder, str(ref)) for room, refs in over["rooms"].items() for ref in refs],
+            [(str(ref["id"]), holder) for ref in over["tellings"]])
+
+
+def _member_ids(folded: Any, held: Any) -> List[str]:
+    """The ids a part's ``covers.member_ids`` and a telling's ``over.tellings`` name, in their own order."""
+    return [str(member) for member in folded or ()] + [str(ref["id"]) for ref in held or ()]
 
 
 def _tail_rows(db, terminal_only: bool) -> List[List[Any]]:
@@ -295,7 +346,8 @@ class _Snapshot:
     ``memo`` holds facts one capture derives once."""
 
     def __init__(self, tables, tail_scope, memo=()):
-        records, folded, sealed, marks, state, acting, self.parts, *tail = tables
+        records, folded, sealed, marks, state, acting, self.parts, held, drafted, *tail = tables
+        self.held, self.drafted, self.told = dict(held), sorted(drafted), None  # ``told``: derived when first asked
         self.acting, self.tail_scope, self.acting_by_room = sorted(acting), tail_scope, {}
         for row in self.acting:
             self.acting_by_room.setdefault(row[1], []).append(row)
@@ -334,6 +386,22 @@ class _Snapshot:
     def part_of(self, record_id):
         return self.folded.get(str(record_id))
 
+    def under(self, record_id):
+        return self.folded.get(str(record_id)), self.held.get(str(record_id))
+
+    def tellers(self, record_id):
+        if self.told is None:  # ``told`` as the index projects it: each account's latest selection, when it is shown
+            self.told = {}
+            for account, aimed in self.by_target.items():
+                chosen = next((row for row in reversed(aimed) if row[2] == "selection"), None) if account else None
+                shown = self.body(chosen) if chosen else {}
+                for ref in (shown.get("replaces") or ()) if shown.get("shown") else ():
+                    self.told.setdefault(str(ref), {})[account] = chosen[0]
+        return sorted(self.told.get(str(record_id), {}).items(), key=lambda teller: teller[1])
+
+    def helper_tellings(self):
+        return [list(row) for row in self.drafted]
+
     def rows(self, room=None, kinds=(), after=0, limit=-1, author_kind=None, unfolded=False):
         rows = self.records if room is None else self.by_room.get(str(room), ())
         return [(row[0], self.body(row)) for row in rows if row[0] > int(after) and (not kinds or row[2] in kinds) and not (
@@ -367,8 +435,10 @@ class _Snapshot:
 
     def members_of(self, record_id):
         row = self.by_id.get(str(record_id))
-        covers = self.body(row).get("covers") if row and row[2] == "part" else None
-        return [str(member) for member in covers.get("member_ids") or ()] if isinstance(covers, dict) else []
+        if not row or row[2] not in ("part", "telling"):
+            return []
+        return _member_ids(mapping(self.body(row).get("covers")).get("member_ids"),
+                           mapping(self.body(row).get("over")).get("tellings"))
 
 
 def _lookups(db):
@@ -424,7 +494,7 @@ def capture_memo(data_root: Any, key: str, compute: Callable[[], Any]) -> Any:
 
 
 class ChronicleStore(RecordRules):
-    """One installation's derived pages, parts, notes, corrections, decisions and marks."""
+    """One installation's derived pages, parts, tellings, accounts, notes, corrections, decisions and marks."""
 
     def __init__(self, data_root: Any):
         self.data_root = pathlib.Path(data_root)
@@ -605,8 +675,8 @@ class ChronicleStore(RecordRules):
                     db.execute("UPDATE active_marks SET body=? WHERE id=?", (_json(mark), record["target_id"]))
             elif kind == "mark_release":
                 db.execute("DELETE FROM active_marks WHERE id=?", (record["target_id"],))
-            elif kind == "page" and not record.get("metadata", {}).get("candidate"):
-                db.executemany("INSERT INTO page_rows VALUES (?,?,?)", _page_refs({**record, "id": record_id}))
+            elif kind in ("page", "telling") and not record.get("metadata", {}).get("candidate"):
+                self._claim(db, {**record, "id": record_id})
             elif kind == "part":
                 db.executemany("INSERT INTO folded VALUES (?,?)",
                                [(str(member), record_id) for member in record["covers"]["member_ids"]])
@@ -614,6 +684,7 @@ class ChronicleStore(RecordRules):
                 # Rejection or withdrawal stops the target acting; its words stay in records.
                 db.execute("DELETE FROM page_rows WHERE page_id=?", (record["target_id"],))
                 db.execute("DELETE FROM folded WHERE part_id=?", (record["target_id"],))
+                db.execute("DELETE FROM held_by WHERE holder_id=?", (record["target_id"],))
             elif kind == "selection":  # an account's latest selection is its only acting claim on what it tells
                 db.execute("DELETE FROM told WHERE account=?", (record["target_id"],))
                 db.executemany("INSERT OR REPLACE INTO told VALUES (?,?,?)",
@@ -621,9 +692,16 @@ class ChronicleStore(RecordRules):
             elif kind == "decision" and record.get("accepted"):
                 target = self._get(db, record["target_id"])
                 if target.get("metadata", {}).get("candidate"):
-                    db.executemany("INSERT INTO page_rows VALUES (?,?,?)", _page_refs(target))
+                    self._claim(db, target)
         except sqlite3.IntegrityError as exc:
             raise ValueError(f"chronicle projection conflict: {exc}") from exc
+
+    @staticmethod
+    def _claim(db, record):
+        """Project what an acting page or telling takes; a row or record another holds is an integrity error."""
+        rows, members = _claims(record)
+        db.executemany("INSERT INTO page_rows VALUES (?,?,?)", rows)
+        db.executemany("INSERT INTO held_by VALUES (?,?)", members)
 
     # --- publication -------------------------------------------------------------------------------
 
@@ -719,6 +797,59 @@ class ChronicleStore(RecordRules):
                 record["id"] = str(record_id)
             return self._commit(db, [record], quotes_verified=True)
 
+    def publish_telling(self, *, room_id: Any, text: str, author: Dict[str, Any],
+                        rooms: Optional[Mapping[str, Iterable[Any]]] = None, tellings: Iterable[Any] = (),
+                        cite: Iterable[Any] = (), left: Optional[Dict[str, Any]] = None, request: Any = None,
+                        quotes: Iterable[Dict[str, Any]] = (), host_stamp: Optional[Dict[str, Any]] = None,
+                        record_id: Optional[str] = None, metadata: Optional[Dict[str, Any]] = None,
+                        quote_resolver: Optional[QuoteResolver] = None, accept: Iterable[Any] = (),
+                        accept_reason: str = "") -> PublishResult:
+        """One text that stands over rows (``rooms``: room -> the row refs it takes there) and over earlier records
+        (``tellings``: each ``{id, revision?}`` or an id, frozen as ``publish_account`` freezes a source), homed in
+        ``room_id``; ``cite`` names records read that keep their place; ``left`` and ``request`` are the caller's
+        own account of what it left and what it was asked, kept verbatim.
+
+        A helper's telling is a draft that acts at once, except a delegated helper's over a record the mind wrote:
+        an offer (``chronicle_rules.offers``), which takes nothing until accepted. ``accept`` names offers among
+        ``tellings`` to accept in this same transaction (``accept_reason`` is their decisions' reason): the decisions
+        and the telling over them are appended together or not at all. A row or record another acting record holds
+        refuses the whole telling with the holders' ids. A repeat of the same record under ``record_id`` is ``unchanged``.
+        """
+        quotes = list(quotes or ())
+        if (refusal := verify_quotes(quotes, quote_resolver)) is not None:
+            return refusal
+        ident, taken = str(record_id or uuid.uuid4().hex), [str(offer) for offer in accept or ()]
+        with self._publishing() as db:
+            decisions = []
+            for offer in taken:
+                target = self._get(db, offer)
+                if target is None:
+                    return refuse("target_missing", conflict_ids=(offer,))
+                decisions.append({"id": f"{ident}-takes-{target['id']}", "kind": "decision", "room_id": target["room_id"],
+                                  "target_id": target["id"], "accepted": True, "reason": accept_reason, "author": author})
+            frozen: Dict[str, List[Dict[str, Any]]] = {"tellings": [], "cite": []}
+            for name, given in (("tellings", tellings), ("cite", cite)):
+                for each in list(given or ()):
+                    ref, refusal = self._source_version(db, each)
+                    if refusal is not None:
+                        return refusal
+                    # An offer taken here is accepted by the time the telling over it is checked and stored.
+                    frozen[name].append({**ref, "status": "accepted"} if name == "tellings" and ref["id"] in taken else ref)
+            held = [ref["id"] for ref in frozen["tellings"]]
+            if set(taken) - set(held):
+                return refuse("invalid", "accept names offers among the records this telling stands over",
+                              conflict_ids=tuple(offer for offer in taken if offer not in held))
+            offered = offers(author, (self._get(db, member) for member in held))
+            over = {"rooms": {str(room): list(refs) if isinstance(refs, (list, tuple)) else refs
+                              for room, refs in mapping(rooms).items()},
+                    "tellings": frozen["tellings"], **({"left": left} if left is not None else {}),
+                    **({"request": request} if request is not None else {})}
+            record = {"id": ident, "kind": "telling", "room_id": str(room_id), "text": text, "author": author, "over": over,
+                      "metadata": {**(metadata or {}), **({"candidate": True} if offered else {})},
+                      **({"cite": frozen["cite"]} if frozen["cite"] else {}), **({"quotes": quotes} if quotes else {}),
+                      **({"host_stamp": host_stamp} if host_stamp is not None else {})}
+            return self._commit(db, [*decisions, record], quotes_verified=True)
+
     def select_account(self, account_id: str, *, replaces: Iterable[Any], author: Dict[str, Any], reason: str,
                        shown: bool = True) -> PublishResult:
         """The mind's choice of the common view: show the account (or withdraw it) in place of the named records."""
@@ -757,7 +888,7 @@ class ChronicleStore(RecordRules):
                                       "text": text, "author": author}], pre=pre)
 
     def decide(self, draft_id: str, accepted: bool, author: Dict[str, Any], reason: str) -> PublishResult:
-        """Accept a helper draft, or withdraw a draft, own or accepted page/part, with a reason."""
+        """Accept a helper draft or offer, or withdraw a draft, own or accepted page, part or telling, with a reason."""
         with self._publishing() as db:
             target = self._get(db, draft_id)
             if target is None:
@@ -857,6 +988,19 @@ class ChronicleStore(RecordRules):
             db.execute("ROLLBACK TO chronicle_trial")
             db.execute("RELEASE chronicle_trial")
 
+    def _holders(self, db, record_id) -> List[str]:
+        """Every acting record a record stands under, the one ``holder_of`` answers first: the telling that holds it
+        (``held_by``), then the part that folds it (``folded``), then the account that tells it under the selection
+        precedence the story has always used (``memory_view_account.told_map``): the latest shown selection naming
+        it, unless the record is an account whose own shown selection is later. A journal from before the telling
+        holds records both folded and told; a new claim never adds a second holder."""
+        look = _lookups(db)
+        part, telling = look.under(record_id)
+        tellers = look.tellers(record_id)
+        own = self._selection_of(look, record_id) if tellers else None
+        told = tellers[-1][0] if tellers and not (own and own["shown"] and own["sequence"] > tellers[-1][1]) else None
+        return [holder for holder in (telling, part, told) if holder]
+
     def _source_version(self, db, given) -> Tuple[Optional[Dict[str, Any]], Optional[PublishResult]]:
         """The frozen form of one source reference (``{id, revision?}`` or an id), or a typed refusal.
 
@@ -910,14 +1054,15 @@ class ChronicleStore(RecordRules):
             "SELECT id FROM records WHERE id IN (%s) ORDER BY sequence" % ",".join("?" * len(ids)), ids))
 
     def _status(self, db, record) -> Optional[str]:
-        if record.get("kind") not in ("page", "part"):
+        if record.get("kind") not in DRAFTABLE:
             return None
         decisions = _lookups(db).targeting(record["id"], ("decision",))
         return ("accepted" if decisions[-1][1].get("accepted") else "rejected") if decisions else self.undecided(record)
 
     @staticmethod
     def undecided(record) -> str:
-        """A page's or part's status before any decision, what a first decision's rule checks: final, candidate or draft."""
+        """A page's, part's or telling's status before any decision, what a first decision's rule checks: final,
+        candidate (a telling's: an offer) or draft."""
         return "final" if record.get("author", {}).get("kind") != "helper" else (
             "candidate" if record.get("metadata", {}).get("candidate") else "draft")
 
@@ -939,7 +1084,7 @@ class ChronicleStore(RecordRules):
     def _unfolded(self, db, room, kind) -> List[str]:
         rows = [{**json.loads(body), "sequence": seq} for seq, body in db.execute(
             "SELECT sequence,body FROM records WHERE room=? AND kind=? AND id NOT IN (SELECT member_id FROM folded) "
-            "ORDER BY sequence", (room, kind))]
+            "AND id NOT IN (SELECT member_id FROM held_by) ORDER BY sequence", (room, kind))]
         cache: Dict[str, Tuple[Any, ...]] = {}
         effective = [r for r in rows if self._status(db, r) not in ("rejected", "candidate")]
         return [r["id"] for r in sorted(effective, key=lambda r: self._order_key(db, r, cache))]
@@ -977,7 +1122,8 @@ class ChronicleStore(RecordRules):
         (what ``expected_revision`` names) and ``corrections`` lists them all. A correction never
         replaces a record's words: to say a record anew the mind folds it into a part over it.
         As of a ``revision`` (its own id or a correction's; else ValueError) only corrections up to it, the rest named in
-        ``later_corrections``; without ``sources`` an account keeps frozen references; a mark gets ``view``/``released``.
+        ``later_corrections``; without ``sources`` an account or telling keeps frozen references; a mark gets
+        ``view``/``released``; a record a telling holds names it (``held_by``), beside ``folded_into``.
         """
         record, look = dict(record), _lookups(db)
         fixes = [fix for _seq, fix in look.targeting(record["id"], ("correction",))]
@@ -993,8 +1139,13 @@ class ChronicleStore(RecordRules):
         status = self._status(look, record)
         if status:
             record["status"] = status
-        record["folded_into"] = look.part_of(record["id"])
-        if record.get("kind") == "account":
+        record["folded_into"], held = look.under(record["id"])
+        if held:  # only a record a telling holds carries it: every other record reads as it always did
+            record["held_by"] = held
+        if record.get("kind") == "telling" and sources:
+            record["over"] = {**record["over"], "tellings": [self._source_state(look, ref) for ref in record["over"]["tellings"]]}
+            record.update({"cite": [self._source_state(look, ref) for ref in record["cite"]]} if "cite" in record else {})
+        elif record.get("kind") == "account":
             if sources:
                 record["sources"] = [self._source_state(look, ref) for ref in record.get("sources") or ()]
             record["selection"] = self._selection_of(look, record["id"])
@@ -1007,7 +1158,8 @@ class ChronicleStore(RecordRules):
         """A frozen source reference plus what changed since: the account's basis stays what it was.
 
         ``current_revision``, ``later_corrections`` (after the cited revision), ``status_now`` (a
-        draft's), ``folded_into`` now, and ``missing`` when the record is not in this chronicle;
+        draft's), ``folded_into`` and, while a telling holds it, ``held_by`` now, and ``missing`` when the record is not
+        in this chronicle;
         ``revision_known`` is false when the cited revision is not one this journal holds.
         """
         state, db = {key: mapping(ref).get(key) for key in (*_SOURCE_FIELDS, "status")}, _lookups(db)
@@ -1018,14 +1170,15 @@ class ChronicleStore(RecordRules):
         revisions = self._revisions(db, found["id"])
         known = state["revision"] in revisions
         later = revisions[revisions.index(state["revision"]) + 1:] if known else []
+        part, held = db.under(found["id"])
         return {**state, "missing": False, "revision_known": known, "current_revision": revisions[-1],
-                "later_corrections": later, "status_now": self._status(db, found), "folded_into": db.part_of(found["id"]),
-                "nested_changes": self._nested_source_changes(db, found)}
+                "later_corrections": later, "status_now": self._status(db, found), "folded_into": part,
+                "nested_changes": self._nested_source_changes(db, found), **({"held_by": held} if held else {})}
 
     def _nested_source_changes(self, db, source) -> List[Dict[str, Any]]:
-        """Changes inside retained account/part sources, independent of current display or fold ownership.
+        """Changes inside retained account/telling/part sources, independent of current display or fold ownership.
 
-        Account edges retain exact cited revisions/statuses. Parts retain member IDs only, so their
+        Account and telling edges retain exact cited revisions/statuses. Parts retain member IDs only, so their
         members' corrections and decisions are reported without inventing a revision read by the part.
         Visit only this source graph; a repeated node's immutable edges need expanding just once.
         """
@@ -1037,6 +1190,8 @@ class ChronicleStore(RecordRules):
             expanded.add(parent["id"])
             if parent["kind"] == "account":
                 refs = parent.get("sources") or ()
+            elif parent["kind"] == "telling":
+                refs = [*parent["over"]["tellings"], *parent.get("cite", ())]
             elif parent["kind"] == "part":
                 refs = [{"id": ident} for ident in (parent.get("covers") or {}).get("member_ids") or ()]
             else:
@@ -1229,6 +1384,27 @@ class ChronicleStore(RecordRules):
                 todo += members
             return out
 
+    def holder_of(self, record_id: Any) -> Optional[str]:
+        """The one acting record that stands over this one in the story (``_holders``), or None while it stands at
+        the top: a withdrawn holder and a pending offer hold nothing."""
+        with self._reading() as look:
+            return next(iter(self._holders(look, record_id)), None)
+
+    def held_members(self, holder_id: Any) -> List[str]:
+        """Every record that stands under this one, through nested holders, each once and under its one holder
+        (``holder_of``): a telling's members, a part's, and the records a shown account tells."""
+        with self._reading() as look:
+            out, todo = [], [str(holder_id)]
+            while todo:
+                parent = todo.pop(0)
+                own = self._selection_of(look, parent)
+                named = [*look.members_of(parent), *(own["replaces"] if own and own["shown"] else ())]
+                members = [member for member in dict.fromkeys(named)
+                           if member not in out and self._holders(look, member)[:1] == [parent]]
+                out += members
+                todo += members
+            return out
+
     def acting_pages(self, room_id: Any = None) -> List[Dict[str, Any]]:
         """The acting pages (one room's), in publication order: those whose rows a seal holds, folded ones too,
         with their author's kind, publication time and covered period's end, and no body read whole."""
@@ -1244,13 +1420,17 @@ class ChronicleStore(RecordRules):
                        for ident, kind, candidate in look.acting_parts())
 
     def waiting_drafts(self) -> List[Tuple[str, str]]:
-        """``(room, published)`` of each acting helper draft no decision of mine met (a retired candidate is none)."""
+        """``(room, published)`` of each acting helper draft no decision of mine met (a retired candidate is none,
+        and neither is a telling offered: an offer acts on nothing and returns in its author's result)."""
         with self._reading() as look:
             # Only a helper's record can be a draft (``undecided``): the inventory's author kind skips the rest.
             records = [({"room_id": room, "ts": ts}, {"id": i, "kind": "page", "author": {"kind": k}})
                        for _s, room, i, k, ts, _e in look.acting_pages() if k == "helper"]
             records += [(None, {"id": i, "kind": "part", "author": {"kind": k}, "metadata": {"candidate": c}})
                         for i, k, c in look.acting_parts() if k == "helper"]
+            records += [({"room_id": room, "ts": ts}, {"id": i, "kind": "telling", "author": {"kind": "helper"},
+                                                       "metadata": {"candidate": c}})
+                        for _s, room, i, ts, c in look.helper_tellings()]
             drafts = [facts or look.get(record["id"]) or {} for facts, record in records
                       if self._status(look, record) == "draft"]
             return [(str(facts.get("room_id") or ""), str(facts.get("ts") or "")) for facts in drafts]
