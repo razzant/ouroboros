@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import uuid
 from typing import Any
 
@@ -15,6 +16,8 @@ from ouroboros import store
 from ouroboros.delegate_custody import custody_root
 from ouroboros.install_identity import require_owned_root
 from ouroboros.utils import utc_now_iso
+
+log = logging.getLogger(__name__)
 
 
 def _set(run_id: str) -> str:
@@ -436,8 +439,6 @@ def replay_frames(root: Any, run: Any) -> bool:
     and bytes in the placement's own session (``delegate_interactions._place_into_run``, with no capability read),
     its outcome recorded as the starter's round-top catch-up records it, idempotent with it. True when none stays
     pending. Never raises."""
-    import logging
-
     from ouroboros.delegate_interactions import _place_into_run
 
     try:
@@ -446,5 +447,5 @@ def replay_frames(root: Any, run: Any) -> bool:
             _place_into_run(ctx, run, [], replays=pending)
         return not pending_frames(ctx, run.run_id)
     except Exception:  # noqa: BLE001 — what it could not send waits for its next answered pass or the round top
-        logging.getLogger(__name__).warning("owner words replay into run %s waits", run.run_id, exc_info=True)
+        log.warning("owner words replay into run %s waits", run.run_id, exc_info=True)
         return False

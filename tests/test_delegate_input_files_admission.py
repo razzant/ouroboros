@@ -229,7 +229,8 @@ def test_a_session_childs_selection_crosses_admission_snapshot_and_bootstrap_to_
 @pytest.mark.parametrize("shape, readable", [("pre_update", True), ("pre_update", False),
                                              ("words_only_view", False), ("current", False),
                                              ("issued_named", True), ("issued_legacy", True)])
-def test_a_saved_whole_reply_has_the_right_author_in_the_first_engine_request(chain, monkeypatch, shape, readable):
+def test_a_saved_whole_reply_has_the_right_author_in_the_first_engine_request(
+        chain, monkeypatch, shape, readable):  # noqa: F811
     from ouroboros import chat_chain, dialogue_store, reply_source, subagent_runtime
     from ouroboros.chat_references import reply_target
     from ouroboros.delegate_pending import request_body
@@ -325,7 +326,8 @@ def test_a_saved_whole_reply_has_the_right_author_in_the_first_engine_request(ch
     ("unproved", False), ("conflict", False), ("conflict", True),
     ("unavailable_view", False), ("word_only_view", False), ("proved_author", False),
 ])
-def test_a_first_engine_request_selects_proved_reply_words_across_saved_carriers(chain, monkeypatch, case, reverse):
+def test_a_first_engine_request_selects_proved_reply_words_across_saved_carriers(
+        chain, monkeypatch, case, reverse):  # noqa: F811
     from ouroboros import chat_chain, dialogue_store, owner_words, reply_source, subagent_runtime
     from ouroboros.chat_references import resolve_reply
     from ouroboros.delegated_owner_projection import AUTHORED_SOURCE
