@@ -230,10 +230,13 @@ def test_a_room_keeps_its_first_model_until_it_follows_main(direct_server_with_d
             _send(page, prefix, "ROOM_WIRE_FIRST")
             assert provider.held("ROOM_WIRE_FIRST"), "the room's first work never reached its held call"
             card = f"#{prefix}-messages .chat-live-card"
-            page.wait_for_function("(sel) => document.querySelector(sel + ' .card-model-why')?.innerText.includes('initial')",
-                                   arg=card, timeout=60_000)
+            page.wait_for_function(
+                "(sel) => document.querySelector(sel + ' .card-model-fact')?.getAttribute('aria-label')?.includes('initial')",
+                arg=card, timeout=60_000)
             seen["card"] = said = page.evaluate(_CARD, card)
-            assert said["fact"].endswith("· mock-main") and said["why"] == "this room's initial model", said
+            # The room's initial model is the routine basis: the face names the model alone, the control's name (with
+            # its sheet and Details) keeps why (DESIGN principle 7).
+            assert said["fact"].endswith("· mock-main") and said["why"] == "" and "this room's initial model" in said["label"], said
             lead = next(work for work in _state(page)["works"] if work["episode"]["task_id"] == said["task"])["lead"]
             assert lead == {"model": MAIN, "use_local": False, "basis": "room", "copied": True}, lead
             frame(page, "01-card-of-the-first-work-after-main-moved")
