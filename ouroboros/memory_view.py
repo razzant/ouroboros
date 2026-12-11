@@ -970,25 +970,12 @@ def capture_memory_view(drive_root: Any, task: Mapping[str, Any], spec: ViewSpec
             room, groups, marks, waiting, acting, registry = _capture_live(store, root, spec, label, story)
         owner_words = words(acting)
         if room:
-            from ouroboros.owner_words import task_governing_words
+            from ouroboros.memory_forms import mark_reply_protection
 
             if room.get("origin_gaps") and word_sources.get("gaps"):
                 # Only fold gaps the host already rendered, never similar text inside an owner's message.
                 room["origin_gaps"] = [g for g in room["origin_gaps"] if f"[Host fact: {g}]" not in word_sources["gaps"]]
-
-            # Governing words bind by identity: their ref, or (without one) the row's own exact text.
-            governing, _absence = task_governing_words(task)
-            ids = {g.get("ref") or sha256_text(g.get("text") or "") for g in governing if g.get("ref") or g.get("text")}
-            last_reply = max((item["pos"] for item in room["lane1"] if item["kind"] == "ouroboros" and item.get("via") != "own_account"), default=-1)
-            targets = {item.get("reply_to") for item in room["lane1"]
-                       if item.get("owner_side") and item["pos"] > last_reply}
-            for item in room["lane1"]:
-                item["protected_reply"] = item["kind"] == "ouroboros" and (
-                    item["pos"] == last_reply or item["address"] in targets)
-                item["immune"] = item.get("owner_side", False) and (
-                    item["pos"] > last_reply or bool({item.get("ref"), item.get("text_sha256")} & ids))
-                # Open rows have no page coverage. A reply alone is not proof of carried commitments.
-                item["carried"] = False
+            mark_reply_protection(room["lane1"], task)  # what stays whole, by identity
     except Exception as exc:  # a journal that turns unreadable mid-capture still leaves a view with its reason
         log.warning("memory view: the chronicle could not be read", exc_info=True)
         return MemoryViewSnapshot(spec=spec, store_status={"state": "journal_unreadable",

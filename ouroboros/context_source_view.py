@@ -224,12 +224,13 @@ def retire_host_rows_after_fold(messages: list, receipt: dict, *, observed_messa
 
 def _saved_compact_arguments(pending, rows, messages):
     """Recognize only a unique queued invocation after the same observed source."""
+    from ouroboros.context_renewal import _image_attachment
+    from ouroboros.tools.compact_context import _REQUESTED
+
     # Match the prefix exactly as the pending fold will: a reseal can move its cache marker.
     if compaction._view_source_messages(messages[:len(rows)]) != compaction._view_source_messages(rows):
         return None
     tail = messages[len(rows):]
-    queued = ("Working view requested. The next complete tool boundary preserves exact sources and checks "
-              "the full candidate before applying it; the resulting receipt reports actual changes.")
     matches = []
     for index, row in enumerate(tail):
         if row.get("role") != "assistant":
@@ -248,15 +249,16 @@ def _saved_compact_arguments(pending, rows, messages):
                 continue
             if args.get("keep_unit_ids") and list(pending.get("keep_unit_ids") or ()) != args["keep_unit_ids"]:
                 continue
-            # Match within this tool batch: a later reuse of the id is not this call's acknowledgment.
+            # Match within this tool batch, its attached image included; a later reuse of the id answers another call.
             replies = []
             for pos in range(index + 1, len(tail)):
                 result = tail[pos]
-                if result.get("role") != "tool":
+                if result.get("role") != "tool" and not _image_attachment(result):
                     break
                 if result.get("tool_call_id") == ident:
                     replies.append(result)
-            if len(replies) == 1 and logical_tool_result_text(replies[0].get("content")) == queued:
+            # A Max ask or its refusal follows the same first sentence (``_REQUESTED`` with its suffixes).
+            if len(replies) == 1 and str(logical_tool_result_text(replies[0].get("content")) or "").startswith(_REQUESTED):
                 outcome = read_tool_result_record(replies[0])
                 # A legacy receipt may have no typed facts; a recorded failure still is not an acknowledgement.
                 if outcome["state"] != "not_started" and outcome["facts"]["is_error"] is not True:
@@ -265,14 +267,11 @@ def _saved_compact_arguments(pending, rows, messages):
 
 
 def _legacy_fold_requirements(pending, keep, messages):
-    """Require complete delivery if the old keep list could also name a tail fold.
-
-    The old producer discarded the selector after building the keep list. A
-    prefix plus standing rows cannot by itself distinguish a tail fold from an
-    equivalent keep choice. Enforce their common outcome when the origin is
-    lost: a fully shown selection still applies, a partial tail cannot apply.
+    """An old keep list may hide a tail fold: a prefix plus standing rows also describes an ordinary keep choice.
+    Without the call, only a fully shown tail may apply. A saved count above the turns left to fold is refused even
+    if the producer saved ``required_exposed_unit_ids``. Count from its keep list, since standing rows rules changed.
     """
-    from ouroboros.tools.compact_context import _standing_unit_ids, standing_rows
+    from ouroboros.tools.compact_context import _standing_unit_ids, fold_count_refusal, standing_rows
 
     rows = (pending.get("observed") or {}).get("messages")
     if not isinstance(rows, list) or not str(pending.get("working_note") or "").strip():
@@ -282,6 +281,9 @@ def _legacy_fold_requirements(pending, keep, messages):
     tools = [unit for unit in units if unit.unit_id not in kept and compaction.unit_kind(rows, unit) == "tool"]
     if not tools:
         return ()
+    args = _saved_compact_arguments(pending, rows, messages)
+    if args is not None and type(asked := args.get("fold_last_n")) is int and asked > len(tools):
+        return fold_count_refusal(rows, tools, asked, (pending.get("observed") or {}).get("exposed_units"))
     named_at = {unit.start for unit in units if unit.unit_id in named}
     standing = {index: owner for index, owner in standing_rows(rows).items() if owner not in named_at}
     stand = _standing_unit_ids(units, standing, named)
@@ -289,7 +291,6 @@ def _legacy_fold_requirements(pending, keep, messages):
     expected = (*prefix, *(unit_id for unit_id in stand if unit_id not in prefix))
     if tuple(keep) != expected:
         return ()
-    args = _saved_compact_arguments(pending, rows, messages)
     if args is not None and args.get("fold_last_n") is None:
         explicit = args.get("keep_unit_ids")
         if explicit is None or (explicit or stand) == list(keep):
@@ -482,8 +483,15 @@ def restore_context_exposure(ctx, messages, *, source_task_id=None):
         basis, exposed, carriers = proofs[key] or ("unavailable", (), [])
         view.update(exposure_version=PHYSICAL_EXPOSURE_VERSION, exposure_basis=basis, exposed_units=list(exposed), physical_carriers=carriers,
                     physical_source_status="observed_projection" if proofs[key] else "unavailable")
-    if "required_exposed_unit_ids" not in pending and isinstance(keep := pending.get("keep_unit_ids"), (list, tuple)):
-        pending["required_exposed_unit_ids"] = _legacy_fold_requirements(pending, keep, messages)
+    # Every saved keep list is checked: an earlier version saved required_exposed_unit_ids for a clamped count too.
+    if isinstance(keep := pending.get("keep_unit_ids"), (list, tuple)):
+        required = _legacy_fold_requirements(pending, keep, messages)
+        if isinstance(required, str):  # refused as today's tool refuses it: its receipt says why nothing left
+            from ouroboros.tools.compact_context import receipt_row
+            ctx._pending_compaction = None
+            messages.append(receipt_row({"status": "selection_failed", "reason": required}))
+        else:  # IDs a request saved stay as proven; only a keep list saved without them gains them
+            pending.setdefault("required_exposed_unit_ids", required)
 
 
 def _exposed_units(messages: list, units: Sequence[_AtomicUnit], observation: Mapping[str, Any]) -> set[str]:

@@ -154,11 +154,12 @@ def part_kinds(parts):
 LARGEST_SINGLE = "largest single "  # the label of the largest single part when its kind does not already name it
 
 
-def largest_parts(view, *, measured):
+def largest_parts(view, *, measured, raw_units=None):
     """The view's three largest parts by producer kind and its largest single part, as ``[label, tokens]`` pairs: the
     named sizes the facts row, the size terminal and the native room fact each frame and calibrate as their own
     (``measured``: the view's measured density, else raw estimates) in the request shape of the view's plan and
-    ``active_effort``, over the one walk every named-size view shares (``producer_parts``; ``part_kinds``).
+    ``active_effort``, over the one walk every named-size view shares (``producer_parts``, ``raw_units`` its dialogue
+    units when the caller already walked them; ``part_kinds``).
     ``kind ×N`` counts the transcript rows of a kind that spans several. The single part is a unit's id (else its
     block or kind), said once: beside its kind when it is that kind's only part, else as a last pair labelled
     ``LARGEST_SINGLE`` (pairs, the size terminal's stored form that a same-task checkpoint carries across versions).
@@ -168,7 +169,7 @@ def largest_parts(view, *, measured):
     density = float(view.accumulated_usage.get("_context_measurement_density") or 1.0) if measured else 1.0
     parts = producer_parts(view.messages, view.tool_schemas, plan=view.context_fit_plan,
                            active_effort=getattr(view, "active_effort", ""), density=density,
-                           mode=getattr(view, "active_context_mode", ""))
+                           mode=getattr(view, "active_context_mode", ""), raw_units=raw_units)
     kinds = dict(part_kinds(parts))
     top = list(kinds.items())[:3]
     own_kind, name, _rows, tokens = max(parts, key=lambda part: part[3])
