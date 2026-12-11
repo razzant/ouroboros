@@ -220,7 +220,7 @@ ouroboros/ — agent core and shared runtime (§6)
   model_wait.py — task/phase-bound quota/auth waits (§6 Quota and auth waits)
   owner_model.py, lead_fact.py — durable work-local primary/processing choices and their text-free wake; factual acting `work_lead` (§6)
   openai_chat_custom.py, openai_chat_dispatch.py — direct-OpenAI Chat codec and dispatch: custom first, exact-dialect fallback, task-local `none` last
-  request_wire_contract.py, request_wire_resolution.py, request_wire_receipts.py, request_wire_attempt.py, request_wire_custom_validation.py, request_wire_recovery.py, request_wire_temperature.py, effort_evidence.py — exact-route wire compatibility, effort evidence (§10.13)
+  request_wire_contract.py, request_wire_resolution.py, request_wire_receipts.py, request_wire_attempt.py, request_wire_custom_validation.py, request_wire_recovery.py, request_wire_google.py, request_wire_temperature.py, effort_evidence.py — exact-route wire and effort evidence (§10.13)
   anthropic_native_custody.py, openai_responses_custody.py — same-route replay custody (whole Anthropic reasoning blocks, whole Responses turns)
   reasoning_artifacts.py — fail-closed sealed-vs-portable reasoning (`SIGNED_PORTABLE` decays until re-probed)
   merge_receipts.py — task-owned PR merge intent, readback, receipt (§6)
