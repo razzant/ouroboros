@@ -141,8 +141,10 @@ def owner_actions(activity: dict) -> tuple[dict, bool]:
     from ouroboros.work_stop import activity_stop_view
 
     view = activity_stop_view(activity)
+    # A technical stop may offer a Resume door even while it is set to wake on its own.
+    manual = view["pause_cause"] != "authority" or view["stop"].get("auto_resume") is False
     return waits, (phase in {"budget_paused", "budget_pausing"} and not activity.get("live")
-                   and view["resumable"] and view["pause_cause"] != "authority" and activity.get("can_resume") is True)
+                   and view["resumable"] and manual and activity.get("can_resume") is True)
 
 
 def question_waits(row: dict) -> bool:

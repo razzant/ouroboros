@@ -132,6 +132,38 @@ def test_state_carries_current_model_access_and_budget_resume_controls(gateway):
     assert load_task_result(gateway.root, "access-task")["model_waits"]["sign-in"] == wait
 
 
+@pytest.mark.parametrize("automatic, owner_turn", [(False, True), (True, False), (None, False)],
+                         ids=["safety-write", "automatic-read", "untyped"])
+def test_technical_pause_needs_you_only_for_a_recorded_manual_resume(gateway, automatic, owner_turn):  # noqa: F811
+    from ouroboros.budget_pause import exact_pause_marker, set_budget_pause
+    from ouroboros.pause_notices import SAFETY_RECORD_UNWRITABLE
+
+    project, task = _project_task(gateway, "technical-stop")
+    cause = SAFETY_RECORD_UNWRITABLE if automatic is False else "dispatch_fence_unreadable" if automatic else None
+    pause = {"pause_id": "p", "state": "paused", "reason": "authority", "scope": "task",
+             "task_attempt": 3, **({"cause": cause, "auto_resume": automatic} if cause else {})}
+    set_budget_pause(gateway.root, task["id"], pause)
+    marker = exact_pause_marker(pause)
+    if automatic is None:
+        del marker["auto_resume"]  # before the saved row carried a policy
+    gateway.pending.append({**task, "_budget_pause": marker})
+
+    payload = _state(gateway)
+    [parked] = payload["active_chat_activities"]
+    assert parked["can_resume"] is True  # even an automatic wait can offer the manual door
+    room = payload["rooms"][str(project["chat_id"])]
+    assert room["amber"] is owner_turn
+    if owner_turn:
+        [attention] = payload["main_attention"]
+        assert attention["task_id"] == task["id"] and attention["project_id"] == project["id"]
+        assert attention["attention_reason"] == "resume" and attention["can_resume"] is True
+        assert attention["pause_reason"] == "The task could not save a Safety objection. Use Resume to check again."
+        assert room["turn"] == [{"work_id": task["id"], "kind": "action", "task_id": task["id"],
+                                  "code": "technical_pause"}]
+    else:
+        assert not payload["main_attention"] and not room["turn"]
+
+
 @pytest.mark.parametrize("damage", ["StoreBusy", "StoreMigrating", "StoreLost"])
 def test_unavailable_current_question_index_is_incomplete_not_empty_truth(gateway, monkeypatch, damage):  # noqa: F811
     from ouroboros import store

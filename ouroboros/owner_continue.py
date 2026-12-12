@@ -43,6 +43,7 @@ from ouroboros.owner_source import (_retained_start_quote as _retained_start_quo
 from ouroboros.owner_words import (OWNER_CARD_INPUT, OWNER_PRESS, OWNER_SOURCES, SCHEDULE_ITEM_IDS, SCHEDULE_TEXT,
                                    answered_card, answered_card_reply, attachments_line, carded,
                                    reply_target)
+from ouroboros.pause_notices import SAFETY_RECORD_UNWRITABLE
 from ouroboros.peer_letters import continued_letter_lines
 from ouroboros.review_evidence_sections import renders_exactly
 from ouroboros.safety_evidence import closure_notice, mailbox_mail_kind, opening_card_mail_kind, trusted_mail_kind
@@ -76,8 +77,9 @@ TECHNICAL_REASON_CODES = frozenset({
     # A positively reconciled orphan is a technical interruption, not an
     # unrecorded cause. Continue still rechecks owner sources and live custody.
     "orphaned_running_after_worker_restart", "interrupted_retry_lost",
-    # A billing or dispatch-fence authority that could not be read, where no exact pause was saved.
-    "billing_authority_unreadable", "control_authority_unreadable", "output_recovery_exhausted",
+    # Unreadable billing or dispatch-fence authority, or an unrecorded Safety objection, without an exact pause.
+    "billing_authority_unreadable", "control_authority_unreadable", SAFETY_RECORD_UNWRITABLE,
+    "output_recovery_exhausted",
     # A running direct turn's accounting wait outlived its idle window (``_usage_wait``): storage, not
     # the work, ended it; Continue is its manual path, never an automatic retry.
     "accounting_wait_expired",

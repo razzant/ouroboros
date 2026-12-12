@@ -160,13 +160,11 @@ def build_presence_result_event(task: dict[str, Any], text: str, ctx: Any, *, te
         # new round: preserve the flag as a held reply instead of releasing unchecked speech.
         # No round reads a record note now, so a records-only finish is simply the record.
         ctx._records_only_noted = True
-        allowed, refusal = prepare_focus_reply(ctx, str(text or ""), quiet=terminal_origin != "model_final" or silent)
+        allowed, refusal = prepare_focus_reply(ctx, str(text or ""), quiet=terminal_origin != "model_final" or silent,
+                                               **({"host_final": True} if retain_scheduled_handoff else {}))
         if not allowed:
-            from ouroboros.place_reply import record_notice
-            from ouroboros.tool_access import canonical_data_root
-            record_notice(canonical_data_root(ctx), place_id=carrier["place_id"],
-                          conversation_key=carrier["conversation_key"], task_id=task["id"],
-                          text="Reply held after finalization: " + refusal, identity=task["id"] + ":forced-hold")
+            from ouroboros.place_reply import record_reply_safety
+            record_reply_safety(ctx, carrier, receipt=refusal, held=True, identity=task["id"] + ":forced-hold")
             ctx._presence_completion = {"outcome": "silent", "quiet": True}
             ctx._presence_completion_accepted = True
     completion = getattr(ctx, "_presence_completion", None)

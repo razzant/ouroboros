@@ -235,7 +235,7 @@ ouroboros/ — agent core and shared runtime (§6)
   skill_mcp.py — skill-declared MCP binding
   safety.py — Safety Supervisor call/policy (§6 Safety Supervisor outcomes)
   safety_config.py — work/consciousness coverage, checker, migration (§7)
-  safety_records.py, safety_evidence.py, safety_gates.py — verdict accounting, `tell_owner_over_flag`; evidence diet, row authorship, prompt fitting and size-hold causes; shell/write gate predicates and nonce framing
+  safety_records.py, safety_evidence.py, safety_gates.py — verdict accounting, a work's shared flags (`WorkFlags`), `tell_owner_over_flag` and the mind's return (`returned_sources`); evidence diet, row authorship, prompt fitting and size-hold causes; shell/write gate predicates and nonce framing
   ouroboros/gateway/safety_settings.py — owner Safety level/rules/checker endpoints (§4; §7)
   consciousness.py, consciousness_wake.py, consciousness_observation_views.py, consciousness_standing.py, consciousness_transitions.py, consciousness_view.py, consciousness_hold.py, consciousness_clock.py, own_time_seed.py — background alarm, wake input, its proved-copy and interrupted-turn event views, what stands in it, accepted transition chain, `wake_task_metadata`, read-only view, held wake, named times and zones, `wake`-claiming seed (§6 Background consciousness)
   consciousness_authority.py, consciousness_allowance.py — autonomy ceilings (`observe`/`act`/`full`), rolling 24h allowance (§6 Background consciousness and Evolution)
@@ -374,7 +374,7 @@ ouroboros/ — agent core and shared runtime (§6)
   task_continuation.py — durable review continuation state
   task_results.py — atomic result merge-writes, `resolve_ctx_lineage` (§6 Task lifecycle)
   task_store.py, task_reads.py — indexed SQLite task views; capture in tx, decode after close (PERSISTENCE.md)
-  pause_notices.py — confirmed-pause System notices (§5)
+  pause_notices.py — technical-pause reasons and confirmed-pause System notices (§5)
   task_result_schema.py — `_schema_version` admission; unstamped/future/malformed quarantined (§11.4)
   queue_observation.py — off-lock queue reader expanding `$shared`/heartbeats (§5)
   task_status.py — `execution_owner`/`execution_observation` (lifecycle vs liveness); worker cancel predicate fails open toward liveness (§5; §10.14)

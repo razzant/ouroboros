@@ -1315,8 +1315,8 @@ never rewritten, summarized or re-timed; the next turn reads the row as a host
 fact (`📋 [reminder]`), so Ouroboros knows what the owner was shown. A skill
 holding the owner's `notify_owner` grant speaks the same way in its own name: a
 `skill_notice` System row signed `Notice · <skill>`; under `project_notice`, a `project_notice` System row in the open Project it names; memory reads its words only as that skill's data. The Safety Supervisor does too, once
-per work and destination: when Ouroboros's identical re-issue goes ahead over a flag whose
-final reading marked the act as one the owner would stop, a `safety_notice` System row
+per work, destination and level: when Ouroboros's identical re-issue goes ahead over a DANGEROUS
+reading or a flag marked as an act the owner would stop, a `safety_notice` System row
 signed `Safety Supervisor · not Ouroboros's words` names the call, the flag's reason and
 quote, the work and the owner's brakes, and claims no delivery. An external program's note
 signs its own name the same way: its row shows the program's literal words under
@@ -2521,9 +2521,9 @@ Notes wrap on phones; wide Markdown owns its scroller.
 Working, Waiting, Queued, Paused and State unknown stay distinct. “Done · no message”
 requires silent finish, no accepted owner message or host notice, and a clean outcome;
 a quiet run that ended with warnings, failed or was stopped keeps its own outcome word
-here and its cause on its card. Holds are not chosen silence; release is not delivery. Checks name subjects; only warned/held/
-sent-despite facts get amber chips. “not checked” proves no exemption or Supervisor
-state; never claim every call was checked.
+here and its cause on its card. Holds are not chosen silence. Checks name subjects; warned, held and allowed-despite-check
+facts get amber chips. Details distinguish allowance from a confirmed action. “Not checked” proves no exemption or
+Supervisor state.
 
 The 24-hour spend beside the allowance is money beside a limit (§5 "A limit's card"): at the allowance's own
 precision, the spend rounded up and what is left rounded down, less than $1 said in words, an unknown amount a
@@ -3648,7 +3648,7 @@ exceptions.
 | A question or decision is waiting | required | a confirmed lifecycle fact: the question carries a positive wait |
 | A task finished or stopped | required | a positive typed terminal fact on a ROOT task |
 | Messages Ouroboros sends while working | LLM-first | Ouroboros chose to speak outside the turn's answer (a proactive message in its room or as a Main notice, or an optional question) |
-| A note Ouroboros left for this moment, a granted skill's notice, or the Safety Supervisor's notice (same toggle) | LLM-first; owner grant | when it wrote the note, Ouroboros chose to leave these words for this time; a skill speaks only under the owner's `notify_owner` grant; the Supervisor speaks only when a re-issue goes ahead over a flag it marked as one the owner would stop; the host only shows the signed `reminder`/`skill_notice`/`safety_notice` row |
+| A note Ouroboros left for this moment, a granted skill's notice, or the Safety Supervisor's notice (same toggle) | LLM-first; owner grant | when it wrote the note, Ouroboros chose to leave these words for this time; a skill speaks only under the owner's `notify_owner` grant; the Supervisor speaks only when a re-issue goes ahead over a DANGEROUS reading or a flag it marked as one the owner would stop; the host only shows the signed `reminder`/`skill_notice`/`safety_notice` row |
 | Ordinary replies in Main | separate toggle | an ordinary finished reply in the Main thread |
 
 *Required* means the application asks for delivery from its own state rather

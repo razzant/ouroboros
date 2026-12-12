@@ -8,6 +8,8 @@ import logging
 import pathlib
 from typing import Any
 
+from ouroboros.pause_notices import SAFETY_RECORD_UNWRITABLE
+
 log = logging.getLogger(__name__)
 
 
@@ -40,6 +42,8 @@ HELD_WORDS = {
                   f"It goes on by itself once that record can be read. {_NEXT_WAITS}"),
     "technical_resume": ("Its own wake-up is paused: a record it needs could not be read; its card shows which.",
                          f"Resume continues it once that record can be read. {_FREES}"),
+    SAFETY_RECORD_UNWRITABLE: ("Its own wake-up could not save a Safety objection.",
+                              f"Use Resume to check again. {_FREES}"),
     # A stop of the app (owner Restart, saved work) or Panic held it in the queue: only a Resume lets it go on.
     "restart": ("Its own wake-up is held since Ouroboros stopped or restarted.", f"Resume continues it. {_FREES}"),
     "panic": ("Its own wake-up was stopped by Panic.", f"Resume continues it. {_FREES}"),
@@ -115,7 +119,8 @@ def hold_cause(metadata: dict, own: dict, members=(), held: str | None = None, v
     holding that inherited number paused at it: the launch stamp (``consciousness_wake.wake_task_metadata``) names
     ``allowance``, ``allowance_and_cap`` or ``per_task_cap``, and a record from before the stamp is only
     ``launch_ceiling``. Otherwise the pause's own reason or rail: ``owner``, ``sleep``, ``technical`` (a typed cause
-    that continues by itself) or ``technical_resume`` (an older, untyped one: Resume continues it), ``total_budget``,
+    that continues by itself), ``technical_resume`` (an older, untyped one), ``safety_record_unwritable`` (manual
+    Resume after a write failure), ``total_budget``,
     ``per_task_fence``; a queue veto takes a self-waking pause's promise (a stop of the app or Panic says itself, an
     owner's unsaved Pause ``owner``, anything else ``""``). With
     no live pause the queue row decides: its hold, else ``queued`` (none recorded, a Resume granted or consumed: it
@@ -130,7 +135,8 @@ def hold_cause(metadata: dict, own: dict, members=(), held: str | None = None, v
     if own.get("state") not in (STATE_PAUSED, STATE_PAUSING):
         return {"cause": "queued" if held is None else held, "ceiling_usd": None}
     reason, rail = own.get("reason"), own.get("rail")
-    technical = "technical" if own.get("auto_resume") is True else "technical_resume"  # budget_pause's typed cause
+    technical = "technical" if own.get("auto_resume") is True else (
+        SAFETY_RECORD_UNWRITABLE if own.get("cause") == SAFETY_RECORD_UNWRITABLE else "technical_resume")
     other = {REASON_OWNER: "owner", REASON_SLEEP: "sleep", REASON_AUTHORITY: technical}.get(reason)
     if other in ("sleep", "technical") and veto:
         return {"cause": held if held in ("restart", "panic", "owner") else "", "ceiling_usd": None}

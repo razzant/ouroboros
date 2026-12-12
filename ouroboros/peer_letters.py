@@ -116,7 +116,7 @@ def _sha256(text: str) -> str:
 
 def _published_fields(published: Mapping[str, Any]) -> dict:
     row: dict[str, Any] = {"place_id": str(published["place_id"]), "sha256": str(published["sha256"])}
-    for key in ("link_id", "basis", "coverage_kind"):
+    for key in ("link_id", "basis", "coverage_kind", "publication_id"):
         if isinstance(published.get(key), str) and published[key]:
             row[key] = str(published[key])
     return row
@@ -133,7 +133,8 @@ def _published(question: Mapping[str, Any], letter: Any) -> bool:
     letter_link = str(letter.get("link_id") or "")
     if published.get("link_id") and letter_link and published.get("link_id") != letter_link:
         return False
-    return True
+    expected = f"question:{question.get('question_id')}"
+    return published.get("publication_id", expected) == expected
 
 
 def _question_hold(root: Any, row: Mapping[str, Any], question: Mapping[str, Any], *, link_id: str) -> str | None:
@@ -174,16 +175,18 @@ def open_again(root: Any, task_id: str) -> dict | None:
     return {**reserved, "reserved": True} if reserved is not None else None
 
 
-def ask(root: Any, task_id: str, text: str, *, published: Mapping[str, Any]) -> dict:
+def ask(root: Any, task_id: str, text: str, *, published: Mapping[str, Any], question_id: str = "") -> dict:
     """Record a new question this letter's root asks its sender, only with the publication fact of exactly these
     words (``admit_words``: their place and sha256; ValueError otherwise), kept on the row (``published``). A
     terminal letter records none (``settled``); a question open or reserved meanwhile is returned unchanged,
     ``repeated`` for the same words and ``conflict`` for others (or ``reserved``), and these words are not recorded."""
     from ouroboros.task_store import patch_document
 
-    if not (isinstance(published, Mapping) and published.get("place_id") and published.get("sha256") == _sha256(text)):
+    if not (isinstance(published, Mapping) and published.get("place_id") and published.get("sha256") == _sha256(text)
+            and (not question_id or published.get("publication_id") == f"question:{question_id}")):
         raise ValueError("a question is recorded only with the publication fact of its exact words (admit_words)")
     asked: dict = {}
+    question_id = question_id or uuid.uuid4().hex[:16]
 
     def mutate(current: dict) -> dict | None:
         if _settled(current):
@@ -198,7 +201,6 @@ def ask(root: Any, task_id: str, text: str, *, published: Mapping[str, Any]) -> 
         if reserved is not None:
             asked.update(reserved, reserved=True)
             return None
-        question_id = uuid.uuid4().hex[:16]
         row = {"question_id": question_id, "text": text, "state": QUESTION_OPEN, "asked_at": utc_now_iso(),
                "published": _published_fields(published)}
         asked.update(row)
@@ -212,7 +214,9 @@ def refresh_question_publication(root: Any, task_id: str, question_id: str, text
     """Update an open question's publication fact after an explicit re-admission of the exact same words."""
     from ouroboros.task_store import patch_document
 
-    if not (isinstance(published, Mapping) and published.get("place_id") and published.get("sha256") == _sha256(text)):
+    expected = f"question:{question_id}"
+    if not (isinstance(published, Mapping) and published.get("place_id") and published.get("sha256") == _sha256(text)
+            and published.get("publication_id", expected) == expected):
         raise ValueError("a question publication refresh requires the publication fact of its exact words (admit_words)")
     updated = [False]
 
@@ -474,7 +478,8 @@ def admitted_reply(row: Mapping[str, Any]) -> str | None:
             and stamp.get("link_id") == letter.get("link_id") and stamp.get("place_id") == letter.get("place_id")
             and stamp.get("sha256") == _sha256(text)):
         return None
-    return text
+    expected = "final:" + letter_task_id(str(letter.get("place_id") or ""), str(letter.get("letter_id") or ""))
+    return text if stamp.get("publication_id", expected) == expected else None
 
 
 def _reply_disclosure(root: Any, row: Mapping[str, Any], *, link_id: str) -> tuple[str | None, str]:
@@ -754,12 +759,12 @@ def can_disclose_stamp(root: Any, place_id: str, link_id: str, stamp: Any,
     return stamp_hold(root, place_id, link_id, stamp, caller_link_id=caller_link_id, expected_kind=expected_kind) == ""
 
 
-def admit_words(ctx: Any, place_id: str, text: str, *, link_id: str = "") -> tuple[dict, str]:
+def admit_words(ctx: Any, place_id: str, text: str, *, publication_id: str, link_id: str = "") -> tuple[dict, str]:
     """Whether words may leave now for the linked Ouroboros behind my place ``place_id``: ``(fact, "")`` with the
     publication fact (the place, link, sha256, rule basis and coverage kind) when they may, else ``({}, why)``.
     Checks the current confirmed link, active place and right to speak at every act (``_speech_gate``), then the
     Safety Supervisor reading these exact words for that place with my human's notes, its circle's words and standing
-    rules, once per ``(place, link, words, basis)``, re-checking the gate after Safety so a concurrent withdrawal or
+    rules, for this publication, re-checking the gate after Safety so a concurrent withdrawal or
     rule change never admits stale words. No words (``""``) need no Safety reading, and no status read reaches here."""
     from ouroboros.safety_config import coverage_kind
 
@@ -770,33 +775,25 @@ def admit_words(ctx: Any, place_id: str, text: str, *, link_id: str = "") -> tup
         return {}, refusal
     place, actual_link_id, basis = gate["place"], gate["link_id"], gate["basis"]
     fact = {"place_id": place.place_id, "link_id": actual_link_id, "sha256": _sha256(str(text)),
-            "basis": basis, "coverage_kind": kind}
+            "basis": basis, "coverage_kind": kind, "publication_id": publication_id}
     if not text:
         return fact, ""
-    digest = _sha256(json.dumps([place.place_id, actual_link_id, str(text), basis],
-                                ensure_ascii=False, sort_keys=True))
-    admitted = getattr(ctx, "_peer_words_admitted", None)
-    admitted = admitted if isinstance(admitted, set) else set()
-    if digest not in admitted:
-        from ouroboros.safety import check_safety
+    from ouroboros.safety import check_safety
+    from ouroboros.safety_records import SafetyRefusal  # its typed code: safety_code
 
-        allowed, message = check_safety("place_reply", {"text": str(text), "place_id": place.place_id}, ctx=ctx)
-        if not allowed:
-            return {}, message
-        after, after_refusal = _speech_gate(root, place.place_id, link_id=actual_link_id, kind=kind)
-        if after_refusal:
-            return {}, after_refusal
-        if after.get("basis") != basis:
-            return {}, f"{HELD}: the rules for {place.label or place.place_id} changed during review; nothing was sent."
-        if message and callable(emit := getattr(ctx, "emit_progress_fn", None)):
-            emit(message)  # the Supervisor's note stays here, beside the words that left
-        ctx._peer_words_admitted = admitted | {digest}
+    allowed, message = check_safety("place_reply", {"text": str(text), "place_id": place.place_id,
+                                                      "link_id": actual_link_id, "publication_id": publication_id},
+                                    ctx=ctx)
+    if not allowed:
+        return {}, SafetyRefusal(message)
+    after, after_refusal = _speech_gate(root, place.place_id, link_id=actual_link_id, kind=kind)
+    if after_refusal:
+        return {}, after_refusal
+    if after.get("basis") != basis:
+        return {}, f"{HELD}: the rules for {place.label or place.place_id} changed during review; nothing was sent."
+    if message and callable(emit := getattr(ctx, "emit_progress_fn", None)):
+        emit("Safety warning on this step.")  # progress can be shown in the room; the full audit stays with Safety
     return fact, ""
-
-
-def words_refusal(ctx: Any, place_id: str, text: str, *, link_id: str = "") -> str:
-    """Why words may not leave now for the linked Ouroboros behind ``place_id`` (``""``: they may): ``admit_words``."""
-    return admit_words(ctx, place_id, text, link_id=link_id)[1]
 
 
 def speech_basis(root: Any, place_id: str, *, kind: str) -> str:
@@ -869,7 +866,7 @@ def prepare_letter_reply(ctx: Any, text: str, *, quiet: bool = False) -> tuple[b
     if quiet:
         return True, ""
     fact, refusal = admit_words(ctx, str(letter.get("place_id") or ""), str(text or ""),
-                                link_id=str(letter.get("link_id") or ""))
+                                publication_id=f"final:{task_id}", link_id=str(letter.get("link_id") or ""))
     if refusal.startswith(HELD):  # a place's state is my human's: the final stays this work's record
         audit(_root(ctx), "peer_letter_reply_held", task_id=task_id, place_id=letter.get("place_id"))
         if callable(emit := getattr(ctx, "emit_progress_fn", None)):
@@ -895,7 +892,7 @@ def _root(ctx: Any) -> pathlib.Path:
 def answer_refusal(ctx: Any, entry: Any, interaction_id: str, answers: Any) -> str:
     """Why ``delegate_answer``'s rows may not leave now (``""``: they may, or the run is no letter): for a letter to
     a linked Ouroboros (engine kind ``peer``), the exact words its answer letter to ``interaction_id`` carries
-    (``gateways.peer._validated_answer_text``) meet ``words_refusal`` for that link's place before its bytes are
+    (``gateways.peer.peer_answer_letter``) meet ``admit_words`` for that link's place before its bytes are
     pinned or sent. Rows that are not one answer to that question are not read: the gateway refuses them, typed,
     before anything leaves."""
     from ouroboros.execution_domain import is_peer_ref, recorded_ref
@@ -904,13 +901,14 @@ def answer_refusal(ctx: Any, entry: Any, interaction_id: str, answers: Any) -> s
     if not is_peer_ref(ref):
         return ""
     from ouroboros.gateways.claudexor import ClaudexorUnavailable
-    from ouroboros.gateways.peer import _validated_answer_text
+    from ouroboros.gateways.peer import peer_answer_letter
 
     try:
-        text = _validated_answer_text(interaction_id, answers)
+        publication, body, _ = peer_answer_letter(entry.run_id, interaction_id, answers)
     except ClaudexorUnavailable:
         return ""
-    return words_refusal(ctx, str(ref.get("place_id") or ""), text, link_id=str(ref.get("link_id") or ""))
+    return admit_words(ctx, str(ref.get("place_id") or ""), body["text"], publication_id=publication,
+                       link_id=str(ref.get("link_id") or ""))[1]
 
 
 def letter_origin(metadata: Any) -> Mapping[str, Any] | None:

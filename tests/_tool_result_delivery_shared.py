@@ -9,6 +9,8 @@ wrong, and the tests prove it is derived from the bounds instead.
 
 from __future__ import annotations
 
+import pathlib
+from types import SimpleNamespace
 from typing import Any, Dict, List, Optional
 
 
@@ -82,3 +84,36 @@ def read_menu_json(ctx, source, *, multipage=False):
     assert hashlib.sha256(raw.encode()).hexdigest() == source["sha256"]
     assert len(raw.encode()) == source["size"] and raw.splitlines() == [raw]
     return json.loads(raw)
+
+
+def delivery_ctx(tmp_path: pathlib.Path, task_id: str = "delivery-task"):
+    from ouroboros.tools.registry import ToolContext
+
+    repo = tmp_path / "repo"
+    repo.mkdir(exist_ok=True)
+    return ToolContext(repo_dir=repo, drive_root=tmp_path, task_id=task_id)
+
+
+def result_row(call_id, tool, result, *, args=None, is_error=False, meta=None, typed=None):
+    row = {
+        "fn_name": tool,
+        "tool_call_id": call_id,
+        "result": result,
+        "is_error": is_error,
+        "tool_args": dict(args or {}),
+        "args_for_log": dict(args or {}),
+        "result_meta": dict(meta if meta is not None else {"status": "ok"}),
+    }
+    if typed is not None:
+        row["tool_result"] = typed
+    return row
+
+
+def deliver(ctx, rows, fit, messages=None):
+    from ouroboros.loop_tool_execution import process_tool_results
+
+    messages = list(messages or [])
+    trace = {"tool_calls": []}
+    process_tool_results(rows, messages, trace, lambda *_a, **_k: None,
+                         SimpleNamespace(_ctx=ctx), fit_candidate=fit, tool_schemas=[])
+    return messages, trace

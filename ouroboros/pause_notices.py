@@ -57,16 +57,19 @@ def pause_save_failure(exc: BaseException, location: dict) -> dict:
 
 
 def authority_interruption_notice(fact: dict, *, subject: str, code: str) -> dict:
-    """Render the recorded authority failure; diagnostic fields belong in Details."""
+    """Render the recorded authority failure; diagnostic fields belong in Details. A Safety objection no record could
+    keep is named as itself, never as the control read whose rail carried it."""
     from ouroboros.host_notice import fields
 
     refused = fact["kind"] == "refused"
+    failed = ("The call did not run because this work's Safety record could not keep the objection a reading raised, "
+              "and this task's exact pause could not be saved" if fact.get("cause") == SAFETY_RECORD_UNWRITABLE else
+              f"No new paid call was admitted because this task's {subject} could not be read and its exact pause "
+              "could not be saved")
     phrase = ("No new paid call was admitted because this task's billing lineage is missing or not its own; this "
               "is not a budget limit, neither waiting nor a budget change repairs it, and saved work stays retained."
               if refused else
-              f"No new paid call was admitted because this task's {subject} could not be read and its exact pause "
-              "could not be saved; this is not a budget limit, saved work stays retained, and nothing unsaved is "
-              "promised back.")
+              f"{failed}; this is not a budget limit, saved work stays retained, and nothing unsaved is promised back.")
     raw = fact["detail"]
     if not refused:
         raw += f"; pause: {fact['exact_pause_unavailable'] or 'no actor context'}"
@@ -109,19 +112,21 @@ def notice_fields(current: dict, root: Any, task_id: str, episode_id: str, reaso
 
     if not episode_id or reason not in {"budget", "owner", "authority"}:
         return {}
-    technical = reason == "authority"
+    # Rechecking an unreadable authority can pause repeatedly without asking the owner to act.
+    # A new failure to save a Safety objection changes the next step and needs its own notice.
+    once_per_work = reason == "authority" and cause != SAFETY_RECORD_UNWRITABLE
+    identity = f"pause:{task_id}:{'authority' if once_per_work else episode_id}"
     pending = dict(current.get("pause_notices") or {})
-    if technical:
+    if once_per_work:
         if current.get("authority_notice_registered"):
             return {}
-        if any(isinstance(owed, dict) and owed.get("reason") == reason for owed in pending.values()):
+        if identity in pending:
             return {"authority_notice_registered": True}
-    identity = f"pause:{task_id}:{'authority' if technical else episode_id}"
     by = {"by": pause_author(fence)} if fence is not None else {}
     gaps = (fence or {}).get("membership_gaps")
     gaps = {"membership_gaps": dict(gaps)} if isinstance(gaps, dict) and gaps.get("count") else {}
     pending.setdefault(identity, {"reason": reason, "confirmed_at": utc_now_iso(), **by, **gaps, **({"cause": cause} if cause else {})})
-    return {"pause_notices": pending, **({"authority_notice_registered": True} if technical else {})}
+    return {"pause_notices": pending, **({"authority_notice_registered": True} if once_per_work else {})}
 
 
 _RETAINED = "Its work is retained; Resume continues it."
@@ -153,6 +158,7 @@ def gap_words(gaps: Any, lead: str = "The Pause did not wait for") -> str:
             f"that nothing ties to this task ({named}); whether {'it belongs' if one else 'they belong'} here is unknown.")
 
 
+SAFETY_RECORD_UNWRITABLE = "safety_record_unwritable"  # technical pause requiring manual Resume
 _AUTHORITY_SUBJECTS = {
     "dispatch_fence_unreadable": "which tasks are stopped for spending",
     "dispatch_fence_invalid": "a valid list of tasks stopped for spending",
@@ -169,12 +175,28 @@ def authority_subject(cause: str) -> str:
 
 
 def authority_wait_text(cause: str) -> str:
+    if cause == SAFETY_RECORD_UNWRITABLE:
+        return "The task could not save a Safety objection. Use Resume to check again."
     subject = authority_subject(cause)
     return f"The task will continue automatically when it can read {subject}." if subject else ""
 
 
+def authority_code(cause: str) -> str:
+    """The reason a task ends with where its technical pause could not be saved: a Safety objection no record could
+    keep is its own (``safety_record_unwritable``), never the control read whose rail carried it."""
+    return SAFETY_RECORD_UNWRITABLE if cause == SAFETY_RECORD_UNWRITABLE else "control_authority_unreadable"
+
+
+def authority_envelope(cause: str) -> dict:
+    """A technical pause's typed cause, returning by itself as a saved check rereads it
+    (``supervisor.sleep_wake.authority_readable``); a Safety objection no record could keep has no such check and
+    waits for Resume, as its words say (``authority_wait_text``)."""
+    automatic = {} if cause == SAFETY_RECORD_UNWRITABLE else {"auto_resume": True, "resume_policy": "authority_readable"}
+    return {"cause": cause, **automatic}
+
+
 # Every sentence ``authority_wait_text`` can say: a technical pause in other words may quote someone.
-AUTHORITY_WAIT_TEXTS = frozenset(map(authority_wait_text, _AUTHORITY_SUBJECTS))
+AUTHORITY_WAIT_TEXTS = frozenset(map(authority_wait_text, (*_AUTHORITY_SUBJECTS, SAFETY_RECORD_UNWRITABLE)))
 
 
 # A Resume refused on money (``supervisor.budget_resume``). The answer's ``message`` is what every door shows
