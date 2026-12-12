@@ -215,6 +215,31 @@ def test_a_plan_that_falls_to_nano_is_summarized_by_the_selection_it_measured(so
     assert 'requested_count' not in unlowered['tools']
 
 
+def test_cli_refusal_prices_the_declared_total_below_the_reserve(source, capsys):
+    root, _folder, _chat = source
+    window, charged_reserve = 4_096, 8_192
+    code, out, _err = cli(capsys, root, '--json', mode='max', window=window, reserve=REPLY_CEILING)
+    result = json.loads(out)
+    assert code == 1 and result['verdict'] == 'MinimumViewUnfit'
+    assert (result['requested_mode'], result['mode'], result['phase']) == ('max', 'nano', 'task_preparation')
+    assert result['fit'] is None and result['ladder_basis'] == 'minimum bound before ladder'
+
+    # No memory was priced in the refusal's before-ladder frame: its entire input bound is fixed.
+    # The fitter clamps usable input to zero, but the report must include the missing reply space.
+    arithmetic = result['arithmetic']
+    assert result['window'] == result['window_record']['total']['tokens'] == window
+    assert arithmetic['requested_window_tokens'] == arithmetic['capacity_tokens'] == arithmetic['boundary_tokens'] == window
+    assert result['reserve'] == arithmetic['response_reserve_tokens'] == charged_reserve
+    assert result['total_tokens'] == result['input_tokens'] + charged_reserve
+    margin = window - result['total_tokens']
+    assert result['margin_tokens'] == arithmetic['room_after_reserve_tokens'] == result['view']['work_room_tokens'] == margin
+    assert result['deficit_tokens'] == -margin
+    assert result['start_work_room_tokens'] == arithmetic['start_work_room_tokens'] == 512
+    assert result['work_room_deficit_tokens'] == arithmetic['start_room_shortfall_tokens'] == 512 - margin
+    assert arithmetic['room_above_start_tokens'] == margin - 512
+    assert arithmetic['start_input_allowance_tokens'] == 0
+
+
 @pytest.fixture
 def session_spy(monkeypatch):
     """What the offline call path hands its plan, its refusal bound and its call host; every spy calls through."""

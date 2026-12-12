@@ -1544,9 +1544,10 @@ def test_a_presend_low_fold_publishes_only_the_necessary_concessions(main_call, 
     # test_memory_view_floor).
     folded = {step for step, _ident in narrowed}
     assert "F1" in folded and folded - {"F1"}
-    # Max sends [the Body Map whole, story, rooms notice, turns...]; Low [the Map at its parts, story, rooms notice, ...].
+    # Max sends [the Body Map whole, memory's shared head, my story, rooms notice, turns...]; Low [the Map at its
+    # parts, the same head and story, rooms notice, ...]: the notice is the first item after the leading system ones.
     assert len(json.dumps(low[0])) < len(json.dumps(first[0]))
-    note = low[2]["content"]
+    note = next(row["content"] for row in low if row["role"] != "system")
     assert f"Low cuts for the window ({window} tokens)." in note  # Low, temporarily, for the window (owner 21.11)
     assert "does not hold all of my memory" not in note and "cannot hold" not in note
     # The task's trace keeps the fact of the Low view sent, not the whole Max view of its start: a writer reads

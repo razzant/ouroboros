@@ -52,7 +52,7 @@ import os
 import pathlib
 import sqlite3
 import uuid
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from contextvars import ContextVar
 from typing import Any, Callable, Dict, Iterable, List, Mapping, NamedTuple, Optional, Tuple
 
@@ -159,7 +159,7 @@ def source_time_span(timestamps: Iterable[Any], *, incomplete: bool = False) -> 
 
 # A host-signed mark that keeps late reviewer feedback in view in its room (``late_review_marks``). The
 # feedback waits for the integrating mind: a delegated child or nanny is a helper, so only another
-# focus releases it, with a reason (``_rule_mark_release``); a first show, a page seal or a read never does.
+# focus releases it, with a reason (``_rule_mark_change``); a first show, a page seal or a read never does.
 LATE_REVIEW_OPERATION = "late_review"
 DELEGATED_FOCUS_ROLES = frozenset({"child", "nanny"})
 
@@ -432,11 +432,11 @@ def _lookups(db):
     return db if isinstance(db, (_IndexLookups, _Snapshot)) else _IndexLookups(db)
 
 
-_CAPTURE: ContextVar[Optional[Tuple[str, _Snapshot]]] = ContextVar("chronicle_capture", default=None)
+_CAPTURE: ContextVar[Optional[Tuple[str, _Snapshot, bool]]] = ContextVar("chronicle_capture", default=None)
 
 
 @contextmanager
-def capture(data_root: Any, *, tail: str = "all"):
+def capture(data_root: Any, *, tail: str = "all", read_only: bool = False):
     """One state of this installation's chronicle for every reader inside the block (one capture).
 
     The index is read once (``_SNAPSHOT_SQL`` and, page by page, the stored tail facts its view reads, in one
@@ -444,26 +444,29 @@ def capture(data_root: Any, *, tail: str = "all"):
     pinned for the block; inside a capture of the same chronicle this is that capture. Of the stored tail
     facts it reads what its view reads (``tail``: every row, ``"terminal"`` rows or ``"none"``); a reader
     asking for more reads the index. It yields the facts its readers derive once (``capture_memo``);
-    without a journal nothing is pinned and it yields None. A publication inside the block is not seen
-    by its readers.
+    without a journal nothing is pinned and it yields None. Passive captures also suppress reader-driven
+    tail publication and index catch-up, including inside nested ordinary reads.
     """
     store = ChronicleStore(data_root)
     snapshot = store._pinned()
-    if snapshot is not None or not store.log_path.exists():
-        yield None if snapshot is None else snapshot.memo
-        return
-    snapshot = timed("memory_view.chronicle", _read_snapshot, store, tail)
-    token = _CAPTURE.set((str(store.index_path), snapshot))
+    if snapshot is None:
+        if not store.log_path.exists():
+            if read_only:
+                raise OSError("The chronicle journal is absent")
+            yield None
+            return
+        snapshot = timed("memory_view.chronicle", _read_snapshot, store, tail, **({"read_only": True} if read_only else {}))
+    token = _CAPTURE.set((str(store.index_path), snapshot, read_only or store._passive_capture()))
     try:
         yield snapshot.memo
     finally:
         _CAPTURE.reset(token)
 
 
-def _read_snapshot(store: "ChronicleStore", tail: str) -> _Snapshot:
+def _read_snapshot(store: "ChronicleStore", tail: str, *, read_only: bool = False) -> _Snapshot:
     """One state of the index in one read transaction, then parsed outside it (``capture``)."""
     terminal_only = _TAIL_SCOPES[tail]
-    with store._index() as db:
+    with (store._index(read_only=True) if read_only else store._index()) as db:
         texts = [db.execute(sql).fetchone()[0] for sql in _SNAPSHOT_SQL]
         held = () if terminal_only is None else (_tail_rows(db, terminal_only),)
     return _Snapshot([*(json.loads(text or "[]") for text in texts), *held], tail)
@@ -494,6 +497,10 @@ class ChronicleStore:
         held = _CAPTURE.get()
         return held[1] if held is not None and held[0] == str(self.index_path) else None
 
+    def _passive_capture(self) -> bool:
+        held = _CAPTURE.get()
+        return held is not None and held[0] == str(self.index_path) and held[2]
+
     def journal_size(self) -> int:
         """The size of ``records.jsonl`` the reads reflect: the file's, or the size a pinned capture indexed."""
         snapshot = self._pinned()
@@ -507,27 +514,28 @@ class ChronicleStore:
     # --- projection --------------------------------------------------------------------------------
 
     @contextmanager
-    def _index(self):
+    def _index(self, *, read_only: bool = False):
         """A reader's projection. While the index holds every authority byte (its ``offset`` equals the size
         of ``records.jsonl`` within one read snapshot) it is read on a read-only connection with no lock file,
         no schema script and no catch-up: SQLite's own locks order the read against a publisher's commit.
         Otherwise, and where kernel locks are not enforced (the name tier), the publisher's locked catch-up."""
-        db = self._current()
-        if db is None:
-            with self._publishing() as db:
-                yield db
-            return
-        store_timing.count("chronicle.read")
-        try:
+        read_only = read_only or self._passive_capture()
+        current = self._current(probe_lock=False) if read_only else self._current()
+        if current is not None:
+            store_timing.count("chronicle.read")
+        elif read_only:
+            raise OSError("The chronicle index is not current")
+        with (closing(current) if current is not None else self._publishing()) as db:
             yield db
-        finally:
-            db.close()
 
-    def _current(self) -> Optional[sqlite3.Connection]:
+    def _current(self, *, probe_lock: bool = True) -> Optional[sqlite3.Connection]:
         # The platform layer keeps each directory's decided lock tier; an undecided probe is asked again.
-        if not self.index_path.exists() or not kernel_file_locks_enforced(self.lock_path):
+        if not self.index_path.exists() or not kernel_file_locks_enforced(self.lock_path, probe=probe_lock):
             return None
         try:
+            if not probe_lock and store._read_header(self.index_path)[18:20] != b"\x01\x01":
+                # A WAL reader may create -wal/-shm. The Chronicle writer uses rollback mode.
+                return None
             # Counted like every store connection: a raw read of this file never closes a descriptor under the
             # snapshot (POSIX drops this process's locks on any close; ``store._borrow``).
             db = store.counted_connect(f"{self.index_path.absolute().as_uri()}?mode=ro", self.index_path, uri=True)
@@ -656,15 +664,13 @@ class ChronicleStore:
                 db.execute("INSERT INTO active_marks VALUES (?,?,?,?,?)",
                            (record_id, room, record.get("scope", "room"), seq, encoded))
             elif kind in ("mark_view", "mark_place"):
-                active = db.execute("SELECT body FROM active_marks WHERE id=?", (record["target_id"],)).fetchone()
-                if active:
-                    mark = json.loads(active[0])
-                    if kind == "mark_place":
-                        mark.update(room_id=room, text=record["text"])
-                    else:
-                        mark.update(visibility=record["visibility"], view_decision=record)
-                    db.execute("UPDATE active_marks SET body=?, room=? WHERE id=?",
-                               (_json(mark), mark["room_id"], record["target_id"]))
+                target = record["target_id"]
+                if active := db.execute("SELECT body FROM active_marks WHERE id=?", (target,)).fetchone():
+                    fields = {"room_id": room, "text": record["text"]} if kind == "mark_place" else {
+                        "visibility": record["visibility"], "view_decision": record}
+                    body = _json({**json.loads(active[0]), **fields})
+                    db.execute("UPDATE active_marks SET room=COALESCE(?,room), body=? WHERE id=?",
+                               (fields.get("room_id"), body, target))
             elif kind == "mark_release":
                 db.execute("DELETE FROM active_marks WHERE id=?", (record["target_id"],))
             elif kind == "page" and not record.get("metadata", {}).get("candidate"):
@@ -936,7 +942,8 @@ class ChronicleStore:
             return _refuse("invalid", f"a {kind} is written by the mind, or drafted by a helper")
         if kind in ("page", "part", "account") and record.get("quotes") and not quotes_verified:
             return _refuse("quote_mismatch", "quotes are verified by publish_page/publish_part/publish_account")
-        rule = getattr(self, "_rule_" + kind, None)
+        policy = "mark_change" if kind in ("mark_view", "mark_release", "mark_place") else kind
+        rule = getattr(self, "_rule_" + policy, None)
         return rule(db, record) if rule else None
 
     def _rule_page(self, db, record):
@@ -1114,37 +1121,33 @@ class ChronicleStore:
                 return _refuse("quote_mismatch", "the quote is not an exact substring of the marked record")
         return None
 
-    def _rule_mark_view(self, db, record):
-        if db.execute("SELECT 1 FROM active_marks WHERE id=?", (record.get("target_id", ""),)).fetchone() is None:
-            return _refuse("target_missing", "no active mark has this id", conflict_ids=(str(record.get("target_id")),))
-        if record.get("visibility") not in ("full", "meaning") or not _nonblank(record.get("reason")):
-            return _refuse("invalid", "a mark view is full or meaning, with a reason")
-        return None
-
-    def _rule_mark_release(self, db, record):
-        active = db.execute("SELECT body FROM active_marks WHERE id=?", (record.get("target_id", ""),)).fetchone()
+    def _rule_mark_change(self, db, record):
+        kind = record["kind"]
+        target = record.get("target_id", None if kind == "mark_place" else "")
+        active = db.execute("SELECT room,body FROM active_marks WHERE id=?", (target,)).fetchone()
+        if kind == "mark_place":
+            if not active or active[0] or not is_late_review_mark(mark := json.loads(active[1])):
+                return _refuse("target_missing", "no active late review without a room has this id")
+            text = record.get("text")
+            preview = (mark.get("review") or {}).get("placement_text") or {}
+            if (mark["author"] != record["author"] or not record["room_id"].isdigit() or record["room_id"] == "0"
+                    or not isinstance(text, str) or hashlib.sha256(text.encode()).hexdigest() != preview.get("sha256")):
+                return _refuse("invalid", "only the late-review producer can place the mark in its proven room")
+            return None
         if active is None:
             return _refuse("target_missing", "no active mark has this id", conflict_ids=(str(record.get("target_id")),))
-        if not _nonblank(record.get("reason")):
+        reason = _nonblank(record.get("reason"))
+        if kind == "mark_view":
+            return None if reason and record.get("visibility") in ("full", "meaning") else _refuse(
+                "invalid", "a mark view is full or meaning, with a reason")
+        if not reason:
             return _refuse("invalid", "a mark release needs an explicit reason")
         author = record["author"]
-        if is_late_review_mark(json.loads(active[0])) and (
+        if is_late_review_mark(json.loads(active[1])) and (
                 author["kind"] != "mind" or author["focus"]["role"] in DELEGATED_FOCUS_ROLES):
             return _refuse("not_integrator", "late review feedback the host keeps in view is released by the "
                            "integrating mind with its reason; a delegated helper reports it instead",
                            conflict_ids=(str(record["target_id"]),))
-        return None
-
-    def _rule_mark_place(self, db, record):
-        active = db.execute("SELECT body FROM active_marks WHERE id=? AND room=''", (record.get("target_id"),)).fetchone()
-        mark = json.loads(active[0]) if active else None
-        if not is_late_review_mark(mark):
-            return _refuse("target_missing", "no active late review without a room has this id")
-        text = record.get("text")
-        preview = (mark.get("review") or {}).get("placement_text") or {}
-        if (mark["author"] != record["author"] or not record["room_id"].isdigit() or record["room_id"] == "0"
-                or not isinstance(text, str) or hashlib.sha256(text.encode()).hexdigest() != preview.get("sha256")):
-            return _refuse("invalid", "only the late-review producer can place the mark in its proven room")
         return None
 
     def _head(self, db, room) -> int:
@@ -1361,8 +1364,10 @@ class ChronicleStore:
                     wait_sec: float = 0) -> bool:
         """Store projected tail rows and the ``state`` naming them in ONE index transaction, only while the stored
         state is still the ``expected`` one its writer read (compare-and-set: concurrent writers in several
-        processes store each row once and never leave a hole). ``replace`` drops the stored rows first. A lock
-        held past ``wait_sec`` or a refused write stores nothing: the rows wait for the next writer."""
+        processes store each row once and never leave a hole). ``replace`` drops the stored rows first. A busy
+        lock, a passive capture or a refused write leaves the rows for the next writer."""
+        if self._passive_capture():
+            return False
         try:
             with self._publishing(wait_sec) as db:
                 if self._state(db, "tail") != expected:

@@ -13,7 +13,7 @@ from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
 from ouroboros import memory_floor as floor, memory_view as mv
 from ouroboros.chronicle_store import DELEGATED_FOCUS_ROLES
 from ouroboros.context_budget import HOST_CONTEXT_KIND_KEY, REQUIRED_BOOK_CHOICES, REQUIRED_BOOK_UNFIT_KEY, bound_host_row, host_row_intact
-from ouroboros.memory_waiting import text as waiting_text
+from ouroboros.memory_waiting import measure as measure_waiting, text as waiting_text
 from ouroboros.utils import update_json_locked, utc_now_iso
 
 CONTEXT_FACTS_NAME = "ouroboros_context_facts"
@@ -191,31 +191,29 @@ def largest_parts_text(pairs):
                                    *(text for single, text in said if single))))
 
 
-def memory_facts(plan, mode, messages=()):
-    """Captured memory facts, absent from visible facts rows. A delegated child or nanny is told only what its read of
-    my other conversations lacks (``registry_fact``); an integrating focus, its measures, marks and waiting classes:
-    on the owner's Max with a known window, the build's Max room (``memory_floor.measure_text``: the gate's need, the
-    ordinary need, the measure by whose part it is) and how that build settled, a lowered one with its cause, in the
-    build's own mode (its start's Low or Nano: a later route may take it lower; else the current mode).
-    A cold restore builds a new capture; the task's historical ``plan.start`` is separate and may be unknown.
-    my memory: the story with its pages no part or account holds yet (how many, their tokens, the rooms holding
-    most of them) and the rooms' lines; what this view shows only by address and, beside it, the held note heads
-    that stand whole where the window took that from memory (``held_heads_fact``); my other conversations read
-    without the Project registry (``registry_fact``); marks and waiting classes
-    with their count, oldest date, list reader and closure act. Where the gate priced a shortest telling, what it is
-    made of by kind (``start_facts``) rides the measure.
-    Counted from the captured snapshot and its receipt; measures only, no advice and no
-    threshold. Without a Max room fact (the owner's Low or Nano, an unknown window) it names the memory alone."""
-    snapshot = memory_snapshot(plan)
-    if snapshot is None:
-        return ""
-    if (told := getattr(plan.projection(mode), "memory_line", None)) is not None:
-        return _unseen(told, messages)  # a start sent again after a sleep: the measures of the capture it was drawn from
+def memory_facts(plan, mode, messages=(), *, reference=None):
+    """Tell captured memory facts not already in view. A delegated focus gets only its registry gap.
+
+    An integrating focus gets the story and its untold pages, room and resident sizes, address cuts and held heads,
+    registry gaps, marks, and waiting counts, oldest dates, readers and acts. On the owner's Max with a known window,
+    add the gate's shortest telling by kind, its ordinary need and how the build settled, in the mode of that build
+    (not a later route's); a cold restore's new capture is separate from its historical start. Facts, no thresholds.
+    ``reference`` is (snapshot, selected core, view receipt) from a passive render, without a work fit or census.
+    """
+    if reference is None:
+        snapshot = memory_snapshot(plan)
+        if snapshot is None:
+            return ""
+        projection = plan.projection(mode)
+        if (told := getattr(projection, "memory_line", None)) is not None:
+            return _unseen(told, messages)  # a start sent again after a sleep: the measures of the capture it was drawn from
+        core, receipt = plan.core, getattr(projection, "memory_facts", None) or {}
+    else:
+        snapshot, core, receipt = reference
     if snapshot.spec.role in DELEGATED_FOCUS_ROLES:
         return _unseen(registry_fact(snapshot).removeprefix("; "), messages)
-    receipt = plan.projection(mode).memory_facts or {}
     room, blocks, pages = receipt.get("max_room"), receipt.get("blocks") or {}, floor.unfolded_pages(snapshot)
-    composition = start_facts(plan, snapshot, receipt)
+    composition = start_facts(plan, snapshot, receipt) if room else ""
     if not room:
         line = (f"memory: story {blocks.get('story_tokens', 0):,} ({floor.pages_text(pages)}) + rooms "
                 f"{blocks.get('room_tokens', 0):,}")
@@ -235,9 +233,11 @@ def memory_facts(plan, mode, messages=()):
         form = "the body map at its parts and addresses" if preference == "maps" else "a smaller memory view"
         line += f"; first send chose {form} after a refusal on its planned connection; that refusal stated no window"
     shown = floor.addressed_text((receipt.get("floor") or {}).get("steps") or {})
-    line += (resident_fact(plan, snapshot, receipt) + (f"; shown only by address: {shown}" if shown else "")
-             + held_heads_fact(plan, receipt) + registry_fact(snapshot) + f"; marks in view {len(snapshot.marks)}"
-             + waiting_text(snapshot.waiting))
+    # Price the clean-start waiting vocabulary, not a census of the owner's open work.
+    waiting = snapshot.waiting if reference is None else measure_waiting((), {}, drafts=())
+    line += (resident_fact(core, snapshot, receipt) + (f"; shown only by address: {shown}" if shown else "")
+             + held_heads_fact(core, receipt) + registry_fact(snapshot) + f"; marks in view {len(snapshot.marks)}"
+             + waiting_text(waiting))
     return _unseen(line, messages)
 
 
@@ -259,7 +259,7 @@ def registry_fact(snapshot):
             "row") if error else ""
 
 
-def held_heads_fact(plan, receipt):
+def held_heads_fact(core, receipt):
     """``; held note heads: N tokens stand whole``, beside what memory yielded to the window: held heads yield to the
     window last (``memory_floor._host_steps``), so at such a start their room came out of memory's farthest forms. ""
     when no held head stands whole in this view or the window took nothing from memory: what only an owner's mode
@@ -271,7 +271,7 @@ def held_heads_fact(plan, receipt):
     if sum((steps or {}).values()) <= int(fact.get("by_budget") or 0):
         return ""
     stepped = {row["section_id"] for row in receipt.get("host_sections_addressed", ()) if row.get("held_note_form")}
-    tokens = sum(floor.view_tokens(part.full_text) for part in plan.core.dynamic_sections
+    tokens = sum(floor.view_tokens(part.full_text) for part in core.dynamic_sections
                  if isinstance(part, HeldNoteSection) and part.section_id not in stepped)
     return f"; held note heads: {tokens:,} tokens stand whole" if tokens else ""
 
@@ -279,13 +279,13 @@ def held_heads_fact(plan, receipt):
 RESIDENT_BASIS = "estimator tokens, JSON characters / 4, of this view's own text; provider tokens not counted"
 
 
-def resident_fact(plan, snapshot, receipt):
+def resident_fact(core, snapshot, receipt):
     """``; resident here, …``: what my own authored parts that stay in every request cost in this view as its fit drew
     it (``memory_floor.kept_level``): the marks block, the selected accounts and this room's block, with the date this
     captured view was first measured and the basis; a part the view does not draw is named, never printed as 0.
     Facts only (owner 1A, 26.11.2026: marks stay whole and I tidy them myself): no advice and nothing acts on them.
     Kept on the captured core per level, like ``start_facts``, so a facts row reprints nothing while they stand."""
-    held = vars(plan.core).setdefault("_resident_facts", {}) if hasattr(plan.core, "__dict__") else {}
+    held = vars(core).setdefault("_resident_facts", {}) if hasattr(core, "__dict__") else {}
     level = floor.kept_level(snapshot, receipt)
     if level.addressed not in held:
         held[level.addressed] = _resident_text(snapshot, level)
@@ -783,10 +783,10 @@ def row_window(plan, reserve=0):
     return resolve_window(plan, int(reserve or 0), bound=getattr(plan, "window_witness_bound", True))
 
 
-def window_fact(plan, reserve):
-    if plan is None:
+def window_fact(plan, reserve, *, record=None):
+    if record is None and plan is None:
         return ""
-    return window_projection(row_window(plan, reserve), under_way=True)["text"]
+    return window_projection(record if record is not None else row_window(plan, reserve), under_way=True)["text"]
 
 
 # --- the gate's shortest telling by kind ---------------------------------------------------------

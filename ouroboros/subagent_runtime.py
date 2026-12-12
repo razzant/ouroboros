@@ -127,26 +127,21 @@ def offered_subagents(settings: Mapping[str, Any]) -> ConfiguredSubagentsResolut
     return dataclass_replace(resolution, config=offered)
 
 
-def model_visible_subagent_catalog(settings: Mapping[str, Any]) -> dict[str, Any]:
+def model_visible_subagent_catalog(settings: Mapping[str, Any], *, local_facts: bool = False) -> dict[str, Any]:
     """Project saved, dispatchable rows as facts, without probing or ranking them
     (a switched-on catalog with no rows offers the Main model, :func:`offered_subagents`).
 
-    Facts only: how to choose among rows is the mind's own prose
-    (``prompts/SYSTEM.md`` §Delegation), never a host-authored sentence here.
-    ``subagent_id`` carries the row's handle — the value the tools accept; the
-    stored key and the list fingerprint stay host-side in snapshots.
+    Choice belongs to the mind (``prompts/SYSTEM.md`` §Delegation). ``subagent_id`` is the tool handle;
+    stored keys and roster fingerprints stay host-side. A call may show recorded locality for the
+    offered executor, not its supervisor.
     """
 
     resolution = offered_subagents(settings)
     config = resolution.config
-    if (
-        resolution.source in {SOURCE_INVALID, SOURCE_UNDECIDED}
-        or config is None
-        or not config.enabled
-        or not config.items
-    ):
+    if config is None or not config.enabled or resolution.source in {SOURCE_INVALID, SOURCE_UNDECIDED}:
         return {}
 
+    from ouroboros.model_concurrency import model_has_stated_local_engine
     from ouroboros.remote_placement import catalog_facts, row_runs_on
 
     handles = roster_handles(config, settings)
@@ -169,6 +164,8 @@ def model_visible_subagent_catalog(settings: Mapping[str, Any]) -> dict[str, Any
         }
         if row.route.target_id != handle:  # a bare handle already IS the target
             projected["requested_target" if session else "requested_model"] = row.route.target_id
+        if local_facts and not session and model_has_stated_local_engine(row.route.target_id, settings):
+            projected["local_engine"] = True
         start = row_runs_on(row.subagent_id, row.route, settings, review=row.review_eligible)  # with no request
         if session:
             projected["mutating_access"] = row.access
@@ -195,7 +192,7 @@ def subagents_availability(settings: Mapping[str, Any]) -> str:
     return "unsaved" if offered_subagents(settings).source in {SOURCE_UNDECIDED, SOURCE_INVALID} else "disabled"
 
 
-def current_model_visible_subagent_catalog() -> dict[str, Any]:
+def current_model_visible_subagent_catalog(*, local_facts: bool = False) -> dict[str, Any]:
     """Read the current normalized settings and return the stable catalog."""
 
     from ouroboros.settings_integrity import effective_subagents_mode
@@ -206,7 +203,7 @@ def current_model_visible_subagent_catalog() -> dict[str, Any]:
         return {"source": "unknown", "error": exc.detail}
     if effective_subagents_mode() == "off":
         return {}
-    return model_visible_subagent_catalog(settings)
+    return model_visible_subagent_catalog(settings, local_facts=local_facts)
 
 
 _REVIEW_RULES = {
@@ -315,24 +312,19 @@ def _review_migration_facts(settings: Mapping[str, Any]) -> dict[str, str]:
     return {key: value for key, value in facts.items() if value}
 
 
-def review_facts_block(snapshot: Optional[TaskSettingsSnapshot] = None, *,
-                       activity_out: Optional[list[str]] = None) -> str:
+def review_facts_block(snapshot: Optional[TaskSettingsSnapshot] = None, *, activity_out: Optional[list[str]] = None,
+                       settings_override: Optional[Mapping] = None, publish_prices: bool = True,
+                       reference: bool = False) -> str:
     """``## Review``: the review POOL this task's settings snapshot serves — the enabled catalog rows the owner
     marked as reviewers, read through the same builder every review surface runs (``review_pool_slots``), never
     live settings or the last execution; ``None`` reads the bound task scope. Each seat is named by its catalog
     handle (the same handle ``## Available subagents`` shows and ``review_change(reviewers=[…])`` accepts); its
     ``seat_id`` is the stored row id the records carry. Every row retains its model, effort and delivery.
-    ``source`` is ``structured`` (a non-empty pool), ``empty`` (a readable catalog
-    with no marked row — a loud, configured fact whose one seat is the Main model reviewing alone,
-    ``main_self_review: true``), ``error`` (a malformed catalog or a refused migration), or ``unknown``
-    (an unreadable document with no frozen catalog). A seat without a
-    catalog row (the Main seat) is named by its ``seat_id``. Stable for the task (cache-marked prefix B).
-
-    What every settled review on the install changes — each seat's measured price (``cost_hint``), its
-    cost facts and its last-review status — would rewrite that prefix for every later start, so it is
-    one ``## Review seat activity`` block appended to ``activity_out`` for the changing part (C), beside
-    the task's recent ledger records (:func:`review_records_block`). These facts never rank seats or
-    change routing; a pool without seats appends nothing."""
+    ``source`` states readable marked or empty pool (Main reviews alone), malformed/refused migration, or
+    unreadable catalog. The implicit Main seat uses its ``seat_id``. The pool stays in cached prefix B;
+    changing prices, last executions and measurements go in C beside review records, never ranking seats.
+    The Nano meter supplies its captured settings without publishing prices. Its reference renders the same
+    Main with no configured pool, migration or activity history, using this same producer."""
     from ouroboros import reviewer_slot_config as rs
     from ouroboros.config import get_runtime_mode, resolve_data_dir, task_settings_scope
     from ouroboros.configured_subagents import SUBAGENTS_SETTING, parse_configured_subagents
@@ -344,7 +336,9 @@ def review_facts_block(snapshot: Optional[TaskSettingsSnapshot] = None, *,
 
     with task_settings_scope(snapshot) if snapshot is not None else contextlib.nullcontext():
         try:
-            settings = runtime_subagent_settings()
+            settings = runtime_subagent_settings() if settings_override is None else dict(settings_override)
+            if reference:
+                settings.pop(SUBAGENTS_SETTING, None)
             state = rs.review_pool_state(settings.get(SUBAGENTS_SETTING))
         except SubagentSelectionError as exc:
             settings, state = {}, {"state": "unknown", "error": exc.detail}
@@ -353,16 +347,18 @@ def review_facts_block(snapshot: Optional[TaskSettingsSnapshot] = None, *,
         activity: list[dict[str, Any]] = []
         slots: list[Any] = []
         without_credentials: list[str] = []
-        recent = rs.reviewer_slot_last_executions()
+        facts_root = None if reference else resolve_data_dir()
+        recent = {} if reference else rs.reviewer_slot_last_executions()
         if source not in {"error", "unknown"}:
             try:
                 raw = settings.get(SUBAGENTS_SETTING)
                 roster = parse_configured_subagents(raw) if str(raw or "").strip() else None
                 handles = roster_handles(roster, settings) if roster is not None else {}
-                slots = rs.review_pool_slots(settings)
+                slots = rs.review_pool_slots(settings, effort_range_override=(
+                    effort_range(settings) if settings_override is not None else None))
             except ValueError as exc:  # e.g. a marked session row without a concrete harness
                 source, error, slots = "error", str(exc), []
-            price_of = review_price_reader(resolve_data_dir())
+            price_of = review_price_reader(facts_root, publish=publish_prices)
             for slot in slots:
                 session = slot.route is ReviewRouteKind.AGENT_SESSION
                 last = recent.get(slot.slot_id) or {}
@@ -387,12 +383,12 @@ def review_facts_block(snapshot: Optional[TaskSettingsSnapshot] = None, *,
                 # A session seat logs in itself; an api seat answers only with its provider's key.
                 if not session and not model_has_credentials_in_settings(slot.model, dict(settings), use_local=slot.use_local):
                     without_credentials.append(pool[-1]["subagent_id"])
-            seats_measured = seat_facts(resolve_data_dir(), [(s.subagent_id or s.slot_id, s.session_target or s.model) for s in slots])
+            seats_measured = seat_facts(facts_root, [(s.subagent_id or s.slot_id, s.session_target or s.model) for s in slots])
             for seat, measured in zip(activity, seats_measured["seats"]):
                 seat["measured"] = measured
         # No marked row: the seats built are the one Main seat (``review_pool_slots``).
         main_alone = state["state"] == "empty" and bool(slots)
-        migration = _review_migration_facts(settings) if source != "unknown" else {}
+        migration = _review_migration_facts(settings) if not reference and source != "unknown" else {}
         if migration.get("error") and source != "error":
             source, error = "error", migration["error"]
         unanswerable = source == "structured" and coupling_unanswerable(slots)
@@ -449,6 +445,7 @@ def subagent_catalog_section(catalog: Mapping[str, Any]) -> str:
                            heading + f"source={catalog.get('source')}; {catalog['error']}")
     rows = [f"- {row.get('subagent_id', '?')}: {row.get('route_class', '?')}, effort {row.get('effort', '?')}"
             + (", reviews" if row.get("review_eligible") else "")
+            + (", local_engine=true" if row.get("local_engine") else "")
             + ("\n  recommended_use: " + row["recommended_use"] if row.get("recommended_use") else "")
             for row in catalog.get("rows", ())]
     return HostSection("subagents", heading + json.dumps(catalog, ensure_ascii=False, indent=1), heading + "\n".join(rows))

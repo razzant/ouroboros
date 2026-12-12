@@ -651,9 +651,9 @@ def append(root: Any, stream: str, row: Dict[str, Any], *, dispatch: Optional[Di
            feed: bool = False, wait_sec: float = WAIT_SEC, idempotent: bool = False,
            emit_live: bool = True, also_feed: Iterable[int] = (), room_revisions: bool = False,
            appearances: Optional[Iterable[str]] = (), shown_in: Iterable[int] = ()) -> Receipt:
-    """Atomically store dialogue and its room facts. Named inbound rows replay their unique receipt;
-    dispatch JSON marks them pending. A named Project notice replays only identical text, else
-    ``ProjectNoticeConflict``. Other idempotent writes compare content by room/time, excluding revision stamps and the reply's attempt.
+    """Atomically store dialogue and its room facts. Named inbound rows replay their unique receipt; dispatch JSON marks them pending.
+    A named Project notice replays only identical text, else ``ProjectNoticeConflict``. Other idempotent writes compare content by
+    room/time without revision stamps and the reply's attempt; a delivery's row stored without its ``task_attempt`` answers as stored.
     Feed advances each shown unread revision (``also_feed``); ``room_revisions`` records those on the row.
     ``appearances`` are index keys (None delegates to maintenance); ``shown_in`` dates other rooms.
     Provider threads share storage; identity stays whole. ``append_quietly`` owns best-effort fallback.
@@ -685,10 +685,11 @@ def append(root: Any, stream: str, row: Dict[str, Any], *, dispatch: Optional[Di
             from ouroboros.chat_chain import source_row_id
 
             digest = source_row_id(_unstamped(row, "reply_attempt"))  # one row, written with it or without it
+            same = {digest, source_row_id(_unstamped(row, "reply_attempt", "task_attempt"))} if row.get("delivery_id") else {digest}
             for existing in conn.execute(
                 f"{_SELECT} INDEXED BY dialogue_room_ts WHERE stream=? AND chat_id IS ? AND ts=?",
                 (stream, columns["chat_id"], columns["ts"])):
-                if source_row_id(_unstamped(whole_body(conn, existing["body"]), "reply_attempt")) == digest:
+                if source_row_id(_unstamped(whole_body(conn, existing["body"]), "reply_attempt")) in same:
                     return _receipt(conn, existing)
         if named or notice:
             notice_scope = (columns["direction"], "project_notice") if notice else ()

@@ -1181,7 +1181,7 @@ def _handle_task_done(evt: Dict[str, Any], ctx: Any) -> None:
         task_done_event["review_status"] = review_status
     if review_projection := _events()._task_done_review_projection(final_task_result, evt):
         task_done_event["review_projection"] = review_projection
-    model_execution = final_task_result.get("model_execution")
+    model_execution = final_task_result.get("model_execution")  # its Standard retry too (``keep_standard_retry``)
     if isinstance(model_execution, dict):
         task_done_event["model_execution"] = model_execution
     try:

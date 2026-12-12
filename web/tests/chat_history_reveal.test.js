@@ -130,7 +130,13 @@ test('a landing is the task’s card, else its own row, and nothing when the pag
     const reveal = createHistoryReveal({ pager, reading, feed, records, present: () => true });
     let reads = 0;
     pager.around = async () => { reads += 1; return result; };
-    assert.deepEqual(reveal.departure({ historyId: 'chat:1' }), { anchor: { historyId: 'chat:1' }, cursor: 'replay:here', present: true });
+    const { held, ...left } = reveal.departure({ historyId: 'chat:1' });
+    assert.deepEqual(left, { anchor: { historyId: 'chat:1' }, cursor: 'replay:here', present: true });
+    // At Back's time: whether a page of the chain still holds it (one let go is read again before a mere neighbour).
+    assert.equal(held(), true);
+    delete pages['chat:1'];
+    assert.equal(held(), false, 'its page was let go');
+    pages['chat:1'] = 'replay:here';
     // Held to the newest message but moved off it without a gesture (focus, find in page): a passage, not the present.
     atNewest = false;
     assert.equal(reveal.departure({ historyId: 'chat:1' }).present, false);
@@ -416,5 +422,150 @@ test('mounted task quotes focus the shown card without a read, including a porta
         assert.deepEqual(opened.splice(0), ['team']);
         assert.equal(lines.exact(address, 'chat:9').textContent, 'The quoted line', 'the line itself, never the child or group card holding it');
         assert.deepEqual(opened.sort(), ['helper', 'team'], 'both collapsed owners open, outside in');
+    } finally { env.restore(); }
+});
+
+test('a quote landing in a map member opens that member and an earlier episode\'s successor, never a card holding it only through the map', () => {
+    const env = installDomDouble();
+    try {
+        const feed = env.el('div');
+        env.doc.body.append(feed);
+        const card = (taskId, member = false) => env.el('div', { className: `chat-live-card${member ? ' subagent' : ''}`, dataset: { taskId, expanded: '0' } });
+        const quoted = 'row:7@then#aaaaaaaaaaaa', older = 'row:7@then#bbbbbbbbbbbb';
+        // A root's map holds A, whose own container holds B (task_map.js: a member's container has no map); B's line is quoted.
+        const team = (rootId, address) => {
+            const a = card(`${rootId}-a`, true), b = card(`${rootId}-b`, true);
+            const line = env.el('div', { className: 'chat-live-line', dataset: { rowAddress: address }, text: 'B reported' });
+            b.append(env.el('div', { className: 'chat-live-timeline' }, line));
+            a.append(env.el('div', { className: 'chat-subagents', dataset: { subagentsFor: a.dataset.taskId } }, b));
+            return { a, b, line, box: env.el('div', { className: 'chat-subagents', dataset: { map: '1', subagentsFor: rootId } }, a) };
+        };
+        const root = card('r'), now = team('r', quoted);
+        root.append(now.box);
+        // A collapsed member draws its lines once opened: until then its record alone names the quoted row.
+        const later = 'row:7@then#cccccccccccc', cold = team('c', later), coldRoot = card('c');
+        cold.line.remove();
+        coldRoot.append(cold.box);
+        // An earlier Continue episode's map rides in its successor's card, inside that episode's disclosure (task_episodes.js).
+        const successor = card('s'), then = team('p', older);
+        const episode = env.el('details', { className: 'chat-episode-history', dataset: { episodeTask: 'p' } }, then.box);
+        successor.append(env.el('div', { className: 'chat-live-episode-history' }, episode));
+        feed.append(root, successor, coldRoot);
+        const records = new Map([[root, 'r'], [now.a, 'r'], [now.b, 'r-a'], [successor, ''], [then.a, 'p'], [then.b, 'p-a'],
+            [coldRoot, ''], [cold.a, 'c'], [cold.b, 'c-a']]
+            .map(([el, parent]) => [el.dataset.taskId, { groupId: el.dataset.taskId, root: el, parentGroupId: parent }]));
+        records.get('c-b').items = [{ replyAddress: later }];
+        const opened = [], hydrated = [];
+        const reveal = createHistoryReveal({ feed, records, present: () => true, reading: {}, pager: {},
+            expand(record) { opened.push(record.groupId); if (record.root === cold.b) cold.b.firstElementChild.append(cold.line); },
+            hydrate: (record) => hydrated.push(record.groupId) });
+        assert.equal(reveal.exact(quoted), now.line);
+        assert.deepEqual([opened.splice(0), hydrated.splice(0)], [['r-b'], ['r-b']], 'the member, never A or the map\'s root');
+        assert.equal(reveal.exact(older), then.line);
+        assert.deepEqual([opened.splice(0), hydrated.splice(0), episode.open], [['p-b', 's'], ['p-b', 's'], true],
+            'the member and its successor');
+        assert.equal(reveal.exact(later), cold.line);
+        assert.deepEqual([opened, hydrated], [['c-b'], ['c-b']], 'a line drawn by its opening: still the member alone');
+    } finally { env.restore(); }
+});
+
+// Continue (task_episodes.js) and a team's map at once: the earlier attempt's quote lands on the work's shown card, its
+// helper's on that helper's own card, read under the earlier map inside the successor's Details. A look (app.js asks it
+// before it shows the room) says so first and opens, reads or picks nothing.
+test('an earlier attempt and its helper land without a read: the look moves nothing, the reveal opens the successor alone', () => {
+    const env = installDomDouble();
+    try {
+        const feed = env.el('div');
+        env.doc.body.append(feed);
+        const card = (taskId, member = false) => env.el('div', { className: `chat-live-card${member ? ' subagent' : ''}`, dataset: { taskId, expanded: '0' } });
+        const drawn = 'row:7@then#bbbbbbbbbbbb', undrawn = 'row:7@then#cccccccccccc';
+        const lead = card('p-a', true), helper = card('p-b', true);
+        helper.append(env.el('div', { dataset: { rowAddress: drawn }, text: 'B reported' }));
+        lead.append(env.el('div', { className: 'chat-subagents', dataset: { subagentsFor: 'p-a' } }, helper));
+        const box = env.el('div', { className: 'chat-subagents', dataset: { map: '1', subagentsFor: 'p' } }, lead);
+        const episode = env.el('details', { className: 'chat-episode-history', dataset: { episodeTask: 'p' } }, box);
+        const history = env.el('div', { className: 'chat-live-episode-history' }, episode);
+        const shell = card('p'), successor = card('s');
+        Object.assign(shell.dataset, { rowAddress: 'task:p', episodeOf: 's' });
+        shell.hidden = true;
+        successor.append(history);
+        feed.append(shell, successor);
+        const records = new Map([[shell, ''], [successor, ''], [lead, 'p'], [helper, 'p-a']].map(([el, parent]) => [el.dataset.taskId,
+            { groupId: el.dataset.taskId, root: el, parentGroupId: parent, isSubagent: el.classList.contains('subagent') }]));
+        records.get('p-b').items = [{ replyAddress: undrawn }];
+        const moved = [];
+        const reveal = createHistoryReveal({ feed, records, present: () => true, reading: {}, pager: {},
+            expand: (record) => moved.push(`open ${record.groupId}`), hydrate: (record) => moved.push(`read ${record.groupId}`),
+            surface: (node) => { moved.push(`pick ${node.dataset.taskId}`); return node; } });
+        assert.deepEqual(['task:p', 'task:p-b', drawn, undrawn].map((address) => reveal.draws(address)), [true, true, true, false],
+            'the shell stands for its successor and the helper is drawn in it; a line drawn only by an opening asks a read');
+        assert.deepEqual([moved, episode.open === true], [[], false], 'a look opens, reads and picks nothing');
+        assert.equal(reveal.exact('task:p'), successor, 'the earlier attempt lands on the work\'s shown card');
+        assert.deepEqual(moved.splice(0), ['pick s']);
+        assert.equal(reveal.exact('task:p-b'), helper, 'its helper lands on its own card');
+        assert.deepEqual([moved.splice(0), episode.open], [['open s', 'read s', 'pick p-b'], true],
+            'the successor opens to show the episode; the lead holding the helper only through the map stays as it was');
+        history.hidden = true;  // its earlier episodes' pages left (task_episodes.js)
+        assert.deepEqual([reveal.draws('task:p-b'), reveal.exact('task:p-b'), reveal.draws('task:p')], [false, null, true]);
+    } finally { env.restore(); }
+});
+
+// The same work once its current attempt moved to a Project: Main draws it as a portal (work_portal.js), the earlier
+// attempt folded into it, and that attempt's team and lines live in the room. Only the portal's quote and the earlier
+// attempt's own land on the portal; for anything it holds the read decides, before anything opens, reads or is picked,
+// and a landing after that read never opens the portal either. A copy projected from another room is no landing.
+test('a portal\'s earlier attempt and the portal land on it; what it holds asks a read before anything opens', async () => {
+    const env = installDomDouble();
+    try {
+        const feed = env.el('div');
+        env.doc.body.append(feed);
+        const card = (taskId, member = false) => env.el('div', { className: `chat-live-card${member ? ' subagent' : ''}`, dataset: { taskId, expanded: '0' } });
+        const drawn = 'row:7@then#bbbbbbbbbbbb', undrawn = 'row:7@then#cccccccccccc', own = 'row:7@then#dddddddddddd';
+        const lead = card('p-a', true), helper = card('p-b', true);
+        helper.append(env.el('div', { dataset: { rowAddress: drawn, historyId: 'chat:70' }, text: 'B reported' }));
+        lead.append(env.el('div', { className: 'chat-subagents', dataset: { subagentsFor: 'p-a' } }, helper));
+        const box = env.el('div', { className: 'chat-subagents', dataset: { map: '1', subagentsFor: 'p' } }, lead);
+        const episode = env.el('details', { className: 'chat-episode-history', dataset: { episodeTask: 'p' } }, box);
+        const shell = card('p'), portal = card('s');
+        Object.assign(shell.dataset, { rowAddress: 'task:p', episodeOf: 's' });
+        Object.assign(portal.dataset, { rowAddress: 'task:s', portal: '1' });
+        shell.hidden = true;
+        portal.append(env.el('div', { className: 'chat-live-episode-history' }, episode));
+        const copy = env.el('div', { className: 'chat-bubble', dataset: { taskId: 'q', originProjected: '1' }, text: 'The request, kept' });
+        feed.append(shell, portal, copy);
+        const records = new Map([[shell, ''], [portal, ''], [lead, 'p'], [helper, 'p-a']].map(([el, parent]) => [el.dataset.taskId,
+            { groupId: el.dataset.taskId, root: el, parentGroupId: parent, isSubagent: el.classList.contains('subagent') }]));
+        records.get('p').episodeDisclosure = episode;
+        records.get('p').items = [{ replyAddress: own }];        // the earlier attempt's line, drawn once its card opens
+        records.get('p-b').items = [{ replyAddress: undrawn }];  // the helper's, likewise
+        const moved = [], reads = [];
+        let answer = { status: 'anchor', anchor: { state: 'moved', chat_id: 7 } };
+        const reveal = createHistoryReveal({ feed, records, present: () => true, reading: { claim: () => () => true },
+            pager: { around: async (address) => { reads.push(address); return answer; } },
+            expand: (record) => moved.push(`open ${record.groupId}`), hydrate: (record) => moved.push(`read ${record.groupId}`),
+            surface: (node) => { moved.push(`pick ${node.dataset.taskId}`); return node; } });
+        const held = ['task:p-a', 'task:p-b', drawn, undrawn, own];
+        const untouched = () => [moved.splice(0), episode.open === true, portal.dataset.expanded];
+        assert.deepEqual(['task:s', 'task:p', ...held].map((address) => reveal.draws(address)), [true, true, false, false, false, false, false]);
+        assert.deepEqual(held.map((address) => reveal.exact(address)), [null, null, null, null, null],
+            'what the portal holds lands nowhere here without a read');
+        assert.deepEqual(untouched(), [[], false, '0'], 'and nothing opened, read or picked before that read');
+        // The read says where: another room (the press goes there), or a page drawn here, where nothing of it shows.
+        assert.deepEqual(await reveal.reference('task:p-b', () => true), { state: 'moved', chat_id: 7 });
+        answer = { status: 'applied', anchor: { state: 'found', task_id: 'p-b', history_id: 'chat:70' } };
+        assert.deepEqual(await reveal.reference('task:p-b', () => true), { state: 'unavailable', left: true });
+        assert.deepEqual(await reveal.task('p-b', () => true), { state: 'unknown', left: true });
+        answer = { status: 'applied', anchor: { state: 'found', row_address: drawn, history_id: 'chat:70' } };
+        assert.deepEqual(await reveal.reference(drawn, () => true), { state: 'unavailable', left: true });
+        answer = { status: 'applied', anchor: { state: 'found', task_id: 'q', history_id: 'chat:404' } };
+        assert.deepEqual(await reveal.task('q', () => true), { state: 'unknown', left: true }, 'a projected copy is no landing');
+        assert.deepEqual(untouched(), [[], false, '0']);
+        assert.deepEqual(reads, ['task:p-b', 'task:p-b', 'task:p-b', drawn, 'task:q']);
+        // The portal's quote and the earlier attempt's land on the portal, with a read or without; its history stays shut.
+        assert.equal(reveal.exact('task:s'), portal);
+        assert.equal(reveal.exact('task:p'), portal);
+        answer = { status: 'applied', anchor: { state: 'found', task_id: 'p', history_id: 'chat:60' } };
+        assert.deepEqual(await reveal.task('p', () => true), { target: portal });
+        assert.deepEqual(untouched(), [['pick s', 'pick s', 'pick s'], false, '0']);
     } finally { env.restore(); }
 });

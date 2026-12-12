@@ -1,6 +1,7 @@
 """Resolved Safety Supervisor settings authority and one-time upgrade persistence."""
 
 import os
+from typing import Mapping, Optional
 
 OWNER_COVERAGE_KEY = "OUROBOROS_SAFETY_MODE"
 OWN_LIFE_COVERAGE_KEY = "OUROBOROS_CONSCIOUSNESS_SAFETY_MODE"
@@ -309,12 +310,12 @@ def organization_rules_section(*, session: bool = False) -> str:
     return head + frame + "\n\n" + rules
 
 
-def _owner_rules(session: bool) -> str:
+def _owner_rules(session: bool, *, settings: Optional[Mapping] = None) -> str:
     from ouroboros import config as cfg
     head = ("\n\nOWNER RULES DELIVERY (host instructions, separate from canonical work order)\n" if session
             else "## My human's standing rules\n\n")
     try:
-        rules = str(cfg.runtime_setting(OWNER_RULES_KEY, "") or "")
+        rules = str((settings.get(OWNER_RULES_KEY) if settings is not None else cfg.runtime_setting(OWNER_RULES_KEY, "")) or "")
     except Exception as exc:
         return head + f"Unreadable now ({type(exc).__name__}); they live in {_RULES_ADDRESS}."
     reach = ("every Safety check and delegated session reads them, while my marks reach only my own work and the "

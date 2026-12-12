@@ -1107,3 +1107,582 @@ def test_project_days_reads_only_a_recent_index_range(root, monkeypatch):
     work.clear()
     assert cost_period.project_days(root, "unassigned", "7", now=now) == before
     assert len(work) <= baseline + 2, "reading a seven-day slice must seek past the cold history"
+
+
+# The owner's tariff a call pinned (``manual_pricing``), USD per 1M tokens; one call of 1,000 prompt tokens (200 read,
+# 100 written, 700 uncached) and 500 out costs 0.0014 + 0.0001 + 0.0003 + 0.005 = $0.0068.
+PIN = {"key": "openai-compatible::m", "input": 2.0, "cache_read": 0.5, "cache_write": 3.0, "output": 10.0}
+SPLIT = {"uncached_input": 0.0014, "cache_read": 0.0001, "cache_write": 0.0003, "output": 0.005}
+
+
+def _pinned_call(data, *, pin=PIN, provider="openai-compatible", cost=None, write=100, **usage):
+    attempt = ua.reserve_attempt(ua.AttemptRequest(
+        model=f"{provider}/m", provider=provider, reservation_usd=5.0, global_limit_usd=1000.0, drive_root=data,
+        task_id="task", root_task_id="root", category="task", source="test.period",
+        candidate_measurement_kind="canonical_json_v1", candidate_raw_sha256="0" * 64, candidate_context_sha256="1" * 64,
+        candidate_raw_size_bytes=2, candidate_context_size_bytes=1,
+        provider_reported_cost_only=provider == "openai-compatible", cost_evidence=pin and {"manual_tariff": pin}))
+    ua.mark_dispatched(attempt)
+    ua.settle_attempt(attempt, {"prompt_tokens": 1_000, "completion_tokens": 500, "cached_tokens": 200,
+                                "cache_write_tokens": write, **usage}, cost_usd=cost, cost_final=cost is not None)
+    with usage_store.read(data) as txn:
+        return txn.attempt(attempt.attempt_id)
+
+
+def _owner_table(monkeypatch, table):
+    from ouroboros import config
+
+    monkeypatch.setattr(config, "runtime_setting", lambda key, default="": json.dumps(table)
+                        if key == "OUROBOROS_MANUAL_PRICING" else default)
+
+
+def test_a_pinned_tariff_settles_its_call_and_divides_it_whatever_the_table_says_later(root, monkeypatch):
+    row = _pinned_call(root)  # no write lifetime reported: one flat write rate prices it either way
+    assert row["cost_usd"] == pytest.approx(0.0068) and not row["cost_final"] and row["price_source"] == "manual"
+    assert row["cost_evidence"]["tariff_pricing"] == {"source": "manual", "key": "openai-compatible::m"}
+    _owner_table(monkeypatch, {"openai-compatible::m": {"input": 99, "cache_read": 99, "output": 99}})  # a later save
+    model, = cost_period.cost_period(root, "24h")["models"]
+    assert model["unshared_cost"] == 0 and model["by_class"] == pytest.approx(SPLIT)
+
+
+def test_a_recorded_amount_wins_over_the_pin_and_is_divided_by_it(root):
+    assert _pinned_call(root, cost=0.0136)["cost_usd"] == pytest.approx(0.0136)
+    assert _pinned_call(root, cost=0.0)["cost_usd"] == 0.0  # a reported zero stays zero
+    model, = cost_period.cost_period(root, "24h")["models"]
+    assert model["cost"] == pytest.approx(0.0136) and model["unshared_cost"] == 0
+    assert model["by_class"] == pytest.approx({name: 2 * usd for name, usd in SPLIT.items()})
+
+
+def test_a_pinned_call_whose_bill_tokens_cannot_carry_stays_unknown_and_unshared(root):
+    unknown = [_pinned_call(root, pin={**PIN, "unpriced": "add_on"}),
+               _pinned_call(root, provider="openai", service_tier="priority"),
+               _pinned_call(root, pin={**PIN, "input": None})]
+    assert [row["cost_usd"] for row in unknown] == [None, None, None]
+    assert [row["cost_evidence"]["tariff_pricing"]["unpriced"] for row in unknown] == [
+        "add_on", "processing_mode", "tariff_invalid"]
+    _pinned_call(root, pin={**PIN, "unpriced": "add_on"}, cost=0.02)  # a bill with a provider-run tool in it
+    _pinned_call(root, provider="openai", service_tier="priority", cost=0.03)
+    model = {entry["model"]: entry for entry in cost_period.cost_period(root, "24h")["models"]}
+    assert model["openai-compatible/m"]["unshared_cost"] == pytest.approx(0.02)
+    assert model["openai/m"]["unshared_cost"] == pytest.approx(0.03)
+
+
+def test_a_tariff_too_large_to_multiply_out_is_unknown_money_and_never_divides_a_bill(root):
+    huge = {**PIN, "input": 1e308}
+    row = _pinned_call(root, pin=huge)
+    assert row["cost_usd"] is None and row["cost_evidence"]["tariff_pricing"]["unpriced"] == "amount_nonfinite"
+    _pinned_call(root, pin=huge, cost=0.02)
+    model, = cost_period.cost_period(root, "24h")["models"]
+    assert model["cost"] == pytest.approx(0.02) and model["unshared_cost"] == pytest.approx(0.02)
+    assert model["by_class"] is None
+
+
+def test_a_call_without_a_pin_is_never_priced_by_the_current_table(root, monkeypatch):
+    _owner_table(monkeypatch, {"openai::m": {"input": 2.0, "cache_read": 0.5, "cache_write": 3.0, "output": 10.0}})
+    assert _pinned_call(root, pin=None, provider="openai")["cost_usd"] is None
+    _pinned_call(root, pin=None, provider="openai", cost=0.01)
+    model, = cost_period.cost_period(root, "24h")["models"]
+    assert model["unshared_cost"] == pytest.approx(0.01) and model["by_class"] is None
+
+
+def test_an_unreported_write_count_is_priced_as_no_write_but_never_divided(root):
+    row = _pinned_call(root, write=None)
+    assert row["cost_usd"] == pytest.approx(0.0067)  # 800 uncached, as a catalog route prices it
+    model, = cost_period.cost_period(root, "24h")["models"]
+    assert model["unshared_cost"] == pytest.approx(0.0067)
+
+
+def test_a_stated_total_that_contradicts_the_split_prices_nothing_and_divides_nothing(root):
+    """100 prompt and 10 output tokens with a stated total of 1,000: which tokens were billed is unknown, so the pin
+    prices nothing and a reported bill stays whole. A total that is their sum, or a reply that states none, is
+    priced as before."""
+    split = {"prompt_tokens": 100, "completion_tokens": 10, "cached_tokens": 0, "cache_write_tokens": 0}
+    contradictory = _pinned_call(root, **split, total_tokens=1000)
+    assert contradictory["cost_usd"] is None
+    assert contradictory["cost_evidence"]["tariff_pricing"]["unpriced"] == "usage_total_inconsistent"
+    assert _pinned_call(root, **split, total_tokens=110)["cost_usd"] == pytest.approx((100 * 2.0 + 10 * 10.0) / 1e6)
+    billed = _pinned_call(root, **split, total_tokens=1000, cost=0.42)
+    assert (billed["cost_usd"], billed["cost_final"]) == (0.42, True)
+    model, = cost_period.cost_period(root, "24h")["models"]
+    assert model["cost"] == pytest.approx(0.0003 + 0.42) and model["unshared_cost"] == pytest.approx(0.42)
+    assert model["by_class"] == pytest.approx({"uncached_input": 0.0002, "cache_read": 0.0, "cache_write": 0.0,
+                                               "output": 0.0001})  # the consistent call alone shares its own amount
+
+
+@pytest.mark.parametrize("details", [{}, {"input_tokens_details": {"cached_tokens": 0}}], ids=["bare", "details"])
+def test_a_responses_total_that_contradicts_its_split_prices_nothing_and_divides_nothing(root, details):
+    """The same contradiction in the Responses names (``input_tokens``, ``output_tokens``): no estimate when no bill
+    came, and a real bill, $0.42 or $0, stays whole and undivided. Consistent Responses counters are still priced,
+    and divided once their cache counts are known (Responses state no write count; the sibling states one)."""
+    from ouroboros._usage_response import usage_from_response
+
+    def responses(total, cost=None, **known):
+        reply = {"object": "response", "usage": {"input_tokens": 100, "output_tokens": 10, "total_tokens": total,
+                                                 **details}}
+        usage = usage_from_response(reply, payload=reply, provider="openai-compatible")[0]
+        return _pinned_call(root, cost=cost, **{**usage, **known})
+
+    contradictory = responses(1000)
+    assert contradictory["cost_usd"] is None
+    assert contradictory["cost_evidence"]["tariff_pricing"]["unpriced"] == "usage_total_inconsistent"
+    known = {"cached_tokens": 0, "cache_write_tokens": 0}
+    assert responses(110, **known)["cost_usd"] == pytest.approx((100 * 2.0 + 10 * 10.0) / 1e6)
+    for amount in (0.42, 0.0):
+        billed = responses(1000, cost=amount, **known)
+        assert (billed["cost_usd"], billed["cost_final"], billed["cost_evidence"]["tariff_pricing"]["unpriced"]) == (
+            amount, True, "usage_total_inconsistent")
+    model, = cost_period.cost_period(root, "24h")["models"]
+    assert model["cost"] == pytest.approx(0.0003 + 0.42) and model["unshared_cost"] == pytest.approx(0.42)
+    assert model["by_class"] == pytest.approx({"uncached_input": 0.0002, "cache_read": 0.0, "cache_write": 0.0,
+                                               "output": 0.0001})
+
+
+def test_a_failed_stream_whose_tiers_disagree_keeps_its_bill_whole_in_costs(root):
+    """An interrupted send billed $0.42 whose error body and stream name different tiers (``usage_from_failure``'s
+    early return): the row keeps both as observations, names neither, and Costs leaves its bill whole. The same
+    bill under one ordinary tier is divided by the call's pin."""
+    from ouroboros._usage_response import usage_from_failure
+
+    def failed(body, stream):
+        usage, cost, _final = usage_from_failure({"error": {"code": 502}, "service_tier": body}, {
+            "prompt_tokens": 100, "completion_tokens": 10, "total_tokens": 110, "cost": 0.42, "service_tier": stream})
+        usage = {key: value for key, value in usage.items() if key != "cost"}  # the bill settles as ``cost``
+        return _pinned_call(root, cost=cost, **{**usage, "cached_tokens": 0, "cache_write_tokens": 0})
+
+    crossed = failed("default", "priority")
+    assert (crossed["cost_usd"], crossed["cost_evidence"]["tariff_pricing"]["unpriced"]) == (0.42, "processing_mode")
+    ordinary = failed("default", "default")
+    assert ordinary["cost_usd"] == 0.42 and "unpriced" not in ordinary["cost_evidence"].get("tariff_pricing", {})
+    model, = cost_period.cost_period(root, "24h")["models"]
+    assert model["cost"] == pytest.approx(0.84) and model["unshared_cost"] == pytest.approx(0.42)
+    assert sum(model["by_class"].values()) == pytest.approx(0.42)
+
+
+def test_an_interrupted_streams_conflicting_tiers_never_split_or_estimate_by_the_pin(root):
+    """Real stream assembly into the ledger and Costs: tiers that disagree keep a $0.42 bill whole and leave an
+    unbilled send unknown, ordinary labels included (``default`` beside ``auto``) and when only a later frame without
+    usage says ``default``. One agreeing ordinary tier is divided, or estimated, by the call's pin."""
+    from types import SimpleNamespace
+
+    from ouroboros._usage_response import failure_settlement_price, usage_from_failure
+    from ouroboros.llm_stream import IncompleteProviderStream, _StreamAssembly
+
+    def interrupted(tier, nested, later, *, billed):
+        assembly = _StreamAssembly(SimpleNamespace(headers={}), False, 1)
+        counted = {"id": "g", "model": "m", "service_tier": tier, **({"total_cost_usd": 0.42} if billed else {}),
+                   "choices": [{"index": 0, "delta": {"role": "assistant", "content": "hi"}, "finish_reason": "stop"}],
+                   "usage": {"prompt_tokens": 100, "completion_tokens": 10, "total_tokens": 110, "service_tier": nested}}
+        for frame in (counted, {"id": "g", "model": "m", "choices": [], "service_tier": later}):
+            assembly.feed(("data: " + json.dumps(frame) + "\n\n").encode())
+        if not billed:
+            assembly.feed(b"data: [DONE]\n\n")  # completed usage: without a bill only this is estimated
+        error = IncompleteProviderStream("Stream closed")
+        assembly.preserve_failure_usage(error)
+        if billed:
+            usage, cost, _final = failure_settlement_price(error, None, "openai-compatible", opencode_go=False)
+        else:
+            usage, cost, _final = usage_from_failure(None, error.stream_usage)
+        usage = {key: value for key, value in usage.items() if key != "cost"}  # the bill settles as ``cost``
+        return _pinned_call(root, cost=cost, **{**usage, "cached_tokens": 0, "cache_write_tokens": 0})
+
+    def verdict(row):
+        return row["cost_usd"], row["cost_evidence"].get("tariff_pricing", {}).get("unpriced")
+
+    for words in (("priority", "default", "default"), ("default", "auto", "default")):
+        assert verdict(interrupted(*words, billed=True)) == (0.42, "processing_mode"), words
+    assert verdict(interrupted("default", "default", "default", billed=True)) == (0.42, None)
+    assert verdict(interrupted("priority", None, "default", billed=False)) == (None, "processing_mode")
+    assert verdict(interrupted("default", None, "default", billed=False)) == (pytest.approx(0.0003), None)
+    model, = cost_period.cost_period(root, "24h")["models"]
+    assert model["cost"] == pytest.approx(3 * 0.42 + 0.0003) and model["unshared_cost"] == pytest.approx(0.84)
+    assert sum(model["by_class"].values()) == pytest.approx(0.42 + 0.0003)
+
+
+_COUNTS = {"prompt_tokens": 100, "completion_tokens": 10, "total_tokens": 110,
+           "prompt_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 0}}
+_HI = [{"index": 0, "delta": {"content": "hi"}}]
+
+
+@pytest.mark.parametrize("frames,tiers", [
+    pytest.param([{"service_tier": "priority", "choices": _HI},
+                  {"service_tier": "default", "total_cost_usd": 0.42, "error": {"message": "x", "usage": _COUNTS}}],
+                 {"default", "priority"}, id="bare-priority-then-billed-default-error"),
+    pytest.param([{"service_tier": "default", "usage": _COUNTS, "total_cost_usd": 0.42, "choices": _HI},
+                  {"service_tier": "priority", "choices": []}, {"service_tier": None, "error": {"message": "x"}}],
+                 {"default"}, id="error-null-withdraws-the-bare-priority"),
+    pytest.param([{"service_tier": "default", "choices": _HI},
+                  {"error": {"message": "x", "usage": {**_COUNTS, "cost": 0.42, "service_tier": "priority"}}}],
+                 {"default", "priority"}, id="error-usage-priority-against-default"),
+    pytest.param([{"choices": _HI},
+                  {"total_cost_usd": 0.42, "error": {"message": "x", "usage": {**_COUNTS, "service_tier": "priority"}}}],
+                 {"priority"}, id="error-usage-priority-alone"),
+    pytest.param([{"service_tier": "default", "choices": _HI},
+                  {"service_tier": "default", "total_cost_usd": 0.42, "error": {"message": "x", "usage": _COUNTS}}],
+                 {"default"}, id="ordinary-control"),
+    # The error's own tier counts wherever its bill rides: beside it in ``error.usage`` or on the frame.
+    *(pytest.param([{"error": {"message": "x", "service_tier": own, "usage": {**_COUNTS, "service_tier": "default",
+                                                                            **({"cost": 0.42} if inner else {})}},
+                     **({} if inner else {"total_cost_usd": 0.42})}], tiers,
+                   id=f"error-{own}-beside-usage-default-billed-{'inner' if inner else 'outer'}")
+      for own, tiers in (("priority", {"default", "priority"}), ("default", {"default"}), (None, {"default"}))
+      for inner in (True, False)),
+])
+def test_a_chat_streams_terminal_error_frame_states_its_tier_like_any_other_frame(root, frames, tiers):
+    """A Chat stream ended by an error frame, settled from real frames into the ledger and Costs: its tiers are the
+    receipt's (``StreamTiers``) whichever frame or ``error.usage`` stated them, and its envelope cannot keep a bare word
+    the error frame's null withdrew. A known $0.42 always stays; only one ordinary tier divides it, $0.28/$0.14 here."""
+    from types import SimpleNamespace
+
+    from ouroboros.llm_stream import ProviderStreamError, _StreamAssembly
+
+    attempt = ua.reserve_attempt(ua.AttemptRequest(
+        model="openai-compatible/m", provider="openai-compatible", reservation_usd=5.0, global_limit_usd=1000.0,
+        drive_root=root, task_id="task", root_task_id="root", category="task", source="test.period",
+        candidate_measurement_kind="canonical_json_v1", candidate_raw_sha256="0" * 64, candidate_context_sha256="1" * 64,
+        candidate_raw_size_bytes=2, candidate_context_size_bytes=1, provider_reported_cost_only=True,
+        cost_evidence={"manual_tariff": PIN}))
+    ua.mark_dispatched(attempt)
+    assembly = _StreamAssembly(SimpleNamespace(headers={}), False, 1)
+    with pytest.raises(ProviderStreamError) as failed:
+        for frame in frames:
+            assembly.feed(("data: " + json.dumps({"id": "g", "model": "m", **frame}) + "\n\n").encode())
+    assembly.preserve_failure_usage(failed.value)
+    assert ua._terminalize_failed_attempt(attempt, failed.value) == "settled"
+    with usage_store.read(root) as txn:
+        row = txn.attempt(attempt.attempt_id)
+    assert row["cost_final"]
+    if len(tiers) > 1:
+        assert row["processing"]["observed"] == "mixed" and set(row["processing"]["observedNative"]) == tiers
+    else:
+        assert row["service_tier"] in tiers
+    divided = tiers == {"default"}
+    assert (row["cost_usd"], row["cost_evidence"].get("tariff_pricing", {}).get("unpriced")) == (
+        0.42, None if divided else "processing_mode")
+    view, = cost_period.cost_period(root, "24h")["models"]
+    assert view["cost"] == pytest.approx(0.42) and view["unshared_cost"] == pytest.approx(0.0 if divided else 0.42)
+    assert view["by_class"] == (pytest.approx({"uncached_input": 0.28, "cache_read": 0.0, "cache_write": 0.0,
+                                               "output": 0.14}) if divided else None)
+
+
+class _Sse:
+    """A finished SSE reply as the SDK's raw stream hands it to the consumer, sync or async."""
+
+    headers: dict = {}
+
+    def __init__(self, *frames):
+        self.data = "".join(f"data: {json.dumps(frame)}\n\n" for frame in frames).encode() + b"data: [DONE]\n\n"
+
+    def iter_bytes(self):
+        yield self.data
+
+    async def aiter_bytes(self):
+        yield self.data
+
+    def close(self):
+        pass
+
+    async def aclose(self):
+        pass
+
+
+def _finished_chat(root, monkeypatch, asynchronous, tier, nested, later, bill, *, table, content="hi", finish="stop",
+                   **extensions):
+    """One Chat stream through the real client, with the same frames whether or not a tariff applies. A stream that
+    completes with an error finish reaches the caller as ``UnusableReplyError``, which carries the reply's usage."""
+    from types import SimpleNamespace
+
+    from ouroboros import request_wire_contract
+    from ouroboros._usage_response import UnusableReplyError
+    from ouroboros.llm import LLMClient
+
+    counters = {"prompt_tokens": 1000, "completion_tokens": 100, "total_tokens": 1100,
+                "prompt_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 0},
+                **({"service_tier": nested} if nested else {}), **extensions}
+    counted = {"id": "g", "model": "m", "service_tier": tier, "usage": counters,
+               "choices": [{"index": 0, "delta": {"role": "assistant", "content": "hi"}, "finish_reason": finish}],
+               **({"total_cost_usd": bill} if bill is not None else {})}
+    reply = _Sse(counted, {"id": "g", "model": "m", "choices": [], "service_tier": later})
+
+    async def create_async(**_kwargs):
+        return reply
+
+    create = create_async if asynchronous else lambda **_kwargs: reply
+    sdk = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+    client = LLMClient()
+    target = {"provider": "openai", "resolved_model": "m", "usage_model": "openai/m", "api_key": "fixture-key",
+              "base_url": "https://provider.invalid/v1", "supports_openrouter_extensions": False,
+              "supports_generation_cost": False}
+    monkeypatch.setattr(client, "_resolve_remote_target", lambda model: target)
+    monkeypatch.setattr(client, "_get_remote_client", lambda route: sdk)
+    monkeypatch.setattr(client, "_get_async_remote_client", lambda route: sdk)
+    monkeypatch.setattr(request_wire_contract, "canonical_wire_evidence_root", lambda: root)
+    _owner_table(monkeypatch, table)
+    sent = {"messages": [{"role": "user", "content": content}], "model": "openai::m", "max_tokens": 100, "stream": True}
+
+    # A task that is its own root: the scope an ordinary local task runs under. A child id with no recorded root
+    # has no billing lineage and is refused before dispatch (``root_lineage_missing``), which is the product's rule.
+    with ua.usage_scope(ua.UsageScope(drive_root=root, task_id="task", root_task_id="task", global_limit_usd=100.0)):
+        if finish == "stop":
+            _message, usage = asyncio.run(client.chat_async(**sent)) if asynchronous else client.chat(**sent)
+        else:
+            with pytest.raises(UnusableReplyError) as failed:
+                asyncio.run(client.chat_async(**sent)) if asynchronous else client.chat(**sent)
+            usage = failed.value.usage
+
+    attempt_id, = usage["ledger_attempt_ids"]
+    with usage_store.read(root) as txn:
+        return usage, txn.attempt(attempt_id)
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("tier,nested,later,bill,observed,cost,unpriced", [
+    pytest.param("priority", "default", "default", 0.42, "mixed", 0.42, "processing_mode", id="priority-then-default"),
+    pytest.param("default", "auto", "default", 0.0, "mixed", 0.0, "processing_mode", id="default-auto-free"),
+    pytest.param("priority", "default", "default", None, "mixed", None, "processing_mode", id="unbilled-disagreement"),
+    pytest.param("priority", None, None, None, "fast", None, "processing_mode", id="null-after-the-counters"),
+    pytest.param("default", "default", "default", None, "standard", 0.003, None, id="ordinary-estimate"),
+])
+def test_a_finished_streams_stated_tiers_reach_the_ledger_costs_and_receipt(
+        root, monkeypatch, asynchronous, tier, nested, later, bill, observed, cost, unpriced):
+    """Under the owner's tariff it pinned, a completed Chat stream answers to every tier its frames stated, as an
+    interrupted one does: disagreeing tiers (and a counted ``priority`` a later bare null cannot withdraw) leave a bill
+    whole, zero included, and an unbilled send unknown. The reply's public ``service_tier`` stays the wire's last
+    field; a same-named provider JSON fact (the ordinary control's) states nothing."""
+    forged = {} if unpriced else {"service_tier_reports": ["priority", "default"]}
+    rates = {key: PIN[key] for key in ("input", "cache_read", "cache_write", "output")}
+    usage, row = _finished_chat(root, monkeypatch, asynchronous, tier, nested, later, bill,
+                                table={"openai::m": rates}, **forged)
+    amount = None if cost is None else pytest.approx(cost)
+    assert row["processing"] == usage["processing"]
+    assert (row["cost_usd"], row["cost_evidence"].get("tariff_pricing", {}).get("unpriced")) == (amount, unpriced)
+    assert (usage["cost"], usage["cost_final"], usage["processing"]["observed"]) == (amount, bill is not None, observed)
+    assert "service_tier" in usage and usage["service_tier"] == later
+    assert usage.get("service_tier_reports") == forged.get("service_tier_reports")  # never the host's own tuple
+    view, = cost_period.cost_period(root, "24h")["models"]
+    assert view["cost"] == amount and view["unshared_cost"] == pytest.approx((cost or 0.0) if unpriced else 0.0)
+    assert view["by_class"] == (None if unpriced else pytest.approx(
+        {"uncached_input": 0.002, "cache_read": 0.0, "cache_write": 0.0, "output": 0.001}))
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("tier,nested,later,bill,observed", [
+    pytest.param("priority", "default", "default", 0.42, "standard", id="priority-then-default"),
+    pytest.param("priority", None, None, None, "unknown", id="null-after-the-counters"),
+    pytest.param("default", "ultrafast", "default", None, "standard", id="nested-ultrafast"),
+])
+def test_an_unpinned_finished_stream_keeps_the_tier_its_envelope_last_stated(
+        root, monkeypatch, asynchronous, tier, nested, later, bill, observed):
+    """Without a matching rate, neither an earlier billed tier nor a nested one supersedes the envelope."""
+    usage, row = _finished_chat(root, monkeypatch, asynchronous, tier, nested, later, bill, table={})
+    assert row.get("manual_tariff") is None and row["processing"] == usage["processing"]
+    assert usage["processing"]["observed"] == observed
+    assert (row.get("service_tier"), usage["service_tier"]) == (later, later)
+    amount = None if bill is None else pytest.approx(bill)
+    assert (row["cost_usd"], usage["cost"]) == (amount, amount)
+    assert "tariff_pricing" not in (row.get("cost_evidence") or {})
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+def test_a_finished_stream_whose_pin_prices_nothing_keeps_the_tier_its_envelope_last_stated(
+        root, monkeypatch, asynchronous):
+    """A matching rate the call pinned ``unpriced`` (an image in its prompt) prices nothing, so the completed reply
+    reads as an unpinned one: a ``priority`` on its billed frame does not outlast the envelope's last word."""
+    rates = {key: PIN[key] for key in ("input", "cache_read", "cache_write", "output")}
+    image = [{"type": "text", "text": "hi"}, {"type": "image_url", "image_url": {"url": "data:image/png;base64,QUFBQQ=="}}]
+    usage, row = _finished_chat(root, monkeypatch, asynchronous, "priority", "default", "default", 0.42,
+                                table={"openai::m": rates}, content=image)
+    assert row["manual_tariff"]["unpriced"] == row["cost_evidence"]["tariff_pricing"]["unpriced"] == "nontext"
+    assert row["processing"] == usage["processing"] and usage["processing"]["observed"] == "standard"
+    assert (row.get("service_tier"), usage["service_tier"]) == ("default", "default")
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("later,observed,served", [
+    pytest.param("default", "mixed", None, id="priority-then-default"),
+    pytest.param(None, "fast", "priority", id="null-after-the-counters"),
+])
+def test_an_unpinned_stream_returned_with_an_error_finish_keeps_every_frames_tier(
+        root, monkeypatch, asynchronous, later, observed, served):
+    """A stream completed with an error finish the accumulator lets through (``ERROR``) is a failed send
+    (``failed_chat_completion``): without a tariff both receipts still read every frame's tier, as a raised stream's
+    do, and a billed ``priority`` outlasts a later null. The reply's public ``service_tier`` stays the wire's last."""
+    usage, row = _finished_chat(root, monkeypatch, asynchronous, "priority", None, later, 0.42, table={}, finish="ERROR")
+    assert row.get("manual_tariff") is None and row["processing"] == usage["processing"]
+    assert usage["processing"]["observed"] == observed
+    assert (row.get("service_tier"), usage["service_tier"]) == (served, later)
+
+
+# The PR's own route and rates (#5094); a bare-name entry and the public price list beside them would divide differently.
+KIND_RATES, BARE_RATES = {"input": 0.06, "cache_read": 0.018, "output": 0.36}, {"input": 1, "cache_read": 1, "output": 1}
+
+
+@pytest.mark.parametrize("spelling,settings,recorded", [
+    # The built-in OpenRouter connection records a bare id, here relocated to a private endpoint.
+    ("qwen/qwen-2.5-72b", {"OPENROUTER_API_KEY": "synthetic"}, "qwen/qwen-2.5-72b"),
+    ("openai-compatible::qwen4-35b-a3b", {"OPENAI_COMPATIBLE_BASE_URL": "https://gateway.example/v1",
+                                          "OPENAI_COMPATIBLE_API_KEY": "synthetic"}, "openai-compatible/qwen4-35b-a3b"),
+])
+def test_a_real_send_divides_its_bill_by_the_kind_tariff_its_target_selected(root, monkeypatch, spelling, settings, recorded):
+    from dataclasses import replace
+
+    from ouroboros import openrouter_attribution
+    from ouroboros.llm_attempt import _attempt_request
+    from ouroboros.llm_routing import resolve_target
+
+    monkeypatch.setattr(openrouter_attribution, "OPENROUTER_BASE_URL", "https://router.example/api/v1")
+    target = resolve_target(spelling, settings)
+    assert target["usage_model"] == recorded
+    kind, model = target["provider"], target["resolved_model"]
+    monkeypatch.setitem(CATALOG, normalize_model_identity(model), pricing.PricingSchedule((5.0, 5.0, 5.0, 5.0)))
+    _owner_table(monkeypatch, {model: BARE_RATES, f"{kind}::{model}": KIND_RATES})
+    request = _attempt_request(target, {"model": model, "messages": [{"role": "user", "content": "hi"}]})
+    attempt = ua.reserve_attempt(replace(request, drive_root=root, task_id="task", root_task_id="root",
+                                         global_limit_usd=1000.0))
+    ua.mark_dispatched(attempt)
+    ua.settle_attempt(attempt, {"prompt_tokens": 1_000_000, "completion_tokens": 100_000, "cached_tokens": 200_000,
+                                "cache_write_tokens": 0}, cost_usd=0.42, cost_final=True)
+    _owner_table(monkeypatch, {})  # cleared since: the call keeps the rates it was sent under
+    view, = cost_period.cost_period(root, "24h")["models"]
+    assert (view["model"], view["cost"], view["unshared_cost"]) == (recorded, 0.42, 0)
+    # 800k x 0.06 + 200k x 0.018 + 100k x 0.36 = 0.0876 at the kind's rates; the recorded $0.42 is shared in that ratio.
+    assert view["by_class"] == pytest.approx({"uncached_input": 0.42 * 0.048 / 0.0876, "cache_read": 0.42 * 0.0036 / 0.0876,
+                                              "cache_write": 0.0, "output": 0.42 * 0.036 / 0.0876}, abs=1e-6)
+
+
+def test_a_bare_row_without_a_pin_keeps_its_bill_whole_and_an_unpriced_one_stays_unknown(root, monkeypatch):
+    # The PR's original row: nothing on it says which endpoint or rates it was sent under, so today's table says nothing.
+    _owner_table(monkeypatch, {"openai-compatible::qwen4-35b-a3b": KIND_RATES, "unbilled": KIND_RATES})
+    _call(root, model="qwen4-35b-a3b", provider="openai-compatible", prompt=1_000_000, cost=0.42)
+    _call(root, model="unbilled", provider="openai-compatible", prompt=1_000_000, cost=None)
+    by_model = {entry["model"]: entry for entry in cost_period.cost_period(root, "24h")["models"]}
+    billed = by_model["qwen4-35b-a3b"]
+    assert (billed["cost"], billed["unshared_cost"], billed["by_class"]) == (0.42, 0.42, None)
+    assert (by_model["unbilled"]["cost"], by_model["unbilled"]["by_class"]) == (None, None)
+
+
+@pytest.mark.parametrize("endpoint,shared", [
+    ("https://router.example/api/v1", False),
+    ("https://openrouter.ai/api/v1", True),   # the older spelling, its trailing slash stripped
+    ("https://openrouter.ai/api/v1/", True),
+    (None, True),                             # no binding: nothing says it went anywhere else
+])
+def test_an_older_openrouter_row_bound_to_a_private_endpoint_is_never_divided_by_public_ratios(root, endpoint, shared):
+    # Sends before the reported-only flag recorded where they went, and nothing else about the price.
+    attempt = ua.reserve_attempt(ua.AttemptRequest(
+        model=OPUS, provider="openrouter", reservation_usd=5.0, global_limit_usd=1000.0, drive_root=root,
+        task_id="task", root_task_id="root", category="task", source="test.period",
+        candidate_measurement_kind="canonical_json_v1", candidate_raw_sha256="0" * 64, candidate_context_sha256="1" * 64,
+        candidate_raw_size_bytes=2, candidate_context_size_bytes=1,
+        provider_receipt_binding=endpoint and {"endpoint": endpoint, "credential_sha256": "2" * 64}))
+    ua.mark_dispatched(attempt)
+    _settle(attempt, prompt=500, read=100, write=50, output=7, cost=0.42)
+    model, = cost_period.cost_period(root, "24h")["models"]
+    assert model["cost"] == 0.42
+    assert model["unshared_cost"] == (0 if shared else 0.42)
+    assert (model["by_class"] is None) is not shared
+    assert (model["write_price_in_reads"] is None) is not shared
+
+
+def _received(data, body, *, provider="openai-compatible", pin=PIN):
+    """One send settled from its provider's own reply body through the ledger's extractor, as a received call is."""
+    from ouroboros._usage_response import usage_from_response
+
+    attempt = ua.reserve_attempt(ua.AttemptRequest(
+        model=f"{provider}/m", provider=provider, reservation_usd=5.0, global_limit_usd=1000.0, drive_root=data,
+        task_id="task", root_task_id="root", category="task", source="test.period",
+        candidate_measurement_kind="canonical_json_v1", candidate_raw_sha256="0" * 64, candidate_context_sha256="1" * 64,
+        candidate_raw_size_bytes=2, candidate_context_size_bytes=1,
+        provider_reported_cost_only=provider == "openai-compatible", cost_evidence={"manual_tariff": pin}))
+    ua.mark_dispatched(attempt)
+    usage, cost, final = usage_from_response(body, payload=body, provider=provider)
+    ua.settle_attempt(attempt, usage, cost_usd=cost, cost_final=final)
+    with usage_store.read(data) as txn:
+        return txn.attempt(attempt.attempt_id)
+
+
+# The call above in each supported reply form: 1,000 prompt tokens (200 read, 100 written) and 500 out.
+MESSAGES = {"type": "message", "usage": {"input_tokens": 700, "cache_read_input_tokens": 200,
+                                         "cache_creation_input_tokens": 100, "output_tokens": 500}}
+CHAT = {"usage": {"prompt_tokens": 1_000, "completion_tokens": 500,
+                  "prompt_tokens_details": {"cached_tokens": 200, "cache_write_tokens": 100}}}
+
+
+def _reply(body, envelope=None, **usage):
+    return {**body, **(envelope or {}), "usage": {**body["usage"], **usage}}
+
+
+@pytest.mark.parametrize("provider,body,unpriced", [
+    ("anthropic", _reply(MESSAGES, service_tier="standard", speed="standard"), None),
+    # Thinking counted inside the output's details is part of that output, not media.
+    ("anthropic", _reply(MESSAGES, output_tokens_details={"thinking_tokens": 107}), None),
+    ("anthropic", _reply(MESSAGES, service_tier="priority"), "processing_mode"),
+    ("anthropic", _reply(MESSAGES, server_tool_use={"web_search_requests": 1}), "add_on"),  # only the reply says so
+    # 20,000 reads and 3 out without the fresh input: no total prompt, never a $0.01003 of reads alone.
+    ("anthropic", {"type": "message", "usage": {"cache_read_input_tokens": 20_000, "output_tokens": 3}},
+     "usage_unreported"),
+    ("openai-compatible", CHAT, None),
+    ("openai-compatible", _reply(CHAT, {"service_tier": "priority"}), "processing_mode"),  # its receipt says unknown
+    ("openai-compatible", _reply(CHAT, {"service_tier": "unknown"}), "processing_mode"),
+    ("anthropic", _reply(MESSAGES, speed="unknown"), "processing_mode"),
+    ("openai-compatible", _reply(CHAT, {"service_tier": None}), None),
+    ("openai", _reply(CHAT, {"service_tier": "auto"}), None),
+    ("openai", _reply(CHAT, {"service_tier": "scale"}), "processing_mode"),
+    ("openai-compatible", _reply(CHAT, prompt_tokens_details={"cached_tokens": 1_200}), "cache_split_inconsistent"),
+])
+def test_a_pin_prices_and_divides_only_a_reply_its_text_counts_carry(root, provider, body, unpriced):
+    row = _received(root, body, provider=provider)
+    assert row["cost_usd"] == (None if unpriced else pytest.approx(0.0068))
+    assert row["cost_evidence"]["tariff_pricing"].get("unpriced") == unpriced
+    billed = _received(root, _reply(body, cost=0.0136), provider=provider)  # the same reply with its provider's bill
+    assert (billed["cost_usd"], billed["cost_final"]) == (0.0136, True)
+    assert ("tariff_pricing" in billed["cost_evidence"]) is bool(unpriced)  # its verdict, recorded only to refuse
+    model, = cost_period.cost_period(root, "24h")["models"]
+    if unpriced:
+        assert (model["cost"], model["unshared_cost"]) == (pytest.approx(0.0136), pytest.approx(0.0136))
+    else:
+        assert model["unshared_cost"] == 0 and model["by_class"] == pytest.approx({k: 3 * v for k, v in SPLIT.items()})
+
+
+def test_a_byok_bill_is_whole_only_with_its_upstream_share(root):
+    gateway = {"cost": 0.125, "is_byok": True}
+    partial = _received(root, _reply(CHAT, **gateway))  # the gateway's fee alone: the pin never stands in for the rest
+    assert partial["cost_usd"] is None and partial["cost_evidence"]["tariff_pricing"]["unpriced"] == "bill_partial"
+    whole = _received(root, _reply(CHAT, **gateway, cost_details={"upstream_inference_cost": 0.295}))
+    free = _received(root, _reply(CHAT, cost=0.0, is_byok=True, cost_details={"upstream_inference_cost": 0.0}))
+    assert [(row["cost_usd"], row["cost_final"]) for row in (whole, free)] == [(pytest.approx(0.42), True), (0.0, True)]
+    model, = cost_period.cost_period(root, "24h")["models"]
+    assert model["cost"] == pytest.approx(0.42) and model["unshared_cost"] == 0
+    assert sum(model["by_class"].values()) == pytest.approx(0.42)
+
+
+@pytest.mark.parametrize("ttl", ["", "default", "5m"])
+def test_a_flat_write_rate_prices_and_divides_alike_whatever_lifetime_the_call_named(root, ttl):
+    assert _pinned_call(root, prompt_cache_ttl=ttl)["cost_usd"] == pytest.approx(0.0068)
+    _pinned_call(root, prompt_cache_ttl=ttl, cost=0.0068)
+    model, = cost_period.cost_period(root, "24h")["models"]
+    assert model["unshared_cost"] == 0 and model["by_class"] == pytest.approx({k: 2 * v for k, v in SPLIT.items()})
+
+
+def test_rates_too_far_apart_leave_the_write_price_unstated_and_the_period_readable(root):
+    _pinned_call(root, pin={**PIN, "cache_write": 1.0, "cache_read": 1e-310}, cost=0.01, prompt_cache_ttl="5m")
+    view = cost_period.cost_period(root, "24h")
+    json.dumps(view, allow_nan=False)  # the Costs page's JSON
+    model, = view["models"]
+    assert model["write_price_in_reads"] is None and model["cost"] == pytest.approx(0.01)
+
+
+def test_a_reply_shows_its_pinned_row_from_its_capture_without_a_ledger_read(root, monkeypatch):
+    from types import SimpleNamespace
+
+    from ouroboros._usage_settlement import pinned_reply_price, settled_cost_facts
+
+    pinned, billed = _pinned_call(root), _pinned_call(root, cost=0.02)
+    monkeypatch.setattr(usage_store, "read", lambda *_a, **_k: pytest.fail("a reply never reads the ledger back"))
+    reply = {"provider": "openai-compatible", "resolved_model": "openai-compatible/m", "prompt_tokens": 1_000,
+             "completion_tokens": 500}
+    for row, expected in ((pinned, {"cost": pytest.approx(0.0068), "cost_estimated": True, "price_source": "manual"}),
+                          (billed, {})):
+        capture = SimpleNamespace(settled_price=pinned_reply_price(row))
+        monkeypatch.setattr(ua, "last_physical_attempt_capture", lambda capture=capture: capture)
+        assert settled_cost_facts(reply) == expected
+        assert settled_cost_facts({**reply, "prompt_tokens": 999}) == {}  # another reading's counts borrow nothing

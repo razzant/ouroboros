@@ -881,6 +881,20 @@ def _lead_origin_scope(record: Optional[Mapping[str, Any]]) -> str:
         return ""
     return "main" if (str(meta.get("work_kind") or "").strip() == WORK_KIND_OWNER or meta.get("owner_ingress") or meta.get("origin_message_ref") or source) else ""
 
+
+def _main_chat_call(root: Any, record: Optional[Mapping[str, Any]]) -> bool:
+    """An owner call has a speech route, not the Main-chat text lead's start stamp."""
+    from ouroboros.settings_integrity import _actor_scope
+
+    if not isinstance(record, Mapping):
+        return False
+    meta = record.get("metadata") or {}
+    if (meta.get("execution_transport") or {}).get("kind") != "live_conversation":
+        return False
+    _, actor = _actor_scope(record, root)
+    return actor["chat_id"] in (1, "1") and not (actor["scheduled"] or actor["autonomous"])
+
+
 def _started_consent(record: Optional[Mapping[str, Any]], found: Mapping[str, Any], purpose: str, task_id: str,
                      where: Optional[str] = None, place: bool = False) -> bool:
     """THIS work's host start stamp for ``found``, only while the work lives in the room it was stamped in (``room``;
@@ -951,14 +965,20 @@ def _consented(found: Dict[str, str], purpose: str, settings: Optional[Mapping[s
             record = _task_record(root, task_id, waiter, task, durable=durable)
             room = _room_now(root, task_id, record, room_task_id) if root else {}
         return _started_consent(record, found, purpose, task_id, _room_key(room), place)
+    # Only inherited nanny cognition can produce `lead` on a subagent role (`_agent_purpose`). An owner call
+    # has no text-lead stamp to lend; the Main chat's *active* consent must cover this exact recipient.
+    nanny_in_main = (own and role.startswith("subagent:") and room is None and not place
+                     and room_task_id not in ("", task_id))
+    parent = _task_record(root, room_task_id, durable=durable) if nanny_in_main else None
+    if _main_chat_call(root, parent):
+        return _scope_active(settings, known, MAIN_CHAT_SCOPE, found)
     if placed and (_room_admits(room, found, settings, known) if room is not None else bool(
             (origin := _lead_origin_scope(record)) and _scope_active(settings, known, origin, found))):
         return True
     if not own:
         return False
-    if role.startswith("subagent:") and room is None and not place and room_task_id not in ("", task_id):
+    if parent is not None:
         # A nanny admitted on its parent's lead reads that same chat. Other children do not produce this purpose.
-        parent = _task_record(root, room_task_id, durable=durable)
         start = (parent.get("metadata") or {}).get(STARTED_KEY) if isinstance(parent, Mapping) else None
         if (isinstance(start, Mapping) and start.get("scope") == MAIN_CHAT_SCOPE and not _speaks_for_place(parent)
                 and _started_consent(parent, found, "lead", room_task_id, "")):

@@ -37,6 +37,8 @@ through this projection but do not recover a first refusal themselves.
 from __future__ import annotations
 
 import copy
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from hashlib import sha256
 import json
@@ -76,6 +78,23 @@ _IMAGE_TYPES = frozenset({"image_url", "image"})
 _OFF_MARKER = "[image omitted: the image-input mode is Off]"
 # A documented field present in a shape this parser does not read.
 _MALFORMED = object()
+_start_captions = ContextVar("local_start_captions", default=None)
+
+
+@contextmanager
+def retain_start_captions(memo):
+    """Keep image preparation, including a failed caption, across unsent Nano form choices only."""
+    token = _start_captions.set(memo)
+    try:
+        yield
+    finally:
+        _start_captions.reset(token)
+
+
+def clear_start_captions():
+    """A different attempt can buy a caption again; the task's ordinary success memo is untouched."""
+    if (memo := _start_captions.get()) is not None:
+        memo.clear()
 
 
 def _vision_finalization_reserve() -> float:
@@ -855,6 +874,10 @@ def _usable_existing_caption(value: str) -> str:
 def _caption_or_marker(block: Dict[str, Any], routing: VisionRoutingContext, reason: str,
                        refusal: Optional[Dict[str, Any]] = None) -> tuple[str, str]:
     """A caption (or a truthful marker) in place of the image; ``refusal`` also names the route's refusal."""
+    memo = _start_captions.get() if routing.use_local and refusal is None else None
+    key = (id(block), routing.model, routing.model_role, routing.cached_captions_only)
+    if memo is not None and key in memo:
+        return memo[key][1]
     existing = _usable_existing_caption(str(block.get("_caption") or ""))
     caption, failure = (existing, "") if existing else _caption_for_block(
         block,
@@ -872,11 +895,15 @@ def _caption_or_marker(block: Dict[str, Any], routing: VisionRoutingContext, rea
         if failure:
             return f"[image omitted: {reason}; its caption failed: {failure}]", 'caption_failed'
     if caption:
-        return f"[image caption: {caption}]", 'caption'
-    if failure:
+        result = f"[image caption: {caption}]", 'caption'
+    elif failure:
         # A failure is reported as one, never presented as a caption.
-        return f"[image caption unavailable: {failure}]", 'caption_failed'
-    return f"[image omitted: {reason}; no caption route is available]", 'caption_unavailable'
+        result = f"[image caption unavailable: {failure}]", 'caption_failed'
+    else:
+        result = f"[image omitted: {reason}; no caption route is available]", 'caption_unavailable'
+    if memo is not None:
+        memo[key] = (block, result)  # hold the source block's identity, not just its recyclable id
+    return result
 
 
 def _lane_marker(lane: str, block: Dict[str, Any]) -> str:
@@ -944,6 +971,20 @@ def withhold_images(messages: List[Dict[str, Any]], error: BaseException, *,
     marker = (f"[image omitted: image preparation failed ({type(error).__name__}); "
               f"not sent under the {mode} image mode]")
     return _rewrite(messages, lambda _block: (marker, 'preparation_failed'))
+
+
+def priced_as_sent(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """``messages`` as a send of them would carry their images where that projection asks no model and no route:
+    the Off mode's marker, ``_project``'s one such branch. ``messages`` itself under every other mode, whose
+    projection may caption (a model call) or prepare pixels, so a size check prices the canonical image there.
+
+    For a host check sizing a request it has not built (``context_renewal``): the estimator prices an image block
+    at the proxy of its pixels (``context_budget.IMAGE_BLOCK_CHAR_EQUIVALENT``), which no send under this mode
+    carries, and a request is admitted on what it carries.
+    """
+    if not _has_image(messages) or get_image_input_mode() != "off":
+        return messages
+    return _rewrite(messages, lambda _block: _OFF_MARKER)  # the same words, with no projection note to keep
 
 
 def prepare_messages_for_send(

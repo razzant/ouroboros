@@ -29,9 +29,13 @@ export function callSettingsHtml(config) {
         select('provider', 'Engine', catalogs, config.provider),
         select('model', 'Model', [{id:'',label:"Engine’s default model"}, ...(catalog?.models || [])], config.model),
         select('voice', 'Voice', [{id:'',label:"Engine’s default voice"}, ...(model?.voices || [])], config.voice)];
-    if (catalog?.id === 'gemini_live:gemini') {
-        fields[1].help = 'Google does not offer Gemini Live in Russia or Belarus.';
-    }
+    // Older catalogs may say nothing about destination, but the selected engine still receives the call.
+    const media = model?.vision ? 'call audio, the frames you show, and' : 'call audio and';
+    const privacy = catalog && (catalog.privacy || `${catalog.label} receives ${media} the call’s context, `
+        + 'including the Ouroboros memory and room messages included in the call. '
+        + 'The engine does not say where it processes this data.');
+    fields[1].help = [privacy, catalog?.id === 'gemini_live:gemini'
+        ? 'Google does not offer Gemini Live in Russia or Belarus.' : ''].filter(Boolean).join(' ');
     const knobs = {
         pause: field('pause', 'Pause before answering', 'select', ['short','normal','long']),
         interruptions: field('interruptions', 'Speaking interrupts Ouroboros', 'checkbox'),
@@ -55,7 +59,7 @@ export function callSettingsHtml(config) {
         ${!catalog ? '<p class="settings-inline-note">The selected engine is not available. Choose another engine or check its status in Skills.</p>' : ''}
         <p class="settings-inline-note" data-call-credential-note data-tone="warn" role="status"${credential ? '' : ' hidden'}>${esc(credential)}</p>
         <div class="form-grid two">${fields.map(spec => renderSafeField(spec, config, {fieldClass:'form-field'})).join('')}</div>
-        ${notes.join('')}<p class="settings-inline-note" data-call-privacy>${esc(catalog?.privacy || '')}</p>
+        ${notes.join('')}
         <p class="settings-inline-note" data-call-memory>${esc(memory)} ${esc(model?.facts?.source || '')}</p>`;
 }
 
@@ -81,7 +85,8 @@ export function mountCallSettings(form, { skill, env = globalThis, read = () => 
     const fields = form.querySelector('.form-grid');
     const save = form.querySelector('button[type="submit"]');
     const status = form.querySelector('[data-extension-settings-status]');
-    const noteId = 'call-credential-note-' + ++formNumber;
+    const formId = ++formNumber;
+    const noteId = 'call-credential-note-' + formId;
     let disposed = false, draft, availability, devices = null;
     let stopDevices = () => {};
     // The declarative controls are placeholders until the catalog arrives. A failed catalog read must not strand a draft.
@@ -116,11 +121,18 @@ export function mountCallSettings(form, { skill, env = globalThis, read = () => 
     function updateCredentialNote() {
         const note = fields.querySelector('[data-call-credential-note]');
         const engine = form.elements.namedItem('provider');
+        const help = engine.nextElementSibling;
         const message = credentialNote(draft.catalogs, draft.provider);
         note.id = noteId;
         if (note.textContent !== message) note.textContent = message;
         note.hidden = !message;
-        if (message) engine.setAttribute('aria-describedby', noteId);
+        const descriptions = [];
+        if (help?.classList.contains('ui-field-help')) {
+            help.id = 'call-engine-help-' + formId;
+            descriptions.push(help.id);
+        }
+        if (message) descriptions.push(noteId);
+        if (descriptions.length) engine.setAttribute('aria-describedby', descriptions.join(' '));
         else engine.removeAttribute('aria-describedby');
     }
     function refreshAvailability(catalogs) {

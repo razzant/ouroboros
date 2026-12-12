@@ -43,6 +43,11 @@ class RoomLines:
         return "\n".join(self.drawn)
 
 
+def join_room_parts(parts, floor_note="") -> str:
+    """Join the selected room texts and their final floor note using the room's wire separators."""
+    return "\n\n".join(filter(None, (*parts, floor_note)))
+
+
 def placed_pages(pages: Optional[Dict[str, Any]], found: Optional[Dict[str, Any]], texts: List[Any], text: str) -> str:
     """``text`` (``render_room``'s, its ``texts`` joined by a blank line), with ``pages`` given the room's closed pages
     (``found``, at the room's place ``at``) in ``text``'s own characters, and the length and digest of ``text`` a reader

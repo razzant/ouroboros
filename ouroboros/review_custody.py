@@ -387,6 +387,12 @@ def _custody_lost_row(
     return lost
 
 
+def empty_roster_placeholder() -> Dict[str, Any]:
+    """The one lost seat the freeze invents for an empty roster; ``review_state_model.attempt_sent_nothing``
+    recognises exactly this row, so the two cannot drift."""
+    return _custody_lost_row("multi_model_review", "empty", "review roster is empty")
+
+
 def _freeze_roster_rows(usage_ctx: Any, surface: str, raw: Any) -> Dict[str, Dict[str, Any]]:
     if raw is None:
         rows: List[Any] = []
@@ -437,9 +443,7 @@ def prepare_frozen_review_reconciliation(usage_ctx: Any, attempt: Any) -> None:
     scope = _freeze_roster_rows(usage_ctx, "scope_review", scope_input)
     frozen = {"multi_model_review": triad, "scope_review": scope}
     if not triad and not scope:
-        empty_row = _custody_lost_row(
-            "multi_model_review", "empty", "review roster is empty",
-        )
+        empty_row = empty_roster_placeholder()
         triad[str(empty_row["slot_id"])] = empty_row
         setattr(usage_ctx, "_review_custody_lost", True)
     setattr(usage_ctx, "_review_frozen_rows", frozen)

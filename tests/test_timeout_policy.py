@@ -563,27 +563,86 @@ def test_restart_reconciliation_hydrates_delegated_invocation_without_paid_stamp
     assert actor.operation_state == "settled"
 
 
-def test_paid_or_pending_review_attempt_never_ttl_authorizes_a_resend():
-    from ouroboros.review_state import AdvisoryReviewState, CommitAttemptRecord
+def _persisted_attempts(rows):
+    """Attempt records decoded from stored dictionaries by the real loader; no ``paid`` key unless a row sets one."""
+    from ouroboros.review_state import _commit_attempt_from_dict
 
     old = "2020-01-01T00:00:00+00:00"
-    state = AdvisoryReviewState(attempts=[
-        CommitAttemptRecord(ts=old, commit_message="unpaid", status="reviewing", attempt=1),
-        CommitAttemptRecord(
-            ts=old, commit_message="paid", status="reviewing", attempt=2,
-            paid=True, review_retry_key="commit_review:paid",
-        ),
-        CommitAttemptRecord(
-            ts=old, commit_message="late", status="reviewing", attempt=3,
-            late_result_pending=True, review_retry_key="commit_review:late",
-        ),
-    ])
+    return [_commit_attempt_from_dict({"ts": old, "status": "reviewing", "attempt": number, "commit_message": name,
+                                       "review_retry_key": f"commit_review:{number}", **fields})
+            for number, (name, fields) in enumerate(rows.items(), start=1)]
 
-    expired = state.expire_stale_attempts(now_ts="2026-01-01T00:00:00+00:00")
 
-    assert [item.commit_message for item in expired] == ["unpaid"]
-    assert state.attempts[1].status == "reviewing"
-    assert state.attempts[2].late_result_pending is True
+def _placeholder():
+    from ouroboros.review_custody import empty_roster_placeholder
+
+    return empty_roster_placeholder()
+
+
+def test_only_an_unpaid_keyed_attempt_with_an_empty_roster_sent_nothing():
+    """``attempt_sent_nothing`` is one strict fact: unpaid, keyed, and a whole roster that is empty or holds
+    exactly the seat the freeze invents for an empty roster. Payment, a keyless (older) row, a compacted row, any
+    real or other invented seat, anything added to the placeholder or beside an empty scope roster, and every kind
+    of roster damage make it false."""
+    from ouroboros.review_state_model import attempt_sent_nothing
+
+    seat = {"slot_id": "slot_1", "model_id": "m", "status": "pending"}
+    rows = {
+        "empty": ({}, True),
+        "empty scope list": ({"scope_raw_result": {"raw_results": []}}, True),
+        "placeholder": ({"triad_raw_results": [_placeholder()]}, True),
+        "paid": ({"paid": True}, False),
+        "paid placeholder": ({"paid": True, "triad_raw_results": [_placeholder()]}, False),
+        "no retry key": ({"review_retry_key": ""}, False),
+        "real seat": ({"triad_raw_results": [seat]}, False),
+        "real scope seat": ({"scope_raw_result": {"raw_results": [seat]}}, False),
+        "historical scope actor": ({"scope_raw_result": {"slot_id": "scope", "status": "pending"}}, False),
+        "empty scope roster beside an operation": ({"scope_raw_result": {"raw_results": [], "operation_id": "op-1"}}, False),
+        "compacted": ({"raw_stripped": True}, False),
+        **{f"placeholder with {key}": ({"triad_raw_results": [{**_placeholder(), key: value}]}, False)
+           for key, value in (("operation_id", "op-1"), ("pending_invocation_id", "inv-1"), ("cost_usd", 0.0),
+                              ("usage", {"delegated_run_id": "run-1"}), ("extra", 1))},
+        "placeholder twice": ({"triad_raw_results": [_placeholder(), _placeholder()]}, False),
+        "lost seat of a malformed row": ({"triad_raw_results": [{**_placeholder(), "slot_id": "custody_lost_slot_1",
+                                                                 "error": "review roster row is not an object"}]}, False),
+        "non-dict entry": ({"triad_raw_results": ["junk"]}, False),
+        "non-list roster": ({"triad_raw_results": {"slot_1": seat}}, False),
+        "non-list scope roster": ({"scope_raw_result": {"raw_results": "junk"}}, False),
+    }
+    for item in _persisted_attempts({name: fields for name, (fields, _) in rows.items()}):
+        assert attempt_sent_nothing(item) is rows[item.commit_message][1], item.commit_message
+
+
+def test_ttl_closes_an_unpaid_row_only_when_nothing_can_still_answer_it():
+    """The age rule closes a stale ``reviewing`` unpaid row that is not late, or that is late but provably sent
+    nothing (``attempt_sent_nothing``). A paid row, a late row that may still receive a result (a real seat, a
+    keyless older row, a damaged roster) and a row in any other status are never closed by age; inside the window
+    nothing is."""
+    from ouroboros.review_state import AdvisoryReviewState
+
+    late = {"late_result_pending": True}
+    rows = {
+        "unpaid": ({"review_retry_key": ""}, True),
+        "late placeholder": ({**late, "triad_raw_results": [_placeholder()]}, True),
+        "late empty": (late, True),
+        "paid": ({"paid": True}, False),
+        "late real seat": ({**late, "triad_raw_results": [{"slot_id": "slot_1", "status": "pending"}]}, False),
+        "late keyless empty": ({**late, "review_retry_key": ""}, False),
+        "late damaged roster": ({**late, "triad_raw_results": "junk"}, False),
+        "late blocked placeholder": ({**late, "status": "blocked", "triad_raw_results": [_placeholder()]}, False),
+    }
+    state = AdvisoryReviewState(attempts=_persisted_attempts({name: fields for name, (fields, _) in rows.items()}))
+    before = {item.commit_message: (item.status, item.late_result_pending) for item in state.attempts}
+
+    assert state.expire_stale_attempts(now_ts="2020-01-01T00:31:59+00:00") == []  # one second inside the 1,920 s window
+    expired = state.expire_stale_attempts(now_ts="2020-01-01T00:32:01+00:00")
+
+    assert sorted(item.commit_message for item in expired) == sorted(name for name, (_, ok) in rows.items() if ok)
+    for item in state.attempts:
+        closes = rows[item.commit_message][1]
+        assert (item.status, item.late_result_pending) == (
+            ("failed", False) if closes else before[item.commit_message]), item.commit_message
+        assert (item.phase == "expired") is closes, item.commit_message
 
 
 def test_commit_retry_key_round_trips_in_review_state(tmp_path):

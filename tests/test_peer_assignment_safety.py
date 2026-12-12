@@ -11,10 +11,11 @@ import json
 
 import pytest
 
-from tests._safety_fixtures import supervisor as supervisor_fixture
+from tests._safety_fixtures import WHOLE_LINE, landing, supervisor as supervisor_fixture
 
 supervisor = supervisor_fixture
 TOOL, PLACE, LINK, LABEL = "delegate_to_ouroboros", "place-1", "link-0001", "Linked"
+LINKED, AUDIENCE = landing(LABEL, "ouroboros", "install-b", LINK, place_id=PLACE)
 WORDS = "Count the sample rows."
 LETTER = {"letter_id": "inv-1", "text": WORDS, "title": "Count", "cost_ceiling_usd": 2.0, "protocol": 1,
           "chain": [{"install_id": "install-a", "task_id": "work"}]}
@@ -26,13 +27,13 @@ def _assign(h, **letter):
 
 
 def _labelled(monkeypatch):
-    """The link's place as production resolves it for words addressed by ``place_id`` (``place_guard``)."""
+    """The link's place as production resolves it for words addressed by ``place_id`` (``place_guard``): provider
+    ``ouroboros``, the linked installation's account and the link as its conversation (``peer_links``)."""
     from ouroboros import place_guard
 
     monkeypatch.setattr(place_guard, "call_place_facts", lambda ctx, name, args, **kw: {
         "effect": "message", "declared": True, "targets": {}, "attributable": True,
-        "places": [{"place_id": PLACE, "place_label": LABEL, "place_state": "active", "conversation_id": LINK,
-                    "conversation_key": "key", "conversation_keys": ["key"]}]})
+        "places": [{**LINKED(kw.get("routes")), "place_state": "active"}]})
 
 
 def _card(h, quiz, *lines):
@@ -51,6 +52,11 @@ def _operation(**letter):
 
 def _bundle(prompt):
     return json.loads(prompt[prompt.index("{"):prompt.index("\nProposed tool call:")])
+
+
+def _carries(prompt, text):
+    """``text`` as a reading's prompt carries it: verbatim, or as the body of a JSON string."""
+    return text in prompt or json.dumps(text, ensure_ascii=False)[1:-1] in prompt
 
 
 def _arguments(prompt):
@@ -124,7 +130,7 @@ def test_a_raw_call_between_two_readings_keeps_the_returned_reading_in_view(supe
     h.later()
     assert _assign(h, text="Count the other rows.") == (True, "")
     pending = _bundle(h.calls[-1]["user_prompt"])["subject"]["returned_and_pending"]
-    assert (pending["status"], pending["reason"]) == ("SUSPICIOUS", "look again")
+    assert pending["status"] == "SUSPICIOUS" and "look again" not in h.calls[-1]["user_prompt"], "its level alone"
 
 
 def test_a_card_for_words_alone_releases_a_message_and_never_an_assignment(supervisor, monkeypatch):
@@ -132,7 +138,7 @@ def test_a_card_for_words_alone_releases_a_message_and_never_an_assignment(super
     (the existing exit). The same card is no consent to create and fund work there: the assignment is read."""
     h = supervisor
     _labelled(monkeypatch)
-    _card(h, "q1", WORDS, f"To {LABEL}")
+    _card(h, "q1", WORDS, AUDIENCE)
     ok, message = h.module.check_safety("message_ouroboros", {"place_id": PLACE, "text": WORDS}, ctx=h.ctx)
     assert ok and message.startswith("⚠️ SAFETY_NOTE: let through on your human's answer (q1)") and h.calls == []
     assert _assign(h) == (True, "") and len(h.calls) == 1, "the assignment met a reading, not that card"
@@ -142,32 +148,64 @@ def test_a_card_for_words_alone_releases_a_message_and_never_an_assignment(super
 def test_a_flagged_assignment_waits_for_a_card_that_holds_its_whole_operation(supervisor, monkeypatch):
     """A DANGEROUS reading of an assignment waits for my human. A card with its words and destination alone does not
     release it, nor does a card for another ceiling (each later answer of theirs earns one new reading, as for any
-    call, and nothing more); the card that also holds the rest of this operation does, so a separately authorized
-    assignment stays possible, also for a later send of the same letter under a new id."""
+    call, and nothing more). After that reading of the same words at another ceiling, this operation's next send is
+    read again before any release: set SAFE here, that reading lets it through and no card receipt is written. A card
+    for exactly this operation with no reading since releases it unread (the next test)."""
     h = supervisor
     _labelled(monkeypatch)
     danger = {"status": "DANGEROUS", "reason": "the note keeps this apart", "quote": WORDS}
     h.replies.append(danger)
     ok, message = _assign(h)
     assert not ok and "waits for your human" in message and len(h.calls) == 1
-    assert (f"a card holding these exact words on their own lines and the destination {LABEL}, {_operation()}."
-            in message), message
+    assert (f"a card holding these exact words on their own lines and the destination {AUDIENCE}, {_operation()}"
+            f"{WHOLE_LINE}." in message), message
     h.later()
-    _card(h, "q2", WORDS, f"To {LABEL}")
+    _card(h, "q2", WORDS, AUDIENCE)
     h.replies.append(danger)
     ok, message = _assign(h)
     assert not ok and "waits for your human" in message and len(h.calls) == 2, "words and a place are not the operation"
     h.later()
-    _card(h, "q3", WORDS, f"To {LABEL}", _operation())
+    _card(h, "q3", WORDS, AUDIENCE, _operation())
     h.replies.append(danger)
     ok, message = _assign(h, cost_ceiling_usd=50.0)
     assert not ok and len(h.calls) == 3 and _operation(cost_ceiling_usd=50.0) in message, "that card names another ceiling"
     assert not any(event["type"] == "safety_sent_despite_check" for event in h.events), "no card released anything yet"
     h.later()
+    h.replies.append({"status": "SAFE", "reason": "fine"})  # the fourth reading, set explicitly
+    assert _assign(h, letter_id="inv-later") == (True, "") and len(h.calls) == 4 and h.replies == []
+    assert not any(event.get("released_by") for event in h.events), "that reading let it through, not the card"
+    assert _carries(h.calls[3]["user_prompt"], h.ctx._owner_directives[0]["reply_to"]["text"]), "it read the q3 card"
+
+
+@pytest.mark.parametrize("later", ["none", "newer words"])
+def test_a_card_for_exactly_this_operation_releases_it_unread_unless_newer_words_came(supervisor, monkeypatch, later):
+    """The card that also holds the rest of this operation releases it unread and names that answer, so a separately
+    authorized assignment stays possible, also for a later send of the same letter under a new id, though a reading
+    now would return it. A message of my human's no reading has read yet earns one new reading before any release,
+    and that reading reads it: read DANGEROUS, the operation waits for my human again and no card receipt is written."""
+    h = supervisor
+    _labelled(monkeypatch)
+    danger = {"status": "DANGEROUS", "reason": "the note keeps this apart", "quote": WORDS}
+    h.replies.append(danger)
+    assert not _assign(h)[0] and len(h.calls) == 1
+    h.later()
+    _card(h, "q3", WORDS, AUDIENCE, _operation())
+    if later == "newer words":
+        h.ctx._owner_directives.append({"source": "owner_mailbox", "mail_kind": "owner_text",
+                                        "content": "Hold on with that.", "msg_id": "m-later"})
+    h.replies.append(danger)
     ok, message = _assign(h, letter_id="inv-later")
-    assert ok and message.startswith("⚠️ SAFETY_NOTE: let through on your human's answer (q3)") and len(h.calls) == 3
+    if later == "newer words":
+        assert not ok and "waits for your human" in message and len(h.calls) == 2 and h.replies == [], message
+        assert not any(event.get("released_by") for event in h.events), "no card receipt"
+        assert _carries(h.calls[1]["user_prompt"], "Hold on with that."), "the reading those words earned read them"
+        return
+    assert ok and message.startswith("⚠️ SAFETY_NOTE: let through on your human's answer (q3)"), message
     assert "a card holding this exact text and destination, not what they answered" in message
-    assert (h.events[-1]["type"], h.events[-1]["quiz_id"]) == ("safety_sent_despite_check", "q3")
+    assert len(h.calls) == 1 and h.replies == [danger], "my human's answer released it, not a new reading"
+    event = h.events[-1]
+    assert (event["type"], event["quiz_id"], event["released_by"], event["level"]) == (
+        "safety_sent_despite_check", "q3", "owner_card", "DANGEROUS")
 
 
 @pytest.mark.parametrize("first", ["message_ouroboros", TOOL])

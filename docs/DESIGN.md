@@ -1068,9 +1068,10 @@ not move them into the migrated set in section 8.
 Every surface that says what a work or a room is doing draws one small family of
 marks (`web/modules/status_mark.js`, the `.status-mark` recipe in `web/ui.css`): a
 Project row, Ouroboros's card (Main's), Ouroboros's picture (on his card and where it opens the drawer), a room's status, a work-list row, a
-task card's chip, a question's head, a skill's job. A mark carries two facts in two
+task card's chip, a question's head, a skill's job, a subagent map's token. A mark carries two facts in two
 channels, and nothing else draws a work's or a room's status dot, bar or ring (a
-status sentence's or a composer chip's dot is its tone, §4).
+status sentence's or a composer chip's dot is its tone, §4; a map's bead is a member drawn small, its mark's shape
+and hue painted by `status_mark.js` and standing at rest too, §5).
 
 - **The shape says what the work does.** For projected work the server names it
   (`mark`, `ouroboros/gateway/work_status.py` `mark_of`); the client adds only the
@@ -1314,8 +1315,8 @@ never rewritten, summarized or re-timed; the next turn reads the row as a host
 fact (`📋 [reminder]`), so Ouroboros knows what the owner was shown. A skill
 holding the owner's `notify_owner` grant speaks the same way in its own name: a
 `skill_notice` System row signed `Notice · <skill>`; under `project_notice`, a `project_notice` System row in the open Project it names; memory reads its words only as that skill's data. The Safety Supervisor does too, once
-per work and destination: when Ouroboros's identical re-issue goes ahead over a flag whose
-final reading marked the act as one the owner would stop, a `safety_notice` System row
+per work, destination and level: when Ouroboros's identical re-issue goes ahead over a DANGEROUS
+reading or a flag marked as an act the owner would stop, a `safety_notice` System row
 signed `Safety Supervisor · not Ouroboros's words` names the call, the flag's reason and
 quote, the work and the owner's brakes, and claims no delivery. An external program's note
 signs its own name the same way: its row shows the program's literal words under
@@ -1530,13 +1531,24 @@ preference when it opens and on every reconnect; there is no file watcher.
   its report: `Report to parent`, semibold at the row's size and ink, leads its
   collapsed line and replaces `[RESULT]` over full text (owner 25.10, A). A subagent the host could not start has no
   report: its cause leads the line, the host's notice to its parent stays in details; a refusal at admission is its parent's
-  row naming the refused selection, never a child's lifecycle. Subagents' outcomes are their
-  root's Details: under a finished, collapsed root a finished subagent folds away (the disclosure's accessible name
-  still counts them, `N children`), a subagent still running or holding a running subagent stays in view, and an open
-  root shows every subagent as before. A subagent folds at the root's settle, at its own when it finishes later, or when the last running subagent it
-  holds finishes: the exception to "a state change never moves a neighbour", named here. The root keeps primary title
+  row naming the refused selection, never a child's lifecycle. The root keeps primary title
   ink at weight 500, children secondary ink at 400. Nested frames keep real
   ancestry on an opaque secondary surface, so white tints never accumulate.
+- **The subagent map** (design 6.2 "Loupe+"; `task_map.js`). A root's subagents stand on one map in its card: the
+  read member's ancestors on a trunk at the left (the earliest behind one `…` listing them where a token each does not
+  fit), the read team spread out with captions, distant teams as bead clusters with `+N`. A token is the executor's logo
+  with its state mark; its caption the name, the model its card names (`requested …` while only the request
+  does) and the settled spend, whole or absent; the read member's name and model keep their room first. The count row
+  counts the whole tree and its states; its `Team` capsule lists the read team, and the trunk's tokens lead back up. A
+  member's token only picks: the member is read under the map's thread in its own card, the one door to its Details,
+  Reviews, Reply and controls; every other member stays counted, hydrated and settled out of view. Only a gesture moves
+  the map: a pick (held where it was pressed, even at the live edge), the capsule, `+N`, or a quote, search row or work
+  reference landing on the innermost member. In the background states change in place; once the reader has picked, or
+  while the map lies above what they read, a newcomer takes a free bead, joins `+N` or marks its nearest drawn ancestor,
+  never growing the map above them; the untouched overview in view lays itself out again without motion. A fully
+  settled tree under a closed root waits behind its `N subagents` capsule, while the member the reader picked keeps the
+  map open through its ending and a running grandchild keeps its branch: the exception to "a state change never moves a
+  neighbour", named here.
 - **An executor label names the executor and states only exceptions.** The
   ordinary case is the logo and bare name — a selected session before dispatch,
   an assigned route beside `Working`, or every settled run ok; it names the
@@ -2324,15 +2336,24 @@ front card; other visible row kinds end a run, hidden rows and typing stay trans
 The closed front card speaks for the stack: the time range (a shared day said once), `and
 N more rooms` when several rooms wrote, and the capsule `N notes` with the time as one
 right-hand unit that wraps whole. Pressing the capsule or the face fans the stack
-downward into a column in time order; `Show less` on the column's first card folds it.
+downward into a column in time order; in a Project, `Show less` on the first card folds it. In Main the
+column has one quiet head (`N notes` or `N updates`, the time range and shared caret): the head or an unclaimed
+Escape folds it. A plain press outside folds it after the target acts (one gesture with a group it opens), holding its navigation's landing or the row pressed; one that leaves Main folds it where it lies, as Escape
+does for a group the keyboard left out of sight. A quote's or a row
+link's jump folds nothing until the next plain press: its row lands in sight, in a group or past one. A drawn open
+disclosure (details, reviews, a full note), a field in use inside the group or a selection keeps it open; while a
+menu, a dialog or an open capsule is drawn, and on open search, a staged reply's strip or a layer's scrim, a press
+folds nothing (elsewhere in the composer it folds as outside).
 His words are the blue quote component, two lines until the note is opened; a folded
 stack whose tucked cards carry them adds the blue mark `Your words in N earlier notes`
 under the excerpt (singular for one; N counts cards, not quotations), so his words stay
 prominent while tucked (16 Oct rule). A relayed form separates the owner's act, independently entered words, and the host's account; exact submitted values are available under Submitted fields and never count as quoted words by themselves. A jump to a tucked row opens its stack before landing on it. Motion: the stack's height lands at once inside
 the reading write; fanning out, the front card glides from where the stack lay (never
-from below its place) while the older cards emerge from the stack's place, all on
-`--ease-sheet` and nothing overshooting (owner, 25 Oct); folding moves no card, only the
-ledges settle under the front card; a new note slides 24 px in from the side its room
+from below its place), the older cards emerging from there, all on
+`--ease-sheet` and nothing overshooting (owner, 25 Oct); in a Project folding moves no card, only the
+ledges settle under the front card, while in Main every row in sight glides on one clock from where it is drawn
+(reversals and pictures on their way included, held while pressed): tucking cards slide under the front card as pictures riding the feed's scroll, fading on arrival, and the closed
+card's picture rides under the opening one, so no gap opens between rows; a new note slides 24 px in from the side its room
 lies on (Main from the left, a Project arriving in Main from the right); reduced motion
 fades and lets nothing travel. In Main, clean completed background work cards (external
 place turns, own-clock wake-ups, and scheduled runs with no material warnings or
@@ -2348,7 +2369,7 @@ The capsules are real buttons with the touch hit area, the
 face is not a second tab stop, focus follows the stack's one control only when it had it,
 the ledges are hidden from assistive technology, and a column fanned at the bottom of a
 room that does not fit scrolls its first card under the header, folding returning to the
-front card (a reader who was following the newest message keeps following it). On 25 Oct 2026 the owner chose «Стопка как принято», rejecting the 24 Oct upward edges that had replaced the 22 Oct deck.
+front card (a follower of the newest message keeps following it). Owner's choice, 25 Oct 2026: «Стопка как принято», not the 24 Oct upward edges.
 Telegram receives only a relay that passes his words, as plain text. Main keeps
 its one receipt line. A letter to the owner's other Ouroboros stays in its work's room: one state line, unstacked notes
 for its question, the answer and only a reply addressed to it. The row menu (right-click, Shift+F10, ContextMenu on the focused
@@ -2509,9 +2530,9 @@ Notes wrap on phones; wide Markdown owns its scroller.
 Working, Waiting, Queued, Paused and State unknown stay distinct. “Done · no message”
 requires silent finish, no accepted owner message or host notice, and a clean outcome;
 a quiet run that ended with warnings, failed or was stopped keeps its own outcome word
-here and its cause on its card. Holds are not chosen silence; release is not delivery. Checks name subjects; only warned/held/
-sent-despite facts get amber chips. “not checked” proves no exemption or Supervisor
-state; never claim every call was checked.
+here and its cause on its card. Holds are not chosen silence. Checks name subjects; warned, held and allowed-despite-check
+facts get amber chips. Details distinguish allowance from a confirmed action. “Not checked” proves no exemption or
+Supervisor state.
 
 The 24-hour spend beside the allowance is money beside a limit (§5 "A limit's card"): at the allowance's own
 precision, the spend rounded up and what is left rounded down, less than $1 said in words, an unknown amount a
@@ -2708,10 +2729,13 @@ Engine, model and voice choices come from loaded catalogs; an unavailable choice
 is named, never replaced silently. A conflict with the selected engine's key source
 gets an inline explanation here, even with calls off, and clears when resolved.
 Pause, interruptions, thinking and search appear only where the selected model
-honours them, otherwise its catalog note
-explains why. Instructions apply to the next call. The selected catalog names
-where audio goes and its memory window per session, including the source and
-whether it has been measured. Microphone, speaker, camera and echo/noise/gain
+honours them; otherwise its catalog explains why. Instructions apply to the
+next call. Engine help names who receives audio, supported frames and context
+(including the memory and room messages in the call), or says the destination
+is undeclared. Its accessible description keeps any key conflict alongside
+that help. The memory
+window per session, including the source and whether it has been measured,
+stays with the note below. Microphone, speaker, camera and echo/noise/gain
 choices stay on this client and reach an active call immediately. Local device
 tests release capture on leaving Settings and never take it from a live call.
 
@@ -2848,14 +2872,19 @@ mark collisions such as OpenAI API beside Codex subscription, connections that c
 line sharing one short model name). Full `Provider · connection · model [· on Computer] · basis` always stands in the
 Model sheet, the card's existing `Agent model` row in Details, and the button's `aria-label` (starting with the
 visible pill words in order for Label in Name). When the route runs on a remote server engine, its server mark and
-name stand inside the fact beside the model; when the work's tier is not Standard on a non-fallback card, that single
-tier word (`· Flex`, `· Fast`, `· Ultrafast`) sits inside the fact as well. Gaps part a choice, what a fallback left
-and its tier, and a pending switch. The existing live mismatch receipt stays (`Fast asked · sent as Standard`,
-`Ultrafast asked · served Fast`, `not confirmed`); it proves neither a retry, a charge nor generation. A matching call
-says nothing. In this band a growing fact can wrap and move `Stop…` down rather than clip. An inherited basis (`follows Main`,
-`this room's initial model`, `follows Consciousness`) is the sheet's head, the accessible name and Details' `Agent
-model` row. The whole receipt (`asked Fast · sent Fast · served Standard`) is Details' `Processing` row and the
-sheet's held receipt line; a longer report scrolls without moving the choices. The sheet quotes
+name stand inside the fact beside the model; a non-Standard tier on a non-fallback card is one word inside it (`· Flex`,
+`· Fast`, `· Ultrafast`). Gaps part a choice, what a fallback left and its tier, and a pending switch. The newest call's
+receipt (`asked Fast · sent Fast · served Standard`) is never on the face: it is Details' `Processing` row and the sheet's
+held line (a longer report scrolls without moving the choices), and proves no retry, charge or generation. Only a repeat
+the server proved (strict `standard_retry: true`, one physical attempt's by its own `task_attempt`, never inferred from
+a receipt or price) says itself on each card from its own state (a child's, or a paused or leadless root's, from its member), live, after Done, after a
+late outcome and after a reload: the flat word `Retried on Standard` in the telemetry line beside the model, not
+pressable, changing no phase, offer or place and lent to no other attempt: a newer attempt's start or own state retires it. Details' `Retry` row says one call of the work (a search too), not necessarily the last that
+`Processing` holds, was refused at the requested tier and ran again on Standard. A reply with no card on screen carries
+it as a quiet note; a Place history row, as `Ouroboros retried on Standard` on the incoming event that opened the work.
+In this band a growing fact can wrap and move
+`Stop…` down rather than clip. An inherited basis (`follows Main`, `this room's initial model`, `follows Consciousness`)
+is the sheet's head, the accessible name and Details' `Agent model` row. The sheet quotes
 the citation after `you asked for it` (owner's words) or `you pressed this option` (label), the primary's too while
 the work runs elsewhere. The pending arrow marks a primary awaiting application. Authored text keeps its exact case
 and whitespace and is never translated. CSS alone clips a long quotation, the shared `Show all` / `Show less` control
@@ -3633,7 +3662,7 @@ exceptions.
 | A question or decision is waiting | required | a confirmed lifecycle fact: the question carries a positive wait |
 | A task finished or stopped | required | a positive typed terminal fact on a ROOT task |
 | Messages Ouroboros sends while working | LLM-first | Ouroboros chose to speak outside the turn's answer (a proactive message in its room or as a Main notice, or an optional question) |
-| A note Ouroboros left for this moment, a granted skill's notice, or the Safety Supervisor's notice (same toggle) | LLM-first; owner grant | when it wrote the note, Ouroboros chose to leave these words for this time; a skill speaks only under the owner's `notify_owner` grant; the Supervisor speaks only when a re-issue goes ahead over a flag it marked as one the owner would stop; the host only shows the signed `reminder`/`skill_notice`/`safety_notice` row |
+| A note Ouroboros left for this moment, a granted skill's notice, or the Safety Supervisor's notice (same toggle) | LLM-first; owner grant | when it wrote the note, Ouroboros chose to leave these words for this time; a skill speaks only under the owner's `notify_owner` grant; the Supervisor speaks only when a re-issue goes ahead over a DANGEROUS reading or a flag it marked as one the owner would stop; the host only shows the signed `reminder`/`skill_notice`/`safety_notice` row |
 | Ordinary replies in Main | separate toggle | an ordinary finished reply in the Main thread |
 
 *Required* means the application asks for delivery from its own state rather

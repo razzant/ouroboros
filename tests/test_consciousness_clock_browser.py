@@ -37,7 +37,8 @@ def test_deadline_and_both_lists_refresh_without_reload_or_hover(subscription_ui
             recent_wakes_coverage: 'wakes that reached a model call in the last 48 h',
             recent_wakes: ['own', 'focus'].flatMap(cause => Array.from({ length: 4 }, (_, n) => ({
                 task_id: `${cause}-${n}`, cause, summary: `${cause} note ${n}`, phase: 'done',
-                note: `The whole ${cause} note ${n}.`, started_at: '2027-01-15T11:00:00Z'
+                note: `The whole ${cause} note ${n}.`, started_at: '2027-01-15T11:00:00Z',
+                ...(cause === 'focus' && n === 0 ? { checks: [{ chip: 'sent_despite', tool: 'place_reply' }] } : {})
             }))) };
         window.snapshot = () => normalizeConsciousness(raw);
         window.cx = createConsciousnessStatus({ bar: document.querySelector('#bar'), read: async () => snapshot() });
@@ -81,6 +82,12 @@ def test_deadline_and_both_lists_refresh_without_reload_or_hover(subscription_ui
     page.locator(".cx-shade .cx-door").first.scroll_into_view_if_needed()
     assert page.locator(".cx-shade .cx-door").first.is_visible()
     page.evaluate("cx.close()")
+    wake = page.locator('[data-wake="focus-0"]')
+    assert wake.locator(".consciousness-wake-checks").inner_text() == "The reply was allowed despite the check"
+    uncertain = wake.get_by_text("This does not confirm that the action happened.", exact=False)
+    assert wake.locator("details").evaluate("el => el.open") is False
+    wake.locator("summary").click()
+    assert wake.locator("details").evaluate("el => el.open") is True and uncertain.is_visible()
     own_note = page.locator('[data-cx-wake-group="own"] summary').first
     own_note.tap() if width < 980 else own_note.click()
     page.wait_for_function("document.querySelector('[data-cx-wake-group=own] details').open")

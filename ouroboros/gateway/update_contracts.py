@@ -127,6 +127,12 @@ class UpdateDescriptionErrorResponse(TypedDict):
     recorded in ``letter.request`` but not confirmed accepted; neither is replayed. Any other failure (a
     500, a gateway's answer, none at all) leaves the outcome unknown."""
     error: str
+    # Only when the refused ``latest`` press's own check was not saved: that fact, and what the check found.
+    check_saved: NotRequired[bool]
+    update_channel: NotRequired[str]  # the channel that check read
+    available: NotRequired[bool]
+    latest_version: NotRequired[str]
+    latest_short_sha: NotRequired[str]
     task_id: NotRequired[str]
     task_status: NotRequired[str]
     admission_outcome: NotRequired[str]  # ``unconfirmed`` only: this press's own writer, its acceptance unknown

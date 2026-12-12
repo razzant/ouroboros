@@ -1,26 +1,19 @@
-"""Nanny input into a delegated run's LIVE session: the answer to its question,
-and a live message into its running turn.
+"""Nanny input into a delegated run: question answers and live messages.
 
-Extracted from ``ouroboros/tools/delegate.py`` when that module crossed its size
-gate — the same split as ``delegate_output`` / ``delegate_progress`` /
-``delegate_containment``, and one coherent concern: the engine parks a run on an
-AskUserQuestion-style interaction (full question text/options on the run detail;
-a row carrying ``timeout_at`` benign-declines at the engine timeout, a null one
-waits until answered), and the nanny — the task that owns the
-run — is the party that answers (owner decision 7=A, poltergeist phase B).
-``_delegate_message`` is the same concern one step earlier: a message placed
-into the run's live turn through the engine's capability-declared channel
-(``liveInput`` on the route's catalog row), typed end to end and never guessed.
-``tools.delegate`` re-exports these names, so every existing reference (and the
-tests) still finds them there, and ``_REPORTED_INTERACTIONS`` stays one object.
+Split from ``tools.delegate`` at its size gate, alongside ``delegate_output``,
+``delegate_progress`` and ``delegate_containment``. That facade still re-exports
+the interactions, including the single ``_REPORTED_INTERACTIONS`` memo.
 
-A row's ``delivery`` decides what the engine's ``delivered`` means. ``blocking``
-held the run, and the answer resumes it. ``async`` held nothing: the run never
-stopped, the answer is only handed to the agent's next user message, so it
-confirms no ``source_response``. A call reads the row only where the answer
-depends on it (``reply_to``, a verified source); the ordinary answer reads none
-just for a sentence, so its receipt names both meanings and claims neither, and
-an unread or unknown kind confirms no source.
+The nanny (run owner) answers (owner decision 7=A, poltergeist phase B). Run
+detail holds the full question and options; a set ``timeout_at`` benign-declines
+at the engine deadline, while null waits for an answer. A live message uses the
+route's declared ``liveInput``; the channel and outcome are typed, never guessed.
+
+The row's ``delivery`` defines ``delivered``: a ``blocking`` answer resumes the
+run; an ``async`` answer is handed to its next user message without a pause or
+source confirmation. Only ``reply_to`` or a verified-source answer needs the row.
+For an ordinary answer the receipt names both meanings and claims neither;
+unknown or unread delivery never confirms a ``source_response``.
 """
 
 from __future__ import annotations
@@ -775,6 +768,7 @@ def _delegate_answer(
         return arg_error
     from ouroboros.execution_domain import is_peer_ref
     from ouroboros.peer_letters import answer_refusal
+    from ouroboros.safety_records import safety_code
 
     peer_run = is_peer_ref(entry.engine_ref)
     try:
@@ -793,8 +787,9 @@ def _delegate_answer(
 
     # A letter's answer: its exact words, read once within this call's time and before its bytes are pinned or sent.
     # A refusal here is this side's alone: the receiver was not read, so it says nothing of the question there.
-    if refused := answer_refusal(ctx, entry, iid, wire):
-        return _fail("delegate_answer", "answer_words_refused", refused, run_id=rid)
+    if refused := answer_refusal(ctx, entry, iid, wire):  # a Safety refusal keeps its typed code (``safety_code``)
+        return _fail("delegate_answer", "answer_words_refused", refused, run_id=rid,
+                     **({"host_code": code} if (code := safety_code(refused)) else {}))
     try:  # the engine the run was started on (``execution_domain``), never the current default
         gateway = run_gateway(entry, ClaudexorGateway, timeout_sec=poll_bound(min(_left(), _ANSWER_HANDSHAKE_MAX_SEC)))
         gateway.handshake(timeout_sec=poll_bound(min(_left(), _ANSWER_HANDSHAKE_MAX_SEC)))

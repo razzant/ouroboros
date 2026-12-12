@@ -128,15 +128,21 @@ def test_roomless_review_is_discovered_and_source_scoped_then_placed_or_released
     wake = {"id": "wake", "chat_id": 1, "metadata": WAKE}
     assert "2 without a room" in waiting_text(mv.capture_memory_view(tmp_path, wake, mv.view_spec_for_task(wake, tmp_path)).waiting)
     assert "PRIVATE-REVIEW" not in blocks(env, memory, {"id": "main-next", "chat_id": 1})[2]
+    chronicle = ChronicleStore(tmp_path)
+    original = chronicle.get(marks[0])
     assert _release(tmp_path, marks[1])["ok"]
     for task in ("other1", "other2"):
         seed_result(tmp_path, task, {"status": "completed", "chat_id": rooms["alpha"]})
     replay_owed_late_reviews(tmp_path)
-    chronicle = ChronicleStore(tmp_path)
+    # An older index can retain the view decision in the original, roomless address.
+    assert chronicle.publish([{"kind": "mark_view", "target_id": marks[0], "room_id": "",
+                               "author": {"kind": "mind", "task_id": "reader", "focus": {"role": "root"}},
+                               "visibility": "full", "reason": "keep the whole review"}]).ok
     chronicle.index_path.unlink()  # the journal reconstructs both release and placement
     [after] = _late_marks(tmp_path)
     assert (after["id"], after["room_id"], after["target_ref"]) == (
         marks[0], str(rooms["alpha"]), {**scope, "task_id": "other1"})
+    assert after["ts"] == original["ts"] and after["view_decision"]["room_id"] == ""
     assert "PRIVATE-REVIEW" in room_text(tmp_path, {"id": "alpha-turn", "chat_id": rooms["alpha"]})
     assert "PRIVATE-REVIEW" not in room_text(tmp_path, {"id": "main-turn", "chat_id": 1})
     assert publish_late_review(tmp_path, released).status == "unchanged"
@@ -146,6 +152,27 @@ def test_roomless_review_is_discovered_and_source_scoped_then_placed_or_released
     [release] = chronicle.targeting(marks[0], ("mark_release",))
     assert release["room_id"] == str(rooms["alpha"])
     assert not _late_marks(tmp_path)
+
+
+def test_view_replays_an_older_mark_whose_body_has_no_room(tmp_path):
+    from ouroboros.chronicle_store import capture
+
+    chronicle = ChronicleStore(tmp_path)
+    child = {"kind": "mind", "task_id": "helper", "focus": {"role": "child"}}
+    original = {"kind": "mark", "id": "older-mark", "scope": "room", "text": "Old ordinary mark",
+                "ts": "2026-09-11T04:00:00+00:00", "author": child, "target_ref": {"kind": "task", "id": "prior"}}
+    chronicle.directory.mkdir(parents=True)
+    chronicle.log_path.write_text(json.dumps({"kind": "transaction", "schema": 1, "records": [original]}) + "\n",
+                                  encoding="utf-8")
+    assert chronicle.set_mark_view(original["id"], "meaning", child, "keep the meaning").ok
+    chronicle.index_path.unlink()
+    [mark] = chronicle.active_marks("", include_global=False)
+    assert mark["ts"] == original["ts"] and mark["visibility"] == "meaning" and "room_id" not in mark
+    assert not chronicle.active_marks("1", include_global=False) and not chronicle.records(kinds=("gap",))
+    with capture(tmp_path, tail="none"):
+        assert chronicle.active_marks("", include_global=False) == [mark]
+    assert chronicle.release_mark(original["id"], child, "no longer needed").ok
+    assert not chronicle.active_marks("")
 
 
 def test_unreadable_room_defers_and_old_owed_sources_are_replayed(tmp_path, monkeypatch):

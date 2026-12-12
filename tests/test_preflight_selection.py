@@ -99,7 +99,7 @@ def test_a_long_selected_scope_reaches_every_gate_pass_off_the_command_line(cand
     assert len(subprocess.list2cmdline([sys.executable, "-m", "pytest", *inline])) > 3_000  # the control
     launches = refuse_long_pytest_launches(monkeypatch, limit=3_000)
     snapshot, tracked_start = update_candidate.worktree_snapshot_tree, shell_process.tracked_start
-    commands = (("read-tree", "HEAD"), ("add", "-A"), ("write-tree",))
+    commands = (("read-tree", "HEAD"), ("add", "-A"), ("ls-files", "-t", "--stage", "-z", "--", ":/"), ("write-tree",))
     owner, snapshots = threading.get_ident(), []
 
     def record_snapshot(ref, *, cwd=None):

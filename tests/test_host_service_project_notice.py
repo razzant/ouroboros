@@ -14,6 +14,9 @@ from starlette.applications import Starlette
 
 from ouroboros import task_store, usage_store
 from ouroboros.gateway.extensions import skill_setup_routes
+# Bind the notice handler to the real host_service._authenticated at collection: a lazy first
+# import inside a Places test that temporarily replaces it would keep that stub after teardown.
+from ouroboros.gateway import host_project_notice
 from ouroboros.gateway.host_service import create_host_service_app
 from ouroboros.gateway.router import _room_reading_routes
 from ouroboros.projects_registry import create_project, update_project
@@ -238,7 +241,6 @@ def test_a_skill_without_the_permission_or_switched_off_is_refused(mailbox):
 @pytest.mark.parametrize("change", ["off", "new_bytes"])
 def test_a_change_while_the_body_is_read_refuses_the_write(mailbox, monkeypatch, change):
     """The deciding admission sits after the body, beside the write: a request begun before Off or new bytes fails."""
-    from ouroboros.gateway import host_project_notice
     from ouroboros.skill_loader import save_enabled
 
     _grant(mailbox)
@@ -326,8 +328,6 @@ def test_concurrent_retries_publish_once(mailbox):
 
 
 def test_notice_waiters_use_no_worker_and_cancelled_write_keeps_custody(mailbox, monkeypatch):
-    from ouroboros.gateway import host_project_notice
-
     _grant(mailbox)
     release = threading.Event()
     original_append = host_project_notice.dialogue_store.append
@@ -385,8 +385,6 @@ def test_notice_waiters_use_no_worker_and_cancelled_write_keeps_custody(mailbox,
 
 
 def test_project_close_and_delivery_have_one_commit_order(mailbox, monkeypatch):
-    from ouroboros.gateway import host_project_notice
-
     _grant(mailbox)
     checked, resume = threading.Event(), threading.Event()
     # One slot makes a write that borrows the authentication lane visible with only one in-flight notice.

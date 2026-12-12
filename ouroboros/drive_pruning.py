@@ -333,27 +333,32 @@ def prune_task_trees(
     exclude_root_ids: Optional[set[str]] = None,
 ) -> Dict[str, Any]:
     """Prune ephemeral task-tree ledgers once the root is terminal or absent and
-    older than GC retention; durable project memory is outside this plane."""
+    older than GC retention, with the Safety flags the store keeps for a work whose
+    tree refused them (``safety_records.retire_kept_flags``; a work with such flags
+    and no tree is aged by them); durable project memory is outside this plane."""
 
     from ouroboros.retention import age_cutoff, keep_until
+    from ouroboros.safety_records import kept_flag_roots, retire_kept_flags
 
     parent = pathlib.Path(parent_drive_root)
     base = parent / "task_trees"
     days = _resolve_retention_days(retention_days)
     cutoff = age_cutoff(days, now)
     report: Dict[str, Any] = {"retention_days": days, "scanned": 0, "pruned": [], "skipped": [], "errors": []}
-    if not base.is_dir():
-        return report
-    for tree_dir in sorted(base.iterdir()):
-        if not tree_dir.is_dir():
-            continue
-        root_id = tree_dir.name
+    trees = {path.name: path for path in base.iterdir() if path.is_dir()} if base.is_dir() else {}
+    try:
+        kept = kept_flag_roots(parent)
+    except Exception as exc:  # they stay for a pass the store answers
+        kept = {}
+        report["errors"].append({"root_task_id": "", "error": f"kept Safety flags unread: {type(exc).__name__}: {exc}"})
+    for root_id in sorted({*trees, *kept}):
+        tree_dir = trees.get(root_id)
         report["scanned"] += 1
         if root_id in (exclude_root_ids or ()):
             report["skipped"].append({"root_task_id": root_id, "reason": "source_recovery_pending"})
             continue
         try:
-            dir_mtime = tree_dir.stat().st_mtime
+            dir_mtime = max(tree_dir.stat().st_mtime if tree_dir else 0.0, kept.get(root_id, 0.0))
             result = _effective_task_result(parent, root_id)
             status = str(result.get("status") or "").lower()
             if status and status not in _FINAL_STATUSES:
@@ -369,8 +374,11 @@ def prune_task_trees(
                 if why:
                     report["skipped"].append({"root_task_id": root_id, "reason": why})
                     continue
-                shutil.rmtree(tree_dir)
-            report["pruned"].append({"root_task_id": root_id, "path": str(tree_dir)})
+                if tree_dir is not None:
+                    shutil.rmtree(tree_dir)
+                if root_id in kept:
+                    retire_kept_flags(parent, root_id)
+            report["pruned"].append({"root_task_id": root_id, "path": str(tree_dir or base / root_id)})
         except Exception as exc:
             report["errors"].append({"root_task_id": root_id, "error": f"{type(exc).__name__}: {exc}"})
     return report

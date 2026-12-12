@@ -185,10 +185,13 @@ def _uniform(counted, density=1.5):
 
 def _forms(text, *, preferred="nano"):
     """A fresh start's request forms (``context_fit.build_context_fit_plan``) with no memory view."""
+    work = "work"
+
     def rows(_mode, texts):
-        return [{"role": "system", "content": text + "".join(texts)}, {"role": "user", "content": "work"}]
-    return SimpleNamespace(core=SimpleNamespace(memory_view_json="", held_note_resume=None), preferred=preferred,
-                           effort="", rows=rows, schemas=lambda _mode: [])
+        return [{"role": "system", "content": text + "".join(texts)}, {"role": "user", "content": work}]
+
+    core = SimpleNamespace(memory_view_json="", held_note_resume=None, user_content_json=json.dumps(work))
+    return SimpleNamespace(core=core, preferred=preferred, effort="", rows=rows, schemas=lambda _mode: [])
 
 
 def _start_witnesses(root):
@@ -266,6 +269,7 @@ def test_an_uncut_request_over_the_window_is_still_counted(routes, monkeypatch, 
                                                         ({"provider": "local"}, forms, 80_000), (chars + 3) // 4)
     assert sample == (local, "owner_turn", (chars + 3) // 4, pytest.approx(90_000 / ((chars + 3) // 4)), forms.effort)
     assert sample == forms.cold_sample and not _start_witnesses(tmp_path)  # this start's, filed nowhere
+    assert forms.cold_parts[-1]["work"] == rows[-1]["content"]
 
 
 @pytest.mark.parametrize("memory", [{"mark_lines": 150}, {"mark_lines": 600}, {"notes": 20},
@@ -2104,7 +2108,8 @@ def test_the_last_rescue_follows_configured_routes_that_sent_nothing(routes, mon
     assert len(sent) == 1 and answer == "Reply.", usage.get("_last_llm_error_kind")
     assert order[:1 + len(MEMORY_PASSES)] == [("pointer", {}, False), *MEMORY_PASSES]  # the round's own recovery first
     assert order[-1] == ("pointer", {"last": True}, True) and order.count(order[-1]) == 1  # then, after the walk, once
-    assert len(counts) == 2 + refused and min(counts[1:-1]) > usable >= counts[-1]  # each local route refused the whole
+    # Each local route refused the full request. No cut would shrink it, so renewal does not count it again.
+    assert len(counts) == 2 + refused and min(counts[1:-1]) > usable >= counts[-1]
     assert passes.count("task_input_by_source") == 1 and sent[0]["max_tokens"] == 80_000 - counts[-1] > 8_192
     assert all(line in _one_pointer_went(env, core, task, sent, said, ctx) for line in lines)  # memory kept
 

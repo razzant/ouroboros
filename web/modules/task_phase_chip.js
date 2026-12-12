@@ -551,6 +551,15 @@ export function setLiveCardPhase(record, phase = 'working', text = '', className
     return changed || detailChanged;
 }
 
+// An owner's Stop awaiting its settling: the pending intent stays live until the stop settles and outranks a
+// post-task hold; the card says so at once, in the words its caller chose (a soft stop reads differently).
+export function markCancelPending(record, soft, text) {
+    if (!record || record.finished || !record.phaseEl) return false;
+    record.cancelPendingPolicy = soft ? 'finalize' : 'immediate';
+    record.finalizingHold = false;
+    return setLiveCardPhase(record, 'working', text, 'chat-live-phase working cancelling');
+}
+
 // One line of a card's OWN details block (a nested child card carries its own): what the
 // expanded card says about its chip or amount, or its list of labelled facts.
 export function ownLiveDetail(record, key) {

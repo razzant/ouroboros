@@ -22,7 +22,7 @@ ROUTE = RealtimeRoute(accounting_provider="openai_realtime", endpoint=ENDPOINT, 
 # recorded as evidence. First answers pay the uncached prefill (the source says how long).
 CATALOG = ProviderCatalog(
     label="OpenAI", credential_settings=("OPENAI_API_KEY",),
-    privacy="Call audio and the frames you show go to OpenAI.",
+    privacy="Call audio, the frames you show and the call's context — including whatever Ouroboros memory and this room's messages entered the call — go to OpenAI.",
     models=(CatalogModel(
         "gpt-realtime-2.1", "gpt-realtime-2.1 \u2014 OpenAI\u2019s realtime voice model",
         RouteFacts(conversation_window_tokens=290_666, accepted_input_tokens=493_554, acceptance_can_raise=True, working_reserve_tokens=10_000,

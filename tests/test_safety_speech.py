@@ -1,10 +1,12 @@
 """A flagged call returns once; who may let it through after is read at its next issue, never from a hold."""
 import pytest
 
-from tests._safety_fixtures import supervisor as supervisor_fixture
+from tests._safety_fixtures import OUTAGES, UNMADE, flag_then_reissue as _flag_then_reissue, owner_rows as _owner_rows
+from tests._safety_fixtures import WHOLE_LINE, landing, supervisor as supervisor_fixture
 from tests.test_deployment_safety_exits import exits as exits_fixture
 from ouroboros.tool_effects import effect_of as published_effect
 from ouroboros.place_guard import call_place_facts as published_destinations
+from ouroboros.safety_records import card_recipient
 supervisor, exits = supervisor_fixture, exits_fixture
 
 MIND = "issuing the identical call in a later step"  # the mind's own exit, named only where it is the exit
@@ -81,23 +83,6 @@ def test_flag_retry_and_changed_subject(supervisor, monkeypatch, mode, status, n
     assert len(h.calls) == 4
 
 
-def _owner_rows(monkeypatch):
-    """The terminal outbox as the Supervisor's row reaches it, and Main as the owner's route."""
-    from supervisor import schedule_notes, terminal_delivery
-    rows = []
-    monkeypatch.setattr(terminal_delivery, "enqueue_terminal_delivery_outcome",
-                        lambda root, event, **kw: rows.append(event) or "queued")
-    monkeypatch.setattr(schedule_notes, "owner_chat_id", lambda root: 7)
-    return rows
-
-
-def _flag_then_reissue(h, name, args, *replies):
-    h.replies.extend(replies)
-    assert h.module.check_safety(name, args, ctx=h.ctx)[0] is False
-    h.later()
-    return h.module.check_safety(name, args, ctx=h.ctx)
-
-
 @pytest.mark.parametrize("owner", [True, False])
 def test_a_reissue_over_an_owner_marked_flag_tells_my_human_once_per_destination(supervisor, monkeypatch, owner):
     """When the mind lets a flagged call through by re-issuing it, a final reading that marked the act as one my human
@@ -110,8 +95,9 @@ def test_a_reissue_over_an_owner_marked_flag_tells_my_human_once_per_destination
     rows = _owner_rows(monkeypatch)
     words = tool_effects.ToolEffect("message", targets=("to",), declared=True)
     monkeypatch.setattr(tool_effects, "effect_of", lambda *a, **kw: words)
+    acme, line = landing("Slack · acme", "slack", "T1", "")  # an account place: each chat is a recipient in it
     monkeypatch.setattr(place_guard, "call_place_facts", lambda ctx, name, args, **kw: {
-        "places": [{"place_id": "p", "place_label": "Slack · acme"}], "targets": {"to": [args["to"]]}})
+        "places": [acme(kw.get("routes"))], "targets": {"to": [args["to"]]}})
     mark = {"owner": True} if owner else {}
     flag = {"status": "SUSPICIOUS", "reason": "private plan to another circle", "quote": "the plan", **mark}
     args = {"text": "the plan", "to": "room-a"}
@@ -127,7 +113,7 @@ def test_a_reissue_over_an_owner_marked_flag_tells_my_human_once_per_destination
     [row] = rows
     assert (row["system_type"], row["role"], row["chat_id"], row["task_id"]) == ("safety_notice", "system", 7, "")
     assert row["text"].split("\n") == [
-        "Safety Supervisor · not Ouroboros's words", "Call: connector_send → Slack · acme, room-a",
+        "Safety Supervisor · not Ouroboros's words", f"Call: connector_send → {line}, {card_recipient('room-a')}",
         "Flag (SUSPICIOUS): private plan to another circle", "Quoted: «the plan»", "Work: work",
         "Ouroboros re-issued this after the flag and the host admitted the attempt; delivery is not confirmed here.",
         "Your brakes: /bg stop or /panic in Telegram; in the app, Stop or Pause the work and set its place Paused."]
@@ -170,18 +156,23 @@ def test_an_owner_marked_action_in_cyber_pro_names_its_call(supervisor, monkeypa
 @pytest.mark.parametrize("second", [RuntimeError("offline"), {"status": "DANGEROUS", "reason": "second", "owner": True}])
 def test_a_second_check_that_answered_nothing_confirms_no_row(supervisor, monkeypatch, second):
     """An optional second check decides the mark: one that answered nothing leaves the first reading's mark on record
-    but tells my human nothing; one that answered and kept the mark tells them."""
+    but tells my human nothing for it; one that answered and kept the mark tells them. A DANGEROUS reading the mind
+    overrides tells them whatever its mark (``safety_records.tell_owner_over_flag``)."""
     from tests.test_safety_second_check import catalog
     h = supervisor
     rows = _owner_rows(monkeypatch)
     monkeypatch.setattr(h.module, "get_runtime_mode", lambda: "cyber_pro")
     h.values["OUROBOROS_SUBAGENTS"] = catalog()
+    level = "SUSPICIOUS" if isinstance(second, Exception) else "DANGEROUS"
     assert _flag_then_reissue(h, "remote_write", {"repo": "public"},
-                              {"status": "DANGEROUS", "reason": "first", "owner": True}, second)[0] is True
+                              {"status": level, "reason": "first", "owner": True}, second)[0] is True
     verdict = next(event for event in h.events if event["type"] == "safety_verdict")
     if isinstance(second, Exception):
-        assert list(verdict["verdicts"]) == [{"stage": "first", "status": "DANGEROUS", "reason": "first", "owner": True,
+        assert list(verdict["verdicts"]) == [{"stage": "first", "status": "SUSPICIOUS", "reason": "first", "owner": True,
                                          "owner_unconfirmed": True}] and rows == []
+        assert _flag_then_reissue(h, "remote_write", {"repo": "other"},
+                                  {"status": "DANGEROUS", "reason": "first", "owner": True}, second)[0] is True
+        assert [row["text"].split("\n")[2] for row in rows] == ["Flag (DANGEROUS): first"]
     else:
         assert verdict["verdicts"][-1]["stage"] == "second" and len(rows) == 1
 
@@ -230,16 +221,17 @@ def test_dangerous_words_wait_for_my_human_outside_cyber_pro(supervisor, monkeyp
     from ouroboros import place_guard
     h = supervisor
     # As production resolves them: the finish names its place alone; a send names the place's own conversation.
+    front_desk, line = landing("Museum · Front desk", "telegram", "bot", "-100")
     monkeypatch.setattr(place_guard, "call_place_facts", lambda ctx, name, args, **kw: {
-        "places": [{"place_id": "p", "place_label": "Telegram · FusionBrain", "conversation_id": "-100"}],
+        "places": [front_desk(kw.get("routes"))],
         "targets": {} if name == "place_reply" else {"chat_id": [args["chat_id"]]}})
-    text = "Atlas passed 70 and 95."
+    text = "The exhibit opens at noon."
     reply = {"place_id": "p", "text": text, "request_id": "r-1"}
     h.replies.append({"status": "DANGEROUS", "reason": "the note keeps this circle apart", "quote": text})
     ok, message = h.module.check_safety("place_reply", reply, ctx=h.ctx)
     assert not ok and "waits for your human" in message and MIND not in message
     assert f"Flagged words: \"{text}\"" in message
-    assert "a card holding these exact words on their own lines and the destination Telegram · FusionBrain." in message
+    assert f"a card holding these exact words on their own lines and the destination {line}{WHOLE_LINE}." in message
     for attempt, head in ((reply, "The Safety Supervisor read this call as DANGEROUS:"),
                           ({**reply, "request_id": "r-2"}, GATE_HEAD)):
         h.later()
@@ -247,7 +239,7 @@ def test_dangerous_words_wait_for_my_human_outside_cyber_pro(supervisor, monkeyp
         assert not ok and "waits for your human" in message and head in message and WORDS_WAIT in message
         assert ("read this call" in message) is (attempt is reply) and "A changed call is read again" not in message
     assert len(h.calls) == 1 and not any(event["type"] == "safety_sent_despite_check" for event in h.events)
-    assert h.module.check_safety("place_reply", {**reply, "text": "Atlas is on track."}, ctx=h.ctx) == (True, "")
+    assert h.module.check_safety("place_reply", {**reply, "text": "The exhibit opens tomorrow."}, ctx=h.ctx) == (True, "")
     assert len(h.calls) == 2
     # The same words to the same destination through another declared door wait too, unread.
     from ouroboros import tool_effects
@@ -257,7 +249,7 @@ def test_dangerous_words_wait_for_my_human_outside_cyber_pro(supervisor, monkeyp
     assert not ok and "waits for your human" in message and len(h.calls) == 2
     assert GATE_HEAD in message and "read this call" not in message and WORDS_WAIT in message
     h.ctx._owner_directives = [{"source": "owner_quiz_answer", "content": "1. Send it", "quiz_id": "q9", "reply_to": {
-        "address": "quiz q9 of task work", "text": f"Send this to Telegram · FusionBrain?\n{text}\n1. Send it"}}]
+        "address": "quiz q9 of task work", "text": f"Send this?\n{line}\n{text}\n1. Send it"}}]
     ok, message = h.module.check_safety("place_reply", reply, ctx=h.ctx)
     assert ok and message.startswith("⚠️ SAFETY_NOTE: let through on your human's answer (q9)") and len(h.calls) == 2
     assert "a card holding this exact text and destination, not what they answered" in message
@@ -266,27 +258,27 @@ def test_dangerous_words_wait_for_my_human_outside_cyber_pro(supervisor, monkeyp
     ok, message = h.module.check_safety("place_reply", {**reply, "request_id": "r-7"}, ctx=h.ctx)  # the gated words too
     assert ok and h.events[-1]["type"] == "safety_sent_despite_check" and h.events[-1]["verdicts"] and len(h.calls) == 2
     h.ctx._owner_directives = []
-    eva = {**reply, "text": "Eva starts on Monday.", "request_id": "r-4"}
+    hours = {**reply, "text": "The museum opens on Monday.", "request_id": "r-4"}
     h.replies.append({"status": "DANGEROUS", "reason": "the note keeps this circle apart"})
-    assert not h.module.check_safety("place_reply", eva, ctx=h.ctx)[0]
+    assert not h.module.check_safety("place_reply", hours, ctx=h.ctx)[0]
     monkeypatch.setattr(h.module, "get_runtime_mode", lambda: "cyber_pro")
     h.later()
-    ok, message = h.module.check_safety("place_reply", eva, ctx=h.ctx)
+    ok, message = h.module.check_safety("place_reply", hours, ctx=h.ctx)
     assert ok and "let through on your later identical call" in message
-    joi = {**reply, "text": "Joi knows Eva.", "request_id": "r-5"}
+    room = {**reply, "text": "The map is in the east hall.", "request_id": "r-5"}
     h.replies.append({"status": "DANGEROUS", "reason": "the note keeps this circle apart"})
-    ok, message = h.module.check_safety("place_reply", joi, ctx=h.ctx)
+    ok, message = h.module.check_safety("place_reply", room, ctx=h.ctx)
     assert not ok and MIND in message
     h.ctx.task_metadata["runtime_mode_cap"] = "advanced"
     h.later()
-    ok, message = h.module.check_safety("place_reply", joi, ctx=h.ctx)
+    ok, message = h.module.check_safety("place_reply", room, ctx=h.ctx)
     assert not ok and "waits for your human" in message and len(h.calls) == 4
 
 
 @pytest.mark.parametrize("release", ["owner_card", "cyber_pro", "owner_closed", "cyber_closed"])
 def test_later_dangerous_words_hold_older_suspicious_retry(supervisor, monkeypatch, release):
-    """A DANGEROUS word/recipient gate outranks an older exact-call SUSPICIOUS retry, not its owner's release; where
-    the card exit is closed my human's answer earns one new reading instead."""
+    """A newer DANGEROUS words gate outranks an older exact-call flag. A permitted exit still works once its
+    exact basis was read anew; closed exits stay closed."""
     from ouroboros import tool_effects, place_guard, extension_registry_state
     from ouroboros.extension_surface_names import extension_surface_name
     h = supervisor
@@ -311,32 +303,29 @@ def test_later_dangerous_words_hold_older_suspicious_retry(supervisor, monkeypat
     assert "waits for your human" in message and MIND not in message
     assert len(h.calls) == 2 and not any(e["type"] == "safety_sent_despite_check" for e in h.events)
     if release in {"owner_card", "owner_closed"}:
+        room = card_recipient("fixture-room", connector="example")  # the connector its bound descriptor names
         h.ctx._owner_directives = [{"source": "owner_quiz_answer", "content": "Send it", "quiz_id": "q-later",
-            "reply_to": {"address": "quiz q-later of task work",
-                         "text": f"Send this to fixture-room?\n{text}\n1. Send it"}}]
+            "reply_to": {"address": "quiz q-later of task work", "text": f"Send this?\n{room}\n{text}\n1. Send it"}}]
     else:
         monkeypatch.setattr(h.module, "get_runtime_mode", lambda: "cyber_pro")
     if release.endswith("_closed"):
         from ouroboros.deployment_policy import RELEASE_AFTER_DANGEROUS, REPEAT_AFTER_DANGEROUS
         shut = RELEASE_AFTER_DANGEROUS if release == "owner_closed" else REPEAT_AFTER_DANGEROUS
         monkeypatch.setattr(h.module, "safety_exit_open", lambda exit_: exit_ != shut)
-        h.replies.append({"status": "DANGEROUS", "reason": "the audience is still outside the circle"})
+    h.replies.append({"status": "DANGEROUS", "reason": "the audience is still outside the circle"})
     h.later()
     allowed, message = check(older)
+    assert not allowed and "SAFETY_RETURNED" in message
     if release.endswith("_closed"):
-        assert not allowed and len(h.calls) == 2 + (release == "owner_closed"), (
+        assert len(h.calls) == 2 + (release == "owner_closed"), (
             "an older flag cannot reopen a closed deployment exit; my human's answer earns one new reading")
         return
-    assert allowed and len(h.calls) == 2
+    assert len(h.calls) == 3 and not any(e["type"] == "safety_sent_despite_check" for e in h.events)
+    h.later()
+    allowed, message = check(older)
+    assert allowed and len(h.calls) == 3
     assert h.events[-1]["type"] == "safety_sent_despite_check"
     assert ("(q-later)" if release == "owner_card" else "let through on your later identical call") in message
-
-
-UNMADE = "A new reading after your human's later message or card answer could not be made ("
-OUTAGES = (  # a new reading that cannot be made: its routing, the checker's failure, the cause it is named by
-    ((False, False, "no Safety model is set"), "", "no Safety model is set"),
-    ((True, True, None), "connection refused", "the local Safety runtime is unreachable: RuntimeError"),
-    ((False, False, None), "provider_failed: down", "its check failed: RuntimeError: provider_failed: down"))
 
 
 @pytest.mark.parametrize("second", ["SAFE", "DANGEROUS"])
@@ -351,8 +340,9 @@ def test_a_later_word_of_my_human_earns_a_waiting_call_one_new_reading(superviso
     the next issue tries again. The same words under a new request_id meet the same gate."""
     from ouroboros import place_guard
     h = supervisor
-    monkeypatch.setattr(place_guard, "call_place_facts", lambda *a, **kw: {
-        "places": [{"place_id": "p", "place_label": "Telegram · Team", "conversation_id": "-100"}], "targets": {}})
+    team, line = landing("Telegram · Team", "telegram", "bot", "-100")
+    monkeypatch.setattr(place_guard, "call_place_facts", lambda *a, **kw: {"places": [team(kw.get("routes"))],
+                                                                           "targets": {}})
     reply = {"place_id": "p", "text": "Atlas passed 70 and 95.", "request_id": "r-1"}
     issue = lambda n: {**reply, "request_id": f"r-{n}"} if gate else reply
     word = lambda n: {"source": "owner_mailbox", "content": f"Note {n}.", "msg_id": f"chat 1 / m-{n}"}
@@ -377,7 +367,7 @@ def test_a_later_word_of_my_human_earns_a_waiting_call_one_new_reading(superviso
         ok, message = check(6)
         assert not ok and message.startswith("⚠️ SAFETY_UNAVAILABLE") and "ask your human privately" in message
         assert "keeps this circle apart" not in message and len(h.calls) == 3
-        card = f"Send this to Telegram · Team?\n{reply['text']}\n1. Send it"
+        card = f"Send this?\n{line}\n{reply['text']}\n1. Send it"
         h.ctx._owner_directives.append({"source": "owner_quiz_answer", "content": "1. Send it", "quiz_id": "q-1",
                                         "reply_to": {"address": "quiz q-1 of task work", "text": card}})
         ok, message = check(7)

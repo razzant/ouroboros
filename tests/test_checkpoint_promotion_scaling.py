@@ -185,6 +185,69 @@ def test_deep_producer_checkpoint_chain_has_no_graph_recursion(tmp_path):
         assert len(artifacts.read_actor_source_bytes(parent, task, ref)) == ref["size"]
 
 
+def test_an_authored_fold_chain_promotes_from_its_newest_note_and_a_lost_first_checkpoint_stays_owed(tmp_path):
+    """#5320: a note names only its own fold, so earlier folds are reached through the checkpoints. A fold's call
+    record keeps its pre-fold messages, which can name the previous note's checkpoint, not the one that fold creates:
+    a second route back. Without those records the newest note's refs alone promote every checkpoint and every read's
+    source, and the first read restores from the parent. With them kept, the first checkpoint lost in the child is
+    named unavailable and the records stay pending: incomplete, never a silent complete."""
+    from dataclasses import replace
+
+    from ouroboros.tool_result_record import TOOL_RESULT_RECORD_KEY, make_tool_result_record
+    from tests._source_store_helpers import delete_source
+    from tests._working_notes import _authored, _fold, _large_unit, _lineage
+
+    def chain(name):
+        parent = tmp_path / name
+        parent.mkdir()
+        child = headless.prepare_task_drive(parent, "compaction", "empty")
+        view, receipts, sources = [], [], []
+        for index in range(4):
+            read = _large_unit(f"read-{index}")
+            sources.append(artifacts.store_actor_source_bytes(child, "compaction", category="tool_results",
+                source_id=f"read-{index}", data=read[-1]["content"].encode("utf-8"), extension="txt"))
+            read[-1][TOOL_RESULT_RECORD_KEY] = make_tool_result_record({"tool_call_id": f"read-{index}",
+                "invocation_id": "fixture-invocation", "trace_ref": sources[-1]}, read[-1]["content"])
+            view = [*view, *read]
+            named = tuple(unit.unit_id for unit in cc.context_units(view, scope="dialogue") if unit.generation)
+            view, receipt = _fold(view, replace(_authored(view, note=f"Account {index}."),
+                                                replace_note_ids=named), child)
+            assert receipt.status == "applied" and len(view) == 1
+            receipts.append(receipt)
+        body = {"review_evidence": {"source_refs": view[0]["content"][0]["_context_capsule"]["source_refs"]}}
+        return parent, child, view, receipts, sources, body
+
+    parent, child, view, receipts, sources, body = chain("whole")
+    assert receipts[0].checkpoint_ref not in body["review_evidence"]["source_refs"]
+    calls = child / "observability" / "calls" / "compaction"
+    assert len(list(calls.glob("*.json"))) >= len(receipts)  # the records' pre-fold views are a second route back ...
+    shutil.rmtree(calls)  # ... and without them only the notes' own addresses lead to the earlier folds
+    _, state = observability.promote_child_task_refs(parent, child, "compaction", body)
+    assert state["status"] == "complete" and not state["unavailable_refs"] and not state["pending_refs"], state
+    remove_store_tree(child)
+
+    def read(ref):
+        return artifacts.read_actor_source_bytes(parent, "compaction", ref)
+
+    notes = _lineage(view[0]["content"][0]["_context_capsule"], read)
+    assert [note["generation"] for note in notes] == [4, 3, 2, 1]
+    assert all(read(source) for source in sources) and all(read(receipt.checkpoint_ref) for receipt in receipts)
+    earliest = next(ref for ref in notes[-1]["source_refs"] if "unit_id" in ref)
+    restored, again = _fold(view, replace(_authored(view, note=""), keep_unit_ids=None,
+                                          restore_unit_refs=(earliest,)), parent)
+    assert again.status == "applied" and "-result-tail-read-0" in restored[-1]["content"][0]["text"]
+
+    parent, child, view, receipts, _sources, body = chain("lost")
+    first = receipts[0].checkpoint_ref
+    assert delete_source(child, "compaction", first["path"])
+    _, state = observability.promote_child_task_refs(parent, child, "compaction", body)
+    # The lost checkpoint is the one unavailable source; the kept call records reach it too and stay pending.
+    assert state["status"] == "incomplete" and [fact["path"] for fact in state["unavailable_refs"]] == [first["path"]]
+    assert [fact["reason"] for fact in state["pending_refs"]] == ["call_inventory_unavailable"], state
+    assert all(artifacts.read_actor_source_bytes(parent, "compaction", receipt.checkpoint_ref)
+               for receipt in receipts[1:])
+
+
 def test_payload_memory_does_not_grow_with_retained_history(tmp_path):
     import gc
     import tracemalloc

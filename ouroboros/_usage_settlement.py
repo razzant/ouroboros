@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 import pathlib
 from collections.abc import Mapping
 from datetime import datetime, timezone
@@ -143,24 +144,72 @@ def _pinned_price(evidence: Mapping[str, Any], usage: Mapping[str, Any],
                   "tokens": {"prompt": prompt, "cache_hit": hit, "completion": completion}}
 
 
+def _manual_price(reservation, usage: Mapping[str, Any], cache_usage: Dict[str, Any], prompt_tokens: Optional[int],
+                  completion_tokens: Optional[int], *, billed: bool) -> Tuple[Optional[float], Dict[str, Any]]:
+    """``(cost, tariff_pricing facts)`` of an attempt from the owner's tariff it pinned (``manual_pricing``), the one
+    verdict its reply, reservation and Costs split read; cost None is unknown, ``unpriced`` says why: a bill its text
+    counts alone cannot carry (a provider-run tool asked or reported, media, a special processing mode served, money
+    the reply stated without its whole, unless ``billed`` already holds the amount) or counts that do not name each
+    token's class once (an unreported total, a stated total that is not prompt plus completion, reads and writes
+    beyond the prompt)."""
+    from ouroboros._usage_response import provider_tool_work
+    from ouroboros.manual_pricing import pinned, served_ordinary
+    from ouroboros.pricing import _cost_from_pricing
+
+    own = reservation.manual_tariff if isinstance(reservation.manual_tariff, Mapping) else {}
+    facts: Dict[str, Any] = {"source": "manual", "key": str(own.get("key") or "")}
+    details = usage.get("cost_details") if isinstance(usage.get("cost_details"), Mapping) else {}
+    classes = sum(int(cache_usage.get(key) or 0) for key in ("cached_tokens", "cache_write_tokens"))
+    reason = (own.get("unpriced") or ("tariff_invalid" if (pin := pinned(own)) is None else "")
+              or ("add_on" if provider_tool_work(usage) else "")
+              or ("usage_nontext" if has_nontext_usage(usage) or reservation.has_nontext_input else "")
+              or ("processing_mode" if not served_ordinary(usage) else "")
+              or ("usage_partial" if usage.get("cost_coverage") == "partial" or usage.get("cache_write_tokens_invalid")
+                  else "")
+              or ("usage_unreported" if None in (prompt_tokens, completion_tokens) else "")
+              or ("usage_total_inconsistent" if _stated_total_contradicts(usage, prompt_tokens, completion_tokens)
+                  else "")
+              or ("cache_split_inconsistent" if classes > prompt_tokens else "")
+              or ("bill_partial" if not billed and (usage.get("cost"), details.get("upstream_inference_cost")) != (None, None)
+                  else ""))
+    cost = None if reason else _cost_from_pricing(pin, prompt_tokens, completion_tokens, cache_usage)
+    if cost is not None and not math.isfinite(cost):
+        cost, reason = None, "amount_nonfinite"  # rates too large to multiply out: unknown, never infinite money
+    return cost, {**facts, "unpriced": reason or "usage_unpriced_class"} if cost is None else facts
+
+
+def _stated_total_contradicts(usage: Mapping[str, Any], prompt: Optional[int], completion: Optional[int]) -> bool:
+    """Whether the reply states a total that is not its prompt plus completion (``_billed_tokens``' rule, on the
+    reported witness): which tokens were billed is then unknown, so no tariff prices them. A side the reply states
+    under no Chat name (Responses' ``input_tokens``/``output_tokens``, a native prompt the host builds inclusive) is
+    the count about to be priced; a reply that states no total says nothing."""
+    usage = usage.get("_reported_token_usage", usage)
+    counts = [_exact(usage, "prompt_tokens"), _exact(usage, "completion_tokens"), _exact(usage, "total_tokens")]
+    counts[:2] = [own if own is not None else priced for own, priced in zip(counts, (prompt, completion))]
+    return (None not in counts and _MALFORMED not in counts) and counts[2] != counts[0] + counts[1]
+
+
+def pinned_reply_price(row: Optional[Mapping[str, Any]]) -> Optional[Dict[str, Any]]:
+    """What a settled row shows its reply when a pinned tariff priced it (DeepSeek's quote, the owner's tariff): the
+    row's own amount with the counts and route it priced, which the attempt's capture carries to the reply
+    (``settled_cost_facts``); None for any other row."""
+    priced = ((row or {}).get("cost_evidence") or {}).get("tariff_pricing")
+    if (not isinstance(priced, dict) or "unpriced" in priced or row.get("state") != "settled"
+            or row.get("cost_usd") is None or row.get("cost_final")):
+        return None
+    return {key: copy.deepcopy(row.get(key)) for key in (
+        "cost_usd", "price_source", "cost_basis", "prompt_tokens", "completion_tokens", "provider", "model")}
+
+
 def settled_cost_facts(reply_usage: Mapping[str, Any]) -> Dict[str, Any]:
     """The amount the pinned tariff settled on this reply's own attempt row, so the reply shows exactly that and is
-    never priced again. The attempt is this context's own last one; a row that did not settle these very counts on
-    this route, or that the pin did not price, is not borrowed."""
-    from ouroboros import usage_store
-    from ouroboros.usage_accounting import current_physical_attempt_drive_root, last_physical_attempt_capture
+    never priced again: its settlement's row as this context's last attempt capture carries it
+    (``pinned_reply_price``), with no ledger read. A row that did not settle these very counts on this route, or
+    that no pin priced, is not borrowed."""
+    from ouroboros.usage_accounting import last_physical_attempt_capture
 
-    capture, root = last_physical_attempt_capture(), current_physical_attempt_drive_root()
-    if capture is None or root is None:
-        return {}
-    try:
-        with usage_store.read(root) as txn:
-            row = txn.attempt(capture.attempt_id)
-    except Exception:
-        return {}
-    priced = ((row or {}).get("cost_evidence") or {}).get("tariff_pricing")
-    if not row or not isinstance(priced, dict) or "unpriced" in priced or row.get("state") != "settled" \
-            or row.get("cost_usd") is None or row.get("cost_final") or any(
+    row = getattr(last_physical_attempt_capture(), "settled_price", None)
+    if not isinstance(row, Mapping) or any(
             row.get(key) != _reported_token_count(reply_usage, key) for key in ("prompt_tokens", "completion_tokens")) \
             or (row.get("provider"), row.get("model")) != (reply_usage.get("provider"), reply_usage.get("resolved_model")):
         return {}
@@ -313,6 +362,11 @@ def settlement_fields(reservation, usage, cost_usd, cost_final, *, estimate_cost
                                  submitted_native=reservation.submitted_processing_mode)
     if receipt is not None:
         normalized["processing"] = receipt
+        if isinstance(token_source, BaseException):  # a raised send's own receipt, its Last call (failed_call_last)
+            try:  # a display annotation, bound to its attempt; an exception refusing it never changes what this settles
+                token_source.settled_processing = (reservation.attempt_id, copy.deepcopy(receipt))
+            except (AttributeError, TypeError):
+                pass
     prompt_tokens, completion_tokens = text_token_counts(normalized)
     cached_tokens = _reported_token_count(normalized, "cached_tokens")
     split = cache_write_split(normalized)
@@ -367,6 +421,20 @@ def settlement_fields(reservation, usage, cost_usd, cost_final, *, estimate_cost
         if quote:
             evidence["tariff_quote"] = copy.deepcopy(quote)
             normalized["price_source"] = f"litellm@{quote['fetched_at']}"
+    if getattr(reservation, "manual_tariff", None) is not None and not normalized.get("cost_invalid") and has_usage:
+        # The tariff the call pinned prices what no catalog or bill did; whatever priced it, the verdict says whether
+        # the call's text counts alone carry its bill, so a recorded total is divided by the pin only then.
+        billed = cost is not None or cost_usd is not None
+        priced, facts = _manual_price(reservation, normalized, {
+            "cached_tokens": cached_tokens, "cache_write_tokens": cache_write_tokens,
+            "cache_write_tokens_by_ttl": split, "prompt_cache_ttl": pricing_ttl}, prompt_tokens, completion_tokens,
+            billed=billed)
+        if not billed or "unpriced" in facts:
+            evidence["tariff_pricing"] = facts
+        if not billed:
+            cost, cost_final = priced, False
+            if cost is not None:
+                normalized["price_source"] = "manual"
     # The row's counters are a projection of text usage. Usage they cannot carry
     # (audio and image modalities) is preserved beside them, inspectable.
     if has_nontext_usage(normalized):

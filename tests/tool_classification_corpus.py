@@ -100,6 +100,7 @@ _INTERPOLATED_IDENTIFIERS = (
     "SCRIPT_CWD_BLOCKED",    # tools/tool_resolution.py::_binding_error_text prefixes
     "SEARCH_BLOCKED",        # tools/core.py search_code, same action argument
     "VERIFY_ERROR",          # tools/tool_resolution.py::_binding_error_text prefixes
+    "VLM_MEDIA_RECIPIENT_CHANGED",  # vlm_query prefixes the Vision child's pre-dispatch refusal at runtime
 )
 
 

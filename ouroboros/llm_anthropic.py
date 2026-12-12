@@ -58,7 +58,9 @@ from ouroboros.request_wire_recovery import (
     request_wire_scoped,
 )
 
+from ouroboros.transport_custody import is_processing_refusal, standard_retry_send, stream_answered
 from ouroboros.usage_accounting import UsageAccountingError, last_physical_attempt_capture, UsageScope, usage_scope
+from ouroboros._usage_settlement import settled_cost_facts
 from ouroboros._usage_response import (
     _bounded_response_metadata_label, cache_pricing_usage, cache_write_split, cache_write_total,
     malformed_token_counts, native_prompt_tokens, observed_processing_mode, preserve_round_finish, reported_price,
@@ -627,6 +629,8 @@ class _AnthropicLaneMixin:
             usage["cost"] = amount
         elif invalid:
             usage["cost_invalid"] = True
+        elif settled := settled_cost_facts(usage):
+            usage.update(settled)  # the owner's tariff its attempt pinned (``manual_pricing``), never a fresh price
         elif (not usage.get("provider_reported_cost_only")
                 and not malformed_token_counts(raw_usage) and any(counts := (inclusive, text_token_counts(raw_usage)[1]))):
             # The ledger's reading: a malformed count prices nothing; an unreported output count is no observed zero.
@@ -789,7 +793,7 @@ class _AnthropicLaneMixin:
                         if refusal is error:
                             raise error
                         raise refusal from error
-                    return consume_stream(sent, native=True, started_mono=t_dispatch) if candidate.get("stream") else sent
+                    return consume_stream(stream_answered(sent), native=True, started_mono=t_dispatch) if candidate.get("stream") else sent
 
                 def post(sender):
                     nonlocal t_dispatch
@@ -842,6 +846,7 @@ class _AnthropicLaneMixin:
                 self._pop_effort_clamp_disclosure()
                 raise
             retry_payload = plan_next_wire_retry(payload, error=exc, target=target)
+            standard = retry_payload is not None and is_processing_refusal(exc)  # its Standard retry
             if (retry_payload is None and reasoning_strip_retry_allowed(exc)
                     and any(block.get("type") in {"thinking", "redacted_thinking"}
                             for row in payload["messages"] for block in row["content"])):
@@ -857,7 +862,8 @@ class _AnthropicLaneMixin:
                 raise
             for _ in range(8):
                 try:
-                    response, prompt_cache_ttl = _send(retry_payload)
+                    with standard_retry_send(standard):
+                        response, prompt_cache_ttl = _send(retry_payload)
                     break
                 except UsageAccountingError:
                     raise
@@ -865,6 +871,7 @@ class _AnthropicLaneMixin:
                     retry_payload = plan_next_wire_retry(
                         retry_payload, error=retry_exc, target=target,
                     )
+                    standard = retry_payload is not None and is_processing_refusal(retry_exc)
                     if retry_payload is None:
                         self._pop_effort_clamp_disclosure()
                         raise

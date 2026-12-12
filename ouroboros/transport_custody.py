@@ -59,12 +59,111 @@ def physical_attempt_tracker() -> Any:
     return _ATTEMPT_TRACKER.get()
 
 
+# A work's "Retried on Standard" mark has one source: the host's own Standard resend after a typed refusal before
+# generation (``ProcessingNotStarted``), once its provider answered that send: its stream opened (``stream_answered``),
+# its reply or refusal came (``provider_answered``) or Claudexor's engine said ``response_received``, whatever the body.
+# Its sender marks the sends (``standard_retry_send``, or Claudexor's and web_search's ``_processing_submission``);
+# only the solve send and its built-in web_search bind where the fact goes (``standard_retry_sink``), so Safety,
+# reviews, a Vision caption and other nested calls never mark it, nor a one-send substitution.
+_STANDARD_RETRY = contextvars.ContextVar("standard_retry_send", default=False)
+_STANDARD_RETRY_SINK = contextvars.ContextVar("standard_retry_sink", default=None)
+
+
+@contextlib.contextmanager
+def standard_retry_send(active: bool = True):
+    token = _STANDARD_RETRY.set(bool(active) or _STANDARD_RETRY.get())
+    try:
+        yield
+    finally:
+        _STANDARD_RETRY.reset(token)
+
+
+@contextlib.contextmanager
+def standard_retry_sink(sink):
+    token = _STANDARD_RETRY_SINK.set(sink)
+    try:
+        yield
+    finally:
+        _STANDARD_RETRY_SINK.reset(token)
+
+
+def _http_answer(response: Any) -> bool | None:
+    """Whether ``response`` is a real HTTP answer (an SDK's ``httpx`` or a lane's ``requests`` response with a valid
+    status); None when it is no such response at all: a ``status_code`` without a response is not one."""
+    import httpx
+    import requests
+
+    if isinstance(response, (httpx.Response, requests.Response)) and type(response.status_code) is int:
+        return 100 <= response.status_code < 600
+    return None
+
+
+def http_response_on_chain(error: Any) -> bool:
+    """A real HTTP answer on the error's chain, a refusal too."""
+    seen: set[int] = set()
+    while isinstance(error, BaseException) and id(error) not in seen:
+        seen.add(id(error))
+        if (answer := _http_answer(getattr(error, "response", None))) is not None:
+            return answer
+        error = transport_exception_cause(error)
+    return False
+
+
+def answer_on_chain(error: Any) -> bool:
+    """Typed proof on a failed send's chain that its provider answered it: its HTTP answer (a refusal too), the start
+    of its stream or Claudexor's ``response_received``. A receipt is none: its ``observed`` may say unknown."""
+    if not isinstance(error, BaseException):
+        return False
+    seen: set[int] = set()
+    current: Any = error
+    while isinstance(current, BaseException) and id(current) not in seen:
+        seen.add(id(current))
+        if getattr(current, "provider_response_received", False) is True:
+            return True
+        current = transport_exception_cause(current)
+    return http_response_on_chain(error) or stream_incomplete_on_chain(error)
+
+
+def provider_answered(capture: Any, error: Any) -> bool:
+    """Positive evidence that the provider answered this physical send: its response, an HTTP refusal too, or the
+    start of its stream. A dispatch, a count, preparation, an unresolved timeout or a local deadline is not."""
+    if capture is None or getattr(capture, "state", "") in {"reserved", "released"}:
+        return False
+    return error is None or answer_on_chain(error)
+
+
+def stream_answered(stream: Any) -> Any:
+    """``stream`` unchanged, once its consumer has it: a Standard retry whose stream opened on a real HTTP answer (a
+    native ``requests`` response, an SDK stream's ``httpx`` one) is answered now, before its first delta and whatever
+    ends it. A non-stream answer and an HTTP refusal are noted at the attempt's end (``report_attempt_end``)."""
+    if _STANDARD_RETRY.get() and (_http_answer(stream) or _http_answer(getattr(stream, "response", None))):
+        note_standard_retry_answer()
+    return stream
+
+
+def standard_retry_attempt() -> Any:
+    """The work attempt a bound sink marks (its loop's ``_task_attempt``; a first stored 0 too), else None."""
+    attempt = getattr(_STANDARD_RETRY_SINK.get(), "task_attempt", None)
+    return attempt if type(attempt) is int and attempt >= 0 else None
+
+
+def note_standard_retry_answer() -> None:
+    """The provider answered this work's Standard retry: its bound sink records it once. Never raises."""
+    if (sink := _STANDARD_RETRY_SINK.get()) is not None:
+        try:
+            sink()
+        except Exception:
+            log.debug("Could not record the Standard retry mark; the send goes on", exc_info=True)
+
+
 def report_attempt_end(capture: Any, error: Any, response_payload: Any = None) -> None:
     """Report one attempt's end; a reserved capture without error is not an end.
 
     Its optional observer sees the already retained wire dict, before another send can replace this capture.
     Neither the existing tracker's claim nor the attempt's settlement depends on that observation.
     """
+    if _STANDARD_RETRY.get() and provider_answered(capture, error):
+        note_standard_retry_answer()  # also from the sender's own thread when its answer comes late (``model_send``)
     tracker = _ATTEMPT_TRACKER.get()
     if tracker is not None and (error is not None or capture.state != "reserved"):
         tracker.attempt_ended(capture, error)
@@ -688,7 +787,9 @@ def sealed_provider_routing(payload: Mapping[str, Any]) -> Any:
     return extra["provider"] if isinstance(extra, dict) and "provider" in extra else payload.get("provider")
 
 
-_TEXT_CONTENT_TYPES = frozenset({"text", "input_text", "output_text"})
+# Parts billed as text tokens: plain text, a refusal, and Messages' own tool calls and thinking.
+_TEXT_CONTENT_TYPES = frozenset({"text", "input_text", "output_text", "refusal", "tool_use", "thinking",
+                                 "redacted_thinking"})
 _NESTED_TOOL_RESULT_TYPES = frozenset({"tool_result", "function_call_output"})
 _NONTEXT_CONTENT_KEYS = frozenset({"image_url", "image", "input_audio", "audio", "video_url", "video", "file", "source"})
 
@@ -736,7 +837,8 @@ def carries_nontext_output(payload: Mapping[str, Any]) -> bool:
 
 
 def carries_nontext_input(payload: Mapping[str, Any]) -> bool:
-    """Whether this candidate carries non-text media input blocks (image/audio/video/file)."""
+    """Whether this candidate carries non-text media input blocks (image/audio/video/file, an Ollama message's
+    ``images``)."""
     extra = payload.get("extra_body") if isinstance(payload.get("extra_body"), Mapping) else {}
     for carrier in (payload, extra):
         for seq in (carrier.get("messages"), carrier.get("input")):
@@ -745,7 +847,8 @@ def carries_nontext_input(payload: Mapping[str, Any]) -> bool:
             for item in seq:
                 if not isinstance(item, Mapping):
                     continue
-                if _has_nontext_content(item.get("content")) or _has_nontext_content(item.get("output")):
+                if (item.get("images") or _has_nontext_content(item.get("content"))
+                        or _has_nontext_content(item.get("output"))):
                     return True
                 item_type = str(item.get("type") or "").strip().lower()
                 if item_type and item_type not in ("message", "function_call", "function_call_output", "reasoning",
@@ -782,11 +885,15 @@ def carries_add_on_charge(payload: Mapping[str, Any]) -> bool:
 def attempt_pricing_fields(target: dict, payload: dict) -> dict:
     """Price the final carrier as sent. Only a genuine omission on public OpenRouter selects the whole pool; a tier
     pool admits what this payload's own routing admits (a recovery rung's ``only`` included), never a later setting;
-    an add-on charge or non-text modality leaves the price unknown."""
+    an add-on charge or non-text modality leaves the price unknown. The owner's tariff for a route no catalog prices is
+    pinned beside these facts (``manual_pricing.attempt_fields``), never changing them."""
+    from ouroboros.manual_pricing import attempt_fields
+
+    owned = attempt_fields(target, payload)
     if provider_reported_cost_only(target):
-        return {"provider_reported_cost_only": True}
+        return {"provider_reported_cost_only": True, **owned}
     if target.get("provider") != "openrouter":
-        return {}
+        return owned
     if carries_add_on_charge(payload) or carries_nontext_output(payload):
         return {"force_unknown_reservation": True, "unpriced_add_on": True}
     nontext = {"has_nontext_input": True} if carries_nontext_input(payload) else {}

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import pathlib
 import queue
 from unittest.mock import MagicMock, patch
 
@@ -48,6 +50,526 @@ def test_provider_is_inferred_without_openrouter_fallback():
             "openai::future-model", 1_000, 500, provider=None,
         ) is None
     fetch.assert_not_called()
+
+
+_RATES = {"input": 2.0, "cache_read": 0.5, "cache_write": 3.0, "output": 10.0}  # USD per 1M tokens
+
+
+def _manual(table, route, provider=""):
+    from ouroboros.manual_pricing import manual_pricing
+
+    return manual_pricing(route, {"OUROBOROS_MANUAL_PRICING": table}, provider=provider)
+
+
+def test_manual_tariff_selects_the_most_specific_key_in_either_route_spelling():
+    named, kind, bare = ({**_RATES, "input": 1.0}, {**_RATES, "input": 2.0}, {**_RATES, "input": 3.0})
+    entries = {"openai-compatible@lab::vendor/model-x": named, "openai-compatible::vendor/model-x": kind,
+               "vendor/model-x": bare, "model-x": {**_RATES, "input": 9.0}}
+    for table in (entries, dict(reversed(list(entries.items())))):  # never the table's order
+        assert _manual(table, "openai-compatible@lab::vendor/model-x")[0] == 1.0
+        assert _manual(table, "openai-compatible@other::vendor/model-x")[0] == 2.0  # another connection: its kind's
+        assert _manual(table, "openai-compatible/vendor/model-x", "openai-compatible")[0] == 2.0  # usage spelling
+        assert _manual(table, "vendor/model-x", "minimax")[0] == 3.0
+    # Only ``::`` names a kind; a key without it is a full model id as written, never a suffix.
+    assert _manual({"openai::gpt-x": kind, "gpt-x": bare}, "gpt-x", "openai")[0] == 2.0
+    assert _manual({"openai/gpt-x": kind, "gpt-x": bare}, "gpt-x", "openai")[0] == 3.0
+    assert _manual({"model-x": bare}, "openai-compatible/vendor/model-x", "openai-compatible") is None
+    assert _manual({"@cf/meta/llama-x": bare}, "openai-compatible::@cf/meta/llama-x")[0] == 3.0
+    # A recorded route keeps its usage spelling; a key names its connection with ``::`` alone.
+    usage_named = {"openai-compatible@lab/vendor/model-x": named, "openai-compatible::vendor/model-x": kind}
+    assert _manual(usage_named, "openai-compatible@lab::vendor/model-x")[0] == 2.0
+    assert _manual(usage_named, "openai-compatible@lab/vendor/model-x", "openai-compatible")[0] == 2.0
+
+
+def test_manual_tariff_never_crosses_to_a_sibling_provider_or_connection():
+    assert _manual({"openrouter::openai/gpt-4o": _RATES}, "openai::gpt-4o") is None
+    assert _manual({"openai::gpt-4o": _RATES}, "openai/gpt-4o", "openrouter") is None
+    assert _manual({"openrouter::openai/gpt-4o": _RATES}, "openai/gpt-4o", "openrouter")[0] == 2.0
+    assert _manual({"openai-compatible@lab::m": _RATES}, "openai-compatible@other::m") is None
+    assert _manual({"anthropic::claude-x": _RATES}, "anthropic/claude-x", "anthropic")[0] == 2.0
+    assert _manual({"anthropic::claude-x": _RATES}, "anthropic/claude-x", "openrouter") is None
+    # ``@default`` names the built-in connection alone, never a sibling named one.
+    builtin = {"openai-compatible@default::m": _RATES}
+    assert _manual(builtin, "openai-compatible@lab::m") is None
+    assert _manual(builtin, "openai-compatible::m")[0] == _manual(builtin, "openai-compatible/m", "openai-compatible")[0] == 2.0
+    assert _manual({"openai-compatible@default/m": _RATES}, "openai-compatible@lab::m") is None
+
+
+def test_a_full_native_model_id_with_a_vendor_prefix_is_priced_by_its_exact_bare_key():
+    kind, bare = {**_RATES, "input": 2.0}, {**_RATES, "input": 3.0}
+    for provider in ("openai-compatible", "openrouter"):  # a compatible proxy, a private OpenRouter: ``openai/gpt-x``
+        assert _manual({"openai/gpt-x": bare}, "openai/gpt-x", provider)[0] == 3.0
+        assert _manual({"openai/gpt-x": bare, f"{provider}::openai/gpt-x": kind}, "openai/gpt-x", provider)[0] == 2.0
+        assert _manual({"openai/gpt-x": bare, f"{provider}@lab::openai/gpt-x": kind}, f"{provider}@lab::openai/gpt-x")[0] == 2.0
+        # ``@`` after the first ``/`` is part of the model text, not a connection marker.
+        assert _manual({"openai/gpt-x@rev": bare}, "openai/gpt-x@rev", provider)[0] == 3.0
+        for route in ("gpt-x", "vendor/openai/gpt-x", "openai/gpt-y", "openai/gpt-x-mini"):  # no suffix, no neighbor
+            assert _manual({"openai/gpt-x": bare}, route, provider) is None
+    # Only ``openai::gpt-x`` names this direct OpenAI route.
+    assert _manual({"openai/gpt-x": kind, "gpt-x": bare}, "gpt-x", "openai")[0] == 3.0
+    assert _manual({"openai/gpt-x": bare}, "openai::gpt-x") is None
+    assert _manual({"openai/gpt-x": bare}, "anthropic::gpt-x") is None
+    assert _manual({"openai/gpt-x": bare}, "openai-compatible@lab::gpt-x") is None
+    # A key spelled like a connection's usage name without ``::`` is that literal id, never the connection's route.
+    other = {**_RATES, "input": 4.0}
+    key = "openai-compatible@lab/m"
+    assert _manual({key: bare}, key, "openai-compatible") is None
+    assert _manual({key: bare}, f"openai-compatible@other::{key}", "openai-compatible")[0] == 3.0
+    assert _manual({key: bare, "openai-compatible::m": other}, "openai-compatible/m", "openai-compatible")[0] == 4.0
+
+
+def test_a_model_id_with_an_unknown_head_before_double_colon_keeps_its_recorded_provider():
+    """``vendor@x::m`` names no route kind: given with its provider it is that provider's model, priced as its full
+    route is. An explicit route, a slash usage spelling and an OpenRouter row keep their own provider."""
+    from ouroboros.pricing import price_source
+
+    kind, bare = {**_RATES, "input": 2.0}, {**_RATES, "input": 3.0}
+    table = {"openai-compatible::vendor@x::m": kind}
+    assert _manual(table, "vendor@x::m", "openai-compatible")[0] == 2.0
+    assert _manual(table, "openai-compatible::vendor@x::m")[0] == 2.0
+    assert _manual({"vendor@x::m": bare, **table}, "vendor@x::m", "openai-compatible")[0] == 2.0  # its kind's first
+    assert _manual({"vendor@x::m": bare}, "vendor@x::m", "minimax")[0] == 3.0
+    assert _manual(table, "vendor@x::m", "openrouter") is None  # an OpenRouter row is never the proxy's
+    assert _manual({"openai::gpt-x": kind}, "openai::gpt-x", "openai-compatible")[0] == 2.0  # a route says its own
+    assert _manual({"openai::gpt-x": kind}, "openai/gpt-x", "openai")[0] == 2.0  # and so does its usage spelling
+    assert _manual(table, "openai-compatible/vendor@x::m", "openai-compatible")[0] == 2.0  # a slash spelling, too
+    named = {"openai-compatible@lab::vendor@x::m": bare, **table}
+    assert _manual(named, "openai-compatible@lab/vendor@x::m", "openai-compatible")[0] == 3.0
+    assert _manual(named, "openai-compatible@other/vendor@x::m", "openai-compatible")[0] == 2.0
+    assert _manual(table, "openai-compatible/vendor@x::m", "openrouter") is None  # an OpenRouter literal stays one
+    assert _manual({"openai-compatible/vendor@x::m": bare}, "openai-compatible/vendor@x::m", "openrouter")[0] == 3.0
+    settings = {"OUROBOROS_MANUAL_PRICING": table, "OPENAI_COMPATIBLE_BASE_URL": "http://127.0.0.1:9/v1",
+                "OPENAI_COMPATIBLE_API_KEY": "fixture", "OPENROUTER_API_KEY": "fixture"}
+    assert price_source("openai-compatible", settings, "vendor@x::m") == "manual"
+    assert price_source("openai-compatible", settings, "m", full_route="openai-compatible::vendor@x::m") == "manual"
+    assert price_source("openai-compatible", settings, "vendor@y::m") == "unknown"
+    assert price_source("openrouter", settings, "vendor@x::m") == "catalog"
+
+
+def test_a_slash_key_is_a_literal_model_id_and_only_double_colon_names_a_provider(monkeypatch):
+    """A proxy's free ``openai/gpt-x`` tariff leaves the direct OpenAI route unpriced, even at a reached limit.
+    Conversely, an explicit ``openai::gpt-x`` tariff never prices the proxy's literal model ID."""
+    from ouroboros import manual_pricing
+    from ouroboros.pricing import price_source
+
+    free = dict.fromkeys(("input", "cache_read", "cache_write", "output"), 0)
+    direct = {"provider": "openai", "usage_model": "openai/gpt-x", "resolved_model": "gpt-x",
+              "base_url": "https://api.openai.com/v1"}
+    proxy = {"provider": "openai-compatible", "usage_model": "openai-compatible/openai/gpt-x",
+             "resolved_model": "openai/gpt-x", "base_url": "http://127.0.0.1:9/v1"}
+    assert _pin(direct, {"model": "gpt-x"}, table={"openai/gpt-x": free}) == {}
+    assert manual_pricing.pinned_zero({}) is None  # an unpinned call is never free at a reached limit
+    assert _pin(proxy, {"model": "openai/gpt-x"}, table={"openai/gpt-x": free})["cost_evidence"]["manual_tariff"][
+        "key"] == "openai/gpt-x"
+    assert _pin(proxy, {"model": "openai/gpt-x"}, table={"openai::gpt-x": _RATES}) == {
+        "provider_reported_cost_only": True}
+    assert _pin(direct, {"model": "gpt-x"}, table={"openai::gpt-x": _RATES})["cost_evidence"]["manual_tariff"][
+        "key"] == "openai::gpt-x"
+    settings = {"OPENAI_API_KEY": "fixture", "OUROBOROS_MANUAL_PRICING": {"openai/gpt-x": free}}
+    assert price_source("openai", settings, "gpt-x", full_route="openai::gpt-x") == "unknown"
+    assert price_source("openai", {**settings, "OUROBOROS_MANUAL_PRICING": {"openai::gpt-x": free}}, "gpt-x",
+                        full_route="openai::gpt-x") == "manual"
+    # The paid-admission door at a reached limit: the slash key leaves the direct route's bound unknown (it pays).
+    from ouroboros import usage_admission
+
+    monkeypatch.setenv("OPENAI_API_KEY", "fixture")
+    for table, bound in (({"openai/gpt-x": free}, None), ({"openai::gpt-x": free}, 0.0)):
+        with patch("ouroboros.config.runtime_setting", lambda key, default="", table=table: json.dumps(table)
+                   if key == "OUROBOROS_MANUAL_PRICING" else default):
+            assert usage_admission._route_evidence(("openai::gpt-x", False, "", False), "cache")[1] == bound
+
+
+def test_an_invalid_selected_tariff_stays_unknown_and_blocks_a_cheaper_fallback():
+    valid = {"input": 0.0, "cache_read": 0.0, "output": 0.0}
+    for broken in (None, [], "1", {}, {"input": 1}, {**_RATES, "input": -1}, {**_RATES, "input": True},
+                   {**_RATES, "input": "inf"}, {**_RATES, "cache_write": "bad"}, {**_RATES, "input": 10 ** 400}):
+        assert _manual({"openai-compatible::m": broken, "m": valid}, "openai-compatible::m") is None
+    for table in ("", "not json", "[]", "[" * 100_000, '{"m": {"input": 1e999, "cache_read": 0, "output": 1}}'):
+        assert _manual(table, "openai-compatible::m") is None
+    # An explicit zero tariff is a price; an absent write rate stays unknown, never zero.
+    assert tuple(_manual({"m": valid}, "openai-compatible::m")) == (0.0, 0.0, None, 0.0)
+
+
+def test_a_resolved_endpoint_is_priced_by_the_route_it_is_never_by_its_usage_name():
+    """A compatible endpoint serving a model id that itself contains ``::`` stays its own kind's route: its own key
+    prices it and a key of the kind its usage name would parse as never does. A full native id with a slash stays a
+    bare id on a proxy, and a target that states no resolved model is still read by its usage name."""
+    from ouroboros import manual_pricing
+    from ouroboros.llm_routing import resolve_target
+
+    lab = {"provider": "openai-compatible", "base_url": "http://127.0.0.1:9/v1"}
+    target = resolve_target("openai-compatible::vendor::m", {**lab, "OPENAI_COMPATIBLE_API_KEY": "fixture"})
+    assert (target["provider"], target["resolved_model"], target["usage_model"]) == (
+        "openai-compatible", "vendor::m", "openai-compatible/vendor::m")
+    assert manual_pricing._selected(target, {"openai-compatible::vendor::m": _RATES})[0] == "openai-compatible::vendor::m"
+    assert manual_pricing._selected(target, {"openrouter::openai-compatible/vendor::m": _RATES}) is None
+    own = {"provider_reported_cost_only": True,
+           "cost_evidence": {"manual_tariff": {"key": "openai-compatible::vendor::m", **_RATES}}}
+    assert _pin({**lab, "resolved_model": "vendor::m", "usage_model": "openai-compatible/vendor::m"},
+                table={"openai-compatible::vendor::m": _RATES}) == own
+    assert _pin({**lab, "resolved_model": "vendor::m", "usage_model": "openai-compatible/vendor::m"},
+                table={"openrouter::openai-compatible/vendor::m": dict.fromkeys(_RATES, 0)}) == {
+        "provider_reported_cost_only": True}  # another kind's explicit zero never becomes this route's tariff
+    named = {**lab, "connection": "lab", "resolved_model": "vendor::m", "usage_model": "openai-compatible@lab::vendor::m"}
+    assert manual_pricing._selected(named, {"openai-compatible@lab::vendor::m": _RATES})[0] == "openai-compatible@lab::vendor::m"
+    assert manual_pricing._selected(named, {"openai-compatible::vendor::m": _RATES})[0] == "openai-compatible::vendor::m"
+    assert manual_pricing._selected(named, {"openai-compatible@other::vendor::m": _RATES}) is None
+    proxy = {**lab, "resolved_model": "openai/gpt-x", "usage_model": "openai-compatible/openai/gpt-x"}
+    assert _pin(proxy, table={"openai/gpt-x": _RATES})["cost_evidence"]["manual_tariff"]["key"] == "openai/gpt-x"
+
+
+def _pin(target, payload=None, table=None):
+    from ouroboros.transport_custody import attempt_pricing_fields
+
+    with patch("ouroboros.config.runtime_setting", lambda key, default="": json.dumps(
+            {"m": _RATES} if table is None else table) if key == "OUROBOROS_MANUAL_PRICING" else default):
+        return attempt_pricing_fields(dict(target), dict(payload or {"model": "m"}))
+
+
+def test_one_physical_candidate_pins_its_tariff_beside_the_endpoint_facts():
+    lab = {"provider": "openai-compatible", "usage_model": "openai-compatible/m", "base_url": "http://127.0.0.1:9/v1"}
+    assert _pin(lab) == {"provider_reported_cost_only": True, "cost_evidence": {"manual_tariff": {"key": "m", **_RATES}}}
+    assert _pin(lab, table={}) == {"provider_reported_cost_only": True}
+    relocated = {"provider": "openrouter", "usage_model": "m", "base_url": "http://127.0.0.1:9/v1"}
+    assert _pin(relocated)["provider_reported_cost_only"] is True  # no public rejection or tariff semantics
+    zai = {"provider": "zai", "usage_model": "zai/m"}
+    assert "cost_evidence" in _pin({**zai, "base_url": "https://api.z.ai/api/paas/v4"})
+    for target in ({**zai, "base_url": "https://api.z.ai/api/coding/paas/v4"},  # the Coding Plan subscription
+                   {**lab, "base_url": "https://opencode.ai/inference/go/openai/v1"},  # Go Chat's own usage.cost
+                   {"provider": "openrouter", "usage_model": "m", "base_url": "https://openrouter.ai/api/v1"},
+                   {"provider": "cloudru", "usage_model": "cloudru/m", "base_url": "http://127.0.0.1:9/v1"},
+                   {"provider": "deepseek", "usage_model": "deepseek/m"}, {"provider": "local", "usage_model": "m"}):
+        assert "cost_evidence" not in _pin(target), target
+    openai = {"provider": "openai", "usage_model": "openai/m", "base_url": "https://api.openai.com/v1"}
+    assert _pin(openai, {"model": "m", "service_tier": "default"}) == {"cost_evidence": {"manual_tariff": {"key": "m", **_RATES}}}
+    assert _pin(openai, {"model": "m", "service_tier": "priority"}) == {}  # a special mode bills otherwise
+    assert _pin({"provider": "anthropic", "usage_model": "anthropic/m", "base_url": "https://api.anthropic.com/v1"},
+                {"model": "m", "speed": "fast"}) == {}
+    for payload, reason in (({"tools": [{"type": "web_search"}]}, "add_on"),
+                            ({"tools": [{"type": "web_search_20250305", "name": "web_search"}]}, "add_on"),
+                            ({"messages": [{"role": "user", "content": [{"type": "image_url"}]}]}, "nontext")):
+        assert _pin(openai, {"model": "m", **payload})["cost_evidence"]["manual_tariff"]["unpriced"] == reason
+    assert "unpriced" not in _pin(openai, {"model": "m", "tools": [{"type": "function"}]})["cost_evidence"]["manual_tariff"]
+
+
+def test_a_pinned_tariff_funds_every_class_and_is_zero_only_when_every_class_is():
+    from ouroboros import manual_pricing
+    from ouroboros.usage_accounting import AttemptRequest, _reservation_cost
+
+    pin = {"key": "m", **_RATES}
+    request = AttemptRequest(model="openai-compatible/m", provider="openai-compatible", prompt_tokens_estimate=1_000,
+                             max_completion_tokens=500, provider_reported_cost_only=True,
+                             cost_evidence={"manual_tariff": pin})
+    # Every prompt token at the dearest input class (3.0, a write), output at 10.0.
+    assert _reservation_cost(request) == pytest.approx((1_000 * 3.0 + 500 * 10.0) / 1e6)
+    unpriced = {"manual_tariff": {**pin, "unpriced": "add_on"}}
+    assert _reservation_cost(AttemptRequest(**{**request.__dict__, "cost_evidence": unpriced})) is None
+    zero = dict.fromkeys(("input", "cache_read", "cache_write", "output"), 0)
+    for pin, free in ((zero, True), ({**zero, "cache_read": 0.1}, False), ({**zero, "unpriced": "add_on"}, None),
+                      ({k: v for k, v in zero.items() if k != "cache_write"}, None)):
+        assert manual_pricing.pinned_zero({"manual_tariff": pin}) is free
+
+
+def test_a_pinned_bound_is_unknown_while_a_prompt_class_or_the_amount_is():
+    """An unknown write rate leaves a prompt's dearest class unknown, so the bound is unknown (paid at a reached limit),
+    never the $0 of the rates it knows; an explicit $0 write is free, a positive cache-only rate pays, and a rate too
+    large to multiply out is an unknown bound, never infinite money."""
+    from ouroboros.usage_accounting import AttemptRequest, _reservation_cost, paid_admission
+
+    zero = dict.fromkeys(("input", "cache_read", "output"), 0)
+
+    def bound(pin, prompt=1_000, completion=500):
+        return _reservation_cost(AttemptRequest(
+            model="openai-compatible/m", provider="openai-compatible", prompt_tokens_estimate=prompt,
+            max_completion_tokens=completion, provider_reported_cost_only=True, cost_evidence={"manual_tariff": pin}))
+
+    assert bound(zero) is None and paid_admission("openai-compatible", bound(zero)) is True
+    assert bound({k: v for k, v in _RATES.items() if k != "cache_write"}) is None  # positive rates, write unknown
+    assert bound({**zero, "cache_write": 0}) == 0.0 and paid_admission("openai-compatible", 0.0) is False
+    assert bound({**zero, "cache_write": 5.0}) == pytest.approx(1_000 * 5.0 / 1e6)  # a positive cache-only price
+    assert paid_admission("openai-compatible", bound({**zero, "cache_write": 5.0})) is True
+    assert bound(zero, prompt=0) == 0.0  # no prompt: the unknown write class cannot be incurred
+    assert bound({**_RATES, "input": 1e308}) is None
+
+
+def test_price_source_and_spend_coverage_read_the_resolved_endpoint():
+    from ouroboros.pricing import price_source, spend_coverage
+
+    settings = {"OUROBOROS_MANUAL_PRICING": {"openai-compatible::m": _RATES, "zai::glm-x": _RATES},
+                "OPENAI_COMPATIBLE_BASE_URL": "http://127.0.0.1:9/v1", "OPENAI_COMPATIBLE_API_KEY": "fixture",
+                "ZAI_API_KEY": "fixture", "OUROBOROS_MODEL": "openai-compatible::m"}
+    assert price_source("openai-compatible", settings, "m", full_route="openai-compatible::m") == "manual"
+    assert price_source("openai-compatible", settings, "other") == "unknown"
+    assert price_source("zai", settings, "glm-x") == "manual"
+    assert price_source("zai", {**settings, "ZAI_PLAN": "coding"}, "glm-x") == "unknown"
+    go = {**settings, "OPENAI_COMPATIBLE_BASE_URL": "https://opencode.ai/inference/go/openai/v1"}
+    assert price_source("openai-compatible", go, "m") == "unknown"
+    # Vision follows Main here, and its image calls are no text the flat tariff prices.
+    assert spend_coverage(settings)[0] == ["Vision"] and spend_coverage(go)[0] == ["all model roles"]
+
+
+def test_spend_coverage_follows_the_tier_each_group_is_dispatched_with():
+    """A flat tariff prices no special mode, so a group whose sends carry one is not counted: a fallback chain's own
+    entry tier, an API helper row's own, and without one the tier of the work it runs for. Ordinary sends keep their
+    coverage, and a route whose transport submits no tier stays ordinary."""
+    from ouroboros.pricing import spend_coverage
+
+    settings = {"OUROBOROS_MANUAL_PRICING": {"openai-compatible::m": _RATES, "openai::gpt-x": _RATES},
+                "OPENAI_COMPATIBLE_BASE_URL": "http://127.0.0.1:9/v1", "OPENAI_COMPATIBLE_API_KEY": "fixture",
+                "OPENAI_API_KEY": "fixture", "OUROBOROS_MODEL": "openai-compatible::m",
+                "OUROBOROS_MODEL_FALLBACKS": "openai::gpt-x"}
+    fast_main = {**settings, "OUROBOROS_MODEL_PROCESSING_PREFERENCES": {"main": "fast"}}
+    row = {"subagent_id": "x", "enabled": True, "route": {"kind": "api_model", "target_id": "openai::gpt-x"}}
+    assert not {"Fallback", "Agents", "Main"} & set(spend_coverage(settings, [row])[0])
+    authored = spend_coverage({**settings, "OUROBOROS_MODEL_PROCESSING_PREFERENCES": {"fallback": ["fast"]}}, [row])[0]
+    assert "Fallback" in authored and "Main" not in authored  # the compatible proxy submits no tier
+    inherited = spend_coverage(fast_main, [row])[0]
+    assert "Fallback" in inherited and "Agents" in inherited and "Main" not in inherited
+    assert "Agents" in spend_coverage(settings, [{**row, "processing_preference": "fast"}])[0]
+    # A helper with no tier of its own started from work running on ``fallback:0`` asks that entry's tier, even where
+    # its own resolution is the global Standard (``subagent_runtime.run_processing``); an explicit Standard on the row
+    # is its own, and a tier for no entry of the enabled chain is nobody's.
+    chain_fast = {**settings, "OUROBOROS_MODEL_PROCESSING_PREFERENCES": {"fallback": ["fast"]}}
+    assert {"Fallback", "Agents"} <= set(spend_coverage(chain_fast, [row])[0])
+    assert "Agents" in spend_coverage({**chain_fast, "OUROBOROS_PROCESSING_PREFERENCE": "standard"}, [row])[0]
+    assert "Agents" not in spend_coverage(chain_fast, [{**row, "processing_preference": "standard"}])[0]
+    assert "Agents" not in spend_coverage({**chain_fast, "OUROBOROS_MODEL_FALLBACKS": ""}, [row])[0]
+    assert "Agents" not in spend_coverage({**settings, "OUROBOROS_PROCESSING_PREFERENCE": "standard"}, [row])[0]
+
+
+def test_spend_coverage_names_the_tier_a_safety_walk_asks_on_a_chain_entry(monkeypatch):
+    """While a Safety mode asks the Supervisor it walks the fallback chain too (``safety._safety_routes``), its
+    entry send asking the tier ``llm.chat``'s ``model_waitable`` bind resolves — the entry's own, else the default
+    beneath it — so the flat tariff prices no Fast walk and Fallback is named. Both modes off, an explicit
+    Standard on the entry, or the entry the walk has already sent as its own route keep the ordinary answer."""
+    from ouroboros import search_routes
+    from ouroboros.pricing import spend_coverage
+
+    monkeypatch.setattr(search_routes, "resolve_web_search_route", lambda **_kw: {"legs": []})
+    ordinary = {"OUROBOROS_MANUAL_PRICING": {"openai-compatible::m": _RATES, "openai::gpt-x": _RATES},
+                "OPENAI_COMPATIBLE_BASE_URL": "http://127.0.0.1:9/v1", "OPENAI_COMPATIBLE_API_KEY": "fixture",
+                "OPENAI_API_KEY": "fixture", "OUROBOROS_MODEL": "openai-compatible::m",
+                "OUROBOROS_MODEL_FALLBACKS": "openai::gpt-x",
+                "OUROBOROS_MODEL_PROCESSING_PREFERENCES": {"main": "standard", "consciousness": "standard"},
+                "OUROBOROS_SAFETY_MODE": "off", "OUROBOROS_CONSCIOUSNESS_SAFETY_MODE": "off"}
+    assert "Fallback" not in spend_coverage(ordinary)[0]  # no Safety mode walks the chain
+    asked = {**ordinary, "OUROBOROS_SAFETY_MODE": "light", "OUROBOROS_PROCESSING_PREFERENCE": "fast"}
+    assert "Fallback" in spend_coverage(asked)[0]  # the walk's send on the entry asks the retired Fast
+    explicit = {**asked, "OUROBOROS_MODEL_PROCESSING_PREFERENCES": {"main": "standard", "consciousness": "standard",
+                                                                    "fallback": ["standard"]}}
+    assert "Fallback" not in spend_coverage(explicit)[0]  # the entry's own Standard stays Standard
+    sent = {**asked, "OUROBOROS_MODEL_SAFETY": "openai::gpt-x",
+            "OUROBOROS_MODEL_PROCESSING_PREFERENCES": {"main": "standard", "consciousness": "standard",
+                                                       "safety": "standard"}}
+    assert "Fallback" not in spend_coverage(sent)[0]  # the walk's first route is never sent again as an entry
+    monkeypatch.setenv("OUROBOROS_PROCESSING_PREFERENCE", "fast")  # an old operator's environment
+    assert "Fallback" in spend_coverage({**ordinary, "OUROBOROS_SAFETY_MODE": "light"}, live=True)[0]
+
+
+def test_manual_coverage_uses_the_deployments_own_safety_routes_and_tier(monkeypatch):
+    from ouroboros import deployment_policy, search_routes
+    from ouroboros.pricing import spend_coverage
+
+    # The deployment's checker never sends on the owner's fallback and requests no special tier.
+    policy = deployment_policy.parse_policy(
+        b'{"version":1,"safety":{"checker":{"model":"openai::judge","fallbacks":["openai::backup-judge"]}}}')
+    monkeypatch.setattr(deployment_policy, "current", lambda: policy)
+    monkeypatch.setattr(search_routes, "resolve_web_search_route", lambda **_: {"legs": []})
+    rates = dict.fromkeys(("openai::primary", "openai::reserve", "openai::judge", "openai::backup-judge"), _RATES)
+    settings = deployment_policy.effective_settings({
+        "OPENAI_API_KEY": "fixture", "OUROBOROS_MODEL": "openai::primary",
+        "OUROBOROS_MODEL_FALLBACKS": "openai::reserve", "OUROBOROS_SAFETY_MODE": "light",
+        "OUROBOROS_PROCESSING_PREFERENCE": "fast", "OUROBOROS_MANUAL_PRICING": rates,
+        "OUROBOROS_MODEL_PROCESSING_PREFERENCES": {"main": "standard", "consciousness": "standard"},
+    })
+    gaps, _ = spend_coverage(settings)
+    assert "Fallback" not in gaps and "Safety Supervisor" not in gaps
+    # Only the checker's own reserve lost its price. The unrelated work reserve remains covered.
+    del rates["openai::backup-judge"]
+    gaps, _ = spend_coverage(settings)
+    assert "Safety Supervisor" in gaps and "Fallback" not in gaps
+
+    # Changing one price cannot remove a reserve from the walk. Only switching off manual pricing restores
+    # the old notice (which evaluated only the primary checker).
+    policy = deployment_policy.parse_policy(
+        b'{"version":1,"safety":{"checker":{"model":"claudexor::codex=org-judge","fallbacks":["openai::a","openai::b"]}}}')
+    settings = deployment_policy.effective_settings(settings)
+    for priced_backups, gap in ((["a", "b"], False), (["a"], True), ([], True)):
+        active = {**rates, **{"openai::" + m: _RATES for m in priced_backups}}
+        assert ("Safety Supervisor" in spend_coverage({**settings, "OUROBOROS_MANUAL_PRICING": active})[0]) == gap
+    for disabled in ({}, "{}", "", "invalid"):
+        assert "Safety Supervisor" not in spend_coverage({**settings, "OUROBOROS_MANUAL_PRICING": disabled})[0]
+
+
+def test_spend_coverage_keeps_a_switched_off_catalogs_rows_independent_reviewers(monkeypatch):
+    """A structured catalog switched off cannot run its rows as helpers, so no work's tier reaches them: an
+    enabled row without a tier of its own keeps the ordinary tariff's answer even under a Fast Main, while its
+    own Fast — or the retired Fast beneath its sends — still leaves Agents uncounted. A legacy list's rows and
+    an enabled catalog's helpers keep the inheritance."""
+    from ouroboros import search_routes
+    from ouroboros.pricing import spend_coverage
+
+    monkeypatch.setattr(search_routes, "resolve_web_search_route", lambda **_kw: {"legs": []})
+    settings = {"OUROBOROS_MANUAL_PRICING": {"openai-compatible::m": _RATES, "openai::helper": _RATES},
+                "OPENAI_COMPATIBLE_BASE_URL": "http://127.0.0.1:9/v1", "OPENAI_COMPATIBLE_API_KEY": "fixture",
+                "OPENAI_API_KEY": "fixture", "OUROBOROS_MODEL": "openai-compatible::m",
+                "OUROBOROS_MODEL_PROCESSING_PREFERENCES": {"main": "fast"},
+                "OUROBOROS_SAFETY_MODE": "off", "OUROBOROS_CONSCIOUSNESS_SAFETY_MODE": "off"}
+    row = {"subagent_id": "x", "enabled": True, "route": {"kind": "api_model", "target_id": "openai::helper"}}
+    off = {"enabled": False, "items": [row]}
+    assert "Agents" not in spend_coverage(settings, off)[0]  # the row runs only as a reviewer: no work's tier
+    own = spend_coverage(settings, {"enabled": False, "items": [{**row, "processing_preference": "fast"}]})[0]
+    assert "Agents" in own  # a reviewer with its own Fast still sends it
+    retired = spend_coverage({**settings, "OUROBOROS_PROCESSING_PREFERENCE": "fast"}, off)[0]
+    assert "Agents" in retired  # the retired Fast beneath its sends is still its own ask
+    assert "Agents" in spend_coverage(settings, [row])[0]  # a legacy list's row stays a helper
+    assert "Agents" in spend_coverage(settings, {"enabled": True, "items": [row]})[0]  # an enabled catalog's too
+
+
+def test_spend_coverage_reads_the_main_chats_tier_and_only_the_work_that_runs(monkeypatch):
+    """The Main chat's own tier is the tier of its work: on Main's route while the chat follows Main, else on the
+    chat's own model under the same label; on a fallback entry (over the entry's own) and for a helper that takes its
+    work's, never for a helper with its own Standard or on Main's route when the chat runs elsewhere. The Safety
+    Supervisor's tier is its own route's alone. Only this installation's own read also resolves the retired
+    environment tier its dispatch still reads."""
+    from ouroboros import search_routes
+    from ouroboros.pricing import spend_coverage
+
+    monkeypatch.setattr(search_routes, "resolve_web_search_route", lambda **_kw: {"legs": []})
+    settings = {"OUROBOROS_MANUAL_PRICING": {"openai::test-model": _RATES, "openai::chat-model": _RATES,
+                                             "openai-compatible::m": _RATES},
+                "OPENAI_API_KEY": "fixture", "OPENAI_COMPATIBLE_BASE_URL": "http://127.0.0.1:9/v1",
+                "OPENAI_COMPATIBLE_API_KEY": "fixture",
+                "OUROBOROS_MODEL": "openai::test-model", "OUROBOROS_MODEL_FALLBACKS": "openai::test-model",
+                "OUROBOROS_SAFETY_MODE": "off", "OUROBOROS_CONSCIOUSNESS_SAFETY_MODE": "off",
+                "OUROBOROS_MODEL_PROCESSING_PREFERENCES": {"main": "standard", "fallback": ["standard"]}}
+    row = {"subagent_id": "x", "enabled": True, "route": {"kind": "api_model", "target_id": "openai::test-model"}}
+
+    def gaps(config, rows=(row,), **kw):
+        return set(spend_coverage(config, list(rows), **kw)[0])
+
+    assert gaps(settings) == {"Vision"}
+    fast_chat = {**settings, "OUROBOROS_MAIN_CHAT_PROCESSING": "fast"}
+    assert gaps(fast_chat) == {"Vision", "Main", "Fallback", "Agents"}
+    assert "Agents" not in gaps(fast_chat, [{**row, "processing_preference": "standard"}])
+    # The chat's own priced model is Main's work at Fast; a proxy that submits no tier keeps it ordinary, and the
+    # chat's tier never reaches Main's own route there.
+    assert "Main" in gaps({**fast_chat, "OUROBOROS_MAIN_CHAT_MODEL": "openai::chat-model"})
+    proxy = gaps({**fast_chat, "OUROBOROS_MAIN_CHAT_MODEL": "openai-compatible::m"})
+    assert "Main" not in proxy and {"Fallback", "Agents"} <= proxy
+    safety_fast = {**settings, "OUROBOROS_MODEL_PROCESSING_PREFERENCES": {"safety": "fast"}}
+    assert gaps(safety_fast) == {"Vision"}
+    assert gaps({**safety_fast, "OUROBOROS_SAFETY_MODE": "light"}) == {"Vision", "Safety Supervisor"}
+    monkeypatch.setenv("OUROBOROS_PROCESSING_PREFERENCE", "fast")  # an old operator's environment
+    unauthored = {**settings, "OUROBOROS_MODEL_PROCESSING_PREFERENCES": {"fallback": ["standard"]}}
+    assert gaps(unauthored) == {"Vision"}  # an isolated document never reads the process environment
+    live = gaps(unauthored, live=True)
+    assert {"Main", "Agents"} <= live and "Fallback" not in live  # the entry's own Standard outranks the default
+
+
+@pytest.mark.parametrize("chat, roles, retired, expected", [
+    ("openai::chat", {}, "fast", {"Main", "Fallback", "Agents"}),  # the chat's own model: lead at the retired Fast
+    ("openai::primary", {}, "fast", {"Main", "Fallback", "Agents"}),  # Main's model: still the chat's work, not Main's
+    ("openai::chat", {"fallback": ["standard"]}, "fast", {"Main", "Agents"}),  # an entry's own tier answers there
+    ("", {"fallback": ["standard"]}, "fast", {"Agents"}),  # only the independent reviewer takes the legacy tier
+    ("", {"vision": "fast"}, "", set()),  # only Vision is Fast: no work and no helper sends at its tier
+    ("openai::chat", {}, "", set()),
+])
+def test_costs_names_the_groups_the_dispatch_sends_in_a_special_mode(monkeypatch, chat, roles, retired, expected):
+    """Costs' reading for Main, Fallback and an unbound helper is the tier the dispatch resolves for the Main chat's
+    work (``model_slots.task_processing_preference``) on each route, Main's and the work's roles all Standard."""
+    import os
+
+    from ouroboros import composer_cognition, model_slots, reviewer_slot_config, route_choice, search_routes
+    from ouroboros.llm_routing import resolve_target
+    from ouroboros.manual_pricing import ORDINARY_MODES
+    from ouroboros.pricing import spend_coverage
+    from ouroboros.transport_custody import apply_processing_preference, submitted_processing_mode
+
+    main, fallback, helper = "openai::primary", "openai::fallback", "openai::helper"
+    work = dict.fromkeys(("main", "light", "vision", "consciousness"), "standard")
+    config = {"OPENAI_API_KEY": "fixture", "OUROBOROS_MODEL": main, "OUROBOROS_MODEL_FALLBACKS": fallback,
+              "OUROBOROS_MAIN_CHAT_MODEL": chat, "OUROBOROS_MODEL_PROCESSING_PREFERENCES": {**work, **roles},
+              "OUROBOROS_MANUAL_PRICING": dict.fromkeys((main, fallback, helper, "openai::chat"), _RATES),
+              "OUROBOROS_SAFETY_MODE": "off", "OUROBOROS_CONSCIOUSNESS_SAFETY_MODE": "off"}
+    monkeypatch.setenv("OUROBOROS_PROCESSING_PREFERENCE", retired)  # an old operator's environment
+    monkeypatch.setattr(model_slots, "runtime_setting",
+                        lambda key, default="": config.get(key, os.environ.get(key, default)))
+    monkeypatch.setattr(search_routes, "resolve_web_search_route", lambda **_kw: {"legs": []})
+    chosen = composer_cognition.main_chat_choice(config)["model_choice"]
+    lead = ({"source": "room", "model": chosen["model"], "use_local": False} if chosen["kind"] == "model"
+            else {"source": "main"})
+    task = {"metadata": {route_choice.LEAD_KEY: lead,
+                         route_choice.PROCESSING_KEY: dict(route_choice.DEFAULT_PROCESSING)}}
+    tiers = [model_slots.task_processing_preference(task, model_role=role)
+             for role in (model_slots.task_model_binding(task)[0], "fallback:0")]
+
+    def special(model, tier):
+        target, payload = {**resolve_target(model, config), "processing_preference": tier}, {}
+        apply_processing_preference(target, payload)
+        return submitted_processing_mode(target, payload) not in ORDINARY_MODES
+
+    row = {"subagent_id": "x", "recommended_use": "Review changes.", "enabled": True,
+           "route": {"kind": "api_model", "target_id": helper}}
+    monkeypatch.setattr(reviewer_slot_config, "runtime_catalog_settings",
+                        lambda: {**config, "OUROBOROS_SUBAGENTS": {"enabled": True, "items": [row]}})
+    reviewer_tier = reviewer_slot_config.catalog_review_row(None, "x").processing_preference
+    sent = {"Main": special(chat or main, tiers[0]), "Fallback": special(fallback, tiers[1]),
+            "Agents": any(special(helper, value) for value in (*tiers, reviewer_tier))}
+    assert {name for name, spent in sent.items() if spent} == expected
+    assert set(spend_coverage(config, [row], live=True)[0]) == expected | {"Vision"}  # images: never a text tariff
+
+
+def test_the_main_label_separates_the_chats_own_model_from_mains_authored_tier(monkeypatch):
+    """The Main chat on a model of its own runs there as the lead role: at its chip's tier, never at Main's authored
+    one, so a Fast Main role does not make its Default or Standard chat uncounted — only its own Fast chip does. The
+    chat's model joins Main's routes only while the owner's tariff prices it, so an empty table leaves the display as
+    it was: Main's catalog-priced route stays counted and the chat's unpriced model never appears."""
+    from ouroboros import search_routes
+    from ouroboros.pricing import spend_coverage
+
+    monkeypatch.setattr(search_routes, "resolve_web_search_route", lambda **_kw: {"legs": []})
+    # Main runs Fast on a proxy that carries no native tier; the chat's own model carries its chip's.
+    settings = {"OUROBOROS_MANUAL_PRICING": {"openai-compatible::m": _RATES, "openai::chat-model": _RATES},
+                "OPENAI_COMPATIBLE_BASE_URL": "http://127.0.0.1:9/v1", "OPENAI_COMPATIBLE_API_KEY": "fixture",
+                "OPENAI_API_KEY": "fixture", "OUROBOROS_MODEL": "openai-compatible::m",
+                "OUROBOROS_MODEL_PROCESSING_PREFERENCES": {"main": "fast"},
+                "OUROBOROS_MAIN_CHAT_MODEL": "openai::chat-model",
+                "OUROBOROS_SAFETY_MODE": "off", "OUROBOROS_CONSCIOUSNESS_SAFETY_MODE": "off"}
+
+    def gaps(config):
+        return set(spend_coverage(config)[0])
+
+    assert gaps(settings) == {"Vision"}  # the chat chip at Default: its own model, the lead role's default tier
+    assert gaps({**settings, "OUROBOROS_MAIN_CHAT_PROCESSING": "standard"}) == {"Vision"}
+    assert gaps({**settings, "OUROBOROS_MAIN_CHAT_PROCESSING": "fast"}) == {"Vision", "Main"}
+    # An empty table leaves the display as it was: the chat's unpriced model never joins Main's catalog-priced route.
+    empty = {**settings, "OUROBOROS_MODEL": "openrouter::vendor/model", "OPENROUTER_API_KEY": "fixture-key"}
+    empty.pop("OUROBOROS_MANUAL_PRICING")
+    assert not gaps(empty)
+    priced = {**empty, "OUROBOROS_MANUAL_PRICING": {"openai::chat-model": _RATES},
+              "OUROBOROS_MAIN_CHAT_PROCESSING": "fast"}
+    assert gaps(priced) == {"Main"}  # the owner's tariff for the chat's model brings its Fast chip under Main
+
+
+def test_a_search_leg_is_answered_by_its_own_route_and_never_by_the_owner_table(monkeypatch):
+    from ouroboros import openrouter_attribution as endpoint, search_routes
+    from ouroboros.pricing import price_source, spend_coverage
+
+    # A search leg is priced by its provider's own search price, never by the owner's token table: that table prices
+    # the call itself, and the public catalog must not reach a leg whose own route is a relocated endpoint.
+    settings = {"OPENROUTER_API_KEY": "fixture-key", "OUROBOROS_CONNECTIONS": [
+        {"kind": "openrouter", "name": "named", "api_key": "fixture-public"}],
+        "OUROBOROS_MANUAL_PRICING": {"vendor/model": {"input": 0.06, "cache_read": 0.018, "output": 0.36}}}
+    leg = {"source": "openrouter", "model": "vendor/model"}
+    monkeypatch.setattr(search_routes, "resolve_web_search_route", lambda **_kw: {"legs": [leg]})
+    monkeypatch.setattr(endpoint, "OPENROUTER_BASE_URL", "https://router-gateway.invalid/custom/v1")
+    assert "Web search" in spend_coverage(settings)[0], "a relocated leg stays uncounted even under the owner's tariff"
+    monkeypatch.setattr(endpoint, "OPENROUTER_BASE_URL", endpoint.PUBLIC_OPENROUTER_BASE_URL)
+    assert "Web search" not in spend_coverage(settings)[0], "the public endpoint keeps the provider's search price"
+    leg["connection"] = "named"
+    assert "Web search" not in spend_coverage(settings)[0], "a named public connection keeps it too"
+    assert price_source("openai-compatible", settings, "vendor/model", search=True) == "unknown"
 
 
 def test_live_catalog_prices_exact_new_openrouter_model():
@@ -1700,3 +2222,74 @@ def test_a_rate_is_required_only_for_a_class_the_call_reported(load_openrouter_t
         assert estimate == pytest.approx(expected, rel=1e-12, abs=0)
         assert weights == pytest.approx({"cache_write": expected, "cache_read": 0, "output": 0, "uncached_input": 0})
     assert cost_class_weights(row, {**usage, "completion_tokens": None}) is None  # an absent count stays unknown
+
+
+def test_a_named_openrouter_connection_key_outranks_its_kind_and_a_bare_id_keeps_its_namespace():
+    named, kind = {**_RATES, "input": 1.0}, {**_RATES, "input": 9.0}
+    table = {"openrouter@default::vendor/m": named, "openrouter::vendor/m": kind}
+    assert _manual(table, "openrouter::vendor/m")[0] == 1.0  # ``@default`` names the built-in connection
+    assert _manual(table, "vendor/m", "openrouter")[0] == 1.0
+    assert _manual({"openrouter/auto": named}, "openrouter::openrouter/auto")[0] == 1.0  # a bare id, never a kind
+    assert _manual({"meta/llama-x": named}, "openai-compatible::meta/llama-x")[0] == 1.0
+
+
+@pytest.mark.parametrize("reverse", [False, True], ids=["literal-first", "explicit-first"])
+def test_a_key_whose_head_names_no_route_kind_is_a_literal_model_id(reverse):
+    """``vendor@x::m`` names no provider or connection: it is the literal model id (any route serving exactly that
+    name), so an explicit ``openrouter::vendor@x::m`` outranks it in either table order. An explicit kind still
+    qualifies a native id that itself contains ``::``, for that kind alone."""
+    from ouroboros import manual_pricing
+
+    literal, explicit = {**_RATES, "input": 1.0}, {**_RATES, "input": 2.0}
+    table = {"vendor@x::m": literal, "openrouter::vendor@x::m": explicit}
+    table = dict(reversed(table.items())) if reverse else table
+    relocated = {"provider": "openrouter", "resolved_model": "vendor@x::m", "connection": "",
+                 "base_url": "https://private.invalid/v1"}
+    assert manual_pricing._selected(relocated, table)[0] == "openrouter::vendor@x::m"
+    assert _manual(table, "openrouter::vendor@x::m")[0] == 2.0
+    assert _manual({"vendor@x::m": literal}, "openai-compatible::vendor@x::m")[0] == 1.0  # literal: any kind
+    assert _manual({"vendor::m": literal}, "openrouter::other") is None
+    native = {"openai::x::y": explicit}
+    assert _manual(native, "openai::x::y")[0] == 2.0 and _manual(native, "openai-compatible::x::y") is None
+
+
+def test_text_parts_of_a_real_history_are_text_and_media_anywhere_in_it_is_not():
+    from ouroboros._usage_response import usage_from_response
+    from ouroboros._usage_settlement import has_nontext_usage
+    from ouroboros.transport_custody import carries_nontext_input
+
+    fixture = pathlib.Path(__file__).parent / "fixtures/llm_wire/anthropic/claude-sonnet-5/native_nonstream.json"
+    reply = json.loads(fixture.read_text(encoding="utf-8"))  # thinking, text and two tool_use blocks, as served
+    history = {"messages": [
+        {"role": "user", "content": [{"type": "text", "text": "read it"}]},
+        {"role": "assistant", "content": [*reply["content"], {"type": "redacted_thinking", "data": "x"}]},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t", "content": [{"type": "text", "text": "4"}]}]},
+    ], "input": [{"type": "message", "role": "assistant", "content": [{"type": "refusal", "refusal": "no"}]}]}
+    assert not carries_nontext_input(history)
+    assert "unpriced" not in _pin({"provider": "anthropic", "usage_model": "anthropic/m"}, {"model": "m", **history})[
+        "cost_evidence"]["manual_tariff"]
+    image = {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AA=="}}
+    for media in ({"messages": [{"role": "user", "content": [image]}]},
+                  {"messages": [{"role": "user", "content": [{"type": "document", "source": {"type": "text"}}]}]},
+                  {"messages": [{"role": "user", "content": [{"type": "input_audio", "input_audio": {}}]}]},
+                  {"messages": [{"role": "user", "content": [{"type": "tool_result", "content": [image]}]}]},
+                  {"messages": [{"role": "user", "content": "look", "images": ["AA=="]}]}):  # Ollama's own field
+        assert carries_nontext_input(media), media
+    assert not carries_nontext_input({"messages": [{"role": "user", "content": "look", "images": []}]})
+    usage = usage_from_response(reply, payload=reply, provider="anthropic")[0]
+    assert usage["output_tokens_details"]["thinking_tokens"] and not has_nontext_usage(usage)  # inside the output
+    assert has_nontext_usage({**usage, "thinking_tokens": 3})  # an axis of its own (Realtime, Live)
+
+
+def test_a_role_the_flat_tariff_cannot_price_is_not_counted_on_it():
+    from ouroboros.pricing import spend_coverage
+
+    settings = {"OUROBOROS_MANUAL_PRICING": {"openai-compatible::m": _RATES, "openai::m": _RATES},
+                "OPENAI_COMPATIBLE_BASE_URL": "http://127.0.0.1:9/v1", "OPENAI_COMPATIBLE_API_KEY": "fixture",
+                "OUROBOROS_MODEL": "openai-compatible::m", "OUROBOROS_MODEL_VISION": "openai-compatible::m"}
+    assert spend_coverage(settings, {"items": []})[0] == ["Vision"]  # every Vision call carries an image
+    fast = {**settings, "OUROBOROS_PROCESSING_PREFERENCE": "fast"}  # a compatible route sends no tier: still text
+    assert spend_coverage(fast, {"items": []})[0] == ["Vision"]
+    native = {**fast, "OPENAI_API_KEY": "fixture", "OUROBOROS_MODEL": "openai::m", "OUROBOROS_MODEL_VISION": ""}
+    assert "all model roles" in spend_coverage(native, {"items": []})[0]  # OpenAI sends that preference as a tier
+    assert "Main" not in spend_coverage({**native, "OUROBOROS_PROCESSING_PREFERENCE": ""}, {"items": []})[0]

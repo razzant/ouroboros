@@ -63,7 +63,7 @@ Non-trivial changes patch cases, solve their class or build speculative framewor
 
 ### Pricing and admission
 
-Never add static model-price tables, prefix tariffs or numeric fallbacks—they go stale silently. Keep `cost=None` and `cost_final=false` until a live exact-route source answers; unknown price is neither free nor an admission veto, while known budget limits bind (`pricing.py`, `llm_pricing.py`, `tests/test_pricing.py`, `tests/test_budget_limits.py`; ARCHITECTURE §6 "Budget tracking").
+Never add static model-price tables, prefix tariffs or numeric fallbacks—they go stale silently. Keep `cost=None` and `cost_final=false` until a live exact-route source answers; the one owner-set exception is `OUROBOROS_MANUAL_PRICING` (`ouroboros/manual_pricing.py`): a tariff the owner wrote for a route no catalog prices, selected by its most specific key (`kind@name::model`, then `kind::model`, then any other key, a literal full model id: `openai/gpt-x` never prices the direct `openai::gpt-x`; an invalid selected entry stays unknown) and pinned to each physical attempt, so reservation, settlement and Costs read one tariff; never a search leg. Unknown price is neither free nor an admission veto, while known budget limits bind (`pricing.py`, `llm_pricing.py`, `tests/test_pricing.py`, `tests/test_budget_limits.py`; ARCHITECTURE §6 "Budget tracking").
 
 ### Anti-pattern: content-derived identity for host-minted records
 

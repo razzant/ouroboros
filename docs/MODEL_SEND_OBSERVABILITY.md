@@ -171,7 +171,10 @@ book-file identities. A carrier digest binds a block to one supported placement;
 changed or ambiguous carriers keep their selected groups but no physical range.
 A send laid out for explicit cache marks records the sent blocks holding each
 canonical one (`system_parts`); a block is looked for only there, and one sent in
-two parts gets two ranges (`prepared_text`, `continued_text`).
+two parts gets two ranges (`prepared_text`, `continued_text`). A send that keeps
+each stable block as a leading system item and cuts resident memory at its
+declared head gets the same two ranges in two neighbouring items, bound by the
+block's digest.
 On a local route only the send's insertion fact in the sealed manifest
 (`local_notice`) attests the host's notice: a block whose head ends the system
 item and whose rest sits inside the notice gets the same two ranges, and the
@@ -506,7 +509,8 @@ A consciousness wake reads the 24-hour view once and carries its cache writes as
 fact row of its message (`consciousness_view.cache_writes_text`): the calls that wrote,
 their tokens, the writes' share of recorded cost and every class in this view's order,
 without its detail. Dollars appear where the install holds a price list for the call's
-route (`pricing.display_tariffs`); any other call is counted as unsplit, and a route
+route (`pricing.display_tariffs`, or the `OUROBOROS_MANUAL_PRICING` tariff the call pinned,
+`manual_pricing.py`); any other call is counted as unsplit, and a route
 that reports no write count leaves no row. It is a fact for the mind's own judgment;
 nothing decides by it.
 The tariff is read without a fetch: what the process holds, else the install's

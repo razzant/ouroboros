@@ -15,6 +15,11 @@ on:
       - 'ouroboros/chronicle*.py'
       - 'ouroboros/knowledge*.py'
       - 'ouroboros/held_notes.py'
+      - 'ouroboros/platform_layer.py'
+      - 'tests/test_memory_budget.py'
+      - 'tests/test_memory_budget_counter.py'
+      - 'tests/_nano_context_fixture.py'
+      - 'ouroboros/nano_budget_reference.py'
       - 'ouroboros/skill_catalogue.py'
       - 'ouroboros/skill_loader.py'
       - 'ouroboros/contracts/skill_manifest.py'
@@ -118,6 +123,12 @@ on:
       - '.github/actions/setup-python-env/**'
       - '.github/workflows/context-gate.yml'
       - 'supervisor/inline_carrier.py'
+      - 'ouroboros/call_peers.py'
+      - 'ouroboros/call_protocol.py'
+      - 'ouroboros/composer_cognition.py'
+      - 'ouroboros/contracts/live_conversation.py'
+      - 'ouroboros/contracts/realtime.py'
+      - 'ouroboros/observability.py'
       - 'ouroboros/realtime_setup.py'
       - 'ouroboros/live_*.py'
       - 'ouroboros/host_notice.py'
@@ -136,9 +147,12 @@ on:
       - 'tests/_memory_scale_fixture.py'
       - 'tests/_live_works_fixture.py'
       - 'tests/_memory_view_synthetic.py'
+      - 'tests/_memory_view_context.py'
       - 'tests/_memory_inventory_shared.py'
+      - 'tests/_live_call_start.py'
       - 'tests/_live_world.py'
       - 'tests/_live_stack.py'
+      - 'tests/_worlds.py'
       - 'tests/conversation_carrier_support.py'
   workflow_dispatch:
 
@@ -176,6 +190,25 @@ jobs:
           TMPDIR="$RUNNER_TEMP" PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$RUNNER_TEMP/nano-reference-wheels" \
             python scripts/nano_reference_capacity.py --cache "$RUNNER_TEMP/nano-reference-assets" --fetch \
             --dump "$RUNNER_TEMP/nano-capacity-frame"
+      # The same Qwen memory measure, through Grok's and both Gemini's own opening serializers, without connecting.
+      # Runs even if the text check above fails; missing pins or wheels fail this check too.
+      - name: Size Nano call openings (Grok and both Gemini, no connection)
+        if: ${{ !cancelled() }}
+        shell: bash
+        env:
+          OUROBOROS_NANO_REFERENCE_ASSETS: ${{ runner.temp }}/nano-reference-assets
+        run: |
+          TMPDIR="$RUNNER_TEMP" PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$RUNNER_TEMP/nano-reference-wheels" \
+            python -m pytest -p no:cacheprovider -s tests/test_nano_call_memory_capacity.py
+      - name: Check the Main memory meter on the same pinned templates
+        if: ${{ !cancelled() }}
+        env:
+          PYTHONPATH: ${{ runner.temp }}/nano-reference-wheels
+          NANO_METER_REFERENCE_ASSETS: ${{ runner.temp }}/nano-reference-assets
+        run: |
+          TMPDIR="$RUNNER_TEMP" PYTHONDONTWRITEBYTECODE=1 python -m pytest -p no:cacheprovider -o addopts= -q \
+            tests/test_memory_budget.py::test_pinned_templates_reconcile_the_same_memory_with_a_physical_first_round \
+            tests/test_memory_budget_counter.py::test_standalone_http_counts_the_public_probe_and_all_budget_envelopes_with_the_same_pinned_vocabulary
       # The fresh frame the ratchet counts, machine strings stood in, per tokenizer: compared with a local --dump (r10).
       - name: Preserve the counted fresh frame
         if: ${{ always() }}
