@@ -397,11 +397,11 @@ def _is_dialogue_prose_row(message: Any) -> bool:
     """A completed single prose row whose source text shows words (``_visible_row``; a lane's display projection stands
     for its bytes): the assistant's own reply or a host prose row. Never a row with tool protocol, native or non-text
     blocks, or host-typed keys. ``role=user`` is not authorship: callers exclude owner words by typed provenance."""
-    from ouroboros.llm_messages import DISPLAY_KEY
+    from ouroboros.llm_messages import DISPLAY_KEY, ECHO_OWNER_KEY as ECHO  # host-only, never shown; raw_sha keeps it
     if not isinstance(message, Mapping) or message.get(HOST_CONTEXT_KIND_KEY) == PROGRAM_HISTORY_KIND:
         return False
     role = str(message.get("role") or "")
-    allowed = {"assistant": _ASSISTANT_PROSE_KEYS | {DISPLAY_KEY}, "user": _PLAIN_ROW_KEYS}.get(role, frozenset())
+    allowed = {"assistant": _ASSISTANT_PROSE_KEYS | {DISPLAY_KEY, ECHO}, "user": _PLAIN_ROW_KEYS}.get(role, frozenset())
     if role == "user" and message.get(HOST_CONTEXT_KIND_KEY) == "ouroboros_context_facts":
         allowed = allowed | {FACTS_DELTA_KEY}
     if _review_source_ref(message):

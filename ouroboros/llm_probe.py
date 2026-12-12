@@ -16,6 +16,7 @@ import json
 import re
 from typing import Any, Mapping, Optional
 
+from ouroboros._usage_response import _response_failed
 from ouroboros.llm_ollama import limit_compatible_send
 
 from ouroboros.usage_accounting import (
@@ -173,7 +174,7 @@ def _tool_test_result(payload: dict, responses: bool) -> str:
     return ""
 
 
-def _valid_completion_envelope(response: Any, provider: str, *, responses: bool = False) -> bool:
+def _valid_completion_envelope(response: Any, provider: str, *, responses: bool = False, expected_model: str = "") -> bool:
     payload = _plain(response)
     if not isinstance(payload, dict):
         return False
@@ -187,7 +188,11 @@ def _valid_completion_envelope(response: Any, provider: str, *, responses: bool 
     first = _plain(choices[0])
     if not isinstance(first, dict) or "message" not in first:
         return False
-    return isinstance(_plain(first.get("message")), dict)
+    message = _plain(first.get("message"))
+    if not isinstance(message, dict) or not expected_model:
+        return isinstance(message, dict)
+    return payload.get("model") == expected_model and not _response_failed(payload) and any(
+        isinstance(value := message.get(field), str) and value.strip() for field in ("content", "reasoning_content"))
 
 
 def _error_facts(exc: BaseException) -> tuple[Optional[int], str, str]:
@@ -228,10 +233,13 @@ BILLING_CREDIT_CODES = frozenset({
 def controlled_probe_error(exc: BaseException, target: Optional[Mapping[str, Any]] = None) -> dict[str, Any]:
     """Map typed transport facts to one bounded, provider-neutral reason (a QwenCloud key's codes by its reference)."""
     from ouroboros.qwencloud import qwencloud_test_reason
+    from ouroboros._usage_response import provider_answer
+    from ouroboros.kimi_code import auth_hint, is_kimi_code, refusal
 
     status, code, error_type = _error_facts(exc)
     credit_codes = BILLING_CREDIT_CODES
     model_codes = {"model_not_found", "unknown_model"}
+    kimi_refusal = refusal(status, provider_answer(exc))[0] if is_kimi_code(target) and status in {403, 429} else ""
 
     if isinstance(exc, ProbeToolTestFailed):
         reason = exc.reason
@@ -241,7 +249,13 @@ def controlled_probe_error(exc: BaseException, target: Optional[Mapping[str, Any
         reason = str(exc)  # an old Ollama, a held address or a missing consent: the owner's own next step
     elif vendor := qwencloud_test_reason(target, status, code, error_type):
         reason = vendor
-    elif status == 402 or code in credit_codes or error_type in credit_codes:
+    elif kimi_refusal == "provider_transient":
+        reason = "Kimi Code could not verify your membership. Check that it is active and retry shortly."
+    elif is_kimi_code(target) and status in {401, 403}:
+        reason = auth_hint(status)
+    elif kimi_refusal == "subscription_window_exhausted":
+        reason = "Kimi Code membership usage limit reached"
+    elif kimi_refusal == "quota_exhausted" or status == 402 or code in credit_codes or error_type in credit_codes:
         reason = "No credits"
     elif status == 401:
         reason = "Invalid key"
@@ -365,6 +379,22 @@ def _route_facts(target: Mapping[str, Any], exc: Optional[BaseException] = None)
             **({"code": code} if code.startswith("ollama_guard_") else {})}
 
 
+def _model_label(value: object, target: Mapping[str, Any]) -> str:
+    """``value`` as a model ID the owner may be shown: a plain ID that does not contain the key, redacted; else ''."""
+    from ouroboros.redaction import redact_projection
+
+    key = str(target.get("api_key") or "")
+    if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9._:/-]{1,120}", value) and (not key or key not in value):
+        return redact_projection(value).value
+    return ""
+
+
+def _tested_model(tested: list, target: Mapping[str, Any]) -> dict[str, str]:
+    """``{"model": ...}``: the ID the last request this Test sent named (``ProviderTestResponse.model``), none unsent."""
+    label = _model_label(tested[-1], target) if tested else ""
+    return {"model": label} if label else {}
+
+
 def _probe_candidate(target: Mapping[str, Any]) -> dict[str, Any]:
     provider = str(target.get("provider") or "")
     model = str(target.get("resolved_model") or "")
@@ -378,6 +408,7 @@ def _probe_candidate(target: Mapping[str, Any]) -> dict[str, Any]:
         # tests/fixtures/llm_wire): the probe asks in that form first, never plain functions before it.
         return _chat_rung_form(model, _chat_rungs()[0])
     from ouroboros.qwencloud import qwencloud_completion_tokens
+    from ouroboros.kimi_code import is_kimi_code
 
     # QwenCloud's thinking models take the budget of reasoning and answer together in its documented field; an answer
     # that spends it all on reasoning is still the completion envelope the Test reads (``_valid_completion_envelope``).
@@ -389,6 +420,8 @@ def _probe_candidate(target: Mapping[str, Any]) -> dict[str, Any]:
     }
     if provider == "openrouter":
         candidate["extra_body"] = {"provider": {"allow_fallbacks": False}}
+    elif is_kimi_code(target):
+        candidate.update(max_tokens=512, reasoning_effort="low")
     from ouroboros.openrouter_attribution import disable_context_compression
 
     return disable_context_compression(target, candidate)  # the Test asks as the Chat it checks would ask
@@ -421,6 +454,7 @@ def probe_provider_readiness(
     target: dict[str, Any] = {}
     remote_client = None
     sent: list[dict[str, str]] = []
+    tested: list[str] = []
     try:
         target = client._resolve_remote_target(model, settings=settings)
         from ouroboros.model_slots import resolve_processing_preference
@@ -508,10 +542,30 @@ def probe_provider_readiness(
         else:
             raise ValueError("unsupported provider route")
 
+        from ouroboros.kimi_code import is_kimi_code
+
+        if is_kimi_code(target):  # the provider-native ID its short request names, shown to the owner after Test
+            physical = dispatch
+
+            def dispatch(payload):
+                tested.append(str(payload.get("model") or ""))
+                return physical(payload)
+
         with owner_action_calls():
             response, candidate = _send_probe(target, candidate, dispatch, sent)
         responses = "input" in candidate
-        if not _valid_completion_envelope(response, provider, responses=responses):
+        expected = target["resolved_model"] if is_kimi_code(target) else ""
+        if not _valid_completion_envelope(response, provider, responses=responses, expected_model=expected):
+            if expected:
+                payload = _plain(response)
+                if _response_failed(payload):
+                    raise ProbeToolTestFailed("Kimi Code reported a failed completion")
+                reported = payload.get("model") if isinstance(payload, dict) else None
+                if reported != expected:
+                    label = _model_label(reported, target)
+                    raise ProbeToolTestFailed(f"Kimi Code returned a different model: {label}" if label else
+                                              "Kimi Code did not confirm the chosen model")
+                raise ProbeToolTestFailed("The chosen Kimi Code model returned no completion text or reasoning")
             raise ProbeEnvelopeError("provider returned no completion envelope")
         if "tools" in candidate and (reason := _tool_test_result(_plain(response), responses)):
             raise ProbeToolTestFailed(reason)
@@ -521,9 +575,11 @@ def probe_provider_readiness(
             "exception_type": "",
             **_modes(sent),
             **_route_facts(target),
+            **_tested_model(tested, target),
         }
     except Exception as exc:
-        return {**controlled_probe_error(exc, target), **_modes(sent), **_route_facts(target, exc)}
+        return {**controlled_probe_error(exc, target), **_modes(sent), **_route_facts(target, exc),
+                **_tested_model(tested, target)}
     finally:
         close = getattr(remote_client, "close", None)
         if callable(close):
@@ -627,7 +683,8 @@ def upstream_transport_reachable(llm: Any, model: str, *, timeout: float, use_lo
                             "observed_at": utc_now_iso()}
                 if ready is False or loopback:
                     return {}
-            response = client.head(url, headers=go_client_headers(target.get("provider"), url))
+            response = client.head(url, headers=target.get("default_headers") if target.get("profile")
+                                   else go_client_headers(target.get("provider"), url))
         # An upstream HTTP refusal still proves connectivity. A gateway/server
         # outage does not. This says nothing about the old generation's outcome.
         if 200 <= response.status_code < 500:

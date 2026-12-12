@@ -23,7 +23,7 @@ from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 from ouroboros.request_wire_recovery import request_wire_scoped
 from ouroboros.model_wait import dispatch_deadline_remaining_sec
-from ouroboros import opencode_go, qwencloud
+from ouroboros import compatible_profiles, kimi_code, opencode_go
 from ouroboros.openrouter_attribution import (
     OPENROUTER_APP_HEADERS, is_openrouter_endpoint, is_public_openrouter_api, openrouter_capability_base_url,
     openrouter_connection_base_url,
@@ -312,7 +312,7 @@ def resolve_target(model: str, settings: Optional[Dict[str, Any]] = None, *,
                    else _ProviderRoutingMixin._qualified_model_name(provider, resolved_model))
     target = {"provider": provider, "resolved_model": resolved_model, "usage_model": usage_model,
             **_kind_target(provider, get, route.connection, configured),
-            "connection": route.connection, **qwencloud.target_profile(provider, get, route.connection)}
+            "connection": route.connection, **compatible_profiles.target_profile(provider, get, route.connection)}
     if overridden:
         target["_explicit_settings"] = True
     if require_configured and not route.connection:
@@ -329,7 +329,8 @@ def resolve_target(model: str, settings: Optional[Dict[str, Any]] = None, *,
     capability_endpoint = (openrouter_capability_base_url(endpoint) if provider == "openrouter"
                            else capability_base_url(model, snapshot, use_local=False))  # the route this target sends
     target["capability_route"] = {"provider": provider, "model": model,
-        "base_url": capability_endpoint, "dispatch_base_url": endpoint}
+        "base_url": capability_endpoint, "dispatch_base_url": endpoint,
+        **({"profile": target["profile"]} if kimi_code.is_kimi_code(target) else {})}
     if witnessed is not None:
         proven = settings_snapshot() == witnessed  # every read above was of that one document
         if account := (connection_dispatch_account(route, witnessed) if proven else ""):
@@ -898,17 +899,18 @@ class _ProviderRoutingMixin:
 
     @staticmethod
     def _remote_client_key(target: Dict[str, Any]) -> tuple:
-        """What one cached SDK client (sync or async) is built from: a QwenCloud profile row's client (its own class
-        and redirect policy, ``qwencloud``) is never another row's at the same address and key, nor theirs its; nor
-        is a client that refuses redirects (``follow_redirects`` False, as for an inline original) one that follows, nor
-        one a send without an original built under the SDK's fallback one that carries an original."""
+        """Separate SDK clients by profile, redirect policy and whether an original must be held.
+
+        A profiled client cannot stand in for a plain one at the same endpoint and key, nor
+        can the SDK fallback for a send without an original serve one that carries it.
+        """
         from ouroboros.net_transport import extra_ca_bundle
         from ouroboros.tools.vision_media import INLINE_ORIGINAL_TARGET_KEY
 
         headers = tuple(sorted((str(k), str(v)) for k, v in dict(target.get("default_headers") or {}).items()))
         return (str(target.get("provider") or ""), str(target.get("base_url") or ""), str(target.get("api_key") or ""),
                 headers, extra_ca_bundle(), bool(target.get("keyless")), single_physical_send_active(),
-                tuple(sorted((target.get("sdk_account") or {}).items())), qwencloud.is_qwencloud_target(target),
+                tuple(sorted((target.get("sdk_account") or {}).items())), target.get("profile"),
                 target.get("follow_redirects") is False, bool(target.get(INLINE_ORIGINAL_TARGET_KEY)))
 
     @staticmethod

@@ -13,7 +13,8 @@ from __future__ import annotations
 from typing import Any, Callable, Dict
 
 from ouroboros.provider_models import CONNECTIONS_KEY, PROVIDER_KINDS
-from ouroboros.qwencloud import qwencloud_key_moves
+from ouroboros import qwencloud
+from ouroboros.compatible_profiles import key_move_profile
 from ouroboros.secret_masking import (
     MCP_RESPONSE_ONLY_FIELDS, looks_masked_mcp_secret, looks_masked_settings_secret,
     mask_mcp_url, mask_prefixed_secret, mask_settings_secret, rehydrate_mcp_url,
@@ -206,13 +207,23 @@ class ConnectionSecretIdentityAmbiguous(ValueError):
 
 
 class QwenCloudKeyMoved(ConnectionSecretIdentityAmbiguous):
-    """A kept (masked) key on a row whose QwenCloud profile or endpoint changed (``qwencloud.qwencloud_key_moves``)."""
+    """A kept (masked) key on a row whose QwenCloud profile or endpoint changed."""
 
     code = "QWENCLOUD_KEY_ADDRESS_CHANGED"
 
     def __init__(self, identity: Any) -> None:  # noqa: D107 - the parent's message is about another case
         ValueError.__init__(self, f"{self.code}: a QwenCloud key works only in the region it was created in, and "
                             f"{'@'.join(identity) if identity else 'this key'}'s Base URL or QwenCloud choice changed. "
+                            "Enter the key again and save; nothing was saved.")
+
+
+class ProfileKeyMoved(ConnectionSecretIdentityAmbiguous):
+    """A kept key whose profile or bound endpoint changed."""
+
+    code = "PROFILE_KEY_ADDRESS_CHANGED"
+
+    def __init__(self, identity: Any) -> None:
+        ValueError.__init__(self, f"{self.code}: {'@'.join(identity)} changed its Base URL or profile. "
                             "Enter the key again and save; nothing was saved.")
 
 
@@ -227,8 +238,9 @@ def rehydrate_connections(incoming: Any, current: Any) -> list:
     def restore(row: dict, existing: dict, identity: Any) -> dict:
         for field, flat in _secret_fields(row):
             if field in row and looks_masked_settings_secret(flat, row[field]):
-                if existing and qwencloud_key_moves(existing, row):  # a row is saved whole: an absent profile is none
-                    raise QwenCloudKeyMoved(identity)
+                if existing and (profile := key_move_profile(existing, row)):
+                    error = QwenCloudKeyMoved if profile == qwencloud.PROFILE else ProfileKeyMoved
+                    raise error(identity)
                 row[field] = str(existing.get(field) or "")
         return row
 

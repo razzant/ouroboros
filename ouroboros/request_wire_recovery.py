@@ -192,6 +192,7 @@ def _safe_target(target: Mapping[str, Any]) -> Dict[str, Any]:
     keys = (
         "provider", "resolved_model", "usage_model", "base_url", "contract_headers", "processing_preference",
         "processing_native_origin", "requested_reasoning_effort", "temperature_hint", "openrouter_session_base",
+        "profile", "requires_reasoning_echo",
     )
     return {key: copy.deepcopy(target.get(key)) for key in keys if target.get(key) is not None}
 
@@ -1340,7 +1341,8 @@ def plan_nonlearning_optional_retry(
             or any(token in evidence.code for token in _NON_COMPATIBILITY_CODE_TOKENS)):
         return None
     provider = str((target or {}).get("provider") or "").strip().lower()
-    if (_named_message_reasoning_content(payload, evidence, low, provider=provider)
+    if not (target or {}).get("requires_reasoning_echo") and (
+            _named_message_reasoning_content(payload, evidence, low, provider=provider)
             or (_field_less_hint_drop(payload, evidence, low, provider=provider) or {}).get("fields") == [MESSAGE_REASONING_CONTENT_FIELD]):
         repaired = copy.deepcopy(dict(payload))
         _drop_message_reasoning_content(repaired)

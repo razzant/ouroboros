@@ -24,6 +24,7 @@ from ouroboros._usage_response import model_operation_usage as _usage, preserve_
 from ouroboros.anthropic_native_custody import scrub_native_custody
 from ouroboros.claudexor_daemon import ensure_owned_gateway, owned_engine_version, read_owned_gateway
 from ouroboros.deadline_utils import llm_transport_timeout_sec
+from ouroboros.kimi_code import ECHO_OWNER_KEY
 from ouroboros.gateways.claudexor import (ClaudexorUnavailable, engine_at_least, model_failure_evidence_supported,
                                           operation_query_supported, _READ_TIMEOUT_SEC)
 from ouroboros.gateways.claudexor_metadata import current_engine, model_gateway, remembered_engine
@@ -496,7 +497,7 @@ def _request(target: dict, messages: list, tools: list | None, parameters: dict)
         if isinstance(issuer, list) and issuer and issuer[0] == str(target.get("connection") or ""):
             issued = json.dumps(issuer)
         for name in ("_context_capsule", "acceptance_observation", "_acceptance_observation", "review_feedback",
-                     DISPLAY_KEY,
+                     DISPLAY_KEY, ECHO_OWNER_KEY,
                      "reasoning", "reasoning_details", "reasoning_content", "response_id", "stop_reason", "_stable_prefix_blocks",
                      HOST_CONTEXT_KIND_KEY, HOST_TEXT_SHA_KEY, *ROW_ONLY_HOST_KEYS, TOOL_RESULT_RECORD_KEY, REVIEW_HISTORY_MESSAGE_KEY,
                      REVIEW_CONTEXT_INDEX_KEY, "_review_image_id", "cache_control"):  # the seal's row mark too
@@ -1094,6 +1095,7 @@ class _ModelInvocation:
             # ordinary call admission reads this (``loop_output_exhaustion``). The finish stays unstated, as before.
             usage["claudexor"]["stateless_completed"] = True
         message = copy.deepcopy(message)
+        message.pop(ECHO_OWNER_KEY, None)  # only Kimi's own reply carries the host's echo stamp (kimi_code), never a body
         bind_continuation_engine(message, turn_engine_identity(self.gateway))
         return message, usage
     async def offload(self, function, *args):

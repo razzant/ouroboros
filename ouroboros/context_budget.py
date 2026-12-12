@@ -634,7 +634,10 @@ def context_overflow_message(text: Any) -> bool:
     low = str(text or "").lower()
     if output_or_body_size_message(low):
         return False
-    return any(marker in low for marker in CONTEXT_OVERFLOW_MESSAGE_MARKERS) or _parse_ctx_limit_number(low, server_forms=False) > 0
+    from ouroboros.size_refusal import kimi_size_wording
+
+    return (any(marker in low for marker in CONTEXT_OVERFLOW_MESSAGE_MARKERS)
+            or _parse_ctx_limit_number(low, server_forms=False) > 0 or kimi_size_wording(low))
 
 
 LOCAL_CONTEXT_CODES = frozenset({"exceed_context_size_error", "ollama_context_length_exceeded"})  # native adapters

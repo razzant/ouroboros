@@ -509,11 +509,12 @@ def _prompt_estimator_shapes(messages, tools, *, provider="", reasoning_effort="
     from ouroboros.review_history_view import REVIEW_HISTORY_MESSAGE_KEY, REVIEW_CONTEXT_INDEX_KEY
     from ouroboros.tool_result_record import TOOL_RESULT_RECORD_KEY
 
-    from ouroboros.llm_messages import DISPLAY_KEY, HOST_ONLY_MESSAGE_KEYS, STABLE_PREFIX_BLOCKS_KEY
+    from ouroboros.llm_messages import DISPLAY_KEY, ECHO_OWNER_KEY, HOST_ONLY_MESSAGE_KEYS, STABLE_PREFIX_BLOCKS_KEY
     from ouroboros.reasoning_artifacts import project_wire_reasoning
 
+    # ECHO_OWNER_KEY: Kimi's host-only echo stamp, which no wire carries (kimi_code.project_reasoning_echo).
     hidden = {HOST_CONTEXT_KIND_KEY, HOST_TEXT_SHA_KEY, *ROW_ONLY_HOST_KEYS, REVIEW_HISTORY_MESSAGE_KEY, REVIEW_CONTEXT_INDEX_KEY,
-              TOOL_RESULT_RECORD_KEY, STABLE_PREFIX_BLOCKS_KEY, DISPLAY_KEY}
+              TOOL_RESULT_RECORD_KEY, STABLE_PREFIX_BLOCKS_KEY, DISPLAY_KEY, ECHO_OWNER_KEY}
 
     def visible(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         cleaned = [project_wire_reasoning({k: v for k, v in m.items() if k not in hidden},

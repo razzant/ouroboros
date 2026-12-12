@@ -9,6 +9,8 @@ import {
     searchModels, shortName, sourceUnlisted, typedRoute, windowWords,
 } from '../modules/chat_model_routes.js';
 import { mergeModelCatalog } from '../modules/settings_catalog.js';
+import { routeFacts } from '../modules/model_list.js';
+import { applyPayload } from '../modules/i18n.js';
 
 const ASTRA = 'claudexor::codex=gpt-6-astra';
 const SOL = 'claudexor::codex=gpt-6.1-sol';
@@ -44,6 +46,30 @@ test('a room follows Main or holds one route: nothing else is a choice', () => {
     assert.ok(sameRoute({ model: 'a', use_local: false }, { model: 'a' }));
     assert.ok(!sameRoute({ model: 'a', use_local: true }, { model: 'a', use_local: false }), 'the local lane is another route');
     assert.notEqual(routeKey({ model: 'a', use_local: true }), routeKey({ model: 'a', use_local: false }));
+});
+
+test('a Kimi Code membership key is named by the connection, not by the typed model or catalog', () => {
+    const member = 'openai-compatible@my-key', generic = 'openai-compatible@kimi-code';
+    const connections = [member, generic].map((id) => ({ id, kind: 'openai-compatible', configured: true, enabled: true,
+        ...(id === member ? { profile: 'kimi-code', label: 'Kimi Code' } : {}) }));
+    const catalog = { items: [api(member, 'k3.1-pro'), api(generic, 'k3.1-pro')] };
+    const index = buildModelIndex({ catalog, connections });
+    assert.equal(index.source(member).pay, 'membership key');
+    assert.equal(describeRoute(index, { model: `${generic}::k3.1-pro` }).pay, 'paid by key');
+    const unlisted = describeRoute(buildModelIndex({ connections }), { model: `${member}::other-id` });
+    assert.equal(unlisted.pay, 'membership key');
+    assert.equal(unlisted.price, '', 'no fabricated rate or price of zero');
+    applyPayload({ language: 'ru', english: false, entries: {
+        'code:model.pay.api': { text: 'оплата по API-ключу' },
+        'code:model.pay.membership': { text: 'ключ подписки' },
+    } });
+    try {
+        assert.equal(routeFacts(unlisted), 'Kimi Code · ключ подписки');
+        assert.equal(routeFacts(index.source(member)), 'ключ подписки');
+        assert.match(routeFacts(describeRoute(index, { model: `${generic}::k3.1-pro` })), /оплата по API-ключу$/);
+    } finally {
+        applyPayload({ language: 'en', english: true, entries: {} });
+    }
 });
 
 test('the sources are the ones that can lead: subscriptions, API keys that answered or failed, the local model', () => {

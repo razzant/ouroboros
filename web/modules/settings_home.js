@@ -28,6 +28,7 @@ import { getHostModules, pageModuleCases } from './host_modules.js';
 import { LIVE_PAGES, liveAnswer, watchLivePage } from './live_pages.js';
 import { START_FAILED_LEAD, bootPhase, createHostStart, startingStatus, supervisorReady } from './host_starting_status.js';
 import { fmt, tr, translateString } from './i18n.js';
+import { modelKeyCounts } from './route_editor_primitives.js';
 import { configuredServerCount, mcpNeedsSignIn, mcpServerOn, mcpStatusSeen, refreshStatus } from './mcp_settings.js';
 import { modelCatalog, watchModelCatalog } from './model_catalog_store.js';
 import { ownSourceMark } from './model_source_mark.js';
@@ -151,15 +152,16 @@ function agentsWords(settings) {
 
 function accountsWords(accounts, settings) {
     // A document that does not list the connections says nothing about keys: no count is printed for it.
-    const keys = Array.isArray(settings?._meta?.connections) ? settings._meta.connections.filter((row) => row?.configured).length : null;
-    const keyWords = keys === null ? '' : count(keys, '{n} API key', '{n} API keys');
+    const keys = modelKeyCounts(settings);
+    const apiWords = keys && (keys.api || !keys.membership) ? count(keys.api, '{n} API key', '{n} API keys') : '';
+    const membershipWords = keys?.membership ? count(keys.membership, '{n} membership key', '{n} membership keys') : '';
     // A count of accounts comes only from a roster that was really read and holds accounts; a store that was not
     // read (or a daemon that merely runs) prints no count, and the row says its API keys alone.
     const read = accounts?.read === READ_OK && accounts.rows.length > 0;
     if (!read && keys === null) return undefined;
     const known = read ? count(accounts.rows.length, '{n} account', '{n} accounts') : '';
     // An account that needs sign-in again is the owner's move, as its line of the card says.
-    return { text: [known, keyWords].filter(Boolean).join(', '), owner: read && accounts.rows.some(needsSignIn) };
+    return { text: [known, apiWords, membershipWords].filter(Boolean).join(', '), owner: read && accounts.rows.some(needsSignIn) };
 }
 
 function toolsWords(tools) {
@@ -271,7 +273,7 @@ const fold = (text) => String(text ?? '').normalize('NFKC').toLocaleLowerCase().
  *  opens, every settings row (its name, meta, aliases, keys and its page's title, a title the page had included) and
  *  the forms skills registered. */
 export function searchEntries({ rows = ROWS, handWritten = HAND_WRITTEN, home = HOME_ROWS, doors = SEARCH_DOORS, forms = skillForms(), title = settingsTitle } = {}) {
-    const entries = [...home, ...doors].map((row) => ({ id: row.id, name: row.name, where: '', to: row.to, row: '', glyph: row.glyph,
+    const entries = [...home, ...doors].map((row) => ({ id: row.id, name: row.name, where: row.where || '', to: row.to, row: '', glyph: row.glyph,
         words: [row.name, ...(row.was || []), ...(row.aliases || [])] }));
     // A row of a page of Extensions (MCP servers, Skill sources) says where it lives now and is a door there.
     const extensions = { installed: 'Skills', tools: 'MCP servers', sources: 'Sources' };

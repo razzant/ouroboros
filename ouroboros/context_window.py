@@ -891,7 +891,7 @@ def record_refusal(usage, plan, refused_input: int = 0, basis: str = "anchored_e
     writes nothing, the measured size included: neither states a unit, and the host's estimate is no provider
     limit. A refusal typed only by the Z.ai 1261 pair while stating no token window (#3858, ``SizeRefusal.retry_only``)
     records nothing at any size either, nor does a number the refusal leaves between an input limit and a total
-    (#3334). Below an accepted input, a token limit teaches only a single-server route
+    (#3334) or a byte bound (an HTTP body). Below an accepted input, a token limit teaches only a single-server route
     (local or custom OpenAI-compatible): that server may have restarted smaller. A gateway scope does not name the
     serving endpoint; its smaller statement sizes only this round (``context_anchor._refusal_window``).
     False means the refusal did not qualify for a window observation or rebind."""
@@ -917,7 +917,7 @@ def record_refusal(usage, plan, refused_input: int = 0, basis: str = "anchored_e
     limit = refusal.token_window
     if limit and refusal.store_kind == "unknown":
         return False
-    if not limit and refusal.retry_only:
+    if not limit and (refusal.retry_only or refusal.units == "bytes"):
         return False
     if not limit:
         if (int(refused_input or 0) > 0
