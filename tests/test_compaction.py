@@ -11,7 +11,7 @@ import pytest
 
 from ouroboros import context_compaction as cc
 from tests._working_notes import (  # noqa: F401 - the fixtures this suite and its neighbours share
-    _authored, _fold, _large_unit, _note, _request, _unattributed, _undated, _unit,
+    _authored, _fold, _large_unit, _lineage, _note, _request, _unattributed, _undated, _unit,
 )
 
 
@@ -20,6 +20,15 @@ def _stamp_trace(messages, ref):
     row = messages[-1]
     row[TOOL_RESULT_RECORD_KEY] = make_tool_result_record(
         {"tool_call_id": row["tool_call_id"], "invocation_id": "fixture-invocation", "trace_ref": ref}, row["content"])
+
+
+def _read(tmp_path):
+    from ouroboros.artifacts import read_actor_source_bytes
+    return lambda ref: read_actor_source_bytes(tmp_path, "compaction", ref)
+
+
+def _restore(view, ref, tmp_path):
+    return _fold(view, replace(_authored(view, note=""), keep_unit_ids=None, restore_unit_refs=(ref,)), tmp_path)
 
 
 def test_atomic_units_require_all_and_only_contiguous_matching_results():
@@ -141,18 +150,32 @@ def test_checkpoint_failure_keeps_the_source_raw(monkeypatch, tmp_path):
     assert receipt.status == "checkpoint_failed"
 
 
-def test_a_second_fold_over_an_actor_note_keeps_its_lineage_and_a_corrupt_capsule_stays_raw(tmp_path):
+def test_a_second_fold_names_the_note_it_took_not_its_lineage_and_a_corrupt_capsule_stays_raw(tmp_path):
+    """#5320: the merged note names the note it took by its address in its own checkpoint and copies none of that
+    note's lineage; the walk through that checkpoint reaches the first note, whose address restores the read exactly."""
     messages = _large_unit("generation", "g")
+    original = cc.context_units(messages)[0]
     first, first_receipt = _fold(messages, _authored(messages, note="First account. " * 200), tmp_path)
-    named = replace(_authored(first, note="Merged account."), replace_note_ids=(cc.context_units(first)[0].unit_id,))
-    second, second_receipt = _fold(first, named, tmp_path)
+    parent = cc.context_units(first)[0]
+    second, second_receipt = _fold(first, replace(_authored(first, note="Merged account."),
+                                                  replace_note_ids=(parent.unit_id,)), tmp_path)
 
     first_meta = first[0]["content"][0]["_context_capsule"]
     second_meta = second[0]["content"][0]["_context_capsule"]
+    checkpoint = second_receipt.checkpoint_ref
     assert first_receipt.status == second_receipt.status == "applied"
     assert second_meta["generation"] == 2
-    assert set(first_meta["source_hashes"]) < set(second_meta["source_hashes"])
-    assert all(ref in second_meta["source_refs"] for ref in first_meta["source_refs"])
+    assert second_meta["source_refs"] == [
+        {"checkpoint_ref": checkpoint, "unit_id": parent.unit_id, "raw_sha256": parent.raw_sha256}, checkpoint]
+    assert set(second_meta["source_hashes"]) == {
+        parent.raw_sha256, parent.source_sha256, *(part["sha256"] for part in second_meta["parts"])}
+    assert _lineage(second_meta, _read(tmp_path)) == [second_meta, first_meta]
+    earliest = next(ref for ref in first_meta["source_refs"] if "unit_id" in ref)
+    assert earliest == {"checkpoint_ref": first_receipt.checkpoint_ref, "unit_id": original.unit_id,
+                        "raw_sha256": original.raw_sha256}
+    restored, again = _restore(second, earliest, tmp_path)
+    assert again.status == "applied" and restored[:len(second)] == second
+    assert restored[-1]["content"][0]["text"].endswith(original.source_text)
 
     corrupt = copy.deepcopy(second)
     corrupt[0]["content"][0]["_context_capsule"]["source_length_chars"] += 1
@@ -161,6 +184,89 @@ def test_a_second_fold_over_an_actor_note_keeps_its_lineage_and_a_corrupt_capsul
     corrupt_hash = copy.deepcopy(second)
     corrupt_hash[0]["content"][0]["_context_capsule"]["source_hashes"][0] = "broken"
     assert cc._atomic_units(corrupt_hash) == ()
+
+
+def test_repeated_folds_keep_one_lineage_size_and_still_reach_every_generation_and_the_first_read(tmp_path):
+    """#5320 growth bound: each fold takes the last note and one new traced read. From the second fold on the note,
+    the receipt's refs and its capsule refs keep one size, the newest note names no earlier checkpoint, and the walk
+    through the checkpoints still reaches every earlier note, every trace and the first read's exact source."""
+    reads = [_large_unit(f"read-{index}", "abcdef"[index]) for index in range(6)]
+    traces = [{"path": f"calls/read-{index}.json", "sha256": str(index) * 64} for index in range(6)]
+    for read, trace in zip(reads, traces):
+        _stamp_trace(read, trace)
+    first_read = cc.context_units(reads[0])[0]
+    view, metas, sizes = [], [], []
+    for index, read in enumerate(reads):
+        view = [*view, *read]
+        named = tuple(unit.unit_id for unit in cc.context_units(view, scope="dialogue") if unit.generation)
+        view, receipt = _fold(view, replace(_authored(view, note=f"Account {index}. " * 50),
+                                            replace_note_ids=named), tmp_path)
+        assert receipt.status == "applied" and len(view) == 1
+        metas.append(view[0]["content"][0]["_context_capsule"])
+        sizes.append((len(metas[-1]["source_refs"]), len(metas[-1]["source_hashes"]), len(receipt.source_refs),
+                      sum(len(ref["source_refs"]) + len(ref["source_hashes"]) for ref in receipt.capsule_refs)))
+
+    assert [size[0] for size in sizes] == [3, 4, 4, 4, 4, 4] and len(set(sizes[1:])) == 1
+    assert not any(meta["checkpoint_ref"] in metas[-1]["source_refs"] for meta in metas[:-1])
+    chain = _lineage(metas[-1], _read(tmp_path))
+    assert chain == metas[::-1]
+    assert all(any(trace in meta["source_refs"] for meta in chain) for trace in traces)
+    earliest = next(ref for ref in chain[-1]["source_refs"] if "unit_id" in ref)
+    assert earliest == {"checkpoint_ref": metas[0]["checkpoint_ref"], "unit_id": first_read.unit_id,
+                        "raw_sha256": first_read.raw_sha256}
+    restored, again = _restore(view, earliest, tmp_path)
+    assert again.status == "applied" and restored[-1]["content"][0]["text"].endswith(first_read.source_text)
+    for wrong in ({"checkpoint_ref": metas[-1]["checkpoint_ref"]}, {"raw_sha256": "0" * 64}):
+        unchanged, refused = _restore(view, {**earliest, **wrong}, tmp_path)
+        assert unchanged is view and refused.status == "source_unavailable"  # only its checkpoint and exact bytes
+
+
+def test_a_fold_over_two_named_notes_reaches_both_and_never_their_unnamed_neighbour(tmp_path):
+    """#5320: notes P and Q taken together are named by their addresses in this fold's checkpoint, and each walk
+    reaches its own first read; the note R left in place stays byte for byte and outside the new note's lineage."""
+    notes = [_note(tmp_path, f"{name.upper()}: an earlier finding.", name) for name in ("p", "q", "r")]
+    before = copy.deepcopy(notes)
+    view = [*notes, *_large_unit("read", "z")]
+    units = cc.context_units(view, scope="dialogue")
+    folded, receipt = _fold(view, replace(_authored(view, note="P and Q agree with the read."),
+                                          replace_note_ids=(units[0].unit_id, units[1].unit_id)), tmp_path)
+
+    assert receipt.status == "applied" and len(folded) == 2 and folded[1] == before[2]
+    meta = folded[0]["content"][0]["_context_capsule"]
+    p, q, r = (note["content"][0]["_context_capsule"] for note in before)
+    assert meta["source_refs"] == [*({"checkpoint_ref": receipt.checkpoint_ref, "unit_id": unit.unit_id,
+                                       "raw_sha256": unit.raw_sha256} for unit in (units[0], units[1], units[3])),
+                                   receipt.checkpoint_ref]
+    chain = _lineage(meta, _read(tmp_path))
+    assert chain == [meta, p, q] and r not in chain
+    for parent, call_id in ((p, "p"), (q, "q")):
+        restored, again = _restore(folded, next(ref for ref in parent["source_refs"] if "unit_id" in ref), tmp_path)
+        assert again.status == "applied" and f"-result-tail-{call_id}" in restored[-1]["content"][0]["text"]
+
+
+def test_a_note_with_an_older_flat_lineage_still_folds_and_its_walk_reaches_the_first_read(tmp_path):
+    """Mixed chain (#5320): a note as an earlier release wrote it, its parent's whole lineage copied in, stays a valid
+    note; the next fold names it by address alone, and the walk through it still reaches the parent and the read."""
+    source = _large_unit("first", "f")
+    first, _ = _fold(source, _authored(source, note="First account."), tmp_path)
+    parent = first[0]["content"][0]["_context_capsule"]
+    second, _ = _fold(first, replace(_authored(first, note="Second account."),
+                                     replace_note_ids=(cc.context_units(first)[0].unit_id,)), tmp_path)
+    flat = copy.deepcopy(second[0])
+    meta = flat["content"][0]["_context_capsule"]
+    meta["source_refs"] = list(cc._unique_refs([*parent["source_refs"], *meta["source_refs"]]))
+    meta["source_hashes"] = list(cc._unique_strings([*parent["source_hashes"], *meta["source_hashes"]]))
+    assert cc._capsule_metadata(flat)[1] == meta
+    view = [flat, *_large_unit("next", "n")]
+    third, receipt = _fold(view, replace(_authored(view, note="Third account."),
+                                         replace_note_ids=(cc.context_units(view)[0].unit_id,)), tmp_path)
+
+    newest = third[0]["content"][0]["_context_capsule"]
+    assert receipt.status == "applied" and not any(ref in newest["source_refs"] for ref in parent["source_refs"])
+    assert not set(parent["source_hashes"]) & set(newest["source_hashes"])
+    assert _lineage(newest, _read(tmp_path)) == [newest, meta, parent]
+    restored, again = _restore(third, next(ref for ref in parent["source_refs"] if "unit_id" in ref), tmp_path)
+    assert again.status == "applied" and "-result-tail-first" in restored[-1]["content"][0]["text"]
 
 
 def test_count_only_compact_context_answers_authored_note_required_and_advertises_no_helper():
@@ -286,6 +392,15 @@ def test_keep_selection_folds_host_sources_but_only_named_notes(tmp_path, source
     assert receipt.selected_unit_ids == tuple(unit.unit_id for unit in units[len(notes):])
     assert folded[:len(notes)] == notes and len(folded) == len(notes) + 1
     assert "-result-tail-original" not in json.dumps(folded)
+    # The new note names the host source by its place in this checkpoint, none of that source's own addresses; from
+    # it the walk reaches the source, and a restored or emergency body's own address still restores the first read.
+    note = cc._capsule_metadata(folded[-1])[1]
+    _, source = _lineage(note, _read(tmp_path))
+    assert source == cc._capsule_metadata(host)[1]
+    assert not any(ref in note["source_refs"] for ref in source["source_refs"])
+    if source_kind != "emergency_host_rows":  # host rows are read by their path, never restored as a unit
+        restored, receipt = _restore(folded, next(ref for ref in source["source_refs"] if "unit_id" in ref), tmp_path)
+        assert receipt.status == "applied" and restored[-1]["content"][0]["text"].endswith(original.source_text)
 
 
 def test_named_notes_merge_into_a_new_note_that_keeps_their_restorable_addresses(tmp_path):
