@@ -201,6 +201,12 @@ def status(story: List[Mapping[str, Any]]) -> Dict[str, int]:
     return {"tellings": count} if count else {}
 
 
+def count_words(story_status: Mapping[str, Any]) -> str:
+    """What the story's line of counts adds after its parts once the story holds a telling: how many act (those
+    another telling holds too, as a folded page is counted among the pages). A story without one adds nothing."""
+    return f"; tellings: {story_status['tellings']}" if story_status.get("tellings") else ""
+
+
 def order_lines(story_status: Mapping[str, Any]) -> List[str]:
     """The story's line about tellings, when the view holds one."""
     return [ORDER_LINE] if story_status.get("tellings") else []

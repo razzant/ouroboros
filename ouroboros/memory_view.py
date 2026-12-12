@@ -1215,10 +1215,11 @@ def _rooms_line(rooms: List[Dict[str, Any]]) -> str:
 
 
 def _pages_line(status: Mapping[str, Any]) -> str:
-    """The story's standing last line: my pages (and when I last sealed one), a helper's drafts, parts; zeros say zeros."""
+    """The story's standing last line: my pages (and when I last sealed one), a helper's drafts, parts, and my
+    tellings from the first one on; zeros say zeros."""
     latest = f" (latest {status['latest_by_me']})" if status.get("latest_by_me") else ""
     return (f"Pages sealed by me: {status.get('pages_by_me', 0)}{latest}; drafted by a helper: "
-            f"{status.get('helper_pages', 0)}; parts: {status.get('parts', 0)}.")
+            f"{status.get('helper_pages', 0)}; parts: {status.get('parts', 0)}{tellings.count_words(status)}.")
 
 
 STORY_STEPS = ("F3", "F5l", "F5", "F5a", "F7")  # F7 affects only the story's human quotes

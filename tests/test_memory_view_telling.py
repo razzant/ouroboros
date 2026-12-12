@@ -56,6 +56,8 @@ def test_a_telling_stands_whole_in_my_story_where_it_was_written_and_the_old_rec
                               expected_sequence=store.room_head("1")).record["id"]
     old, before, _room = story_of(tmp_path)
     assert tellings.ORDER_LINE not in before and "tellings" not in old.legacy_blocks  # a story without one says nothing
+    counts = next(line for line in before.split("\n") if line.startswith("Pages sealed by me: "))
+    assert counts.endswith("; parts: 1.") and "tellings" not in counts
     ctx = ctx_for(tmp_path, "close001")
     read_rows(ctx, 1, rows[4], rows[5])
     words = "The matter as it stands.\n\nIts second paragraph, kept whole: nothing of it is a lead or an address."
@@ -72,8 +74,10 @@ def test_a_telling_stands_whole_in_my_story_where_it_was_written_and_the_old_rec
             in drawn.split("\n"))
     # The story's opening lines are the same bytes, and one line about tellings follows them from the first one on.
     assert text.split("\n")[:4] == ["## My story", "", mv._STORY_INTRO, tellings.ORDER_LINE]
-    # Nothing else moved: without the telling's block and that line the story is the one from before, byte for byte.
-    assert without(text, told).replace("\n" + tellings.ORDER_LINE, "") == before
+    # The line that counts my pages and parts counts my tellings from the first one on, in its own style.
+    assert counts[:-1] + "; tellings: 1." in text.split("\n") and counts not in text.split("\n")
+    # Nothing else moved: without the telling's block, that line and that count the story is the one from before.
+    assert without(text, told).replace("\n" + tellings.ORDER_LINE, "").replace("; tellings: 1.", ".") == before
     # It stands in the trailing zone by the order of writing: after the page sealed before it, before the one after;
     # the part, a settled retelling, keeps the lead.
     later = mind_page(tmp_path, 1, rows[6], rows[7], "A page sealed after the telling.")
@@ -644,3 +648,28 @@ def test_a_retold_section_under_a_telling_counts_as_folded_and_is_open_again_whe
     assert store.decide(told, False, shared.MIND, "told wrongly").ok
     again, story_again, _room = story_of(tmp_path)
     assert story_again == story_before and progress(again) == (0, 1, 1)
+
+
+def test_the_storys_line_of_counts_counts_every_acting_telling_and_none_once_they_are_withdrawn(tmp_path):
+    from tests.test_memory_reading_follows_delivery import read
+
+    _install(tmp_path)
+    store = ChronicleStore(tmp_path)
+    rows = [say(tmp_path, 30 + n, f"word {n}") for n in range(4)]
+
+    def counts():
+        return next(line for line in story_of(tmp_path)[1].split("\n") if line.startswith("Pages sealed by me: "))
+
+    plain = counts()
+    assert "tellings" not in plain
+    ctx = ctx_for(tmp_path, "close001")
+    read_rows(ctx, 1, rows[0], rows[3])
+    first = tell(ctx, text="The first telling.", over=[span(rows[0], rows[1])])["node_id"]
+    read(ctx, call_id="t0", node_id=first)
+    second = tell(ctx, text="A telling over the first.", over=[first, span(rows[2], rows[3])])["node_id"]
+    # The one another telling holds still acts and is counted, as a folded page is counted among the pages.
+    assert store.holder_of(first) == second and counts() == plain[:-1] + "; tellings: 2."
+    assert store.decide(second, False, shared.MIND, "told wrongly").ok
+    assert counts() == plain[:-1] + "; tellings: 1."
+    assert store.decide(first, False, shared.MIND, "told wrongly").ok
+    assert counts() == plain  # none left: the line is the bytes it was
