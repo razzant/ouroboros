@@ -79,6 +79,7 @@ def test_a_held_head_changes_c_before_the_assignment_and_keeps_a_prime_d_and_b(r
     from ouroboros.context_fit import seal_task_transcript
     from ouroboros.llm import LLMClient
     from ouroboros.llm_claudexor import _request
+    from ouroboros.llm_messages import SHARED_HEAD_KEY
 
     env, memory = _make_env_and_memory(tmp_path)
     monkeypatch.setattr(context, "utc_now_iso", lambda: "2026-11-18T20:00:00Z")
@@ -143,9 +144,12 @@ def test_a_held_head_changes_c_before_the_assignment_and_keeps_a_prime_d_and_b(r
 
     old_items, new_items = [_request({"source": "codex", "resolved_model": "gpt-6"}, rows, tools, {})["messages"]
                             for rows in (before, after)]
-    assert old_items[:stable] == new_items[:stable] and all(row["role"] == "system" for row in new_items[:stable])
-    assert heading not in str(old_items[stable]) and head in str(new_items[stable])
-    assert old_items[stable + 1:] == new_items[stable + 1:] and new_items[stable + 1]["content"] == task["text"]
+    # An item-end cache takes B as its declared shared head and my story, two items holding its bytes between them.
+    lead = stable + (SHARED_HEAD_KEY in new_blocks[stable - 1])
+    assert old_items[:lead] == new_items[:lead] and all(row["role"] == "system" for row in new_items[:lead])
+    assert "".join(row["content"][0]["text"] for row in new_items[stable - 1:lead]) == new_blocks[stable - 1]["text"]
+    assert heading not in str(old_items[lead]) and head in str(new_items[lead])
+    assert old_items[lead + 1:] == new_items[lead + 1:] and new_items[lead + 1]["content"] == task["text"]
 
 
 def test_build_llm_messages_repartitions_stable_vs_dynamic_sections():

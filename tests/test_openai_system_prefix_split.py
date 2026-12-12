@@ -49,6 +49,7 @@ from ouroboros.llm_attempt import openai_family_model, openai_family_route
 from ouroboros.llm_messages import (
     HOST_CONTEXT_NOTICE_AFTER_TASK,
     HOST_CONTEXT_NOTICE_BEFORE_TASK,
+    SHARED_HEAD_KEY,
     STABLE_PREFIX_BLOCKS_KEY,
     SYSTEM_PREFIX_SPLIT_PLACEMENTS,
     split_leading_system_prefix,
@@ -450,6 +451,86 @@ def test_keep_marked_keeps_only_leading_marked_blocks_as_separate_system_items(s
             whole = copy.deepcopy(messages)
             whole[0]["content"][2]["cache_control"] = {"type": "ephemeral"}
             assert split_leading_system_prefix(whole, keep_marked=True) == (whole, 0)
+
+
+SHARED = "identity, helpers and connections\n\n"  # resident memory's head with the blank line that joins my story
+STORY = "## My story\n\npage one"
+
+
+def _resident(story: str = STORY, shared: str = SHARED, **declared):
+    """Main's shape: governance, resident memory declaring its shared head, the changing block."""
+    blocks = _system_blocks(memory=shared + story)
+    blocks[1][SHARED_HEAD_KEY] = {"chars": len(shared), "story_whole": True, **declared}
+    return [{"role": "system", "content": blocks, STABLE_PREFIX_BLOCKS_KEY: 2}, {"role": "user", "content": TASK}]
+
+
+def test_resident_memory_goes_as_its_shared_head_and_my_story_in_two_leading_items(subtests, monkeypatch):
+    """Pins ``_item_blocks`` in ``split_leading_system_prefix``: a declared block that declares its shared head
+    (``SHARED_HEAD_KEY``) is sent as two leading system items, head then story, which hold its text between them, so a
+    newly sealed page changes the story's item and nothing before it. With the cut removed the head and the story are
+    one item again and the page changes it whole, identity and connections included, so an item-end cache re-enters
+    at the governance item's end. The other direction: a route whose marks are breakpoints (``keep_marked``), a block
+    that declares no usable head and the local server's projection keep the block in one piece, and a wire that has
+    no reader of the declaration sends what it sends without it (the Anthropic layout reads it for its own cut:
+    ``tests/test_message_cache_boundary.py``)."""
+    from ouroboros.llm_claudexor import _request
+    from ouroboros.llm_messages import project_local_system_prefix
+
+    messages = _resident()
+    before = copy.deepcopy(messages)
+    projected, moved = split_leading_system_prefix(messages)
+
+    assert messages == before and moved == 1
+    assert [message["role"] for message in projected] == ["system", "system", "system", "user", "user"]
+    assert [_system_texts(message) for message in projected[:3]] == [[STABLE], [SHARED], [STORY]]
+    assert projected[3]["content"] == _notice(HOST_CONTEXT_NOTICE_BEFORE_TASK, EVIDENCE) and projected[4] == before[1]
+    # The block's one mark stays at its end and the declaration is spent: neither item claims a head of its own.
+    assert projected[1]["content"] == [{"type": "text", "text": SHARED}]
+    assert projected[2]["content"] == [{"type": "text", "text": STORY, "cache_control": {"type": "ephemeral"}}]
+    assert split_leading_system_prefix(projected) == (projected, 0), "a projected copy is never split again"
+
+    later, _ = split_leading_system_prefix(_resident(STORY + "\n\npage two"))  # a newly sealed page joins the end
+    assert later[:2] == projected[:2] and later[3:] == projected[3:]
+    assert _system_texts(later[2]) == [STORY + "\n\npage two"]
+
+    whole = [[STABLE], [SHARED + STORY]]
+    kept, kept_moved = split_leading_system_prefix(messages, keep_marked=True)
+    assert kept_moved == 1 and [_system_texts(message) for message in kept[:2]] == whole
+    assert kept[1]["content"] == [before[0]["content"][1]] and kept[2]["role"] == "user"
+    undeclared = copy.deepcopy(before)
+    del undeclared[0]["content"][1][SHARED_HEAD_KEY]
+    degenerate = {"none": undeclared, "zero": _resident(chars=0), "all": _resident(chars=len(SHARED + STORY)),
+                  "past": _resident(chars=len(SHARED + STORY) + 1), "bool": _resident(chars=True),
+                  "text": _resident(chars=str(len(SHARED))), "blank head": _resident(shared="\n\n"),
+                  "blank story": _resident(story=" \n")}
+    for name, shape in degenerate.items():
+        with subtests.test(declaration=name):
+            sent, sent_moved = split_leading_system_prefix(shape)
+            assert sent_moved == 1 and [message["role"] for message in sent] == ["system", "system", "user", "user"]
+            assert sent[1]["content"] == [shape[0]["content"][1]], "the block itself, as before"
+
+    # The local server's one system message is another projection: resident memory stays one block there.
+    local, local_moved, _fact = project_local_system_prefix(messages)
+    assert local_moved == 1 and _system_texts(local[0]) == [STABLE, SHARED + STORY]
+
+    # On the wire: the Codex request and direct OpenAI carry the two items; OpenRouter's explicit breakpoints and
+    # the families that never read the declaration send exactly what the same messages send without it.
+    target = _codex_target()
+    wire = _request(target, messages, None, dict(_CODEX_PARAMETERS))["messages"]
+    assert wire[:3] == [{"role": "system", "content": [{"type": "text", "text": text}]} for text in (STABLE, SHARED, STORY)]
+    assert wire[3] == {"role": "user", "content": _notice(HOST_CONTEXT_NOTICE_BEFORE_TASK, EVIDENCE)}
+    assert target["wire_layout"] == {"system_prefix_split": True, "moved_blocks": 1}
+    client = LLMClient(api_key="unused")
+    direct = _build(client, _target(monkeypatch, client, "openai::gpt-6-sol", {"OPENAI_API_KEY": "unused"}), messages)
+    assert direct["messages"][:4] == wire[:4]
+    unread = [route for route in _OTHER_FAMILY_ROUTES if not route[0].startswith("anthropic/")]
+    for model, env in [("openai/gpt-6-sol", _OPENROUTER), *unread]:
+        with subtests.test(model=model, env=env), monkeypatch.context() as monkeypatch:
+            sent = _build(client, _target(monkeypatch, client, model, env), messages)
+            same = _build(client, _target(monkeypatch, client, model, env), undeclared)
+            assert sent == same, "a declared head changes no byte of this route's request"
+            assert SHARED + STORY in json.dumps(sent["messages"], ensure_ascii=False).replace("\\n", "\n")
+    assert messages == before
 
 
 # ---------------------------------------------------------------------------

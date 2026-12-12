@@ -1362,8 +1362,10 @@ def _codex_wire(messages):
 
 @pytest.mark.parametrize("book", [False, True])
 def test_codex_keeps_identity_and_my_story_in_the_leading_system_group(tmp_path, book):
-    """A', optional D and B remain system items; only C becomes a notice."""
-    from ouroboros.llm_messages import HOST_CONTEXT_NOTICE_BEFORE_TASK
+    """A', optional D and B remain system items, B as two: its shared head (identity, helpers, connections), then my
+    story, which hold its bytes between them; only C becomes a notice. A page appended to my story changes the last of
+    those items and none before it, so an item-end cache still reads the head (``llm_messages._item_blocks``)."""
+    from ouroboros.llm_messages import HOST_CONTEXT_NOTICE_BEFORE_TASK, SHARED_HEAD_KEY
     from tests.test_memory_view_story import _page
 
     env, memory, _rooms = world(tmp_path)
@@ -1371,11 +1373,13 @@ def test_codex_keeps_identity_and_my_story_in_the_leading_system_group(tmp_path,
     messages, _cap = _messages(env, memory, task)
     wire, target = _codex_wire(messages)
     stable, c = messages[0]["content"][:-1], messages[0]["content"][-1]["text"]
-    boundary = len(stable)
+    b, head = stable[-1]["text"], stable[-1][SHARED_HEAD_KEY]["chars"]
+    items = [*(block["text"] for block in stable[:-1]), b[:head], b[head:]]
+    boundary = len(items)
     assert [message["role"] for message in wire] == ["system"] * boundary + ["user", "user"]
     assert target["wire_layout"] == {"system_prefix_split": True, "moved_blocks": 1}
-    assert [item["content"] for item in wire[:boundary]] == [[{"type": "text", "text": block["text"]}] for block in stable]
-    assert "## My story" in wire[boundary - 1]["content"][0]["text"]
+    assert [item["content"] for item in wire[:boundary]] == [[{"type": "text", "text": text}] for text in items]
+    assert "## My story" in wire[boundary - 1]["content"][0]["text"] and "## My story" not in wire[boundary - 2]["content"][0]["text"]
     assert any(item["content"][0]["text"].startswith("## DEVELOPMENT.md\n") for item in wire[:boundary]) == book
     notice = wire[boundary]["content"]
     assert HOST_CONTEXT_NOTICE_BEFORE_TASK in notice and notice.endswith(c)
@@ -1392,20 +1396,25 @@ def test_codex_keeps_identity_and_my_story_in_the_leading_system_group(tmp_path,
 
     _page(memory.drive_root, "1", 11, 12, text="A page appended to my story.")
     paged, _target = _codex_wire(_messages(env, memory, task)[0])
+    # The story's item alone: identity, helpers and connections, the item before it, keep their bytes.
     assert paged[:boundary - 1] == wire[:boundary - 1] and paged[boundary - 1] != wire[boundary - 1]
+    assert paged[boundary - 2]["content"][0]["text"] == b[:head]
     assert "A page appended to my story." in paged[boundary - 1]["content"][0]["text"]
 
 
 @pytest.mark.parametrize("book", [False, True])
 def test_direct_openai_and_openrouter_keep_all_stable_items_and_one_notice(tmp_path, monkeypatch, book):
+    """Direct OpenAI, a wire without marks, takes B as its shared head and my story (two items); OpenRouter, whose
+    marks are breakpoints, keeps every marked block one item with its mark."""
     from ouroboros.llm import LLMClient
-    from ouroboros.llm_messages import HOST_CONTEXT_NOTICE_BEFORE_TASK
+    from ouroboros.llm_messages import HOST_CONTEXT_NOTICE_BEFORE_TASK, SHARED_HEAD_KEY
 
     monkeypatch.setattr(LLMClient, "_SUPPORTED_PARAMS_FETCHED", True, raising=False)
     monkeypatch.setattr("ouroboros.pricing._fetch_live_rows", lambda *_a, **_kw: {})
     env, memory, _rooms = world(tmp_path)
     messages, _cap = _messages(env, memory, {**MAIN, **(REQUIRED if book else {})})
     stable, c = messages[0]["content"][:-1], messages[0]["content"][-1]["text"]
+    b, head = stable[-1]["text"], stable[-1][SHARED_HEAD_KEY]["chars"]
     assert any(block["text"].startswith("## DEVELOPMENT.md\n") for block in stable) == book
     tools = [{"type": "function", "function": {"name": "probe", "parameters": {"type": "object", "properties": {}}}}]
     client = LLMClient(api_key="unused")
@@ -1415,10 +1424,12 @@ def test_direct_openai_and_openrouter_keep_all_stable_items_and_one_notice(tmp_p
         payload = client._build_remote_kwargs(target, copy.deepcopy(messages), "high", 512, "auto", None, tools,
                                              skip_capability_fetch=True)
         client._normalize_payload_cache_ttl(target, payload)
-        wire, boundary = payload["messages"], len(stable)
+        marked = key == "OPENROUTER_API_KEY"
+        items = [*(block["text"] for block in stable[:-1]), *([b] if marked else [b[:head], b[head:]])]
+        wire, boundary = payload["messages"], len(items)
         assert [message["role"] for message in wire] == ["system"] * boundary + ["user", "user"], model
-        assert [message["content"][0]["text"] for message in wire[:boundary]] == [block["text"] for block in stable]
-        assert all(("cache_control" in message["content"][0]) == (key == "OPENROUTER_API_KEY") for message in wire[:boundary])
+        assert [message["content"][0]["text"] for message in wire[:boundary]] == items
+        assert all(("cache_control" in message["content"][0]) == marked for message in wire[:boundary])
         assert all("cache_control" not in tool for tool in payload["tools"])
         assert HOST_CONTEXT_NOTICE_BEFORE_TASK in wire[boundary]["content"] and wire[boundary]["content"].endswith(c)
         assert target["wire_layout"] == {"system_prefix_split": True, "moved_blocks": 1}

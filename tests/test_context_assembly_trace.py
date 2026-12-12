@@ -59,6 +59,14 @@ def test_assembled_sources_survive_split_and_unverified_placement_is_named(tmp_p
         assert [block['status'] for block in recorded] == ['located'] * 3 + [
             'position_unverified' if edited else 'located']
         if not edited:
+            # Resident memory goes as two leading items there, its shared head and my story (``_item_blocks``): its
+            # witness is located by both ranges, which hold its text between them, and C's notice one item later.
+            assert [message['role'] for message in current] == ['system'] * 4 + ['user'] * 2
+            memory = recorded[2]
+            assert (memory['prepared_text']['path'], memory['continued_text']['path']) == (
+                '$.messages[2].content[0].text', '$.messages[3].content[0].text')
+            assert current[2]['content'][0]['text'] + current[3]['content'][0]['text'] == blocks[2]['text']
+            assert 'continued_text' not in recorded[1], 'a block sent whole has one range'
             span = recorded[-1]['prepared_text']
             text = current[-2]['content'][span['start_char']:span['end_char']]
             assert text == blocks[-1]['text']
