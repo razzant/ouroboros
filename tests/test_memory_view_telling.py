@@ -334,3 +334,52 @@ def test_a_storyless_view_addresses_its_rooms_one_conversation_telling_and_never
     assert wide not in {ident for _step, ident, *_ in table.listed}
     short = mv.render_room(snapshot, table.level({("F4", page), ("F4", inside)}))  # every F4 form this view lists
     assert "Inside one conversation." not in short and "Across two conversations. " + (KEPT * 6).strip() in short
+
+
+# --- changes below a telling show beside it, as beside an account -------------------------------------------------
+
+def test_a_record_changed_after_a_telling_froze_it_shows_beside_the_telling_and_its_words_stay(tmp_path):
+    from ouroboros.memory_form_facts import _rendered_changes
+    from ouroboros.tools.chronicle import publish_covered_page
+    from tests.test_memory_reading_follows_delivery import read
+    from tests.test_memory_view_day0 import LIGHT
+
+    _install(tmp_path)
+    store = ChronicleStore(tmp_path)
+    rows = [say(tmp_path, 30 + n, f"word {n}") for n in range(6)]
+    mine = mind_page(tmp_path, 1, rows[0], rows[1], "My page, as first written.")
+    drafts = []
+    for n in (2, 3):
+        result = publish_covered_page(tmp_path, store, LIGHT, "1", f"A helper's draft {n}.", span(rows[n], rows[n]))[0]
+        assert result.ok, result
+        drafts.append(result.record["id"])
+    untouched = mind_page(tmp_path, 1, rows[4], rows[4], "A page nothing changes.")
+    ctx = ctx_for(tmp_path, "close001")
+    for n, ident in enumerate((mine, *drafts, untouched)):
+        read(ctx, call_id=f"n{n}", node_id=ident)
+    words = "What the three records said, in my words. " + LEFT_OUT * 3
+    told = tell(ctx, text=words, over=[mine, *drafts])["node_id"]
+    still = tell(ctx, text="Over the page nothing changes.", over=[untouched])["node_id"]
+    snapshot, before, _room = story_of(tmp_path)
+    assert "- source:" not in before and "not in this telling" not in before  # nothing changed yet: nothing is said
+    fix = store.correct(mine, "A correction I signed later.", shared.MIND)
+    assert fix.ok and store.decide(drafts[0], False, shared.MIND, "not what happened").ok
+    assert store.decide(drafts[1], True, shared.MIND, "matches the rows").ok
+    snapshot, text, _room = story_of(tmp_path)
+    entry, drawn = entry_of(snapshot, told), block(text, told)
+    assert entry["text"] == words and mv._indented(words) in drawn  # the telling's own words are never rewritten
+    label = entry["sources"][0]["room_label"]
+    assert f"- source: page {mine} of {label}, revision {mine}; memory_read(node_id='{mine}', revision='{mine}')" in drawn
+    assert f"- later correction of its source {mine} (not in this telling):\n  A correction I signed later." in drawn
+    assert f"- my later rejection of its source {drafts[0]} (not in this telling):\n  not what happened" in drawn
+    assert f"- its source {drafts[1]}, a draft then, I have since accepted" in drawn
+    assert block(text, still) == block(before, still)  # a telling nothing changed under is the same bytes
+    # As its lead it keeps them beside it; as an address it carries none, as a part's address carries none.
+    lead = mv.render_story(snapshot, mv.FloorLevel((("F5l", (told,)),)))
+    assert "A correction I signed later." in lead and LEFT_OUT.strip() not in lead
+    assert "A correction I signed later." not in mv.render_story(snapshot, mv.FloorLevel((("F5", (told,)),)))
+    # The composition map names each printed change by its own reader, and none for the address.
+    changes = _rendered_changes("story_record", "whole", entry)
+    assert {"kind": "correction", "target": mine, "id": fix.record["id"]}.items() <= changes[0].items()
+    assert [change["kind"] for change in changes] == ["correction", "rejection", "acceptance"]
+    assert _rendered_changes("story_record", "address", entry) == [] and _rendered_changes("story_record", "whole", entry_of(snapshot, still)) == []

@@ -198,10 +198,13 @@ def _rendered_changes(kind, form, source):
     A nested change keeps both readers: the change's, and the frozen revision its citing edge names
     (``source_change_lines``); a directly cited draft's later acceptance names its decision where captured."""
     if kind == "story_record" and form != "address" or kind == "room_record" and form == "whole" and "stamp" in source:
-        return [_change(fix["kind"], fix.get("id"), fix["target"]) for fix in source.get("fixes") or ()]
-    if kind != "account":
+        changes = [_change(fix["kind"], fix.get("id"), fix["target"]) for fix in source.get("fixes") or ()]
+        if source.get("kind") != "telling":  # a telling's held records stand beside it as an account's sources do
+            return changes
+    elif kind != "account":
         return []
-    changes = [_change(fix["kind"], fix.get("id"), fix["target"]) for fix in source.get("told_fixes") or ()]
+    else:
+        changes = [_change(fix["kind"], fix.get("id"), fix["target"]) for fix in source.get("told_fixes") or ()]
     for src in source.get("sources") or ():
         if src.get("missing"):
             continue

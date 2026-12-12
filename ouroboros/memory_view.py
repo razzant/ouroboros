@@ -439,7 +439,7 @@ def _story_pages(store: ChronicleStore, label: Callable[..., str], units: Mappin
             "status": str(record.get("status") or ""), "signer": draft_signer(record.get("author")),
             "stamp": stamp_summary(record.get("host_stamp")), "fixes": _fixes(store, record, fixes),
             "terminal_links": terminal_links(store.data_root, record, terminal_cache), "quotes": record.get("quotes") or [],
-            **tellings.facts(record)}))
+            **tellings.facts(record, label, fixes, acceptances)}))
     told = {**told_map([entry for _key, entry in keyed if entry["kind"] == "account"]), **tellings.held(records)}
     ordered = sorted(keyed, key=lambda pair: (1, pair[0][1]) if pair[1]["kind"] in ("page", "telling") else (0, *pair[0]))
     # The floor spends the oldest covered period first, independently of publication order in B.
@@ -1049,7 +1049,7 @@ def _page_label(entry: Mapping[str, Any]) -> str:
     attribution = (f" (draft by {entry.get('signer') or 'Light'}, not yet accepted)"
                    if entry.get('status') == 'draft' else '')
     missing = " (record opening, no lead)" if "lead_rule" not in entry else ""
-    return "\n".join([_page_pointer(entry) + attribution + missing, _indented(said), *_fix_lines(entry)])
+    return "\n".join([_page_pointer(entry) + attribution + missing, _indented(said), *_fix_lines(entry), *tellings.change_lines(entry)])
 
 
 def _page_short(entry, gone=(), *, lead=False):

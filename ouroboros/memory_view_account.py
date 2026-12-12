@@ -61,16 +61,17 @@ def source_change_lines(src: Mapping[str, Any]) -> List[str]:
     return lines
 
 
-def story_change_lines(src: Mapping[str, Any]) -> List[str]:
+def story_change_lines(src: Mapping[str, Any], of: str = "account") -> List[str]:
     """The story's form of ``source_change_lines``: the same changes in the same order, every signed text, path,
     signer, time and revision fact kept, with each id printed once. The two readers and "original account text
     unchanged" are stated once for the source; a chain names the hops it shares with the chain before it by their
-    count. ``memory_read`` of the account prints the full form."""
+    count. ``memory_read`` of the account prints the full form. ``of``: the record whose source it is (a telling's
+    held record changes beside the telling the same way)."""
     changes = src.get("nested_changes") or ()
     if not changes:
         return []
     lines = [f"- {len(changes)} later change{'' if len(changes) == 1 else 's'} inside its nested sources, original "
-             "account text unchanged; memory_read(node_id='<change id>') reads a change, memory_read(node_id='<nested "
+             f"{of} text unchanged; memory_read(node_id='<change id>') reads a change, memory_read(node_id='<nested "
              "source id>', revision='<cited revision>') its nested source as cited (a part member without revision); "
              "a chain's \"(first N as above)\" is the first N hops of the chain above it"]
     above: List[str] = []
@@ -87,8 +88,9 @@ def story_change_lines(src: Mapping[str, Any]) -> List[str]:
     return lines
 
 
-def _source_lines(entry: Mapping[str, Any]) -> List[str]:
-    """Only changed or unavailable source facts; unchanged composition lives in the account reader."""
+def _source_lines(entry: Mapping[str, Any], of: str = "account") -> List[str]:
+    """Only changed or unavailable source facts; unchanged composition lives in the account reader. ``of``: the
+    kind of the record that froze them (an account's sources, a telling's held records)."""
     lines = []
     for src in entry.get("sources") or ():
         where = src.get("room_label") or f"room {src.get('room_id')}"
@@ -104,15 +106,15 @@ def _source_lines(entry: Mapping[str, Any]) -> List[str]:
         if not src.get("revision_known"):
             lines.append(f"  that revision of {src['id']} is not in this chronicle; its current one is {src.get('current_revision')}")
         for fix in src.get("later_fixes") or ():
-            lines.append(f"- later correction of its source {src['id']} (not in this account):\n{indented(fix)}")
+            lines.append(f"- later correction of its source {src['id']} (not in this {of}):\n{indented(fix)}")
         if now == "rejected" and then != "rejected":
-            lines.append(f"- my later rejection of its source {src['id']} (not in this account):\n"
+            lines.append(f"- my later rejection of its source {src['id']} (not in this {of}):\n"
                          + indented(src.get("rejection") or "reason not read"))
         elif then == "draft" and now == "accepted":
             lines.append(f"- its source {src['id']}, a draft then, I have since accepted")
         if src.get("folded_into"):
-            lines.append(f"- its source {src['id']} has since been folded into part {src['folded_into']} (not in this account)")
-        lines.extend(story_change_lines(src))
+            lines.append(f"- its source {src['id']} has since been folded into part {src['folded_into']} (not in this {of})")
+        lines.extend(story_change_lines(src, of))
     return lines
 
 
@@ -190,18 +192,7 @@ def account_entries(store: ChronicleStore, label: Callable[..., str], units: Map
         if not selection.get("shown"):
             continue
         period = memory_inventory.record_period(store, record, units)
-        sources = []
-        for src in record.get("sources") or ():
-            later = set(src.get("later_corrections") or ())
-            own = fixes.get(str(src.get("id")), ())
-            rejection = next((f for f in own if f["kind"] == "rejection"), None)
-            acceptance = ((acceptances or {}).get(str(src.get("id")))
-                          if src.get("status") == "draft" and src.get("status_now") == "accepted" else None)
-            sources.append({**src, "room_label": label(src.get("room_id")),
-                            "later_fixes": [f["text"] for f in own if f["kind"] == "correction" and f.get("id") in later],
-                            "rejection": rejection["reason"] if rejection else "",
-                            **({"rejection_id": rejection["id"]} if rejection else {}),  # their readers; none adds no bytes
-                            **({"acceptance_id": acceptance} if acceptance else {})})
+        sources = source_entries(record.get("sources"), label, fixes, acceptances)
         entries.append({"kind": "account", "id": record["id"], "room_id": str(record["room_id"]), "label": "My account across rooms",
                         "period": period_text(period), "source_period": period.span, "period_basis": period.source,
                         "period_bases": list(period.bases or (period.source,)),
@@ -221,6 +212,25 @@ def account_entries(store: ChronicleStore, label: Callable[..., str], units: Map
                                     for fix in (fixes.get(ident, ()) if found else ())]
         entry["told_fixes"].sort(key=lambda fix: fix["sequence"])
     return entries
+
+
+def source_entries(sources: Any, label: Callable[..., str], fixes: Mapping[str, List[Dict[str, Any]]],
+                   acceptances: Optional[Mapping[str, str]] = None) -> List[Dict[str, Any]]:
+    """Frozen source versions as interpreted (``ChronicleStore._source_state``), each with its room's label and the
+    words of my changes since: an account's sources, a telling's held records (``account_entries`` names the maps)."""
+    out = []
+    for src in sources or ():
+        later = set(src.get("later_corrections") or ())
+        own = fixes.get(str(src.get("id")), ())
+        rejection = next((f for f in own if f["kind"] == "rejection"), None)
+        acceptance = ((acceptances or {}).get(str(src.get("id")))
+                      if src.get("status") == "draft" and src.get("status_now") == "accepted" else None)
+        out.append({**src, "room_label": label(src.get("room_id")),
+                    "later_fixes": [f["text"] for f in own if f["kind"] == "correction" and f.get("id") in later],
+                    "rejection": rejection["reason"] if rejection else "",
+                    **({"rejection_id": rejection["id"]} if rejection else {}),  # their readers; none adds no bytes
+                    **({"acceptance_id": acceptance} if acceptance else {})})
+    return out
 
 
 def fix_map(store: ChronicleStore, acceptances: Optional[Dict[str, str]] = None) -> Dict[str, List[Dict[str, Any]]]:

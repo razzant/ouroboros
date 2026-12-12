@@ -15,6 +15,9 @@ one line names how many of the room's records my tellings and accounts tell (``t
 storyless nanny keeps it, and its own room's tellings, on its page. A room whose rows a telling homed elsewhere
 took names that telling (``rooms_of``, ``sealed_line``), as it names a conversation page another room holds.
 
+What changes below a telling after it froze a record shows beside it, as beside an account (``change_lines``):
+whole and as its lead; an address carries no change, as a part's address carries none.
+
 Where it stands is a fact its write recorded (``over.scope``, ``tools/chronicle_telling._scope``), read here and
 never guessed (``scope_of``): ``conversation`` when everything under it lies in one conversation, ``across``
 otherwise. Every doubt reads as ``across``, the scope whose telling keeps its words whole on every window.
@@ -27,8 +30,9 @@ Only facts of the records. Nothing here reads a file, and nothing here imports `
 """
 from __future__ import annotations
 
-from typing import Any, Dict, Iterable, List, Mapping, Set
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Set
 
+from ouroboros.memory_view_account import _source_lines, source_entries
 from ouroboros.memory_view_parts import mapping
 
 # The story's line about tellings: it follows the story's opening lines from the first telling on, and a story
@@ -52,10 +56,13 @@ def scope_of(record: Mapping[str, Any]) -> str:
     return "conversation" if alone else "across"
 
 
-def facts(record: Mapping[str, Any]) -> Dict[str, Any]:
-    """What a telling's story entry carries beside a page's keys: its scope and the counts of what it stands in
-    place of (rows and notes by the refs it recorded, the rooms they lie in, the records it holds). {} for any
-    other record, so an old record's entry keeps its keys."""
+def facts(record: Mapping[str, Any], label: Callable[..., str], fixes: Mapping[str, List[Dict[str, Any]]],
+          acceptances: Optional[Mapping[str, str]] = None) -> Dict[str, Any]:
+    """What a telling's story entry carries beside a page's keys: its scope, the counts of what it stands in
+    place of (rows and notes by the refs it recorded, the rooms they lie in, the records it holds) and those
+    records as it froze them with what changed since (``sources``, as an account's:
+    ``memory_view_account.source_entries`` over the story's ``fixes`` and ``acceptances``). {} for any other
+    record, so an old record's entry keeps its keys."""
     if record.get("kind") != "telling":
         return {}
     over = mapping(record.get("over"))
@@ -63,7 +70,8 @@ def facts(record: Mapping[str, Any]) -> Dict[str, Any]:
     refs = [str(ref) for held in rooms.values() for ref in held]
     notes = sum(ref.startswith("note:") for ref in refs)
     return {"scope": scope_of(record), "holds": {"rows": len(refs) - notes, "notes": notes, "rooms": len(rooms),
-                                                 "records": len(over.get("tellings") or ())}}
+                                                 "records": len(over.get("tellings") or ())},
+            "sources": source_entries(over.get("tellings"), label, fixes, acceptances)}
 
 
 def held(records: Iterable[Mapping[str, Any]]) -> Dict[str, str]:
@@ -122,9 +130,17 @@ def _n(count: int, word: str) -> str:
     return f"{count} {word}{'' if count == 1 else 's'}"
 
 
+def change_lines(entry: Mapping[str, Any]) -> List[str]:
+    """What changed below a telling since it froze the records it holds, beside its words as beside an account's:
+    my later correction or rejection of one, a draft since accepted, changes inside what that record holds in
+    turn (``memory_view_account._source_lines``). The telling's own text is never rewritten. [] for any other entry
+    and for a telling nothing changed under."""
+    return _source_lines(entry, "telling") if entry.get("kind") == "telling" else []
+
+
 def lines(entry: Mapping[str, Any]) -> List[str]:
-    """Under a telling's words: how much it stands in place of, and the one reader that names each row span and
-    record below it. [] for any other entry."""
+    """Under a telling's words: how much it stands in place of, the one reader that names each row span and
+    record below it, then what changed below it since (``change_lines``). [] for any other entry."""
     if entry.get("kind") != "telling":
         return []
     holds = mapping(entry.get("holds"))
@@ -133,7 +149,8 @@ def lines(entry: Mapping[str, Any]) -> List[str]:
              _n(holds["records"], "record") if holds.get("records") else ""]
     named = [words for words in named if words]
     what = " and ".join([", ".join(named[:-1]), named[-1]] if len(named) > 1 else named) or "nothing it holds now"
-    return [f"- stands in place of {what}; each with its reader, one read below: memory_read(node_id='{entry['id']}')"]
+    return [f"- stands in place of {what}; each with its reader, one read below: memory_read(node_id='{entry['id']}')",
+            *change_lines(entry)]
 
 
 def status(story: List[Mapping[str, Any]]) -> Dict[str, int]:
