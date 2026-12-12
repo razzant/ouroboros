@@ -10,7 +10,8 @@ from __future__ import annotations
 
 import json
 
-from ouroboros import chat_chain, memory_reading as reading
+from ouroboros import chat_chain, memory_coverage as coverage, memory_reading as reading
+from ouroboros.chronicle_import import row_lineage
 from ouroboros.chronicle_store import ChronicleStore
 from ouroboros.tools.chronicle import _chronicle_write, _memory_read, publish_covered_page
 from ouroboros.tools.registry import ToolContext
@@ -257,3 +258,72 @@ def test_quotes_are_checked_by_speaker_and_the_receipt_counts_my_humans_rows(tmp
     assert (facts["human_rows"], facts["human_rows_quoted"], facts["last_human"]) == (2, 1, ["1"])
     assert "my human's rows among the rows taken: 2, 1 quoted here" in told["effect"]
     assert "rooms whose last taken row is my human's with no reply of mine after it: 1" in told["effect"]
+
+
+# --- the old writers as they act today for an integrating author, beside what the read floor would say ------------
+# The capability these calls have now, pinned before any floor reaches them: each seals what it names. ``_floor``
+# asks the telling's own floor about the same rows, so each test also states whether that call would keep its result.
+
+def _floor(root, ctx, author_task, room, rows):
+    sorted_rows = coverage.sort_rows(root, reading.record_of(ctx), {"kind": "mind", "task_id": author_task},
+                                     [(str(room), (chat_chain.row_address(row), row, n)) for n, row in enumerate(rows)],
+                                     row_lineage(root))
+    return {name: len(entries) for name, entries in sorted_rows.items() if entries}
+
+
+def old_page(ctx, **covers):
+    return json.loads(_chronicle_write(ctx, kind="page", text="What happened.", covers=covers))
+
+
+def test_today_a_root_seals_its_own_finished_work_by_task_ids_and_the_floor_would_too(tmp_path):
+    _install(tmp_path)
+    own = [say(tmp_path, 30 + n, f"my row {n}", direction="out", task_id="own00001", root_task_id="own00001") for n in range(3)]
+    ctx = ctx_for(tmp_path, "own00001")
+    page = old_page(ctx, task_ids=["own00001"])
+    assert page["ok"] and page["rows"] == 3 and {sha(row) for row in own} <= ChronicleStore(tmp_path).sealed_row_refs("1")
+    assert _floor(tmp_path, ctx, "own00001", 1, own) == {coverage.READ: 3}
+
+
+def test_today_main_seals_the_open_rows_it_was_shown_whole_and_the_floor_would_too(tmp_path):
+    _install(tmp_path)
+    rows = [say(tmp_path, 30 + n, f"word {n}", direction="in" if n % 2 == 0 else "out") for n in range(4)]
+    snapshot, text = _view(tmp_path, MAIN_TASK)
+    ctx = ctx_for(tmp_path, "turn0001")
+    ctx.context_fit_plan, ctx.active_context_mode = _ctx(snapshot).context_fit_plan, "max"
+    reading.note_view(ctx, None, [{"role": "system", "content": text}])
+    shown = reading.record_of(ctx)["rooms"]["1"]["spans"]
+    assert shown  # the view drew the room's spoken rows whole
+    page = old_page(ctx, **{"from": _addr(rows[0]), "to": _addr(rows[3])})
+    assert page["ok"] and page["rows"] == 4
+    positions = {address["row_sha256"]: pos for address, _row, pos in chat_chain.iter_room_rows(tmp_path, "1")}
+    assert all(reading.inside(shown, positions[sha(row)]) for row in rows)  # each is a row the floor counts as read
+
+
+def test_today_an_account_stands_on_pages_its_author_read_and_the_floor_would_know_them(tmp_path):
+    _install(tmp_path)
+    rows = [say(tmp_path, 30 + n, f"word {n}") for n in range(2)]
+    pages = [mind_page(tmp_path, 1, rows[n], rows[n], f"Page {n}.") for n in range(2)]
+    ctx = ctx_for(tmp_path, "acct0001")
+    for n, page in enumerate(pages):
+        read(ctx, call_id=f"p{n}", node_id=page)
+    account = json.loads(_chronicle_write(ctx, kind="account", text="Both pages, connected.", sources=pages, room_id="1"))
+    assert account["ok"] and account["sources"] == 2
+    store, record = ChronicleStore(tmp_path), reading.record_of(ctx)
+    assert all(coverage.knows(record, {"task_id": "acct0001"}, store.get(page)) for page in pages)
+    assert not coverage.knows(reading.record_of(ctx_for(tmp_path, "other001")), {"task_id": "other001"}, store.get(pages[0]))
+
+
+def test_today_a_page_seals_a_foreign_work_named_by_task_ids_that_the_floor_would_leave_unread(tmp_path):
+    """The case that would change: a finished work of another focus, never read and shown at most as its task's line.
+    Today the mind's page by ``task_ids`` seals its rows; the read floor counts them unread, so a page under that
+    floor would take nothing here (the telling over the same selector is refused ``not_read``)."""
+    _install(tmp_path)
+    foreign = [say(tmp_path, 30, "their reply", direction="out", task_id="other001", root_task_id="other001"),
+               _finish(31, 1, "other001")]
+    _append(tmp_path, foreign[1])
+    ctx = ctx_for(tmp_path, "close001")
+    assert _floor(tmp_path, ctx, "close001", 1, foreign) == {coverage.UNREAD: 2}
+    refused = tell(ctx, text="Their work.", over=[{"task_ids": ["other001"]}])
+    assert (refused["ok"], refused["reason"]) == (False, "not_read")
+    page = old_page(ctx, task_ids=["other001"])
+    assert page["ok"] and page["rows"] == 2 and {sha(row) for row in foreign} <= ChronicleStore(tmp_path).sealed_row_refs("1")
