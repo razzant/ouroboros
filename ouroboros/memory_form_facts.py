@@ -631,7 +631,7 @@ def _holding_room(snapshot, level):
             mv._page_short(entry, gone.get("F7", ())) if form == "F5" else
             mv._page_short(entry, gone.get("F7", ()), lead=True) if form == "F5l" else
             "\n".join(mv._page_lines(entry, gone.get("F7", ())))))
-        hold({"account": "accounts", "part": "parts"}.get(kind, "pages without part"), "",
+        hold({"account": "accounts", "part": "parts", "telling": "tellings"}.get(kind, "pages without part"), "",
              f"memory_read(node_id='{ident}')", label=f"{entry.get('label', kind)} {ident}",
              unmarked=kind != "account" and "lead_rule" not in entry, tokens=tokens)
     for key, records in _kept(snapshot, ("pointer rooms",), lambda: legacy.pointer_rooms(snapshot.story)).items():

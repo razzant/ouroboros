@@ -457,7 +457,7 @@ def list_elements(snapshot):
         "F5l": [(r["id"], "\n".join(mv._page_lines(r)), mv._page_short(r, lead=True)) for r in story
                  if r.get("kind") in ("page", "part") and r.get("text", "").strip() and not r.get("told_by")],
         "F5": [(r["id"], "\n".join(mv._page_lines(r)), mv._page_short(r)) for r in story
-                if r.get("kind") not in ("legacy", "account") and not r.get("told_by")],
+                if r.get("kind") not in ("legacy", "account", "telling") and not r.get("told_by")],
         "F7a": [(str(room['room_id']), '', '')] if lane1 else [],
         "F5a": [('story', '', '')] if snapshot.story else [],
         "F8": [(n['id'], '\n'.join(mv._note_lines([n])), mv._note_pointer(n)) for n in room.get('notes', ())],

@@ -881,17 +881,23 @@ def record_period(store: ChronicleStore, record: Mapping[str, Any], units: Mappi
     members, recursively, so a room that takes the tail of a block is dated and ordered by its own rows; the
     ``covers.ts_span`` the part recorded (its members' block aggregate) is not read. An account: the union
     over its sources the same way, whatever their rooms (a missing source adds nothing and leaves it incomplete).
+    A telling: the union over the records it holds and the span its write recorded for the rows it took
+    (``over.scope``; rows without a recorded span leave it incomplete).
     A reader may supply its complete source-record snapshot to avoid reopening the index for every member.
     """
     covers = record.get("covers") if isinstance(record.get("covers"), Mapping) else {}
-    if record.get("kind") in ("part", "account"):
+    if record.get("kind") in ("part", "account", "telling"):
+        over = record.get("over") if isinstance(record.get("over"), Mapping) else {}
         ids = covers.get("member_ids") if record.get("kind") == "part" else [
-            (ref.get("id") if isinstance(ref, Mapping) else ref) for ref in record.get("sources") or ()]
+            (ref.get("id") if isinstance(ref, Mapping) else ref) for ref in over.get("tellings") or record.get("sources") or ()]
         get = records.get if records is not None else store.get
         members = [record_period(store, member, units, records=records) for member_id in ids or ()
                    if (member := _member(get, units, str(member_id))) is not None]
         if len(members) != len(ids or ()):
             members.append(Period(None, -1, "rows"))  # a source not in this chronicle: an incomplete period
+        if any(not str(ref).startswith("note:") for refs in (over.get("rooms") or {}).values() for ref in refs):
+            scope = over.get("scope") if isinstance(over.get("scope"), Mapping) else {}
+            members.append(_rows_period(scope.get("ts_span"), scope.get("stream_span")))  # a telling's own rows
         spans = [period.span for period in members if period.span]
         bases = {basis for period in members if period.span for basis in period.bases or (period.source,)}
         span = source_time_span([span[key] for span in spans for key in ("start", "end") if span.get(key)],
@@ -912,7 +918,11 @@ def record_period(store: ChronicleStore, record: Mapping[str, Any], units: Mappi
         span, pos = (raw.get("ts_span"), raw.get("pos")) if raw.get("status") == "exact" else (None, None)
         return Period(dict(span) if isinstance(span, Mapping) and (span.get("start") or span.get("end")) else None,
                       pos[0] if isinstance(pos, list) and pos and type(pos[0]) is int else -1, "block")
-    span, stream = covers.get("ts_span"), covers.get("stream_span")
+    return _rows_period(covers.get("ts_span"), covers.get("stream_span"))
+
+
+def _rows_period(span: Any, stream: Any) -> Period:
+    """The period of rows by the time and stream spans their record keeps."""
     return Period(dict(span) if isinstance(span, Mapping) and (span.get("start") or span.get("end")) else None,
                   stream[0] if isinstance(stream, list) and stream and type(stream[0]) is int else -1, "rows")
 

@@ -850,8 +850,8 @@ def _story_kind(row: Mapping[str, Any]) -> str:
     if row["kind"] in _STORY:
         return _STORY[row["kind"]]
     if row["kind"] in ("story_record", "story_records", "story_quotes"):
-        if any(source.get("kind") == "part" for source in row["sources"]):
-            return "parts"
+        if any(source.get("kind") in ("part", "telling") for source in row["sources"]):
+            return "parts" if row["sources"][0].get("kind") == "part" else "tellings"
         return {"lead": "pages standing as leads", "whole": "pages whole"}.get(row["form"], "pages by opening, address or count")
     return "old story"  # the helper's retelling and transfers, whole or as a room's line
 

@@ -44,7 +44,7 @@ from collections import Counter, OrderedDict
 from types import MappingProxyType, SimpleNamespace
 from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
-from ouroboros import chat_chain, memory_inventory, memory_view_events
+from ouroboros import chat_chain, memory_inventory, memory_view_events, memory_view_telling as tellings
 from ouroboros.chronicle_import import LEGACY_ROOM_ID, LEGACY_ROOM_LABEL, legacy_frontier, row_lineage
 from ouroboros.chronicle_store import (CHILD_DRAFT_RIGHT, DELEGATED_FOCUS_ROLES, ChronicleStore, capture, draft_signer,
                                        source_time_span)
@@ -409,17 +409,17 @@ def _record_words(record: Mapping[str, Any]) -> Dict[str, Any]:
 
 def _story_pages(store: ChronicleStore, label: Callable[..., str], units: Mapping[str, memory_inventory.LegacyUnit],
                  room_id: Optional[str] = None, terminal: Optional[Callable[..., Any]] = None) -> List[Dict[str, Any]]:
-    """Every acting page and part not folded into a part (``room_id``'s alone, when named), and every account my
-    selection shows, all rooms; the records a shown account tells in its place are marked ``told_by``.
+    """Every acting page, part and telling not folded into a part (``room_id``'s alone, when named), and every
+    account my selection shows, all rooms; the records a shown account tells in its place are marked ``told_by``.
 
     The settled retellings come first — parts and accounts, by the first row of their own room then sequence —
-    and then the pages no part or account holds yet, in publication order (sequence). A newly sealed page so
-    joins the end and preserves the prefix on routes with prefix caching. With one cache marker for the whole
+    and then the pages no part or account holds yet and my tellings (``memory_view_telling``), in publication
+    order (sequence). A newly sealed page or telling so joins the end and preserves the prefix on routes with prefix caching. With one cache marker for the whole
     block B, a new page misses that block (``context_fit._system_blocks``). A fold rewrites the story from its
     first changed retelling, as before. ``terminal`` groups the writers' later terminal rows (``capture_story``'s
     records what it read)."""
     fixes = fix_map(store, acceptances := {})
-    records = [record for record in store.room_records(room_id, kinds=("page", "part"))
+    records = [record for record in store.room_records(room_id, kinds=("page", "part", "telling"))
                if not record.get("folded_into")]
     getattr(label, "warm", lambda _rooms: None)({str(record["room_id"]) for record in records
                                                 if not _mapping(record.get("metadata")).get("room_label")})
@@ -438,9 +438,10 @@ def _story_pages(store: ChronicleStore, label: Callable[..., str], units: Mappin
             "period": _period(period.span, period.note()), **_record_words(record),
             "status": str(record.get("status") or ""), "signer": draft_signer(record.get("author")),
             "stamp": stamp_summary(record.get("host_stamp")), "fixes": _fixes(store, record, fixes),
-            "terminal_links": terminal_links(store.data_root, record, terminal_cache), "quotes": record.get("quotes") or []}))
+            "terminal_links": terminal_links(store.data_root, record, terminal_cache), "quotes": record.get("quotes") or [],
+            **tellings.facts(record)}))
     told = told_map([entry for _key, entry in keyed if entry["kind"] == "account"])
-    ordered = sorted(keyed, key=lambda pair: (1, pair[0][1]) if pair[1]["kind"] == "page" else (0, *pair[0]))
+    ordered = sorted(keyed, key=lambda pair: (1, pair[0][1]) if pair[1]["kind"] in ("page", "telling") else (0, *pair[0]))
     # The floor spends the oldest covered period first, independently of publication order in B.
     return [{**entry, "floor_order": list(key), **({"told_by": told[entry["id"]]} if entry["id"] in told else {})}
             for key, entry in ordered]
@@ -575,7 +576,8 @@ def _capture_story(store: ChronicleStore, sources: _StorySources, units: List[me
               "open_records": len(open_units), "open_rows": sum(unit.rows for unit in open_units),
               "open_chars": sum(unit.retelling_chars for unit in open_units), "helper_route": "",
               "accounts": len(store.records(kinds=("account",))),  # in the common view: whole there, not told by a later account
-              "accounts_shown": sum(1 for entry in pages if entry["kind"] == "account" and not entry.get("told_by"))}
+              "accounts_shown": sum(1 for entry in pages if entry["kind"] == "account" and not entry.get("told_by")),
+              **tellings.status(pages)}
     if status["folded"] < status["total"]:
         status["helper_route"] = sources.helper_route()
     return story + pages, status, refusals
@@ -1085,7 +1087,7 @@ def _page_lines(entry: Mapping[str, Any], gone=()) -> List[str]:
     if entry.get("stamp"):
         lines.append(f"({entry['stamp']})")
     lines.extend(entry.get("terminal_links") or ())
-    return lines + _fix_lines(entry)  # a record's own corrections stand inside its text (chronicle_store._interpret)
+    return lines + _fix_lines(entry) + tellings.lines(entry)  # a record's own corrections stand inside its text (chronicle_store._interpret)
 
 
 def _retold(item: Mapping[str, Any], short: bool = False) -> str:
@@ -1265,7 +1267,7 @@ def _story_text(snapshot: MemoryViewSnapshot, gone: Mapping[str, Tuple[str, ...]
     pointers = [entry for entry in snapshot.story if entry.get("kind") == "legacy" and not entry.get("told_by")]
     accounts = [entry for entry in snapshot.story if entry.get("kind") == "account" and not entry.get("told_by")]
     pages = [entry for entry in snapshot.story if entry.get("kind") not in ("legacy", "account") and not entry.get("told_by")]
-    lines = part(["## My story", "", _STORY_INTRO])
+    lines = part(["## My story", "", _STORY_INTRO, *tellings.order_lines(snapshot.legacy_blocks)])
     if accounts:
         lines += part(["", "### My account across rooms"])
         for entry in accounts:
