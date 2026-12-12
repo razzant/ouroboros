@@ -1200,7 +1200,8 @@ def test_failed_discharge_cannot_delete_a_reused_id_even_with_two_owners(w, monk
 def test_an_ordinary_modern_adoption_records_one_post_and_no_registry_or_history_scan(w, monkeypatch):
     policy._CREATED_REPORTED[(w.engine.engine_version, w.engine.engine_build_sha)] = True
     w.engine.preexisting = "user-project"
-    monkeypatch.setattr(current, "registration_snapshot", lambda *a, **kw: pytest.fail("unrelated history read"))
+    for reader in ("registration_snapshot", "registration_observation"):
+        monkeypatch.setattr(current, reader, lambda *a, **kw: pytest.fail("unrelated registration history read"))
     assert _start(w.root, "t-a")["status"] == "started"
     assert len(w.engine.posts) == 1 and w.engine.lookups == [] and len(w.engine.run_posts) == 1
 
@@ -1286,7 +1287,7 @@ def test_exact_folder_start_rechecks_a_lost_release_on_the_original_binding(w, m
     facts = policy.engine_facts(w.engine)
     old_id = "prj-1"
     root = w.engine.registered_root(old_id)
-    hold.mark_folder_release(w.root, root, facts, old_id)
+    current.mark_removal(w.root, hold.FOLDER + root, facts, old_id)
     real, reads = w.engine.bound_registration, []
 
     def addressed(project, store, address, **kw):
