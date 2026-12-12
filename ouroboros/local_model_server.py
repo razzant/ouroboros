@@ -16,6 +16,8 @@ import hashlib
 import inspect
 import json
 import os
+import re
+import stat
 import threading
 import traceback
 from collections.abc import Mapping
@@ -28,6 +30,10 @@ LOCAL_WIRE_MODEL = "local-model"
 LOCAL_WIRE_API_KEY = "local"  # The built-in client's placeholder, not a discovered credential.
 MEASURE_CHAT_PATH = "/extras/measure_chat"
 CACHE_STATS_PATH = "/extras/cache_stats"
+COUNT_TEXT_PATH = "/extras/count_text"
+COUNT_TEXT_MAX_TEXTS = 32  # one batch of changed Nano sections and their candidate forms
+COUNT_TEXT_MAX_CHARS = 4_000_000
+COUNT_TEXT_BUSY = "text_count_busy"  # the optional count found the engine's inference lock taken
 TEMPLATE_REFUSED = "formatter_measurement_failed:raise_exception"  # ``measure_chat_input``: the template's own raise
 
 # The template arguments of the request being served (``TemplateArgumentsCarrier``); never mutated, only read.
@@ -59,6 +65,190 @@ def input_fingerprint(payload: dict) -> str:
         value["chat_template_kwargs"] = arguments
     return hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True,
                                     separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
+def text_fingerprint(texts) -> str:
+    """The exact texts one count call was asked about, in their order: no request shape, no generation."""
+    return hashlib.sha256(json.dumps(list(texts), ensure_ascii=False, separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
+def _local_file_identity(path):
+    s = os.stat(path)
+    return (s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns) if s.st_ino and stat.S_ISREG(s.st_mode) else None
+
+
+def calibration_artifact(settings):
+    """Capture the weights file's revision *before* loading; only the ordinary native GGUF lane qualifies."""
+    try:
+        path = settings.model
+        if (not path.lower().endswith(".gguf") or re.search(r"-\d+-of-\d+\.gguf$", path, re.I)
+                or any(getattr(settings, name, None) for name in
+                       ("hf_model_repo_id", "hf_pretrained_model_name_or_path", "kv_overrides", "chat_template_kwargs"))):
+            return None
+        stamp = _local_file_identity(path)
+        return (path, stamp) if stamp else None
+    except (AttributeError, OSError, ValueError, TypeError):
+        return None
+
+
+def calibration_identity(artifact, model):
+    """A conservative revision of the loaded vocabulary and actual Jinja template, without reading GGUF weights."""
+    if not artifact or model is None:
+        return ""
+    import jinja2
+    import llama_cpp
+
+    path, stamp = artifact
+    try:
+        if _local_file_identity(path) != stamp or not os.path.samefile(path, model.model_path):
+            return ""
+        formatter = served_chat_formatter(model)
+        formatter = getattr(formatter, "__wrapped__", formatter)
+        if type(formatter) is not llama_cpp.llama_chat_format.Jinja2ChatFormatter:
+            return ""
+        native = _local_file_identity(llama_cpp.llama_cpp._lib._name)
+        if native is None:
+            return ""
+        value = ("native-gguf-jinja-v1", stamp, native, llama_cpp.__version__, jinja2.__version__,
+                 model.chat_format, formatter.template,
+                 formatter.bos_token, formatter.eos_token)
+        return hashlib.sha256(json.dumps(value, ensure_ascii=False).encode("utf-8")).hexdigest()
+    except (AttributeError, OSError, ValueError, TypeError, RuntimeError, KeyError):
+        return ""
+
+
+def read_calibration_identity(manager, instance):
+    """Read immutable loader evidence without queuing on the model's inference lock."""
+    import requests
+    from ouroboros.local_model import local_dispatch_port
+
+    port = local_dispatch_port()
+
+    def bound(evidence):
+        return (evidence.get("confirmed") is True and str(evidence.get("process_id")) == instance
+                and evidence.get("port") == port)
+
+    if not bound(manager.serving_context_evidence(bind_endpoint=True)):
+        return ""
+    try:
+        with requests.Session() as session:
+            session.trust_env = False
+            resp = session.get(f"http://127.0.0.1:{port}{MEASURE_CHAT_PATH}",
+                               headers={"Authorization": f"Bearer {LOCAL_WIRE_API_KEY}"},
+                               timeout=0.25, allow_redirects=False)
+        row = resp.json() if resp.status_code == 200 else {}
+        key = row.get("calibration_identity") if isinstance(row, dict) else None
+        if (isinstance(key, str) and re.fullmatch(r"[0-9a-f]{64}", key) and str(row.get("process_id")) == instance
+                and bound(manager.serving_context_evidence(bind_endpoint=True))):
+            return key
+    except (requests.RequestException, ValueError):
+        pass  # unsupported or expired observation: no durable price to reuse
+    return ""
+
+
+def count_text_batches(texts):
+    """The calls one count of ``texts`` makes: each within this server's own limits, in the order asked.
+
+    A caller prices a request's sections by their contributions, so it passes each fragment alone; the server's
+    limits stay per call, and a caller with more fragments is answered in several calls instead of one oversized
+    one. A single text over the character limit is a batch of one, which the server refuses as it refuses any
+    oversized call: a text is never cut in pieces, which would count something else.
+    """
+    batch, size = [], 0
+    for text in texts:
+        if batch and (len(batch) >= COUNT_TEXT_MAX_TEXTS or size + len(text) > COUNT_TEXT_MAX_CHARS):
+            yield batch
+            batch, size = [], 0
+        batch.append(text)
+        size += len(text)
+    if batch:
+        yield batch
+
+
+def text_count_refusal(texts, reason: str) -> dict:
+    """What a count answers when it counted nothing and read no model: the shape ``count_text_tokens`` refuses
+    with, bound to this process and to the texts asked about."""
+    return {"supported": False, "input_is_exact": False, "counts": None, "context_window": None,
+            "process_id": os.getpid(), "native_input_sha256": text_fingerprint(texts), "reason": reason}
+
+
+def count_text_tokens(model: Any, texts) -> dict:
+    """Each text's own token count under the loaded model's vocabulary: no chat template, no formatter, no generation.
+
+    The caller prices a request's sections by their contributions: each fragment alone (``"\\n\\n" + text``), counted
+    once in one batch of at most ``COUNT_TEXT_MAX_TEXTS`` texts and ``COUNT_TEXT_MAX_CHARS`` characters. What a
+    fragment's boundary and the request's own wrapper cost stays in the envelope, which the whole-wire count of the
+    request fixes; this count never renders that request.
+    """
+    result = {"supported": False, "input_is_exact": False, "counts": None, "context_window": int(model.n_ctx()),
+              "process_id": os.getpid(), "native_input_sha256": text_fingerprint(texts), "reason": "text_count_refused"}
+    if not texts or len(texts) > COUNT_TEXT_MAX_TEXTS or sum(len(text) for text in texts) > COUNT_TEXT_MAX_CHARS:
+        return result
+    try:
+        counts = [len(model.tokenize(text.encode("utf-8"), add_bos=False, special=True)) for text in texts]
+    except Exception as error:
+        return {**result, "reason": f"text_count_failed:{type(error).__name__}"}
+    return {**result, "supported": True, "input_is_exact": True, "counts": counts, "reason": None}
+
+
+def request_text_counts(manager: Any, texts, *, expected_port=None) -> dict:
+    """Bounded read-only loopback to the same owned server: every text counted with its loaded model's own vocabulary.
+
+    One call per batch the server accepts (``count_text_batches``), so the server's limits stay per call and a
+    caller with more fragments is answered in several calls, each under its own inference lock, never in one
+    oversized call. The evidence a count of a request is bound to (``measure_prepared_input``) binds every call and
+    the answer. A typed refusal of one batch (``COUNT_TEXT_BUSY`` above all: a generation holds the engine) ends the
+    count with that refusal at once: this optional count never waits behind a generation.
+    """
+    from ouroboros.local_model import local_dispatch_port
+
+    texts = list(texts)
+    evidence = manager.serving_context_evidence(bind_endpoint=True)
+    unknown = {"supported": False, "input_is_exact": False, "counts": None, "reason": "measurement_unavailable"}
+    published = evidence.get("source") == "published_server_arguments"
+    if not evidence["confirmed"] or not (published or getattr(manager, "_measurement_route", False)):
+        return unknown
+    expected_pid, port = evidence["process_id"], evidence.get("port")
+    try:
+        if port is None or port != (local_dispatch_port() if expected_port is None else expected_port):
+            return {**unknown, "reason": "measurement_endpoint_mismatch"}
+        import requests
+
+        if not texts:  # nothing to ask about: the server's own refusal for an empty call, without a call
+            return {**unknown, "reason": "text_count_refused", "native_input_sha256": text_fingerprint(texts)}
+        first, counts = None, []
+        with requests.Session() as session:
+            session.trust_env = False  # Owned loopback must not use an external proxy.
+            for batch in count_text_batches(texts):
+                response = session.post(f"http://127.0.0.1:{port}{COUNT_TEXT_PATH}", json={"texts": batch},
+                                        timeout=5.0, allow_redirects=False)
+                if response.status_code != 200:
+                    return unknown
+                answer = response.json()
+                if not (isinstance(answer, dict) and answer.get("process_id") == expected_pid
+                        and answer.get("native_input_sha256") == text_fingerprint(batch)
+                        and (first is None or answer.get("calibration_identity") == first.get("calibration_identity"))):
+                    return {**unknown, "reason": "measurement_route_changed"}
+                if not (answer.get("supported") and answer.get("input_is_exact")):
+                    # Nothing was counted: the server's own refusal, bound to every text asked about, and no
+                    # further call is made behind it.
+                    return {**answer, "supported": False, "input_is_exact": False, "counts": None,
+                            "native_input_sha256": text_fingerprint(texts)}
+                if answer.get("context_window") != evidence.get("context_window"):
+                    return {**unknown, "reason": "measurement_route_changed"}
+                values = answer.get("counts")
+                if not (isinstance(values, list) and len(values) == len(batch)
+                        and all(type(count) is int and count >= 0 for count in values)):
+                    return {**unknown, "reason": "text_count_failed:malformed_counts"}
+                first = first or answer
+                counts.extend(values)
+        current = manager.serving_context_evidence(bind_endpoint=True)
+        if (not current.get("confirmed")
+                or any(current.get(key) != evidence.get(key) for key in ("source", "process_id", "port", "context_window"))):
+            return {**unknown, "reason": "measurement_route_changed"}
+        return {**first, "counts": counts, "native_input_sha256": text_fingerprint(texts)}
+    except Exception as error:
+        return {**unknown, "reason": f"measurement_unavailable:{type(error).__name__}"}
 
 
 
@@ -543,12 +733,16 @@ def loaded_chat_status(proxy: Any) -> str:
     return "unavailable"
 
 
-def with_measurement_route(app):
+def with_measurement_route(app, *, calibration=""):
     """Reuse the server's authentication, model proxy and inference exclusion lock."""
     from anyio import WouldBlock
     from fastapi import Depends
+    from pydantic import BaseModel
     from llama_cpp.server import app as server_app
     from llama_cpp.server.types import CreateChatCompletionRequest
+
+    class CountTextRequest(BaseModel):
+        texts: list[str]
 
     async def measurement_model():
         # The outer lock tells a live stream to stop. This read must only wait
@@ -569,7 +763,8 @@ def with_measurement_route(app):
                 status = loaded_chat_status(server_app._llama_proxy)
             finally:
                 lock.release()
-        return {"process_id": os.getpid(), "model": LOCAL_WIRE_MODEL, "chat_readiness": status}
+        return {"process_id": os.getpid(), "model": LOCAL_WIRE_MODEL, "chat_readiness": status,
+                "calibration_identity": calibration}
 
     @app.get(CACHE_STATS_PATH, dependencies=[Depends(server_app.authenticate)], include_in_schema=False)
     async def cache_stats():
@@ -582,7 +777,25 @@ def with_measurement_route(app):
     async def measure(body: CreateChatCompletionRequest, proxy=Depends(measurement_model)):
         # The vendor model drops the template's own arguments; the count takes them as the carrier bound them.
         counted = {**body.model_dump(), "chat_template_kwargs": _TEMPLATE_ARGUMENTS.get()}
-        return measure_chat_input(proxy(body.model), counted)
+        return {**measure_chat_input(proxy(body.model), counted), "calibration_identity": calibration}
+
+    @app.post(COUNT_TEXT_PATH, dependencies=[Depends(server_app.authenticate)])
+    async def count_text(body: CountTextRequest):
+        # The optional planning count: the vocabulary's own count of each text, and nothing else. It never waits
+        # behind a generation (its caller has a five-second deadline and a start to keep), never takes the outer
+        # lock that asks a stream to stop, and never selects a model while the engine is busy. The mandatory count
+        # of a request (``measure``) keeps waiting for the inference lock.
+        lock = server_app.llama_inner_lock
+        texts = list(body.texts)
+        try:
+            lock.acquire_nowait()
+        except WouldBlock:
+            return {**text_count_refusal(texts, COUNT_TEXT_BUSY), "calibration_identity": calibration}
+        try:
+            return {**count_text_tokens(server_app._llama_proxy(LOCAL_WIRE_MODEL), texts),
+                    "calibration_identity": calibration}
+        finally:
+            lock.release()
 
     return app
 
@@ -602,6 +815,27 @@ def name_cached_tokens_in_usage() -> None:
         pass  # a vendor without that type answers as it does
 
 
+def owned_create_app(create_app):
+    """The vendor's ``create_app`` with this server's own routes, the served vocabulary's identity included.
+
+    ``model_settings`` is the vendor's own keyword (``server/__main__.py``): one ordinary native GGUF setting gives
+    the loaded vocabulary and template their ``calibration_identity``. A non-empty ``CONFIG_FILE`` owns every model
+    setting and has no identity to reuse. An empty one is the launch helpers' "no config file"
+    (``with_last_position_logits``), so the wrapper treats it as none; llama-cpp-python 0.3.38's own ``create_app``
+    refuses an empty one before this wrapper's answer is used, so the rule matters only for a vendor that accepts it.
+    """
+    def owned_app(*args, **kwargs):
+        from llama_cpp.server import app as server_app
+
+        selected = kwargs.get("model_settings") or ()
+        artifact = calibration_artifact(selected[0]) if len(selected) == 1 and not os.environ.get("CONFIG_FILE") else None
+        app = create_app(*args, **kwargs)
+        model = getattr(getattr(server_app, "_llama_proxy", None), "_current_model", None)
+        return with_template_arguments(with_measurement_route(app, calibration=calibration_identity(artifact, model)))
+
+    return owned_app
+
+
 def main():
     """Use the vendor's CLI/configuration/uvicorn lifecycle without a second server."""
     name_cached_tokens_in_usage()  # before the vendor's server module is imported: it builds its routes there
@@ -613,8 +847,8 @@ def main():
     install_validation_refusal()
     install_abandoned_request_stop()
     create_app = server.create_app
-    server.create_app = lambda *args, **kwargs: with_template_arguments(
-        with_measurement_route(create_app(*args, **kwargs)))
+    owned_app = owned_create_app(create_app)
+    server.create_app = owned_app
     try:
         server.main()
     finally:

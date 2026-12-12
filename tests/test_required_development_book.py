@@ -563,7 +563,7 @@ def test_max_to_low_can_spend_the_body_map_but_not_the_handbook_addition(tmp_pat
     held = _plan(tmp_path, core, 'max', 1_000_000)
     plain = _plan(tmp_path, replace(core, development_required=False), 'max', 1_000_000)
     tail = {'role': 'user', 'content': 'Keep this precise owner follow-up.'}
-    # The lowered frame's size: the plain Max request with the Map at its parts (``memory_floor.lowered_maps``).
+    # The lowered frame's size: the plain Max request with the Map at its parts (``section_floor.lowered_maps``).
     max_size = math.ceil(fit.estimate_context_prompt_tokens([*plain.messages_for('max'), tail], []) * RATIO)
     low_size = max_size - math.ceil(map_saving(core) * RATIO)
     window = low_size + 8_192 + (14_000 if ordinary_fits else -4_000)

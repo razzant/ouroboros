@@ -39,7 +39,7 @@ def _built(tmp_path, monkeypatch, *, books=80_000, ratio=None, page_chars=0):
 def _built_with_map_parts(tmp_path, monkeypatch, *, headings, body="", ratio=None):
     """``_built`` whose pressure is a real Body Map (``_reference_book_fixtures.booked``): ``headings`` mechanisms of
     ``body`` size the Map whole, which Max holds, while its parts and addresses stay short, the lawful step a frame
-    the window lowered takes (``memory_floor.lowered_maps``; the capture's reader is ``section_root``)."""
+    the window lowered takes (``section_floor.lowered_maps``; the capture's reader is ``section_root``)."""
     from types import SimpleNamespace
 
     from ouroboros import context, context_fit

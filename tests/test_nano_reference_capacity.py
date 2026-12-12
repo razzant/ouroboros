@@ -413,6 +413,60 @@ def test_the_profiles_fill_to_the_memory_their_measured_frame_leaves_up_to_the_p
     assert over["target"] == row["M_measured"] + 1_500 <= over["memory"]
 
 
+def test_the_overflow_control_grows_from_the_measured_at_limit_profile(monkeypatch):
+    """11.12: the control's target was priced on the probe's frame, but the profile it seeds runs with the Body Map
+    yielded under pressure — a smaller frame, a larger M(W) — so both models sent the "overflow" whole (Qwen 23 585
+    under its own M(W) 24 187) and the lane went red on a control that overflowed nothing. Priced on the measured
+    at-limit profile, over its own frame, the same yield leaves the target genuinely over the seeded profile's
+    M(W): the start refuses for its size, the control the lane accepts."""
+    monkeypatch.setattr(reference, "abracadabra", lambda _label, lines: ("ф" * 299 + "\n") * lines)
+
+    def tokens(text):
+        return len(text) // 3
+
+    def profile(label, counters, _text, _instruction, *, sizes, present=True, grow=False, again=False, dump=None):
+        memory = 1_000 + 100 * sizes["identity"]
+        frame = 3_400 if label.endswith("-probe") else 1_600  # the probe's small profile holds the fuller Body Map
+        row = {"F": frame, "memory": memory, "memory_outline": memory, "work": 15_058,
+               "W": frame + memory + 15_058, "index_form": "outline", "memory_parts_missing": [],
+               "max_tokens": 8_192}
+        return {model: ({"refused": "context_overflow", "W": row["W"]}
+                        if row["W"] + reference.REPLY_FLOOR > reference.WINDOW else row) for model in counters}
+
+    monkeypatch.setattr(reference, "run_profile", profile)
+    counters = {"fixture": (None, tokens)}
+    mature, lines, search = reference.fill_to_limit(counters, "work", FIXTURE_SKILL, "fixture")
+    probe = search.pop("row")
+    assert lines is not None and mature["M_measured"] == 55_208  # 56 808 - the yielded frame 1 600
+    old, _, _ = reference.fill_to_limit(counters, "work", FIXTURE_SKILL, "fixture",
+                                        over=reference.OVERFLOW_MARGIN, probe=probe)
+    assert not old.get("refused") and old["memory"] <= old["M_measured"]  # sent whole, under its own M(W)
+    [error] = reference.overflow_problems(old, reference.fit_problems(old))
+    assert "nothing overflowed" in error and str(old["memory"]) in error  # the lane names its own control
+    new, _lines, new_search = reference.fill_to_limit(counters, "work", FIXTURE_SKILL, "fixture",
+                                                      over=reference.OVERFLOW_MARGIN, baseline=mature)
+    new_search.pop("row")
+    assert new["refused"] == "context_overflow" and new["W"] + reference.REPLY_FLOOR > reference.WINDOW
+    assert reference.fit_problems(new) and not reference.overflow_problems(new, reference.fit_problems(new))
+    assert new["target"] == mature["M_measured"] + reference.OVERFLOW_MARGIN
+    assert new_search == {"baseline": {"F": 1_600, "memory": 19_700, "memory_outline": 19_700,
+                                        "index_form": "outline", "W": 36_358},
+                          "baseline_lines": mature["identity_lines"], "baseline_M": 55_208}
+
+
+def test_a_sent_control_under_its_own_frames_limit_is_the_lanes_own_failure():
+    """11.12: both overflow controls were sent whole — Qwen 23 585 under its own M(W) 24 187 — and the lane called
+    that "memory over M(W) fit", as though the product had missed an overflow. A sent profile whose memory sits
+    under its own frame's measured M(W) never overflowed: the lane names its own mis-seeded control; genuinely
+    over its own limit, the product error stands."""
+    row = {"W": 71_264, "work": 15_058, "memory": 23_585, "M_measured": 24_187, "target": 23_537,
+           "memory_parts_missing": [], "index_form": "outline", "max_tokens": 8_736}
+    [error] = reference.overflow_problems(row, reference.fit_problems(row))
+    assert "nothing overflowed" in error and "23585" in error and "24187" in error
+    [error] = reference.overflow_problems({**row, "memory": 25_701}, reference.fit_problems({**row, "memory": 25_701}))
+    assert "the lane cannot see an overflow" in error and "nothing overflowed" not in error
+
+
 def test_a_pinned_download_retries_once_then_names_what_it_could_not_fetch(monkeypatch, tmp_path, capsys):
     attempts = []
 
@@ -582,26 +636,48 @@ def test_a_released_profile_holds_no_store_file(monkeypatch):
     assert after == []
 
 
-def test_a_start_refused_before_dispatch_is_the_rounds_own_recovery(monkeypatch):
-    """The first exact count over the window refuses before dispatch; the product's own round runs its refusal passes
-    and their smaller retry is the start the lane decomposes (r4: the lane checks what the product does)."""
+@pytest.fixture
+def first_round_overflow(monkeypatch, request):
+    """Produce a true round refusal after any optional DESIGN offer, with no alternate index form."""
+    from ouroboros import context_layout
+
+    design = getattr(request, "param", False)
+    if not design:
+        monkeypatch.setattr(context_layout, "author_design_source", lambda *_: (None, False))
+    # The full chapter fits at the reply floor alone but leaves no room for the memory/work reserves.
+    # Only the next candidate overflows; its different count cannot be mistaken for the chapter's.
+    prefix = (reference.WINDOW - reference.REPLY_FLOOR, reference.WINDOW) if design else (reference.WINDOW,)
+    measurements = iter(prefix)
     count, tokens = _counter([])["fixture"]
-    state = {"round": False, "inflated": False}
+    in_round = False
     real = reference.first_round
 
-    def first_round(*args):
-        state["round"] = True
-        return real(*args)
+    def first_round(llm, registry, ctx, plan, tools, task, drive):
+        nonlocal in_round
+        price = plan.start_index_forms
+        assert price is not None and bool(price.design) == design and price.next_index is None
+        assert not price.design or price.design.outline_price.next_index is None
+        in_round = True
+        try:
+            return real(llm, registry, ctx, plan, tools, task, drive)
+        finally:
+            in_round = False
 
     def inflated(messages, tools, arguments=None):
-        if state["round"] and not state["inflated"]:  # the round's first count: the planner underestimated it
-            state["inflated"] = True
-            return reference.WINDOW
+        if in_round and (measurement := next(measurements, None)) is not None:
+            return measurement
         return count(messages, tools)
 
     monkeypatch.setattr(reference, "first_round", first_round)
+    return inflated, tokens, {**reference.mature_sizes(12), "notes": 0}, prefix
+
+
+def test_a_start_refused_before_dispatch_is_the_rounds_own_recovery(first_round_overflow):
+    """The first exact count over the window refuses before dispatch; the product's own round runs its refusal passes
+    and their smaller retry is the start the lane decomposes (r4: the lane checks what the product does)."""
+    inflated, tokens, sizes, _ = first_round_overflow
     row = reference.run_profile("wiring-refused", {"fixture": (inflated, tokens)}, WORK, FIXTURE_SKILL,
-                                sizes=reference.mature_sizes(12), present=False)["fixture"]
+                                sizes=sizes, present=False)["fixture"]
     rounds = row["round"]
     assert not row.get("refused") and rounds["refused_first"] and rounds["sent"] == 1
     assert rounds["counts"][0] == reference.WINDOW and rounds["counts"][-1] == row["W"] < reference.WINDOW
@@ -634,36 +710,27 @@ def test_every_count_renders_the_request_with_its_own_template_arguments(monkeyp
     assert all(given == arguments for given in seen), seen  # 7af098ca: None, a fixed enable_thinking=False inside
 
 
-def test_the_band_reply_ceiling_is_the_original_requests_not_a_retrys(monkeypatch):
+@pytest.mark.parametrize("first_round_overflow", [False, True], indirect=True, ids=["ordinary", "after-design-yield"])
+def test_the_band_reply_ceiling_is_the_original_requests_not_a_retrys(first_round_overflow):
     """r16 (Astra r15): the ceiling the band pins its reply to was the one the send's own reply rule was asked for the
     sent request, so a retry asking less one step before its send (8 193 in her band_upstream.py) made its own ask the
-    ceiling, exit 0. It is the round's original request's now, its first count's, whatever a retry asks: here the
-    passes' retry resends at the refused reply (8 192) and the ceiling stays the original's quarter window."""
+    ceiling, exit 0. Keep the first exact reply decision: an earlier offer can yield without making one, and the
+    passes' retry asks only 8 192 while the ceiling stays the original's quarter window."""
     from ouroboros.test_environment import isolated_environment
 
-    count, _tokens = _counter([])["fixture"]
-    state, real_round = {"round": False, "inflated": False}, reference.first_round
-
-    def first_round(*args):
-        state["round"] = True
-        return real_round(*args)
-
-    def inflated(messages, tools, arguments=None):  # the round's first count over the window: its passes retry
-        if state["round"] and not state["inflated"]:
-            state["inflated"] = True
-            return reference.WINDOW
-        return count(messages, tools)
-
-    monkeypatch.setattr(reference, "first_round", first_round)
+    inflated, _, sizes, prefix = first_round_overflow
     with tempfile.TemporaryDirectory(prefix="nano-reference-test-") as scratch:
         with patch.dict(os.environ, isolated_environment(Path(scratch), reference.ROOT), clear=True):
             try:
                 start = reference.capture_start(WORK, "fixture", inflated, {"instruction": FIXTURE_SKILL},
-                                                present=False, sizes=reference.mature_sizes(12))
+                                                present=False, sizes=sizes)
             finally:
                 reference.release_profile(scratch)
     prepared = start["prepared"]["fixture"]
-    assert start["round"]["counts"][0] == reference.WINDOW and prepared["max_tokens"] == reference.REPLY_FLOOR
+    rounds = start["round"]
+    assert rounds["counts"][:len(prefix)] == list(prefix) and rounds["counts"][-1] < reference.WINDOW
+    assert rounds["sent"] == 1 and "context_memory_coarsened" in rounds["passes"]
+    assert prepared["max_tokens"] == reference.REPLY_FLOOR
     assert prepared["reply_ceiling"] == 20_000  # 7af098ca: 8 192, the retry's own ask
 
 
@@ -671,14 +738,16 @@ def _second(counts=(70_914,), **overrides):
     """A second start's facts as ``run_profile`` records them: its ``round_facts`` over its request's decomposition."""
     counts = list(counts)
     return {"sent": 1, "counts": counts, "first_count": counts[0] if counts else None, "refused_first": len(counts) > 1,
-            "cold_count": None, "W": counts[-1] if counts else 70_914, "work": 15_058, "memory_parts_missing": [],
+            "cold_count": None, "plan_counts": 0, "W": counts[-1] if counts else 70_914, "work": 15_058, "memory_parts_missing": [],
             "max_tokens": 8_192, **overrides}
 
 
 @pytest.mark.parametrize("second,expected", [
     (None, []),
     (_second(), []),
-    (_second((74_998, 70_293)), ["refused before dispatch again: exact input 74998"]),
+    (_second(sent=2), ["the second start sent 2 requests"]),
+    (_second((74_998, 70_293)), ["counted [74998, 70293] at send"]),
+    (_second((54_950, 50_403)), ["counted [54950, 50403] at send"]),  # optional DESIGN, neither exceeds the reply bound
     (_second((73_946,), sent=0, refused="context_overflow", refused_first=True),
      ["the second start sent nothing: the start does not fit: context_overflow (exact input 73946"]),
     (_second((71_809,)), ["the second start: input plus the reply floor exceeds the window"]),
@@ -686,11 +755,14 @@ def _second(counts=(70_914,), **overrides):
     (_second((1_000,), work=0, work_moved=True), ["the second start: the start moved the work to a source"]),
     (_second((61_000,), work=4_000), ["the second start: work kept whole is under 15000: 4000"]),
     (_second(memory_parts_missing=["marks"]), ["the second start: memory parts not whole in the start: marks"]),
-    (_second(()), ["the second start counted [] after a cold count of None"]),
-    (_second(cold_count=89_223), ["the second start counted [70914] after a cold count of 89223"]),
+    (_second(()), ["the second start counted [] at send after a cold count of None"]),
+    (_second(cold_count=89_223), ["the second start counted [70914] at send after a cold count of 89223"]),
     # r12 (Astra r11, 4): a count of its refused minimum view is a count before its send too
-    (_second(rescue_count=70_716), ["the second start counted [70914] after a cold count of None and a rescue count of "
+    (_second(rescue_count=70_716), ["the second start counted [70914] at send after a cold count of None and a rescue count of "
                                     "70716"]),
+    (_second((67_000,), plan_counts=1, whole_probe_count=66_600), ["whole-offer count 66600, 1 planning counts"]),
+    (_second(plan_counts=1), ["1 planning counts"]),
+    (_second(whole_probe_count=66_600), ["whole-offer count 66600"]),
 ])
 def test_a_second_start_plans_with_what_the_first_send_taught(second, expected):
     errors = reference.second_problems({} if second is None else {"second": second})

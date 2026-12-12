@@ -248,7 +248,8 @@ def test_owned_chat_readiness_get_uses_vendor_auth_and_inner_lock(monkeypatch):
 
         monkeypatch.setattr(llama, "llama_model_has_decoder", has_decoder)
         monkeypatch.setattr(llama, "llama_pooling_type", pooling_type)
-        app = with_template_arguments(with_measurement_route(fastapi.FastAPI()))
+        identity = "a" * 64
+        app = with_template_arguments(with_measurement_route(fastapi.FastAPI(), calibration=identity))
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://local") as client:
             async def get(headers=None):
                 response = await asyncio.wait_for(client.get(MEASURE_CHAT_PATH, headers=headers), timeout=3)
@@ -262,15 +263,119 @@ def test_owned_chat_readiness_get_uses_vendor_auth_and_inner_lock(monkeypatch):
             async with outer:  # A waiting chat must not block this read of the inner lock.
                 ready = await get(headers)
                 assert ready.status_code == 200
-                assert ready.json() == {"process_id": os.getpid(), "model": LOCAL_WIRE_MODEL, "chat_readiness": "ready"}
+                assert ready.json() == {"process_id": os.getpid(), "model": LOCAL_WIRE_MODEL, "chat_readiness": "ready",
+                                       "calibration_identity": identity}
                 assert not inner.locked() and outer.locked()
                 assert observed == ["decoder", "pooling"]
             async with inner:
                 busy = await get(headers)
                 assert busy.status_code == 200
-                assert busy.json() == {**ready.json(), "chat_readiness": "unavailable"}
+                assert busy.json() == {**ready.json(), "chat_readiness": "unavailable",
+                                       "calibration_identity": identity}
                 assert inner.locked() and not outer.locked()
                 assert observed == ["decoder", "pooling"]
         assert proxy._current_model_alias == LOCAL_WIRE_MODEL
 
     asyncio.run(run())
+
+
+def test_the_optional_text_count_never_waits_behind_a_generation(monkeypatch):
+    """The planning count of fragments is optional: a generation holding the inference lock gets ``text_count_busy``
+    at once, with no model selected and nothing tokenized, and the lock is left exactly as it was."""
+    import anyio
+
+    FastAPI = pytest.importorskip("fastapi").FastAPI
+    server = pytest.importorskip("llama_cpp.server.app")
+    from ouroboros.local_model_server import (
+        COUNT_TEXT_BUSY, COUNT_TEXT_PATH, LOCAL_WIRE_MODEL, text_fingerprint,
+    )
+
+    seen = []
+    model = SimpleNamespace(n_ctx=lambda: 81920,
+                            tokenize=lambda text, *, add_bos, special: seen.append(text) or list(range(len(text))))
+
+    def proxy(alias):
+        seen.append(alias)
+        return model
+
+    identity = "b" * 64
+
+    async def run():
+        inner, outer = anyio.Lock(), anyio.Lock()
+        monkeypatch.setattr(server, "llama_inner_lock", inner)
+        monkeypatch.setattr(server, "llama_outer_lock", outer)
+        monkeypatch.setattr(server, "_llama_proxy", proxy)
+        app = with_measurement_route(FastAPI(), calibration=identity)
+        app.dependency_overrides[server.authenticate] = lambda: None
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://local") as client:
+            async with inner:  # a generation holds the engine
+                busy = await asyncio.wait_for(client.post(COUNT_TEXT_PATH, json={"texts": ["one", "two"]}), timeout=3)
+                assert busy.status_code == 200
+                assert busy.json() == {"supported": False, "input_is_exact": False, "counts": None,
+                                       "context_window": None, "process_id": os.getpid(),
+                                       "native_input_sha256": text_fingerprint(["one", "two"]),
+                                       "reason": COUNT_TEXT_BUSY, "calibration_identity": identity}
+                assert seen == [] and inner.locked() and not outer.locked()
+            counted = (await client.post(COUNT_TEXT_PATH, json={"texts": ["one", "two"]})).json()
+            assert counted == {"supported": True, "input_is_exact": True, "counts": [3, 3], "context_window": 81920,
+                               "process_id": os.getpid(), "native_input_sha256": text_fingerprint(["one", "two"]),
+                               "reason": None, "calibration_identity": identity}
+            assert seen == [LOCAL_WIRE_MODEL, b"one", b"two"] and not inner.locked() and not outer.locked()
+            seen.clear()
+            refused = (await client.post(COUNT_TEXT_PATH, json={"texts": [str(n) for n in range(33)]})).json()
+            assert (refused["supported"], refused["counts"], refused["reason"]) == (False, None, "text_count_refused")
+            assert seen == [LOCAL_WIRE_MODEL]  # the server's own limits stay: nothing of an oversized call is counted
+
+    asyncio.run(run())
+
+
+def test_the_owned_app_takes_the_served_vocabulary_identity_from_the_vendor_call_shape(monkeypatch, tmp_path):
+    """``owned_app`` reads the vendor's own ``model_settings`` keyword and the exact ``Jinja2ChatFormatter`` the
+    server serves: one ordinary native GGUF setting gives the loaded vocabulary its identity. An empty
+    ``CONFIG_FILE`` is the launch helpers' "no config file" (``with_last_position_logits``), so the wrapper treats
+    it as none; on llama-cpp-python 0.3.38 the vendor's own ``create_app`` refuses an empty one before this
+    wrapper's answer is ever used, which is why the vendor call itself is stood in for here."""
+    llama = pytest.importorskip("llama_cpp")
+    server = pytest.importorskip("llama_cpp.server.app")
+    FastAPI = pytest.importorskip("fastapi").FastAPI
+    from ouroboros import local_model_server as owned
+
+    if llama.__version__ not in ("0.3.19", "0.3.38"):
+        pytest.skip("The positive receiver case requires an audited llama-cpp-python runtime")
+
+    path = tmp_path / "fixture.gguf"
+    path.write_bytes(b"gguf")
+    settings = SimpleNamespace(model=str(path))
+    formatter = llama.llama_chat_format.Jinja2ChatFormatter(template="{{ messages }}", eos_token="</s>",
+                                                            bos_token="<s>")
+    model = SimpleNamespace(model_path=str(path), chat_format="chat_template.default")
+    monkeypatch.setattr(owned, "served_chat_formatter", lambda _model: formatter)
+    seen = []
+
+    def create_app(*args, **kwargs):
+        seen.append((args, kwargs))
+        monkeypatch.setattr(server, "_llama_proxy", SimpleNamespace(_current_model=model))
+        return FastAPI()
+
+    expected = owned.calibration_identity(owned.calibration_artifact(settings), model)
+    assert len(expected) == 64
+
+    def readiness(app):
+        app.dependency_overrides[server.authenticate] = lambda: None
+
+        async def get():
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://local") as client:
+                return (await client.get(owned.MEASURE_CHAT_PATH)).json()
+
+        return asyncio.run(get())["calibration_identity"]
+
+    owned_app = owned.owned_create_app(create_app)
+    monkeypatch.delenv("CONFIG_FILE", raising=False)
+    assert readiness(owned_app(model_settings=[settings])) == expected
+    assert seen == [((), {"model_settings": [settings]})]
+    monkeypatch.setenv("CONFIG_FILE", "")
+    assert readiness(owned_app(model_settings=[settings])) == expected
+    monkeypatch.setenv("CONFIG_FILE", "/etc/llama.json")
+    assert readiness(owned_app(model_settings=[settings])) == ""  # a config file owns every model setting
+    monkeypatch.delenv("CONFIG_FILE")
+    assert readiness(owned_app()) == "" and readiness(owned_app(model_settings=[settings, settings])) == ""

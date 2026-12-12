@@ -1105,15 +1105,18 @@ def _prepare_main_messages(
     model_account_override: Optional[str] = None,
     local_consideration: bool = False,
     round_idx: int | None = None,
+    fresh_attempt: bool = False,
 ) -> List[Dict[str, Any]]:
     from ouroboros import vision_routing
 
     if local_consideration:
         return vision_routing._rewrite(messages, lambda _: "[Image omitted from local letter consideration.]")
+    if fresh_attempt:
+        vision_routing.clear_start_captions()
     old = legacy_transport_round(accumulated_usage)
     cached_only = old is not None and round_idx is not None and old.get("round_id") == f"{accumulated_usage.get('execution_id')}:round:{round_idx}"
     try:
-        return vision_routing.prepare_messages_for_send(
+        prepared = vision_routing.prepare_messages_for_send(
             messages,
             routing=vision_routing.VisionRoutingContext(
                 model=model, llm=llm, accumulated_usage=accumulated_usage,
@@ -1125,7 +1128,12 @@ def _prepare_main_messages(
     except Exception as error:  # a failed projection never falls back to the canonical pixels
         propagate_model_error(error)
         log.warning("image preparation failed; images withheld per the image-input mode", exc_info=True)
-        return vision_routing.withhold_images(messages, error)
+        prepared = vision_routing.withhold_images(messages, error)
+    if use_local:
+        from ouroboros.local_index_form import note_attachment_projection
+
+        note_attachment_projection(messages, prepared)
+    return prepared
 
 
 def _main_schema_reader(schemas, *, use_local):
@@ -1330,7 +1338,7 @@ def call_llm_with_retry(
     route_caution = (None, False, "")  # a failed send's caution, whether it was withheld and its route; noted when no answer came
     exchange = None  # an ambiguous refusal of a tool exchange: typed only if the call ends with it (``local_role_order``)
     for attempt in range(first_attempt, transient_budget):
-        quota = None
+        quota, request_ref = None, {}
         letter = letter_send if attempt == 0 else None
         account = (letter.route.get("credential_profile_id") or model_account_override) if letter else model_account_override
         for stale in ("_last_llm_failure", "_acting_route_failure"): accumulated_usage.pop(stale, None)  # a pre-send refusal cannot borrow the previous attempt
@@ -1347,7 +1355,6 @@ def call_llm_with_retry(
         # This call's physical sends, its own retries included: each refused one's two counts, logged and told once.
         attempts = SendRefusals(physical_send_claim, drive_logs, event_queue, {"task_id": task_id, **call_ids, **_scope_lineage(), "model": model}, usage=accumulated_usage)
 
-        request_ref: Dict[str, Any] = {}
         try:
             timed("event_put", emit_cognitive_operation_event, event_queue, task_id=task_id, operation_id=llm_call_id,
                   phase="started", kind="llm", task_attempt=task_attempt, execution_id=execution_id, round_id=round_id)
@@ -1356,7 +1363,8 @@ def call_llm_with_retry(
                 withheld, send_messages = False, initial_messages if attempt == 0 and initial_messages is not None else _prepare_main_messages(
                     messages, model=model, model_role=model_role, model_account_override=account,
                     llm=llm, accumulated_usage=accumulated_usage, drive_root=drive_root, task_id=task_id,
-                    event_queue=event_queue, use_local=use_local, task_attempt=task_attempt, deadline_ts=deadline_ts, round_idx=round_idx,
+                    event_queue=event_queue, use_local=use_local, task_attempt=task_attempt, deadline_ts=deadline_ts,
+                    round_idx=round_idx, fresh_attempt=attempt > first_attempt,
                     **({"local_consideration": True} if local_consideration else {}),
                 )
             if letter and letter.frame:

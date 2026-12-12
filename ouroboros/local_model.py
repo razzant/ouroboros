@@ -1148,6 +1148,12 @@ class LocalModelManager:
         except Exception as error:
             return {**unknown, "reason": f"measurement_unavailable:{type(error).__name__}"}
 
+    def count_text_tokens(self, texts, *, expected_port: Optional[int] = None) -> Dict[str, Any]:
+        """One bounded call counting every text with the loaded model's own vocabulary (``local_model_server``)."""
+        from ouroboros.local_model_server import request_text_counts
+
+        return request_text_counts(self, texts, expected_port=expected_port)
+
     def get_context_length(self) -> int:
         """Metadata (launch value while loading), or 0; not serving capacity or health."""
         try:
