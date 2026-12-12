@@ -193,6 +193,7 @@ def write_telling(ctx: Any, root: Path, store: ChronicleStore, author: Dict[str,
     left: Dict[str, List[Dict[str, Any]]] = {}  # what stays where it stood, by reason, with its exact reader
     picked: Dict[Tuple[str, str], Entry] = {}
     notes: Dict[Tuple[str, str], None] = {}
+    selected: Dict[str, List[str]] = {}  # row digest -> the tasks a task_ids selector that found it named
     for selector in selectors:
         room = _room(ctx, root, selector.get("room_id"))
         try:
@@ -209,6 +210,8 @@ def write_telling(ctx: Any, root: Path, store: ChronicleStore, author: Dict[str,
         where = {str(ref): str(each) for each, refs in (covers.get("rooms") or {}).items() for ref in refs}
         for entry in rows:
             picked.setdefault((where.get(entry[0]["row_sha256"], room), entry[0]["row_sha256"]), entry)
+            if selector.get("task_ids"):
+                selected.setdefault(entry[0]["row_sha256"], []).extend(str(task) for task in selector["task_ids"])
         for ref in covers["rows"]:
             if str(ref).startswith("note:"):
                 notes.setdefault((where.get(str(ref), room), str(ref)[5:]))
@@ -225,7 +228,7 @@ def write_telling(ctx: Any, root: Path, store: ChronicleStore, author: Dict[str,
             left.setdefault("held", []).append({"id": note, "kind": "note", "holder": sealed[room, "note:" + note]})
     # --- the read floor ------------------------------------------------------------------------------------------
     sorted_rows = coverage.sort_rows(root, reading, author, [(key[0], entry) for key, entry in picked.items()
-                                                             if key not in sealed], lineage, opening_refs(ctx))
+                                                             if key not in sealed], lineage, opening_refs(ctx), selected)
     for name in (coverage.UNREAD, coverage.RUNNING):
         left.setdefault(name, []).extend(_span(room, entries) for room, entries in _by_room(sorted_rows[name]).items())
     taken = sorted_rows[coverage.READ] + sorted_rows[coverage.GIST]

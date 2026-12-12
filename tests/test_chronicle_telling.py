@@ -265,6 +265,49 @@ def test_a_humans_answer_that_carries_the_works_id_is_not_the_works_own_row(tmp_
     assert rest["ok"] and store.get(rest["node_id"])["over"]["rooms"] == {"1": [sha(opening), sha(answer), sha(typed)]}
 
 
+def test_a_helpers_telling_by_task_ids_leaves_the_unstamped_opening_of_running_work_as_its_page_does(tmp_path):
+    """The opening a running work was given carries no task of its own: a ``task_ids`` selector finds it through the
+    work's binding. A delegated helper that read it still leaves it open, by telling as by page, and both say
+    running work; the helper takes the finished work's rows and its opening, and the running root closes its own."""
+    from tests._store_shared import seed_result
+    from tests.test_memory_page_coverage import _owner_ref
+
+    _install(tmp_path)
+    store = ChronicleStore(tmp_path)
+    opening = say(tmp_path, 30, "please count the crates", client_message_id="open-run")
+    started = say(tmp_path, 31, "counting", direction="out", task_id="run00001", root_task_id="run00001",
+                  origin_message_ref=_owner_ref(opening))
+    asked = say(tmp_path, 32, "and weigh one", client_message_id="open-done")
+    weighed = say(tmp_path, 33, "it weighs 4 kg", direction="out", task_id="done0001", root_task_id="done0001",
+                  origin_message_ref=_owner_ref(asked))
+    seed_result(tmp_path, "run00001", {"status": "running"})
+    seed_result(tmp_path, "done0001", {"status": "completed"})
+    kid = ctx_for(tmp_path, "kid00001", meta={**CHILD, "parent_task_id": "run00001", "root_task_id": "run00001"})
+    read_rows(kid, 1, opening, weighed)  # it read every row: the read floor is not what keeps the opening open
+    told = tell(kid, text="What the two works did.", over=[{"task_ids": ["run00001"]}, {"task_ids": ["done0001"]}])
+    assert told["ok"] and told["rows"] == 2, told
+    assert store.get(told["node_id"])["over"]["rooms"] == {"1": [sha(asked), sha(weighed)]}  # the finished work's, opening too
+    [running] = told["left"]["running"]
+    assert (running["count"], running["from"], running["to"]) == (2, _addr(opening), _addr(started))
+    assert not {sha(opening), sha(started)} & store.sealed_row_refs("1")
+    # One rule for both writers: under one selector that names running work, a row without a task of its own is
+    # running work for the telling exactly as for the page.
+    assert store.decide(told["node_id"], False, shared.MIND, "to compare with its page").ok
+    both = {"task_ids": ["run00001", "done0001"]}
+    again = tell(kid, text="The two works, by one selector.", over=[both])
+    assert again["ok"] and store.get(again["node_id"])["over"]["rooms"] == {"1": [sha(weighed)]}
+    assert [(item["count"], item["from"], item["to"]) for item in again["left"]["running"]] == [(3, _addr(opening), _addr(asked))]
+    assert store.decide(again["node_id"], False, shared.MIND, "to compare with its page").ok
+    page = json.loads(_chronicle_write(kid, kind="page", text="The two works, by one selector.", covers=both))
+    assert page["ok"] and [ref for ref in store.get(page["node_id"])["covers"]["rows"]] == [sha(weighed)]
+    assert store.get(page["node_id"])["metadata"]["coverage_facts"]["left_open"]["running work"]["count"] == 3
+    assert store.decide(page["node_id"], False, shared.MIND, "compared").ok
+    # The other direction: the running root closes its own work, opening included.
+    root_ctx = ctx_for(tmp_path, "run00001", meta={"origin_message_ref": chat_chain.row_address(opening)})
+    closed = tell(root_ctx, text="I am counting the crates.", over=[{"task_ids": ["run00001"]}])
+    assert closed["ok"] and store.get(closed["node_id"])["over"]["rooms"] == {"1": [sha(opening), sha(started)]}
+
+
 def test_a_finished_work_is_taken_through_its_gist_only_when_the_gist_was_carried_whole(tmp_path):
     _install(tmp_path)
     gist = "The count is done. Two crates were short."

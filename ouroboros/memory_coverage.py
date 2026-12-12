@@ -107,15 +107,12 @@ def bound(root: Any, record: Mapping[str, Any], author: Mapping[str, Any], room:
 
     rooms = {sha: str(each) for each, refs in (covers.get("rooms") or {}).items() for sha in refs}
     placed = [(rooms.get(entry[0]["row_sha256"], str(room)), entry) for entry in rows]
-    named = {id(entry): name for name, items in sort_rows(root, record, author, placed, lineage, opening).items()
-             for _room, entry in items}
+    asked = [str(task) for task in (covers.get("request") or {}).get("task_ids") or ()]
+    named = {id(entry): name for name, items in sort_rows(
+        root, record, author, placed, lineage, opening,
+        selected={entry[0]["row_sha256"]: asked for entry in rows} if asked else None).items() for _room, entry in items}
     notes = [ref for ref in covers.get("rows", ()) if str(ref).startswith("note:")]
-    helper = delegated(author)
-    busy = set(task_facts(root, where="status=?", params=("running",))) if helper and (rows or notes) else set()
-    if set((covers.get("request") or {}).get("task_ids") or ()) & busy:
-        for entry in rows:  # a row that names no task, under a selector that named running work
-            if not any(entry[1].get(key) for key in ("task_id", "root_task_id")):
-                named[id(entry)] = RUNNING
+    busy = set(task_facts(root, where="status=?", params=("running",))) if delegated(author) and notes else set()
     kept = [entry for entry in rows if named[id(entry)] in (READ, GIST)]
     through = [entry for entry in rows if named[id(entry)] == GIST]
     left: Dict[str, Any] = {}
@@ -156,11 +153,15 @@ def delegated(author: Mapping[str, Any]) -> bool:
 
 def sort_rows(root: Any, record: Mapping[str, Any], author: Mapping[str, Any],
               entries: Iterable[Tuple[str, Tuple[Dict[str, Any], Dict[str, Any], int]]],
-              lineage: Optional[Mapping[str, Any]] = None, opening: Iterable[str] = ()
+              lineage: Optional[Mapping[str, Any]] = None, opening: Iterable[str] = (),
+              selected: Optional[Mapping[str, Iterable[str]]] = None
               ) -> Dict[str, List[Tuple[str, Tuple[Any, Any, int]]]]:
     """Each ``(room, (address, row, pos))`` under one of four names, for any writer:
 
-    - ``running``: a row of running work, for a delegated writer only (as ``bound_delegated`` keeps it);
+    - ``running``: a row of running work, for a delegated writer only (as ``bound_delegated`` keeps it): by the
+      row's own task, or, for a row that names no task (the opening a work was given, found through its binding),
+      by a running task its ``task_ids`` selector named (``selected``: row digest -> those task ids). One rule for
+      a page and a telling;
     - ``read``: shown whole or read (``_shown_row``); or a row of the writer's own work (its task, or a task under
       it, signed the row: its own bound output, never a person's words: my human's answer to the work's question is
       stored under the work's id before the work is delivered it); or the opening that work was delivered
@@ -179,7 +180,8 @@ def sort_rows(root: Any, record: Mapping[str, Any], author: Mapping[str, Any],
         tasks = [str(row.get(key) or "") for key in ("task_id", "root_task_id", "parent_task_id") if row.get(key)]
         cls = row_class(row, pos=pos, **(lineage or {}))
         told = next((gists[task] for task in tasks if task in gists and pos <= int(gists[task]["pos"])), None)
-        if busy.intersection(tasks):
+        if busy.intersection(tasks) or not any(row.get(key) for key in ("task_id", "root_task_id")) and busy.intersection(
+                (selected or {}).get(address.get("row_sha256"), ())):
             name = RUNNING
         elif ((own and own in tasks and cls["author"].get("kind") != "human") or address.get("row_sha256") in first
               or _shown_row(record, room, entry, cls["lane"])):
