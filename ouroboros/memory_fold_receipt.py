@@ -139,6 +139,69 @@ def part_lines(store: Any, record: Mapping[str, Any], action: str = "this part f
                 if leads else "size not read")]
 
 
+OFFERED = ("This offer changes no view and takes nothing: my story, every room and every record stand as they stood "
+           "until the integrating mind takes it; memory_read(node_id=…) reads it.")
+
+
+def telling_sizes(store: Any, rows: Iterable[Any], refs: Iterable[Tuple[str, Optional[str]]], *, root: Any) -> Dict[str, int]:
+    """The words a telling stands over, in tokens, as the write read them: its rows' own words (``_row_words``) and
+    its records' (``_read``, each at the revision taken); ``unsized`` counts those whose size could not be read."""
+    sizes = [_row_words(row, root=root) for _address, row, _pos in rows]
+    sizes += [tokens for _room, tokens, _lead in _read(store, refs).values()]
+    return {"over_tokens": sum(size for size in sizes if size is not None), "unsized": sum(size is None for size in sizes)}
+
+
+def _left_lines(left: Mapping[str, Any]) -> List[str]:
+    """What a telling left where it stood, by reason: counts, first and last address, the holder, the exact reader."""
+    lines = []
+    for reason, label in (("unread", "not shown to me whole nor read"), ("held", "held by another acting record"),
+                          ("running", "running work"), ("not_acting", "not acting"), ("empty", "named nothing")):
+        for item in left.get(reason) or ():
+            what = (f"{item['kind']} {item['id']}" if item.get("id") else
+                    f"{_n(item['count'], item.get('unit', 'row'))} of room {item['room']}" if item.get("count") else
+                    f"selector {item.get('selector')}")
+            span = f", {item['from']} to {item['to']}" if item.get("from") else ""
+            more = "".join(f"; {key}: {item[key]}" for key in ("holder", "why", "reader") if item.get(key))
+            lines.append(f"left where it stood ({label}): {what}{span}{more}")
+    return lines
+
+
+def telling_lines(record: Mapping[str, Any]) -> List[str]:
+    """A telling, from its committed record alone (``over``, ``cite``, ``metadata.coverage_facts``), so a repeat of the
+    write prints the same receipt: what it stands over by room, the works taken through their gist, what it left
+    and why with the exact readers, the facts about my human's words under it, and its own words beside the words it
+    stands over. Facts only: no verdict and no advice. An offer says first that it takes nothing yet."""
+    over, facts = record["over"], (record.get("metadata") or {}).get("coverage_facts") or {}
+    rows = {room: sum(not str(ref).startswith("note:") for ref in refs) for room, refs in over["rooms"].items()}
+    notes = sum(str(ref).startswith("note:") for refs in over["rooms"].values() for ref in refs)
+    held = Counter(str(ref.get("room_id")) for ref in over["tellings"])
+    offer = bool((record.get("metadata") or {}).get("candidate"))
+    lines = [f"an offer, not yet a telling that acts: put its id {record['id']} in my report; the integrating mind takes "
+             "it by a decision (accepted=true) or by naming it in accept of its own telling"] if offer else []
+    lines.append(f"this {'offer names' if offer else 'telling stands over'} rows by room: "
+                 f"{by_room({room: n for room, n in rows.items() if n})}; {_n(notes, 'note')}; "
+                 f"{_n(sum(held.values()), 'record')} by room: {by_room(held)}"
+                 + (f"; it cites {_n(len(record['cite']), 'record')} that keep their place" if record.get("cite") else ""))
+    gist = over.get("through_gist") or {}
+    if gist.get("count"):
+        lines.append(f"{_n(gist['count'], 'row')} of them taken through the gist of their finished work, not as rows read: "
+                     + ", ".join(f"task {task}" for task in gist.get("task_ids") or ())
+                     + "; a work's rows: memory_read(room_id=…, rows=true, task_id=…)")
+    lines += _left_lines(over.get("left") or {})
+    if facts:
+        waiting = facts.get("last_human") or ()
+        lines.append(f"my human's rows among the rows taken: {facts.get('human_rows', 0)}, {facts.get('human_rows_quoted', 0)} "
+                     f"quoted here; human quotes kept on the records taken: {facts.get('record_human_quotes', 0)}, "
+                     f"{facts.get('record_human_quotes_carried', 0)} carried here; marks whose target is under it: "
+                     f"{facts.get('marks', 0)} (they stay in view)"
+                     + (f"; rooms whose last taken row is my human's with no reply of mine after it: {', '.join(waiting)}"
+                        if waiting else ""))
+        unsized = facts.get("unsized", 0)
+        lines.append(_own_size(record) + f"; the words it stands over: {facts.get('over_tokens', 0):,} tokens"
+                     + (f", {unsized} size not read" if unsized else ""))
+    return lines
+
+
 def account_lines(store: Any, record: Mapping[str, Any]) -> List[str]:
     """An account: its frozen sources by their rooms, its size beside theirs."""
     sources = record.get("sources") or ()

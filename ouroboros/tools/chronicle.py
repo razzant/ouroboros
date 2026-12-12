@@ -30,6 +30,12 @@ the mind's ``decision``; its note, correction, decision, account or selection is
 refused ``not_integrator`` before anything is read or written, and so is its part
 over records other than legacy sections and its own drafts.
 
+A ``telling`` is one text that stands in place of what it retells, rows of any rooms and
+earlier records alike (``tools.chronicle_telling``): its writer, whoever it is, takes only
+what it was shown whole or read and what no other acting record holds, and the receipt
+names what was left. A delegated focus's telling is its draft; over a record the mind
+wrote it is an offer the mind takes by a decision or in its own telling.
+
 ``memory_read`` answers in text, one header line per record or row, and never
 JSON. Every mode bounds itself at the source to ``tool_result_limit`` and names
 its continuation on the second line (``next_after_seq``, ``next: from=…`` or
@@ -513,11 +519,29 @@ def _write_correction(ctx: Any, root: Path, store: ChronicleStore, author: Dict[
 
 
 def _write_decision(ctx: Any, root: Path, store: ChronicleStore, author: Dict[str, Any], a: Dict[str, Any]) -> str:
-    if not a["target_id"] or not isinstance(a["accepted"], bool):
-        return _arg_error(ctx, "a decision needs target_id (a page or part), accepted true/false and a reason")
-    result = store.decide(str(a["target_id"]), a["accepted"], author, str(a["reason"] or ""))
-    return _published(ctx, result, effect=receipts.fold_receipt(
-        result.record, lambda: receipts.decision_lines(store, result.record)) if result.ok else None)
+    several = a.get("target_ids")
+    if several is not None and (a["target_id"] or not isinstance(several, list) or not several
+                                or len({str(t) for t in several}) != len(several)):
+        return _arg_error(ctx, "target_ids is a list of distinct record ids decided together, in place of target_id")
+    if not (a["target_id"] or several) or not isinstance(a["accepted"], bool):
+        return _arg_error(ctx, "a decision needs target_id (a page, part or telling) or target_ids, accepted "
+                               "true/false and a reason")
+    if not several:
+        result = store.decide(str(a["target_id"]), a["accepted"], author, str(a["reason"] or ""))
+        return _published(ctx, result, effect=receipts.fold_receipt(
+            result.record, lambda: receipts.decision_lines(store, result.record)) if result.ok else None)
+    targets = [store.get(str(target)) for target in several]
+    if None in targets:
+        return _refused(ctx, "target_missing", "Nothing was decided: a target is not in this chronicle",
+                        conflict_ids=[str(t) for t, found in zip(several, targets) if found is None])
+    decisions = [{"kind": "decision", "room_id": target["room_id"], "target_id": target["id"], "author": author,
+                  "accepted": a["accepted"], "reason": str(a["reason"] or "")} for target in targets]
+    result = store.publish(decisions)  # one transaction: every target decided, or none
+    if not result.ok:
+        return _published(ctx, result)
+    written = [each for target in targets for each in store.targeting(target["id"], ("decision",))[-1:]]
+    return _published(ctx, result, decided=[each["target_id"] for each in written], effect=receipts.fold_receipt(
+        result.record, lambda: [line for each in written for line in receipts.decision_lines(store, each)]))
 
 
 def _write_account(ctx: Any, root: Path, store: ChronicleStore, author: Dict[str, Any], a: Dict[str, Any]) -> str:
@@ -583,21 +607,28 @@ def _selection_receipt(root: Path, store: ChronicleStore, selection: Dict[str, A
             + f"; composition, source versions and selections: memory_read(node_id='{account}')"), back
 
 
-_WRITERS = {"page": _write_page, "part": _write_part, "note": _write_note,
+def _write_telling(ctx: Any, root: Path, store: ChronicleStore, author: Dict[str, Any], a: Dict[str, Any]) -> str:
+    from ouroboros.tools.chronicle_telling import write_telling  # the act's own module, over this one's coverage helpers
+
+    return write_telling(ctx, root, store, author, a)
+
+
+_WRITERS = {"telling": _write_telling, "page": _write_page, "part": _write_part, "note": _write_note,
             "correction": _write_correction, "decision": _write_decision,
             "account": _write_account, "selection": _write_selection}
-# A delegated focus is not the integrating mind: it drafts pages and parts under its own
-# signature (a part over legacy sections and its own drafts only, ``_write_part``), and the mind
-# accepts or rejects them; notes, corrections and decisions stay the mind's.
+# A delegated focus is not the integrating mind: it drafts tellings, pages and parts under its own
+# signature (a part over legacy sections and its own drafts only, ``_write_part``; a telling over a record
+# the mind wrote is an offer, ``chronicle_rules.offers``), and the mind accepts or rejects them; notes,
+# corrections and decisions stay the mind's.
 _DRAFTING_ROLES = DELEGATED_FOCUS_ROLES
-_DRAFT_KINDS = frozenset({"page", "part"})
+_DRAFT_KINDS = frozenset({"telling", "page", "part"})
 
 
 def _signed_author(ctx: Any, kind: str) -> Tuple[Optional[Dict[str, Any]], str]:
     """``(author, "")`` as the host signs this write, or ``(None, role)`` when this focus may not write ``kind``.
 
     The root, Main and consciousness write as the mind. A delegated child or nanny
-    publishes a page or part as a helper's draft carrying its own focus, task and
+    publishes a telling, page or part as a helper's draft carrying its own focus, task and
     route, which the model never chooses.
     """
     author = focus_signature(ctx)
@@ -613,20 +644,22 @@ def _chronicle_write(ctx: Any, kind: str = "", room_id: Any = None, text: str = 
                      member_ids: Any = None, quotes: Any = None, task_id: str = "", target_id: str = "",
                      expected_revision: Optional[str] = None, expected_sequence: Optional[int] = None,
                      accepted: Optional[bool] = None, reason: str = "", sources: Any = None, replaces: Any = None,
-                     shown: Optional[bool] = None) -> str:
+                     shown: Optional[bool] = None, over: Any = None, cite: Any = None, accept: Any = None,
+                     target_ids: Any = None) -> str:
     writer = _WRITERS.get(str(kind or ""))
     if writer is None:
-        return _arg_error(ctx, "kind is page, part, note, correction, decision, account or selection")
+        return _arg_error(ctx, "kind is telling, page, part, note, correction, decision, account or selection")
     author, role = _signed_author(ctx, str(kind))
     if author is None:
         return _refused(ctx, "not_integrator",
-                        f"a delegated {role} publishes pages and parts only as drafts in its own name, which the "
-                        f"integrating mind accepts or rejects; a {kind} is the integrating mind's to write, so put "
+                        f"a delegated {role} publishes tellings, pages and parts only as drafts in its own name, which "
+                        f"the integrating mind accepts or rejects; a {kind} is the integrating mind's to write, so put "
                         "it in your report. Nothing was written")
     args = {"room_id": room_id, "text": text, "covers": covers, "member_ids": member_ids, "quotes": quotes,
             "task_id": task_id, "target_id": target_id, "expected_revision": expected_revision,
             "expected_sequence": expected_sequence, "accepted": accepted, "reason": reason, "sources": sources,
-            "replaces": replaces, "shown": shown}
+            "replaces": replaces, "shown": shown, "over": over, "cite": cite, "accept": accept,
+            "target_ids": target_ids}
     try:
         root = _root(ctx)
         return writer(ctx, root, _activated(root), author, args)
@@ -950,6 +983,15 @@ def _node_document(store: ChronicleStore, record: Dict[str, Any], revision: str 
                         f"notes: {', '.join(covers.get('note_ids') or []) or 'none'}")
     elif kind == "part":
         sections.append("members: " + ", ".join(covers.get("member_ids") or []))
+    elif kind == "telling":  # what it stands over, cites and left, with every id and reader it recorded
+        told = record.get("over") or {}
+        sections.append("stands over rows by room: " + receipts.by_room({room: len(refs) for room, refs in (
+            told.get("rooms") or {}).items()}) + "; records: " + (", ".join(
+                f"{ref.get('kind')} {ref.get('id')} (revision {ref.get('revision')})" for ref in told.get("tellings") or ()) or "none"))
+        sections += ["cites, each keeping its place: " + ", ".join(
+            f"{ref.get('kind')} {ref.get('id')} (revision {ref.get('revision')})" for ref in record["cite"])] if record.get("cite") else []
+        sections += [f"{name}: {json.dumps(told[name], ensure_ascii=False, sort_keys=True)}"
+                     for name in ("through_gist", "left") if told.get(name)]
     elif kind == "account":
         sections.append(f"written {str(record.get('ts') or '')[:10]} by {memory_inventory.author_byline(record.get('author'))} over "
                         f"{len(record.get('sources') or [])} sources (each after the text); nothing sealed or folded; "
@@ -1360,13 +1402,13 @@ def chronicle_tools() -> List[ToolEntry]:
     room = {"type": "string", "description": "Room address: its chat id as text (1 is Main). Default: this task's own room."}
     address = {"type": "string", "description": "Chat row address row:<chat_id>@<ts>#<sha12>, as memory_read or owner_quote_handles prints it."}
     source = {"type": "object", "description": "A retained source reference exactly as a record or reader returned it."}
-    quotes = {"type": "array", "description": "Optional decisive words you cite (page, part or account). Each must be an exact substring of the row at its address, spoken by that class; the host checks and never inserts words itself.",
+    quotes = {"type": "array", "description": "Optional decisive words you cite (telling, page, part or account). Each must be an exact substring of the row at its address, spoken by that class; the host checks and never inserts words itself.",
               "items": {"type": "object", "additionalProperties": False, "required": ["address", "text", "speaker"],
                         "properties": {"address": address, "text": string,
                                        "speaker": {"type": "string", "enum": sorted(SPEAKERS)}}}}
     write = {
-        "kind": {"type": "string", "enum": ["page", "part", "note", "correction", "decision", "account", "selection"],
-                 "description": "page seals one or more closed arcs of a room; part folds adjacent records of one lower level (pages, legacy sections or parts); note is a separate record for my future self; correction stands under the record's words wherever the record is shown, signed and dated — it adds and never replaces them, so to say a record anew I fold it into a part over it; decision lets me accept a helper draft or withdraw a draft, my own page or part, or a draft I accepted; account is my own text connecting experience of several rooms, based on the exact versions I read (sources) — it seals no row, folds nothing and leaves every source free to be folded or read anew; selection chooses the common view: show an account (shown) in place of the records it names (replaces), or withdraw it."},
+        "kind": {"type": "string", "enum": ["telling", "page", "part", "note", "correction", "decision", "account", "selection"],
+                 "description": "telling is one text of mine standing in place of what it retells: rows of any rooms and earlier records (over), each still readable by address below it; page seals one or more closed arcs of a room; part folds adjacent records of one lower level (pages, legacy sections or parts); note is a separate record for my future self; correction stands under the record's words wherever the record is shown, signed and dated — it adds and never replaces them, so to say a record anew I fold it into a part over it; decision lets me accept a helper draft or offer, or withdraw a draft, my own telling, page or part, or a draft I accepted; account is my own text connecting experience of several rooms, based on the exact versions I read (sources) — it seals no row, folds nothing and leaves every source free to be folded or read anew; selection chooses the common view: show an account (shown) in place of the records it names (replaces), or withdraw it."},
         "room_id": room,
         "text": {"type": "string", "description": "The record in my own words. No length limit; it is read back through memory_read pages."},
         "covers": {"type": "object", "additionalProperties": False,
@@ -1374,10 +1416,16 @@ def chronicle_tools() -> List[ToolEntry]:
                    "properties": {"from": address, "to": address, "conversation": {"type": "boolean"},
                                   "task_ids": {"type": "array", "items": string},
                                   "note_ids": {"type": "array", "items": string, "minItems": 1, "uniqueItems": True}}},
+        "over": {"type": "array", "description": "telling: what it stands over. Each item is a record id or {id, revision} (an earlier page, part, legacy section, account or telling), {tellings_of: {room_id}} (that room's records nothing holds), or a row selector for any room as covers takes them: {room_id, to}, {room_id, from, to}, {room_id, to, conversation: true}, {room_id, task_ids}, {room_id, note_ids}. The host takes what I was shown whole or read (my own work's rows; a finished work's rows through its gist when I was shown it whole) and no other record holds; the receipt names what it left, why and each reader. To take what is held I stand over its holder.",
+                 "items": {"anyOf": [string, {"type": "object"}]}},
+        "cite": {"type": "array", "items": {"anyOf": [string, {"type": "object"}]},
+                 "description": "telling: records I read that inform it and keep their place: ids or {id, revision}."},
+        "accept": {"type": "array", "items": string, "description": "telling: helpers' offers taken with it in the same write, with reason."},
         "member_ids": {"type": "array", "items": string, "description": "part: adjacent unfolded records of one kind in one room; default room is theirs."},
         "quotes": quotes,
         "task_id": {"type": "string", "description": "note: the task it belongs to (default: this task)."},
-        "target_id": {"type": "string", "description": "correction: the record corrected; decision: the helper's draft page or part; selection: the account."},
+        "target_id": {"type": "string", "description": "correction: the record corrected; decision: the helper's draft or offer, or my own telling, page or part; selection: the account."},
+        "target_ids": {"type": "array", "items": string, "description": "decision: several targets with one reason, all or none."},
         "sources": {"type": "array", "description": "account: the records it is based on, each {id, revision?} (revision: the one I read, as memory_read shows it; default the current one) or a bare id. Any page, part, note, legacy record, gap or account, of any room; citing one neither seals nor folds it. To incorporate later source corrections, write a new account citing the corrected direct source revisions, then select it; correcting or reselecting an old account leaves its source versions unchanged, and citing it retains its older nested edges. Reporting later source changes does not check whether the account omitted content from the cited version.",
                     "items": {"anyOf": [string, {"type": "object", "additionalProperties": False, "required": ["id"],
                                                  "properties": {"id": string, "revision": string}}]}},
@@ -1385,8 +1433,8 @@ def chronicle_tools() -> List[ToolEntry]:
         "shown": {"type": "boolean", "description": "selection: true (default) shows the account in the common view, false withdraws it; the latest selection of an account acts."},
         "expected_revision": {"type": "string", "description": "correction: the target's current revision when it already has a correction (memory_read node_id shows it)."},
         "expected_sequence": {"type": "integer", "minimum": 0, "description": "The room head your text is based on (memory_read room's first line). Required for a part; optional for a page or correction. A newer head is refused with the current head and the newer record ids."},
-        "accepted": {"type": "boolean", "description": "decision: I accept an undecided helper draft (true), or withdraw a draft, my own page or part, or a draft I accepted (false), with my reason. I withdraw its acting part first; the original stays readable, and its rows reopen or its members unfold."},
-        "reason": {"type": "string", "description": "decision or selection: why."},
+        "accepted": {"type": "boolean", "description": "decision: I accept an undecided helper draft or offer (true), or withdraw a draft, my own telling, page or part, or a draft I accepted (false), with my reason. I withdraw its acting part first; the original stays readable, and its rows reopen or what it held stands again."},
+        "reason": {"type": "string", "description": "decision, selection, or a telling's accept: why."},
     }
     read = {
         "members": {"type": "boolean", "description": "true: list what stands under room_id or node_id."},
@@ -1435,7 +1483,7 @@ def chronicle_tools() -> List[ToolEntry]:
     return [
         ToolEntry("chronicle_write", schema(
             "chronicle_write",
-            LEAD_RULE + "\n\n" + "Write my own chronicle record: seal a page over a room's closed arcs (the host expands covers into the exact row set, stamps each covered task with its recorded outcome and checks quotes), fold adjacent records into a part, keep a note for my future self, correct a record (a signed revision under its own words wherever it is shown; to say it anew, fold it into a part), accept a helper draft or withdraw a draft, my own page or part, or a draft I accepted, write an account connecting experience of several rooms over the exact source versions I read (sources; nothing sealed or folded), or select an account for the common view in place of the records it names (replaces; the latest selection acts, shown=false withdraws). A delegated child or nanny publishes pages and parts only as drafts signed in its own name for the integrating mind to accept or reject; its part folds only legacy sections and its own drafts (its note, correction, decision, account or selection, or a part over other records, is refused: not_integrator). Records are never rewritten. A refusal returns the current revision or room head and the conflicting ids; read them with memory_read.",
+            LEAD_RULE + "\n\n" + "Write my own chronicle record: tell in one text, in their place, what rows of any rooms and earlier records hold (telling: over; cite keeps a read record in its place; its first sentence is its lead), seal a page over a room's closed arcs (the host expands covers into the exact row set, stamps each covered task with its recorded outcome and checks quotes), fold adjacent records into a part, keep a note for my future self, correct a record (a signed revision under its own words wherever it is shown; to say it anew, fold it into a part), accept a helper draft or offer or withdraw a draft, my own telling, page or part, or a draft I accepted, write an account connecting experience of several rooms over the exact source versions I read (sources; nothing sealed or folded), or select an account for the common view in place of the records it names (replaces; the latest selection acts, shown=false withdraws). A delegated child or nanny publishes pages and parts only as drafts signed in its own name for the integrating mind to accept or reject, and tellings likewise; its telling over a record the mind wrote is an offer until the mind takes it; its part folds only legacy sections and its own drafts (its note, correction, decision, account or selection, or a part over other records, is refused: not_integrator). Records are never rewritten. A refusal returns the current revision or room head and the conflicting ids; read them with memory_read.",
             write, ["kind"]), _chronicle_write),
         ToolEntry("memory_read", schema(
             "memory_read",

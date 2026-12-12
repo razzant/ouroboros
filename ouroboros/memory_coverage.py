@@ -1,9 +1,15 @@
-"""A delegated writer's coverage follows what it was shown whole or read (``memory_reading``'s record).
+"""A writer's coverage follows what it was shown whole or read (``memory_reading``'s record).
 
 ``bound_delegated`` keeps, of a delegated writer's covers, the rows (each in its own room) and notes it was shown
 whole or read and none of running work; the fallback writer passes the rows it gave Light whole through the same
 call. ``foldable`` bounds a delegated part's members the same way, and ``restrict`` rebuilds covers over exactly
 what is kept.
+
+A telling meets the same floor whoever writes it (``sort_rows``, ``knows``): it takes a row its author was shown
+whole or read, a row of the author's own work (its own bound output) and the opening that work was delivered; a
+finished work's task rows and established replies it takes through that work's gist when the gist was carried whole
+(``record["gists"]``), kept apart from the rows read; everything else is left where it stood, and only a delegated
+author is kept from running work.
 """
 from __future__ import annotations
 
@@ -77,6 +83,60 @@ def bound_delegated(root: Any, record: Optional[Mapping[str, Any]], room: Any, c
     if not kept and not held:
         raise NotShown(left)
     return restrict(covers, kept, notes=held, note_tasks=[note_tasks[ref] for ref in held]), kept, left
+
+
+READ, GIST, UNREAD, RUNNING = "read", "gist", "unread", "running"
+
+
+def delegated(author: Mapping[str, Any]) -> bool:
+    """A child or nanny writing under its own focus: a helper that is not the integrating mind."""
+    from ouroboros.chronicle_store import DELEGATED_FOCUS_ROLES
+
+    focus = author.get("focus") if isinstance(author.get("focus"), Mapping) else {}
+    return author.get("kind") == "helper" and focus.get("role") in DELEGATED_FOCUS_ROLES
+
+
+def sort_rows(root: Any, record: Mapping[str, Any], author: Mapping[str, Any],
+              entries: Iterable[Tuple[str, Tuple[Dict[str, Any], Dict[str, Any], int]]],
+              lineage: Optional[Mapping[str, Any]] = None, opening: Iterable[str] = ()
+              ) -> Dict[str, List[Tuple[str, Tuple[Any, Any, int]]]]:
+    """Each ``(room, (address, row, pos))`` under one of four names, for any writer:
+
+    - ``running``: a row of running work, for a delegated writer only (as ``bound_delegated`` keeps it);
+    - ``read``: shown whole or read (``_shown_row``); or a row of the writer's own work (its task, or a task under
+      it, signed the row: its own bound output); or the opening that work was delivered (``opening``: row digests);
+    - ``gist``: a row of a finished work whose gist the writer was carried whole, at or before that gist: one that
+      stands in a view only as its task's line, or a reply of mine the gist is established for. Never a row read;
+    - ``unread``: the rest, a human row of such a work among them."""
+    from ouroboros.dialogue_provenance import row_class
+    from ouroboros.task_store import task_facts
+
+    entries, own, first = list(entries), str(author.get("task_id") or ""), set(opening)
+    busy = set(task_facts(root, where="status=?", params=("running",))) if entries and delegated(author) else set()
+    gists, out = record.get("gists") or {}, {READ: [], GIST: [], UNREAD: [], RUNNING: []}
+    for room, entry in entries:
+        address, row, pos = entry
+        tasks = [str(row.get(key) or "") for key in ("task_id", "root_task_id", "parent_task_id") if row.get(key)]
+        cls = row_class(row, pos=pos, **(lineage or {}))
+        told = next((gists[task] for task in tasks if task in gists and pos <= int(gists[task]["pos"])), None)
+        if busy.intersection(tasks):
+            name = RUNNING
+        elif (own and own in tasks) or address.get("row_sha256") in first or _shown_row(record, room, entry, cls["lane"]):
+            name = READ
+        elif told is not None and (cls["lane"] != 1 or cls["author"].get("kind") == "ouroboros"
+                                   and pos in (told.get("replies") or {}).get(room, ())):
+            name = GIST
+        else:
+            name = UNREAD
+        out[name].append((room, entry))
+    return out
+
+
+def knows(record: Mapping[str, Any], author: Mapping[str, Any], found: Mapping[str, Any]) -> bool:
+    """Whether the writer was shown whole or read a chronicle record (``record["nodes"]``), or wrote it in this work."""
+    signer = found.get("author") if isinstance(found.get("author"), Mapping) else {}
+    return str(found.get("id")) in (record.get("nodes") or ()) or bool(author.get("task_id")) and (
+        str(signer.get("task_id") or "") == str(author.get("task_id")))
 
 
 def foldable(store: Any, author: Mapping[str, Any], members: Iterable[Any], record: Mapping[str, Any]
