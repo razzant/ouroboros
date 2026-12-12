@@ -1220,8 +1220,9 @@ def shortage_from_trace(trace: Any) -> Optional[ShortageFact]:
 # view. A mark's release is one, with who released it: any focus, a helper included, may release
 # any mark, a global one too. The import's legacy sections, gaps and activation receipt
 # are standing inventory (the view's pointers), and a mark's view only changes how much of an
-# observed mark is shown.
-CHANGE_KINDS = ("page", "part", "note", "correction", "decision", "mark", "mark_release", "account", "selection")
+# observed mark is shown. A telling is one, a helper's draft and an offer named as such: an offer is drawn in no
+# view and waits in no list, so this line is where a wake learns of one its parent never decided.
+CHANGE_KINDS = ("page", "part", "telling", "note", "correction", "decision", "mark", "mark_release", "account", "selection")
 
 
 def _read_call(record_id: Any) -> str:
@@ -1299,12 +1300,14 @@ def _change_line(record: Mapping[str, Any], released: Optional[Mapping[str, Any]
     """
     kind, author = str(record.get("kind")), record.get("author")
     covers = record.get("covers") if isinstance(record.get("covers"), Mapping) else {}
-    draft = " draft" if kind in ("page", "part") and isinstance(author, Mapping) and author.get("kind") == "helper" else ""
+    helper = isinstance(author, Mapping) and author.get("kind") == "helper"
+    offer = kind == "telling" and bool((record.get("metadata") or {}).get("candidate"))  # it takes nothing until accepted
+    draft = " offer" if offer else " draft" if kind in ("page", "part", "telling") and helper else ""
     scoped = record if kind == "mark" else released if isinstance(released, Mapping) else {}
     where = "global" if scoped.get("scope") == "global" else f"in room {record.get('room_id')}"
     rows, members = covers.get("count", len(covers.get("rows") or ())), len(covers.get("member_ids") or ())
     sources, replaced = len(record.get("sources") or ()), len(record.get("replaces") or ())
-    what = {"page": f"seals {rows} row{'' if rows == 1 else 's'}",
+    what = {"page": f"seals {rows} row{'' if rows == 1 else 's'}", "telling": _stands_over(record, offer),
             "part": f"folds {members} record{'' if members == 1 else 's'}",
             "account": f"is based on {sources} source{'' if sources == 1 else 's'} (nothing sealed or folded)",
             "selection": (f"shows the account in the common view in place of {replaced} record{'' if replaced == 1 else 's'}"
@@ -1317,6 +1320,18 @@ def _change_line(record: Mapping[str, Any], released: Optional[Mapping[str, Any]
         target = ref.get("id") if ref.get("kind") == "chronicle" else None
     return (f"- {kind}{draft} {record.get('id')} {where}, by {author_byline(author)}" + (f": {what}" if what else "")
             + f"; {_read_call(record.get('id'))}" + (f"; target {_read_call(target)}" if target else ""))
+
+
+def _stands_over(record: Mapping[str, Any], offer: bool) -> str:
+    """What a telling stands over, by the refs and records it recorded; an offer says that it takes nothing yet."""
+    over = record.get("over") if isinstance(record.get("over"), Mapping) else {}
+    rooms = over.get("rooms") if isinstance(over.get("rooms"), Mapping) else {}
+    rows = sum(not str(ref).startswith("note:") for refs in rooms.values() for ref in refs)
+    held = len(over.get("tellings") or ())
+    what = (f"{rows} row{'' if rows == 1 else 's'} of {len(rooms)} room{'' if len(rooms) == 1 else 's'} and "
+            f"{held} record{'' if held == 1 else 's'}")
+    return (f"offers to stand over {what}, and takes nothing until the integrating mind accepts it" if offer
+            else f"stands over {what}")
 
 
 def memory_changes(root: Any, boundary: Any, gaps: set) -> Tuple[List[Tuple[str, None, str]], Any, Optional[Dict[str, Any]]]:

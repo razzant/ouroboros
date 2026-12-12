@@ -343,6 +343,42 @@ def test_a_helpers_telling_is_its_draft_and_over_the_minds_page_an_offer_the_min
     assert taken["ok"] and store.holder_of(offers[2]) == taken["node_id"] and store.holder_of(pages[2]) == offers[2]
 
 
+def test_a_wake_is_told_of_a_telling_a_helpers_draft_and_an_offer_each_as_what_it_is(tmp_path):
+    """The journal changes a Background Consciousness wake observes (``memory_inventory.memory_changes``) name a
+    telling with what it stands over, a helper's telling as its draft and an offer as an offer that takes nothing
+    yet: an offer its parent never decided is visible to a wake here and nowhere else. The older kinds' lines are
+    the same bytes."""
+    from ouroboros import memory_inventory as mi
+
+    _install(tmp_path)
+    store = ChronicleStore(tmp_path)
+    rows = [say(tmp_path, 30 + n, f"word {n}") for n in range(6)]
+    page = mind_page(tmp_path, 1, rows[0], rows[0], "A page.")
+    boundary = {"sequence": store.get(page)["sequence"], "record_id": page}
+    before = [line for _kind, _none, line in mi.memory_changes(tmp_path, {"sequence": 0, "record_id": None}, set())[0]]
+    assert before == [f"- page {page} in room 1, by mind (root, task t1): seals 1 row; memory_read(node_id='{page}')"]
+    ctx = ctx_for(tmp_path, "close001")
+    read(ctx, call_id="p0", node_id=page)
+    read_rows(ctx, 1, rows[1], rows[2])
+    mine = tell(ctx, text="The matter as it stands.", over=[page, {"from": _addr(rows[1]), "to": _addr(rows[2])}])["node_id"]
+    kid = ctx_for(tmp_path, "kid00001", meta=CHILD)
+    read_rows(kid, 1, rows[3], rows[4])
+    draft = tell(kid, text="What I saw.", over=[{"from": _addr(rows[3]), "to": _addr(rows[4])}])["node_id"]
+    read(kid, call_id="t0", node_id=mine)
+    offer = tell(kid, text="The matter, said better.", over=[mine])
+    assert offer["offer"] is True
+    lines = [line for _kind, _none, line in mi.memory_changes(tmp_path, boundary, set())[0]]
+    assert lines == [
+        f"- telling {mine} in room 1, by mind (root, task close001): stands over 2 rows of 1 room and 1 record; "
+        f"memory_read(node_id='{mine}')",
+        f"- telling draft {draft} in room 1, by helper (child, task kid00001): stands over 2 rows of 1 room and 0 records; "
+        f"memory_read(node_id='{draft}')",
+        f"- telling offer {offer['node_id']} in room 1, by helper (child, task kid00001): offers to stand over 0 rows "
+        f"of 0 rooms and 1 record, and takes nothing until the integrating mind accepts it; "
+        f"memory_read(node_id='{offer['node_id']}')"]
+    assert mi.memory_changes(tmp_path, {"sequence": 0, "record_id": None}, set())[0][0][2] == before[0]  # a page's line as it was
+
+
 def test_quotes_are_checked_by_speaker_and_the_receipt_counts_my_humans_rows(tmp_path):
     _install(tmp_path)
     asked = say(tmp_path, 30, "ship it on Friday", client_message_id="q-1")
