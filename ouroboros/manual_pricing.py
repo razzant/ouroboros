@@ -266,15 +266,17 @@ def stream_tier(target: Dict[str, Any], stream: Any, stated: Tuple[str, ...] = (
 
 
 class StreamTiers:
-    """The tiers one Chat stream's frames stated, kept on its usage receipt (``ChatUsageReceipt.tiers``): the usage a
-    failed send settles (``stream_tier``) and the reply a finished one returns read the same words. A word on a frame
-    carrying usage or money stays with that bill (an error frame's ``error`` and ``error.usage`` too, whichever of its
-    containers carries the money, as ``observe_frame`` reads its counters): no later frame replaces it, and an
-    explicit null withdraws only what frames carrying neither had said."""
+    """Tier evidence on the host's ChatUsageReceipt. A failed send uses all of it, whether its stream raised or
+    returned an error finish (``_usage_response.failed_chat_completion``). A completed reply needs it only under a
+    priced pin (``pinned``; an ``unpriced`` one is none): conflicting modes rule out the flat rate. Otherwise the
+    last top-level service_tier is authoritative, including an explicit null. A tier on a frame with usage or money
+    (including error.usage) stays with that bill; a later null withdraws only earlier statements from frames
+    carrying neither."""
 
     def __init__(self) -> None:
         self._billed: Dict[str, None] = {}  # both are ordered sets
         self._bare: Dict[str, None] = {}
+        self.every_frame = False  # set by _account_response before either reader sees the completed reply
 
     def observe(self, frame: Mapping[str, Any]) -> None:
         error = frame.get("error") if isinstance(frame.get("error"), Mapping) else {}
@@ -291,6 +293,10 @@ class StreamTiers:
 
     def words(self) -> Tuple[str, ...]:
         return (*self._billed, *self._bare)
+
+    def for_reply(self) -> Tuple[str, ...]:
+        """Extra observations for both settlement and the returned receipt of a completed stream."""
+        return self.words() if self.every_frame else ()
 
 
 def pinned(value: Any) -> Optional[ManualTariff]:
