@@ -12,7 +12,7 @@ import pytest
 pytestmark = pytest.mark.skipif(sys.platform != "win32", reason="native Windows Jobs")
 
 
-def _fixture_worker(*args, **kwargs):
+def _fixture_worker(wid, in_q, out_q, repo_dir, drive_root, custody_session_id, stop_socket, transport_no_proxy):
     from ouroboros import agent, extension_loader, platform_layer as platform
     from supervisor import worker_process
 
@@ -20,6 +20,7 @@ def _fixture_worker(*args, **kwargs):
     extension_loader.reload_all = lambda *_args, **_kwargs: None
 
     def work(_runner, task, *, out_q, drive_root, **_kwargs):
+        out_q.put({"fixture_phase": "start"})
         child = ('import subprocess,sys,time; '
                  'p=subprocess.Popen([sys.executable,"-c","import time;time.sleep(20)"], '
                  'creationflags=0x08000000);print(p.pid,flush=True);time.sleep(20)')
@@ -27,6 +28,7 @@ def _fixture_worker(*args, **kwargs):
                                     **platform.subprocess_hidden_kwargs())
         with ordinary.stdout:
             grandchild = int(ordinary.stdout.readline())
+        out_q.put({"fixture_phase": "ordinary_descendants_running"})
         sleeper = [sys._base_executable, "-u", "-c", "import time;print('READY');time.sleep(20)"]
         if task["stop"] == "idle_after_root_exit":
             from ouroboros import safety
@@ -53,7 +55,11 @@ def _fixture_worker(*args, **kwargs):
         out_q.put((ordinary.pid, grandchild, kept_pid))
 
     worker_process.run_worker_task = work
-    worker_process.worker_main(*args, **kwargs)
+    worker_process._log_worker_crash = lambda _wid, _drive, phase, error, trace: out_q.put(
+        ("fixture_error", phase, str(error), trace)
+    )
+    worker_process.worker_main(wid, in_q, out_q, repo_dir, drive_root, custody_session_id, stop_socket,
+                               transport_no_proxy)
 
 
 @pytest.mark.parametrize("stop", ["idle_after_root_exit", "panic_backstop"])
@@ -74,8 +80,16 @@ def test_windows_worker_job_settles_members_and_preserves_breakaway(tmp_path, mo
     handles = []
     try:
         incoming.put({"type": "fixture", "stop": stop})
-        while not isinstance(receipt := outgoing.get(timeout=8), tuple):
-            pass
+        from queue import Empty
+
+        phases = []
+        try:
+            while not isinstance(receipt := outgoing.get(timeout=8), tuple):
+                if receipt.get("fixture_phase"):
+                    phases.append(receipt["fixture_phase"])
+        except Empty:
+            pytest.fail(f"worker returned no fixture receipt; phases={phases}, exit={proc.exitcode}")
+        assert receipt[0] != "fixture_error", receipt
         for i, pid in enumerate(receipt):
             handle = _winapi.OpenProcess(0x101001, False, pid)
             handles.append(handle)

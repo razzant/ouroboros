@@ -265,9 +265,11 @@ def spawn_worker_process(ctx, wid, in_q, out_q, repo_dir, drive_root, *, preload
         gated = IS_WINDOWS and isinstance(ctx, SpawnContext)
         options = {"preload_base": preload_base} if preload_base else {}
         if gated:
-            options["windows_job_gate"] = True
-        proc = (ctx.Process(target=worker_main, args=args, kwargs=options) if options
-                else ctx.Process(target=worker_main, args=args))
+            proc = ctx.Process(target=_windows_worker_job_entry, args=(worker_main, child, args, options))
+        elif options:
+            proc = ctx.Process(target=worker_main, args=args, kwargs=options)
+        else:
+            proc = ctx.Process(target=worker_main, args=args)
         proc.daemon = True
         proc.start()
         if gated:
@@ -432,19 +434,23 @@ def _configure_worker_logging() -> None:
         configure_process_logging(drive_logs=None)
 
 
+def _windows_worker_job_entry(target, stop_socket, args, options):
+    import os
+    from ouroboros import platform_layer
+
+    stop_socket.settimeout(5)
+    with stop_socket.makefile("rb", buffering=4) as gate:
+        if gate.read(4) != os.getpid().to_bytes(4, "little"):
+            raise RuntimeError("Worker did not enter its own Windows Job")
+    stop_socket.settimeout(None)
+    platform_layer._inside_windows_worker_job = True
+    target(*args, **options)
+
+
 def worker_main(wid: int, in_q: Any, out_q: Any, repo_dir: str, drive_root: str,
                 custody_session_id: str = "", stop_socket=None, transport_no_proxy: Any = None,
-                preload_base: str = "", *, windows_job_gate: bool = False) -> None:
+                preload_base: str = "") -> None:
     import os as _os
-    if windows_job_gate:
-        with stop_socket.makefile("rb", buffering=4) as gate:
-            stop_socket.settimeout(5)
-            if gate.read(4) != _os.getpid().to_bytes(4, "little"):
-                raise RuntimeError("Worker did not enter its own Windows Job")
-        stop_socket.settimeout(None)
-        from ouroboros import platform_layer
-
-        platform_layer._inside_windows_worker_job = True
     # Mark this process as a worker BEFORE importing the agent/LLM stack (a process fact:
     # ownership, lifelines, custody), and state the spawner's transport policy beside it
     # (``utils.transport_no_proxy``): a forked child avoids OS proxy resolution (the
