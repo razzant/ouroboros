@@ -1,0 +1,303 @@
+# .github/workflows/qual-nano-meter.yml
+# Temporary qualification overlay. Do not merge this workflow or its driver.
+name: Nano Models meter qualification
+
+on:
+  push:
+    branches:
+      - 'qa/nano-meter-dfe7019c'
+
+permissions:
+  contents: read
+
+env:
+  PRODUCT_SHA: 'e5421ea55913ec1a6140983648144c15f5586852'
+  BASE_SHA: '02ae5c72be758825c470733aa4f72e2d6348b2a2'
+  TREE_SHA: 'dfe7019cf014d5e1b68b84e9d2d28abb9b3f32be'
+  PYTHONDONTWRITEBYTECODE: '1'
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  qualify:
+    name: Nano meter (${{ matrix.subject }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 110
+    strategy:
+      fail-fast: false
+      matrix:
+        subject: [candidate, base]
+    steps:
+      - name: Check out the exact QA envelope
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 3
+          persist-credentials: false
+
+      - name: Verify envelope, product tree and comparison base
+        id: subject
+        env:
+          SUBJECT: ${{ matrix.subject }}
+        run: |
+          for oid in "$PRODUCT_SHA" "$BASE_SHA" "$TREE_SHA"; do
+            [[ "$oid" =~ ^[0-9a-f]{40}$ ]]
+          done
+
+          qa="$(git rev-parse HEAD)"
+          test "$qa" = "$GITHUB_SHA"
+          test "$(git show -s --format=%P "$qa")" = "$PRODUCT_SHA"
+          test "$(git rev-parse "$PRODUCT_SHA^{tree}")" = "$TREE_SHA"
+          test "$(git rev-parse "$BASE_SHA^{commit}")" = "$BASE_SHA"
+          [[ " $(git show -s --format=%P "$PRODUCT_SHA") " == *" $BASE_SHA "* ]]
+
+          workflow=.github/workflows/qual-nano-meter.yml
+          driver=.github/nano-meter-ui.py
+          changed="$(git diff --no-renames --name-only "$PRODUCT_SHA" "$qa" | LC_ALL=C sort)"
+          test "$changed" = "$(printf '%s\n' "$workflow" "$driver" | LC_ALL=C sort)"
+          for path in "$workflow" "$driver"; do
+            test "$(git diff --no-renames --name-status "$PRODUCT_SHA" "$qa" -- "$path")" = "$(printf 'A\t%s' "$path")"
+            test "$(git ls-tree "$qa" -- "$path" | cut -d' ' -f1)" = 100644
+          done
+
+          if [[ "$SUBJECT" == candidate ]]; then
+            git show "$qa:$driver" > "$RUNNER_TEMP/nano-meter-ui.py"
+            test -s "$RUNNER_TEMP/nano-meter-ui.py"
+            revision="$PRODUCT_SHA"
+          else
+            revision="$BASE_SHA"
+          fi
+          git switch --detach "$revision"
+          test "$(git rev-parse HEAD)" = "$revision"
+          test ! -e "$workflow" && test ! -e "$driver"
+          git diff --exit-code HEAD --
+          {
+            printf 'QA envelope: `%s`\n\n' "$qa"
+            printf 'Product: `%s`; product tree: `%s`; comparison base: `%s`\n\n' "$PRODUCT_SHA" "$TREE_SHA" "$BASE_SHA"
+            printf 'Executed %s: `%s` (tree `%s`)\n' "$SUBJECT" "$revision" "$(git rev-parse HEAD^{tree})"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Set up the selected tree's locked Python environment
+        id: python
+        uses: ./.github/actions/setup-python-env
+        with:
+          install-project: 'false'
+
+      - name: Install the reference wheels and verify the pinned assets
+        id: pins
+        if: ${{ !cancelled() && matrix.subject == 'candidate' && steps.python.outcome == 'success' }}
+        timeout-minutes: 10
+        run: |
+          wheels="$RUNNER_TEMP/nano-ref-wheels"
+          assets="$RUNNER_TEMP/nano-ref-assets"
+          mkdir -p "$wheels" "$assets"
+          python -m pip --isolated --disable-pip-version-check install --no-deps --require-hashes \
+            --target "$wheels" -r scripts/nano_reference_requirements.txt
+          PYTHONPATH="$wheels" python - "$assets" <<'PY'
+          from pathlib import Path
+          import sys
+
+          from scripts import nano_reference_capacity as reference
+
+          root = Path(sys.argv[1])
+          for family, (repo, revision, bos, pins) in reference.MODELS.items():
+              files = {
+                  name: reference.read_pin(
+                      root / family / name, pin,
+                      f"https://huggingface.co/{repo}/resolve/{revision}/{name}", True,
+                  )
+                  for name, pin in pins.items()
+              }
+              reference.reference_counter(files, bos)
+              print(f"Verified {family} {revision}: {', '.join(files)}")
+          reference.read_pin(
+              root / reference.ANTI_SLOP, reference.SKILL_PIN,
+              f"https://raw.githubusercontent.com/razzant/OuroborosHub/{reference.HUB_REVISION}/skills/anti-slop/SKILL.md",
+              True,
+          )
+          print(f"Verified anti-slop {reference.HUB_REVISION}; dependencies {reference.REFERENCE_DEPS}")
+          PY
+
+      - name: Meter, settings GET and local input measurement
+        if: ${{ !cancelled() && matrix.subject == 'candidate' && steps.python.outcome == 'success' }}
+        run: |
+          python -I -S scripts/safe_test.py --temp-parent "$RUNNER_TEMP" \
+            --evidence-dir "$RUNNER_TEMP/nano-raw/meter" --timeout 900 -- env \
+            NANO_METER_REFERENCE_SPRINT="$RUNNER_TEMP" \
+            NANO_METER_REFERENCE_ASSETS="$RUNNER_TEMP/nano-ref-assets" \
+            python -m pytest -p no:cacheprovider -o addopts= -v -rs -s --tb=short \
+            --junitxml="$RUNNER_TEMP/nano-meter.xml" \
+            tests/test_memory_budget*.py \
+            tests/test_settings_main_memory_budget.py \
+            tests/test_local_input_measurement.py
+
+      - name: Require three executed, passing reference cases
+        if: ${{ !cancelled() && matrix.subject == 'candidate' && steps.python.outcome == 'success' }}
+        run: |
+          python - "$RUNNER_TEMP/nano-meter.xml" <<'PY'
+          from collections import defaultdict
+          import sys
+          import xml.etree.ElementTree as ET
+
+          pair = "test_pinned_templates_reconcile_the_same_memory_with_a_physical_first_round"
+          http = "test_standalone_http_counts_the_public_probe_and_all_budget_envelopes_with_the_same_pinned_vocabulary"
+          expected = [
+              ("test_memory_budget", pair),
+              ("test_memory_budget_counter", f"{http}[qwen35]"),
+              ("test_memory_budget_counter", f"{http}[gemma4]"),
+          ]
+          cases = defaultdict(list)
+          for case in ET.parse(sys.argv[1]).iter("testcase"):
+              module = case.get("classname", "").rsplit(".", 1)[-1]
+              cases[module, case.get("name")].append(case)
+
+          red = []
+          for key in expected:
+              rows = cases[key]
+              if len(rows) != 1:
+                  red.append(f"{key[0]}::{key[1]}: expected one result, found {len(rows)}")
+              else:
+                  bad = [node.tag for node in rows[0] if node.tag in {"failure", "error", "skipped"}]
+                  if bad:
+                      red.append(f"{key[0]}::{key[1]}: {', '.join(bad)}")
+                  else:
+                      print(f"PASS {key[0]}::{key[1]}")
+          if red:
+              raise SystemExit("\n".join(red))
+          PY
+
+      - name: Two-part brief (same test file on exact candidate and base)
+        if: ${{ !cancelled() && steps.python.outcome == 'success' }}
+        run: |
+          python -I -S scripts/safe_test.py --temp-parent "$RUNNER_TEMP" \
+            --evidence-dir "$RUNNER_TEMP/nano-raw/brief" --timeout 600 \
+            -- python -m pytest -p no:cacheprovider -o addopts= -v -rs --tb=short tests/test_two_part_brief.py
+
+      - name: Focused context, settings and admission neighbours
+        if: ${{ !cancelled() && matrix.subject == 'candidate' && steps.python.outcome == 'success' }}
+        run: |
+          python -I -S scripts/safe_test.py --temp-parent "$RUNNER_TEMP" \
+            --evidence-dir "$RUNNER_TEMP/nano-raw/neighbours" --timeout 720 \
+            -- python -m pytest -p no:cacheprovider -o addopts= -v -rs --tb=short \
+            tests/test_context_view_facts.py tests/test_context_nano_producers.py \
+            tests/test_memory_resident_facts.py tests/test_reference_books.py \
+            tests/test_settings_read_seam.py tests/test_settings_document_busy.py \
+            tests/test_capability_evidence.py
+
+      - name: Static Python and generated-source checks
+        if: ${{ !cancelled() && matrix.subject == 'candidate' && steps.python.outcome == 'success' }}
+        run: |
+          status=0
+          python -m ruff check . --select F || status=1
+          python scripts/check_domains.py || status=1
+          python scripts/regenerate_inventories.py --check || status=1
+          python scripts/regenerate_size_ratchet.py --check || status=1
+          exit "$status"
+
+      - name: Structural and documentation contracts
+        if: ${{ !cancelled() && matrix.subject == 'candidate' && steps.python.outcome == 'success' }}
+        run: |
+          python -I -S scripts/safe_test.py --temp-parent "$RUNNER_TEMP" \
+            --evidence-dir "$RUNNER_TEMP/nano-raw/structure" --timeout 600 \
+            -- python -m pytest -p no:cacheprovider -o addopts= -v -rs --tb=short \
+            tests/test_domain_manifest.py tests/test_domain_report.py \
+            tests/test_architecture_facts.py tests/test_generated_inventories.py \
+            tests/test_docs_sync.py tests/test_settings_addresses_static.py
+
+      - name: Size ratchet against the explicit product base
+        if: ${{ !cancelled() && matrix.subject == 'candidate' && steps.python.outcome == 'success' }}
+        run: |
+          test "$(git rev-parse "$BASE_SHA^{commit}")" = "$BASE_SHA"
+          python -I -S scripts/safe_test.py --temp-parent "$RUNNER_TEMP" \
+            --evidence-dir "$RUNNER_TEMP/nano-raw/size" --timeout 420 -- \
+            env -u GITHUB_EVENT_NAME -u GITHUB_REF \
+            OURO_SIZE_RATCHET_BASE_REF="$BASE_SHA" OURO_BOOK_GROWTH_MODE=block \
+            python -m pytest -p no:cacheprovider -o addopts= -v -rs --tb=short -m size_ratchet tests/
+
+      - name: Set up Node for repository checks
+        id: node
+        if: ${{ !cancelled() && matrix.subject == 'candidate' && steps.subject.outcome == 'success' }}
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22'
+
+      - name: Models and browser-module static Node tests
+        if: ${{ !cancelled() && matrix.subject == 'candidate' && steps.node.outcome == 'success' }}
+        timeout-minutes: 10
+        run: |
+          node --test --test-timeout=300000 \
+            web/tests/settings_tools_models.test.js web/tests/no_undef.test.js
+
+      - name: Locked ESLint check
+        if: ${{ !cancelled() && matrix.subject == 'candidate' && steps.node.outcome == 'success' }}
+        working-directory: web
+        timeout-minutes: 10
+        run: |
+          npm ci --no-audit --no-fund
+          npm run lint:undef
+
+      - name: Install Playwright Chromium and Ubuntu libraries
+        id: chromium
+        if: ${{ !cancelled() && matrix.subject == 'candidate' && steps.python.outcome == 'success' }}
+        timeout-minutes: 30
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/nano-chromium
+        run: |
+          python -I -S scripts/ci_browser_install.py --attempt-seconds 360 --pinned-node chromium
+
+      - name: Run the isolated two-client Models browser probe
+        id: browser
+        if: ${{ !cancelled() && matrix.subject == 'candidate' && steps.chromium.outcome == 'success' && steps.pins.outcome == 'success' }}
+        env:
+          OUROBOROS_RUN_UI_SMOKE: '1'
+          OUROBOROS_UI_BROWSER_ENGINE: chromium
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/nano-chromium
+          PLAYWRIGHT_NODEJS_PATH: ${{ github.workspace }}/node-standalone/bin/node
+        run: |
+          test "$(git rev-parse HEAD)" = "$PRODUCT_SHA"
+          git diff --exit-code HEAD --
+          xvfb-run -a python -I -S scripts/safe_test.py --temp-parent "$RUNNER_TEMP" \
+            --evidence-dir "$RUNNER_TEMP/nano-raw/browser" --timeout 480 \
+            -- python -I -B "$RUNNER_TEMP/nano-meter-ui.py" "$RUNNER_TEMP" "$RUNNER_TEMP" candidate
+
+      - name: Validate the browser evidence allowlist and hashes
+        id: browser_evidence
+        if: ${{ !cancelled() && steps.browser.outcome == 'success' }}
+        run: |
+          python - "$RUNNER_TEMP/meter-ui-candidate" <<'PY'
+          import hashlib
+          import json
+          from pathlib import Path
+          import sys
+
+          directory = Path(sys.argv[1])
+          frames = {
+              ("desktop-dark", "A-closed"), ("desktop-dark", "A-open"), ("desktop-dark", "B"),
+              ("phone-light", "A"), ("phone-light", "B"), ("phone-light", "busy"),
+          }
+          facts = directory / "facts-candidate.json"
+          pngs = {f"candidate-{client}-{state}.png" for client, state in frames}
+          entries = list(directory.iterdir())
+          assert {p.name for p in entries} == pngs | {facts.name}
+          assert all(p.is_file() and not p.is_symlink() for p in entries)
+          screens = json.loads(facts.read_text(encoding="utf-8"))["screens"]
+          assert len(screens) == len(frames)
+          assert {(row["client"], row["state"]) for row in screens} == frames
+          for row in screens:
+              content = (directory / f'candidate-{row["client"]}-{row["state"]}.png').read_bytes()
+              assert content.startswith(b"\x89PNG\r\n\x1a\n")
+              assert hashlib.sha256(content).hexdigest() == row["screenshot_sha256"]
+          PY
+
+      - name: Upload only the six screenshots and synthetic browser facts
+        if: ${{ !cancelled() && steps.browser_evidence.outcome == 'success' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: nano-meter-ui-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/meter-ui-candidate/*.png
+            ${{ runner.temp }}/meter-ui-candidate/facts-candidate.json
+          retention-days: 7
+          if-no-files-found: error
