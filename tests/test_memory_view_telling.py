@@ -247,3 +247,90 @@ def test_a_storyless_nanny_keeps_a_held_record_and_its_rooms_telling_on_its_page
     # A view with the story leaves both to the story.
     main, _text, main_room = story_of(tmp_path)
     assert main.room["under_parts"] == [] and "The page a telling will hold." not in main_room
+
+
+# --- a tight window: a telling within one conversation steps down as a page does, one across stays whole ---------
+
+LEFT_OUT = "A sentence that a lead leaves out. "
+KEPT = "Every sentence of it stays. "
+
+
+def two_scopes(root):
+    """``(page, a telling within Main, a telling across Main and a Project)`` in one journal."""
+    rooms, _rows = _install(root)
+    alpha = rooms["alpha"]
+    rows = [say(root, 30 + n, f"word {n}") for n in range(6)]
+    a = [say(root, 40 + n, f"alpha {n}", room=alpha) for n in range(2)]
+    page = mind_page(root, 1, rows[0], rows[1], "A page beside them. " + LEFT_OUT * 6)
+    ctx = ctx_for(root, "tight001")
+    read_rows(ctx, 1, rows[2], rows[5])
+    read_rows(ctx, alpha, a[0], a[1], "ra")
+    inside = tell(ctx, text="Inside one conversation. " + LEFT_OUT * 6, over=[span(rows[2], rows[3])])["node_id"]
+    wide = tell(ctx, text="Across two conversations. " + KEPT * 6, over=[span(rows[4], rows[5]), span(a[0], a[1], alpha)])["node_id"]
+    return page, inside, wide
+
+
+def test_a_telling_within_one_conversation_takes_a_pages_forms_at_a_pages_stages_and_one_across_takes_none(tmp_path):
+    from ouroboros import memory_floor as mf, memory_forms
+
+    page, inside, wide = two_scopes(tmp_path)
+    snapshot, whole, _room = story_of(tmp_path)
+    assert (entry_of(snapshot, inside)["scope"], entry_of(snapshot, wide)["scope"]) == ("conversation", "across")
+    table = mf._elements(snapshot)
+    forms = {(step, ident): table.stages[step, ident] for step, ident, *_ in table.listed}
+
+    def of(ident):
+        return {(step, stage) for (step, listed), stage in forms.items() if listed == ident}
+
+    # No rung of its own: the same steps at the same stages as the page beside it; across conversations, none.
+    assert of(inside) == of(page) == {("F5l", "story_openings"), ("F5", "story_openings")} and of(wide) == set()
+    # Its lead, then its address, by the forms a page takes.
+    lead = mv.render_story(snapshot, mv.FloorLevel((("F5l", (inside, page)),)))
+    assert "Inside one conversation." in lead and "A page beside them." in lead and LEFT_OUT.strip() not in lead
+    address = mv.render_story(snapshot, mv.FloorLevel((("F5", (inside, page)),)))
+    label = entry_of(snapshot, inside)["label"]
+    assert f"- {label}; {entry_of(snapshot, inside)['period']}; telling; memory_read(node_id='{inside}')" in address.split("\n")
+    assert "Inside one conversation." not in address and "A page beside them." not in address
+    # The ladder as a tightening window walks it: at every stage the telling across conversations is the same bytes.
+    taken, texts = set(), {}
+    for stage in memory_forms.STAGES:
+        added = {(step, ident) for step, ident, *_ in table.listed if table.stages[step, ident] == stage}
+        if added:
+            taken |= added
+            texts[stage] = mv.render_story(snapshot, table.level(memory_forms.normalized(taken)))
+            assert block(texts[stage], wide) == block(whole, wide), stage
+    before = [stage for stage in memory_forms.STAGES[:memory_forms.STAGES.index("story_openings")] if stage in texts]
+    assert before and all(block(texts[stage], inside) == block(whole, inside) for stage in before)  # whole until its stage
+    assert "Inside one conversation." not in texts["story_openings"]
+    count = texts["story_count"]
+    assert "### My older pages, parts and tellings, by address" in count and f"telling {inside}" not in count
+    assert " older pages, parts and tellings by address, " in count and (KEPT * 6).strip() in count
+
+
+def test_the_floor_of_a_tight_frame_addresses_the_one_conversation_telling_and_carries_the_other_whole(tmp_path):
+    from ouroboros import memory_floor as mf
+
+    page, inside, wide = two_scopes(tmp_path)
+    snapshot, whole, _room = story_of(tmp_path)
+    roomy = mf.render_view_for_mode(snapshot, mode="max", owner_mode="max", window_tokens=200_000, known_window=True,
+                                    output_reserve=10_000, ratio=1.0, non_memory_tokens=100_000)
+    assert roomy.story == whole and not dict(roomy.level.addressed).get("F5")  # room for all: nothing shortened
+    tight = mf.render_view_for_mode(snapshot, mode="nano", owner_mode="nano", window_tokens=200_000, known_window=True,
+                                    output_reserve=10_000, ratio=1.0, non_memory_tokens=190_000 - 300)
+    addressed = dict(tight.level.addressed)
+    assert {inside, page} <= set(addressed.get("F5", ())) and wide not in addressed.get("F5", ())
+    assert block(tight.story, wide) == block(whole, wide) and LEFT_OUT.strip() not in tight.story
+
+
+def test_a_storyless_view_addresses_its_rooms_one_conversation_telling_and_never_the_one_across(tmp_path):
+    from ouroboros import memory_floor as mf
+    from tests.test_memory_view_day0 import _role
+
+    page, inside, wide = two_scopes(tmp_path)
+    snapshot, _story, room = story_of(tmp_path, {"id": "nan9", "type": "task", "chat_id": 1}, **_role("nanny"))
+    assert [item["id"] for item in snapshot.room["under_parts"]] == [page, inside, wide]
+    table = mf._elements(snapshot)
+    assert {ident for step, ident, *_ in table.listed if step == "F4"} >= {page, inside}
+    assert wide not in {ident for _step, ident, *_ in table.listed}
+    short = mv.render_room(snapshot, table.level({("F4", page), ("F4", inside)}))  # every F4 form this view lists
+    assert "Inside one conversation." not in short and "Across two conversations. " + (KEPT * 6).strip() in short

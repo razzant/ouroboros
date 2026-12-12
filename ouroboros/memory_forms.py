@@ -446,7 +446,7 @@ def list_elements(snapshot):
         "F3": [(rid, "\n".join(map(legacy.retold_record, group)), legacy.room_pointer(group))
                for rid, group in legacy.pointer_rooms(snapshot.story).items()],
         "F4": [(r["id"], mv._retold(r, r.get("standing", False)), mv._retold(r, True))
-               for r in [*room.get("legacy", ()), *room.get("under_parts", ())]],
+               for r in [*room.get("legacy", ()), *room.get("under_parts", ())] if r.get("scope") != "across"],
         "F7p": [(prefix + r["address"], mv._row_opening(r, "words") if prefix else r["line"], render(r, "words"))
                  for prefix, render in (("", mv._row_opening), ("bare:", mv._row_pointer)) for r in lane1
                  if r["kind"] != "ouroboros" and not r.get("owner_side", r["kind"] == "human")],
@@ -455,9 +455,10 @@ def list_elements(snapshot):
                               if r.get("owner_side", r["kind"] == "human") and not r.get("immune")]
               + [(ident, row["line"], "") for ident, row in mv.story_quote_rows(snapshot).items()],
         "F5l": [(r["id"], "\n".join(mv._page_lines(r)), mv._page_short(r, lead=True)) for r in story
-                 if r.get("kind") in ("page", "part") and r.get("text", "").strip() and not r.get("told_by")],
+                 if (r.get("kind") in ("page", "part") or r.get("scope") == "conversation")  # a telling by its scope:
+                 and r.get("text", "").strip() and not r.get("told_by")],  # within one conversation as a page, across whole
         "F5": [(r["id"], "\n".join(mv._page_lines(r)), mv._page_short(r)) for r in story
-                if r.get("kind") not in ("legacy", "account", "telling") and not r.get("told_by")],
+                if r.get("kind") not in ("legacy", "account") and r.get("scope") != "across" and not r.get("told_by")],
         "F7a": [(str(room['room_id']), '', '')] if lane1 else [],
         "F5a": [('story', '', '')] if snapshot.story else [],
         "F8": [(n['id'], '\n'.join(mv._note_lines([n])), mv._note_pointer(n)) for n in room.get('notes', ())],

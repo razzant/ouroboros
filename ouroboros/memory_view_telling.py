@@ -18,6 +18,10 @@ took names that telling (``rooms_of``, ``sealed_line``), as it names a conversat
 Where it stands is a fact its write recorded (``over.scope``, ``tools/chronicle_telling._scope``), read here and
 never guessed (``scope_of``): ``conversation`` when everything under it lies in one conversation, ``across``
 otherwise. Every doubt reads as ``across``, the scope whose telling keeps its words whole on every window.
+On a window too tight for the whole view (``memory_forms.list_elements``) a telling within one conversation takes
+the forms a page and a part take, by the same rungs and at the same stages: whole, then its lead, then its
+address, then the count; a telling across conversations has no shorter form, as a selected account has none.
+No rung, threshold or count is the telling's own.
 
 Only facts of the records. Nothing here reads a file, and nothing here imports ``memory_view``.
 """
@@ -106,6 +110,12 @@ def told_heading(told: Iterable[Mapping[str, Any]]) -> str:
     told = list(told)
     who = [word for word, key in (("accounts", "accounts"), ("tellings", "tellings")) if any(item.get(key) for item in told)]
     return f"### Records of this room my {' and '.join(who) or 'accounts'} tell"
+
+
+def counted(entries: Iterable[Mapping[str, Any]]) -> str:
+    """What a count of story records standing by address counts: pages and parts, and tellings where one is among
+    them (one within a single conversation: it steps down as a page does; one across conversations never does)."""
+    return "pages, parts and tellings" if any(entry.get("kind") == "telling" for entry in entries) else "pages and parts"
 
 
 def _n(count: int, word: str) -> str:

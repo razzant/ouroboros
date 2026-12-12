@@ -1159,7 +1159,7 @@ def _rows_line(room: Mapping[str, Any], items: List[Dict[str, Any]]) -> str:
 
 
 def _story_line(items: List[Dict[str, Any]]) -> str:
-    return (f"{len(items)} older pages and parts by address, {items[0]['period']} → {items[-1]['period']}; "
+    return (f"{len(items)} older {tellings.counted(items)} by address, {items[0]['period']} → {items[-1]['period']}; "
             "memory_read(story=true, start=0) lists every current id and its exact reader.")
 
 
@@ -1282,7 +1282,7 @@ def _story_text(snapshot: MemoryViewSnapshot, gone: Mapping[str, Tuple[str, ...]
     # A selected form changes this entry alone, without regrouping unrelated entries or changing their headers.
     for entry in pages:
         if aggregate and entry is aggregate[0]:
-            lines += part(['', '### My older pages and parts, by address', _story_line(aggregate)],
+            lines += part(['', f'### My older {tellings.counted(aggregate)}, by address', _story_line(aggregate)],
                           "story_records", aggregate, "count")
         if not aggregate or entry['id'] not in shown:
             lines += part((["", _page_short(entry, quotes_gone)] if entry["id"] in shown else
