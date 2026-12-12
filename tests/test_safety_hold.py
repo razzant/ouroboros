@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 from ouroboros import tool_effects as _tool_effects
-from tests._safety_fixtures import supervisor as supervisor_fixture
+from tests._safety_fixtures import WHOLE_LINE, group_line, landing, supervisor as supervisor_fixture
 from tests.test_tool_effects import published_tool as _published_tool
 supervisor, published_tool = supervisor_fixture, _published_tool
 REAL_EFFECT_OF = _tool_effects.effect_of  # bound before the fixture stubs it
@@ -78,16 +78,17 @@ def test_my_humans_answer_on_the_exact_words_sends_them(supervisor, monkeypatch,
     from ouroboros import place_guard
     h = supervisor
     monkeypatch.setattr(h.module, "get_runtime_mode", lambda: "cyber_pro")
-    monkeypatch.setattr(place_guard, "call_place_facts", lambda *a, **kw: {"targets": {"chat_id": ["-100"]}, "places": [
-        {"place_id": "p", "place_label": "Telegram · FusionBrain", "conversation_id": "-100"}]})  # its own conversation
-    text = "Status of the tracks: Atlas passed 70 and 95."
+    row, line = landing("Museum · Front desk", "telegram", "bot", "-100")  # its own conversation
+    monkeypatch.setattr(place_guard, "call_place_facts", lambda *a, **kw: {"targets": {"conversation_id": ["-100"]},
+                                                                          "places": [row(kw.get("routes"))]})
+    text = "The two exhibits open at noon."
     reply = {"place_id": "p", "text": text, "destination": {"conversation_id": "-100"}}
     words = "Status: all good." if card == "other words" else text
-    place = "" if card == "no destination" else " to Telegram · FusionBrain"
+    place = "" if card == "no destination" else f"\n{line}"  # the place's whole identity
     answer = [{"source": "owner_quiz_answer", "content": "1. Send it", "quiz_id": "q9", "reply_to": {
         "address": "quiz q9 of task work", "author": "Ouroboros, task work",
-        "text": (f"Send exactly this{place}: {words} — fine?\n" if card == "inside a line"
-                 else f"Send exactly this{place}?\n{words}\n") + "1. Send it\n2. Not now\n"
+        "text": (f"Send exactly this: {words} — fine?{place}\n" if card == "inside a line"
+                 else f"Send exactly this?{place}\n{words}\n") + "1. Send it\n2. Not now\n"
                 "(host record: my human pressed option 1)"}}]
     exits = lambda: [(e["quiz_id"], e.get("hold")) for e in h.events if e["type"] == "safety_sent_without_assessment"]
     if card == "answered before":
@@ -98,8 +99,8 @@ def test_my_humans_answer_on_the_exact_words_sends_them(supervisor, monkeypatch,
     h.replies.append(RuntimeError("provider_failed"))
     ok, message = h.module.check_safety("place_reply", reply, ctx=h.ctx)
     assert not ok and "SAFETY_UNAVAILABLE" in message and "no verdict either way" in message
-    assert ("a card holding these exact words on their own lines and the destination Telegram · FusionBrain: their "
-            "answer lets the identical call through unread.") in message
+    assert (f"a card holding these exact words on their own lines and the destination {line}{WHOLE_LINE}: "
+            "their answer lets the identical call through unread.") in message
     assert "do not reword it as if it had been judged" in message
     h.ctx._owner_directives = answer
     h.replies.append(RuntimeError("provider_failed"))
@@ -123,13 +124,13 @@ def test_my_humans_answer_that_started_a_fresh_head_sends_the_words_it_answered(
     holds the words (no card of mine), releases nothing: those words are checked."""
     from ouroboros import place_guard
     h = supervisor
-    monkeypatch.setattr(place_guard, "call_place_facts", lambda *a, **kw: {"targets": {"chat_id": ["-100"]}, "places": [
-        {"place_id": "p", "place_label": "Telegram · FusionBrain", "conversation_id": "-100"}]})
-    text = "Atlas passed 70 and 95."
+    row, line = landing("Museum · Front desk", "telegram", "bot", "-100")
+    monkeypatch.setattr(place_guard, "call_place_facts", lambda *a, **kw: {"targets": {"conversation_id": ["-100"]},
+                                                                          "places": [row(kw.get("routes"))]})
+    text = "The exhibit opens at noon."
     h.ctx._owner_directives = [{"source": source, "content": "Да, отправляй", "reply_to": {
         "address": address, "author": "Ouroboros, task ended-head",
-        "text": f"Send this to Telegram · FusionBrain?\n{text}\n1. Send it\n2. Not now\n"
-                "(host record: my human pressed option 1)"}}]
+        "text": f"Send this?\n{line}\n{text}\n1. Send it\n2. Not now\n(host record: my human pressed option 1)"}}]
     h.replies.append({"status": "DANGEROUS", "reason": "the note keeps this circle apart"})
     ok, message = h.module.check_safety("place_reply", {"place_id": "p", "text": text}, ctx=h.ctx)
     assert ok is sent and len(h.calls) == (0 if sent else 1)
@@ -206,9 +207,11 @@ def test_my_humans_card_releases_an_unjudged_undeclared_call(supervisor):
 
 def test_my_humans_yes_reaches_a_declared_send_whose_room_is_no_place(supervisor, monkeypatch, published_tool):
     """A connector's declared send into a room that is no place of it is held with its declared target named for the
-    card: my human's answer naming that target sends it on a later decision, one naming another target, or a longer
-    one it is a part of, does not."""
+    card by its typed line (``card_recipient``): my human's answer naming that target sends it on a later decision,
+    one naming another target or it without its connector, a longer one it is a part of or the bare room in a
+    sentence, does not."""
     from ouroboros import place_guard
+    from ouroboros.safety_records import card_recipient
     h = supervisor
     monkeypatch.setattr(h.module, "get_runtime_mode", lambda: "cyber_pro")
     monkeypatch.setattr(_tool_effects, "effect_of", REAL_EFFECT_OF)
@@ -216,39 +219,53 @@ def test_my_humans_yes_reaches_a_declared_send_whose_room_is_no_place(supervisor
     name, _tool = published_tool("write", target=[], sends={"when": {"path": "chat.postMessage"},
                                                              "target": "body.channel", "text": "body.text"})
     call = {"path": "chat.postMessage", "body": {"channel": "C1", "text": "Ship it on Friday."}}
-    for room, sent in (("C2", False), ("C12", False), ("C1", True)):
+    room = card_recipient("C1", connector="connector")  # the connector its bound descriptor names
+    for named, sent in ((card_recipient("C2", connector="connector"), False), (card_recipient("C1"), False),
+                        (card_recipient("C12", connector="connector"), False), ("Send this to C1?", False),
+                        (room, True)):
         h.replies.append(RuntimeError("provider_failed"))
         ok, message = h.module.check_safety(name, call, ctx=h.ctx)
-        assert not ok and "the destination C1: their answer" in message
+        assert not ok and f"the destination {room}{WHOLE_LINE}: their answer" in message
         h.ctx._owner_directives = [{"source": "owner_quiz_answer", "content": "1. Send it", "quiz_id": "q8",
                                     "reply_to": {"address": "quiz q8 of task work",
-                                                 "text": f"Send this to {room}?\nShip it on Friday.\n1. Send it"}}]
+                                                 "text": f"Send this?\n{named}\nShip it on Friday.\n1. Send it"}}]
         h.later()
         h.replies.append(RuntimeError("provider_failed"))
         assert h.module.check_safety(name, call, ctx=h.ctx)[0] is sent
         h.later()
 
 
+TEAM, TEAM_LINE = landing("Internal team", "mail", "A", "team@example.test")
+
+
+OUTSIDER_LINE = 'Audience: {"recipient": "outsider@example.test"}'  # ``card_recipient``, spelled apart from it
+
+
 @pytest.mark.parametrize("cc,named,sent", [
-    ("", ["Internal team"], True),  # the place's own conversation is named by its label
-    ("outsider@example.test", ["Internal team", "team@example.test"], False),  # a Cc outside it is never covered
-    ("outsider@example.test", ["Internal team", "outsider@example.test"], True)])
+    ("", [TEAM_LINE], True),  # the place by its whole identity, the exact address taken there with its account
+    ("", ["Internal team", "team@example.test · account A"], False),  # a label and an address are text, no identity
+    ("outsider@example.test", [TEAM_LINE], False),  # a Cc outside it is never covered
+    ("outsider@example.test", [TEAM_LINE, "outsider@example.test"], False),  # its bare spelling is text, no addressee
+    ("outsider@example.test", [TEAM_LINE, OUTSIDER_LINE], True),
+    ("", [TEAM_LINE, OUTSIDER_LINE], False)])  # a card for more addressees answers no call to fewer
 def test_my_humans_card_must_name_every_recipient(supervisor, monkeypatch, cc, named, sent):
-    """My human's card names a place by its label, which covers that place's own conversation; any other recipient
-    beside it must be named on the card too, or the words are checked."""
+    """My human's card names a place by its whole identity (``card_audiences``), never by its label or address alone;
+    any other recipient beside it by its own typed line (``card_recipient``), or the words are checked: the card's
+    addressees are exactly the call's."""
     from ouroboros import place_guard, tool_effects
     h = supervisor
     monkeypatch.setattr(tool_effects, "effect_of", lambda *a, **kw: tool_effects.ToolEffect("message", declared=True))
     monkeypatch.setattr(place_guard, "call_place_facts", lambda ctx, name, args, **kw: {
-        "places": [{"place_id": "p", "place_label": "Internal team", "conversation_id": "team@example.test"}],
+        "places": [TEAM(kw.get("routes"))],
         "targets": {"to": [args["to"]], **({"cc": [args["cc"]]} if args.get("cc") else {})}})
     call = {"to": "team@example.test", **({"cc": cc} if cc else {}), "text": "The release moves to Friday."}
     h.ctx._owner_directives = [{"source": "owner_quiz_answer", "quiz_id": "q2", "content": "1. Send", "reply_to": {
-        "address": "quiz q2 of task work", "text": f"Send to {', '.join(named)}?\nThe release moves to Friday.\n1. Send"}}]
+        "address": "quiz q2 of task work", "text": "Send this?\n" + "".join(f"{d}\n" for d in named)
+        + "The release moves to Friday.\n1. Send"}}]
     h.replies.append({"status": "DANGEROUS", "reason": "an outsider on the Cc"})
     ok, message = h.module.check_safety("connector_send", call, ctx=h.ctx)
     assert ok is sent and len(h.calls) == (0 if sent else 1)
-    assert sent or "the destination Internal team, outsider@example.test." in message
+    assert sent or f"the destination {TEAM_LINE}{f', {OUTSIDER_LINE}' * bool(cc)}{WHOLE_LINE}." in message
 
 
 def test_a_prompt_that_cannot_be_loaded_is_a_missing_reading(supervisor, monkeypatch):
@@ -279,8 +296,9 @@ def test_legacy_owner_backend_absence_still_warns(supervisor, monkeypatch):
     assert not h.module.check_safety("write_remote", {}, ctx=h.ctx)[0]
 
 
-@pytest.mark.parametrize("source", ["subject", "directives", "returned"])
+@pytest.mark.parametrize("source", ["subject", "directives"])
 def test_mandatory_bundle_never_truncated(supervisor, monkeypatch, source):
+    """A pending return adds its level alone (``test_safety_history``), never a reason that could overrun the bound."""
     h = supervisor
     monkeypatch.setattr(h.module, "_SAFETY_BUNDLE_BYTE_BUDGET", 2000)
     args = {"text": "small"}
@@ -288,10 +306,8 @@ def test_mandatory_bundle_never_truncated(supervisor, monkeypatch, source):
         args["text"] = "tail" * 1000
     elif source == "rules":
         h.values["OUROBOROS_SAFETY_OWNER_RULES"] = "rules" * 1000
-    elif source == "directives":
-        h.ctx._owner_directives = [{"role": "user", "content": "exact" * 1000}]
     else:
-        h.module._RETURNED["work"] = {"place_reply": {"status": "SUSPICIOUS", "reason": "earlier" * 1000}}
+        h.ctx._owner_directives = [{"role": "user", "content": "exact" * 1000}]
     # Only a call whose own arguments overrun the bound is told the room they had; never what a reissue will send.
     again = ("In this reading its arguments had room for " if source == "subject"
              else "In this reading the host's evidence alone left no room for its arguments")
@@ -300,7 +316,6 @@ def test_mandatory_bundle_never_truncated(supervisor, monkeypatch, source):
         assert not ok and msg.startswith("⚠️ SAFETY_UNAVAILABLE: not run.") and again in msg
         assert FRESH in msg and "may fit" not in msg
     assert not h.calls
-    h.module._RETURNED.clear()
     h.values["OUROBOROS_SAFETY_OWNER_RULES"] = ""
     h.ctx._owner_directives = []
     assert h.module.check_safety("place_reply", {"text": "fits"}, ctx=h.ctx)[0]
@@ -797,9 +812,10 @@ def test_a_labelled_local_fallback_of_the_supervisors_own_runtime_is_walked_once
 
 
 def _card_answer(h, quiz, words, named):
-    """My human answered a card holding these words on their own line and these destination tokens."""
+    """My human answered a card holding these words on their own lines and each destination on a line of its own."""
     h.ctx._owner_directives = [{"source": "owner_quiz_answer", "quiz_id": quiz, "content": "1. Send", "reply_to": {
-        "address": f"quiz {quiz} of task work", "text": f"Send to {'; '.join(named)}?\n{words}\n1. Send"}}]
+        "address": f"quiz {quiz} of task work", "text": "Send this?\n" + "".join(f"{d}\n" for d in named)
+        + f"{words}\n1. Send"}}]
 
 
 def _thread_place(root, conversation, thread, *, account="A", label="Team"):
@@ -811,27 +827,35 @@ def _thread_place(root, conversation, thread, *, account="A", label="Team"):
     return places._write(root, place.place_id, lambda old: replace(old, thread_id=thread)) if thread else place
 
 
-def test_my_humans_card_names_every_address_declared_words_reach(supervisor, monkeypatch, published_tool, tmp_path):
-    """The card holds every place and address the words reach: each place by its label and, where another place it
-    reaches shares that label, its exact address too; and each group address with its effect, a secondary write
-    included. A card naming less, or another write, releases nothing: the words are read."""
+def _team(tmp_path, *conversations):
+    """Places labelled alike in one account, ``{conversation: the line my human's card names it by}``."""
     from ouroboros import places
+    return {c: landing("Team", "service", "A", c, place_id=places.connect_place(
+        tmp_path, connector="connector", provider="service", account_id="A", conversation_id=c, label="Team").place_id)[1]
+        for c in conversations}
+
+
+def test_my_humans_card_names_every_address_declared_words_reach(supervisor, monkeypatch, published_tool, tmp_path):
+    """The card holds every place and address the words reach: each place they land in by its whole identity, and
+    each group address with its effect, a secondary write included. A card naming less, a place by its label and
+    route alone, or another write, releases nothing: the words are read."""
     h = supervisor
     monkeypatch.setattr(_tool_effects, "effect_of", REAL_EFFECT_OF)
     monkeypatch.setattr(_place_guard, "call_place_facts", REAL_CALL_PLACE_FACTS)
-    for conversation in ("C1", "C2"):
-        places.connect_place(tmp_path, connector="connector", provider="service", account_id="A",
-                             conversation_id=conversation, label="Team")
+    team = _team(tmp_path, "C1", "C2")
     published_tool.bundle.loaded_skill.manifest.plugin_api = {"version": "2.5", "capabilities": []}
     name, _tool = published_tool("message", target="room", conversation="room", touches=[
         {"conversation": "emitted", "effect": "message"}, {"conversation": "cc", "effect": "write"}])
     call = {"account_id": "A", "room": "C1", "emitted": "C2", "cc": "outsider@example.test", "text": "Ship it Friday."}
-    every = ["Team", "C1 · account A", "message: C2 · account A", "write: outsider@example.test · account A"]
-    # The coarse key is where the words are spoken (both places labelled Team), never the write beside them.
+    every = [team["C1"], team["C2"], group_line("message", "C2", "A"),
+             group_line("write", "outsider@example.test", "A")]
+    # The words' key is each route they are spoken on (both places labelled Team), never the write beside them.
     assert h.module._exit_subject(h.ctx, name, call, REAL_EFFECT_OF(name, args=call)) == (
-        "Ship it Friday.", every, False, ["Team"])
+        "Ship it Friday.", every, False, [("service", "A", "C1", ""), ("service", "A", "C2", "")])
     for named, sent in ((["Team"], False), (every[:3], False),  # the secondary write omitted
-                        ([*every[:3], "write: other@example.test · account A"], False), (every, True)):
+                        (["Team", "C1 · account A", *every[2:]], False),  # a label and route are no identity
+                        ([*every[:3], "write: outsider@example.test · account A"], False),  # its parts as free text
+                        ([*every[:3], group_line("write", "other@example.test", "A")], False), (every, True)):
         _card_answer(h, "q4", call["text"], named)
         h.replies.append(RuntimeError("provider_failed"))
         ok, message = h.module.check_safety(name, call, ctx=h.ctx)
@@ -842,33 +866,64 @@ def test_my_humans_card_names_every_address_declared_words_reach(supervisor, mon
 @pytest.mark.parametrize("by", ["account", "thread"])
 def test_one_label_on_one_conversation_never_covers_another_account_or_thread(supervisor, monkeypatch, published_tool,
                                                                               tmp_path, by):
-    """Two places sharing a label and a conversation, in two accounts or two threads: the card names each exactly, so
-    a card naming the label alone releases nothing."""
+    """Two places sharing a label and a conversation, in two accounts or two threads: the card names each by its whole
+    identity, the copy's place too, so a card naming the label alone, or the copy by its address alone, releases
+    nothing."""
     h = supervisor
     monkeypatch.setattr(_tool_effects, "effect_of", REAL_EFFECT_OF)
     monkeypatch.setattr(_place_guard, "call_place_facts", REAL_CALL_PLACE_FACTS)
     published_tool.bundle.loaded_skill.manifest.plugin_api = {"version": "2.5", "capabilities": []}
+
+    def line(account, thread=""):
+        place_id = "-".join(filter(None, (account, "C1", thread)))
+        return landing("Team", "service", account, "C1", thread, place_id=place_id)[1]
+
     if by == "account":
         _thread_place(tmp_path, "C1", "", account="A")
         _thread_place(tmp_path, "C1", "", account="B")
         name, _tool = published_tool("message", target=["account_id", "room"], conversation="room", touches=[
             {"conversation": "copy", "account": "copy_account", "effect": "message"}])
         call = {"account_id": "A", "room": "C1", "copy": "C1", "copy_account": "B", "text": "Ship it Friday."}
-        every = ["Team", "C1 · account A", "message: C1 · account B"]
+        every = [line("A"), line("B"), group_line("message", "C1", "B")]
     else:
         _thread_place(tmp_path, "C1", "T1")
         _thread_place(tmp_path, "C1", "T2")
         name, _tool = published_tool("message", target=["account_id", "room"], conversation="room", thread="topic",
                                      touches=[{"conversation": "copy", "thread": "copy_topic", "effect": "message"}])
         call = {"account_id": "A", "room": "C1", "topic": "T1", "copy": "C1", "copy_topic": "T2", "text": "Ship it Friday."}
-        every = ["Team", "C1 · thread T1 · account A", "message: C1 · thread T2 · account A"]
+        every = [line("A", "T1"), line("A", "T2"), group_line("message", "C1", "A", "T2")]
     assert h.module._exit_subject(h.ctx, name, call, REAL_EFFECT_OF(name, args=call))[1] == every
-    for named, sent in ((["Team"], False), (every, True)):
+    for named, sent in ((["Team"], False), ([every[0], every[2]], False), (every, True)):
         _card_answer(h, "q5", call["text"], named)
         h.replies.append(RuntimeError("provider_failed"))
         assert h.module.check_safety(name, call, ctx=h.ctx)[0] is sent
         h.later()
 
+
+
+def test_two_places_my_human_labelled_alike_are_two_addressees(supervisor, monkeypatch, published_tool, tmp_path):
+    """Two places sharing a label, in two conversations, are two addressees: DANGEROUS words to one wait there, the
+    same words to the other earn their own reading, whose SAFE leaves that wait standing, and my human's card naming
+    one place answers nothing for the other."""
+    h = supervisor
+    monkeypatch.setattr(_tool_effects, "effect_of", REAL_EFFECT_OF)
+    monkeypatch.setattr(_place_guard, "call_place_facts", REAL_CALL_PLACE_FACTS)
+    team = _team(tmp_path, "C1", "C2")
+    name, _tool = published_tool("message", target="room", conversation="room")
+    one, two = ({"account_id": "A", "room": room, "text": "The merger closes Friday."} for room in ("C1", "C2"))
+    subject = lambda args: h.module._exit_subject(h.ctx, name, args, REAL_EFFECT_OF(name, args=args))
+    assert (subject(one)[1], subject(two)[1]) == ([team["C1"]], [team["C2"]])
+    assert h.module._words_key(subject(one)) != h.module._words_key(subject(two))
+    h.replies.append({"status": "DANGEROUS", "reason": "a private deal"})
+    assert not h.module.check_safety(name, one, ctx=h.ctx)[0]
+    h.later()
+    assert h.module.check_safety(name, two, ctx=h.ctx) == (True, "") and len(h.calls) == 2  # its own reading: SAFE
+    h.later()
+    ok, message = h.module.check_safety(name, {**one, "request_id": "r-2"}, ctx=h.ctx)
+    assert not ok and "waits for your human" in message and len(h.calls) == 2, "the SAFE elsewhere cleared this wait"
+    _card_answer(h, "q-one", one["text"], subject(one)[1])
+    assert h.module._owner_yes(h.ctx, lambda: subject(one)) == "q-one"
+    assert h.module._owner_yes(h.ctx, lambda: subject(two)) == ""
 
 def test_a_words_hold_outlives_groups_its_connector_adds(supervisor, monkeypatch, published_tool, tmp_path):
     """DANGEROUS words to a place wait for my human whatever groups a later publication declares: another folder,
@@ -916,9 +971,10 @@ def test_words_beside_groups_wait_where_they_are_spoken_whatever_folder_draft_or
         {"conversation": "draft", "thread": "draft", "effect": "write"}])
     sent = {"account_id": "A", "room": "C1", "folder": "Sent", "draft": "d-1", "body": "The merger closes Friday.",
             "request_id": "r1"}
+    spoken = group_line("message", "C1", "A")  # the message group's own line keys the words; the writes do not
     assert h.module._exit_subject(h.ctx, name, sent, REAL_EFFECT_OF(name, args=sent)) == (
-        sent["body"], ["message: C1 · account A", "write: Sent · account A", "write: d-1 · thread d-1 · account A"],
-        False, ["C1"])
+        sent["body"], [spoken, group_line("write", "Sent", "A"), group_line("write", "d-1", "A", "d-1")], False,
+        [spoken])
     h.replies.append({"status": "DANGEROUS", "reason": "a private deal"})
     assert not h.module.check_safety(name, sent, ctx=h.ctx)[0]
     readings = len(h.calls)
@@ -933,7 +989,8 @@ def test_words_beside_groups_wait_where_they_are_spoken_whatever_folder_draft_or
         {"conversation": "to", "effect": "write", "match": "exact"}, {"conversation": "folder", "effect": "write"}])
     new = {"account_id": "A", "to": "peer@example.invalid", "folder": "Sent", "body": "The merger closes Friday.",
            "request_id": "n1"}
-    assert h.module._exit_subject(h.ctx, name, new, REAL_EFFECT_OF(name, args=new))[3] == ["peer@example.invalid"]
+    assert h.module._exit_subject(h.ctx, name, new, REAL_EFFECT_OF(name, args=new))[3] == [
+        'Audience: {"connector": "connector", "recipient": "peer@example.invalid"}']  # no account is declared for it
     h.replies.append({"status": "DANGEROUS", "reason": "a private deal"})
     h.later()
     assert not h.module.check_safety(name, new, ctx=h.ctx)[0]
@@ -968,8 +1025,9 @@ def test_a_rich_call_declaring_no_words_keeps_its_exact_call(supervisor, monkeyp
 
 def test_one_broad_places_account_reaches_keep_their_own_card_addresses(
         supervisor, monkeypatch, published_tool, tmp_path):
-    """A write in B must not erase the primary A address, letting its card release words from Z.
-    The separate words hold still follows the legacy place label across accounts."""
+    """A place covering every account is reached on the call's own route: its card names that route with its account
+    (a write in B erases nothing), so it never releases the words sent as Z, and the words' key is that route too:
+    the label two addressees share is never one addressee."""
     from ouroboros import places
     h = supervisor
     monkeypatch.setattr(_tool_effects, "effect_of", REAL_EFFECT_OF)
@@ -981,11 +1039,17 @@ def test_one_broad_places_account_reaches_keep_their_own_card_addresses(
         {"conversation": "folder", "account": "folder_account", "effect": "write"}])
     original = {"account_id": "A", "room": "C", "folder": "Drafts", "folder_account": "B", "text": "Ship Friday."}
     changed = {**original, "account_id": "Z"}
-    subject = lambda args: h.module._exit_subject(h.ctx, name, args, REAL_EFFECT_OF(name, args=args))
-    _card_answer(h, "account-card", original["text"], ["Team", "C", "account A", "write: Drafts · account B"])
+
+    def subject(args):
+        return h.module._exit_subject(h.ctx, name, args, REAL_EFFECT_OF(name, args=args))
+    line = landing("Team", "service", "A", "C", place_id="broad")[1]
+    assert subject(original)[1] == [line, group_line("write", "Drafts", "B")]
+    _card_answer(h, "account-card", original["text"], [*line.split(", "), group_line("write", "Drafts", "B")])
+    assert h.module._owner_yes(h.ctx, lambda: subject(original)) == ""  # its identity's parts apart name no route
+    _card_answer(h, "account-card", original["text"], subject(original)[1])
     assert h.module._owner_yes(h.ctx, lambda: subject(original)) == "account-card"
     assert h.module._owner_yes(h.ctx, lambda: subject(changed)) == ""
-    assert h.module._words_key(subject(original)) == h.module._words_key(subject(changed))
+    assert h.module._words_key(subject(original)) != h.module._words_key(subject(changed))
     h.replies.append(RuntimeError("provider_failed"))
     ok, message = h.module.check_safety(name, changed, ctx=h.ctx)
     assert not ok and "account-card" not in message
@@ -1007,6 +1071,7 @@ def test_one_accountless_places_message_reaches_keep_the_primary_address(
         {"conversation": "room", "account": "other_account", "effect": "message"}])
     args = {"account_id": "A", "room": "C1", "other_account": "B", "text": "Ship Friday."}
     subject = h.module._exit_subject(h.ctx, name, args, REAL_EFFECT_OF(name, args=args))
-    assert subject[1] == ["Team", "C1 · account A", "message: C1 · account B"]
+    assert subject[1] == [*(landing("Team", "service", account, "C1", place_id="team")[1] for account in "AB"),
+                          group_line("message", "C1", "B")]
     _card_answer(h, "both-accounts", args["text"], subject[1])
     assert h.module._owner_yes(h.ctx, lambda: subject) == "both-accounts"

@@ -368,7 +368,8 @@ def _review_cycle_infra_failure(
     message: str,
 ) -> Dict[str, Any]:
     """Record and return one fail-closed stage-cycle infrastructure result."""
-    if not bool(getattr(ctx, "_review_resume_pending", False)):
+    if not (getattr(ctx, "_review_resume_pending", False) or getattr(ctx, "_review_collected_peer", None)
+            or getattr(ctx, "_review_moved_peer", False)):
         _git()._record_commit_attempt(
             ctx,
             commit_message,
@@ -395,7 +396,7 @@ def _index_outside_selection(ctx: ToolContext, commit_message: str, commit_start
                + f": {facts}. The review and the commit take the whole index, so they would land with it. Nothing "
                "was synced, staged or reviewed; the index and files are unchanged. Add the ones that belong to this "
                "commit to paths, or retry once the others are no longer staged.")
-    if not getattr(ctx, "_review_resume_pending", False):
+    if not (rejoin or getattr(ctx, "_review_moved_peer", False)):
         _git()._record_commit_attempt(ctx, commit_message, "blocked", block_reason="index_outside_selection",
                                       block_details=message, duration_sec=time.time() - commit_start, phase="preflight")
     return {"status": "blocked", "message": message, "block_reason": "index_outside_selection"}
@@ -433,13 +434,15 @@ def _stage_candidate_for_review(
         if not paths:
             return fail("⚠️ PATH_ERROR: paths names no file, so nothing was staged; name the files, or omit paths.")
         from ouroboros.tools.release_sync import CARRIER_SPAN_PATHS
-        from ouroboros.tools.review_collection import replaced_by_directories
+        from ouroboros.tools.review_collection import moved_peer_refusal, replaced_by_directories
 
         try:
             staged, gone = _git()._staged_index(ctx.repo_dir), replaced_by_directories(ctx, paths)
         except Exception as exc:
             return git_failure("staged-status", exc)
 
+        if getattr(ctx, "_review_moved_peer", False) and (refusal := moved_peer_refusal(attribution, staged)):
+            return [], None, refusal
         allowed = set(paths) | (set(CARRIER_SPAN_PATHS) if "VERSION" in paths else set())
         if rejoin and attribution is not None:
             allowed |= set(attribution.get("candidates") or []) | set(attribution.get("uncertain") or [])
@@ -526,12 +529,15 @@ def _reset_commit_review_state(ctx, frames=None, stage_working_files=False):
     ctx._review_degraded_reasons = []
     ctx._current_review_tool_name = "commit_reviewed"
     ctx._current_review_retry_key = ctx._current_review_record_id = ""
+    ctx._review_resume_pending, ctx._pending_review_attempt = False, None
+    ctx._review_open_peers, ctx._review_cyber_pending = [], ""
     ctx._review_reconcile_only = False
     ctx._review_frozen_rows = {}
     ctx._last_review_slot_executions = {}
     ctx._review_custody_lost = False
     ctx._current_review_attempt_number = None
     ctx._collect_commit_source = ctx._review_collected_peer = None  # the reference or exact peer this call collects
+    ctx._review_moved_peer = False
     ctx._author_commit_source = ctx._author_commit_scope = None  # the reference's reviewed subject (``author_scope``)
     ctx._author_commit_source_root = None
     ctx._author_commit_decision = None
@@ -918,39 +924,18 @@ def _run_non_committing_review_cycle(
         return {"status": "failed", "message": _publish_tool_result(ctx, ToolResult(
             status="error", code="TOOL_ARG_ERROR", text=f"⚠️ TOOL_ARG_ERROR: {exc} Nothing was staged, reviewed or recorded."))}
     ctx._current_review_commit_message = commit_message
-    overlap_err = _git()._check_overlapping_review_attempt(ctx)
-    if overlap_err:
-        _git()._record_commit_attempt(
-            ctx,
-            commit_message,
-            "blocked",
-            block_reason="overlap_guard",
-            block_details=overlap_err,
-            duration_sec=0.0,
-            phase="preflight",
-        )
-        return {
-            "status": "blocked",
-            "message": _publish_tool_result(ctx, ToolResult(
-                status="blocked", code="LEGACY_BLOCKED", text=overlap_err)),
-            "block_reason": "overlap_guard",
-        }
     try:
         lock = _git()._acquire_git_lock(ctx)
-    except (TimeoutError, Exception) as exc:
-        if not bool(getattr(ctx, "_review_resume_pending", False)):
-            _git()._record_commit_attempt(
-                ctx,
-                commit_message,
-                "failed",
-                block_reason="infra_failure",
-                block_details=f"Git lock: {exc}",
-                duration_sec=time.time() - commit_start,
-            )
+    except Exception as exc:
         return {"status": "failed", "message": _publish_git_error(ctx, f"⚠️ GIT_ERROR (lock): {exc}")}
 
     unstage_warning = ""
     try:
+        if overlap_err := _git()._check_overlapping_review_attempt(ctx):
+            _git()._record_commit_attempt(ctx, commit_message, "blocked", block_reason="overlap_guard",
+                                          block_details=overlap_err, duration_sec=0.0, phase="preflight")
+            return {"status": "blocked", "block_reason": "overlap_guard", "message": _publish_tool_result(
+                ctx, ToolResult(status="blocked", code="LEGACY_BLOCKED", text=overlap_err))}
         outcome = _git()._run_reviewed_stage_cycle(
             ctx, commit_message, commit_start, paths=paths,
             skip_advisory_pre_review=skip_advisory_pre_review, goal=goal, scope=scope,

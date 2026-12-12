@@ -810,6 +810,21 @@ def test_the_built_in_senders_count_takes_the_slot_only_when_it_is_sent(monkeypa
     assert not _records(isolated_queue, "slot") and not _records(isolated_queue, "ticket")
 
 
+def test_a_count_try_that_holds_no_slot_answers_none(monkeypatch, isolated_queue, no_controls):
+    """A try answers only a slot it holds: a limit saved as zero or less after its caller read none admits it without
+    one (``_Waiter.step``), and that try is ``None`` with no record left, never a waiter holding nothing."""
+    from ouroboros.utils import atomic_write_json
+
+    monkeypatch.delenv(KEY)
+    atomic_write_json(isolated_queue / "settings.json", {})
+    held = mc._attempt_measurement_slot("local-model", BUILTIN)  # no number chosen: the try holds the one slot
+    assert held is not None and held.acquired and len(_records(isolated_queue, "slot")) == 1
+    held.close()
+    monkeypatch.setattr(mc, "_cap", lambda use_local=False: 0)  # the owner's zero, saved between that read and the try
+    assert mc._attempt_measurement_slot("local-model", BUILTIN) is None
+    assert not _records(isolated_queue, "slot") and not _records(isolated_queue, "ticket")
+
+
 def test_a_count_waiting_for_the_built_in_servers_slot_ends_at_its_callers_deadline(monkeypatch, isolated_queue,
                                                                                     no_controls):
     from ouroboros.utils import atomic_write_json
@@ -1927,17 +1942,6 @@ def _stated_route(tmp_path, base, model="qwen", **more):
     return {**route, **more}
 
 
-def _window_stated(tmp_path, route):
-    """The server's own window for ``route``, as a window read records it (``server_metadata``)."""
-    from ouroboros import capability_evidence as ce
-
-    identity = route["capability_route"]
-    fp = ce.route_fingerprint(provider=identity["provider"], model=identity["model"], base_url=identity["base_url"])
-    ce._store_evidence(tmp_path, "probes", fp, ce.CapabilityEvidence(
-        80000, ce.STATUS_CONFIRMED, ce.SOURCE_SERVER_METADATA, fp, identity["model"], identity["provider"],
-        ts=ce.utc_now_iso()).to_json())
-
-
 def test_a_local_engine_is_one_that_stated_itself_and_native_ollama_by_its_own_record(monkeypatch, tmp_path):
     """``model_concurrency.stated_local_engine``, read from records alone: the built-in model; a private compatible server
     by its own window or by the program its last check named; native Ollama by its record of the model alone, so an
@@ -1946,6 +1950,7 @@ def test_a_local_engine_is_one_that_stated_itself_and_native_ollama_by_its_own_r
     from ouroboros import capability_evidence as ce, llm_ollama_guard
     from ouroboros.llm_ollama_policy import native_target_key
     from ouroboros.model_concurrency import stated_local_engine
+    from tests._window_history import store_server_window
 
     monkeypatch.setattr(ce, "canonical_evidence_root", lambda: tmp_path)
     assert stated_local_engine({"provider": "local"}) and not stated_local_engine(None)
@@ -1953,7 +1958,7 @@ def test_a_local_engine_is_one_that_stated_itself_and_native_ollama_by_its_own_r
     gateway = _stated_route(tmp_path, "http://192.168.1.30:4000/v1")
     assert not stated_local_engine(gateway)
     windowed = _stated_route(tmp_path, "http://192.168.1.31:8080/v1")
-    _window_stated(tmp_path, windowed)
+    store_server_window(tmp_path, windowed)
     assert stated_local_engine(windowed) and not stated_local_engine(gateway)
     named = _stated_route(tmp_path, "http://127.0.0.1:1234/v1", connection="studio")
     llm_ollama_guard.note_check(named, "LM Studio")  # its last check before a send named it: a first cold call
@@ -1967,11 +1972,11 @@ def test_a_local_engine_is_one_that_stated_itself_and_native_ollama_by_its_own_r
     cloud = _stated_route(tmp_path, "http://127.0.0.1:11434", model="gpt-oss:120b-cloud")
     ce._store_evidence(tmp_path, "native_protocols", native_target_key(cloud),
                        {"protocol": "ollama", "version": "0.40.16", "local_model": False})
-    _window_stated(tmp_path, cloud)
+    store_server_window(tmp_path, cloud)
     assert not stated_local_engine(cloud)  # a window stated for a cloud model makes it no local engine
     older = _stated_route(tmp_path, "http://127.0.0.1:11434", model="llama3:8b")
     ce._store_evidence(tmp_path, "native_protocols", native_target_key(older), {"protocol": "ollama", "version": "0.40.16"})
-    _window_stated(tmp_path, older)
+    store_server_window(tmp_path, older)
     assert not stated_local_engine(older)  # a record kept before the fact: none until /api/show is read again
     assert stated_local_engine({**older, "ollama_record": {"protocol": "ollama", "local_model": True}})  # the send's own
     monkeypatch.setattr(ce, "_read", lambda root: (_ for _ in ()).throw(OSError("unreadable")))

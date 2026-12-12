@@ -1038,11 +1038,14 @@ def _capture_context_core(
     owner_rows: List[Dict[str, Any]] = []  # the rows its block of my human's words prints, for the brief beside it
     view_spec, view, view_json = _capture_memory_view(task, canonical_root, ctx, declared=declared, rendered=owner_rows)
 
+    transport = task_metadata.get("execution_transport")
+    live_call = isinstance(transport, dict) and transport.get("kind") == "live_conversation"
     semi_stable_parts, subagent_catalog = [], None
     try:
         from ouroboros.subagent_runtime import current_model_visible_subagent_catalog, subagent_catalog_section
 
-        subagent_catalog = current_model_visible_subagent_catalog()
+        subagent_catalog = (current_model_visible_subagent_catalog(local_facts=True) if live_call
+                            else current_model_visible_subagent_catalog())
         if subagent_catalog:
             semi_stable_parts.append(subagent_catalog_section(subagent_catalog))
     except Exception:

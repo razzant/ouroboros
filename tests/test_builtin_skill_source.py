@@ -413,6 +413,8 @@ def test_bundled_telegram_reseed_delivers_the_current_version(env):
     ("telegram", "08ed0f824df498a1c43c8ff9e04dd42e5c64ee76", "1.3.3"),
     # Both sides of #3751 had a 1.4.18 manifest, but not the same payload.
     ("telegram", "25cb4131511df8eded3d9762e23173ce9dcb8853", "1.4.18"),
+    # The last seed before #5312 still needs the new routing notice code.
+    ("telegram", "b39cae7705f79305efc0ceb1419a8f7d61a8c21b", "1.6.7"),
 ])
 def test_reseed_from_a_real_previous_seed(tmp_path, monkeypatch, name, source, old_version):
     """Full preceding payload from history: the re-seed delivers the bundled bytes,
@@ -529,7 +531,7 @@ def test_call_skill_release_reseeds_the_old_payload_but_preserves_owner_edits(en
             if previous_version != '0.1.38' or path == 'ui/call.css':
                 assert payload != (repo / "skills" / name / path).read_bytes()
     else:
-        version = {'live_conversation': '0.1.57', 'grok_realtime': '0.1.24', 'gemini_live': '0.1.28', 'openai_realtime': '0.1.20',
+        version = {'live_conversation': '0.1.58', 'grok_realtime': '0.1.25', 'gemini_live': '0.1.29', 'openai_realtime': '0.1.21',
                    'unix_computer_use': '0.9.4'}.get(name, '0.1.1')
         assert f"version: {version}\n" in (installed / "SKILL.md").read_text(encoding="utf-8")
         assert compute_content_hash(installed) == compute_content_hash(repo / "skills" / name)

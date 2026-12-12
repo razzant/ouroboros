@@ -68,7 +68,7 @@ export const AUTHOR_WORDS = Object.freeze({
 export const CHECK_CHIPS = Object.freeze({
     checked: { label: 'checked', tone: 'neutral' },
     warned: { label: 'warned', tone: 'warn' },
-    sent_despite: { label: 'let through despite the check', tone: 'warn' },
+    sent_despite: { label: 'allowed despite the check', tone: 'warn' },
     held: { label: 'held', tone: 'warn' },
     not_checked: { label: 'not checked', tone: 'neutral' },
 });
@@ -230,7 +230,7 @@ const OWNER_HOLDS = new Set([...SPENDING_HOLDS, 'restart', 'panic']);
 const HELD_MARKS = Object.freeze({ owner: 'pause', sleep: 'still', queued: 'still' });
 const PAUSED = ['task.phase.paused', 'Paused'];
 const HELD_WORDS = Object.freeze({ owner: PAUSED, sleep: ['task.phase.waiting', 'Waiting'],
-    queued: ['task.phase.queued', 'Queued'], technical: PAUSED, technical_resume: PAUSED });
+    queued: ['task.phase.queued', 'Queued'], technical: PAUSED, technical_resume: PAUSED, safety_record_unwritable: PAUSED });
 
 /** The task id of its own wake while it is held and consciousness is on, else '': the one wake the clock waits for,
  *  whatever holds it (consciousness_hold.held_sentence says what). */
@@ -368,26 +368,28 @@ export function wakeFactsText(wake) {
     ].filter(Boolean).join(' · ');
 }
 
-export function wakeCheckText(check) {
+export function wakeCheckText(check, { compact = false } = {}) {
     const words = {
         checked: 'Safety Supervisor checked {tool}', warned: 'Safety Supervisor warned about {tool}',
         held: 'Safety Supervisor held {tool}', not_checked: 'not checked ({tool})',
-        sent_despite: check.tool === 'place_reply' ? '{tool} sent despite the check' : '{tool} let through despite the check',
+        sent_despite: '{tool} was allowed despite the check',
     };
     if (check.chip === 'not_checked' && !check.tool) return tr('consciousness.check.not_checked', 'Not checked');
     const named = { place_reply: tr('consciousness.tool.reply', 'the reply'), send_user_message: tr('consciousness.tool.message', 'the message') }[check.tool];
     const text = words[check.chip] ? fmt(words[check.chip], { tool: named || check.tool }) : '';
     // Sentence case for the chip, except when it starts with a raw tool id.
-    return !named && check.tool && text.startsWith(check.tool) ? text : capitalized(text);
+    const line = !named && check.tool && text.startsWith(check.tool) ? text : capitalized(text);
+    return check.chip === 'sent_despite' && !compact
+        ? `${line}. ${tr('consciousness.check.effect_unconfirmed', 'This does not confirm that the action happened.')}` : line;
 }
 
 /** A warning chip on the wake row says what the Safety Supervisor did in words; a tool it names in words stays, a raw
  *  tool id waits in the row's Details (wakeCheckText). */
 export function wakeCheckChip(check) {
-    if (!check.tool || ['place_reply', 'send_user_message'].includes(check.tool)) return wakeCheckText(check);
+    if (!check.tool || ['place_reply', 'send_user_message'].includes(check.tool)) return wakeCheckText(check, { compact: true });
     const words = { checked: 'Safety Supervisor checked a step', warned: 'Safety Supervisor warned about a step',
-        held: 'Safety Supervisor held a step', sent_despite: 'A step was let through despite the check', not_checked: 'Not checked' };
-    return words[check.chip] ? tr(`consciousness.chip.${check.chip}`, words[check.chip]) : '';
+        held: 'Safety Supervisor held a step', sent_despite: 'A step was allowed despite the check', not_checked: 'Not checked' };
+    return words[check.chip] ? tr(`consciousness.chip.${check.chip}${check.chip === 'sent_despite' ? '.admission' : ''}`, words[check.chip]) : '';
 }
 
 /** Keep the card's scoped cost projection and its words; openness is said, and an unknown cost leaves the row for its

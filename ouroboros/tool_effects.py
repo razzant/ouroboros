@@ -389,6 +389,29 @@ def thread_pairs(conversations: list[str], threads: list[str], *, same_argument:
     return [(value, thread) for value in conversations for thread in (threads or [""])], ""
 
 
+def declared_recipients(targets: Mapping[str, list[str]], conversation: str, thread: str, *,
+                        covered: Any = ()) -> tuple[list[tuple[str, str, str]], str]:
+    """Each recipient one call's declared targets (``target_values``) name, as ``(value, account, thread)``, and why
+    they cannot be told apart (``""`` when they can). A recipient holds only the parts its call names: the one declared
+    ``account_id`` (several name no single sender) and, for a conversation (the ``conversation`` argument's ids, else
+    every target's), its own thread (``thread_pairs``). Only such a pair is covered by a route places answer for
+    (``covered``: its conversation, thread and account), in the recipient's account or, if its call names none, the
+    place's; never its neighbours. Another target beside a declared conversation is an audience without a thread,
+    which an equal conversation id never covers. An account or thread id is no recipient."""
+    accounts = targets.get("account_id", [])
+    audience = [value for key, values in targets.items()
+                if key not in {"account_id", "thread_id", conversation, thread} for value in values]
+    pairs, problem = thread_pairs(targets.get(conversation, []) if conversation else audience,
+                                  targets.get(thread, []) if thread else [],
+                                  same_argument=bool(thread) and thread == conversation)
+    if len(accounts) > 1:
+        problem = problem or f"{len(accounts)} accounts name no single sender for each recipient; name one per call"
+    account = accounts[0] if len(accounts) == 1 else ""
+    named = [(value, account, paired) for value, paired in pairs
+             if not any((value, paired) == route[:2] and account in ("", route[2]) for route in covered)]
+    return list(dict.fromkeys(named + [(value, account, "") for value in audience if conversation])), problem
+
+
 def _lookup(args: Any, selector: str) -> tuple[Any, str]:
     """A group argument by its (possibly dotted) selector: an absent or null step is absence; a supplied step of
     another shape is a problem, so a path that cannot be read never reads as missing."""
@@ -425,17 +448,26 @@ def _one_value(args: Mapping[str, Any], selector: str) -> tuple[str, str]:
     return "", f"{selector!r} holds a {type(raw).__name__}; it names one string id per call"
 
 
+def unread_targets(effect: ToolEffect, args: Any) -> str:
+    """Why a supplied declared target, conversation or thread cannot be read whole (``_address_values``: a string or
+    integer, or a flat list of them), ``""`` when every member can; ``target_values`` drops such a member silently."""
+    source = args if isinstance(args, Mapping) else {}
+    for name in dict.fromkeys((*effect.targets, effect.conversation, effect.thread)):
+        if name and (problem := _address_values(source, name)[1]):
+            return problem
+    return ""
+
+
 def touched_addresses(effect: ToolEffect, args: Any) -> tuple[tuple[TouchAddress, ...], str]:
     """The exact addresses this call reaches through its declared groups, and why they cannot be read (``""``
     when they can). Each conversation id takes the group's one account (default: the call's ``account_id``) and
     its thread: the same argument pairs each id with itself, another argument names one thread for all. Beside
-    groups a supplied declared target, conversation or thread is read as strictly (a row without groups keeps its
-    reading). A call whose addresses cannot be read is refused whole, never partly attributed
+    groups a supplied declared target, conversation or thread is read as strictly (``unread_targets``; a row without
+    groups keeps its reading). A call whose addresses cannot be read is refused whole, never partly attributed
     (``place_guard.dispatch_refusal``)."""
     source = args if isinstance(args, Mapping) else {}
-    for name in dict.fromkeys((*effect.targets, effect.conversation, effect.thread) if effect.touches else ()):
-        if name and (problem := _address_values(source, name)[1]):
-            return (), problem
+    if effect.touches and (problem := unread_targets(effect, source)):
+        return (), problem
     found: list[TouchAddress] = []
     for group in effect.touches:
         conversations, problem = _address_values(source, group.conversation)

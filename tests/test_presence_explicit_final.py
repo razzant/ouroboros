@@ -482,7 +482,7 @@ def test_a_main_message_into_a_records_only_turn_keeps_the_owed_reply(records_ro
 
 
 def test_a_silent_records_only_place_keeps_the_held_draft(records_room):
-    """R4: a Silent place still shows the owner the draft it would have posted; records-only applies to Active only."""
+    """R4: Silent keeps the draft in its own task, not in the room; records-only applies to Active only."""
     from ouroboros import dialogue_store
     room = records_room
 
@@ -494,7 +494,8 @@ def test_a_silent_records_only_place_keeps_the_held_draft(records_room):
     view, stored = settle(room, turn(room))
     assert (view["outcome"], view["text"]) == ("silent", "") and room.h.calls == 1
     held = [entry.row for entry in dialogue_store.iter_rows(room.data, "chat") if entry.row.get("held")]
-    assert [row["held_text"] for row in held] == [FINAL] and held[0]["text"].startswith("Reply held:")
+    assert [row["text"] for row in held] == ["Reply held."] and "held_text" not in held[0]
+    assert stored["result"] == FINAL
     assert RECORD_NOTE not in json.dumps(room.h.inputs, ensure_ascii=False)
 
 
@@ -613,8 +614,8 @@ def test_current_place_state_and_safety_still_govern_a_final_after_an_ack(room, 
     assert (view["outcome"], view["text"]) == ("silent", "") and room.transport.texts() == [ACK]
     assert checked == [] and room.h.calls == 2
     held = [entry.row for entry in dialogue_store.iter_rows(room.data, "chat") if entry.row.get("held")]
-    assert [row["held_text"] for row in held] == [FINAL]
-    assert held[0]["text"].startswith("Reply held:")
+    assert [row["text"] for row in held] == ["Reply held."] and "held_text" not in held[0]
+    assert stored["result"] == FINAL
     assert stored["metadata"]["presence_outcome"] == "silent"
 
 

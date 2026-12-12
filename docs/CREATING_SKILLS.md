@@ -1140,7 +1140,7 @@ contributes:
 - `effect` is one fact with three consumers: Advises (autonomy) refuses everything but a declared read; a Silent or
   Paused place refuses all but reads aimed at it; the Safety Supervisor skips declared reads at Outgoing and + Commands and
   reads `message` as words (a flagged call of any tool returns to the mind once; an identical call from a later step
-  lets a SUSPICIOUS one through, and a DANGEROUS one in Cyber Pro, recorded; elsewhere a DANGEROUS one waits for your
+  lets a SUSPICIOUS one through once, and a DANGEROUS one in Cyber Pro, recorded; elsewhere a DANGEROUS one waits for your
   human's card holding the words and destination, and with no verdict words wait in every mode). A tool that reads
   or writes depending on its arguments is `write`, unless its `sends:` block declares which calls deliver words: a
   call whose every `when` selector holds one of its listed values is `message`, attributed by that block's
@@ -1156,12 +1156,13 @@ contributes:
   finish is still posted, so a reaction alone finishes `silent=true`.
 - `target`/`conversation`/`thread` attribute each destination; dotted names select nested arguments. Where Places
   apply, independent lists of several conversations and several threads refuse non-read calls, even without `touches`.
-  `text` (default: the argument named `text`) names the words: your human's
-  answer on a card holding those exact words as whole lines and every place and address the call reaches (each
-  place's label, and its exact address where another it reaches shares that label; each recipient outside a place's
-  own conversation; each group address with its effect, as `write: Drafts · account A`) sends the message in every
-  mode, held, flagged or before any check (a call declaring neither, such as an MCP tool, uses its exact call for
-  that card); the host checks the card was answered, not the answer.
+  `text` (default: `text`) names the words. Where mode and deployment policy allow, your human's answer on a card
+  holding them once as whole lines and, outside them, exactly the places and addresses the call reaches, a line each
+  (`Audience:` and a place's route and place, or another recipient with the account and thread its call names and
+  your skill's name, as canonical JSON; no card answers for a broad or blank account; a group address alike after its
+  effect, as `write: {"account_id": "A", "connector": "mail", "conversation_id": "Drafts"}`) runs the call unread,
+  even before a check (one declaring neither: its exact call); the host checks the card was answered, not the answer,
+  and promises no send.
   Declare `account_id` for multi-account writes:
   an exact account outside all applicable Place scopes remains an ordinary tool target, including in Acts.
   Unresolved targets inside applicable scopes retain the Silent/Paused hold. Use the same canonical account key
@@ -2155,7 +2156,10 @@ or an install-basis acceptance) is refused until the field is declared.
 `register_realtime_provider(name, *, route, session, catalog)` publishes an in-process
 provider as `<skill>:<name>`, with the `realtime_provider` permission. `RealtimeRoute`
 names its accounting provider, socket endpoint and model prefix. `ProviderCatalog`
-names models, default, voices, vision, honoured settings and credential setting names;
+names models, default, voices, vision, honoured settings and credential setting names, plus
+one `privacy` sentence naming where the call's audio, any frames and its context go — stated
+as what the vendor receives, not as a closed list of the context's contents, since that varies
+by call; it stands beside the engine choice, permanently, with no separate confirmation.
 `RouteFacts` carries the conversation window, accepted-input evidence, working reserve,
 units (`provider` or `estimator`), source and date. Acceptance never raises or invalidates the window.
 An unknown window stays unknown. Credentials use ordinary `get_settings` grants.

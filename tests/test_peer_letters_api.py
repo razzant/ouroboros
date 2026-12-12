@@ -370,7 +370,8 @@ def test_ask_sender_waits_and_the_answer_wakes_the_same_root(tmp_path, monkeypat
             answer = _ask_sender(ctx, question="Which folder do you mean?")
             checkpoint = checkpoint_owner_wait(ctx, [], {}, {}, 1, [], set())
         assert answer.startswith("OK: question ") and ctx._owner_wait_requested.startswith("peer-question:")
-        assert reads == [("place_reply", {"text": "Which folder do you mean?", "place_id": pair.place_b})], reads
+        assert [(tool, subject["text"], subject["place_id"]) for tool, subject in reads] == [
+            ("place_reply", "Which folder do you mean?", pair.place_b)], reads
         assert (checkpoint["reason"], checkpoint["quiz_id"]) == ("owner", "")
         status = client.get(f"/api/letters/{body['letter_id']}", headers=pair.headers()).json()
         assert status["state"] == "needs_input"

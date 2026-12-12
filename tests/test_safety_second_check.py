@@ -3,14 +3,9 @@ import json
 
 import pytest
 
+from tests._safety_fixtures import catalog
 from tests._safety_fixtures import supervisor as supervisor_fixture
 supervisor = supervisor_fixture
-
-
-def catalog(**overrides):
-    return {"enabled": True, "items": [{"subagent_id": "second", "recommended_use": "Check flags",
-            "route": {"kind": "api_model", "target_id": "claudexor::source=model", "credential_profile_id": "account"},
-            "effort": "high", "delivery": "packet", "rechecks_flags": True, **overrides}]}
 
 
 def test_mark_validation_and_default_off():
@@ -35,7 +30,10 @@ def test_second_verdict_final_for_write(supervisor, second, allowed):
     h = supervisor
     h.values["OUROBOROS_SUBAGENTS"] = json.dumps(catalog())
     h.replies.extend([{"status": "DANGEROUS", "reason": "first reason"}, {"status": second, "reason": "second reason"}])
-    assert h.module.check_safety("write_remote", {"x": 1}, ctx=h.ctx)[0] == allowed
+    ok, message = h.module.check_safety("write_remote", {"x": 1}, ctx=h.ctx)
+    assert ok is allowed
+    if not allowed:
+        assert f"second: {second} — second reason" in message  # the acting task's private return
     assert len(h.calls) == 2
     call = h.calls[1]
     assert call["light_model"] == "claudexor::source=model"
@@ -46,11 +44,17 @@ def test_second_verdict_final_for_write(supervisor, second, allowed):
     assert "overturning it needs a reason" in call["user_prompt"]
     assert "first reason" in call["user_prompt"]
     assert "tools" not in call
-    h.module.check_safety("write_remote", {"x": 2}, ctx=h.ctx)
-    # A returned call's final reading rides beside its tool; a call let through leaves none.
-    assert ('"reason": "second reason"' in h.calls[-1]["user_prompt"]) is not allowed
-    assert "first reason" not in h.calls[-1]["user_prompt"]
+    assert h.module.check_safety("write_remote", {"x": 2}, ctx=h.ctx) == (True, "")
     assert len(h.calls) == 3  # SAFE first verdict never triggers the second stage.
+    prompt = h.calls[-1]["user_prompt"]
+    subject = json.loads(prompt.split("Host evidence (provenance is not consent):\n", 1)[1]
+                         .split("\nProposed tool call:", 1)[0])["subject"]
+    # A fresh reading sees only the pending return's final level; a call let through leaves no pending fact.
+    if allowed:
+        assert "returned_and_pending" not in subject
+    else:
+        assert subject["returned_and_pending"] == {"note": h.module._PENDING_NOTE, "status": second}
+    assert "first reason" not in prompt and "second reason" not in prompt
 
 
 @pytest.mark.parametrize("second,sent", [("SAFE", True), ("DANGEROUS", False)])

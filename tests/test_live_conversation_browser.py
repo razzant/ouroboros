@@ -527,7 +527,7 @@ def test_catalog_settings_save_and_client_devices(subscription_ui, monkeypatch, 
             note = dict(model['notes']).get(knob)
             if note:
                 expect(form.locator(f'[data-call-knob-note="{knob}"]')).to_have_text(note)
-        expect(form.locator('[data-call-privacy]')).to_have_text(catalog['privacy'])
+        expect(form.locator('[name="provider"] + .ui-field-help')).to_contain_text(catalog['privacy'])
         expect(form.locator('[data-call-memory]')).to_contain_text(f"{model['facts']['conversation_window_tokens']:,}")
         expect(form.locator('[data-call-memory]')).to_contain_text(model['facts']['source'])
         if model['facts']['basis'] == 'estimator':
@@ -621,7 +621,9 @@ def test_calls_settings_names_the_openai_credential_source_and_clears_it_for_a_u
     split the connections; an engine that is usable again carries no warning. The real Settings DOM
     and the real Calls page module; synthetic settings only, no call, no provider, no key."""
     from playwright.sync_api import expect
+    from ouroboros.contracts.realtime import CatalogModel, ProviderCatalog
     from ouroboros.realtime_credentials import credential_source_issue
+    from skills.live_conversation.plugin import model_json
     from skills.openai_realtime.plugin import CATALOG as OPENAI_CATALOG
 
     # The OpenAI key serves a compatible server, so the direct OpenAI engine cannot have it.
@@ -629,20 +631,26 @@ def test_calls_settings_names_the_openai_credential_source_and_clears_it_for_a_u
     issue = credential_source_issue(OPENAI_CATALOG.credential_settings,
                                     {'OPENAI_BASE_URL': 'synthetic-compatible-source'})
     assert issue['code'] == 'credential_source'
-    page, _ = open_call_ui(subscription_ui, monkeypatch, width=1280, scheme='light', engine='openai')
+    page, calls = open_call_ui(subscription_ui, monkeypatch, width=1280, scheme='light', engine='openai')
     # The source fact belongs to the OpenAI engine; the other engines stay usable.
     for row in subscription_ui['call_config']['catalogs']:
         row['credential_issue'] = issue if row['id'] == 'openai_realtime:openai' else None
+    legacy = ProviderCatalog('Legacy audio relay', (CatalogModel('audio', 'Audio', default=True),
+                                                    CatalogModel('vision', 'With images', vision=True)), ('TEST_KEY',))
+    subscription_ui['call_config']['catalogs'].append({'id': 'legacy:voice', 'label': legacy.label,
+        'models': [model_json(model) for model in legacy.models]})  # older projection can omit privacy entirely
     open_calls_settings(page)
     form = page.locator('[data-extension-settings-form][data-skill="live_conversation"]')
     note = form.locator('[data-call-credential-note]')
     engine = form.locator('[name="provider"]')
+    help_text = form.locator('[name="provider"] + .ui-field-help')
     expect(engine).to_have_value('openai_realtime:openai')
     expect(note).to_be_visible()
-    expect(engine).to_have_attribute('aria-describedby', note.get_attribute('id'))
     expect(note).to_contain_text('The OpenAI key is assigned to a compatible server.')
     expect(note).to_contain_text('move the server to its own connection')
     expect(note).to_contain_text('set a direct OpenAI key in Accounts and keys')
+    expect(help_text).to_have_text(OPENAI_CATALOG.privacy)
+    expect(engine).to_have_accessible_description(f'{OPENAI_CATALOG.privacy} {note.inner_text()}')
     browser.capture(page, 'call-settings-openai-credential-source')
     # The note is a live region: it must stay mounted while its content is updated, or a screen
     # reader loses the very warning it exists to speak. Watch every removal in the form for the
@@ -672,23 +680,47 @@ def test_calls_settings_names_the_openai_credential_source_and_clears_it_for_a_u
     selected['credential_issue'] = {**issue, 'detail': 'Choose a call engine in Settings.'}
     page.evaluate("window.dispatchEvent(new Event('focus'))")
     expect(note).to_have_text(selected['credential_issue']['detail'])
+    expect(engine).to_have_accessible_description(f'{OPENAI_CATALOG.privacy} {note.inner_text()}')
     expect(engine).to_have_value('openai_realtime:openai')
     expect(words).to_be_focused()
     expect(words).to_have_value('A draft for the next call.')
     assert not subscription_ui['call_saves']
     note_stays_mounted()  # the availability refresh updates the note in place
 
-    # Another engine is usable again: the warning belongs to the selected engine, not to the page.
+    selected['credential_issue'] = None
+    page.evaluate("window.dispatchEvent(new Event('focus'))")
+    expect(note).to_be_hidden()
+    expect(engine).to_have_accessible_description(OPENAI_CATALOG.privacy)
+    expect(words).to_be_focused()
+    note_stays_mounted()
+    browser.capture(page, 'call-settings-openai-credential-resolved')
+
+    # Changing the choice keeps the same live region and now describes the new engine alone.
     engine.focus()
     engine.select_option('grok_realtime:grok')
     expect(engine).to_be_focused()
     expect(note).to_be_hidden()
-    assert engine.get_attribute('aria-describedby') is None
+    grok = next(row for row in config['catalogs'] if row['id'] == 'grok_realtime:grok')
+    expect(engine).to_have_accessible_description(grok['privacy'])
     expect(words).to_have_value('A draft for the next call.')
     expect(note).to_have_text('')
     expect(form).not_to_contain_text('assigned to a compatible server')
     note_stays_mounted()  # an engine change repaints the section around the mounted note
     browser.capture(page, 'call-settings-grok-no-credential-warning')
+
+    engine.select_option('legacy:voice')
+    disclosure = ('Legacy audio relay receives call audio and the call’s context, including the Ouroboros memory '
+                  'and room messages included in the call. The engine does not say where it processes this data.')
+    expect(help_text).to_have_text(disclosure)
+    expect(engine).to_have_accessible_description(disclosure)
+    browser.capture(page, 'call-settings-legacy-audio')
+    form.locator('[name="model"]').select_option('vision')
+    disclosure = disclosure.replace('audio and', 'audio, the frames you show, and')
+    expect(help_text).to_have_text(disclosure)
+    expect(engine).to_have_accessible_description(disclosure)
+    note_stays_mounted()
+    browser.capture(page, 'call-settings-legacy-vision')
+    assert not calls and page.evaluate('__callFixture.microphones === 0 && __callFixture.sockets.length === 0')
 
 
 def test_leaving_calls_settings_stops_the_preview_and_keeps_the_draft(subscription_ui, monkeypatch):

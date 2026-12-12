@@ -118,6 +118,12 @@ on:
       - '.github/actions/setup-python-env/**'
       - '.github/workflows/context-gate.yml'
       - 'supervisor/inline_carrier.py'
+      - 'ouroboros/call_peers.py'
+      - 'ouroboros/call_protocol.py'
+      - 'ouroboros/composer_cognition.py'
+      - 'ouroboros/contracts/live_conversation.py'
+      - 'ouroboros/contracts/realtime.py'
+      - 'ouroboros/observability.py'
       - 'ouroboros/realtime_setup.py'
       - 'ouroboros/live_*.py'
       - 'ouroboros/host_notice.py'
@@ -136,9 +142,12 @@ on:
       - 'tests/_memory_scale_fixture.py'
       - 'tests/_live_works_fixture.py'
       - 'tests/_memory_view_synthetic.py'
+      - 'tests/_memory_view_context.py'
       - 'tests/_memory_inventory_shared.py'
+      - 'tests/_live_call_start.py'
       - 'tests/_live_world.py'
       - 'tests/_live_stack.py'
+      - 'tests/_worlds.py'
       - 'tests/conversation_carrier_support.py'
   workflow_dispatch:
 
@@ -176,6 +185,16 @@ jobs:
           TMPDIR="$RUNNER_TEMP" PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$RUNNER_TEMP/nano-reference-wheels" \
             python scripts/nano_reference_capacity.py --cache "$RUNNER_TEMP/nano-reference-assets" --fetch \
             --dump "$RUNNER_TEMP/nano-capacity-frame"
+      # The same Qwen memory measure, through Grok's and both Gemini's own opening serializers, without connecting.
+      # Runs even if the text check above fails; missing pins or wheels fail this check too.
+      - name: Size Nano call openings (Grok and both Gemini, no connection)
+        if: ${{ !cancelled() }}
+        shell: bash
+        env:
+          OUROBOROS_NANO_REFERENCE_ASSETS: ${{ runner.temp }}/nano-reference-assets
+        run: |
+          TMPDIR="$RUNNER_TEMP" PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$RUNNER_TEMP/nano-reference-wheels" \
+            python -m pytest -p no:cacheprovider -s tests/test_nano_call_memory_capacity.py
       # The fresh frame the ratchet counts, machine strings stood in, per tokenizer: compared with a local --dump (r10).
       - name: Preserve the counted fresh frame
         if: ${{ always() }}
