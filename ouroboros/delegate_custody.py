@@ -323,6 +323,9 @@ def custody_root(ctx: Any) -> pathlib.Path:
 
     return canonical_data_root(ctx)
 
+def _event_row(kind: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+    return {"ts": utc_now_iso(), "type": kind, "event_id": uuid.uuid4().hex, **payload}
+
 def emit(drive_root: Any, kind: str, payload: Dict[str, Any], *, propagate_contention: bool = False) -> bool:
     """Record one custody event and REPORT whether it landed; normally never raises.
 
@@ -338,7 +341,7 @@ def emit(drive_root: Any, kind: str, payload: Dict[str, Any], *, propagate_conte
     try:
         from ouroboros.delegate_custody_current import publish
 
-        event = {"ts": utc_now_iso(), "type": kind, "event_id": uuid.uuid4().hex, **payload}
+        event = _event_row(kind, payload)
         written = (publish(drive_root, event, propagate_contention=True) if propagate_contention
                    else publish(drive_root, event))
     except Exception as exc:

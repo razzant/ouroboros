@@ -6,7 +6,7 @@ import hashlib
 import logging
 import pathlib
 import time
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 # Standard library only: scripts/safe_test.py imports this chain without site-packages.
 from typing import Any, Dict, Literal, Optional, Tuple, TypedDict
 
@@ -66,7 +66,7 @@ def _operation(frame) -> str:
     """The function that entered the lock, past ``contextlib``'s frames and the typed-entry helper
     (``delegate_workspace_hold.acquired``): the holder's name when none is given."""
     while frame is not None and (frame.f_code.co_filename.endswith("contextlib.py")
-                                 or frame.f_code.co_name == "acquired"):
+                                 or frame.f_code.co_name in ("acquired", "registration_lock_acquired")):
         frame = frame.f_back
     return frame.f_code.co_name if frame is not None else "unnamed"
 
@@ -114,6 +114,18 @@ def project_retirement_lock(drive_root: Any, project_id: str, *, engine=None, ti
         yield
     finally:
         release_exclusive_file_lock(lock_path, fd)
+
+
+@contextmanager
+def registration_lock_acquired(lock):
+    """False only for contention entering the lock; a timeout in the decision or send is not a no-send receipt."""
+    with ExitStack() as held:
+        try:
+            held.enter_context(lock)
+        except TimeoutError:
+            yield False
+        else:
+            yield True
 
 
 def _preparation_store(engine):
