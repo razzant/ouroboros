@@ -349,14 +349,18 @@ def note_view(ctx: Any, usage: Optional[Dict[str, Any]] = None, messages: Option
                 _add(record, nodes=drawn)
                 record["revisions"].update({r["id"]: r["revision"] for r in snapshot.story
                                             if r.get("id") in drawn and r.get("revision")})
-                if getattr(ctx, "_gists_noted", None) is not json_text:  # once a captured view, not once a round
+                # Once a captured view, not once a round. The capture is named by the plan's own identity (the hash
+                # of its whole core, the view included); a plan that carries none is credited this round. Any other
+                # change of the core credits again, which only merges: a later position, a union of replies.
+                noted = getattr(plan, "core_sha256", None)
+                if not noted or getattr(ctx, "_gists_noted", None) != noted:
                     for work, gist in _sent_gists(snapshot, messages or ()).items():
                         kept = record["gists"].setdefault(work, {"pos": gist["pos"], "replies": {}})
                         kept["pos"] = max(int(kept["pos"]), gist["pos"])
                         for room_id, positions in gist["replies"].items():
                             kept["replies"][room_id] = sorted({*kept["replies"].get(room_id, ()), *positions})
                     try:
-                        ctx._gists_noted = json_text
+                        ctx._gists_noted = noted
                     except AttributeError:  # a context that keeps no attribute is searched again next round
                         pass
                 if snapshot.spec.room_lanes and room.get("room_id"):

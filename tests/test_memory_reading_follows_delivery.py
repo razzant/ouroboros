@@ -316,6 +316,49 @@ def test_a_finished_works_gist_counts_only_for_a_request_that_carried_it_whole(t
     assert set(credited) == {"done1"} and isinstance(credited["done1"]["pos"], int)  # a work with no gist earns none
 
 
+def test_the_gist_credit_runs_once_a_captured_view_and_again_for_a_new_capture(tmp_path, monkeypatch):
+    """The guard is keyed on the plan's own identity (``core_sha256``), not on the object that happens to hold the
+    view: two rounds on one capture search once, whatever string or parsed view each round's plan carries; a new
+    capture is searched again and merges; a plan that carries no identity is credited every round."""
+    _install(tmp_path)
+    gist = "The count is done. Two crates were short."
+    _append(tmp_path, shared.msg(_ts(20), "Counted it.", direction="out", task_id="done1", root_task_id="done1"),
+            _finish(21, 1, "done1", wake_summary=gist))
+    snapshot, text = _view(tmp_path, MAIN_TASK)
+    searched, real = [], reading._sent_gists
+    monkeypatch.setattr(reading, "_sent_gists", lambda *args: (searched.append(1), real(*args))[1])
+
+    def plan(view, identity=None):
+        made = _ctx(view).context_fit_plan  # each call serializes the view anew: another string, the same capture
+        if identity is not None:
+            made.core_sha256 = identity
+        return made
+
+    ctx = _ctx(snapshot)
+    ctx.context_fit_plan = plan(snapshot, "a" * 64)
+    clipped = [{"role": "system", "content": text.replace(gist, "The count is done.")}]
+    reading.note_view(ctx, None, clipped)
+    ctx.context_fit_plan = plan(snapshot, "a" * 64)  # the next round of the same capture
+    reading.note_view(ctx, None, [{"role": "system", "content": text}])
+    assert len(searched) == 1 and reading.record_of(ctx)["gists"] == {}  # one capture: searched once, not once a round
+    # A new capture is another identity: searched again, and what it carried whole is credited.
+    _append(tmp_path, shared.msg(_ts(22), "Weighed it.", direction="out", task_id="done2", root_task_id="done2"),
+            _finish(23, 1, "done2", wake_summary="The weighing is done. One crate was heavy."))
+    later, later_text = _view(tmp_path, MAIN_TASK)
+    ctx.context_fit_plan = plan(later, "b" * 64)
+    reading.note_view(ctx, None, [{"role": "system", "content": later_text}])
+    assert len(searched) == 2 and set(reading.record_of(ctx)["gists"]) == {"done1", "done2"}
+    first = dict(reading.record_of(ctx)["gists"]["done1"])
+    reading.note_view(ctx, None, [{"role": "system", "content": later_text}])
+    assert len(searched) == 2 and reading.record_of(ctx)["gists"]["done1"] == first  # the same capture again: not again
+    # A plan that carries no identity means "credit this round", never "already noted": every round searches.
+    ctx.context_fit_plan = plan(later)
+    assert not hasattr(ctx.context_fit_plan, "core_sha256")
+    reading.note_view(ctx, None, [{"role": "system", "content": later_text}])
+    reading.note_view(ctx, None, [{"role": "system", "content": later_text}])
+    assert len(searched) == 4 and reading.record_of(ctx)["gists"]["done1"] == first  # and crediting again only merges
+
+
 def test_an_idle_request_does_no_reading_work(monkeypatch):
     record = {"pending": [], "rooms": {}, "windows": {}}
     monkeypatch.setattr(reading, "_tool_texts", lambda *a: 1 / 0)
