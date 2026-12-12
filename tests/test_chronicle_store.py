@@ -1074,12 +1074,15 @@ def test_a_telling_stands_over_something_or_cites_what_it_stands_beside(tmp_path
     assert beside.ok and beside.record["cite"] == [_frozen(store, read)] and beside.record["over"] == {"rooms": {}, "tellings": []}
     assert store.holder_of(read["id"]) is None and store.sealed_row_refs("a") == {"a1", "a2"}  # a cited record keeps its place
     whole = telling(store, rooms={"a": ["a5"]}, over=[taken["id"]], cite=[read["id"]], quotes=[owner], quote_resolver=rows.get,
-                    host_stamp={"t1": "completed"}, left={"unread": 2}, request=[{"to": "row:a5"}], metadata={"lead_rule": 1})
+                    host_stamp={"t1": "completed"}, left={"unread": 2}, request=[{"to": "row:a5"}], metadata={"lead_rule": 1},
+                    scope={"conversations": ["room:a"], "stream_span": [5, 5]})
     assert whole.ok and body(whole.record) == {
         "id": whole.record["id"], "kind": "telling", "room_id": "1", "text": "told once", "author": MIND,
         "ts": whole.record["ts"], "quotes": [owner], "host_stamp": {"t1": "completed"}, "metadata": {"lead_rule": 1},
         "over": {"rooms": {"a": ["a5"]}, "tellings": [_frozen(store, taken)], "left": {"unread": 2},
-                 "request": [{"to": "row:a5"}]}, "cite": [_frozen(store, read)]}
+                 "request": [{"to": "row:a5"}], "scope": {"conversations": ["room:a"], "stream_span": [5, 5]}},
+        "cite": [_frozen(store, read)]}  # what the writer says of what it left, was asked and stands over, verbatim
+    assert telling(store, rooms={"a": ["a6"]}, scope=["room:a"]).reason == "invalid"  # the scope is an object or absent
     smuggled = store.publish([{**body(whole.record), "id": "by-hand", "over": {"rooms": {"a": ["a6"]}, "tellings": []}}])
     assert smuggled.reason == "quote_mismatch"  # the raw path verifies no quote, so it carries none
     forged = store.publish([{"kind": "telling", "room_id": "1", "text": "x", "author": MIND, "metadata": {},

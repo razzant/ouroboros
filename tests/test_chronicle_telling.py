@@ -149,6 +149,69 @@ def test_a_retelling_of_two_standing_accounts_holds_them_and_the_walk_finds_what
     assert both["ok"] and store.held_members(both["node_id"]) == [one["node_id"], accounts[1], accounts[0], pages[1], pages[0]]
 
 
+def test_a_telling_records_the_conversations_it_stands_over_and_what_lies_across_them(tmp_path):
+    """The scope is a fact of the write (``over.scope``): rooms of one place conversation share its key, Main and a
+    Project are their own, a held record adds its room's, a held telling the ones it recorded, an account lies
+    across. Nothing is guessed later from rooms whose rows are sealed by then."""
+    from tests.test_chronicle_tools import _github_row
+
+    rooms, _rows = _install(tmp_path)
+    store, alpha = ChronicleStore(tmp_path), str(rooms["alpha"])
+    issues = [_github_row("repo.1", "i1", 1, "first issue"), _github_row("repo.1", "i2", 2, "second issue"),
+              _github_row("repo.2", "i9", 3, "another repository")]
+    for row in issues:
+        _append(tmp_path, row)
+    i1, i2, other = (str(row["chat_id"]) for row in issues)
+    main = [say(tmp_path, 30 + n, f"word {n}") for n in range(4)]
+    a = [say(tmp_path, 40 + n, f"alpha {n}", room=int(alpha)) for n in range(2)]
+    page = mind_page(tmp_path, 1, main[0], main[0], "Main's page.")
+    ctx = ctx_for(tmp_path, "scope001")
+
+    def scope_of(told):
+        assert told["ok"], told
+        return store.get(told["node_id"])["over"]["scope"]
+
+    def one(room, row):
+        return {"room_id": room, "from": _addr(row), "to": _addr(row)}
+
+    for n, (room, row) in enumerate(((i1, issues[0]), (i2, issues[1]), (other, issues[2]), ("1", main[1]), ("1", main[2]),
+                                     ("1", main[3]), (alpha, a[0]), (alpha, a[1]))):
+        read_rows(ctx, room, row, row, f"r{n}")
+    read(ctx, call_id="p0", node_id=page)
+    positions = {address["row_sha256"]: pos for room in (i1, i2) for address, _row, pos in chat_chain.iter_room_rows(tmp_path, room)}
+    # Two threads of one repository are two rooms and one conversation; the rows' span is theirs.
+    place = tell(ctx, text="The repository so far.", room_id=i1, over=[one(i1, issues[0]), one(i2, issues[1])])
+    assert place["rooms"] == sorted([i1, i2])
+    scope = scope_of(place)
+    assert scope["conversations"] == ["github:me:repo.1"] and "across" not in scope
+    assert scope["stream_span"] == [positions[sha(issues[0])], positions[sha(issues[1])]]
+    assert (scope["ts_span"]["start"], scope["ts_span"]["end"]) == (issues[0]["ts"], issues[1]["ts"])
+    # A held page adds its room's conversation; Main and a Project are their own; no rows taken, no span.
+    held = tell(ctx, text="Main's page again.", over=[page])
+    assert scope_of(held) == {"conversations": ["main"]}
+    both = tell(ctx, text="Main and alpha.", over=[one("1", main[1]), one(alpha, a[0])])
+    assert scope_of(both)["conversations"] == sorted(["main", f"project:{alpha}"])
+    # A telling under it gives the conversations it recorded: with another repository it stands over two.
+    read(ctx, call_id="t0", node_id=place["node_id"])
+    wide = tell(ctx, text="Both repositories.", room_id=other, over=[place["node_id"], one(other, issues[2])])
+    assert scope_of(wide)["conversations"] == ["github:me:repo.1", "github:me:repo.2"]
+    # An account belongs to no one conversation: it is named, and so is a telling over the telling that holds it.
+    account = store.publish_account(room_id="1", text="An account.", sources=[page], author=shared.MIND).record["id"]
+    read(ctx, call_id="a0", node_id=account)
+    over_account = tell(ctx, text="The account, retold.", over=[account, one("1", main[2])])
+    assert scope_of(over_account)["conversations"] == ["main"] and scope_of(over_account)["across"] == [account]
+    read(ctx, call_id="t1", node_id=over_account["node_id"])
+    nested = tell(ctx, text="And once more.", over=[over_account["node_id"], one("1", main[3])])
+    assert scope_of(nested)["conversations"] == ["main"] and scope_of(nested)["across"] == [account]
+    # A telling from before the fact records none: one over it names it as lying across, never a guess.
+    plain = store.publish_telling(room_id=alpha, text="Written before the fact.", author=shared.MIND,
+                                  rooms={alpha: [sha(a[1])]})
+    assert plain.ok and "scope" not in plain.record["over"]
+    read(ctx, call_id="t2", node_id=plain.record["id"])
+    over_plain = tell(ctx, text="Over the old one.", room_id=alpha, over=[plain.record["id"]])
+    assert scope_of(over_plain) == {"conversations": [], "across": [plain.record["id"]]}
+
+
 def test_a_works_own_rows_and_its_opening_are_its_own_and_a_foreign_works_rows_are_not(tmp_path):
     _install(tmp_path)
     store = ChronicleStore(tmp_path)

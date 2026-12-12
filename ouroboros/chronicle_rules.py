@@ -259,9 +259,9 @@ class RecordRules:
             return refuse("invalid", "over.tellings and cite name distinct records: one is stood over or cited, not both")
         if not (rooms or held or cite):
             return refuse("invalid", "a telling stands over rows or records, or cites the records it stands beside")
-        if not isinstance(over.get("left", {}), dict) or not isinstance(over.get("through_gist", {}), dict):
-            return refuse("invalid", "over.left (what was left where it stood, and why) and over.through_gist (the "
-                          "works taken through their own gist) are objects")
+        if any(not isinstance(over.get(key, {}), dict) for key in ("left", "through_gist", "scope")):
+            return refuse("invalid", "over.left (what was left where it stood, and why), over.through_gist (the works "
+                          "taken through their own gist) and over.scope (the conversations stood over) are objects")
         if (refusal := self._unfrozen(db, (*held, *cite))) is not None:
             return refusal
         candidate = mapping(record.get("metadata")).get("candidate")

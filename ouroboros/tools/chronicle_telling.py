@@ -13,8 +13,10 @@ into an exact set before the publication lock, in this order:
    never as rows read. A delegated author takes no row of running work. What is not taken is left where it stood
    and named with its exact reader (``over.left``); only when nothing at all is taken is the write refused.
 3. *Publication* (``ChronicleStore.publish_telling``): quotes verified as a page's are, each covered task stamped
-   with the host's recorded outcome, the revision of each record frozen as the author read it. A holder that
-   appeared meanwhile refuses the transaction once; the set is then built again and the outcome reported.
+   with the host's recorded outcome, the revision of each record frozen as the author read it, and where the
+   telling stands recorded while its rows are in hand (``over.scope``, ``_scope``): the conversations of what it
+   stands over, so the view reads its scope and never guesses it. A holder that appeared meanwhile refuses the
+   transaction once; the set is then built again and the outcome reported.
 
 A delegated child's or nanny's telling over a record the mind wrote is an offer (the store decides): it takes
 nothing until the integrating mind accepts it, by a decision or by naming it in ``accept`` of its own telling.
@@ -113,6 +115,47 @@ def _facts(root: Path, store: ChronicleStore, lineage: Mapping[str, Any], taken:
             "marks": sum(ref.get("kind") == "chronicle" and str(ref.get("id")) in ids or ref.get("row_sha256") in shas
                          for ref in marks),
             "last_human": waiting}
+
+
+def _scope(root: Path, rooms: Mapping[str, Any], taken: List[Tuple[str, Entry]],
+           held: List[Mapping[str, Any]]) -> Dict[str, Any]:
+    """Where the telling stands, as facts its readers cannot recompute once its rows are sealed; no verdict.
+
+    ``conversations``: the conversation of each room it takes rows or notes in and of each record it holds, by the
+    key ``{to, conversation: true}`` gathers rooms by (``memory_view_conversations.conversation_of`` over the room's
+    open rows, else its sealed ones, as the view reads a room); a telling under it gives the ones it recorded.
+    ``across``: the records under it that belong to no one conversation, an account and a telling that recorded
+    none (through a telling under it, that one's own). ``ts_span`` and ``stream_span``: of the rows it takes."""
+    from ouroboros import memory_inventory
+    from ouroboros.chronicle_store import source_time_span
+    from ouroboros.memory_view_conversations import conversation_of
+
+    projects = memory_inventory.membership_facts(root).project_chat_ids
+    rows: Dict[str, Dict[str, List[Entry]]] = {}
+
+    def key_of(room: str) -> str:
+        key = conversation_of(room, [], [], projects)[0]  # Main and a Project are their own, without a row
+        if key == f"room:{room}" and room.lstrip("-").isdigit():  # a place names itself in its rows' own facts
+            if not rows:
+                rows["sealed"] = {}
+                rows["open"] = memory_inventory.open_rows_by_room(root, sealed=rows["sealed"])
+            key = conversation_of(room, rows["open"].get(room) or rows["sealed"].get(room, []), [], projects)[0]
+        return key
+
+    keys, across = {key_of(str(room)) for room in rooms}, []
+    for found in held:
+        recorded = found["over"].get("scope") if found["kind"] == "telling" else None
+        if isinstance(recorded, Mapping) and (recorded.get("conversations") or recorded.get("across")):
+            keys.update(str(key) for key in recorded.get("conversations") or ())
+            across += [str(ident) for ident in recorded.get("across") or () if str(ident) not in across]
+        elif found["kind"] in ("account", "telling"):
+            across.append(str(found["id"]))
+        else:
+            keys.add(key_of(str(found["room_id"])))
+    entries = [entry for _room, entry in taken]
+    return {"conversations": sorted(keys), **({"across": across} if across else {}),
+            **({"ts_span": source_time_span(entry[1].get("ts") for entry in entries),
+                "stream_span": [min(entry[2] for entry in entries), max(entry[2] for entry in entries)]} if entries else {})}
 
 
 def _answer(ctx: Any, result: PublishResult, store: ChronicleStore) -> str:
@@ -281,6 +324,7 @@ def write_telling(ctx: Any, root: Path, store: ChronicleStore, author: Dict[str,
         request=over, quotes=quotes, record_id=ident, accept=[offer for offer in accept if offer in {m["id"] for m in members}],
         accept_reason=str(a.get("reason") or ""), host_stamp=host_stamp(root, tasks, rows=entries) if tasks else None,
         through_gist={"count": len(sorted_rows[coverage.GIST]), "task_ids": through} if through else None,
+        scope=_scope(root, rooms_out, taken, held_records),
         quote_resolver=_quote_resolver(root, lineage, {entry[0]["row_sha256"]: entry[2] for entry in entries}),
         metadata={"coverage_facts": facts, "room_label": page_room_label(root, home, entries), **chronicle_lead_metadata()})
     if not result.ok and result.reason in ("already_sealed", "already_held") and not retried:
