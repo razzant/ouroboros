@@ -209,3 +209,22 @@ def test_a_retold_section_under_a_telling_is_folded_and_out_of_lights_reach_unti
     assert verdicts()[section] is False and reach()[0] == section
     again = _run(tmp_path, _Light())
     assert again.outcome == "published" and again.unit.record_id == section
+
+
+def test_light_drafts_a_page_and_folds_the_minds_pages_without_any_reading_record(tmp_path, monkeypatch, light):
+    """Capability kept, pinned before a read floor reached the older chronicle kinds: the fallback writer carries no
+    reading record (it is no tool call of a focus), and its page over the rows it was given whole and its part over
+    a room's pages, the mind's included, are published all the same."""
+    from tests.test_memory_fallback import _mind_page
+
+    rooms = shared.world(tmp_path)
+    _consciousness(monkeypatch, False)
+    pages = [_mind_page(tmp_path, "1", 10, 11)["id"], _mind_page(tmp_path, "1", 12, 12)["id"]]
+    folded = _run(tmp_path, _Light(PART), direct=True, trace=_crowded())  # a crowded start: the mind's pages, one part
+    assert folded.outcome == "published", folded
+    [part] = _drafts(tmp_path)
+    assert part["covers"]["member_ids"] == pages and part["author"]["writer"] == "fallback_part"
+    drafted = _run(tmp_path, _Light())  # an old period's open rows: a page
+    assert drafted.outcome == "published" and drafted.unit.kind == "legacy", drafted
+    page = next(record for record in _drafts(tmp_path) if record["kind"] == "page")
+    assert page["room_id"] == str(rooms["alpha"]) and len(page["covers"]["rows"]) == 2

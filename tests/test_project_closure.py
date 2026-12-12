@@ -511,3 +511,30 @@ def test_a_closing_page_keeps_the_lead_mark_of_the_invocation_that_closed_the_pr
     assert "is its room's page" in said, said
     [page] = ChronicleStore(tmp_path).room_records(alpha, kinds=("page",))
     assert page["metadata"].get("lead_rule") == rule
+
+
+@pytest.mark.parametrize("room", ["main", "project"])
+def test_closing_a_project_seals_its_rooms_open_rows_whichever_room_the_closing_focus_stands_in(tmp_path, monkeypatch, room):
+    """Capability kept, pinned before a read floor reached the older chronicle kinds: closing writes the room's last
+    page over every open row there, whether the closing focus stands in Main (where it has read nothing of the
+    project's room) or in the project's own room, and the closure stands either way."""
+    from ouroboros import memory_inventory as mi
+    from ouroboros.chronicle_store import ChronicleStore
+    from ouroboros.tools.registry import ToolContext
+    from tests import _memory_inventory_shared as shared
+
+    rooms = shared.world(tmp_path)
+    alpha = str(rooms["alpha"])
+    ds.append(tmp_path, "chat", {"chat_id": int(alpha), "direction": "in", "ts": "2026-09-06T00:00:00+00:00",
+                                 "text": "is the export done?", "source": "web", "client_message_id": "alpha-late"})
+    opened = {entry[0]["row_sha256"] for entry in mi.open_room_rows(tmp_path, alpha)}
+    assert len(opened) > 1
+    monkeypatch.setattr(terminal_delivery, "enqueue_terminal_delivery_outcome",
+                        lambda _root, _event, **_kw: terminal_delivery.ENQUEUE_QUEUED)
+    ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="closer01",
+                      current_chat_id=1 if room == "main" else int(alpha))
+    said = _close_project(ctx, "alpha", "Finished: the export works.")
+    assert said.startswith("OK: project alpha is closed.") and f"sealing {len(opened)} open rows" in said, said
+    [page] = ChronicleStore(tmp_path).room_records(alpha, kinds=("page",))
+    assert set(page["covers"]["rows"]) == opened and page["metadata"]["closes_project"] == "alpha"
+    assert registry.get_project(tmp_path, "alpha")["closed"]["note"] == "Finished: the export works."
