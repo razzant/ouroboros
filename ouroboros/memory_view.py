@@ -568,8 +568,7 @@ def _capture_story(store: ChronicleStore, sources: _StorySources, units: List[me
                              "kind": str(unit.refusal.get("kind") or "refused"), "path": str(read.get("path") or ""),
                              **({"source_ref": _portable_ref(response)} if response.get("kind") == "task_source" else {})})
     pages = _story_pages(store, label, {unit.record_id: unit for unit in units}, terminal=sources.terminal)
-    told = {**told_map([entry for entry in pages if entry["kind"] == "account"]),  # a retold record an account tells
-            **tellings.held(held.values())}  # or a telling holds
+    told = told_map([entry for entry in pages if entry["kind"] == "account"])  # a retold record an account tells
     story = [{**entry, "told_by": told[entry["id"]]} if entry["id"] in told else entry for entry in story]
     progress = memory_inventory.legacy_progress(units)  # the helper retelling's alone: a transfer is no block
     open_units = [unit for unit in units if not unit.folded and not (pointers.get(unit.record_id) or {}).get("transfer")]
@@ -848,7 +847,7 @@ def _capture_room(store: ChronicleStore, root: pathlib.Path, spec: ViewSpec, lab
             retold[:0] = [record for record in roomless if record["kind"] == "legacy"
                           and _mapping(record.get("metadata")).get("legacy_type") not in ("gap", "cursor_gap")]
         facts["legacy"] = [_room_legacy(store, record, units) for record in retold
-                           if not getattr(units.get(record["id"]), "folded", False)
+                           if not tellings.folded_here(record, units.get(record["id"]), spec.story)
                            and record["id"] not in whole and record["id"] not in told]
         own = {} if spec.story else {e["id"]: {**e, "part": None} for e in _story_pages(store, label, units, room)
                                       if e["room_id"] == room and e["kind"] != "account"}  # floor_order retains period age
@@ -865,6 +864,7 @@ def _capture_room(store: ChronicleStore, root: pathlib.Path, spec: ViewSpec, lab
                    "source_period": memory_inventory.record_period(store, record, units).span}
                   for record in pointer_records if record.get("folded_into")
                   and record["id"] in teller]
+        folded += tellings.sections_under(pointer_records, story, lambda r: memory_inventory.record_period(store, r, units).span)
         facts["told"] = told_here([*story, *folded], {room, *((LEGACY_ROOM_ID,) if main else ())})
     sealed = spec.room_lanes and spec.role == "integrator"  # the root's own view of its project's sealed rows
     project = (spec.origin_words or sealed) and room.lstrip("-").isdigit() and int(room) in (

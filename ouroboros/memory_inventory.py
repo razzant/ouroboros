@@ -11,9 +11,10 @@ them a second time:
 - A **legacy unit** is one ``legacy`` record (one block's section for one room, an
   import gap or the flat file) or a journal ``gap``. Its rows are its positional
   ``raw_range`` within its room. It is **folded** when it is a member of an acting
-  part, or when it has rows and every one of them is sealed. A unit without rows (an
+  part, when an acting telling holds it (a withdrawn telling lets go and it is open again),
+  or when it has rows and every one of them is sealed. A unit without rows (an
   unknown range, a gap, the mixed pseudo-room ``legacy``, a room with no row in its
-  block) folds only through a part: an empty set is never "all covered". A journal
+  block) folds only through a part or a telling: an empty set is never "all covered". A journal
   ``gap`` (a torn line of the chronicle itself) is not a member the store folds, so it
   stays a pointer: readable and correctable, never folded.
 - A **period** (a block of the old memory) is folded when every unit of it is.
@@ -725,7 +726,7 @@ def legacy_units(store: ChronicleStore, root: Any) -> List[LegacyUnit]:
                 record_id=record_id, block=block if type(block) is int else None, room_id=room,
                 raw="exact" if record_id in ranges else "unknown", rows=len(rows), uncovered=uncovered,
                 retelling_chars=chars.get(record_id, 0),
-                folded=bool(pointer.get("folded_into")) or (bool(rows) and uncovered == 0),
+                folded=bool(pointer.get("folded_into") or pointer.get("held_by")) or (bool(rows) and uncovered == 0),
                 refusal=dict(refusal) if isinstance(refusal, dict) else None, ts_span=span, first_pos=first))
     _UNITS[str(root.resolve())] = (key, triples, answers, units)
     return list(units)

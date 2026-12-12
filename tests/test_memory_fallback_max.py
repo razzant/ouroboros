@@ -177,3 +177,35 @@ def test_a_room_whose_pages_a_telling_holds_gives_light_nothing_and_a_withdrawn_
     assert ChronicleStore(tmp_path).decide(telling, False, shared.MIND, "told wrongly").ok
     assert _run(tmp_path, llm, direct=True, trace=_crowded()).outcome == "published"
     assert _drafts(tmp_path)[0]["covers"]["member_ids"] == [page]
+
+
+def test_a_retold_section_under_a_telling_is_folded_and_out_of_lights_reach_until_the_telling_is_withdrawn(
+        tmp_path, monkeypatch, light):
+    from ouroboros import memory_fallback as mf
+
+    rooms = shared.world(tmp_path)
+    _consciousness(monkeypatch, False)
+    store = ChronicleStore(tmp_path)
+    section, other = f"legacy-b01-r{rooms['alpha']}", f"legacy-b01-r{rooms['beta']}"
+
+    def verdicts():
+        return {unit.record_id: unit.folded for unit in mi.legacy_units(store, tmp_path)}
+
+    def reach():
+        return [unit.record_id for unit in mf.candidate_units(tmp_path, store, None, allow_legacy=True)]
+
+    assert verdicts()[section] is False and reach()[0] == section  # the oldest old period Light would draft
+    told = store.publish_telling(room_id="1", text="MY TELLING OF ALPHA'S OLD DAYS", author=shared.MIND, tellings=[section])
+    assert told.ok, told
+    # Held by an acting telling it is folded, exactly as a part's member is; no other unit's verdict moved.
+    after = verdicts()
+    assert after[section] is True and {ident for ident, folded in after.items() if folded} == {section}
+    assert section not in reach() and reach()[0] == other
+    llm = _Light()
+    run = _run(tmp_path, llm)
+    assert run.outcome == "published" and run.unit.record_id == other and "Alpha worked." not in llm.prompts[0]
+    # Withdrawn, the telling lets go: the section is unfolded again and the first unit in Light's reach.
+    assert store.decide(told.record["id"], False, shared.MIND, "told wrongly").ok
+    assert verdicts()[section] is False and reach()[0] == section
+    again = _run(tmp_path, _Light())
+    assert again.outcome == "published" and again.unit.record_id == section

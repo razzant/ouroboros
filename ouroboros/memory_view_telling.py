@@ -12,7 +12,9 @@ so every form that skips a told record skips it: it is not drawn at the top, its
 apart, it is not credited as read (``held``: the store's one holder, laid over the accounts' ``told_map``, whose
 answers for the old records stay as they were). With a story, such a record leaves its own room's page too, where
 one line names how many of the room's records my tellings and accounts tell (``told_heading``, ``held_in``); a
-storyless nanny keeps it, and its own room's tellings, on its page. A room whose rows a telling homed elsewhere
+storyless nanny keeps it, and its own room's tellings, on its page. A retold section a telling holds counts as
+folded (``memory_inventory.legacy_units``), as a part's member does: it is no story entry, the old memory's
+progress counts it, and its room's line still names the telling (``sections_under``, ``folded_here``). A room whose rows a telling homed elsewhere
 took names that telling (``rooms_of``, ``sealed_line``), as it names a conversation page another room holds.
 
 What changes below a telling after it froze a record shows beside it, as beside an account (``change_lines``):
@@ -94,6 +96,25 @@ def held_in(story: Iterable[Mapping[str, Any]]) -> Dict[str, str]:
     story = list(story)
     kinds = {entry.get("id"): entry.get("kind") for entry in story}
     return {entry["id"]: entry["told_by"] for entry in story if kinds.get(entry.get("told_by")) == "telling"}
+
+
+def folded_here(record: Mapping[str, Any], unit: Any, story: bool) -> bool:
+    """Whether a room's page leaves out a retold section as folded: the inventory's verdict
+    (``memory_inventory.legacy_units``), except that a view without a story keeps a section whose one fold is a
+    telling's hold, as it keeps a held page: it has no story to find that telling in."""
+    held_alone = (bool(record.get("held_by")) and not record.get("folded_into")
+                  and not (getattr(unit, "rows", 0) and getattr(unit, "uncovered", 0) == 0))
+    return bool(getattr(unit, "folded", False)) and (story or not held_alone)
+
+
+def sections_under(records: Iterable[Mapping[str, Any]], story: Iterable[Mapping[str, Any]],
+                   span: Callable[[Mapping[str, Any]], Any]) -> List[Dict[str, Any]]:
+    """The retold sections of a room that a telling of this story holds, as ``told_here`` takes a record: a held
+    section counts as folded and so is no story entry (as a part's member is none), and its room still names the
+    telling that tells it. A view without a story holds no telling and gets none."""
+    acting = {entry.get("id") for entry in story if entry.get("kind") == "telling"}
+    return [{"id": record["id"], "room_id": str(record["room_id"]), "told_by": record["held_by"], "source_period": span(record)}
+            for record in records if record.get("kind") == "legacy" and record.get("held_by") in acting]
 
 
 def rooms_of(record: Mapping[str, Any]) -> Set[str]:

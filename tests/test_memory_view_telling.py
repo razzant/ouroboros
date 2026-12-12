@@ -605,21 +605,35 @@ def test_the_gates_composition_names_tellings_apart_and_a_story_without_one_has_
     assert _story_kind({**run, "sources": [page]}) == "pages by opening, address or count"
 
 
-def test_a_retold_section_under_a_telling_leaves_my_story_and_returns_when_the_telling_is_withdrawn(tmp_path):
+def test_a_retold_section_under_a_telling_counts_as_folded_and_is_open_again_when_the_telling_is_withdrawn(tmp_path):
+    """A legacy section an acting telling holds is folded exactly as a part's member is: no story entry, counted by
+    the old memory's progress, off its room's page, which still names the telling; a storyless view keeps it."""
     from tests.test_memory_reading_follows_delivery import read
+    from tests.test_memory_view_day0 import _role
 
     _install(tmp_path)
     store = ChronicleStore(tmp_path)
-    section = "legacy-b00-r1"
+    section, nanny = "legacy-b00-r1", {"id": "nan9", "type": "task", "chat_id": 1}
+
+    def progress(snapshot):
+        return tuple(snapshot.legacy_blocks[key] for key in ("folded", "total", "open_records"))
+
     before, story_before, _room = story_of(tmp_path)
     assert "Old Main talk." in story_before and "told_by" not in entry_of(before, section)
+    assert progress(before) == (0, 1, 1) and "retold records are still open" in story_before
     ctx = ctx_for(tmp_path, "close001")
     read(ctx, call_id="l0", node_id=section)
     told = tell(ctx, text="The old Main talk, in my own words.", over=[section])["node_id"]
     snapshot, text, room = story_of(tmp_path)
-    assert entry_of(snapshot, section)["told_by"] == told == store.holder_of(section)
+    assert store.holder_of(section) == told and section not in {entry["id"] for entry in snapshot.story}
+    assert progress(snapshot) == (1, 1, 0) and "retold records are still open" not in text
     assert "Old Main talk." not in text and "Old Main talk." not in room and "The old Main talk, in my own words." in text
     assert "- stands in place of 1 record; each with its reader, one read below" in block(text, told)
     assert snapshot.room["told"][0]["tellings"] == [told] and snapshot.room["told"][0]["count"] == 1
+    assert f"told in my story by my telling {told}; memory_read(room_id='1')" in room
+    # A view without a story has no telling to find it under: it keeps the section on its room's page.
+    kept, _story, kept_room = story_of(tmp_path, nanny, **_role("nanny"))
+    assert "Old Main talk." in kept_room and kept.room["told"] == []
     assert store.decide(told, False, shared.MIND, "told wrongly").ok
-    assert story_of(tmp_path)[1] == story_before
+    again, story_again, _room = story_of(tmp_path)
+    assert story_again == story_before and progress(again) == (0, 1, 1)
