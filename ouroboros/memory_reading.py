@@ -36,6 +36,7 @@ import bisect
 import hashlib
 import logging
 import threading
+from collections import Counter
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 STAMP = "read_spans"
@@ -290,7 +291,8 @@ def _drawn_records(snapshot: Any, gone: Mapping[str, Sequence[str]]) -> List[str
 def _sent_gists(snapshot: Any, messages: Sequence[Any]) -> Dict[str, Dict[str, Any]]:
     """The finished works whose own gist this request carried whole: ``«summary»``, as every form of the view draws
     a gist (a task's line, a work's line), stands whole in the request's host-built text, white space aside. A work
-    drawn as a bare line, or whose gist was cut to its first sentence, is not among them. Per work: the position of
+    drawn as a bare line, or whose gist was cut to its first sentence, is not among them; of several works with one
+    and the same summary, none is unless the text holds a copy for each. Per work: the position of
     its gist's row (a later row of the work is no part of what that gist tells) and, by room, the positions of my
     replies the gist is established for (``memory_view_work.bind``)."""
     from ouroboros.loop_messages import _extract_plain_text_from_content
@@ -312,9 +314,12 @@ def _sent_gists(snapshot: Any, messages: Sequence[Any]) -> Dict[str, Dict[str, A
         return {}
     sent = " ".join(" ".join(_extract_plain_text_from_content(m.get("content")) for m in messages or ()
                              if isinstance(m, Mapping) and m.get("role") in ("system", "user")).split())
+    # The text names no work. Works whose summaries are the same words are told apart only by how many copies
+    # the request holds: a copy for each credits each, fewer credit none of them (which one it was is not known).
+    drawn = {work: "«" + " ".join(str(entry["gist"].get("summary") or "").split()) + "»" for work, entry in found.items()}
+    sharing = Counter(drawn.values())
     return {work: {"pos": entry["gist"]["pos"], "replies": entry["replies"]} for work, entry in found.items()
-            if isinstance(entry["gist"].get("pos"), int)
-            and "«" + " ".join(str(entry["gist"].get("summary") or "").split()) + "»" in sent}
+            if isinstance(entry["gist"].get("pos"), int) and sent.count(drawn[work]) >= sharing[drawn[work]]}
 
 
 def note_view(ctx: Any, usage: Optional[Dict[str, Any]] = None, messages: Optional[Sequence[Any]] = None) -> None:

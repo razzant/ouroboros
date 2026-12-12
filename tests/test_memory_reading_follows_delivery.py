@@ -1230,3 +1230,29 @@ def test_helper_drafts_awaiting_my_decision_are_counted_with_their_rooms_and_dat
     assert facts["count"] == 3 and facts["in_rooms"] == 1 and facts["oldest"] != "unknown" and facts["rooms"] == [[room, 3]]
     assert "members=true" in waiting_text({"drafts": facts})
     assert "drafts" not in measure([], {}, ())
+
+
+def test_works_that_share_one_summary_are_credited_only_when_the_request_holds_a_gist_for_each(tmp_path):
+    """Two finished works, in two conversations, whose summaries are the same words. A request that carries the
+    gist of one and the other as its bare line does not credit both by that one text; which of them it was the
+    text cannot say, so neither is credited. A request that carries a gist for each credits both."""
+    rooms, _rows = _install(tmp_path)
+    alpha, gist = rooms["alpha"], "Done."
+    _append(tmp_path, shared.msg(_ts(20), "Counted it.", direction="out", task_id="done1", root_task_id="done1"),
+            _finish(21, 1, "done1", wake_summary=gist),
+            shared.msg(_ts(22), "Weighed it.", chat_id=alpha, direction="out", task_id="done2", root_task_id="done2"),
+            _finish(23, alpha, "done2", wake_summary=gist),
+            shared.msg(_ts(24), "Packed it.", direction="out", task_id="done3", root_task_id="done3"),
+            _finish(25, 1, "done3", wake_summary="Packed. Nothing was short."))
+    snapshot, text = _view(tmp_path, MAIN_TASK)
+    far = next(task for group in snapshot.conversations for room in group["rooms"] for task in room["tasks"]
+               if task.get("task") == "done2")
+    assert text.count(f"«{gist}»") == 2 and far["line"] in text and gist not in far["line_without_gist"]
+    both = _ctx(snapshot)
+    reading.note_view(both, None, [{"role": "system", "content": text}])
+    assert set(reading.record_of(both)["gists"]) == {"done1", "done2", "done3"}  # a gist for each: each credited
+    one = _ctx(snapshot)  # the far work as its bare line, as a form that leaves its telling out draws it
+    bare = text.replace(far["line"], far["line_without_gist"])
+    assert bare.count(f"«{gist}»") == 1
+    reading.note_view(one, None, [{"role": "system", "content": bare}])
+    assert set(reading.record_of(one)["gists"]) == {"done3"}  # one copy for two works: neither; the other work stands
