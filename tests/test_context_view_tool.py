@@ -306,7 +306,10 @@ def test_page_one_gathers_the_notes_in_view_and_places_the_observed_sends_cache_
     lands on; a host source view is no note. Before, a fold without a full walk of the pages had a count of notes and
     no id to replace one by. ``cached_prefix``: the provider's own counts of the observed send and the first listed
     unit its cache read did not hold whole, counted back from the request's end; "unknown" where no send of this view
-    reported both counts (no usable send recorded, another round's answer, a provider that names no cache read)."""
+    reported both counts (no usable send recorded, another round's answer, a provider that names no cache read). The
+    place is derived only where the cached count is known to be a part of the input count: a provider that reports
+    them apart, one whose cache semantics are unrecorded, or a gateway row that adds the read on top keeps its two
+    counts as given and an unknown place, never a read that "held every unit"."""
     from ouroboros import tool_capabilities
     from ouroboros.context_measurement import estimate_context_prompt_tokens
     from tests._working_notes import _note
@@ -342,9 +345,10 @@ def test_page_one_gathers_the_notes_in_view_and_places_the_observed_sends_cache_
     units = [row["unit_id"] for seen in pages for row in seen["units"]]
     assert len(units) == page["total"] == 6
 
-    def placed(cached, *, total=sum(sizes), round_id="x:round:7"):
+    def placed(cached, *, total=sum(sizes), round_id="x:round:7", provider="openai"):
         usage = {"_last_llm_call_meta": {"usable_solve_response": True, "round_id": "x:round:7"},
-                 "_last_round_cache_usage": {"round": 7, "prompt_tokens": total, "cached_tokens": cached}}
+                 "_last_round_cache_usage": {"round": 7, "prompt_tokens": total, "cached_tokens": cached,
+                                             **({"provider": provider} if provider else {})}}
         seen = SimpleNamespace(active_context_mode="low", _accumulated_usage=usage)
         record_context_view(seen, messages, [], physical_capture=SimpleNamespace(
             physical_context=SimpleNamespace(round_id=round_id), provider="openai", attempt_id="a"))
@@ -364,6 +368,17 @@ def test_page_one_gathers_the_notes_in_view_and_places_the_observed_sends_cache_
     doubled = placed(2 * sum(sizes) - 2 * (sizes[-1] + sizes[-2]), total=2 * sum(sizes))  # the provider's own scale
     assert (doubled["first_uncached_unit"], doubled["uncached_units"]) == (units[-1], 1)
     assert placed(None) == placed(10, round_id="x:round:6") == placed(10, total=0) == "unknown"
+
+    # Counts that cannot be compared keep their numbers and name no place (the other direction of the cases above).
+    apart = placed(2 * sum(sizes), provider="gigachat")  # reported beside the input, larger than it
+    assert (apart["input_tokens"], apart["cached_tokens"]) == (sum(sizes), 2 * sum(sizes))
+    assert (apart["first_uncached_unit"], apart["uncached_units"]) == ("unknown", "unknown") and "no place" in apart["basis"]
+    for unplaced in (placed(sum(sizes) // 2, provider="gigachat"),  # inside the input by number, apart by its provider
+                     placed(sum(sizes) // 2, provider=""),  # a route that names no provider
+                     placed(sum(sizes) + 1),  # more than the input on a provider whose total is inclusive
+                     placed(sum(sizes), total=2 * sum(sizes) + 1)):  # a gateway that added the read on top
+        assert (unplaced["first_uncached_unit"], unplaced["uncached_units"]) == ("unknown", "unknown")
+        assert unplaced["part_of_input"] is False and whole["part_of_input"] is True
 
 
 def test_keeping_and_replacing_one_note_or_naming_a_non_note_is_an_argument_error(tmp_path, monkeypatch):

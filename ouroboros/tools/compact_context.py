@@ -258,7 +258,10 @@ def record_context_view(ctx, messages, tool_schemas, *, physical_capture=_CANONI
 def _cache_read(ctx, capture) -> dict | None:
     """The provider's own counts of the usable send ``capture`` records, as the loop kept them when it accepted that
     answer (``_last_round_cache_usage``): its input and what of it was read from cache. None where the last accepted
-    call is another round's or the provider reported either count as unknown."""
+    call is another round's or the provider reported either count as unknown. ``part_of_input`` says whether the
+    cached count is known to lie inside the input count: only then can a place be derived from the two
+    (``capability_evidence`` owns which providers report an inclusive total and what a doubled gateway row looks like)."""
+    from ouroboros.capability_evidence import _CACHE_INCLUSIVE_PROMPT_TOKEN_PROVIDERS, gateway_double_counted_cache
     from ouroboros.event_usage import event_token_counts
 
     usage, physical = getattr(ctx, "_accumulated_usage", None) or {}, getattr(capture, "physical_context", None)
@@ -266,9 +269,13 @@ def _cache_read(ctx, capture) -> dict | None:
     if not last.get("usable_solve_response") or last.get("round_id") != getattr(physical, "round_id", None):
         return None
     counts = event_token_counts(record)
-    if not counts["prompt_tokens"] or counts["cached_tokens"] is None:
+    given, cached = counts["prompt_tokens"], counts["cached_tokens"]
+    if not given or cached is None:
         return None
-    return {"round": record.get("round"), "input_tokens": counts["prompt_tokens"], "cached_tokens": counts["cached_tokens"]}
+    provider = str(record.get("provider") or getattr(getattr(ctx, "context_fit_plan", None), "provider", "") or "")
+    inside = (0 <= cached <= given and provider.strip().lower() in _CACHE_INCLUSIVE_PROMPT_TOKEN_PROVIDERS
+              and not gateway_double_counted_cache(given, cached))
+    return {"round": record.get("round"), "input_tokens": given, "cached_tokens": cached, "part_of_input": inside}
 
 
 def cached_prefix(observed: dict, units) -> dict | str:
@@ -279,12 +286,18 @@ def cached_prefix(observed: dict, units) -> dict | str:
     are counted back from the request's end until they hold the uncached tail. ``first_uncached_unit`` is the first
     listed unit that read did not hold whole (None: it held them all) and ``uncached_units`` how many stand from it
     on; all of them says the read ended before the first one, in the schemas, the system row or the start's rows.
-    ``"unknown"``: no send of this view reported both counts."""
+    ``"unknown"``: this view's observation holds no such counts (the send reported none, or its caller keeps none).
+    Where the cached count is not known to be a part of the input count (``part_of_input``: a provider that reports
+    them apart, a gateway row that adds the read on top) the two counts stand as given and the place is unknown."""
     from ouroboros.context_measurement import estimate_context_prompt_tokens, tool_schema_tokens
 
     read = observed.get("cache_read")
     if not isinstance(read, dict):
         return "unknown"
+    if not read.get("part_of_input"):
+        return {**read, "first_uncached_unit": "unknown", "uncached_units": "unknown",
+                "basis": "provider counts of the observed send, as given; this route's cached count is not known to be "
+                         "a part of its input count, so no place is derived"}
     rows = observed["messages"]
     sizes = [estimate_context_prompt_tokens([row]) for row in rows]
     whole = tool_schema_tokens(observed["tool_schemas"]) + sum(sizes)
@@ -951,7 +964,8 @@ def _inspect(ctx, observed: dict, *, offset: int, not_applied=()) -> str:
                  "stay unless replace_note_ids names them (notes lists every note in view by unit_id, tokens and when "
                  "it was written; capsule rows add authorship and first_line). cached_prefix is the provider's count of "
                  "the observed send's input and cache read and, by host estimate, the first listed unit that read did "
-                 "not hold whole; unknown where no count was reported. Restored "
+                 "not hold whole; unknown where this view holds no such counts, its place also where the cached count "
+                 "is not known to be a part of the input count. Restored "
                  "sources and host emergency records follow keep_unit_ids; keep_last_n keeps all unnamed capsules. "
                  "view_address selects listed memory forms from this snapshot; a note's restore_view_address restores it whole. Core, governing words, the assignment "
                  "and newer owner/tool messages stay whole."),

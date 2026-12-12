@@ -426,7 +426,11 @@ def split_leading_system_prefix(
     too, and an item whose last words alone changed is read anew from its start), so a
     changed knowledge block kept inside the governance
     item would also lose the governance prefix before it, and my story kept inside the item
-    of identity and connections loses theirs with every newly sealed page. With
+    of identity and connections loses theirs with every newly sealed page. Those measurements
+    are Codex's. Direct OpenAI is sent the same items unmeasured: by its own dated record
+    (``llm_attempt.openai_family_model``) only the end of its leading group is looked up, so
+    the cut is neutral there until a probe says otherwise. Re-measure before relying on either:
+    a stale fact here costs a start its memory's head again after every new page. With
     ``keep_marked`` no block is cut: a mark is its block's one lookup point there, and a
     second would spend a breakpoint no probe of that route has priced.
     """
