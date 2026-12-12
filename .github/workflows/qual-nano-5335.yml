@@ -1,5 +1,5 @@
 # One-shot keyless checks of published trees only. This workflow is not part of the product PR.
-name: Nano 5335 qualification
+name: Nano 5335 explicit base comparison
 on:
   push:
     branches: ['qa/nano-5335-6a2e3707']
@@ -8,53 +8,7 @@ permissions:
 env:
   PYTHONDONTWRITEBYTECODE: '1'
 jobs:
-  compare:
-    runs-on: ubuntu-latest
-    timeout-minutes: 50
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - label: candidate
-            revision: 1c3d249944684fa1766b3755f068afa68a784c55
-          - label: base
-            revision: e6a74e40ab7bc4288ce9ede85ca8f0a72a69f142
-    name: Context and brief (${{ matrix.label }})
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        with:
-          ref: ${{ matrix.revision }}
-          persist-credentials: false
-      - run: |
-          test "$(git rev-parse HEAD)" = '${{ matrix.revision }}'
-          git show -s --format='source=%H tree=%T' HEAD
-      - uses: ./.github/actions/setup-python-env
-      - name: Two-part brief
-        run: python -I -S scripts/safe_test.py --temp-parent "$RUNNER_TEMP" --timeout 600 -- python -m pytest -o addopts= -q --tb=short tests/test_two_part_brief.py
-      - name: Context gate with the usual retry and named evidence
-        if: ${{ !cancelled() }}
-        timeout-minutes: 38
-        run: TMPDIR="$RUNNER_TEMP" python scripts/context_gate.py --workers 2 --evidence-dir "$RUNNER_TEMP/context-gate"
-      - name: Names and counts
-        if: always()
-        run: |
-          if test -f "$RUNNER_TEMP/context-gate/verdict.json"; then
-            jq '{verdict,counts,failed:[.failed[]?.nodeid],flaky:[.flaky[]?.nodeid]}' "$RUNNER_TEMP/context-gate/verdict.json"
-          else
-            echo 'No final context verdict.'
-            exit 1
-          fi
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        if: always()
-        with:
-          name: named-5335-${{ matrix.label }}-${{ github.run_id }}-${{ github.run_attempt }}
-          path: |
-            ${{ runner.temp }}/context-gate/verdict.json
-            ${{ runner.temp }}/context-gate/results.json
-            ${{ runner.temp }}/context-gate/retry-*/results.json
-          retention-days: 7
-          if-no-files-found: error
-  focused:
+  pairwise:
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
@@ -70,20 +24,7 @@ jobs:
           test "$(git rev-parse HEAD^2)" = e6a74e40ab7bc4288ce9ede85ca8f0a72a69f142
       - uses: ./.github/actions/setup-python-env
         id: ready
-      - name: Static checks
-        run: |
-          ruff check . --select F
-          python scripts/check_domains.py
-          python scripts/regenerate_inventories.py --check
-          python scripts/regenerate_size_ratchet.py --check
+      # This push to a QA branch is not the measured change. Run the local comparison against the exact PR base.
       - name: Size against the PR target
         if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
-        run: python -I -S scripts/safe_test.py --temp-parent "$RUNNER_TEMP" --timeout 420 -- env OURO_SIZE_RATCHET_BASE_REF=e6a74e40ab7bc4288ce9ede85ca8f0a72a69f142 python -m pytest -o addopts= -q --tb=short -m size_ratchet tests/
-      - name: Changed projection, cold start and structural checks
-        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
-        run: |
-          python -I -S scripts/safe_test.py --temp-parent "$RUNNER_TEMP" --timeout 700 -- python -m pytest -o addopts= -v --tb=short \
-            tests/test_local_index_form.py tests/test_context_local_density.py \
-            tests/test_context_assembly_trace.py tests/test_context_nano_producers.py \
-            tests/test_domain_manifest.py tests/test_domain_report.py tests/test_architecture_facts.py \
-            tests/test_generated_inventories.py tests/test_docs_sync.py
+        run: python -I -S scripts/safe_test.py --temp-parent "$RUNNER_TEMP" --timeout 420 -- env -u GITHUB_EVENT_NAME -u GITHUB_REF OURO_SIZE_RATCHET_BASE_REF=e6a74e40ab7bc4288ce9ede85ca8f0a72a69f142 python -m pytest -o addopts= -v -rs --tb=short -m size_ratchet tests/
