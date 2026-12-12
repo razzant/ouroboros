@@ -1,0 +1,257 @@
+# .github/workflows/qual-nano-meter-reds.yml
+# Temporary partial diagnostic. Do not merge.
+name: "Nano 5342 targeted UI comparison"
+
+on:
+  push:
+    branches:
+      - qa/nano-meter-ui-compare-e542
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  BASE_SHA: '02ae5c72be758825c470733aa4f72e2d6348b2a2'
+  CANDIDATE_SHA: 'e5421ea55913ec1a6140983648144c15f5586852'
+  REDS_SHA256: 'a628b065d6424311af35c76af5dbaae40fb1ef3a84798839e6ffe844f9f1bd87'
+  CARBON_TEST: 'tests/test_model_family_browser.py::test_mixed_account_answers_keep_an_offer_and_never_claim_absence_everywhere'
+  FRESHNESS_TEST: 'tests/test_capability_evidence.py::test_no_surface_restates_the_freshness_predicate_it_does_not_own'
+  PYTHONDONTWRITEBYTECODE: '1'
+
+jobs:
+  compare:
+    name: Partial Nano UI (${{ matrix.subject }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 230
+    strategy:
+      fail-fast: false
+      matrix:
+        subject: [base, candidate]
+    env:
+      SUBJECT: ${{ matrix.subject }}
+
+    steps:
+      - name: Check out the QA envelope
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 3
+          persist-credentials: false
+
+      - name: Verify the envelope, extract the list and check out the exact subject
+        id: subject
+        run: |
+          set -euo pipefail
+          workflow=.github/workflows/qual-nano-meter-reds.yml
+          list=.github/nano-reds.txt
+          qa="$(git rev-parse HEAD)"
+          test "$qa" = "$GITHUB_SHA"
+          test "$(git show -s --format=%P "$qa")" = "$CANDIDATE_SHA"
+          test "$(git show -s --format=%P "$CANDIDATE_SHA")" = "$BASE_SHA"
+
+          expected="$(printf 'A\t%s\n' "$workflow" "$list" | LC_ALL=C sort)"
+          actual="$(git diff --no-renames --name-status "$CANDIDATE_SHA" "$qa" | LC_ALL=C sort)"
+          test "$actual" = "$expected"
+          for path in "$workflow" "$list"; do
+            test "$(git ls-tree "$qa" -- "$path" | cut -d' ' -f1)" = 100644
+          done
+
+          git show "$qa:$list" > "$RUNNER_TEMP/nano-reds.original"
+          printf '%s  %s\n' "$REDS_SHA256" "$RUNNER_TEMP/nano-reds.original" | sha256sum --check
+          printf '%s\n' "$CARBON_TEST[light]" "$CARBON_TEST[dark]" > "$RUNNER_TEMP/nano-reds.carbon"
+          awk 'NF && !seen[$0]++' \
+            "$RUNNER_TEMP/nano-reds.original" "$RUNNER_TEMP/nano-reds.carbon" > "$RUNNER_TEMP/nano-reds.selected"
+          test "$(wc -l < "$RUNNER_TEMP/nano-reds.selected")" -eq 86
+
+          case "$SUBJECT" in
+            base) revision="$BASE_SHA" ;;
+            candidate) revision="$CANDIDATE_SHA" ;;
+            *) exit 2 ;;
+          esac
+          git switch --detach "$revision"
+          test "$(git rev-parse HEAD)" = "$revision"
+          test ! -e "$workflow" && test ! -e "$list"
+          git diff --exit-code HEAD --
+          printf 'NANO_SUBJECT subject=%s checked_out=%s tree=%s qa_envelope=%s\n' \
+            "$SUBJECT" "$revision" "$(git rev-parse 'HEAD^{tree}')" "$qa"
+          sha256sum "$RUNNER_TEMP/nano-reds.selected"
+          echo "PLAYWRIGHT_BROWSERS_PATH=$RUNNER_TEMP/ui-browsers" >> "$GITHUB_ENV"
+          echo "PLAYWRIGHT_NODEJS_PATH=$GITHUB_WORKSPACE/node-standalone/bin/node" >> "$GITHUB_ENV"
+
+      - name: Compare the matched tooling and static-control sources
+        if: ${{ !cancelled() && steps.subject.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          paths=(
+            .github/actions/setup-python-env/action.yml
+            pyproject.toml uv.lock requirements-runtime.lock
+            scripts/download_python_standalone.sh scripts/ci_browser_install.py scripts/safe_test.py
+            ouroboros/claudexor_runtime_pin.json
+            tests/conftest.py tests/browser_lane.py tests/ci_evidence.py
+            tests/test_model_family_browser.py
+            tests/test_capability_evidence.py ouroboros/llm_substitution.py
+            web/package.json web/package-lock.json web/eslint.config.js web/tests/chat_dom_fixture.test.js
+          )
+          while IFS= read -r path; do paths+=("$path"); done < <(
+            cut -d: -f1 "$RUNNER_TEMP/nano-reds.selected" | LC_ALL=C sort -u
+          )
+          git diff --exit-code "$BASE_SHA" "$CANDIDATE_SHA" -- "${paths[@]}"
+          for path in tests/test_capability_evidence.py ouroboros/llm_substitution.py \
+                      web/tests/chat_dom_fixture.test.js web/eslint.config.js web/package-lock.json; do
+            printf 'NANO_STATIC_SOURCE subject=%s path=%s blob=%s\n' \
+              "$SUBJECT" "$path" "$(git rev-parse --verify "HEAD:$path")"
+          done
+
+      - name: Set up shipped Python with locked test dependencies
+        id: python
+        if: ${{ !cancelled() && steps.subject.outcome == 'success' }}
+        uses: ./.github/actions/setup-python-env
+        with:
+          interpreter: shipped
+          install-project: 'false'
+
+      - name: Run the freshness-predicate static control
+        if: ${{ !cancelled() && steps.python.outcome == 'success' }}
+        timeout-minutes: 5
+        run: |
+          printf 'NANO_STATIC subject=%s sha=%s test=%s\n' "$SUBJECT" "$(git rev-parse HEAD)" "$FRESHNESS_TEST"
+          python -I -S scripts/safe_test.py --evidence-dir "$RUNNER_TEMP/nano-raw/freshness" --timeout 180 \
+            -- python -m pytest -p no:cacheprovider -o addopts= -vv -ra --tb=short --color=no "$FRESHNESS_TEST"
+
+      - name: Install locked Playwright Chromium and WebKit and verify they launch
+        id: browsers
+        if: ${{ !cancelled() && steps.python.outcome == 'success' }}
+        timeout-minutes: 70
+        run: |
+          python -I -S scripts/ci_browser_install.py --pinned-node --pinned-chromium chromium webkit
+          "$PLAYWRIGHT_NODEJS_PATH" --version
+          xvfb-run -a python -I -S scripts/safe_test.py \
+            --evidence-dir "$RUNNER_TEMP/nano-raw/browser-setup" --timeout 120 -- python -c '
+          from playwright.sync_api import sync_playwright
+
+          with sync_playwright() as playwright:
+              for engine in ("chromium", "webkit"):
+                  browser = getattr(playwright, engine).launch(headless=True)
+                  print(f"NANO_BROWSER_READY engine={engine} version={browser.version}", flush=True)
+                  browser.close()
+          '
+
+      - name: Run the isolated Carbon control, then the 86 selected UI cases
+        if: ${{ !cancelled() && steps.browsers.outcome == 'success' }}
+        timeout-minutes: 130
+        env:
+          OUROBOROS_RUN_UI_SMOKE: '1'
+          OUROBOROS_EXPECT_BROWSER_ENGINES: chromium,webkit
+        run: |
+          set -euo pipefail
+          revision="$(git rev-parse HEAD)"
+          git diff --exit-code HEAD --
+
+          run_cases() {
+            local phase=$1 targets=$2 session_limit=$3 hard_limit=$4
+            local report="$RUNNER_TEMP/nano-ci/$phase" rc=0 report_rc=0
+            local -a modules
+            mapfile -t modules < <(cut -d: -f1 "$targets" | LC_ALL=C sort -u)
+
+            printf 'NANO_UI_START subject=%s sha=%s phase=%s\n' "$SUBJECT" "$revision" "$phase"
+            xvfb-run -a python -I -S scripts/safe_test.py \
+              --evidence-dir "$RUNNER_TEMP/nano-raw/$phase" --timeout "$hard_limit" \
+              -- python -m pytest "${modules[@]}" -p no:cacheprovider -o addopts= \
+              -m ui_browser --ci-listed="$targets" --ci-evidence-dir="$report" \
+              -vv -ra --tb=short --color=no --show-capture=no \
+              --timeout=900 --session-timeout="$session_limit" || rc=$?
+            printf 'NANO_UI_EXIT subject=%s sha=%s phase=%s rc=%s\n' "$SUBJECT" "$revision" "$phase" "$rc"
+
+            python - "$SUBJECT" "$revision" "$phase" "$targets" "$report" <<'PY' || report_rc=$?
+          import json
+          import sys
+          from collections import defaultdict
+          from pathlib import Path
+
+          subject, sha, run, targets, directory = sys.argv[1:]
+          wanted = set(Path(targets).read_text(encoding="utf-8").splitlines())
+          root = Path(directory)
+          started, finished = set(), set()
+          reports = defaultdict(list)
+
+          def emit(**fields):
+              print("NANO_UI " + json.dumps({"subject": subject, "sha": sha, "run": run, **fields},
+                                             sort_keys=True))
+
+          for line in (root / "events.jsonl").open(encoding="utf-8") if (root / "events.jsonl").is_file() else ():
+              try:
+                  row = json.loads(line)
+              except ValueError:
+                  emit(kind="incomplete_journal_row")
+                  continue
+              node = row.get("nodeid")
+              if row["event"] == "start":
+                  started.add(node)
+              elif row["event"] == "finish":
+                  finished.add(node)
+              elif row["event"] == "report" and not row.get("is_subtest"):
+                  reports[node].append({k: row[k] for k in
+                                        ("phase", "outcome", "error_type", "wasxfail") if k in row})
+
+          result = root / "results.json"
+          bad = not result.is_file()
+          if bad:
+              emit(kind="no_session_result")
+          else:
+              result = json.loads(result.read_text(encoding="utf-8"))
+              selected = result.get("selected_nodeids", [])
+              missing, extra = sorted(wanted - set(selected)), sorted(set(selected) - wanted)
+              failed_collection = result["collection_failures"]
+              skipped_collection = result["collection_skips"]
+              emit(kind="collection", session_exit=result["session_exit_code"],
+                   missing=missing, unexpected=extra, failures=failed_collection, skips=skipped_collection)
+              bad = bool(missing or extra or len(selected) != len(wanted) or failed_collection
+                         or skipped_collection or result["session_exit_code"])
+
+          for node in sorted(wanted | started | set(reports)):
+              phases = reports[node]
+              emit(kind="case", nodeid=node, started=node in started,
+                   finished=node in finished, phases=phases)
+              bad |= (node not in wanted or node not in started or node not in finished
+                      or [(r["phase"], r["outcome"]) for r in phases]
+                      != [("setup", "passed"), ("call", "passed"), ("teardown", "passed")]
+                      or any("wasxfail" in r for r in phases))
+
+          sys.exit(int(bad))
+          PY
+
+            if (( rc != 0 )); then return "$rc"; fi
+            return "$report_rc"
+          }
+
+          carbon_rc=0
+          selected_rc=0
+          run_cases carbon-control "$RUNNER_TEMP/nano-reds.carbon" 1800 1920 || carbon_rc=$?
+          run_cases selected-ui "$RUNNER_TEMP/nano-reds.selected" 4500 5520 || selected_rc=$?
+          printf 'NANO_UI_SUMMARY subject=%s sha=%s carbon_control=%s selected_ui=%s\n' \
+            "$SUBJECT" "$revision" "$carbon_rc" "$selected_rc"
+          if (( selected_rc != 0 )); then exit "$selected_rc"; fi
+          exit "$carbon_rc"
+
+      - name: Set up the static QA Node line
+        id: node
+        if: ${{ !cancelled() && steps.subject.outcome == 'success' }}
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22'
+
+      - name: Run the locked ESLint control with zero allowed warnings
+        if: ${{ !cancelled() && steps.node.outcome == 'success' }}
+        working-directory: web
+        timeout-minutes: 10
+        run: |
+          printf 'NANO_STATIC subject=%s sha=%s test=web/tests/chat_dom_fixture.test.js\n' \
+            "$SUBJECT" "$(git rev-parse HEAD)"
+          node --version
+          npm --version
+          npm ci --no-audit --no-fund
+          ./node_modules/.bin/eslint --max-warnings=0 tests/chat_dom_fixture.test.js
