@@ -8,7 +8,6 @@ import contextlib
 import hashlib
 import pathlib
 import queue
-import re
 import time
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Tuple
