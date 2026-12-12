@@ -136,7 +136,7 @@ def write_intention_record(ctx: Any, prepared: PreparedAsk, facts_by_seat: Mappi
 
 
 def settle_ledger_seat(state_root: pathlib.Path, task_id: str, record_id: str, seat_id: str, facts: Mapping[str, Any],
-                       raw_text: str = "") -> None:
+                       raw_text: str = "") -> Optional[Dict[str, Any]]:
     """Revise one seat of the ask's ledger record with its settlement; retain the raw reply."""
     from ouroboros import review_ledger as ledger
 
@@ -148,6 +148,7 @@ def settle_ledger_seat(state_root: pathlib.Path, task_id: str, record_id: str, s
         for seat in rows:
             if str(seat.get("seat_id") or "") != seat_id:
                 continue
+            before = dict(seat)
             if seat.get("superseded_operation_ids") and str(facts.get("operation_id") or "") != seat.get("operation_id"):
                 raise ledger.RecordUnchanged()  # a seat an explicit continuation reopened takes only its successor's facts
             status = _LEDGER_STATUS.get(facts.get("status"), "pending")
@@ -173,13 +174,17 @@ def settle_ledger_seat(state_root: pathlib.Path, task_id: str, record_id: str, s
             seat["intention"] = {"objections": [o.get("id") for o in (facts.get("reply") or {}).get("objections") or []],
                                  "withdrawn": [w.get("id") for w in (facts.get("reply") or {}).get("withdrawn") or []],
                                  "parse_error": str(facts.get("parse_error") or ""), "error": str(facts.get("error") or "")}
-            if reply_ref is not None:
-                seat["source_refs"] = [*(seat.get("source_refs") or []), reply_ref]
-            for role in ("prompt_ref", "response_ref"):
-                if isinstance(facts.get(role), dict) and facts[role]:
-                    seat["source_refs"] = [*(seat.get("source_refs") or []),
-                                           {"role": f"observability_{role[:-4]}", "part": INTENTION_SURFACE, "seat_id": seat_id,
-                                            "status": "observability", "ref": facts[role]}]
+            refs = [reply_ref] if reply_ref is not None else []
+            refs.extend({"role": f"observability_{role}", "part": INTENTION_SURFACE, "seat_id": seat_id,
+                         "status": "observability", "ref": ref} for role in ("prompt", "response")
+                        if isinstance(ref := facts.get(f"{role}_ref"), dict) and ref)
+            if refs:
+                seat["source_refs"] = ledger._merge_evidence(seat.get("source_refs") or [], refs)
+            if seat == before:
+                raise ledger.RecordUnchanged()  # the same operation was collected again with no new evidence
+            break
+        else:
+            raise ledger.RecordUnchanged()
         payload["rows"] = rows
         payload["verdict"] = {**dict(payload.get("verdict") or {}), **_intention_verdict(rows)}
         payload["state"] = ledger.STATE_PENDING if ledger.counted_pending(rows) else ledger.STATE_SETTLED
@@ -228,13 +233,12 @@ def continuation_offers(ctx, state_root, task_id, record):
     from types import SimpleNamespace
 
     from ouroboros.delegate_custody import custody_root
-    from ouroboros.review_continuation import START_UNSENT, checked_offers
+    from ouroboros.review_continuation import START_UNSENT, checked_offers, stopped_plan_operation
     from ouroboros.review_ledger import load_record
 
     result = {"continuable_seats": [], "continuation_unavailable": []}
     for ask in record.get("asks") or []:
-        stopped = [p for p in ask.get("participants") or [] if p.get("route") == "agent_session"
-                   and p.get("operation_id") and p.get("status") in {"failed", "not_dispatched"}]
+        stopped = [p for p in ask.get("participants") or [] if stopped_plan_operation(p)]
         if not stopped:
             continue
         ask_id = ask["ask_id"]

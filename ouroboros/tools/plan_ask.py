@@ -661,7 +661,8 @@ def dispatch_ask(ctx: Any, prepared: PreparedAsk, *, revision: Optional[Mapping[
         facts = reply_facts_from_row(row)
         if facts.get("status") != "pending":
             record = record_reply(ctx, state_root=state_root, task_id=task_id, ask_id=prepared.ask_id, seat_id=sid,
-                                  row=row, retry_key=prepared.retry_key) or record
+                                  row=row, retry_key=prepared.retry_key, ledger_record_id=record_id,
+                                  keep_displaced_snapshot=True)
             continue
         # a seat the custody hook settled meanwhile keeps its answer: ``update_participant`` refuses the pending echo
         try:
@@ -731,26 +732,33 @@ def _announce_reply(ctx: Any, participant: Mapping[str, Any], facts: Mapping[str
 
 
 def record_reply(ctx: Any, *, state_root: pathlib.Path, task_id: str, ask_id: str, seat_id: str, row: Mapping[str, Any],
-                 retry_key: str = "") -> Optional[Dict[str, Any]]:
-    """Settle one seat's row into the record and the ledger; ``None`` when the ask or seat is unknown or the
-    number now names another dispatch than ``retry_key`` (the row stays in its own custody)."""
+                 retry_key: str = "", ledger_record_id: str = "", keep_displaced_snapshot: bool = False) -> Optional[Dict[str, Any]]:
+    """Settle the original dispatch's ledger before linking the reply in Plan. Displacement leaves the
+    callback no row to publish (``None``); the barrier uses the observed snapshot to describe what changed."""
     from ouroboros import late_review_marks as late
 
     record = plan_record.load_plan_record(state_root, task_id)
     ask, participant = _ask_and_participant(record, ask_id, seat_id, retry_key)
-    if ask is None or participant is None:
-        return None
     facts = reply_facts_from_row(row)
-    if not plan_record.participant_patch(participant, facts):
+    if participant is not None and not plan_record.participant_patch(participant, facts):
         return record  # unchanged custody loss is an observation, not another task write
-    duty = placement = reply = None
-    if facts.get("status") != "pending" and ask.get("record_id"):
-        reply_ref = settle_ledger_seat(state_root, task_id, str(ask["record_id"]), seat_id, facts, raw_text=str(row.get("text") or ""))
-        if reply_ref:
-            facts["reply_ref"] = reply_ref
-            if participant.get("status") == "pending":
-                reply = _late_reply_record(task_id, ask, participant, facts, reply_ref)
-                placement = late.plan_reply_placement(state_root, task_id) if reply else None
+    reply_ref = None
+    target = ledger_record_id or str((ask or {}).get("record_id") or "")
+    if target and facts.get("status") != "pending":
+        try:
+            reply_ref = settle_ledger_seat(state_root, task_id, target, seat_id, facts, raw_text=str(row.get("text") or ""))
+        except Exception:
+            if participant is not None:
+                raise
+            log.warning("plan ask %s: displaced reply of %s not settled into its ledger record", ask_id, seat_id, exc_info=True)
+    if participant is None:
+        return record if keep_displaced_snapshot else None
+
+    if reply_ref:
+        facts["reply_ref"] = reply_ref
+    duty = None
+    reply = _late_reply_record(task_id, ask, participant, facts, reply_ref) if reply_ref and participant["status"] == "pending" else None
+    placement = late.plan_reply_placement(state_root, task_id) if reply else None
 
     def stage(txn, current):
         nonlocal duty
@@ -759,7 +767,7 @@ def record_reply(ctx: Any, *, state_root: pathlib.Path, task_id: str, ask_id: st
     record = plan_record.update_participant(state_root, task_id, ask_id=ask_id, seat_id=seat_id, facts=facts,
                                             retry_key=retry_key, on_reply=stage if reply else None)
     if _ask_and_participant(record, ask_id, seat_id, retry_key)[0] is None:
-        return None  # replaced between the read and the locked write: the later ask keeps its seats
+        return record if keep_displaced_snapshot else None  # write observed displacement; do not reread
     if duty is not None:
         late.finish_plan_reply(state_root, *duty)
     if ctx is not None:
@@ -811,7 +819,8 @@ def settle_released_reply(usage_ctx: Any, *, request: Any, task_id: str, actor: 
     if not ask_id:
         return
     dispatch = str(getattr(request, "retry_key", "") or "")
-    frame_id = ":".join(filter(None, (ask_id, str(identity.get("plan_record_id") or ""))))
+    record_id = str(identity.get("plan_record_id") or "")
+    frame_id = ":".join(filter(None, (ask_id, record_id)))
     if usage_ctx is None or not getattr(usage_ctx, "drive_root", None):
         return
     seat_id = str(getattr(actor, "slot_id", "") or "")
@@ -820,29 +829,17 @@ def settle_released_reply(usage_ctx: Any, *, request: Any, task_id: str, actor: 
     except Exception:
         log.warning("plan ask %s: no state root to settle %s into", ask_id, seat_id, exc_info=True)
         return
-    record, row = None, {}
+    record = None
     try:
-        row = _actor_row(actor, slot)
         record = record_reply(usage_ctx, state_root=state_root, task_id=task_id, ask_id=ask_id, seat_id=seat_id,
-                              row=row, retry_key=dispatch)
+                              row=_actor_row(actor, slot), retry_key=dispatch, ledger_record_id=record_id)
     except Exception as exc:  # the reply is safe in custody; the owner hears it, nothing is lost silently
         log.warning("plan ask %s: reply of %s could not be settled", ask_id, seat_id, exc_info=True)
         _progress(usage_ctx, f"📐 Plan: {seat_id}'s reply reached custody, but the plan record could not take it "
                              f"({type(exc).__name__}); plan_task() collects it at $0.")
     else:
-        if record is None and dispatch:
-            # The record was read: a released seat is its own dispatch's participant, so its ask is lost or another
-            # dispatch's. That answer stands; a second read failing never turns it into the fallback's frame. The paid
-            # reply settles once into the ledger record captured at its send, never into the later ask's.
-            try:
-                facts, record_id = reply_facts_from_row(row), str(identity.get("plan_record_id") or "")
-                if record_id and facts.get("status") != "pending":
-                    settle_ledger_seat(state_root, task_id, record_id, seat_id, facts, raw_text=str(row.get("text") or ""))
-            except Exception:
-                log.warning("plan ask %s: displaced reply of %s not settled into its ledger record", ask_id, seat_id, exc_info=True)
-            return
-        if dispatch and _ask_and_participant(record or {}, ask_id, "", dispatch)[0] is None:
-            return  # the ledger took the answer, but the subsequent write of its reference observed displacement
+        if record is None:
+            return  # known loss or displacement must never reach the unreadable-store fallback
     if slot is not None and record is not None:
         try:  # D22: the seat's «runs as» row, recorded when it settles (the barrier skipped it as pending)
             from ouroboros.reviewer_slot_config import record_reviewer_slot_executions
@@ -865,11 +862,10 @@ def settle_released_reply(usage_ctx: Any, *, request: Any, task_id: str, actor: 
                 continue
             try:  # $0: custody's copy of a seat the record has not taken yet (its own hook announces it when it lands)
                 settled = record_reply(None, state_root=state_root, task_id=task_id, ask_id=ask_id, seat_id=sid,
-                                       row=_actor_row(held.get("actor"), held.get("slot")), retry_key=dispatch)
-                if dispatch and _ask_and_participant(settled or {}, ask_id, "", dispatch)[0] is None:
+                                       row=_actor_row(held.get("actor"), held.get("slot")), retry_key=dispatch,
+                                       ledger_record_id=record_id or str((ask or {}).get("record_id") or ""))
+                if settled is None:
                     return  # a lost or displaced ask observed while writing a sibling never reaches the fallback
-                if settled is not None:
-                    record = settled
             except Exception:
                 log.warning("plan ask %s: custody's copy of %s could not be recorded", ask_id, sid, exc_info=True)
         completed = plan_record.claim_ask_completion(state_root, task_id, ask_id, settled_wave, retry_key=dispatch)
@@ -995,7 +991,7 @@ def continue_participants(ctx: Any, record: Mapping[str, Any], selections: Any, 
             continue
         for actor in result.actors:
             record_reply(ctx, state_root=state_root, task_id=task_id, ask_id=ask_id, seat_id=seat, row=_actor_row(actor, slot),
-                         retry_key=retry_key)
+                         retry_key=retry_key, ledger_record_id=record_id)
     return {"record": plan_record.load_plan_record(state_root, task_id), "continued": outcome["continued"], "ask_id": ask_id,
             "record_id": record_id}
 
@@ -1015,7 +1011,8 @@ def collect_pending(ctx: Any, record: Mapping[str, Any], *, state_root: pathlib.
         if row is None:
             continue
         settled = record_reply(ctx, state_root=state_root, task_id=task_id, ask_id=str(ask.get("ask_id") or ""),
-                               seat_id=str(participant.get("seat_id") or ""), row=row, retry_key=str(ask.get("retry_key") or ""))
+                               seat_id=str(participant.get("seat_id") or ""), row=row, retry_key=str(ask.get("retry_key") or ""),
+                               ledger_record_id=str(ask.get("record_id") or ""))
         if settled is not None:
             current = settled
     return current

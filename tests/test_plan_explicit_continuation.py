@@ -90,7 +90,7 @@ def _participant(h, task_id="task-1"):
 
 
 def _eventually(read, ok, what):
-    """The released-reply hook settles on its own thread: the participant first, then the ledger seat and the frame."""
+    """The released-reply hook settles and publishes on its own thread."""
     deadline = time.monotonic() + 60
     while time.monotonic() < deadline:
         value = read()
@@ -106,7 +106,7 @@ def _settled(h, status):
 
 
 def _offered(h, ctx):
-    """The reply hook writes the participant first, its ledger seat next: only then does the read offer it."""
+    """A stopped seat is offered once both its participant and ledger carry the stop."""
     stopped = _settled(h, "failed")
     text = _eventually(lambda: _call(ctx)[0], lambda read: OFFER in read, "the read offering the stopped participant")
     return stopped, json.loads(text.split(OFFER)[1].splitlines()[0])
@@ -455,6 +455,8 @@ def test_a_first_interrupted_ask_continues_as_a_new_turn_of_its_own_thread_in_th
     ]
     assert not stopped.get("review_thread_id")  # a first ask that stopped records no answered thread
     assert [(o["seat_id"], o["operation_id"], o["ask_id"]) for o in offers] == [("s2", stopped["operation_id"], ask["ask_id"])]
+    stopped_sources = [ref for ref in load_record(h.drive, ask["record_id"])["rows"][0]["source_refs"] if ref["role"] != "prompt"]
+    assert stopped_sources
 
     text, result = _call(ctx, continue_seats=[{"seat_id": "s2", "operation_id": stopped["operation_id"]}])
     assert result.status == "ok", text
@@ -482,6 +484,9 @@ def test_a_first_interrupted_ask_continues_as_a_new_turn_of_its_own_thread_in_th
                        lambda row: row["status"] == "responded", "the ledger seat settling")
     assert seat["observed_model"] == "unknown" and seat["continuations"][0]["invocation_id"] == key1
     assert seat["continuations"][0]["thread_id"] == "thread-1" and seat["continuations"][0]["continues_run"] == "run-1"
+    assert all(seat["historical_source_refs"].count(ref) == 1 for ref in stopped_sources)
+    assert not any(ref in seat["source_refs"] for ref in stopped_sources)
+    assert len([ref for ref in seat["source_refs"] if ref["role"] == "response"]) == 1
     from ouroboros.owner_mailbox import drain_owner_entries
 
     first = f"plan-complete:task-1:{ask['ask_id']}:{ask['record_id']}"  # the ask's dispatch, captured at its send
@@ -822,34 +827,117 @@ def test_queued_plan_continuation_without_a_run_id_is_lookup_only(plan_session, 
 
 
 def test_a_participant_failed_before_its_ledger_seat_settled_is_not_offered_and_a_choice_decides_nothing(plan_session, monkeypatch):
-    """Between the participant's write and its ledger seat's, the read offers nothing and naming the operation is
-    refused at $0: an offer always means the seat's stop is recorded. Once it is, the same choice continues."""
+    """A refused ledger revision can leave the participant stopped. That stop alone grants neither offer nor choice."""
+    from ouroboros import delegate_custody, review_ledger
+    from ouroboros.review_continuation import successor_operation_id
+    from ouroboros.store import StoreBusy
     from ouroboros.tools import plan_ask
 
     h = plan_session
     ctx = h.make_ctx()
-    reached, release, settle = threading.Event(), threading.Event(), plan_ask.settle_ledger_seat
+    delayed, revise = [], review_ledger.revise_record
 
-    def held(*args, **kw):
-        reached.set()
-        release.wait(120)
-        return settle(*args, **kw)
+    def write_refused(*args):
+        delayed.append(args)
+        raise StoreBusy("the ledger stop could not be written")
 
-    monkeypatch.setattr(plan_ask, "settle_ledger_seat", held)
-    try:
+    with monkeypatch.context() as fault:
+        fault.setattr(review_ledger, "revise_record", write_refused)
         _write(ctx, ask=["s2"])
-        assert reached.wait(60), "the stopped participant never reached its ledger seat"
-        stopped = _participant(h)[1]
-        chosen = [{"seat_id": "s2", "operation_id": stopped["operation_id"]}]
-        assert stopped["status"] == "failed" and OFFER not in _call(ctx)[0]
-        text, result = _call(ctx, continue_seats=chosen)
-        assert result.code == "TOOL_ARG_ERROR" and "PLAN_CONTINUATION_REFUSED" in text and len(h.engine.turns) == 1, text
-    finally:
-        release.set()
+        stopped = _settled(h, "failed")
+        _eventually(_live_operations, lambda ops: not ops, "the worker with the refused ledger write to exit")
+    [deferred] = delayed
+    original = plan_record.load_plan_record(h.drive, "task-1")
+    rid = original["asks"][0]["record_id"]
+    before = load_record(h.drive, rid)
+    assert before["rows"][0]["status"] == "pending"
+    chosen = [{"seat_id": "s2", "operation_id": stopped["operation_id"]}]
+    assert plan_ask.continuation_offers(ctx, h.drive, "task-1", original)["continuable_seats"] == []
+    text, result = _call(ctx, continue_seats=chosen)
+    assert result.code == "TOOL_ARG_ERROR" and "PLAN_CONTINUATION_REFUSED" in text and len(h.engine.turns) == 1, text
+    successor = successor_operation_id(rid, "s2", stopped["operation_id"])
+    token = delegate_custody.idempotency_key("review_continue_decision", rid, "s2", successor)
+    assert delegate_custody.invocation_record(h.drive, token) is None and load_record(h.drive, rid) == before
+    assert plan_record.load_plan_record(h.drive, "task-1") == original
+
+    revise(*deferred)  # repair the original ledger write, not a new request
     _offered(h, ctx)
     text, result = _call(ctx, continue_seats=chosen)
     assert result.status == "ok", text
     assert _settled(h, "answered")["superseded_operation_ids"] == [stopped["operation_id"]] and len(h.engine.turns) == 2
+
+
+def test_a_stop_only_in_the_ledger_cannot_be_selected_even_with_a_stopped_neighbor(plan_session, monkeypatch):
+    """With the worker gone after StoreBusy, only the fully stopped neighbor is offered. Neither a direct nor
+    a mixed choice records a decision or START until the Plan participant's stop is actually collected."""
+    from ouroboros import delegate_custody
+    from ouroboros.review_continuation import successor_operation_id
+    from ouroboros.store import StoreBusy
+    from ouroboros.tools import plan_ask
+
+    h = plan_session
+    ctx = h.make_ctx()
+    _write(ctx)
+    h.state["slots"].append(replace(h.state["slots"][0], slot_id="s3", subagent_id="s3"))
+    h.engine.fates["run-2"] = "stop"
+    reached, release = threading.Event(), threading.Event()
+    get_run, update = FakeGateway.get_run, plan_record.update_participant
+
+    def held_run(self, run_id, **kwargs):
+        assert release.wait(20), "the test did not release the two stopped outcomes"
+        return get_run(self, run_id, **kwargs)
+
+    def refused(root, task_id, **kwargs):
+        if kwargs["seat_id"] == "s3" and kwargs["facts"].get("status") == "failed":
+            reached.set()
+            raise StoreBusy("the s3 participant's stop could not be written")
+        return update(root, task_id, **kwargs)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(FakeGateway, "get_run", held_run)
+        fault.setattr(plan_record, "update_participant", refused)
+        try:
+            _, first = _call(ctx, ask=["s2", "s3"])
+        finally:
+            release.set()
+        assert reached.wait(20)
+        _eventually(_live_operations, lambda ops: not ops, "both stopped review workers to exit")
+
+    rid = first.meta["plan_ask_record"]
+    original = plan_record.load_plan_record(h.drive, "task-1")
+    before = load_record(h.drive, rid)
+    s2, s3 = original["asks"][0]["participants"]
+    assert (s2["status"], s3["status"]) == ("failed", "pending")
+    assert [(row["status"], row["operation_id"]) for row in before["rows"]] == [
+        ("error", s2["operation_id"]), ("error", s3["operation_id"])]
+    assert len(h.engine.turns) == 2
+    offers = plan_ask.continuation_offers(ctx, h.drive, "task-1", original)
+    assert [row["seat_id"] for row in offers["continuable_seats"]] == ["s2"] and not offers["continuation_unavailable"]
+    neighbor, lagging = [{"seat_id": p["seat_id"], "operation_id": p["operation_id"]} for p in (s2, s3)]
+    tokens = [delegate_custody.idempotency_key("review_continue_decision", rid, p["seat_id"],
+                                              successor_operation_id(rid, p["seat_id"], p["operation_id"]))
+              for p in (s2, s3)]
+    for choices in ([lagging], [neighbor, lagging]):
+        text, result = _call(ctx, continue_seats=choices)  # first choices, before the free collecting read
+        assert result.code == "TOOL_ARG_ERROR" and text.startswith("ERROR: PLAN_CONTINUATION_REFUSED: "), text
+        payload, _ = json.JSONDecoder().raw_decode(text.removeprefix("ERROR: PLAN_CONTINUATION_REFUSED: "))
+        assert payload["reason"] == "not_continuable" and not payload.get("recorded")
+        assert [offer["seat_id"] for offer in payload["continuable_seats"]] == ["s2"] and not payload.get("continuation_unavailable")
+        assert plan_record.load_plan_record(h.drive, "task-1") == original and load_record(h.drive, rid) == before
+        assert all(delegate_custody.invocation_record(h.drive, token) is None for token in tokens) and len(h.engine.turns) == 2
+
+    text, _ = _call(ctx)
+    assert {row["seat_id"] for row in json.loads(text.split(OFFER)[1].splitlines()[0])} == {"s2", "s3"}
+    assert len(h.engine.turns) == 2
+    text, result = _call(ctx, continue_seats=[lagging])
+    assert result.status == "ok", text
+    _eventually(_live_operations, lambda ops: not ops, "the one continued worker to exit")
+    after = load_record(h.drive, rid)
+    assert len(h.engine.turns) == 3 and after["rows"][0] == before["rows"][0]
+    assert after["rows"][1]["status"] == "responded" and len(after["rows"][1]["continuations"]) == 1
+    assert delegate_custody.invocation_record(h.drive, tokens[1])["state"] == "started"
+    text, result = _call(ctx, continue_seats=[lagging])
+    assert result.status == "ok" and len(h.engine.turns) == 3, text
 
 
 def test_a_choice_made_while_the_stopped_worker_still_publishes_waits_for_it_then_sends_one_turn(plan_session, monkeypatch):

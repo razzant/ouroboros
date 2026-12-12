@@ -1471,7 +1471,7 @@ def test_plan_reply_survives_an_outage_after_its_reply_ref_commit(council, monke
 
 
 def test_plan_reply_and_its_delivery_duty_roll_back_together(council, monkeypatch):
-    from ouroboros import late_review_marks as late, store
+    from ouroboros import late_review_marks as late, review_ledger, store
 
     h, transport = council.h, council.transport
     real_save, refused = store.Txn.store_task, threading.Event()
@@ -1494,12 +1494,22 @@ def test_plan_reply_and_its_delivery_duty_roll_back_together(council, monkeypatc
         worker.join(15)
         assert not worker.is_alive()
     assert _participant(h, "s1")["status"] == "pending" and not _owed_rows(h.drive) and not _plan_marks(h.drive)
+    rid = plan_record.load_plan_record(h.drive, PLAN_TASK)["asks"][0]["record_id"]
+
+    def response_sources():
+        row = next(row for row in review_ledger.load_record(h.drive, rid)["rows"] if row["seat_id"] == "s1")
+        return [ref for ref in row["source_refs"] if ref["role"] in {"response", "observability_response"}]
+
+    refs = response_sources()
+    assert len([ref for ref in refs if ref["role"] == "response"]) == 1
     _end(h)
     _sweep(h.drive, monkeypatch)
     [mark] = _plan_marks(h.drive)
     assert mark["id"] == duty_id and "recorded after its task ended" in mark["text"]
     assert "Add the rollback step." in _memory_read(_ctx(h.drive, "reader", direct=True), source_ref=mark["target_ref"])
     assert _participant(h, "s1")["status"] == "answered" and not _owed_rows(h.drive) and transport.calls.count("m/a") == 1
+    recovered = response_sources()
+    assert all(recovered.count(ref) == 1 for ref in refs) and len([ref for ref in recovered if ref["role"] == "response"]) == 1
 
 
 @pytest.mark.parametrize("end", ["completed", "failed", "cancelled"])
