@@ -115,6 +115,13 @@ if sys.platform == "win32":
     _PROCESS_SUSPEND_RESUME = 0x0800
     _CREATE_SUSPENDED = 0x4
 
+    class _JobAccounting(ctypes.Structure):
+        _fields_ = [(name, ctypes.c_int64) for name in (
+            "TotalUserTime", "TotalKernelTime", "ThisPeriodTotalUserTime", "ThisPeriodTotalKernelTime"
+        )] + [(name, ctypes.wintypes.DWORD) for name in (
+            "TotalPageFaultCount", "TotalProcesses", "ActiveProcesses", "TotalTerminatedProcesses"
+        )]
+
     class _JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
         _fields_ = [
             ("PerProcessUserTimeLimit", ctypes.c_int64),

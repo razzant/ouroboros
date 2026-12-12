@@ -334,18 +334,18 @@ def _kill_and_confirm_worker_dead(proc: Any, worker_id: int, task_id: str) -> bo
     final hard kill is attempted if the first did not confirm death, and an is_alive() that raises is
     treated as still-alive (fail-closed) — the caller then holds the slot (``_hold_wedged_worker``)."""
     try:
-        from supervisor.worker_pool_lifecycle import kill_worker_tree
+        from supervisor.worker_pool_lifecycle import kill_owned_worker, worker_tree_exited
 
         # Spare deliberately-kept services so a timeout kill leaves verifier-facing services alive;
         # they reparent to init and the custody reaper governs them (daemon roots are always spared).
         if proc is not None:
             if getattr(proc, "pid", None):
-                kill_worker_tree(proc.pid, keep_services=True)
+                kill_owned_worker(proc, keep_services=True)
             elif proc.is_alive():
                 proc.terminate()
             proc.join(timeout=5)
-            if proc.is_alive() and getattr(proc, "pid", None):
-                kill_worker_tree(proc.pid, keep_services=True)
+            if not worker_tree_exited(proc) and getattr(proc, "pid", None):
+                kill_owned_worker(proc, keep_services=True)
                 proc.join(timeout=2)
     except Exception:
         log.warning("Reaper: failed to terminate worker %d for task %s", worker_id, task_id, exc_info=True)
@@ -353,15 +353,15 @@ def _kill_and_confirm_worker_dead(proc: Any, worker_id: int, task_id: str) -> bo
     if proc is None:
         return True
     try:
-        if not proc.is_alive():
+        if worker_tree_exited(proc):
             return True
     except Exception:
         return False  # cannot confirm -> fail closed (treat as still alive)
     try:
         if getattr(proc, "pid", None):
-            kill_worker_tree(proc.pid, keep_services=True)
+            kill_owned_worker(proc, keep_services=True)
         proc.join(timeout=2)
-        return not proc.is_alive()
+        return worker_tree_exited(proc)
     except Exception:
         log.debug("Reaper: final hard-kill of worker %d failed for %s", worker_id, task_id, exc_info=True)
         return False

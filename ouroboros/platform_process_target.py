@@ -12,6 +12,31 @@ import os
 import subprocess
 
 
+def assign_worker_job(process_handle: int):
+    """Pin the exact gated worker in a parent-owned kill-on-close Job."""
+    from ouroboros import platform_layer as p
+
+    raw_job = p.create_kill_on_close_job(allow_breakaway=True)
+    if raw_job is None:
+        raise OSError("Windows worker Job creation failed")
+    job = subprocess.Handle(raw_job)
+    if not p._kernel32.AssignProcessToJobObject(job, process_handle):
+        error = p.ctypes.WinError(p.ctypes.get_last_error())
+        job.Close()
+        raise error
+    return job
+
+
+def worker_job_empty(job_handle: int) -> bool | None:
+    """Use the kernel's active count, not a PID snapshot or a termination receipt."""
+    from ouroboros.platform_win32_abi import _JobAccounting, _kernel32, ctypes
+
+    info = _JobAccounting()
+    if not _kernel32.QueryInformationJobObject(job_handle, 1, ctypes.byref(info), ctypes.sizeof(info), None):
+        return None
+    return info.ActiveProcesses == 0
+
+
 def capture_process_stop_target(pid: int) -> dict:
     """Pin an already authorized process for a later wait-free stop request. The caller proves custody before
     AND after capture; a PID is not authority. Handles own their lifetime; Darwin's exit watch rejects a departed

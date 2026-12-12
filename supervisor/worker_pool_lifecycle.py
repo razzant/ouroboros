@@ -776,6 +776,27 @@ def kill_worker_tree(pid: int, *, keep_services: bool = False, kept: Any = None,
     kill_pid_tree(pid, exclude_pids=spared)
 
 
+def worker_tree_exited(proc: Any) -> bool:
+    if proc.is_alive():
+        return False
+    if (job := getattr(proc, "_ouroboros_worker_job", None)) is None:
+        return True
+    from ouroboros.platform_process_target import worker_job_empty
+
+    return worker_job_empty(job) is True
+
+
+def kill_owned_worker(proc: Any, **legacy_options: Any) -> None:
+    """For exact Job owners, never rediscover the process by PID or wait here."""
+    if (job := getattr(proc, "_ouroboros_worker_job", None)) is None:
+        kill_worker_tree(proc.pid, **legacy_options)
+        return
+    from ouroboros.platform_layer import terminate_job
+
+    if problem := terminate_job(job):
+        log.warning("Worker %s Job stop unconfirmed: %s", proc.pid, problem)
+
+
 def _booting_slot_current(wid: int, slot: Any) -> bool:
     """This watcher's booting slot is still the pool's own at ``wid``; a pool restart replaces or clears it."""
     with _queue_lock:
@@ -811,11 +832,11 @@ def _replace_unready_slot(wid: int, slot: Any, owner_chat_id: int, started: floa
     })
     try:
         if pid:
-            kill_worker_tree(pid)
+            kill_owned_worker(slot.proc)
         slot.proc.join(timeout=2)
     except Exception:
         log.warning("Teardown of unready worker %d is unconfirmed", wid, exc_info=True)
-    if slot.proc.is_alive():
+    if not worker_tree_exited(slot.proc):
         _defer_unready_teardown(wid, slot, owner_chat_id, started, attempt)
         return  # stop unconfirmed: never spawn beside it
     if _booting_slot_current(wid, slot):
@@ -860,10 +881,10 @@ def finish_unready_teardown(job: dict) -> None:
     slot, wid = job["worker"], job["worker_id"]
     if not _unready_teardown_current(job, slot):
         return
-    if slot.proc.is_alive() and _slot_pid(slot):
-        kill_worker_tree(_slot_pid(slot))
+    if not worker_tree_exited(slot.proc) and _slot_pid(slot):
+        kill_owned_worker(slot.proc)
         slot.proc.join(timeout=2 if job.pop("first_stop", False) else 0)  # the first stop sees an ordinary exit now
-    if slot.proc.is_alive():
+    if not worker_tree_exited(slot.proc):
         raise TerminalFileRecoveryPending("unready worker stop is not yet confirmed")
     if _unready_teardown_current(job, slot):
         _replace_or_park_unready_slot(wid, slot, job["owner_chat_id"], job["started"], job["attempt"])
@@ -964,13 +985,13 @@ def kill_workers_for_update(
     dead_review_pids: set[int] = set()
     for worker in fenced:
         try:
-            if worker.proc.is_alive() and worker.proc.pid:
-                kill_worker_tree(worker.proc.pid)
+            if worker.proc.pid and not worker_tree_exited(worker.proc):
+                kill_owned_worker(worker.proc)
                 worker.proc.join(timeout=3)
             elif worker.proc.is_alive():  # an inline executor's thread: cooperative, at its next control boundary
                 worker.proc.terminate()
                 worker.proc.join(timeout=3)
-            if worker.proc.is_alive():
+            if not worker_tree_exited(worker.proc):
                 survivors.append(f"worker:{worker.proc.pid or worker.wid}")
             else:
                 dead_review_pids.add(int(getattr(worker.proc, "pid", 0) or 0))
@@ -988,8 +1009,8 @@ def _kill_survivors(slots: Any = None) -> None:
         pid = w.proc.pid
         if pid is None:
             continue
-        if w.proc.is_alive():
-            kill_worker_tree(pid)
+        if not worker_tree_exited(w.proc):
+            kill_owned_worker(w.proc)
             w.proc.join(timeout=2)
 
 
@@ -1184,10 +1205,21 @@ def reap_idle_worker(job: dict) -> None:
     """
     from supervisor.task_reaper import TerminalFileRecoveryPending
 
+    from ouroboros.platform_layer import IS_WINDOWS
+
     slot = job["worker"]
     if not _idle_retirement_current(job, slot):
         return
-    if slot.proc.is_alive():
+    root_stop = None
+    if IS_WINDOWS and (worker_job := getattr(slot.proc, "_ouroboros_worker_job", None)) is not None:
+        from ouroboros.platform_layer import terminate_job
+        from ouroboros.platform_process_target import worker_job_empty
+
+        problem = None if worker_job_empty(worker_job) is True else terminate_job(worker_job)
+        slot.proc.join(timeout=2 if job.pop("first_stop", False) else 0)
+        root_stop = ("native_tree_exited" if worker_job_empty(worker_job) is True
+                     else problem or "windows_job_exit_unconfirmed")
+    elif slot.proc.is_alive():
         if "kept" not in job:  # decided once, before the first signal; a cancel/timeout kill never waits on it
             from ouroboros.launch_custody import kept_service_spare
 
@@ -1199,8 +1231,8 @@ def reap_idle_worker(job: dict) -> None:
         kill_worker_tree(_slot_pid(slot), keep_services=True, kept=job["kept"])
         # Each health-tick re-drive repeats one bounded tree kill, then joins without waiting.
         slot.proc.join(timeout=2 if job.pop("first_stop", False) else 0)
-    if slot.proc.is_alive():
-        raise TerminalFileRecoveryPending("idle worker stop is not yet confirmed")
+    if slot.proc.is_alive() or root_stop not in (None, "native_tree_exited"):
+        raise TerminalFileRecoveryPending(f"idle worker stop is not yet confirmed: {root_stop}")
     reading = pool_admission.read() if is_project_slot(slot) else None
     with _WORKER_LIFECYCLE_LOCK:
         outcome = _idle_retirement_current(job, slot) and retire_or_replace_worker(slot.wid, slot, reading=reading)
@@ -1310,7 +1342,7 @@ def _spawn_worker_slot(wid: int, old: Any = None, *, ready_attempt: int = 1, lan
     if not installed:
         try:
             if proc.pid:
-                kill_worker_tree(proc.pid)
+                kill_owned_worker(proc)
             elif proc.is_alive():
                 proc.terminate()
             proc.join(timeout=2)

@@ -1146,7 +1146,7 @@ def _finish_captured_running(
     helper after confirmed death, before owed delivery, settlement and cleanup.
     """
     q = _queue_module()
-    from supervisor.worker_pool_lifecycle import kill_worker_tree
+    from supervisor.worker_pool_lifecycle import kill_owned_worker, worker_tree_exited
     from ouroboros.task_results import STATUS_CANCELLED, load_task_result, write_task_result
 
     task = meta.get("task") if isinstance(meta.get("task"), dict) else {}
@@ -1157,21 +1157,21 @@ def _finish_captured_running(
     # worker outside RUNNING, where `task_subtree_is_live` cannot see it and the
     # cascade would report a settled tree.
     try:
-        if worker.proc.is_alive():
+        if not worker_tree_exited(worker.proc):
             if worker.proc.pid:
-                kill_worker_tree(worker.proc.pid, keep_services=True)
+                kill_owned_worker(worker.proc, keep_services=True)
             else:
                 worker.proc.terminate()
         worker.proc.join(timeout=5)
-        if worker.proc.is_alive() and worker.proc.pid:
-            kill_worker_tree(worker.proc.pid, keep_services=True)
+        if worker.proc.pid and not worker_tree_exited(worker.proc):
+            kill_owned_worker(worker.proc, keep_services=True)
             worker.proc.join(timeout=2)
     except Exception:
         log.error("Worker teardown for %s raised; cancellation refused", task_id, exc_info=True)
         _restore_custody(task_id, worker=worker)
         _release_intent_claim(q, task_id, error="worker teardown raised", intent=intent)
         return CANCEL_FAILED
-    if worker.proc.is_alive():
+    if not worker_tree_exited(worker.proc):
         # A stubborn process is NOT a cancelled task: restoring custody keeps the
         # tree honest (still live, still owned by this worker) so the caller can
         # report a refusal instead of an imaginary success.

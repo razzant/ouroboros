@@ -1280,6 +1280,9 @@ def create_new_session() -> None:
         os.setsid()
 
 
+_inside_windows_worker_job = False
+
+
 def subprocess_new_group_kwargs(*, breakaway_from_job: bool = False, suspended: bool = False,
                                 background: bool = False) -> dict:
     """Return subprocess kwargs for killable process-group/session isolation; ``background`` (Windows) starts
@@ -1287,7 +1290,10 @@ def subprocess_new_group_kwargs(*, breakaway_from_job: bool = False, suspended: 
     if IS_WINDOWS:
         flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x200)
         if breakaway_from_job:
-            flags |= _windows_breakaway_flags()
+            breakaway = _windows_breakaway_flags()
+            if _inside_windows_worker_job and not breakaway:
+                raise OSError("Installation-owned process cannot leave this Windows worker Job")
+            flags |= breakaway
         if suspended:
             flags |= WINDOWS_CREATE_SUSPENDED
         if background:

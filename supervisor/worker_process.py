@@ -245,10 +245,13 @@ def spawn_worker_process(ctx, wid, in_q, out_q, repo_dir, drive_root, *, preload
     import socket
     import weakref
     from functools import partial
+    from multiprocessing.context import SpawnContext
+    from ouroboros.platform_layer import IS_WINDOWS
+    from ouroboros.platform_process_target import assign_worker_job
 
     parent, child = socket.socketpair()
+    proc = None
     try:
-        parent.setblocking(False)
         # The transport policy is the spawner's explicit fact, stated to EVERY child: a forked child
         # avoids OS proxy lookup (the fork-safety rule); a spawned or forkserver child keeps the
         # server's own policy, so a carried conversation reaches the model as the server would. An
@@ -259,12 +262,26 @@ def spawn_worker_process(ctx, wid, in_q, out_q, repo_dir, drive_root, *, preload
         no_proxy = str(start_method() if callable(start_method) else "") == "fork" or transport_no_proxy()
         args = (wid, in_q, out_q, str(repo_dir), str(drive_root), _current_custody_session_id(), child, no_proxy)
         # Only a child of the start an assisted update owns is told its base; every other starts exactly as before.
-        proc = (ctx.Process(target=worker_main, args=args, kwargs={"preload_base": preload_base}) if preload_base
+        gated = IS_WINDOWS and isinstance(ctx, SpawnContext)
+        options = {"preload_base": preload_base} if preload_base else {}
+        if gated:
+            options["windows_job_gate"] = True
+        proc = (ctx.Process(target=worker_main, args=args, kwargs=options) if options
                 else ctx.Process(target=worker_main, args=args))
         proc.daemon = True
         proc.start()
+        if gated:
+            proc._ouroboros_worker_job = assign_worker_job(proc.sentinel)
+            parent.sendall(proc.pid.to_bytes(4, "little"))
+        parent.setblocking(False)
     except BaseException:
         parent.close()
+        if proc is not None and proc.pid is not None:
+            try:
+                proc.kill()
+                proc.join(timeout=0.5)
+            except OSError:
+                log.warning("Refused Windows worker %s exit unconfirmed", proc.pid, exc_info=True)
         raise
     finally:
         child.close()
@@ -288,6 +305,7 @@ def request_worker_stop(proc):
     import threading
 
     native_kill = proc._popen.kill  # retain the owned native child even if the pool drops its Process
+    job = getattr(proc, "_ouroboros_worker_job", None)
     backstop = getattr(proc, "_ouroboros_stop_backstop", None)
     native_request = getattr(proc, "_ouroboros_stop_native_request", None)
     if native_request is None:
@@ -296,6 +314,13 @@ def request_worker_stop(proc):
 
     def force_stop():
         try:
+            if job is not None:
+                from ouroboros.platform_layer import terminate_job
+
+                if not (problem := terminate_job(job)):
+                    native_request.update(requested=True, error="", scope="job")
+                    return
+                native_request["job_error"] = problem
             native_kill()  # same native operation as Process.kill; no join or application callback
             native_request.update(requested=True, error="")
         except Exception as exc:
@@ -328,7 +353,8 @@ def close_worker_stop_channel(proc):
     if channel is not None:
         channel.close()
     backstop = getattr(proc, "_ouroboros_stop_backstop", None)
-    if backstop is not None and proc.exitcode is not None:
+    if (backstop is not None and proc.exitcode is not None
+            and getattr(proc, "_ouroboros_worker_job", None) is None):
         backstop.cancel()
         if backstop.ident is not None:
             backstop.join(timeout=1)
@@ -408,8 +434,17 @@ def _configure_worker_logging() -> None:
 
 def worker_main(wid: int, in_q: Any, out_q: Any, repo_dir: str, drive_root: str,
                 custody_session_id: str = "", stop_socket=None, transport_no_proxy: Any = None,
-                preload_base: str = "") -> None:
+                preload_base: str = "", *, windows_job_gate: bool = False) -> None:
     import os as _os
+    if windows_job_gate:
+        with stop_socket.makefile("rb", buffering=4) as gate:
+            stop_socket.settimeout(5)
+            if gate.read(4) != _os.getpid().to_bytes(4, "little"):
+                raise RuntimeError("Worker did not enter its own Windows Job")
+        stop_socket.settimeout(None)
+        from ouroboros import platform_layer
+
+        platform_layer._inside_windows_worker_job = True
     # Mark this process as a worker BEFORE importing the agent/LLM stack (a process fact:
     # ownership, lifelines, custody), and state the spawner's transport policy beside it
     # (``utils.transport_no_proxy``): a forked child avoids OS proxy resolution (the
