@@ -287,6 +287,19 @@ OWNER_LOW_TARGET_TOKENS = 250_000
 OWNER_NANO_TARGET_TOKENS = 85_000
 NANO_MIN_HEADROOM_TOKENS = 8_192
 
+# The rooms an owned local Nano start holds before an optional reference excerpt may stay whole
+# (BIBLE P1: a starting mind keeps room to remember and to work): memory up to NANO_MEMORY_RESERVE_TOKENS and work
+# K(W). The memory and the work already inside the priced request count toward these rooms once; short of a room, the
+# window holds the difference (``memory_floor.optional_excerpt_fits``).
+NANO_MEMORY_RESERVE_TOKENS = 20_000
+NANO_WORK_RESERVE_MIN_TOKENS = 15_000
+
+
+def nano_work_reserve_tokens(window_tokens: Optional[int]) -> int:
+    """K(W): the work a Nano window holds forward, three quarters of its two eighths and never under the minimum."""
+    window = int(window_tokens or 0)
+    return max(NANO_WORK_RESERVE_MIN_TOKENS, -(-3 * window // 16)) if window > 0 else 0
+
 # Main's reply has two numbers (#4392). MAIN_REPLY_RESERVE_TOKENS is what Low and Max keep free for the reply when they
 # size the input (the owner's full Low reserve of 2026-10-03) and the most a Main reply asks for without proof of more.
 # MAIN_REPLY_CEILING_TOKENS is the most it ever asks for: a reply grows past the reserve only on a route whose maximum

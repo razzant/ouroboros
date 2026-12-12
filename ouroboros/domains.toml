@@ -111,6 +111,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/call_protocol.py" = "D19"
 "ouroboros/context_measurement.py" = "D03"
 "ouroboros/context_images.py" = "D03"
+"ouroboros/local_index_form.py" = "D03"  # bounded local Nano section prices beside an accepted wire count
 "ouroboros/context_sections.py" = "D03"
 "ouroboros/contracts/live_conversation.py" = "D19"
 "ouroboros/contracts/realtime.py" = "D19"

@@ -85,7 +85,7 @@ def _anchor_model_key(plan: Any) -> str:
 
 
 def record_input_anchor(usage: Dict[str, Any], plan: Any, *, round_idx: int, rewrite_epoch: int = 0,
-                        estimate_tokens: Optional[int], candidate: Any = None) -> None:
+                        estimate_tokens: Optional[int], candidate: Any = None, start_price: Any = None) -> None:
     """Make the Main request just accepted this conversation's size anchor and raise its accepted floor.
 
     U is the adapter-normalized input of the settled response (``_last_round_cache_usage``), B
@@ -146,6 +146,8 @@ def record_input_anchor(usage: Dict[str, Any], plan: Any, *, round_idx: int, rew
         from ouroboros.capability_evidence import canonical_evidence_root, record_token_density, MAIN_DENSITY_BASIS
         from ouroboros.provider_models import normalize_model_identity
         root = canonical_evidence_root()
+        # Only this accepted wire may teach the next local start. A rounded usage count is not its exact price.
+        carried = start_price if provider == "local" and getattr(candidate, "prompt_tokens_exact", None) == real else None
         if statement is None or order is not None:
             record_observation(root, scope, accepted=accepted, kind="input",
                                reserve=int(usage.get("_context_response_reserve_tokens", plan.output_reserve_tokens) or 0),
@@ -154,7 +156,8 @@ def record_input_anchor(usage: Dict[str, Any], plan: Any, *, round_idx: int, rew
                                read_sequence=order)
         record_token_density(root, normalize_model_identity(plan.model), prompt_chars=estimate * 4,
                              prompt_tokens=real, route_fp=plan.route_fp, basis=MAIN_DENSITY_BASIS,
-                             view_kind=getattr(plan, "view_kind", ""))
+                             view_kind=getattr(plan, "view_kind", ""),
+                             **({"local_start": carried} if carried else {}))
 
 
 def main_input_anchor(usage: Optional[Mapping[str, Any]], plan: Any, *,

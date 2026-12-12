@@ -32,9 +32,11 @@ from ouroboros.memory_forms import (LADDER, list_elements as _list_elements, ord
 from ouroboros.memory_form_facts import forms_text, holding_lines, telling_emergency, physical_floor
 from ouroboros.memory_view_work import PROGRAM_HISTORY_HEAD, has_program_history, model_room as model_room
 from ouroboros.chat_chain import parse_address
-from ouroboros.context_layout import WHOLE_OR_OUTLINE_STEPS
-from ouroboros.section_floor import (PROTECTED, capture_system_projection, predicted_section, projection_fields,
-                                     own_view, relocated_text, render_governance, retain_section, section_views)
+from ouroboros.context_layout import INDEX_STEPS, WHOLE_OR_OUTLINE_STEPS
+from ouroboros.section_floor import (BOOK_MAPS as BOOK_MAPS, OPTIONAL_STEPS as OPTIONAL_STEPS, PROTECTED,
+    NANO_RESERVES_ROOM as NANO_RESERVES_ROOM, address_section, capture_system_projection, own_view, predicted_section,
+    projection_fields, relocated_text, render_governance, reserve_memory_section, section_views,
+    tokens_of as tokens_of, view_tokens as view_tokens, yield_for_book)
 
 log = logging.getLogger(__name__)
 
@@ -59,14 +61,22 @@ def program_history_head(snapshot):
     return PROGRAM_HISTORY_HEAD if snapshot and has_program_history(snapshot) else ""
 
 
-def tokens_of(chars: int) -> int:
-    """The host's estimate of a text of ``chars`` JSON-escaped characters inside a request (``view_tokens``)."""
-    return max(1, (chars + 5) // 4) if chars else 0
+def max_start_room(snapshot, texts, governance, *, fixed, ratio, schemas, forms, window, reserve, work, allowances,
+                    memory_price):
+    """Price Max's ordinary start and, if it misses, the telling that decides whether Max holds."""
+    def need_at(level_of):
+        view, price = memory_price(level_of(snapshot) if snapshot else None)
+        return view, math.ceil(price * ratio) + reserve + work
 
-
-def view_tokens(text: str) -> int:
-    """The host's estimate of a text inside a request: its JSON-escaped characters / 4."""
-    return tokens_of(mv.json_chars(str(text))) if text else 0
+    ordinary, need = need_at(ordinary_level)
+    fact = max_room_fact(snapshot, texts, governance, story=tokens_of(ordinary.story_chars), addressed=forms,
+        fixed=fixed, ratio=ratio, schemas=schemas, window=window, reserve=reserve, work=work, allowance=allowances['margin'])
+    if fact:
+        fact.update(need=need, story=tokens_of(ordinary.story_chars), room=tokens_of(ordinary.room_chars))
+        if need > window:
+            told, telling_need = need_at(telling_level)
+            fact.update(telling_need=telling_need, telling=memory_tokens(told))
+    return fact
 
 
 def memory_tokens(view: Any) -> int:
@@ -1215,21 +1225,41 @@ def view_receipt(snapshot: mv.MemoryViewSnapshot, story: str, room: str, facts: 
 # start budget. Running views narrow only under physical pressure or a refusal.
 HOST_STEPS = ("runtime", "review_pool", "review_continuity", "installed_skills", "drive_state",
               "world", "subagents", "body_map", "return_facts_words")
-# Optional reference sections keep their whole excerpt beside my shortest tellings until physical pressure.
-OPTIONAL_STEPS = ("design_bible",)
 
 
-def optional_excerpt_fits(bound, refused, before, measure, tellings):
+def reserve_room(reserves, memory, work, ratio):
+    """What a request may hold beyond its memory and work under Nano's held-forward rooms (estimator tokens).
+
+    ``reserves`` is ``(window, reply_reserve, memory_reserve, work_reserve)`` in window tokens; the memory (``memory``)
+    and the work (``work``) already in the request are estimator tokens and count toward their rooms once: a view past
+    its room pays its own tokens, one short of it the room held forward."""
+    window, reply, memory_reserve, work_reserve = reserves
+    held = max(math.ceil(memory * ratio), memory_reserve) + max(math.ceil(work * ratio), work_reserve)
+    return math.floor((window - reply - held) / max(ratio, 0.01))
+
+
+def optional_excerpt_fits(bound, refused, before, measure, tellings, reserves=None, ratio=1.0):
     """Price lawful tellings beside an optional excerpt in the same request before giving it up.
 
     A start passes its own physical bound and a refusal may pass a saving; a measured running recovery passes
     its full input goal, including its return room. Neither an owner's mode target alone nor a healthy view asks it.
+    ``reserves`` is ``(window, reply_reserve, memory_reserve, work_reserve, work, memory_sections)``, an owned local Nano start on
+    a known window: the whole excerpt then also stays only where the window holds its memory and work rooms beside it
+    (``reserve_room``; ``ratio`` calibrates the priced request to the window). The request priced here carries
+    that memory, that work and the whole excerpt; ``False`` where the window or a refusal refused it, ``NANO_RESERVES_ROOM``
+    where only the held-forward rooms did (``NANO_RESERVES_ROOM``, the receipt's ``start_room``).
     """
-    if bound is None and refused <= 0:
+    if bound is None and refused <= 0 and reserves is None:
         return True
     shown = tellings()
     price = measure(shown.story_chars, shown.room_chars)
-    return (bound is None or price <= bound) and (refused <= 0 or measure(*before) - price >= refused)
+    if not ((bound is None or price <= bound) and (refused <= 0 or measure(*before) - price >= refused)):
+        return False
+    if reserves is None:
+        return True
+    memory = tokens_of(shown.story_chars) + tokens_of(shown.room_chars) + reserves[5]
+    room = reserve_room(reserves[:4], memory, reserves[4], ratio)
+    return True if price - memory - reserves[4] <= room else NANO_RESERVES_ROOM
 
 
 def untold_forms(snapshot, level, told=ORDINARY_STAGES):
@@ -1276,20 +1306,11 @@ WINDOW_ONLY = ("world",)
 # (``_host_steps.map_first``), then the words step to their readers, then the facts to their totals, before a telling
 # would (owner 15.11.2026, 4A: steps 3 and 4; the Map before them as the chapter maps were, 28.11.2026).
 TELLING_SPARED = ("return_facts", "return_facts_words")
-# The resident Body Map where a frame may step it down to its parts and addresses (``context_layout.body_map_section``:
-# every frame but the owner's Max, which holds it whole). One order in every frame below Max (BIBLE P1; ``map_test``):
-# whole wherever every memory item of that frame stands at a telling or better beside it, at its parts before the
-# frame's limit would put any item below one; never for a target, a desired work room or a requested saving that my
-# memory at its tellings can pay (#3649, the owner's "keep both maps whole"). A cold return keeps the parts list it
-# held, retaining the current full Map when a chapter changed (``replay_book_maps``). A directly required handbook's
-# first request that cannot go out takes it after the optional maps (owner 23.11.2026, 1; ``yield_for_book``).
-BOOK_MAPS = ("body_map",)
-
 
 def _host_steps(sections, previous, *, measure, window, reserve, ratio, saving, root, task_id, allowance=None,
                 shortest=None, budget_mode=None, slack=0, bare=None, retain=None, window_bound=None, told=None,
                 held_least=None, held_bound=None, optional_fits=None, optional_walk=None, maps_told=None, listed=(),
-                map_held=False):
+                map_held=False, optional_reserves=None, prefer_map=False, index_check=None):
     """First steps of mode_views, using the same physical allowance as memory.
 
     Producers own meaning; this walk selects only explicit smaller views. Retained
@@ -1322,8 +1343,8 @@ def _host_steps(sections, previous, *, measure, window, reserve, ratio, saving, 
     and the Body Map as the frame holds it (``told``: ``max_room_lost``'s own test), so before the Map or a telling.
     ``BOOK_MAPS`` answer to ``maps_told(addressed)``, the frame's one test of the Map in every focus (``map_test``):
     True whole, False the window's step, a mode's name that mode's own budget's (the receipt's ``start_room``). The
-    Map also yields before ``TELLING_SPARED`` and ``OPTIONAL_STEPS`` sections (``map_first``), which are priced again
-    beside its parts and step only where even those leave them no room;
+    Map yields first for returned facts and words (``map_first``), and normally for an optional excerpt. An owned
+    local Nano start tests both the Map and the returned material beside the excerpt's pointer instead;
     ``listed``, the parts list a cold return's accepted view showed (``replay_book_maps``), stands as shown.
     ``map_held`` (a numberless refusal's first pass, #4321): the Map stays as shown and yields for nothing there, neither
     its own test nor a returned word or optional excerpt; the next refusal's books rung takes its parts.
@@ -1340,7 +1361,7 @@ def _host_steps(sections, previous, *, measure, window, reserve, ratio, saving, 
     no numeric limit; an unknown window without a refusal offers no reason to shorten them. Where Nano's budget frames the start,
     price the whole excerpt also beside the map's own memory level and lawful tellings. Its existing cuts are not
     new losses for the excerpt. If this fits the window but the whole-excerpt walk needs extra untold forms for the
-    target, the map is the budget's (``start_room``), not the window's.
+    target, the excerpt's map is the budget's (``start_room``), not the window's.
     """
     from ouroboros.held_notes import HeldNoteSection, head_steps
 
@@ -1355,9 +1376,18 @@ def _host_steps(sections, previous, *, measure, window, reserve, ratio, saving, 
             remaining = max(0, remaining - head_steps(sections, receipts, fits))
         return receipts, remaining
 
-    def keeps(part, addressed):  # True whole, False the window's map, else the budget's (``start_room``)
-        whole = optional_fits(addressed)
-        if budget_mode != "nano" or optional_walk is None or part.operative_view is None:
+    def reserve_bound(addressed):  # Nano's held-forward rooms with the memory this request already carries; None off such a start
+        if optional_reserves is None:
+            return None
+        return (*optional_reserves, sum(view_tokens(addressed.get(part.section_id, part.full_text)) for part in sections
+                                       if reserve_memory_section(part)))
+
+    def fit(addressed, level=None):
+        return optional_fits(addressed, level, reserves=reserve_bound(addressed))
+
+    def keeps(part, addressed):  # True whole, False the window's map, else the budget's or the rooms' (``start_room``)
+        whole = fit(addressed)
+        if whole == NANO_RESERVES_ROOM or budget_mode != "nano" or optional_walk is None or part.operative_view is None:
             return whole
         shown = optional_walk(addressed)
         cuts = untold_forms(shown.snapshot, shown.level)
@@ -1365,17 +1395,28 @@ def _host_steps(sections, previous, *, measure, window, reserve, ratio, saving, 
             return True
         reader = predicted_section(part)["reader"] if root and task_id else ""
         mapped = optional_walk({**addressed, part.section_id: relocated_text(part, reader, start_room=budget_mode)})
-        if not whole and not optional_fits(addressed, mapped.level):
+        if not whole and not fit(addressed, mapped.level):
             return False
         return budget_mode if cuts - untold_forms(mapped.snapshot, mapped.level) else True
 
     rooted = bool(root and task_id)  # this actor reads a retained text back; else only the Map's own source reader
+    def without_excerpt(addressed):
+        if not prefer_map:
+            return addressed
+        return {**addressed, **{part.section_id: relocated_text(
+            part, predicted_section(part)["reader"] if rooted else "", start_room=False)
+            for part in sections if part.section_id in OPTIONAL_STEPS and part.section_id not in addressed
+            and part.operative_view is not None and len(part.operative_view) < len(part.full_text)}}
+
+    def pending(addressed):  # an optional excerpt Nano's held-forward rooms have not priced: this frame's own allowance decides nothing for it
+        return optional_reserves is not None and any(part.section_id in OPTIONAL_STEPS and part.section_id not in addressed
+            and part.operative_view is not None and len(part.operative_view) < len(part.full_text) for part in sections)
 
     def map_first(addressed, start_room):
         """The Map yields before my human's and people's returned words, the facts beside them and an optional excerpt:
         where one of them would step beside the whole Map, the Map takes its parts and that section is priced again
         beside them. Tokens the Map's step saved, 0 where it had none to take (no such test, no reader, already taken)."""
-        return sum(_address_optional(part, receipts, addressed, root=root, task_id=task_id, retain=retain, start_room=start_room)
+        return sum(address_section(part, receipts, addressed, root=root, task_id=task_id, retain=retain, start_room=start_room)
                    for part in sections if maps_told and not map_held and part.section_id in BOOK_MAPS
                    and part.section_id not in addressed and (rooted or part.reader))
 
@@ -1387,11 +1428,11 @@ def _host_steps(sections, previous, *, measure, window, reserve, ratio, saving, 
                 mapped = part.section_id in BOOK_MAPS and maps_told and not (window or map_held) and (rooted or part.reader)
                 if part.section_id in addressed or not (part.section_id in OPTIONAL_STEPS or mapped):
                     continue
-                whole = maps_told(addressed) if mapped else keeps(part, addressed)
-                if whole is not True and not mapped and measure and map_first(addressed, whole or False):
+                whole = maps_told(without_excerpt(addressed)) if mapped else keeps(part, addressed)
+                if not prefer_map and whole is not True and not mapped and measure and map_first(addressed, whole or False):
                     whole = keeps(part, addressed)
                 if whole is not True:
-                    saving = max(0, saving - _address_optional(part, receipts, addressed, root=root, task_id=task_id,
+                    saving = max(0, saving - address_section(part, receipts, addressed, root=root, task_id=task_id,
                                                                retain=retain, start_room=whole or False))
         if measure is None or not window:
             return finish(saving)
@@ -1404,13 +1445,13 @@ def _host_steps(sections, previous, *, measure, window, reserve, ratio, saving, 
         return finish(saving)
     # No step reaches a shorter form (a pointer follows the operative view) and memory only adds to a request.
     least = bare({**addressed, **{part.section_id: min((part.full_text, part.operative_view), key=view_tokens)
-                                  for part in candidates}}) if bare else None
+                                  for part in candidates}}) if bare and not index_check else None
     if least is not None and least > physical:  # every price this walk could take exceeds the window
         measure = shortest = lambda _addressed, *_physical: least
         maps_told = maps_told and (lambda _addressed: False)  # the Map steps for it unpriced too
     initial = current = measure(addressed)
     bound = allowance if allowance is not None else physical
-    if (bound is None or current <= bound) and saving == 0:
+    if (bound is None or current <= bound) and saving == 0 and not pending(addressed) and not index_check:
         return receipts, 0  # this frame's allowance holds the request as it stands: nothing yields, a head least
     soft = bound is not None and bound < physical
     excess = max(0, saving - slack)  # what a window or a refusal measured; slack never outlines
@@ -1422,20 +1463,28 @@ def _host_steps(sections, previous, *, measure, window, reserve, ratio, saving, 
         if part.section_id in addressed:
             continue
         if (bound is None or current <= bound) and initial - current >= saving:
-            break
+            if not pending(addressed) and not index_check:
+                break
+            if not (part.section_id in OPTIONAL_STEPS and optional_fits is not None
+                    or index_check and part.section_id in INDEX_STEPS):
+                continue  # only the local reserve and physical index prices still speak
         if part.section_id in OPTIONAL_STEPS and optional_fits is not None:
             shown = len(receipts)
-            if (whole := keeps(part, addressed)) is not True and map_first(addressed, whole or False):
+            stood = (bound is None or current <= bound) and initial - current >= saving
+            whole = fit(addressed) if stood and optional_reserves is not None else keeps(part, addressed)
+            if not prefer_map and whole is not True and map_first(addressed, whole or False):
                 whole = keeps(part, addressed)
             if whole is not True:
-                _address_optional(part, receipts, addressed, root=root, task_id=task_id, retain=retain, start_room=whole or False)
+                address_section(part, receipts, addressed, root=root, task_id=task_id, retain=retain, start_room=whole or False)
             if len(receipts) > shown:
                 current, fits = measure(addressed), None
             continue
         if fits is None:
             sent_least = shortest(addressed, physical) if shortest else current  # memory at its shortest forms
             fits = sent_least <= physical
-        if part.section_id in WHOLE_OR_OUTLINE_STEPS and fits and (soft or initial - current >= excess):
+        own_fit = index_check(addressed, physical) if index_check and part.section_id in INDEX_STEPS else None
+        fits_physically = fits if own_fit is None else own_fit
+        if part.section_id in WHOLE_OR_OUTLINE_STEPS and fits_physically and (soft or initial - current >= excess):
             outline_left = True
             continue  # an outline is a physical step, never a start-room or slack choice
         mapped = maps_told is not None and part.section_id in BOOK_MAPS
@@ -1444,113 +1493,17 @@ def _host_steps(sections, previous, *, measure, window, reserve, ratio, saving, 
         if part.section_id in WINDOW_ONLY and window_bound is not None and sent_least <= window_bound:
             continue  # the window's start bound holds it beside memory's shortest forms: no soft frame shortens it
         test = maps_told if mapped else told
-        whole = telling and (test(addressed) if test else window_bound is None or current <= window_bound)
+        whole = telling and (test(without_excerpt(addressed)) if test else window_bound is None or current <= window_bound)
         if part.section_id in TELLING_SPARED and not whole and map_first(addressed, False):  # the Map yields first
             current, fits = measure(addressed), None
-            whole = test(addressed) if test else window_bound is None or current <= window_bound
+            whole = test(without_excerpt(addressed)) if test else window_bound is None or current <= window_bound
         if whole is True:
             continue  # the frame holds it beside my shortest telling (the Map: beside every item at one): it stays
-        start_room = ((not spared and budget_mode or True) if soft and fits else False) \
+        start_room = ((not spared and budget_mode or True) if soft and fits_physically else False) \
             if not telling else whole  # spared: the window's own room; told: the window's fact, or the Map's budget
-        if _address_optional(part, receipts, addressed, root=root, task_id=task_id, retain=retain, start_room=start_room):
+        if address_section(part, receipts, addressed, root=root, task_id=task_id, retain=retain, start_room=start_room):
             current, fits = measure(addressed), None
     return finish(max(0, saving - (initial - current)), outline_left)
-
-
-def _address_optional(part, receipts, addressed, *, root, task_id, retain=None, start_room=False):
-    """Take one host section to its shorter view, its full text retained behind a pointer; for an actor with no
-    reader of a retained text (``root`` empty) the Body Map is pointed at its own source (``HostSection.reader``) and
-    an optional attachment keeps only its heading, named unavailable to this actor (``relocated_text``).
-    ``start_room``: what the step paid when not the physical window (``_host_steps``). Returns tokens saved; 0 where
-    the capture failed (the section stays whole) or the shorter view saves nothing."""
-    if part.operative_view is None or len(part.operative_view) >= len(part.full_text):
-        return 0
-    row = {"section_id": part.section_id, "source_ref": None, "reader": part.reader if part.section_id in BOOK_MAPS else ""}
-    if root and task_id:
-        try:
-            row = (retain or retain_section)(part, root=root, task_id=task_id)
-        except (OSError, ValueError):
-            log.warning("Host section capture unavailable; keeping %s whole", part.section_id, exc_info=True)
-            return 0
-    short = relocated_text(part, row["reader"], start_room=start_room)
-    saved = view_tokens(part.full_text) - view_tokens(short)
-    if saved <= 0:
-        return 0
-    addressed[part.section_id] = short
-    receipts.append({**row, "tokens_saved": saved, **({"start_room": start_room} if start_room else {})})
-    return saved
-
-
-def optional_for_book(sections, receipts, *, root, task_id, retain=None):
-    """A start whose directly required handbook would not fit beside its view: each optional attachment takes its map
-    for the window, once, so the admission check runs again on a request no optional attachment holds whole."""
-    receipts, addressed = list(receipts), section_views(sections, receipts)
-    for part in sections:
-        if part.section_id in OPTIONAL_STEPS and part.section_id not in addressed:
-            _address_optional(part, receipts, addressed, root=root, task_id=task_id, retain=retain)
-    return receipts
-
-
-def yield_for_book(sections, receipts, core, *, retain=None, maps=False):
-    """A required handbook's first request that cannot go out: ``receipts`` with its next yield, or None when none is
-    left. Every optional attachment takes its map first (``optional_for_book``); then, with ``maps`` (an unread
-    integrating Low start), the Body Map at its parts beside its retained full text (owner 23.11.2026, 1). Memory,
-    mode, schemas, reserves and the book stay as chosen."""
-    root, task_id = core.section_root, core.section_task_id
-    stepped = optional_for_book(sections, receipts, root=root, task_id=task_id, retain=retain)
-    if len(stepped) == len(receipts) and maps:
-        stepped = lowered_maps(sections, core, stepped, retain=retain)
-    return stepped if len(stepped) > len(receipts) else None
-
-
-def lowered_maps(sections, core, receipts, *, retain=None):
-    """``receipts`` with the Body Map at its parts and addresses beside its retained full text: the step a measured
-    recount takes before any of my memory goes below a telling (BIBLE P1), all the ``books`` rung of a refusal has to
-    give, a refused first send's lowered frame, and a required handbook's last yield. A start's own frame decides
-    by ``map_test``. Unchanged where the Map has no shorter form here or this actor has neither a reader of a
-    retained text nor the Map's own source reader; a failed capture keeps the Map whole."""
-    root, task_id = core.section_root, core.section_task_id
-    stepped, addressed = list(receipts), section_views(sections, receipts)
-    for name in BOOK_MAPS:
-        part = next((part for part in sections if part.section_id == name), None)
-        if part is not None and name not in addressed and (root and task_id or part.reader):
-            _address_optional(part, stepped, addressed, root=root if task_id else "", task_id=task_id, retain=retain)
-    return stepped
-
-
-def replay_book_maps(sections, saved, core, *, retain=None):
-    """The parts list a cold return's Low projection or accepted Low view held (``held_notes.restored_capture``).
-    An unchanged Map reuses its verified retained source without writing; when its text changed (or its handle is
-    absent here), the current full Map is retained behind a fresh reader so the short list points to the current Map."""
-    from ouroboros.artifacts import read_actor_source_bytes
-
-    root, task_id = core.section_root, core.section_task_id
-    maps = {part.section_id: part for part in sections
-            if part.section_id in BOOK_MAPS and part.operative_view is not None and len(part.operative_view) < len(part.full_text)}
-    kept, seen = [], set()
-    for row in saved.get("book_maps", ()) if root and task_id else ():
-        name = row.get("section_id") if isinstance(row, Mapping) and not row.get("predicted") else None
-        if name not in maps or name in seen:
-            continue
-        part, expected, current = maps[name], predicted_section(maps[name]), None
-        if retain is None and (row.get("source_ref"), row.get("reader")) == (expected["source_ref"], expected["reader"]):
-            try:
-                read_actor_source_bytes(root, task_id, row["source_ref"])
-                current = {"section_id": name, "source_ref": row["source_ref"], "reader": row["reader"]}
-            except (OSError, ValueError):
-                current = None
-        if current is None:
-            try:
-                current = (retain or retain_section)(part, root=root, task_id=task_id)
-            except (OSError, ValueError):
-                log.warning("Book map replay capture unavailable; keeping %s whole", name, exc_info=True)
-                continue
-        start_room = row.get("start_room", False)
-        tokens = view_tokens(part.full_text) - view_tokens(relocated_text(part, current["reader"], start_room=start_room))
-        if tokens > 0:
-            seen.add(name)
-            kept.append({**current, "tokens_saved": tokens, **({"start_room": start_room} if start_room else {})})
-    return kept
 
 
 def step_book_map(plan: Any, mode: str, *, maps: Optional[bool] = None) -> Optional[Any]:

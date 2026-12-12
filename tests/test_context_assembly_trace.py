@@ -807,11 +807,11 @@ def test_projection_witness_is_bound_to_the_selected_blocks_and_declared_append(
 
 
 def test_an_optional_section_this_actor_cannot_read_keeps_the_map_and_names_no_source(tmp_path):
-    """``memory_floor._address_optional`` shortens an optional attachment for an actor with no reader and records
+    """``section_floor.address_section`` shortens an optional attachment for an actor with no reader and records
     ``source_ref: None``. That section is still witnessed as shortened, without a retained address; every other
     section keeps its witness. The Body Map's fact names every source of both books it was rendered from, whole
     (``body_map``) or at its parts (``map_parts``); the required handbook's block is the whole book."""
-    from ouroboros.memory_floor import _address_optional
+    from ouroboros.section_floor import address_section
     from tests._reference_book_fixtures import booked
 
     design = HostSection('design_bible', '## Design bible\n\n' + 'Airy rule. ' * 400, operative_view='## Design bible\n\nAiry.')
@@ -819,7 +819,7 @@ def test_an_optional_section_this_actor_cannot_read_keeps_the_map_and_names_no_s
                        semi_stable_text='', dynamic_text='', user_content_json='null', development_required=True,
                        dynamic_sections=(HostSection('recent_tools', 'Tools ran'), design))
     receipts, addressed = [], {}
-    assert _address_optional(design, receipts, addressed, root='', task_id='') > 0
+    assert address_section(design, receipts, addressed, root='', task_id='') > 0
     assert receipts[0]['source_ref'] is None and 'unavailable to this actor' in addressed['design_bible']
     system, captured = capture_system_projection(core, _governance_blocks(None, core, mode='max'), 'Story', 'Room', 'max',
                                                   addressed, receipts, True, shown=None, facts={'floor': {'steps': {}}})
@@ -840,7 +840,7 @@ def test_an_optional_section_this_actor_cannot_read_keeps_the_map_and_names_no_s
     for stepped in (False, True):
         receipts, addressed = [], {}
         if stepped:
-            assert _address_optional(body_map, receipts, addressed, root='', task_id='') > 0
+            assert address_section(body_map, receipts, addressed, root='', task_id='') > 0
         system, captured = capture_system_projection(books, governance, 'Story', 'Room', 'low', addressed, receipts,
                                                       True, shown=None, facts={'floor': {'steps': {}}})
         groups = {group['family']: group for row in projection_fields(system, captured)['assembly_witnesses']
@@ -1143,12 +1143,12 @@ def test_failing_room_observation_does_not_replace_rendered_text():
 
 
 def test_a_book_map_step_keeps_old_witnesses_off_the_changed_blocks():
-    """A map step (``memory_floor.step_book_map``'s yield, taken through ``_address_optional``) changes a selected
+    """A map step (``memory_floor.step_book_map``'s yield, taken through ``address_section``) changes a selected
     block's text. The stepped projection carries the witnesses of the bytes the producer actually rendered; the
     sealed request viewer re-checks them, so the changed block's old witness names no position in the stepped
     request while every block whose bytes survived stays located."""
     from ouroboros.context_assembly_trace import verified_layout
-    from ouroboros.memory_floor import _address_optional
+    from ouroboros.section_floor import address_section
 
     design = HostSection('design_bible', '## Design bible\n\n' + 'Airy rule. ' * 400,
                           operative_view='## Design bible\n\nAiry.')
@@ -1159,7 +1159,7 @@ def test_a_book_map_step_keeps_old_witnesses_off_the_changed_blocks():
                                                   shown=None, facts={'floor': {'steps': {}}})
     witnesses = projection_fields(system, captured)['assembly_witnesses']
     receipts, addressed = [], {}
-    assert _address_optional(design, receipts, addressed, root='', task_id='') > 0  # the step's own change
+    assert address_section(design, receipts, addressed, root='', task_id='') > 0  # the step's own change
     stepped, _ = capture_system_projection(core, governance, 'Story', 'Room', 'low', addressed, receipts, True,
                                             shown=None, facts={'floor': {'steps': {}}})
     assert stepped[-1]['text'] != system[-1]['text']  # the yield changed the selected head block only

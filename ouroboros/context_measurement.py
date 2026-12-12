@@ -10,15 +10,16 @@ import json
 import math
 from dataclasses import InitVar, dataclass, field, replace
 from functools import cache
-from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Literal, Optional, Tuple
 
 from ouroboros.context_timing import calibration, counted
+from ouroboros.local_index_form import text_content
 from ouroboros.utils import estimate_tokens
 
 if TYPE_CHECKING:
     from ouroboros.context_anchor import InputAnchor
     from ouroboros.context_fit import ContextFitPlan
-    from ouroboros.context_window import WindowRecord
+    from ouroboros.context_window import WindowLimit, WindowRecord
     from ouroboros.physical_attempt_context import PhysicalAttemptContext
 
 ContextProfile = Literal["owner_max", "owner_low", "owner_nano", "task_local_low", "task_local_nano"]
@@ -26,6 +27,116 @@ MeasurementBasis = Literal["fresh_route_usage", "fresh_model_usage", "refused_in
 #: A view receipt's estimator tokens of the start note a directly required handbook brings (``context_fit``).
 BOOK_NOTE_KEY = "required_book_note_tokens"
 FIRST_CONTACT_START = {True: "first_contact", "maps": "first_contact_maps"}  # not a physical mode cause
+
+
+def _request_tail(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    return messages[1:] if messages and messages[0].get("role") == "system" else messages
+
+
+def _request_rows(system_content: List[Dict[str, Any]], user_content_json: str, supplementary_messages_json: str = "[]",
+                  current_messages: Optional[List[Dict[str, Any]]] = None, *, room_data: str = "") -> List[Dict[str, Any]]:
+    tail = (_request_tail(current_messages) if current_messages is not None else
+            [{"role": "user", "content": json.loads(user_content_json)}, *json.loads(supplementary_messages_json)])
+    from ouroboros.llm_messages import STABLE_PREFIX_BLOCKS_KEY as declared  # as the send declares it: a local lane splits
+    from ouroboros.section_floor import with_program_history
+
+    return [{"role": "system", "content": system_content, declared: max(1, len(system_content) - 1)}, *with_program_history(tail, room_data)]
+
+
+def _request_tokens(system_content: List[Dict[str, Any]], user_content_json: str, *,
+                    supplementary_messages_json: str = "[]", current_messages: Optional[List[Dict[str, Any]]] = None,
+                    chars: bool = False, tools: Optional[List[Dict[str, Any]]] = None, provider: str = "",
+                    reasoning_effort: str = "", room_data: str = "", base_url: str = "", api_surface: str = "") -> int:
+    """The request estimator's one count of this view: its messages and, given ``tools``, their schemas."""
+    return estimate_context_prompt_tokens(_request_rows(system_content, user_content_json, supplementary_messages_json,
+                                                        current_messages, room_data=room_data), tools, provider=provider,
+                                          reasoning_effort=reasoning_effort, chars=chars, base_url=base_url, api_surface=api_surface)
+
+
+class MinimumViewUnfit(ValueError):
+    """The core, assignment, resident tools and work room cannot fit this route."""
+    physical = True  # False: the request itself fits the window, only the start work room beside it does not
+
+    def __init__(self, message: str, *, fixed_tokens: int, memory_tokens: int,
+                 reserve_tokens: int, window_tokens: int, ratio: float, work_room_tokens: int = 0,
+                 required_book_tokens: int = 0, ordinary_view_fits: bool = False, memory_measured: bool = True,
+                 parts: Iterable[Tuple[str, int]] = (), book_bound: Optional[Tuple[int, Optional[WindowLimit], int]] = None):
+        self.memory_measured, self.parts = memory_measured, tuple(parts)
+        self.book_bound = book_bound  # input available, its binding limit and charged reserve, only for a cold book refusal
+        self.raw_input_tokens = fixed_tokens + memory_tokens
+        self.measurement_density = ratio
+        self.fixed_input_tokens = math.ceil(fixed_tokens * ratio)
+        self.estimated_input_tokens = math.ceil(self.raw_input_tokens * ratio)
+        self.memory_view_tokens = self.estimated_input_tokens - self.fixed_input_tokens
+        self.response_reserve_tokens = reserve_tokens
+        self.window_tokens = window_tokens
+        self.deficit_tokens = max(0, self.estimated_input_tokens + reserve_tokens - window_tokens)
+        self.work_room_tokens = work_room_tokens
+        self.work_room_deficit_tokens = max(0, self.fixed_input_tokens + reserve_tokens + work_room_tokens - window_tokens)
+        self.ordinary_view_fits = ordinary_view_fits  # A cold return priced the book alone.
+        self.required_book_tokens = math.ceil(required_book_tokens * ratio)
+        super().__init__(f"{message}: fixed input={self.fixed_input_tokens}, memory view={self.memory_view_tokens if memory_measured else 'not measured'}, "
+                         f"reply/working reserve={reserve_tokens}, window={window_tokens}, "
+                         f"deficit={self.deficit_tokens}, work room={work_room_tokens}, "
+                         f"fixed/work-room deficit={self.work_room_deficit_tokens} tokens"
+                         + (f", required handbook={self.required_book_tokens}" if required_book_tokens else ""))
+
+
+def _wire_measure(core, governance, sections, form, user, current, *, provider, effort, sized, overhead, required, tool_frames,
+                  snapshot, base_url="", api_surface="", schema_reference=None):
+    """Price a walk by deltas; a mode decision with a required handbook compares the complete rendered requests.
+
+    A walk prices each selected program line with the room beside the one data envelope it reserves; a complete
+    request draws that room as the system part and program data a send carries, once per fit (``ViewFit.model_parts``)."""
+    from ouroboros.memory_floor import program_history_head
+    from ouroboros.memory_view import json_chars
+    from ouroboros.section_floor import _system_blocks
+
+    full = {m: {part.section_id: part.full_text for part in parts} for m, parts in sections.items()}
+    shapes, escaped = {}, cache(json_chars)
+    head = program_history_head(snapshot)  # the envelope alone: its lines are already the room's
+    wire = dict(provider=provider, reasoning_effort=effort, base_url=base_url, api_surface=api_surface)
+    if schema_reference is not None:
+        wire["schema_reference"] = schema_reference
+
+    def rows_for(mode, system, data):
+        rows = _request_rows(system, user, core.supplementary_messages_json, current, room_data=data)
+        return [*rows, *tool_frames(mode)[1]] if tool_frames else rows
+
+    def measure(mode, sent, addressed, story=0, room=0):
+        # Max and Low carry the same Body Map and connections: one shape unless a caller's frames differ by mode.
+        key = (mode if tool_frames or mode == "nano" else "max", sent.chosen, bool(story), bool(room))
+        if key not in shapes:  # one letter per nonempty text holds the wire separators and blocks
+            rows = rows_for(mode, _system_blocks(core, governance[form[mode]], "s" if story else "",
+                                                "r" if room else "", mode=mode, addressed={}), head)
+            schemas = list(sent.schemas)
+            whole = sized[2] if sized is not None and sized[:2] == (rows, schemas) else None
+            if whole is None:
+                counted("request_forms")
+                whole = estimate_context_prompt_tokens(rows, schemas, chars=True, **wire)
+            shapes[key] = whole - bool(story) - bool(room)
+        forms = sum(escaped(short) - escaped(full[mode][name]) for name, short in addressed.items())
+        return max(1, (shapes[key] + forms + story + room + 3) // 4) + overhead
+
+    def complete_price(mode, sent, forms, fit):
+        if required is None:
+            return measure(mode, sent, forms, fit.story_chars, fit.room_chars)
+        whole_core, whole_governance = required
+        room, data = fit.model_parts(whole_core.opening_program_address) if fit.level is not None else ("", "")
+        system = _system_blocks(whole_core, whole_governance[form[mode]], fit.story, room, mode, forms)
+        return overhead + estimate_context_prompt_tokens(rows_for(mode, system, data), list(sent.schemas), **wire)
+
+    return measure, complete_price
+
+
+def main_context_profile(plan: Any, rendered_mode: str) -> ContextProfile:
+    """Only the effective preferred mode receives its target; a window rescue inherits none."""
+    preferred = str(getattr(plan, "preferred_mode", ""))
+    if rendered_mode == "nano":
+        return "owner_nano" if preferred == "nano" else "task_local_nano"
+    if rendered_mode == "low":
+        return "owner_low" if preferred == "low" else "task_local_low"
+    return "owner_max"
 
 
 def _compact_json(value: Any) -> str:
@@ -158,9 +269,7 @@ def cold_start_witness(root: Any, route_fp: str, model: str, view_kind: str, loc
     the server cannot count, the start stays cold, as before. The sample it renders and counts is advice beside the
     build, whose walk renders the same story and room again by design: its work stands in the build's receipt as
     calibration (``context_timing.calibration``), never read there as work done again (``context_health``)."""
-    route, forms, usable = local or ({}, None, None)
-    # The owner's Nano: the rule of a send's ``owner_nano`` profile (``loop_model_call._main_context_profile``) and of
-    # ``context_fit._wire_room``, ``context_input_selection.rescued_start``.
+    route, forms, usable = local or ({}, None, None)  # same owner Nano as the wire room and rescued start
     if (str((route or {}).get("provider") or "") != "local" or view_kind == "own_wake"
             or forms.preferred != "nano" or forms.core.held_note_resume is not None):
         return None
@@ -202,8 +311,8 @@ def _count_cold_start(root, route_fp, model, view_kind, forms, usable, sendable)
     shown = []
 
     def sample():  # rendered once the slot is held (Astra r13): a busy server's start renders no story or room for it
-        shown.append(_cold_start_sample(forms, usable, sendable) or (None, None, 0))
-        rows, schemas, chars = shown[0]
+        shown.append(_cold_start_sample(forms, usable, sendable) or (None, None, 0, {}))
+        rows, schemas, chars, _texts = shown[0]
         if rows is None or messages_carry_native_images(rows) or chars < _TOKEN_DENSITY_MIN_CHARS:
             return None
         if not sendable / 2 <= (chars + 3) // 4 <= sendable * 2:
@@ -215,13 +324,14 @@ def _count_cold_start(root, route_fp, model, view_kind, forms, usable, sendable)
     size = (shown[0][2] + 3) // 4 if exact > 0 else 0
     if exact > 0 and (density := _density_of(size * 4, exact)) > 0:
         forms.cold_sample = (route_fp, view_kind, size, density, forms.effort)
+        forms.cold_parts = (exact, size, shown[0][1], shown[0][3])
         return forms.cold_sample
     return None
 
 
 def _cold_start_sample(forms, usable, sendable):
-    """``(rows, schemas, chars)``: the owner-Nano request, its story and room rendered up to ``sendable``; None when
-    ``usable`` does not hold it even without memory."""
+    """The owner-Nano sample's rows, schemas, estimated characters and priced texts, with memory up to ``sendable``.
+    None when ``usable`` does not hold it even without memory."""
     schemas = forms.schemas("nano")
     frame = estimate_context_prompt_tokens(forms.rows("nano", ("", "")), schemas, provider="local",
                                            reasoning_effort=forms.effort, chars=True)
@@ -236,12 +346,12 @@ def _cold_start_sample(forms, usable, sendable):
         room = render_room(snapshot)[:budget]  # the marks and the room first, then the story
         story = render_story(snapshot)[:max(0, budget - len(room))]
     rows = forms.rows("nano", (story, room))
-    return rows, schemas, estimate_context_prompt_tokens(rows, schemas, provider="local",
-                                                         reasoning_effort=forms.effort, chars=True)
+    chars = estimate_context_prompt_tokens(rows, schemas, provider="local", reasoning_effort=forms.effort, chars=True)
+    return rows, schemas, chars, {"story": story, "room": room, "work": text_content(forms.core.user_content_json)}
 
 
-def _instance_count(rows, schemas=None, *, effort: str = "", role: str = "main", clock_policy: Any = None,
-                    calibrate: bool = True, with_window: bool = False) -> Any:
+def _instance_count(rows, schemas=None, *, effort: str = "", role: str = "main", instance: str = "",
+                    clock_policy: Any = None, calibrate: bool = True, with_window: bool = False) -> Any:
     """The serving instance's exact count of these rows, or 0. ``rows`` may instead render them (None: nothing to
     count), or ``(rows, schemas)`` where no ``schemas`` are given, once the slot is held, so nothing is rendered for a
     count that cannot open; the count goes to the port of the slot it holds (Astra r13). The helper price a count
@@ -255,7 +365,9 @@ def _instance_count(rows, schemas=None, *, effort: str = "", role: str = "main",
     receipt as calibration (``context_timing.calibration``). The candidate is the ordinary copy, by name
     (``alternating=False``): an estimate prices that copy and is no sender, so it neither reads nor writes a strict
     route's record (``local_role_order``: the three senders alone, council S4), and turns a strict template refuses
-    leave no count. A renewal counts a Main view at its ``clock_policy``, uncalibrated; ``with_window`` adds the window."""
+    leave no count. A renewal counts a Main view at its ``clock_policy``, uncalibrated; ``with_window`` adds the window.
+    Where ``instance`` is given, only that serving instance's answer counts — the measured ``process_id``, a refusal's
+    ``counting_instance`` — so another instance's count is none, and the pair's window is 0 with it."""
     import contextvars
     from contextlib import nullcontext
 
@@ -275,7 +387,8 @@ def _instance_count(rows, schemas=None, *, effort: str = "", role: str = "main",
                 sent, schemas, MAIN_LOOP_MAX_TOKENS, "auto", None, effort, held=True, base_url=queue["base_url"],
                 alternating=False, model_role=role)  # the ordinary copy by name; the work's switch, as sent
         measured = target.get("local_input_measurement") or {}
-        return answer(measured if measured.get("input_is_exact") else {})
+        return answer(measured if measured.get("input_is_exact") and (
+            not instance or str(measured.get("process_id") or "") == instance) else {})
 
     cap, queue = _chosen_cap(), built_in_route()  # the queue its generations stand in
     held = _attempt_measurement_slot(queue["usage_model"], queue) if queue and (cap is None or cap > 0) else None
@@ -287,24 +400,36 @@ def _instance_count(rows, schemas=None, *, effort: str = "", role: str = "main",
             sent, schemas = sent
         return answer({}) if sent is None else contextvars.copy_context().run(count, sent, schemas)
     except LocalContextTooLargeError as refused:  # an uncut request over the window was still counted exactly
-        return answer(refused.refused_candidate or {}, "context_window_tokens")
+        facts = refused.refused_candidate or {}
+        return answer(facts if not instance or facts.get("counting_instance") == f"local-instance:{instance}" else {},
+                      "context_window_tokens")
     finally:
         held.close()
 
 
-def exact_view_fits(view, schemas, usable: Optional[int], start: Any) -> bool:
-    """Whether the serving instance's exact count of a minimum view an estimate refused (``rescued_start``) is within
-    ``usable``, before the round's own lines its send adds and counts. ``view`` renders that view's request rows only
+def exact_whole_start_count(initial, start, instance: str) -> int:
+    """Count the intact offer before a missing section price may send the walk to its minimum."""
+    contents, mode = initial
+    system, _facts, data = contents[mode]
+    rows = _request_rows(system, start.core.user_content_json, start.core.supplementary_messages_json, room_data=data)
+    if messages_carry_native_images(rows):
+        return 0
+    try:
+        return _instance_count(rows, start.schemas(mode), effort=start.effort, role=start.model_role, instance=instance)
+    except Exception:  # advice, as for the other start counts
+        return 0
+
+
+def exact_view_count(view, schemas, start: Any, *, instance: str = "") -> int:
+    """Exact count of the minimum or zero, before the round adds its own lines. ``view`` renders rows only
     once its count can open: a busy slot or no queue walks nothing. ``start`` (the start's request forms) holds the one
     such count a start asks: the same rows again reuse it, other rows are not counted. Images, a busy slot, a server
     that cannot count, or a count that raises (advice, as ``cold_start_witness``'s) leave the refusal standing; the
     view's own error is the start's, as before."""
     asked, shown, failed = getattr(start, "exact_view", None), [], []
-    if usable is None:
-        return False
     if asked is not None:  # the start's one count: the same rows again reuse it
-        if view() != asked[0]:
-            return False
+        if getattr(start, "exact_view_instance", "") != instance or view() != asked[0]:
+            return 0
     else:
         def rows():
             try:
@@ -316,15 +441,22 @@ def exact_view_fits(view, schemas, usable: Optional[int], start: Any) -> bool:
 
         try:
             counted = _instance_count(rows, schemas, effort=getattr(start, "effort", ""),  # the send's effort (r15)
-                                      role=getattr(start, "model_role", "main"))  # and its work's role (r31)
+                                      role=getattr(start, "model_role", "main"),  # and its work's role (r31)
+                                      **({"instance": instance} if instance else {}))
         except Exception:  # a count is advice: the refusal stands
             counted = 0
         if failed:
             raise failed[0]
         if not shown:
-            return False
+            return 0
         asked = start.exact_view = (shown[0], counted)
-    return 0 < asked[1] <= usable  # the one rule, the first count's and its reuse alike (Opus r12, A2)
+        start.exact_view_instance = instance
+    return asked[1]
+
+
+def exact_view_fits(view, schemas, usable: Optional[int], start: Any) -> bool:
+    """The counted minimum fits up to and including the usable input, before round facts."""
+    return usable is not None and 0 < exact_view_count(view, schemas, start) <= usable
 
 
 def _bounded_prompt_rows(rows):
@@ -621,7 +753,7 @@ def _frame_choices(tool_schemas, *, resident, nano_base, low_tools, nano_tools, 
 def required_book_addition(plan: Any, mode: str) -> int:
     """What this task's directly required handbook adds to ``mode``'s view of ``plan``, its start note included
     (estimator tokens; 0 without a captured core). The window charges it; no target, memory or transcript narrowing
-    is sized by it. A first request that cannot go out with it yields only maps for it (``memory_floor.yield_for_book``)."""
+    is sized by it. A first request that cannot go out with it yields only maps for it (``section_floor.yield_for_book``)."""
     core = getattr(plan, "core", None)
     return 0 if core is None else core.required_book_tokens() + int(
         (plan.projection(mode).memory_facts or {}).get(BOOK_NOTE_KEY) or 0)

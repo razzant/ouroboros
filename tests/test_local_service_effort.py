@@ -730,12 +730,13 @@ def test_main_serves_an_app_that_carries_template_arguments(monkeypatch):
     built = []
     package, _module = _vendor_modules(monkeypatch, Formatter)
     server_package, server_main = types.ModuleType("llama_cpp.server"), types.ModuleType("llama_cpp.server.__main__")
+    server_package.app = types.SimpleNamespace(_llama_proxy=None)
     server_main.create_app = lambda *a, **k: Starlette()
     server_main.main = lambda: built.append(server_main.create_app())  # the vendor's CLI builds its app this way
     package.server, server_package.__main__ = server_package, server_main
     monkeypatch.setitem(sys.modules, "llama_cpp.server", server_package)
     monkeypatch.setitem(sys.modules, "llama_cpp.server.__main__", server_main)
-    monkeypatch.setattr(local_model_server, "with_measurement_route", lambda app: app)  # needs the real vendor
+    monkeypatch.setattr(local_model_server, "with_measurement_route", lambda app, **_kw: app)  # needs the real vendor
     local_model_server.main()
     [app] = built
     assert local_model_server.TemplateArgumentsCarrier in [middleware.cls for middleware in app.user_middleware]
