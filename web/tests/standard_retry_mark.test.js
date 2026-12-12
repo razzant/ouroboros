@@ -574,6 +574,39 @@ test('a child\'s next start retires the previous attempt\'s mark before any body
     } finally { fx.close(); }
 });
 
+for (const first of ['chat', 'log']) {
+    test(`a child's ${first} start selects attempt 2 before the other start or an older snapshot arrives`, async () => {
+        const fx = makeInstance();
+        try {
+            fx.progress('p1');
+            const child = { subagent_task_id: 'k1', parent_task_id: 'p1', delegation_role: 'subagent' };
+            fx.progress('p1', { ...child, subagent_event: 'scheduled' });
+            const publish = task_attempt => fx.census([row('p1')], { members: { ids: ['p1', 'k1'],
+                states: { k1: member({ task_attempt, standard_retry: true }) } } });
+            const start = {
+                chat: () => fx.handlers.get('chat')({ ...child, chat_id: 1, task_id: 'k1', role: 'system', is_progress: true,
+                    system_type: 'subagent_started', subagent_event: 'running', task_attempt: 2, text: 'Subagent running.',
+                    ts: '2026-12-12T10:00:02Z' }),
+                log: () => fx.handlers.get('log')({ chat_id: 1,
+                    data: { type: 'task_started', task_id: 'k1', parent_task_id: 'p1', task_attempt: 2 } }),
+            };
+            if (first === 'chat') {
+                publish(1);
+                assert.match(fx.meta('k1'), /Retried on Standard/);
+            }  // In the other order the log is the first physical number the card hears.
+            start[first]();
+            await settle();
+            assert.doesNotMatch(fx.meta('k1'), /Retried/, 'the previous mark retires immediately');
+            publish(1);
+            assert.doesNotMatch(fx.meta('k1'), /Retried/, 'a delayed body cannot restore it');
+            publish(2);
+            start[first === 'chat' ? 'log' : 'chat']();
+            await settle();
+            assert.equal(markCount(fx.meta('k1')), 1, 'the second start preserves attempt 2’s own mark');
+        } finally { fx.close(); }
+    });
+}
+
 test('a proof the ordering refused adds the mark to the same attempt\'s settled card and moves no phase, model or receipt', async () => {
     const fx = makeInstance();
     try {

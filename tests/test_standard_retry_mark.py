@@ -623,12 +623,13 @@ def test_a_failed_main_call_replaces_its_last_call_only_once_its_provider_answer
         assert said == {key: fresh[key] for key in RECEIPT_FIELDS} and usage[PROCESSING_LAST_KEY] == fresh
 
 
-@pytest.mark.parametrize("billed", [True, False], ids=["billed_default_error", "unbilled_error"])
-def test_a_failed_stream_resends_own_settled_receipt_is_its_last_call(tmp_path, monkeypatch, billed):
-    """The final Standard resend of a Fast call, a direct Chat stream its provider answered and then ended with an
-    error frame stating its tier: the receipt its own settlement normalized from that send's frames is Last call, live
-    (the terminal frame's) and ended (the work's), equal to its ledger row; nothing reads the ledger back. Settled
-    without a receipt it clears the older one."""
+@pytest.mark.parametrize(("billed", "tiered"), [(True, True), (False, True), (False, False)],
+                         ids=["billed_default_error", "unbilled_with_tier", "unbilled_without_tier"])
+def test_a_failed_stream_resends_own_settled_receipt_is_its_last_call(tmp_path, monkeypatch, billed, tiered):
+    """A failed Chat stream's own tier reaches Last call even if the bill never arrives. Without a receipt or
+    observed tier it clears the preceding call's receipt. Nothing from this stream belongs to a later attempt."""
+    from contextvars import copy_context
+    from dataclasses import replace
     from ouroboros import llm_capability_policy, pricing, usage_accounting as ua, usage_store
     from ouroboros.llm_stream import ProviderStreamError, _StreamAssembly
 
@@ -640,22 +641,28 @@ def test_a_failed_stream_resends_own_settled_receipt_is_its_last_call(tmp_path, 
     usage_store.migrate_from_journal(data)
     monkeypatch.setattr(pricing, "get_pricing", lambda **_kw: {})
     monkeypatch.setattr(llm_capability_policy, "recorded_openrouter_catalog", lambda: ({}, ""))
-    attempt = ua.reserve_attempt(ua.AttemptRequest(
+    request = ua.AttemptRequest(
         model="openai/m", provider="openai", reservation_usd=5.0, global_limit_usd=1000.0, drive_root=data,
         task_id="task", root_task_id="root", category="task", source="test.standard_retry",
-        processing_preference="fast", submitted_processing_mode="default" if billed else ""))
-    ua.mark_dispatched(attempt)
+        processing_preference="fast", submitted_processing_mode="default")
     counts = {"prompt_tokens": 100, "completion_tokens": 10, "total_tokens": 110}
-    frames = [{"service_tier": "default", "choices": [{"index": 0, "delta": {"content": "hi"}}]},
+    frames = [{**({"service_tier": "default"} if tiered else {}), "choices": [{"index": 0, "delta": {"content": "hi"}}]},
               {**({"service_tier": "default", "total_cost_usd": 0.42} if billed else {}),
                "error": {"message": "x", **({"usage": counts} if billed else {})}}]
-    assembly = _StreamAssembly(SimpleNamespace(headers={}), False, 1)
+
+    def send():
+        assembly = _StreamAssembly(SimpleNamespace(headers={}), False, 1)
+        try:
+            for frame in frames:
+                assembly.feed(("data: " + json.dumps({"id": "g", "model": "m", **frame}) + "\n\n").encode())
+        except ProviderStreamError as error:
+            assembly.preserve_failure_usage(error)
+            raise
+
     with pytest.raises(ProviderStreamError) as failed:
-        for frame in frames:
-            assembly.feed(("data: " + json.dumps({"id": "g", "model": "m", **frame}) + "\n\n").encode())
-    assembly.preserve_failure_usage(failed.value)
-    ua._terminalize_failed_attempt(attempt, failed.value)
-    failed.value.physical_attempt_capture = SimpleNamespace(attempt_id=attempt.attempt_id)  # as its send attaches it
+        copy_context().run(ua.execute_physical_attempt, request, send)
+    attempt = failed.value.physical_attempt_capture
+    assert failed.value._chat_usage_receipt.attempt_id == attempt.attempt_id
     row, = (row for row in ledger_rows(data) if row["attempt_id"] == attempt.attempt_id)
     from ouroboros.llm_observability import emit_main_call_state
 
@@ -670,14 +677,21 @@ def test_a_failed_stream_resends_own_settled_receipt_is_its_last_call(tmp_path, 
         assert row["processing"]["observed"] == "standard" and row["processing"]["requested"] == "fast"
         assert usage[PROCESSING_LAST_KEY] == row["processing"] and live["processing_last"] == own
         assert ended["processing"] == own
-        newer = _answered(503)  # the later send has its own HTTP answer, but no receipt of its own
-        newer.__cause__ = failed.value
-        newer.physical_attempt_capture = SimpleNamespace(attempt_id="a-later-send")
-        older = {PROCESSING_LAST_KEY: receipt()}
-        assert failed_call_last(newer, older) is None and older[PROCESSING_LAST_KEY] is None
     else:
         assert "processing" not in row or row["processing"] is None
-        assert live["processing_last"] is None and usage[PROCESSING_LAST_KEY] is None and "processing" not in ended
+        assert attempt.state == "unresolved"
+        if tiered:
+            own = live["processing_last"]
+            assert own and own == ended["processing"]
+            assert (own["requested"], own["submitted"], own["observed"], own["observedNative"]) == (
+                "fast", "standard", "standard", ["default"])
+        else:
+            assert live["processing_last"] is None and usage[PROCESSING_LAST_KEY] is None and "processing" not in ended
+    newer = _answered(503)  # a later HTTP answer with no receipt of its own
+    newer.__cause__ = failed.value
+    newer.physical_attempt_capture = replace(attempt, attempt_id="a-later-send")
+    older = {PROCESSING_LAST_KEY: receipt()}
+    assert failed_call_last(newer, older) is None and older[PROCESSING_LAST_KEY] is None
 
 
 @pytest.mark.parametrize(("reply", "last"), [

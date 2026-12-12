@@ -232,7 +232,7 @@ export function childFailureLine(record) {
 export const SUBAGENT_LIFECYCLE_EVENTS = new Set(['scheduled', 'running', 'interrupted', ...TERMINAL_SUBAGENT_EVENTS]);
 
 /** Apply the same lifecycle projection for live, replayed and stored child endings. The caller owns room placement. */
-export function childLifecycleWriter({ registerChild, routeSubagentProgressToCard, summarizeSubagentCardFrame,
+export function childLifecycleWriter({ registerChild, routeSubagentProgressToCard, summarizeSubagentCardFrame, isReplayActive,
     subagentTerminalChildren, getSubagentCardRecord, attachTaskDetailReviews, queueTaskLiveUpdate }) {
     return (evt, tsValue) => {
         const child = registerChild(evt);
@@ -253,6 +253,9 @@ export function childLifecycleWriter({ registerChild, routeSubagentProgressToCar
         if (summary.terminal) subagentTerminalChildren.add(childId);
         const record = getSubagentCardRecord(childId, parentId, role, rawTs);
         anchorCard(record, rawTs);
+        if (event === 'running' && evt.system_type === 'subagent_started' && !isReplayActive()) {
+            noteChildStartAttempt(record, evt.task_attempt);
+        }
         observeChildStart(record, evt);
         noteChildFailure(record, evt, summary);
         const reviewsChanged = attachTaskDetailReviews(childId, evt);
@@ -424,6 +427,18 @@ export function adoptCardAttempt(record, attempt) {
     return true;
 }
 
+// Either the worker's chat note or the log start can arrive first. A numbered start rules out earlier
+// snapshots even when the card has never seen a number. The child's own lifecycle decides when it ends.
+function noteChildStartAttempt(card, attempt) {
+    if (card.finished || !Number.isSafeInteger(attempt) || attempt < 0) return;
+    if (card.cardAttempt == null) {
+        if (attempt < card.standardRetry?.attempt) return;
+        adoptCardAttempt(card, attempt);
+    } else if (attempt > card.cardAttempt) selectCardAttempt(card, attempt);
+    else return;
+    card.paintMeta?.();
+}
+
 export function applyCardEnding(record, stamp) {
     selectCardAttempt(record, stamp.attempt);
     record.replayedEnding = stamp;
@@ -552,12 +567,8 @@ export function acceptLiveFrame(row, replayActive, getCard, noteWords) {
     if (!replayActive && !row._historical && (row.type || row.event) === 'task_started' && attemptOf(row) != null) {
         const card = getCard(), attempt = attemptOf(row), ended = card.replayedEnding?.attempt;
         if (card.isSubagent) {
-            // Its lifecycle stays with its subagent frames; a newer start retires only the previous attempt's facts.
             if (attempt < card.cardAttempt) return false;
-            if (!card.finished && attempt > (card.cardAttempt ?? card.standardRetry?.attempt ?? attempt)) {
-                selectCardAttempt(card, attempt);
-                card.paintMeta?.();
-            }
+            noteChildStartAttempt(card, attempt);
             return true;
         }
         if (attempt < card.cardAttempt || attempt === ended) return false;

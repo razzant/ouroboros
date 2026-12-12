@@ -307,6 +307,7 @@ export function createChatInstance({
 
     let _syncPass1Active = false;
     let _historyReplayActive = false;
+    const isReplayActive = () => _historyReplayActive;
     let _historyRow = null;
     let _historyAppending = false;
     // During a page replay, the keys its mounted bubbles carry (createReplayKeys)...
@@ -665,7 +666,7 @@ export function createChatInstance({
         patchTimelineItemAt,
         oweTimeline, drawOwedTimelines, releaseTimeline,
     } = createLiveCardTimelineRenderer({
-        withStableViewport, buildTimelineItemHtml, isReplayActive: () => _historyReplayActive,
+        withStableViewport, buildTimelineItemHtml, isReplayActive,
     });
 
     function insertMessageNode(node, options = {}) {
@@ -1521,7 +1522,7 @@ export function createChatInstance({
     }
 
     const historyResyncScheduler = createHistoryResyncScheduler({
-        isReplayActive: () => _historyReplayActive,
+        isReplayActive,
         // Re-arm if the joined sync fetched its window before the arm.
         run: tags => historyPager.read({ ...tags, current: () => !closedSinceOpen && wsUp() && !document.hidden }).catch(() => {}).then(() => {
             if (!destroyed && !leaving && lastHistorySyncSucceeded && liveCardBound.isArmed()) scheduleHistorySync('bound_recheck');
@@ -1886,6 +1887,7 @@ export function createChatInstance({
     const updateSubagentCardFromEvent = childLifecycleWriter({
         registerChild, routeSubagentProgressToCard, summarizeSubagentCardFrame, subagentTerminalChildren,
         getSubagentCardRecord, attachTaskDetailReviews, queueTaskLiveUpdate,
+        isReplayActive,
     });
 
     const childCard = (id, ts) => { const { parentId, role } = subagentChildParents.get(id); return getSubagentCardRecord(id, parentId, role, ts); };

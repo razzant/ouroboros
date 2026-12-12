@@ -422,7 +422,8 @@ test('chat.js wires the replay flag around the replay and keeps live callsites i
     // scheduleHistorySync delegates to the scheduler, whose replay gate reads
     // _historyReplayActive; the flag wraps the whole replay dispatch (both the
     // rebuildAll batch and the routine branch) and drops in a finally.
-    assert.match(chatSource, /isReplayActive: \(\) => _historyReplayActive,/);
+    assert.match(chatSource, /const isReplayActive = \(\) => _historyReplayActive;/);
+    assert.match(chatSource, /createHistoryResyncScheduler\(\{\s*isReplayActive,/);
     const flagUp = chatSource.indexOf('_historyReplayActive = true;');
     assert.ok(flagUp !== -1);
     // (search from flagUp: the earlier `let … = false;` declaration also matches)

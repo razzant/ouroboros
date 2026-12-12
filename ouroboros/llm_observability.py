@@ -559,14 +559,16 @@ def failed_call_last(error: BaseException, accumulated_usage: Dict[str, Any]) ->
     in the older one's place (``lead_fact.PROCESSING_LAST_KEY``): its HTTP answer, stream or engine answer on the
     chain (``transport_custody.answer_on_chain``), an unusable reply or a tier its receipt saw. A receipt that saw
     none proves nothing: else ``NO_NEW_ANSWER``, the older one stays. The newest carrier on the chain names it: its
-    usage's receipt, else the one settlement normalized from that very send's evidence (``settled_processing`` of the
-    chain's own attempt, a billed stream's terminal error too), never the ledger read again or an older send's."""
-    from ouroboros._usage_response import UnusableReplyError
+    usage's receipt, else the one settlement normalized for that send, else the tier its Chat stream reported
+    before it broke. The last is a display fact even when the bill remains unresolved."""
+    from ouroboros._usage_response import UnusableReplyError, chat_usage_receipt, processing_receipt
     from ouroboros.lead_fact import PROCESSING_LAST_KEY
     from ouroboros.transport_custody import _capture_on_chain, answer_on_chain, transport_exception_cause
+    from ouroboros.usage_accounting import PhysicalAttemptCapture
 
     usage, replied, seen, current = None, False, set(), error
-    sent = getattr(_capture_on_chain(error), "attempt_id", None)
+    capture = _capture_on_chain(error)
+    sent, stated = getattr(capture, "attempt_id", None), ()
     while isinstance(current, BaseException) and id(current) not in seen:
         seen.add(id(current))
         replied = replied or isinstance(current, UnusableReplyError)
@@ -576,8 +578,14 @@ def failed_call_last(error: BaseException, accumulated_usage: Dict[str, Any]) ->
         if usage is None and (isinstance(own, dict) or isinstance(settled, dict)):
             kept = isinstance(own, dict) and isinstance(own.get("processing"), dict)
             usage = own if kept or not isinstance(settled, dict) else {"processing": settled}
+        if sent and not stated and (stream := chat_usage_receipt(current)) and stream.attempt_id == sent:
+            stated = stream.tiers.words()
         current = transport_exception_cause(current)
     receipt = (usage or {}).get("processing")
+    if not isinstance(receipt, dict) and stated and isinstance(capture, PhysicalAttemptCapture):
+        receipt = processing_receipt(capture.provider, {}, requested=capture.processing_preference,
+                                     submitted_native=capture.submitted_processing_mode, stated=stated)
+        usage = {"processing": receipt}
     saw = isinstance(receipt, dict) and (receipt.get("observed") not in (None, "", "unknown") or bool(receipt.get("observedNative")))
     if not (saw or replied or answer_on_chain(error)):
         return NO_NEW_ANSWER

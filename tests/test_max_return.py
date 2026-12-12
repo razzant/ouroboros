@@ -1212,7 +1212,7 @@ def test_a_reprepared_max_rebound_keeps_only_the_last_dispatched_view(auto_max, 
     frames = [frame for frame in list(bus.queue) if frame.get("type") == "processing_standard_retry"]
     assert frames == [{"type": "processing_standard_retry", "task_id": "task-one", "task_attempt": 2}] * answered
     assert usage.get(STANDARD_RETRY_KEY) == (2 if answered else None)
-    records = [json.loads(call_manifest_path(root, "task-one", f"{key}_model_request").read_text())
+    records = [json.loads(call_manifest_path(root, "task-one", f"{key}_model_request").read_text(encoding="utf-8"))
                for _payload, key in gateway.uploads]
     assert [record.get("standard_retry") for record in records] == [None] + [2] * low_admitted
     assert (model_execution_projection(usage) or {}).get("standard_retry") is (True if answered else None)
