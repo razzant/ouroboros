@@ -3,11 +3,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 from ouroboros.places import PlaceError, conversation_chat_id, get_place, resolve_place
 
 
 def record_notice(root, *, place_id: str, conversation_key: str, task_id: str, text: str, identity: str,
-                  transport: dict | None = None, held_text: str | None = None):
+                  transport: dict | None = None, held_text: str | None = None, held: bool = False):
     from ouroboros import dialogue_store
     from ouroboros.utils import utc_now_iso
     row = {"ts": utc_now_iso(), "direction": "system", "chat_id": conversation_chat_id(conversation_key),
@@ -15,9 +16,11 @@ def record_notice(root, *, place_id: str, conversation_key: str, task_id: str, t
            "type": "place_notice", "client_message_id": "place-notice:" + identity,
            "transport": transport or {"conversation_key": conversation_key},
            "presence_provenance": {"binding_id": place_id, "conversation_key": conversation_key}}
-    if held_text is not None:
+    if held or held_text is not None:
         # A state/autonomy hold precedes the Safety check; it is not a checked draft.
-        row.update(held_text=held_text, held=True, checked=False)
+        row.update(held=True, checked=False)
+    if held_text is not None:
+        row["held_text"] = held_text
     from ouroboros.presence_runner import _configured_gate
     gate = _configured_gate(root)
     key, lock = gate._conversation("notice:" + conversation_key)
@@ -26,6 +29,37 @@ def record_notice(root, *, place_id: str, conversation_key: str, task_id: str, t
         if existing:
             return existing[0]
         return dialogue_store.append(root, "chat", row, feed=True)
+
+
+def record_reply_safety(ctx, carrier, *, receipt: str, held: bool, identity: str):
+    """The source task keeps the masked receipt; its place gets a status, never the receipt or its address."""
+    from ouroboros.artifacts import store_actor_source_bytes
+    from ouroboros.safety_records import _masked_copy
+    from ouroboros.store import StoreError
+    from ouroboros.task_store import patch_document
+    from ouroboros.tool_access import canonical_data_root
+
+    root, task_id = canonical_data_root(ctx), str(ctx.task_id)
+    status = "held" if held else "warned"
+    try:
+        payload = {"status": status, "receipt": _masked_copy(receipt, tool="place_reply")}
+        ref = store_actor_source_bytes(root, task_id, category="tool_results", source_id=f"presence-reply-safety-{status}",
+                                       data=json.dumps(payload, ensure_ascii=False).encode(), extension="json", fsync=True)
+        evidence = {"source_ref": ref}
+    except (OSError, StoreError, ValueError) as exc:
+        evidence = {"source_gap": {"status": "source_unavailable", "reason": type(exc).__name__}}
+
+    def retain(current):
+        return {**current, "presence_reply_safety": {**(current.get("presence_reply_safety") or {}), status: evidence}} if current else None
+
+    try:
+        if not patch_document(root, task_id, retain):
+            logging.getLogger(__name__).warning("No source task row for the reply safety receipt: %s", task_id)
+    except (OSError, StoreError) as exc:
+        logging.getLogger(__name__).warning("Reply safety receipt not indexed for %s: %s", task_id, type(exc).__name__)
+    record_notice(root, place_id=carrier["place_id"], conversation_key=carrier["conversation_key"], task_id=task_id,
+                  text="Reply held after finalization." if held else "Safety warning on this turn's reply.",
+                  identity=identity)
 
 
 def reply_carrier(metadata) -> dict:
@@ -162,7 +196,7 @@ def reply_hold(root, metadata, task_id, text: str, *, anchor=None, place=_UNREAD
     if message:
         digest = _reply_digest(carrier, text, addresses)
         record_notice(root, place_id=carrier["place_id"], conversation_key=carrier["conversation_key"],
-                      task_id=task_id, text=message, identity=f"{task_id}:{digest}:held", held_text=text)
+                      task_id=task_id, text="Reply held.", identity=f"{task_id}:{digest}:held", held=True)
     return message
 
 
@@ -546,7 +580,7 @@ def record_note(ctx) -> str:
             f"there without a receipt yet: {pending}. {doors} {next_step} Finish again to keep this text as your record.")
 
 
-def prepare_focus_reply(ctx, text: str, *, quiet: bool = False) -> tuple[bool, str]:
+def prepare_focus_reply(ctx, text: str, *, quiet: bool = False, host_final: bool = False) -> tuple[bool, str]:
     """Speech follows the mind's selection, never delivery receipts: where the place has no in-conversation send
     tool an answer is new speech even after a tool sent an acknowledgement, while ``quiet`` (an explicit silent
     finish or a host-authored final) says nothing new. Where the place speaks by tool (``records_only_now``) the
@@ -557,7 +591,8 @@ def prepare_focus_reply(ctx, text: str, *, quiet: bool = False) -> tuple[bool, s
     A door connector's final is never words (``door``). The selection reads its place once: the records decision, the
     note and the hold meet the same state, so a reactivation meanwhile changes only the next selection. A run with no
     carrier may be a letter's root, whose final is offered to the linked Ouroboros that wrote it across the same
-    boundary (``peer_letters.prepare_letter_reply``)."""
+    boundary (``peer_letters.prepare_letter_reply``). ``host_final``: a failed or forced exit re-presents the words, never
+    the mind's own repeat of a returned reply (``safety.check_safety``)."""
     metadata = getattr(ctx, "task_metadata", {}) or {}
     carrier = carrier_now(ctx, metadata)
     if not carrier:
@@ -598,13 +633,11 @@ def prepare_focus_reply(ctx, text: str, *, quiet: bool = False) -> tuple[bool, s
             from ouroboros.peer_letters import note_reply_approved, reply_basis
             from ouroboros.safety import check_safety
             before = reply_basis(root, place, metadata)  # a linked Ouroboros's rules, read ahead of this reading
-            allowed, message = check_safety("place_reply", subject, ctx=ctx)
+            allowed, message = check_safety("place_reply", subject, ctx=ctx, **({"host_final": True} if host_final else {}))
             if not allowed:
                 return False, message
-            if message:  # a warning rides beside the words in the room's record, where the next round reads it
-                record_notice(root, place_id=carrier["place_id"], conversation_key=carrier["conversation_key"],
-                              task_id=ctx.task_id, text="Safety note on this turn's reply: " + message,
-                              identity=f"{ctx.task_id}:{digest}:safety-note")
+            if message:
+                record_reply_safety(ctx, carrier, receipt=message, held=False, identity=f"{ctx.task_id}:{digest}:safety-note")
             ctx._focus_checked_reply = digest
             if before is not None:  # its words leave later only under the rules this reading met
                 note_reply_approved(root, place, ctx.task_id, text, before, reply_basis(root, place, metadata))

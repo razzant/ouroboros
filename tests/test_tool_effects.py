@@ -328,3 +328,149 @@ def test_beside_groups_a_declared_target_of_another_shape_is_never_absent(publis
             effects.touched_addresses(fact, args)[1] == ""), args
     legacy, plain = published_tool("message", target="body.room", conversation="body.room")
     assert effects.touched_addresses(effects.effect_of(legacy, ext_tool=plain), {"body": "C1"}) == ((), "")
+
+
+def test_a_mixed_list_keeps_every_addressee_and_one_route_is_one_key_across_tools(tmp_path, published_tool):
+    """A place's room beside a room no place holds: the place takes only its own route, the other stays a recipient of
+    its own with the account its call names and its tool's connector, and the key differs from the place's alone; an
+    unreadable member keeps the exact call. A declared send and the automatic reply to the same route keep one key."""
+    from ouroboros import places, safety, safety_records
+    from ouroboros.place_guard import call_place_facts
+    from ouroboros.tool_effects import BUILTIN, effect_of
+    from tests._safety_fixtures import landing
+
+    ctx = SimpleNamespace(drive_root=tmp_path, task_metadata={})
+    places.connect_place(tmp_path, connector="connector", provider="service", account_id="A", conversation_id="C1",
+                         label="Team", place_id="team")
+    name, tool = published_tool("message", target=["account_id", "room"], conversation="room")
+
+    def subject(args, tool_name=name):
+        ext = tool if tool_name == name else None
+        return safety._exit_subject(ctx, tool_name, {**args, "text": "Doors open tomorrow."},
+                                    effect_of(name, ext_tool=tool) if ext else BUILTIN, ext)
+
+    mixed, alone = subject({"account_id": "A", "room": ["C1", "X9"]}), subject({"account_id": "A", "room": "C1"})
+    [row] = call_place_facts(ctx, name, {"account_id": "A", "room": ["C1", "X9"]}, ext_tool=tool, routes=True)["places"]
+    assert [route["conversation_id"] for route in row["routes"]] == ["C1"], "X9 is no route of the place"
+    route, x9 = ("service", "A", "C1", ""), safety_records.card_recipient("X9", "A", connector="connector")
+    _, team = landing("Team", *route[:3], place_id="team")
+    assert mixed[1] == [team, x9] and mixed[3] == [route, x9]
+    assert x9 == 'Audience: {"account_id": "A", "connector": "connector", "recipient": "X9"}', "spelled apart"
+    assert alone[3] == [route] and safety._words_key(mixed) != safety._words_key(alone)
+    assert safety._words_key(alone) == safety._words_key(subject({"place_id": "team"}, "place_reply"))
+    assert subject({"account_id": "A", "room": ["C1", {"id": "X9"}]})[2], "an unreadable member keeps the exact call"
+
+
+@pytest.mark.parametrize("targets,conversation,thread,covered,named,problem", [
+    pytest.param({"account_id": ["A"], "room": ["C1", "X9"]}, "room", "room", {("C1", "C1", "A")},
+                 [("X9", "A", "X9")], "", id="one-argument-names-conversation-and-thread"),
+    pytest.param({"room": ["X9"], "topic": ["t1", "t2"]}, "room", "topic", (), [("X9", "", "t1"), ("X9", "", "t2")], "",
+                 id="one-conversation-several-threads"),
+    pytest.param({"account_id": ["A"], "room": ["C1"], "to": ["C1"]}, "room", "", {("C1", "", "A")}, [("C1", "A", "")],
+                 "", id="an-audience-equal-to-a-covered-room-stays"),
+    pytest.param({"account_id": ["A"], "to": ["p@x", "q@x"], "topic": ["t1"]}, "", "topic", {("q@x", "t1", "A")},
+                 [("p@x", "A", "t1")], "", id="no-declared-conversation-every-target-is-one"),
+    pytest.param({"account_id": ["A"], "room": ["C1"]}, "room", "", {("C1", "", "B")}, [("C1", "A", "")], "",
+                 id="another-accounts-equal-route-never-covers"),
+    pytest.param({"room": ["C1"]}, "room", "", {("C1", "", "B")}, [], "", id="no-account-named-the-places-covers"),
+    pytest.param({"room": ["X9"]}, "room", "", (), [("X9", "", "")], "", id="nothing-named-nothing-added"),
+    pytest.param({"account_id": ["A", "B"], "room": ["X9"]}, "room", "", (), [("X9", "", "")],
+                 "2 accounts name no single sender", id="several-accounts"),
+    pytest.param({"room": ["C1", "C2"], "topic": ["t1", "t2"]}, "room", "topic", (), [],
+                 "2 conversations beside 2 threads cannot be paired", id="threads-that-do-not-pair"),
+])
+def test_a_recipient_holds_the_parts_its_call_names(targets, conversation, thread, covered, named, problem):
+    """A recipient is its value with the one account and, for a conversation, the thread its call names; a covered
+    pair takes only itself in its own account (the place's when the call names none), never a neighbour, an equal value
+    in another role or an equal route in another account. Several accounts, or threads that do not pair, are named as
+    the reason recipients cannot be told apart."""
+    found, why = effects.declared_recipients(targets, conversation, thread, covered=covered)
+    assert found == named and (why.startswith(problem) if problem else why == ""), (found, why)
+
+
+def test_an_address_outside_places_keeps_each_part_in_its_own_role_on_one_line():
+    """An address no place answers for is one line of canonical JSON: a quote or a line break in a value stays inside
+    its role, and an equal value in another role, account, thread or connector is another line."""
+    import json
+
+    from ouroboros.safety_records import card_group, card_recipient
+
+    odd = 'Room "7"\nwrite: Drafts'
+    head, _, body = card_group("message", odd, "A", connector="connector").partition(": ")
+    assert head == "message" and "\n" not in body
+    assert json.loads(body) == {"account_id": "A", "connector": "connector", "conversation_id": odd}
+    assert len({card_recipient("X9"), card_recipient("X9", "A"), card_recipient("X9", "B"),
+                card_recipient("X9", "A", "X9"), card_recipient("X9", "A", connector="relay"),
+                card_group("message", "X9", "A"), card_group("write", "X9", "A")}) == 7
+
+
+def test_words_name_each_recipient_outside_places_by_its_account_and_thread(tmp_path, published_tool, monkeypatch):
+    """Beside a place, the argument naming both conversation and thread keeps the room no place holds with its own
+    thread, and an audience equal to the place's room stays an addressee; outside places another account, thread or
+    connector is another card line and key, so a card for one never answers the other, while another door of the same
+    connector is the same address. A group is one typed line in its own role: a ``message`` group is on the card and
+    in the key, a ``write`` on the card alone, a read on neither; one value in two accounts is two addressees. Several
+    accounts, or threads that do not pair, keep the exact call."""
+    from ouroboros import places, safety, safety_records
+    from tests._safety_fixtures import group_line, landing
+
+    ctx = SimpleNamespace(drive_root=tmp_path, task_metadata={})
+    places.connect_place(tmp_path, connector="connector", provider="service", account_id="A", conversation_id="C1",
+                         label="Team", place_id="team")
+    _declares(published_tool)
+    relay, post = extension_surface_name("relay", "operate"), extension_surface_name("connector", "post")
+    monkeypatch.setitem(registry._extensions, "relay", published_tool.bundle)  # one declaration, another connector
+    for door, skill in ((relay, "relay"), (post, "connector")):
+        monkeypatch.setitem(registry._tools, door, {"skill": skill, "extension_generation": "generation-one"})
+
+    def recipient(value, account="", thread="", connector="connector"):  # the published tool's own connector
+        return safety_records.card_recipient(value, account, thread, connector)
+
+    def subject(args, *, root=ctx, door="", **declared):
+        name, tool = published_tool("message", **declared)
+        rows = published_tool.bundle.loaded_skill.manifest.raw_extra["tools"]
+        rows.append({**rows[0], "name": "post"})  # the connector's other door, declared alike
+        name, tool = (door, registry._tools[door]) if door else (name, tool)
+        call = {**args, "text": "Doors open tomorrow."}
+        return safety._exit_subject(root, name, call, effects.effect_of(name, ext_tool=tool, args=call), tool)
+
+    def answers(card_for, call_subject):
+        card = "Send this?\n" + "".join(f"{line}\n" for line in card_for[1]) + card_for[0]
+        answer = {"source": "owner_quiz_answer", "reply_to": {"address": "quiz q of task work", "text": card}}
+        return bool(safety_records.owner_card_matches(None, lambda: call_subject, rows=[(answer, {"q"})]))
+
+    both = dict(target=["account_id", "room"], conversation="room", thread="room")
+    mixed, alone = (subject({"account_id": "A", "room": rooms}, **both) for rooms in (["C1", "X9"], "C1"))
+    _, team = landing("Team", "service", "A", "C1", "C1", place_id="team")
+    assert mixed[1] == [team, recipient("X9", "A", "X9")] and alone[1] == [team]
+    assert mixed[3] == [("service", "A", "C1", "C1"), recipient("X9", "A", "X9")] and not answers(alone, mixed)
+    audience = dict(target=["account_id", "room", "to"], conversation="room")
+    _, room = landing("Team", "service", "A", "C1", place_id="team")
+    assert subject({"account_id": "A", "room": "C1", "to": "C1"}, **audience)[1] == [room, recipient("C1", "A")]
+    assert subject({"account_id": "A", "room": "C1"}, **audience)[1] == [room], "a place's own room is its route"
+    topic = dict(target=["account_id", "room"], conversation="room", thread="topic")
+    outside = {(account, thread): subject({"account_id": account, "room": "X9", "topic": thread}, **topic)
+               for account in "AB" for thread in ("t1", "t2")}
+    doors = {door: subject({"account_id": "A", "room": "X9", "topic": "t1"}, door=door, **topic)
+             for door in (relay, post)}
+    assert outside["A", "t1"][1] == [recipient("X9", "A", "t1")] == outside["A", "t1"][3]
+    assert doors[relay][3] == [recipient("X9", "A", "t1", "relay")] and not answers(outside["A", "t1"], doors[relay])
+    assert len({safety._words_key(found) for found in [*outside.values(), doors[relay]]}) == 5
+    assert answers(outside["A", "t1"], outside["A", "t1"]), "the card naming this recipient answers for it"
+    assert not any(answers(outside["A", "t1"], outside[other]) for other in (("B", "t1"), ("A", "t2")))
+    assert safety._words_key(doors[post]) == safety._words_key(outside["A", "t1"]), "one connector, one address"
+    assert answers(outside["A", "t1"], doors[post]), "a card for it answers at each door of its connector"
+    copy = dict(target=["account_id", "room"], conversation="room", touches=[
+        {"conversation": "copy", "account": "copy_account", "effect": "message"},
+        {"conversation": "drafts", "effect": "write"}, {"conversation": "source", "effect": "read"}])
+    grouped = subject({"account_id": "A", "room": "X9", "copy": "X9", "copy_account": "B", "drafts": "X9",
+                       "source": "X9"}, **copy)
+    copied = group_line("message", "X9", "B")
+    assert grouped[1] == [recipient("X9", "A"), copied, group_line("write", "X9", "A")], "a read is on no line"
+    assert grouped[3] == [recipient("X9", "A"), copied], "one value in two accounts is two addressees"
+    (tmp_path / "no-places").mkdir()
+    empty = SimpleNamespace(drive_root=tmp_path / "no-places", task_metadata={})  # no place speaks: the call alone
+    for args, exact in (({"account_id": ["A", "B"], "room": "X9"}, True), ({"account_id": "A", "room": "X9"}, False),
+                        ({"room": ["X8", "X9"], "topic": ["t1", "t2"]}, True),
+                        ({"room": ["X8", "X9"], "topic": "t1"}, False)):
+        assert subject(args, root=empty, **topic)[2] is exact, args

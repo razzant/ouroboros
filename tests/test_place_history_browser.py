@@ -101,7 +101,7 @@ def test_skills_place_reader_drafts_facts_and_teardown(skills_browser, tmp_path,
         assert page.locator('dialog[open]').count() == 1
         assert sheet.locator('textarea:visible, input:visible').count() == 0
         text = sheet.locator('.place-convo').inner_text()
-        for expected in ('Ouroboros', 'System', 'Maya Private', '(you)', 'Focus started', 'Heard while Paused', 'Delivery not confirmed', 'Accepted by service; delivery not confirmed', 'Delivered', 'Delivery failed', 'Delivery outcome unknown', 'Reply held:'):
+        for expected in ('Ouroboros', 'System', 'Maya Private', '(you)', 'Focus started', 'Heard while Paused', 'Delivery not confirmed', 'Accepted by service; delivery not confirmed', 'Delivered', 'Delivery failed', 'Delivery outcome unknown', 'Reply held.'):
             assert expected in text, (expected, text)
         assert 'PRIVATE THOUGHT' not in text and 'TECHNICAL EVIDENCE' not in text
         assert sheet.locator('.is-assistant .place-convo-who').all_text_contents() == ['Ouroboros'] * sheet.locator('.is-assistant').count()
