@@ -174,8 +174,8 @@ def sections(root, rooms, named):
     out["child.sources"] = mv.working_sources_line(child.spec, child)
     for name, snapshot in (("main", main), ("alpha", project), ("child", child)):
         table = mf._elements(snapshot)
-        out[name + ".elements"] = [[step, ident, whole, short, table.stages[step, ident]]
-                                   for step, ident, whole, short in table.listed]
+        out[name + ".elements"] = [[step, ident, whole, short, table.stages[step, ident]]  # the texts by their own
+                                   for step, ident, whole, short in mf.floor_elements(snapshot)]  # reader, not the table
         taken: set = set()
         for stage in memory_forms.STAGES:  # the ladder, one stage after another, as a tightening window walks it
             added = {(step, ident) for step, ident, *_ in table.listed if table.stages[step, ident] == stage}
