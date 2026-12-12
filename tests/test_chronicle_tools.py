@@ -30,6 +30,7 @@ from ouroboros.tools.chronicle import (
 from ouroboros.tools.registry import ToolContext
 from tests import _dialogue as dialogue_test
 from tests._store_shared import result_exists, seed_result
+from tests._chronicle_pages import read_everything
 
 REPO = pathlib.Path(__file__).resolve().parents[1]
 LIMIT = tool_result_limit("memory_read")
@@ -39,7 +40,11 @@ LIGHT = {"kind": "helper", "route": "configured-light"}
 
 def ctx_for(root: pathlib.Path, task_id: str = "root0001", **fields) -> ToolContext:
     fields.setdefault("current_chat_id", 1)
-    return ToolContext(repo_dir=root, drive_root=root, task_id=task_id, **fields)
+    ctx = ToolContext(repo_dir=root, drive_root=root, task_id=task_id, **fields)
+    # These tests' subject is not the read floor (tests/test_chronicle_telling.py owns it): their integrating mind
+    # read what it writes over. A delegated focus keeps its real, empty record: its floor is tested here.
+    delegated = (fields.get("task_metadata") or {}).get("delegation_role") == "subagent"
+    return ctx if delegated else read_everything(ctx)
 
 
 def ts(n: int) -> str:
@@ -1586,8 +1591,17 @@ def test_a_receipt_read_that_fails_after_the_commit_answers_saved_with_the_recor
         monkeypatch.setattr(fr, "_own_size", lambda *_a, **_k: (_ for _ in ()).throw(OSError("unreadable")))
     elif kind == "part":  # the members' reads by id, after the part is saved
         monkeypatch.setattr(fr, "_read", lambda *_a: (_ for _ in ()).throw(OSError("index unreadable")))
-    else:
-        monkeypatch.setattr(ChronicleStore, "get", lambda *_a: (_ for _ in ()).throw(OSError("index unreadable")))
+    else:  # every read by id once the record is saved (the read floor reads an account's sources before it)
+        saved, get, commit = [], ChronicleStore.get, ChronicleStore._commit
+
+        def committed(self, *a, **kw):
+            result = commit(self, *a, **kw)
+            saved.append(result)
+            return result
+
+        monkeypatch.setattr(ChronicleStore, "_commit", committed)
+        monkeypatch.setattr(ChronicleStore, "get", lambda self, ident: (_ for _ in ()).throw(OSError("index unreadable"))
+                            if saved else get(self, ident))
     args = {"page": dict(text="Next.", covers={"from": addr(rows[1]), "to": addr(rows[1])}),
             "part": dict(text="One.", member_ids=[page], room_id="1", expected_sequence=head),
             "account": dict(text="About it.", sources=[page]),

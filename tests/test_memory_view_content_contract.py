@@ -32,6 +32,7 @@ from ouroboros.tools.chronicle import _chronicle_write, _memory_mark
 from ouroboros.tools.registry import ToolContext, ToolRegistry
 from tests._memory_view_context import section
 from tests.test_cache_optimization import _make_env_and_memory
+from tests._chronicle_pages import read_everything
 
 
 def _text(messages):
@@ -175,7 +176,7 @@ def world(tmp_path, monkeypatch):
 
     result = SimpleNamespace(env=env, memory=memory, tasks=tasks, rows=rows, alpha=alpha, beta=beta, quiet=quiet)
     ctx = _context(result, tasks["root"])
-    page = json.loads(_chronicle_write(ctx, kind="page", room_id="1",
+    page = json.loads(_chronicle_write(read_everything(ctx), kind="page", room_id="1",
                       text="I checked the copper bridge yesterday; its eastern support is sound.",
                       covers={"from": format_address(row_address(rows["sealed-human"])),
                               "to": format_address(row_address(rows["sealed-reply"]))}))

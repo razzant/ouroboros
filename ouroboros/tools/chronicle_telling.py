@@ -38,7 +38,7 @@ from ouroboros.dialogue_provenance import row_class
 from ouroboros.memory_reading import record_of
 from ouroboros.tool_call_log import chronicle_lead_metadata
 from ouroboros.tools.chronicle_coverage import (_arg_error, _expand, _published, _quote_resolver, _refused, _room,
-                                                host_stamp, page_room_label)
+                                                host_stamp, opening_refs, page_room_label)
 
 Entry = Tuple[Dict[str, Any], Dict[str, Any], int]
 _STANDING = ("page", "part", "legacy", "telling")  # what {tellings_of} lists of a room; an account is named by id
@@ -223,11 +223,8 @@ def write_telling(ctx: Any, root: Path, store: ChronicleStore, author: Dict[str,
         if (room, "note:" + note) in sealed:
             left.setdefault("held", []).append({"id": note, "kind": "note", "holder": sealed[room, "note:" + note]})
     # --- the read floor ------------------------------------------------------------------------------------------
-    meta = getattr(ctx, "task_metadata", None) if isinstance(getattr(ctx, "task_metadata", None), Mapping) else {}
-    opening = [str(ref["row_sha256"]) for ref in (meta.get("origin_message_ref"), meta.get("admitted_opening_ref"))
-               if isinstance(ref, Mapping) and ref.get("row_sha256")]
     sorted_rows = coverage.sort_rows(root, reading, author, [(key[0], entry) for key, entry in picked.items()
-                                                             if key not in sealed], lineage, opening)
+                                                             if key not in sealed], lineage, opening_refs(ctx))
     for name in (coverage.UNREAD, coverage.RUNNING):
         left.setdefault(name, []).extend(_span(room, entries) for room, entries in _by_room(sorted_rows[name]).items())
     taken = sorted_rows[coverage.READ] + sorted_rows[coverage.GIST]

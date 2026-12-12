@@ -119,8 +119,11 @@ def page_lines(record: Mapping[str, Any], rows: Iterable[Any], *, root: Any) -> 
     works = {str(row.get("root_task_id") or row.get("task_id")) for _a, row, _p in rows
              if row.get("root_task_id") or row.get("task_id")}
     read = {str(a["row_sha256"]): (None, _row_words(row, root=root)) for a, row, _p in rows} if shas else None
+    gist = covers.get("through_gist") or {}
     return [f"this page covers rows by room: {by_room(Counter(room_of.get(sha, room) for sha in shas))}; "
             f"{_n(len(covers.get('note_ids') or ()), 'note')}; {_n(len(works), 'work')} among its rows",
+            *([f"{_n(gist['count'], 'row')} of them taken through the gist of their finished work, not as rows read: "
+               + ", ".join(f"task {task}" for task in gist.get("task_ids") or ())] if gist.get("count") else []),
             _own_size(record, "row", read)]
 
 

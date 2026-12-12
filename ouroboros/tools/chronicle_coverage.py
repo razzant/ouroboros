@@ -150,6 +150,30 @@ def _note_covers(root: Path, room: str, ids: Any) -> tuple:
     return covers, {"rows": 0, "notes": len(notes), "by_author": {}}, []
 
 
+def opening_refs(ctx: Any) -> List[str]:
+    """The row digests of the opening this work was delivered (its origin message and its admitted opening): the
+    writer's own, with its work's rows, under the read floor (``memory_coverage.sort_rows``)."""
+    meta = getattr(ctx, "task_metadata", None)
+    meta = meta if isinstance(meta, dict) else {}
+    return [str(ref["row_sha256"]) for ref in (meta.get("origin_message_ref"), meta.get("admitted_opening_ref"))
+            if isinstance(ref, dict) and ref.get("row_sha256")]
+
+
+def record_left(store: ChronicleStore, reading: Any, author: Any, found: Any, wanted: Any = None) -> Optional[Dict[str, Any]]:
+    """None when the writer knows this record at the revision asked (``memory_coverage.knows``; a revision later
+    than the one it read is not known), else what a refusal names: its id, its kind and its exact reader."""
+    from ouroboros.memory_coverage import knows
+
+    shown = store.interpret([found], sources=False)[0]
+    versions = [found["id"], *(fix["id"] for fix in shown.get("corrections") or ())]
+    read_at = (reading.get("revisions") or {}).get(found["id"])
+    later = wanted in versions and read_at in versions and versions.index(wanted) > versions.index(read_at)
+    if knows(reading, author, found) and not later:
+        return None
+    at = f", revision='{wanted}'" if wanted else ""
+    return {"id": found["id"], "kind": found["kind"], "reader": f"memory_read(node_id='{found['id']}'{at})"}
+
+
 def _conversation_rows(root: Path, room: str, to_addr: Any) -> Tuple[str, List[Tuple[Dict[str, Any], Dict[str, Any], int, str]]]:
     """``(conversation key, [(address, row, pos, room)])``: the open rows, up to the row ``to_addr`` names, of every
     room of that row's conversation (``memory_view_conversations.conversation_of``: a place conversation without its
@@ -180,7 +204,7 @@ def _page_covers_hint(room: str) -> str:
     return (f"If available, memory_read(room_id={room!r}, rows=true) prints row addresses; narrow by period or "
             "task_id if needed. Use covers={from, to} only if your page retells the entire inclusive room range. "
             "Use {task_ids} for selected tasks or {note_ids} for notes. {to} covers the open room rows up to "
-            "that address; {to, conversation: true} the conversation's; a helper's, those it was shown or read.")
+            "that address; {to, conversation: true} the conversation's; each only what its author was shown or read.")
 
 
 def _expand(root: Path, room: str, lineage: Dict[str, Any], *, from_addr: Any = None, to_addr: Any = None,

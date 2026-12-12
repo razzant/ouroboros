@@ -29,6 +29,7 @@ from ouroboros.tools.registry import ToolContext
 from tests import _memory_inventory_shared as shared
 from tests._memory_view_context import blocks, room_text, world
 from tests._store_shared import seed_result
+from tests._chronicle_pages import read_everything
 
 PRESENCE = {"presence": {"binding_id": "b1", "event": {"provider": "telegram", "conversation_id": "c1"}}}
 CHILD = {"delegation_role": "subagent", "parent_task_id": "t1", "root_task_id": "t1"}
@@ -226,7 +227,7 @@ def test_showing_reading_sealing_and_a_fitted_window_never_release_it(tmp_path):
     assert json.loads(shown) == {key: _late_marks(tmp_path)[0]["target_ref"][key]
                                  for key in ("kind", "root", "path", "size", "sha256", "task_id")}
     rows = memory_inventory.open_room_rows(tmp_path, "1")
-    sealed = json.loads(_chronicle_write(ctx, kind="page", text="Main so far, sealed.",
+    sealed = json.loads(_chronicle_write(read_everything(ctx), kind="page", text="Main so far, sealed.",
                                          covers={"to": chat_chain.format_address(rows[-1][0])}))
     assert sealed["ok"], sealed
     snapshot = mv.capture_memory_view(tmp_path, task, mv.view_spec_for_task(task, tmp_path))

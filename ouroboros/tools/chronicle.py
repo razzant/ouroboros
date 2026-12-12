@@ -30,6 +30,14 @@ the mind's ``decision``; its note, correction, decision, account or selection is
 refused ``not_integrator`` before anything is read or written, and so is its part
 over records other than legacy sections and its own drafts.
 
+One read floor binds every writer of every kind (``memory_coverage``): a page seals the
+rows and notes its author was shown whole or read (its own work's rows and opening, and a
+finished work's rows through that work's gist carried whole, included), leaves the rest
+open and names it with exact readers; a part, an account and a shown selection are
+refused ``not_read`` with the readers when they name a record their author has not read.
+Hiding an account and every withdrawal need no re-read. Records already written keep
+their reading.
+
 A ``telling`` is one text that stands in place of what it retells, rows of any rooms and
 earlier records alike (``tools.chronicle_telling``): its writer, whoever it is, takes only
 what it was shown whole or read and what no other acting record holds, and the receipt
@@ -74,7 +82,7 @@ from ouroboros.dialogue_provenance import (memory_row_header, quote_parts, quote
 from ouroboros.knowledge import focus_signature
 from ouroboros.mark_anchors import anchor_problem, describe as describe_anchor
 from ouroboros import memory_fold_receipt as receipts
-from ouroboros.memory_coverage import NotShown, bound_delegated, foldable
+from ouroboros.memory_coverage import NotShown, bound, foldable
 from ouroboros.memory_reading import note_node, note_read, record_of, row_window_fingerprint
 from ouroboros.memory_view_account import selection_facts, source_change_lines, told_by
 from ouroboros.store import StoreError
@@ -83,7 +91,8 @@ from ouroboros.tool_call_log import chronicle_lead_metadata
 from ouroboros.tools.arg_feedback import with_argument_notes
 from ouroboros.tools.chronicle_coverage import (  # noqa: F401  (the tool's import surface: the fallback writer, tests)
     _NotActivated, _activated, _arg_error, _existing_store, _expand, _failure, _not_activated, _page_covers_hint,
-    _published, _quote_resolver, _refused, _reply, _room, _root, check_quotes, host_stamp, page_covers, page_room_label)
+    _published, _quote_resolver, _refused, _reply, _room, _root, check_quotes, host_stamp, opening_refs, page_covers,
+    page_room_label, record_left)
 from ouroboros.tools.chronicle_telling import write_telling
 from ouroboros.tools.registry import ToolEntry
 from ouroboros.tools.tool_result import ToolResult, _publish_tool_result, completed_local_read
@@ -106,9 +115,10 @@ def publish_covered_page(root: Path, store: ChronicleStore, author: Dict[str, An
     """Expand a page's covers (``_expand``) and publish it: ``(result, covers, coverage facts, host stamp, the rows read)``, as
     ``chronicle_write(kind='page')`` and ``close_project`` (its closing note, ``closes_project``: the notice it posts
     after the page, ``closure_delivery``, is linked below it) write one. An unresolved bound raises
-    ``chat_chain.RowAddressError``; covers that name nothing open raise ``ValueError``. A delegated writer's covers
-    (``reader``: its tool context) keep only the rows and notes it was shown whole or read and no running work
-    (``memory_coverage.bound_delegated``): ``coverage_facts.left_open`` names the rest, and none left is ``NotShown``."""
+    ``chat_chain.RowAddressError``; covers that name nothing open raise ``ValueError``. A writer's covers
+    (``reader``: its tool context, whose reading record is read) keep only the rows and notes it was shown whole or
+    read (``memory_coverage.bound``; a delegated writer's, no running work): ``coverage_facts.left_open`` names the
+    rest, and none left is ``NotShown``. Without ``reader`` nothing is bounded (Project close, as before)."""
     from contextlib import nullcontext
 
     from ouroboros.store_bindings import one_read  # D15->D17 is lazy-only
@@ -120,7 +130,7 @@ def publish_covered_page(root: Path, store: ChronicleStore, author: Dict[str, An
                                       task_ids=covers_arg.get("task_ids"), note_ids=covers_arg.get("note_ids"),
                                       conversation=covers_arg.get("conversation") is True)
         if reader is not None:
-            covers, rows, left = bound_delegated(root, record_of(reader), room, covers, rows, lineage)
+            covers, rows, left = bound(root, record_of(reader), author, room, covers, rows, lineage, opening_refs(reader))
             facts = {**facts, "rows": len(rows), "notes": len(covers["note_ids"]), "left_open": left,
                      **({"rooms": len(covers["rooms"])} if covers.get("rooms") else {}),
                      "by_author": dict(sorted(Counter(row_author(r, pos=p, **lineage)["kind"] for _a, r, p in rows).items()))}
@@ -154,10 +164,9 @@ def _write_page(ctx: Any, root: Path, store: ChronicleStore, author: Dict[str, A
         result, covers, facts, stamp, rows = publish_covered_page(root, store, author, room, a["text"],
                                                             covers_arg, quotes=a["quotes"] or (),
                                                             expected_sequence=a["expected_sequence"],
-                                                            reader=ctx if author["kind"] == "helper" else None,
-                                                            **chronicle_lead_metadata())
+                                                            reader=ctx, **chronicle_lead_metadata())
     except NotShown as exc:
-        return _refused(ctx, "not_read", "No page was written: a delegated writer seals only the rows and notes it "
+        return _refused(ctx, "not_read", "No page was written: a page seals only the rows and notes its author "
                         "was shown whole or read; read rows with memory_read(rows=true) and notes with "
                         "memory_read(node_id=…) first", left_open=exc.left)
     except chat_chain.RowAddressError as exc:
@@ -167,6 +176,7 @@ def _write_page(ctx: Any, root: Path, store: ChronicleStore, author: Dict[str, A
         return _published(ctx, result)
     statuses = Counter(entry["status"] or "unknown" for entry in stamp["tasks"])
     return _published(ctx, result, rows=covers["count"], notes=len(covers["note_ids"]), coverage_facts=facts,
+                      through_gist=covers.get("through_gist"),
                       rooms=sorted(covers["rooms"]) if covers.get("rooms") else None,
                       first=chat_chain.format_address(covers["first"]) if covers["first"] else None,
                       last=chat_chain.format_address(covers["last"]) if covers["last"] else None,
@@ -174,20 +184,31 @@ def _write_page(ctx: Any, root: Path, store: ChronicleStore, author: Dict[str, A
                           result.record, lambda: receipts.page_lines(result.record, rows, root=root)))
 
 
+def _unread(store: ChronicleStore, reading: Dict[str, Any], author: Dict[str, Any], refs: Iterable[Any]) -> List[Dict[str, Any]]:
+    """Of the records a part, an account or a selection names (ids, or ``{id, revision}``), those its author does
+    not know under the read floor (``record_left``), each with its exact reader. One the chronicle does not hold is
+    left to the store's own refusal."""
+    named = [(str(ref.get("id") or ""), ref.get("revision")) if isinstance(ref, dict) else (str(ref), None) for ref in refs]
+    return [left for ident, wanted in named if (found := store.get(ident)) is not None
+            and (left := record_left(store, reading, author, found, wanted)) is not None]
+
+
 def _write_part(ctx: Any, root: Path, store: ChronicleStore, author: Dict[str, Any], a: Dict[str, Any]) -> str:
     members = a["member_ids"]
     if not isinstance(members, list) or not members:
         return _arg_error(ctx, "a part needs member_ids: adjacent records of one lower level of one room")
-    foreign, unshown = foldable(store, author, members, record_of(ctx)) if author["kind"] == "helper" else ([], [])
+    reading = record_of(ctx)
+    foreign = foldable(store, author, members, reading)[0] if author["kind"] == "helper" else []
     if foreign:  # the mind's pages and other writers' records are folded by the integrating mind
         return _refused(ctx, "not_integrator",
                         f"a delegated {author['focus']['role']} folds into its draft part only legacy sections and "
                         "its own drafts; folding other records is the integrating mind's to do, so put it in your "
                         "report. Nothing was written", conflict_ids=foreign)
-    if unshown:  # a legacy section it was never shown whole nor read
-        return _refused(ctx, "not_read", "No part was written: a delegated writer folds only its own drafts and "
-                        "sections it was shown whole or read; read them with memory_read(node_id=…) first",
-                        conflict_ids=unshown)
+    unread = _unread(store, reading, author, members)
+    if unread:  # its members are adjacent, so an unread one is never dropped silently: the part is the next call
+        return _refused(ctx, "not_read", "No part was written: a part folds only records its author wrote in this "
+                        "work or was shown whole or read; read them with memory_read(node_id=…) first",
+                        conflict_ids=[item["id"] for item in unread], left={"unread": unread})
     room = a["room_id"]
     if room is None or str(room).strip() == "":
         first = store.get(str(members[0]))  # the members' own room unless one is named
@@ -244,6 +265,17 @@ def _write_account(ctx: Any, root: Path, store: ChronicleStore, author: Dict[str
     sources = a["sources"]
     if not isinstance(sources, list) or not sources:
         return _arg_error(ctx, "an account needs sources: the records it is based on, each {id, revision?} or an id")
+    reading = record_of(ctx)
+    unread = _unread(store, reading, author, sources)
+    if unread:
+        return _refused(ctx, "not_read", "No account was written: an account is based on the exact versions its author "
+                        "read; read each source with its reader first", conflict_ids=[item["id"] for item in unread],
+                        left={"unread": unread})
+    read_at = reading.get("revisions") or {}  # a source named without a revision stands at the one its author read
+    unversioned = [each if isinstance(each, str) else each.get("id") if isinstance(each, dict) and not each.get("revision")
+                   else None for each in sources]
+    sources = [{"id": ident, "revision": read_at[ident]} if ident and read_at.get(ident) else each
+               for each, ident in zip(sources, unversioned)]
     result = store.publish_account(room_id=_room(ctx, root, a["room_id"]), text=a["text"], sources=sources, author=author,
                                    quotes=a["quotes"] or (), quote_resolver=_quote_resolver(root, row_lineage(root)))
     return _published(ctx, result, sources=len(sources) if result.ok else None, effect=receipts.fold_receipt(
@@ -258,6 +290,11 @@ def _write_selection(ctx: Any, root: Path, store: ChronicleStore, author: Dict[s
     if not isinstance(replaces, list):
         return _arg_error(ctx, "replaces is a list of record ids the account tells in its place")
     shown = True if a["shown"] is None else a["shown"]
+    unread = _unread(store, record_of(ctx), author, replaces) if shown else []
+    if unread:  # hiding an account needs no re-read; showing it in place of a record does
+        return _refused(ctx, "not_read", "No selection was written: an account is shown in place of records its author "
+                        "wrote in this work or was shown whole or read; read them with memory_read(node_id=…) first",
+                        conflict_ids=[item["id"] for item in unread], left={"unread": unread})
     result = store.select_account(str(a["target_id"]), replaces=[str(r) for r in replaces], author=author,
                                   reason=str(a["reason"] or ""), shown=shown)
     if not result.ok:
@@ -1113,7 +1150,7 @@ def chronicle_tools() -> List[ToolEntry]:
         "room_id": room,
         "text": {"type": "string", "description": "The record in my own words. No length limit; it is read back through memory_read pages."},
         "covers": {"type": "object", "additionalProperties": False,
-                   "description": "page: {from, to} row addresses (inclusive), {to} alone (this room's still-open rows up to it), {to, conversation: true} (the still-open rows up to it of every room of that row's conversation — a repository, a channel, a group — each sealed in its own room), {task_ids} (those tasks' rows and bound owner words), or {note_ids} (selected notes of this room, even without open rows). The host expands the exact coverage (a helper's: only rows and notes it was shown whole or read) and stamps each covered task with its recorded outcome; a page names what it did not re-read. Already sealed members are refused. Pages never release marks.",
+                   "description": "page: {from, to} row addresses (inclusive), {to} alone (this room's still-open rows up to it), {to, conversation: true} (the still-open rows up to it of every room of that row's conversation — a repository, a channel, a group — each sealed in its own room), {task_ids} (those tasks' rows and bound owner words), or {note_ids} (selected notes of this room, even without open rows). The host expands the exact coverage (only rows and notes its author was shown whole or read) and stamps each covered task with its recorded outcome; a page names what it did not re-read. Already sealed members are refused. Pages never release marks.",
                    "properties": {"from": address, "to": address, "conversation": {"type": "boolean"},
                                   "task_ids": {"type": "array", "items": string},
                                   "note_ids": {"type": "array", "items": string, "minItems": 1, "uniqueItems": True}}},
