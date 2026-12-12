@@ -260,7 +260,7 @@ def test_the_answer_after_an_owner_wait_gets_the_same_facts_from_its_own_recorde
     from dataclasses import replace
     from types import SimpleNamespace
 
-    from ouroboros import fallback_cooldown, loop, loop_transport
+    from ouroboros import loop, loop_transport
     from ouroboros.primary_route_observation import PRIMARY_CALL_KEY
     from tests.test_model_wait_controls import _loop_tools
     from tests.test_quota_rotation_fallback import RESET
@@ -269,7 +269,6 @@ def test_the_answer_after_an_owner_wait_gets_the_same_facts_from_its_own_recorde
     tools = _loop_tools(ctx, owner)
     tools._ctx.primary_route = {"model": ctx.active_model, "use_local": False, "role": "main"}
     monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", "openai::one,openai::two")
-    monkeypatch.setattr(fallback_cooldown, "is_cooling_down", lambda *_args: False)
     # As the real rebind does, the rebound plan carries the role it was rebound for (the adopted route's own role).
     monkeypatch.setattr(loop, "_rebind_context_fit_plan",
                         lambda plan, *_a, **kw: (replace(plan, model_role=kw.get("model_role") or plan.model_role), "max"))
@@ -370,7 +369,7 @@ def test_a_wait_card_choice_never_lends_an_earlier_binding_its_primary_call(main
     now; the round-1 call stays the earlier binding's unless the owner chose that same binding again."""
     from copy import deepcopy
 
-    from ouroboros import fallback_cooldown, loop
+    from ouroboros import loop
     from ouroboros.llm_attempt import _attempt_request, _candidate_before_dispatch
     from ouroboros.model_slots import MODEL_ACCOUNTS_KEY
     from ouroboros.primary_route_observation import PRIMARY_CALL_KEY
@@ -382,7 +381,6 @@ def test_a_wait_card_choice_never_lends_an_earlier_binding_its_primary_call(main
     monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-a"}))
     monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", API_FALLBACK)
     monkeypatch.setenv("OUROBOROS_TASK_REVIEW_MODE", "off")
-    monkeypatch.setattr(fallback_cooldown, "is_cooling_down", lambda *_args: False)
     tools = ctx.tools = _loop_tools(ctx, owner)
     tools._ctx.primary_route = {"model": MODEL, "use_local": False, "role": "main"}
     engine = chosen == MODEL  # the moved primary still sends through the engine
@@ -463,7 +461,7 @@ def test_an_adopted_route_names_the_account_its_own_call_requested(main_call, mo
     account its request carried, the owner pins account-b in Settings. The adoption row and the acting model's
     facts name what that request carried (Auto stays Auto, never the account the engine reports serving it); the
     newer setting speaks only for later sends."""
-    from ouroboros import fallback_cooldown, loop
+    from ouroboros import loop
     from ouroboros.model_slots import MODEL_ACCOUNTS_KEY, model_role_option
     from tests.test_llm_claudexor import MODEL, ROUTE, result
     from tests.test_model_wait_controls import _loop_tools
@@ -472,7 +470,6 @@ def test_an_adopted_route_names_the_account_its_own_call_requested(main_call, mo
     monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"fallback": [sent]}))
     monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", MODEL)
     monkeypatch.setenv("OUROBOROS_TASK_REVIEW_MODE", "off")
-    monkeypatch.setattr(fallback_cooldown, "is_cooling_down", lambda *_args: False)
     monkeypatch.setattr(llm_probe, "upstream_transport_reachable", lambda *_a, **_kw: {})
     tools = ctx.tools = _loop_tools(ctx, owner)
     tools._ctx.task_id, tools._ctx.primary_route = ctx.task_id, {"model": API_FALLBACK, "use_local": False, "role": "main"}
@@ -634,7 +631,7 @@ def test_a_refusal_without_its_own_attempt_row_borrows_no_earlier_attempts_field
     attempt's row (of another kind, or of the same kind) lends it no status, time or text."""
     from copy import deepcopy
 
-    from ouroboros import fallback_cooldown, loop
+    from ouroboros import loop
     from ouroboros.llm_attempt import _attempt_request, _candidate_before_dispatch
     from ouroboros.loop_llm_call import call_llm_with_retry
     from tests.test_context_presend_fit import _large
@@ -643,7 +640,6 @@ def test_a_refusal_without_its_own_attempt_row_borrows_no_earlier_attempts_field
 
     ctx, gateway, owner, *_ = main_call
     monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", API_FALLBACK)
-    monkeypatch.setattr(fallback_cooldown, "is_cooling_down", lambda *_args: False)
     tools = ctx.tools = _loop_tools(ctx, owner)
     tools._ctx.primary_route = {"model": MODEL, "use_local": False, "role": "main"}
     unknown = kind == "provider_outcome_unknown"

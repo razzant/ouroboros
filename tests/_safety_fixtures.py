@@ -37,6 +37,7 @@ def supervisor(monkeypatch, tmp_path):
         ctx._current_llm_call_meta = {"llm_call_id": f"llm-round-{rounds[0]}"}
     reset_safety_stores()
     monkeypatch.setattr(safety, "_SAFETY_STORM_UNTIL", 0)
+    monkeypatch.setattr(safety, "_PRIMARY_STORMS", {})
     monkeypatch.setattr(safety, "_CHAIN_STORMS", {})
     monkeypatch.setattr(safety, "runtime_setting", lambda key, default=None: values.get(key, default))
     # The catalog's own reader (task snapshot or document; the real one: tests/test_task_settings_snapshot.py).
