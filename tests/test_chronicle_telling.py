@@ -330,6 +330,8 @@ def test_a_helpers_telling_is_its_draft_and_over_the_minds_page_an_offer_the_min
         assert '"reason": "not_integrator"' in refused
     assert journal(tmp_path) == before
     parent = ctx_for(tmp_path, "root0001")
+    for n, offer in enumerate(offers[:2]):  # an offer is taken by a decision once read (the test below)
+        read(parent, call_id=f"o{n}", node_id=offer)
     decided = json.loads(_chronicle_write(parent, kind="decision", target_ids=offers[:2], accepted=True, reason="I take both"))
     assert decided["ok"] and decided["decided"] == offers[:2] and len(journal(tmp_path).splitlines()) == len(before.splitlines()) + 1
     assert [store.holder_of(page) for page in pages] == [offers[0], offers[1], None]
@@ -341,6 +343,40 @@ def test_a_helpers_telling_is_its_draft_and_over_the_minds_page_an_offer_the_min
     assert waiting["reason"] == "invalid" and waiting["left"]["not_acting"][0]["id"] == offers[2]
     taken = tell(parent, text="The third, in my words.", over=[offers[2]], accept=[offers[2]], reason="taken")
     assert taken["ok"] and store.holder_of(offers[2]) == taken["node_id"] and store.holder_of(pages[2]) == offers[2]
+
+
+def test_a_decision_accepts_an_offer_only_once_its_decider_read_it(tmp_path):
+    """An offer is drawn in no view, so to accept one is to put my records under words I must have read: a decision
+    that accepts an offer needs it read, as taking it through my own telling does. Rejecting one stays free, and
+    accepting a helper's draft that already acts and stands in my story is what it was."""
+    _install(tmp_path)
+    store = ChronicleStore(tmp_path)
+    rows = [say(tmp_path, 30 + n, f"word {n}") for n in range(6)]
+    pages = [mind_page(tmp_path, 1, rows[n], rows[n], f"Page {n}.") for n in range(3)]
+    kid = ctx_for(tmp_path, "kid00001", meta=CHILD)
+    read_rows(kid, 1, rows[4], rows[5])
+    draft = tell(kid, text="What I saw.", over=[{"from": _addr(rows[4]), "to": _addr(rows[5])}])["node_id"]
+    offers = []
+    for n, page in enumerate(pages):
+        read(kid, call_id=f"p{n}", node_id=page)
+        offers.append(tell(kid, text=f"Page {n}, said better.", over=[page])["node_id"])
+    parent, before = ctx_for(tmp_path, "root0001"), journal(tmp_path)
+    for args in ({"target_id": offers[0]}, {"target_ids": offers[:2]}, {"target_ids": [draft, offers[1]]}):
+        unread = json.loads(_chronicle_write(parent, kind="decision", accepted=True, reason="I take it", **args))
+        named = [offers[1]] if draft in args.get("target_ids", ()) else offers[:len(args.get("target_ids", "x"))]
+        assert (unread["ok"], unread["reason"], unread["conflict_ids"]) == (False, "not_read", named), unread
+        assert [item["reader"] for item in unread["left"]["unread"]] == [f"memory_read(node_id='{o}')" for o in named]
+    assert journal(tmp_path) == before and [store.holder_of(page) for page in pages] == [None, None, None]
+    # Read, each is taken; the one never read is still refused.
+    read(parent, call_id="o0", node_id=offers[0])
+    assert json.loads(_chronicle_write(parent, kind="decision", target_id=offers[0], accepted=True, reason="read"))["ok"]
+    assert store.holder_of(pages[0]) == offers[0]
+    assert '"reason": "not_read"' in _chronicle_write(parent, kind="decision", target_id=offers[1], accepted=True, reason="x")
+    # The other direction: an acting draft is accepted as before, and an offer is rejected, without a read.
+    fresh = ctx_for(tmp_path, "root0002")
+    assert json.loads(_chronicle_write(fresh, kind="decision", target_id=draft, accepted=True, reason="matches"))["ok"]
+    assert json.loads(_chronicle_write(fresh, kind="decision", target_id=offers[1], accepted=False, reason="not this"))["ok"]
+    assert store.interpret([store.get(offers[1])])[0]["status"] == "rejected" and store.holder_of(pages[1]) is None
 
 
 def test_a_wake_is_told_of_a_telling_a_helpers_draft_and_an_offer_each_as_what_it_is(tmp_path):

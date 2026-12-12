@@ -244,6 +244,16 @@ def _write_decision(ctx: Any, root: Path, store: ChronicleStore, author: Dict[st
     if not (a["target_id"] or several) or not isinstance(a["accepted"], bool):
         return _arg_error(ctx, "a decision needs target_id (a page, part or telling) or target_ids, accepted "
                                "true/false and a reason")
+    if a["accepted"]:
+        # An offer is drawn in no view: accepting one puts records under words its decider must have read, as taking
+        # it through one's own telling does (``chronicle_telling``). A draft that already acts stands in the story.
+        pending = [found["id"] for target in several or [a["target_id"]] if (found := store.get(str(target))) is not None
+                   and found.get("kind") == "telling" and store.interpret([found], sources=False)[0].get("status") == "candidate"]
+        unread = _unread(store, record_of(ctx), author, pending)
+        if unread:
+            return _refused(ctx, "not_read", "Nothing was decided: an offer takes what it names once accepted, and it "
+                            "is accepted only by a focus that read it; read it with memory_read(node_id=…) first",
+                            conflict_ids=[item["id"] for item in unread], left={"unread": unread})
     if not several:
         result = store.decide(str(a["target_id"]), a["accepted"], author, str(a["reason"] or ""))
         return _published(ctx, result, effect=receipts.fold_receipt(
