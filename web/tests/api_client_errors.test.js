@@ -84,8 +84,8 @@ test('an unreadable OK body keeps its placeholder for ordinary callers and is an
         });
         // All nine Storage methods opt in; a method added later without it stays the placeholder reader.
         const storageCalls = [() => apiClient.storage(), () => apiClient.measureStorage(),
-            () => apiClient.cancelStorageMeasure(), () => apiClient.previewStorageFree(),
-            () => apiClient.freeStorage('p', ['g']), () => apiClient.freeStorageItems('p', ['a']),
+            () => apiClient.cancelStorageMeasure(), () => apiClient.previewStorageFree(), () => apiClient.measureStorageFree('p'),
+            () => apiClient.freeStorage('p', { groups: ['g'] }),
             () => apiClient.freeStorageManual('p', ['a'], true),
             () => apiClient.storageFreeItems({ plan: 'p', view: 'pool' }), () => apiClient.cancelStorageFree()];
         assert.equal(storageCalls.length, Object.keys(apiClient).filter((name) => /^storage|Storage/.test(name)).length);

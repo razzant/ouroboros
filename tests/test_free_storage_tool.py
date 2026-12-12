@@ -17,8 +17,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from ouroboros import maintenance_jobs, owner_keep, store_import
+from ouroboros import maintenance_jobs, owner_keep, storage_free, store_import
 from ouroboros.storage_free import REQUEST_JOB, FreeSpace
+from ouroboros.storage_free_view import request_sentence
 from tests.test_storage_free import OLD, _drives, _fake_sizer, _guard, _join
 
 
@@ -40,7 +41,7 @@ def test_the_minds_request_frees_what_the_owners_press_would_and_keeps_the_rest_
                             ("kept", "headless", "completed", OLD)])
     assert owner_keep.set_owner_keep(root, "kept", keep=True, source={"basis": "test"})["keep"] is True
     monkeypatch.setattr("ouroboros.server_maintenance.DATA_DIR", root)
-    _fake_sizer(monkeypatch)
+    spawned = _fake_sizer(monkeypatch)
     owner = FreeSpace(live=lambda task_id: probes.get(task_id, False), guard=_guard)
     if run_first:  # the run finishes and writes the receipt before the preview thread goes on
         real_start = owner.start
@@ -63,6 +64,9 @@ def test_the_minds_request_frees_what_the_owners_press_would_and_keeps_the_rest_
     assert len(said) == 1 and said[0].startswith("Free space (mind:task-9): ") and "free now" in said[0]
     assert "run stopped" not in said[0] and "run failed" not in said[0]
     assert "removed 1 (" in said[0] or "moved 1 aside (" in said[0], said  # moved into the custody trash: the child deletes it
+    # The run never waits for sizes: report the missing count, not zero.
+    assert not spawned and receipt["preview"]["pool"]["bytes"] is None and receipt["outcome"]["bytes_complete"] is False
+    assert "(size not counted)" in said[0] and "0.0 GB" not in said[0].split("free now")[0], said
     rows = [json.loads(line) for line in (root / "logs" / "events.jsonl").read_text(encoding="utf-8").splitlines()]
     event, = [row for row in rows if row["type"] == "storage_free"]
     assert event["report"]["actor"] == "mind:task-9" and event["report"]["removed_ids"] + event["report"]["deleting_ids"] == ["direct:done"]
@@ -73,7 +77,9 @@ def test_a_dry_run_removes_nothing_and_a_second_request_waits_its_turn(tmp_path,
     probes = _drives(root, [("done", "direct", "completed", OLD)])
     monkeypatch.setattr("ouroboros.server_maintenance.DATA_DIR", root)
     hold = threading.Event()
-    _fake_sizer(monkeypatch, hold=hold)
+    named = storage_free._name_items
+    monkeypatch.setattr(storage_free, "_name_items", lambda *args: (hold.wait(10), named(*args)))  # the listing holds
+    spawned = _fake_sizer(monkeypatch)
     owner = FreeSpace(live=lambda task_id: probes.get(task_id, False), guard=_guard)
     said = []
     assert owner.request(root, tmp_path, actor="mind:a", request_id="dry-1", dry_run=True, notify=said.append)["started"]
@@ -83,12 +89,17 @@ def test_a_dry_run_removes_nothing_and_a_second_request_waits_its_turn(tmp_path,
     assert (busy["request_id"], busy["state"], busy["refusal"]) == ("busy-1", "failed", "busy"), "the refusal is a receipt too"
     hold.set()
     _join(owner)
+    view = owner.projection(root)
+    assert view["plan"] and (view["state"], view["operation"]) == ("ready", None), "looked at, it is the owner's list to read"
     assert (root / "task_drives" / "done").is_dir(), "a dry run removes nothing"
     receipt = maintenance_jobs.job(root, REQUEST_JOB)
     assert (receipt["request_id"], receipt["state"]) == ("dry-1", "done") and "outcome" not in receipt
     assert receipt["preview"]["pool"]["count"] == 1
     assert receipt["preview"]["groups"], "dry_run still reports saved groups for the owner's manual review"
-    assert said == [f"Free space (mind:a): looked only; 1 items could go, {receipt['preview']['pool']['bytes'] / 1e9:.1f} GB."]
+    folders = next(group for group in receipt["preview"]["groups"] if group["id"] == "work_folders")
+    assert [(item["id"], item["bytes"]) for item in folders["items"]] == [("direct:done", None)], "named, never sized"
+    assert not spawned and receipt["preview"]["pool"]["bytes"] is None, "a dry run looks, it never counts"
+    assert said == ["Free space (mind:a): looked only; 1 item could go, size not counted."]
     assert owner.request(root, tmp_path, actor="mind:a", request_id="dry-1", notify=said.append) == {"started": False, "reason": "duplicate"}
 
 
@@ -100,9 +111,81 @@ def test_an_empty_pool_is_a_receipt_that_says_so(tmp_path, monkeypatch):
     owner = FreeSpace(live=lambda task_id: probes.get(task_id, False), guard=_guard)
     answer, said = _request(owner, root, tmp_path, request_id="empty-1")
     assert answer["started"] and (root / "task_drives" / "live").is_dir()
+    view = owner.projection(root)
+    assert view["plan"] and (view["state"], view["operation"], view["run"]) == ("ready", None, None), "no run follows: the list is shown"
     receipt = maintenance_jobs.job(root, REQUEST_JOB)
     assert receipt["refusal"] == "nothing_selected" and receipt["preview"]["pool"]["count"] == 0
     assert said == ["Free space (mind:task-9): not run, nothing selected."]
+
+
+def _held_listing(root, monkeypatch, **seams):
+    """The mind's request with its listing held, and each method in SEAMS told before it runs: the owner, the
+    ``operation`` a page reads meanwhile, and the event that lets the listing go on."""
+    probes = _drives(root, [("done", "direct", "completed", OLD)])
+    monkeypatch.setattr("ouroboros.server_maintenance.DATA_DIR", root)
+    go, named = threading.Event(), storage_free._name_items
+    monkeypatch.setattr(storage_free, "_name_items", lambda *args: (go.wait(10), named(*args)))
+    owner = FreeSpace(live=lambda task_id: probes.get(task_id, False), guard=_guard)
+    for name, told in seams.items():
+        def call(*args, _real=getattr(owner, name), _told=told, **kwargs):
+            _told(owner)
+            return _real(*args, **kwargs)
+
+        monkeypatch.setattr(owner, name, call)
+    assert owner.request(root, root.parent, actor="mind:task-9", request_id="req-1")["started"]
+    view = owner.projection(root)
+    assert view["state"] == "listing" and view["operation"]
+    return owner, view["operation"], go
+
+
+def test_no_choice_is_offered_between_the_minds_list_and_its_run_and_one_operation_spans_both(tmp_path, monkeypatch):
+    """A poll that lands when the mind's list is complete and its run has not begun still reads the listing: no plan, so
+    no page offers a choice just before the run makes it. The run keeps the listing's ``operation``: a page that polls
+    follows one piece of work. Whatever starts next has an ``operation`` of its own."""
+    root, seen = tmp_path / "data", []
+    owner, operation, go = _held_listing(root, monkeypatch, start=lambda owner: seen.append(owner.projection(root)),
+                                         _free_drives=lambda owner: seen.append(owner.projection(root)))
+    go.set()
+    _join(owner)  # the listing's thread, then the run's
+    _join(owner)
+    between, running = seen
+    assert (between["state"], between["operation"], between["run"]) == ("listing", operation, None)
+    assert (between["plan"], between["version"], between["pool"], between["groups"]) == (None, None, None, [])
+    assert (running["state"], running["operation"]) == ("running", operation) and running["plan"]
+    view = owner.projection(root)
+    assert (view["state"], view["operation"], view["run"]["selected"], view["run"]["done"]) == ("done", None, 1, 1)
+    assert maintenance_jobs.job(root, REQUEST_JOB)["state"] == "done" and not (root / "task_drives" / "done").exists()
+    go.clear()
+    try:
+        assert owner.preview(root, tmp_path) is True
+        own = owner.projection(root)
+        assert own["state"] == "listing" and own["operation"] not in (None, operation)
+        assert owner.cancel(operation) is False, "a Stop meant for the mind's work never reaches the owner's next listing"
+    finally:
+        go.set()
+    _join(owner)
+    assert owner.projection(root)["state"] == "ready", "the owner's own list is offered as soon as it is complete"
+
+
+@pytest.mark.parametrize("landed", ["start", "_free_drives"], ids=["before_the_run", "in_the_run"])
+def test_a_stop_of_the_minds_listing_reaches_the_run_it_became(tmp_path, monkeypatch, landed):
+    """The page stops what it last read: the listing's ``operation``. Landing before the run begins, the run never
+    begins; landing in the run, the same id stops it before its next folder. Nothing goes and the receipt says so."""
+    root, read, answers = tmp_path / "data", [], []
+    owner, operation, go = _held_listing(
+        root, monkeypatch, **{landed: lambda owner: answers.append((owner.cancel("another"), owner.cancel(read[0])))})
+    read.append(operation)
+    go.set()
+    _join(owner)
+    _join(owner)
+    assert answers == [(False, True)] and (root / "task_drives" / "done").is_dir()
+    receipt, view = maintenance_jobs.job(root, REQUEST_JOB), owner.projection(root)
+    if landed == "start":
+        assert (receipt["state"], receipt["refusal"], view["state"], view["run"]) == ("failed", "stopped", "ready", None)
+    else:
+        assert (receipt["state"], receipt["outcome"]["stopped"], view["state"]) == ("done", True, "stopped")
+        assert (view["run"]["done"], view["run"]["not_started"]) == (0, 1)
+    assert view["operation"] is None and owner.cancel(operation) is False
 
 
 def test_a_mind_run_failure_is_a_failed_receipt_and_the_notice_says_failed(tmp_path, monkeypatch):
@@ -120,7 +203,6 @@ def test_a_mind_run_failure_is_a_failed_receipt_and_the_notice_says_failed(tmp_p
 
 def test_the_tool_emits_the_control_event_and_returns_the_receipt_it_finds(tmp_path, monkeypatch):
     from ouroboros.tools import control_storage
-    from ouroboros.storage_free import _request_sentence
 
     root = tmp_path / "data"
     root.mkdir()
@@ -142,23 +224,27 @@ def test_the_tool_emits_the_control_event_and_returns_the_receipt_it_finds(tmp_p
     assert emitted[0]["type"] == "free_storage" and "groups" not in emitted[0] and emitted[0]["task_id"] == "task-9"
     assert answer["ok"] and answer["status"] == "done" and answer["receipt"]["outcome"]["removed"] == 2
     assert answer["request_id"] == emitted[0]["request_id"] and answer["transport"] == "live"
-    owner_words = _request_sentence({"actor": "mind:task-9", "outcome": {"removed": 0, "kept": [
+    owner_words = request_sentence({"actor": "mind:task-9", "outcome": {"removed": 0, "kept": [
         {"reason": "in_use", "count": 2, "causes": [{"cause": "task_live", "count": 2}]}]}})
     assert "kept 2, Storage → Free says why" in owner_words  # the reasons' words are the Free tray's one map
     assert "in_use" not in owner_words and "task_live" not in owner_words
 
 
-@pytest.mark.parametrize("receipt,status,ok", [
-    ({"state": "failed", "outcome": {"removed": 0, "kept": [], "error": "RuntimeError"}, "error": "RuntimeError"}, "failed", False),
-    ({"state": "done", "outcome": {"removed": 1, "removed_bytes": 10 ** 9, "kept": [], "stopped": True}}, "stopped", False),
-    ({"state": "done", "outcome": {"removed": 2, "removed_bytes": 10 ** 9, "kept": []}}, "done", True),
-    ({"state": "failed", "refusal": "busy"}, "refused", False),
-    ({"state": "done", "preview": {"pool": {"count": 0}}}, "done", True),
-    ({"state": "done", "refusal": "busy", "preview": {"pool": {"count": 1}}, "finished_at": "T"}, "refused", False),
+@pytest.mark.parametrize("receipt,status,ok,event", [
+    ({"state": "failed", "outcome": {"removed": 0, "kept": [], "error": "RuntimeError"}, "error": "RuntimeError"}, "failed", False, False),
+    ({"state": "done", "outcome": {"removed": 1, "removed_bytes": 10 ** 9, "kept": [], "stopped": True}}, "stopped", False, True),
+    ({"state": "done", "outcome": {"removed": 2, "removed_bytes": 10 ** 9, "kept": []}}, "done", True, True),
+    ({"state": "done", "outcome": {"removed": 0, "deleting": 0, "stuck": 0, "failed": 0, "kept": []}}, "done", True, False),
+    ({"state": "done", "outcome": {"removed": 0, "deleting": 0, "kept": [{"reason": "in_use", "count": 1}]}}, "done", True, True),
+    ({"state": "failed", "refusal": "busy"}, "refused", False, False),
+    ({"state": "failed", "refusal": "start_failed"}, "refused", False, False),
+    ({"state": "done", "preview": {"pool": {"count": 0}}}, "done", True, False),
+    ({"state": "done", "refusal": "busy", "preview": {"pool": {"count": 1}}, "finished_at": "T"}, "refused", False, False),
 ])
-def test_the_tools_answer_follows_the_receipt(tmp_path, monkeypatch, receipt, status, ok):
+def test_the_tools_answer_follows_the_receipt(tmp_path, monkeypatch, receipt, status, ok, event):
     """A failed or stopped run is said so at the top of the answer, never ok and done; a finished one is both;
-    a refusal because Free was busy is reported to no one, and a preview is reported but is no event; the note says so."""
+    a refusal at request time (Free busy, or no thread for its listing) is reported to no one, and a preview is
+    reported but is no event, nor is a run that removed, moved, kept and failed nothing; the note says so."""
     from ouroboros.tools import control_storage
 
     root = tmp_path / "data"
@@ -174,10 +260,13 @@ def test_the_tools_answer_follows_the_receipt(tmp_path, monkeypatch, receipt, st
     answer = json.loads(control_storage._free_storage(ctx, wait_sec=5))
     assert (answer["status"], answer["ok"]) == (status, ok)
     assert answer["receipt"]["state"] == receipt["state"]
-    told = receipt.get("refusal") != "busy" or "finished_at" in receipt  # a refusal after the preview reaches Main
-    assert ("reported to the owner in Main" in answer["note"]) == told
+    told = not receipt.get("refusal") or "finished_at" in receipt  # a refusal after the preview reaches Main
+    assert ("tries to notify the owner in Main" in answer["note"]) == told
     assert told or "only this refusal receipt" in answer["note"]
-    assert ("storage_free event with actor" in answer["note"]) == bool(receipt.get("outcome")), "only a run is an event"
+    assert ("log a storage_free event" in answer["note"]) == event, "only a run that reached something is an event"
+    assert "Recorded as" not in answer["note"] and (not event or "confirms neither" in answer["note"]), \
+        "the answer points to the receipt it read, never claims the event or the report from the outcome's counts"
+    assert event or not told or "No storage_free event" in answer["note"]  # a refusal at request time says only that
 
 
 def test_a_receipt_that_has_not_landed_reads_as_requested_or_queued(tmp_path, monkeypatch):

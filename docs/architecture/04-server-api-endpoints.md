@@ -223,14 +223,15 @@ Files routes (`/api/files/*`, `gateway/files.py::file_browser_routes()`; parity:
 | GET | `/api/route-observation` | bounded cross-lane route awareness snapshot (same backend as `inspect_route`) |
 | DELETE | `/api/route-preferences` | clears saved standing OpenRouter route preference(s) without altering Settings |
 | GET | `/api/storage` | passive; `?count=` omits held count |
-| POST | `/api/storage/measure` | start/join child count |
-| POST | `/api/storage/measure/cancel` | stop child; saved count stays |
-| POST | `/api/storage/free/preview` | pure preview; 202 start/join |
-| POST | `/api/storage/free` | `StorageFreeRequest`: pool `items`/`groups` or `manual` ids of `view=manual` (`accept_loss: true`); 202 `started`/`reason` |
-| GET | `/api/storage/free/items` | `StorageFreeItemsResponse`: `pool`/`excluded`/`manual`/`outcomes` page |
+| POST | `/api/storage/measure` | start/join child |
+| POST | `/api/storage/measure/cancel` | stop; keep saved count |
+| POST | `/api/storage/free/preview` | 202 start/join; list only |
+| POST | `/api/storage/free/measure` | `StorageFreeMeasureRequest`: size this plan |
+| POST | `/api/storage/free` | `StorageFreeRequest`: pool `items`, `groups` or `manual` ids (`accept_loss: true`, `version`); 202 `started`/`reason` |
+| GET | `/api/storage/free/items` | `StorageFreeItemsResponse`: pool/excluded/manual/outcomes page |
 | GET | `/api/services/kept` | `KeptServicesResponse` (§9) |
 | POST | `/api/services/kept/{launch_id}/stop` | `reason`; one launch, fresh outcome |
-| POST | `/api/storage/free/cancel` | stop preview/run; freed stays freed |
+| POST | `/api/storage/free/cancel` | `StorageFreeCancelRequest` `{operation}` or `{}`: stop listing/count/run; no undo |
 | GET | `/api/evolution-data` | |
 | GET | `/api/projects` | list/lookup; unavailable ≠ empty (CLIENT_CONTRACT §6) |
 | POST | `/api/projects` | |

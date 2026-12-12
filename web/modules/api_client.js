@@ -787,7 +787,6 @@ export const apiClient = {
     engineConnectionCatalog: (name) => fetchJson(`/api/engine-connections/${encodeURIComponent(name)}/catalog`, { cache: 'no-store' }),
     /** Concrete Host aliases of this computer's ~/.ssh/config, for Add computer's Host field. */
     engineSshHosts: () => fetchJson('/api/engine-connections/ssh-hosts', { cache: 'no-store' }),
-    /** A Project's computer for new agent sessions ('' as Settings, 'local' or a saved computer's name). */
     /** "If MacBook Pro goes silent" for one running remote session: `{policy, finish_until?}`, applied at once. */
     remoteSessionPermission: (invocation, payload) => jsonPost(`/api/remote-sessions/${encodeURIComponent(invocation)}/permission`, payload),
     /** Let a remote session's files still on its computer go. */
@@ -871,31 +870,31 @@ export const apiClient = {
      */
     cancelStorageMeasure: () => jsonPost('/api/storage/measure/cancel', {}, STORAGE_READ),
     /**
-     * List, without side effects, the finished work the app's own retirers would remove now (202; a second
+     * List, without sizes or side effects, the finished work the app's own retirers would remove now (202; a second
      * preview joins the running one).
      * @returns {Promise<Object>} — Python contract: `ouroboros/storage.py::StorageResponse`.
      */
     previewStorageFree: () => jsonPost('/api/storage/free/preview', {}, STORAGE_READ),
+    /** Count just this plan's sizes (202; see `started` and `reason`). The next `revision` keeps ids and choices.
+     * @returns {Promise<Object>} — Python contract: `ouroboros/storage.py::StorageResponse`. */
+    measureStorageFree: (plan) => jsonPost('/api/storage/free/measure', { plan }, STORAGE_READ),
     /**
-     * Free exactly the previewed items of the chosen whole groups under the named plan (202; `started` and
-     * `reason` say whether it ran).
+     * Free exactly what the named plan previewed and the owner chose (202; `started` and `reason` say whether it ran),
+     * in one of two forms: `{groups}`, the chosen whole groups, or `{items}`, these items of the ordinary pool by their
+     * ids (one bad id refuses the whole request). Never resent after a dropped connection.
      * @returns {Promise<Object>} — Python contract: `ouroboros/storage.py::StorageResponse`.
      */
-    freeStorage: (plan, groups) => jsonPost('/api/storage/free', { plan, groups }, STORAGE_READ),
-    /**
-     * Free exactly these items of the plan's ordinary pool, by their ids (202; `started` and `reason` say whether
-     * it ran; one bad id refuses the whole request). Never resent after a dropped connection.
-     * @returns {Promise<Object>} — Python contract: `ouroboros/storage.py::StorageResponse`.
-     */
-    freeStorageItems: (plan, items) => jsonPost('/api/storage/free', { plan, items }, STORAGE_READ),
+    freeStorage: (plan, { groups, items }) => jsonPost('/api/storage/free', groups ? { plan, groups } : { plan, items }, STORAGE_READ),
     /**
      * Discard, whole, exactly these finished copies of the plan's `view=manual` list, each chosen by the owner (202;
      * `started` and `reason` say whether it ran). The form is its own: it carries no `items` or `groups`. `acceptLoss`
      * is `true` only after the owner was told the whole copy goes with whatever is not proven saved in it; the server
-     * refuses anything else as `loss_not_accepted`. Never resent after a dropped connection.
+     * refuses anything else as `loss_not_accepted`, and a `version` other than that of the `view=manual` page the
+     * confirmation read (`free.version`; none to a server without it) as `view_changed`. Never resent after a dropped connection.
      * @returns {Promise<Object>} — Python contract: `ouroboros/storage.py::StorageResponse`.
      */
-    freeStorageManual: (plan, manual, acceptLoss) => jsonPost('/api/storage/free', { plan, manual, accept_loss: acceptLoss === true }, STORAGE_READ),
+    freeStorageManual: (plan, manual, acceptLoss, version = '') => jsonPost('/api/storage/free',
+        { plan, manual, accept_loss: acceptLoss === true, ...(version ? { version } : {}) }, STORAGE_READ),
     /**
      * One page of a plan's list: the pool, what it leaves out, the finished copies discarded by hand, or the outcomes of its run. `version` comes from
      * the first page and goes on every next one; a 409 `view_changed` means start again from `cursor=0`.
@@ -907,10 +906,11 @@ export const apiClient = {
         return fetchJson(`/api/storage/free/items?${query}`, { cache: 'no-store', ...init }, STORAGE_READ);
     },
     /**
-     * Stop the listing or the run; what was freed stays freed.
+     * Stop the listing, the size count (the plan stays) or the run; what was freed stays freed. `operation` is the
+     * `free.operation` this page saw, so a late Stop never reaches a later one; without it the Stop is unqualified.
      * @returns {Promise<Object>} — Python contract: `ouroboros/storage.py::StorageResponse`.
      */
-    cancelStorageFree: () => jsonPost('/api/storage/free/cancel', {}, STORAGE_READ),
+    cancelStorageFree: (operation = '') => jsonPost('/api/storage/free/cancel', operation ? { operation } : {}, STORAGE_READ),
     /** @returns {Promise<Object>} — Python contract: `ouroboros/gateway/management_contracts.py::UpdateStatusResponse`. */
     updateStatus: (init = {}) => fetchJson('/api/update/status', { cache: 'no-store', ...init }, { requireBody: true }).then(readUpdateStatus),
     /**

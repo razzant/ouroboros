@@ -289,8 +289,10 @@ def test_a_native_run_receives_its_inputs_and_returns_verified_outputs_through_t
     root as bytes the work domain unpacks; its private copy is made there by the work domain's Git (the
     repository's clean filter running in the container); the engine would read only work paths; the session's
     edits are captured into a service patch and applied to the target as the work domain, kept across a release
-    and a continuation's recreate, and removed. The service never touches the tree by its own pathname."""
+    (Free sizes the released copy's pins there too) and a continuation's recreate, and removed. The service never
+    touches the tree by its own pathname."""
     from ouroboros import delegate_readonly_inputs, execution_domain, subagent_worktrees
+    from ouroboros.storage_free import FreeSpace
     from ouroboros.tools.patch_staging import git_apply
 
     staging = env.work / "staging"
@@ -328,6 +330,7 @@ def test_a_native_run_receives_its_inputs_and_returns_verified_outputs_through_t
         captured = subagent_worktrees.capture_result_commit("snap-w", patch, data_dir=data)
         applied = git_apply(repo, patch, [])
         released = subagent_worktrees.release_snapshot_checkout("snap-w", data_dir=data)
+        pins = FreeSpace(live=lambda _task: False)._pins_size(data, subagent_worktrees.find_execution_snapshot("snap-w", data))
         recreated = subagent_worktrees.recreate_snapshot_checkout("snap-w", data_dir=data)
     restored = (copy / "src" / "extra.py").read_text()  # this test's own look, outside the audited window
     with service_effects_on(env.work, allowed_opens=(str(env.work),)) as removing:
@@ -338,9 +341,55 @@ def test_a_native_run_receives_its_inputs_and_returns_verified_outputs_through_t
     assert applied.returncode == 0, applied.stderr
     assert (repo / "src" / "main.py").read_text() == "print('session')\n" and (repo / "src" / "extra.py").is_file()
     assert released is True and recreated["snapshot_id"] == "snap-w" and restored == "EXTRA = 2\n"
+    assert isinstance(pins, int) and pins > 0 and attached(docker, "rev-list --disk-usage"), "the pins' own objects, read there"
     assert removed is True and not copy.exists() and subagent_worktrees.find_execution_snapshot("snap-w", data) is None
     assert attached(docker, "worktree add") and attached(docker, "diff-tree") and attached(docker, "apply")
     assert not docker.records()  # every launch's group was confirmed ended and its record retired
+
+
+@posix_host
+def test_free_sizes_mapped_pins_only_as_the_work_domain_and_never_falls_back_to_the_service(env, monkeypatch):
+    """A result's pins in a mapped repository are read only as the work domain, bounded at 120 s and polling Free's
+    Stop: its refusal, an unconfirmed end, its timeout, Stop there, or a domain that cannot be read gives no size
+    (unknown, never zero) and never a supervised Git read on the service; Stop before the read starts nothing."""
+    from ouroboros import process_custody, storage_free
+    from ouroboros.tools.shell_process import CommandStopped
+
+    _managed(env, monkeypatch)
+    repo = _work_repo(env.work / "app", {"a.txt": "a\n"})
+    row = {"snapshot_id": "s", "baseline_ref": "refs/heads/master", "git_dir": str(repo / ".git")}
+    service, asked = [], []
+    monkeypatch.setattr(process_custody, "spawn_supervised", lambda *args, **kwargs: service.append(args))
+    owner = storage_free.FreeSpace(live=lambda _task: False)
+
+    def refusing(error):
+        def run(cmd, **kwargs):
+            asked.append(kwargs)
+            if error is CommandStopped:
+                owner.stop()  # Panic while the container reads: its stop poll ends the launch
+                raise CommandStopped(cmd, "", "", exit_observed=True)
+            raise error
+        return run
+
+    for error in (work_domain.WorkDomainRefused("refused"), work_domain.WorkDomainUnsettled("unconfirmed"),
+                  subprocess.TimeoutExpired("git", 120)):
+        monkeypatch.setattr(work_domain, "run", refusing(error))
+        assert owner._pins_size(env.root, row) is None
+    mapped = work_domain.work_spelling(row["git_dir"])
+    assert mapped and all(kwargs["timeout"] == 120 and kwargs["stop"] == owner._closed and kwargs["cwd"] == mapped for kwargs in asked)
+
+    def unreadable(_path):
+        raise OSError("policy unreadable")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(work_domain, "work_spelling", unreadable)
+        assert owner._pins_size(env.root, row) is None and len(asked) == 3, "an unknown domain runs Git nowhere"
+    monkeypatch.setattr(work_domain, "run", refusing(CommandStopped))
+    with pytest.raises(storage_free._Stopped):
+        owner._pins_size(env.root, row)
+    with pytest.raises(storage_free._Stopped):
+        owner._pins_size(env.root, row)  # after Stop: nothing starts
+    assert service == [] and len(asked) == 4
 
 
 @posix_host

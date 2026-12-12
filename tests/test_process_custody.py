@@ -196,7 +196,8 @@ _PROCESS_KINDS = {
     "ouroboros/peer_ssh.py::PeerSshHolder._spawn_master": "peer ssh",
     "ouroboros/peer_ssh_exec.py::_run_ssh_subproc": "peer ssh",
     "ouroboros/storage.py::StorageCounter._run": "storage count",
-    "ouroboros/storage_free.py::FreeSpace._size": "free space sizing",
+    "ouroboros/storage_free.py::FreeSpace._sizes": "free space sizing",
+    "ouroboros/storage_free.py::FreeSpace._pins_size": "free space sizing",  # one Git read of a result's pins
     "ouroboros/startup_historical_audit.py::HistoricalAudit._run": "historical audit",
     "ouroboros/server_control.py::restart_current_process": "restart successor",
     "supervisor/worker_process.py::spawn_worker_process": "pool worker",
@@ -292,7 +293,8 @@ _STOPPERS = {
     },
     "free space sizing": {
         "quit": ("lifeline: not asked; on POSIX its parent lifeline, under a Windows launcher the launcher's Job",
-                 "next start: a direct Windows server leaves it to finish; the next start reaps its session row"),
+                 "next start: a direct Windows server leaves it to finish; the next start reaps its session row",
+                 "exits: the Git read of a result's pins has no lifeline and ends by itself"),
         "restart": ("cleanup: stop_background_children",),
         "panic": ("panic: storage_free.stop",),
         "fault": ("cleanup: stop_background_children", "lifeline: under a launcher, as at Quit"),

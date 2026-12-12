@@ -23,7 +23,7 @@ export const payloadKnown = (item) => payloadOf(item) && item.availability === '
 
 const ROLES = { report: 'Report', method: 'Method', result: 'Result' };
 const STAYS = 'History, model requests and answers, reviews, memory, manifests, summaries and patches stay.';
-const filesWord = (n) => plural(n, '{n} file', '{count} files');
+export const filesWord = (n) => plural(n, '{n} file', '{count} files');
 
 /** What is chosen, over the whole list read: proposals, files and their size. */
 export function payloadFacts(list, picked) {
@@ -32,10 +32,11 @@ export function payloadFacts(list, picked) {
     return { rows, count: rows.length, files, bytes: rows.reduce((sum, row) => sum + row.manual.files.reduce((s, f) => s + f.bytes, 0), 0) };
 }
 
-function filesList(item, index) {
+// A row's focus and open disclosures are keyed by its id, never its place: a list read again holds them on the same proposal.
+function filesList(item) {
     const files = item.manual.files;
-    return `<details class="activity-history storage-largest storage-free-paths" data-key="payload-files-${index}">
-        <summary data-key="payload-files-${index}-open" data-i18n-fmt="storage.free.payload.files"><span class="ui-caret" aria-hidden="true"></span>${text(plural(files.length, 'Show the file that goes', 'Show the {count} files that go'))}</summary>
+    return `<details class="activity-history storage-largest storage-free-paths" data-key="payload-files-${attr(item.id)}">
+        <summary data-key="payload-files-${attr(item.id)}-open" data-i18n-fmt="storage.free.payload.files"><span class="ui-caret" aria-hidden="true"></span>${text(plural(files.length, 'Show the file that goes', 'Show the {count} files that go'))}</summary>
         <ul class="storage-largest-list">${files.map((row) => `<li class="storage-largest-item">
             <span class="storage-largest-name storage-free-path" data-i18n-authored>${text(row.path)}</span>
             <span class="storage-largest-size" data-i18n-fmt="storage.size">${text(formatBytes(row.bytes))}</span>
@@ -43,10 +44,10 @@ function filesList(item, index) {
         </li>`).join('')}</ul></details>`;
 }
 
-function staysList(item, index) {
+function staysList(item) {
     const refs = item.manual.retained;
-    return `<details class="activity-history storage-largest storage-free-paths" data-key="payload-stays-${index}">
-        <summary data-key="payload-stays-${index}-open" data-i18n-fmt="storage.free.payload.stays"><span class="ui-caret" aria-hidden="true"></span>${text(fmt('What stays'))}</summary>
+    return `<details class="activity-history storage-largest storage-free-paths" data-key="payload-stays-${attr(item.id)}">
+        <summary data-key="payload-stays-${attr(item.id)}-open" data-i18n-fmt="storage.free.payload.stays"><span class="ui-caret" aria-hidden="true"></span>${text(fmt('What stays'))}</summary>
         <ul class="storage-largest-list">${refs.map((ref) => `<li class="storage-largest-item">
             <span class="storage-largest-name storage-free-path" data-i18n-authored>${text(ref.path === 'task_result' ? fmt('the task’s own answer') : ref.path)}</span>
             <span class="storage-largest-size" data-i18n-fmt="storage.free.payload.ref">${text(fmt(ROLES[ref.role] || ref.role))}</span>
@@ -60,29 +61,31 @@ export function payloadRow(item, index, picked, held, sizeCell) {
     const files = choosable ? item.manual.files.length : 0;
     const when = item.manual?.proposed_at ? whenLabel(item.manual.proposed_at) : '';
     return `<li class="storage-free-group" data-free-payload-item="${attr(item.id)}">
-        <input type="checkbox" class="ui-checkbox" id="storage-payload-${index}" data-free-manual-pick="${index}" data-key="payload-${index}"${picked.has(item.id) && choosable ? ' checked' : ''}${held || !choosable ? ' disabled' : ''}>
+        <input type="checkbox" class="ui-checkbox" id="storage-payload-${index}" data-free-manual-pick="${index}" data-key="payload-${attr(item.id)}"${picked.has(item.id) && choosable ? ' checked' : ''}${held || !choosable ? ' disabled' : ''}>
         <label class="storage-free-label" for="storage-payload-${index}" data-i18n-authored>${text(item.name)}</label>
         ${sizeCell(item)}
         <p class="storage-free-why" data-i18n-fmt="storage.free.payload.item">${text([fmt('Stored files of finished work'), files ? filesWord(files) : '', when ? fmt('proposed {when}', { when }) : ''].filter(Boolean).join(' · '))}</p>
         <p class="storage-free-why storage-free-risk" data-i18n-authored>${text(choosable ? item.manual.consequence : fmt('What it would lose could not be read, so it cannot be chosen here.'))}</p>
-        ${choosable ? filesList(item, index) + staysList(item, index) : ''}
+        ${choosable ? filesList(item) + staysList(item) : ''}
     </li>`;
 }
 
-/** The by-hand screen for proposals; `parts` are the copies form's own pieces (head, list status, buttons). */
+/** The by-hand screen for proposals; `parts` are the copies form's own pieces (head, list status, buttons) and `rows`, the
+ *  list's rows: while a count's sizes are read again, those read before it, unsized, so nothing is summed or sent from them. */
 export function payloadHtml(free, ui, parts) {
     const list = ui.manual;
     const picked = ui.payloadChosen || new Set();
     const facts = payloadFacts(list, picked);
     const held = parts.held;
-    const rows = list.items.map((item, index) => [item, index]).filter(([item]) => payloadOf(item));
-    const sum = facts.count ? `${plural(facts.count, '{n} chosen', '{count} chosen')} · ${formatBytes(facts.bytes)}` : '';
-    const body = list.complete ? `<div class="storage-free-picks">
-            <p class="storage-meta" data-i18n-fmt="storage.free.picked">${text(fmt('{chosen} of {total} chosen', { chosen: number(facts.count), total: number(rows.length) }))}</p>
-            ${facts.count ? parts.button('Choose none', 'data-free-manual-none', 'btn-ghost', '', parts.inert(held)) : ''}
+    const rows = parts.rows.map((item, index) => [item, index]).filter(([item]) => payloadOf(item));
+    const count = rows.filter(([item]) => picked.has(item.id) && payloadKnown(item)).length;
+    const sum = count ? `${plural(count, '{n} chosen', '{count} chosen')}${list.complete ? ` · ${formatBytes(facts.bytes)}` : ''}` : '';
+    const body = list.complete || parts.rows.length ? `<div class="storage-free-picks">
+            <p class="storage-meta" data-i18n-fmt="storage.free.picked">${text(fmt('{chosen} of {total} chosen', { chosen: number(count), total: number(rows.length) }))}</p>
+            ${count ? parts.button('Choose none', 'data-free-manual-none', 'btn-ghost', '', parts.inert(held)) : ''}
         </div>
-        <ul class="storage-free-groups storage-free-list">${rows.map(([item, index]) => payloadRow(item, index, picked, held, parts.sizeCell)).join('')}</ul>` : '';
-    const go = parts.go(facts.count ? parts.button(plural(facts.files, 'Release {n} file', 'Release {count} files'), 'data-free-payload-go', 'btn-danger', 'storage.free.payload.go') : '');
+        <ul class="storage-free-groups storage-free-list">${rows.map(([item, index]) => payloadRow(item, index, picked, held, list.complete ? parts.sizeCell : () => '')).join('')}</ul>` : '';
+    const go = parts.go(facts.count ? parts.button(plural(facts.files, 'Release {n} file', 'Release {count} files'), 'data-free-payload-go', ui.sending || ui.waiting ? 'btn-default' : 'btn-danger', 'storage.free.payload.go', parts.inert(ui.sending || ui.waiting)) : '');
     return `${parts.head(fmt('Heavy files of finished work'), sum)}
         ${parts.attempt}
         <p class="storage-tray-text">Files finished tasks kept as evidence, such as database snapshots, disks and run data, that the mind proposed releasing. Nothing here starts chosen.</p>

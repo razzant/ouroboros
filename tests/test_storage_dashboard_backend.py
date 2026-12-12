@@ -1002,6 +1002,7 @@ def test_storage_route_surface(tmp_path):
         ("/api/storage/measure", frozenset({"POST"})),
         ("/api/storage/measure/cancel", frozenset({"POST"})),
         ("/api/storage/free/preview", frozenset({"POST"})),
+        ("/api/storage/free/measure", frozenset({"POST"})),
         ("/api/storage/free", frozenset({"POST"})),
         ("/api/storage/free/cancel", frozenset({"POST"})),
         ("/api/storage/free/items", frozenset({"GET", "HEAD"})),
@@ -1022,7 +1023,7 @@ def test_mounted_storage_routes_read_passively_until_the_owner_measures(tmp_path
     spawned = _fake_spawn(monkeypatch, [b'{"event":"progress","place":"engine","current":"","places_done":1,"places_total":12,"bytes":1,"files":1,"done":[]}\n'], hold=hold)
     monkeypatch.setattr(storage, "count", StorageCounter())
     routes = [route for route in collect_routes(data_dir=data) if getattr(route, "path", "").startswith("/api/storage")]
-    assert len(routes) == 7
+    assert len(routes) == 8
     # The owner's cancel writes one supervisor row (logs/); nothing else under the data folder may change.
     snapshot = lambda: sorted((str(path), path.stat().st_mtime_ns) for path in data.rglob("*")  # noqa: E731
                               if "logs" not in path.relative_to(data).parts)
@@ -1068,6 +1069,7 @@ def test_mounted_storage_routes_read_passively_until_the_owner_measures(tmp_path
     ("/api/storage/measure", None, "count", "start", {"started": True}),
     ("/api/storage/measure/cancel", None, "count", "cancel", {}),
     ("/api/storage/free/preview", None, "free", "preview", {"started": True}),
+    ("/api/storage/free/measure", {"plan": "stale"}, "free", "measure", {"started": False, "reason": "preview_outdated"}),
     ("/api/storage/free", {"plan": "stale", "groups": ["work_folders"]}, "free", "start",
      {"started": False, "reason": "preview_outdated"}),
     ("/api/storage/free/cancel", None, "free", "cancel", {}),
@@ -1219,7 +1221,7 @@ def test_storage_envelopes_stay_domain_owned_and_out_of_the_browser_js():
                      "StoragePart", "StoragePlace", "StorageResponse", "StorageRest", "StorageVolume", "StorageRemover",
                      *deleted, "StorageFree", "StorageFreeEntry",
                      "StorageFreeGroup", "StorageFreeItem", "StorageFreeItemsResponse", "StorageFreeKept", "StorageFreePool",
-                     "StorageFreeRequest", "StorageFreeRun"]
+                     "StorageFreeCancelRequest", "StorageFreeMeasureRequest", "StorageFreeRequest", "StorageFreeRun"]
     for name in names:
         home = storage_deleted if name in deleted else storage_free if name.startswith("StorageFree") else storage
         assert getattr(contracts, name) is getattr(home, name)

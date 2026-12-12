@@ -162,7 +162,8 @@ def _prune_drives(base: pathlib.Path, parent: pathlib.Path, *, drive_of: Any, no
     elsewhere or a new drive leaves the rest standing under the moved inputs, still without a listing. A
     whole pass that attempted nothing and read no row busy (``store_busy``) records the rest; any other clears it.
     ``only`` restricts the pass to those task ids (the free action's previewed folders; every other drive is
-    untouched, no rest is kept); ``progress`` is called with the report after each settlement attempt."""
+    untouched, no rest is kept); ``progress`` is called with the report after each of those drives, kept, moved or
+    failed, and that report alone names the trash entry a moved one became (``trash``: task id -> entry name)."""
     from ouroboros.retention import age_cutoff
     from ouroboros.store import StoreBusy, StoreError
     from ouroboros.task_custody import (arrived_drives, forget_departed, layout_basis, record_rest, rested_verdict,
@@ -173,7 +174,8 @@ def _prune_drives(base: pathlib.Path, parent: pathlib.Path, *, drive_of: Any, no
     cutoff = age_cutoff(days, now)
     adopt_budget: Dict[str, Any] = {"attempts": 0, "limit": _ADOPT_PER_PASS_LIMIT, "deadline": time.monotonic() + 30.0}
     report: Dict[str, Any] = {"retention_days": days, "scanned": 0, "pruned": [], "skipped": [], "errors": [],
-                              "deferred": [], "cursor": after, "rested": False, "arrivals": []}
+                              "deferred": [], "cursor": after, "rested": False, "arrivals": [],
+                              **({"trash": {}} if progress is not None else {})}
     if not base.is_dir():
         return report
     chosen = None if only is None else {str(task_id) for task_id in only}
@@ -252,10 +254,11 @@ def _prune_drives(base: pathlib.Path, parent: pathlib.Path, *, drive_of: Any, no
                                               adopt_budget=adopt_budget))["status"] == "removed":
                 report["pruned"].append({"task_id": task_id, "path": str(task_dir)})
             record_rest(verdicts(), base.name, parent, task_id, task_dir, drive_of(task_dir), outcome)
-            if progress is not None:
-                progress(report)
         except Exception as exc:
             report["errors"].append({"task_id": task_id, "error": f"{type(exc).__name__}: {exc}"})
+        finally:
+            if progress is not None:
+                progress(report)  # each row as it is written: the pass may fail before the next drive
     if basis is not None:
         rest.clear()
         if not (attempts or busy or report["deferred"] or report["errors"] or (stop is not None and stop())):
