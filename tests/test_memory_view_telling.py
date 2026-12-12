@@ -383,3 +383,45 @@ def test_a_record_changed_after_a_telling_froze_it_shows_beside_the_telling_and_
     assert {"kind": "correction", "target": mine, "id": fix.record["id"]}.items() <= changes[0].items()
     assert [change["kind"] for change in changes] == ["correction", "rejection", "acceptance"]
     assert _rendered_changes("story_record", "address", entry) == [] and _rendered_changes("story_record", "whole", entry_of(snapshot, still)) == []
+
+
+# --- helpers and offers -------------------------------------------------------------------------------------------
+
+def test_a_helpers_telling_waits_where_its_page_waits_and_an_offer_enters_no_list_and_no_count(tmp_path):
+    from tests.test_chronicle_telling import CHILD
+    from tests.test_memory_reading_follows_delivery import read
+
+    _install(tmp_path)
+    store = ChronicleStore(tmp_path)
+    rows = [say(tmp_path, 30 + n, f"word {n}") for n in range(4)]
+    mine = mind_page(tmp_path, 1, rows[0], rows[1], "My page.")
+    quiet, before, room_before = story_of(tmp_path)
+    assert quiet.waiting["drafts"]["count"] == 0
+    kid = ctx_for(tmp_path, "kid00001", meta=CHILD)
+    read(kid, call_id="p0", node_id=mine)
+    offered = tell(kid, text="My page, said better by a helper.", over=[mine])
+    assert offered["ok"] and offered["offer"] is True
+    # An offer acts on nothing: the story, the room and the waiting count are what they were, byte for byte.
+    snapshot, text, room = story_of(tmp_path)
+    assert (text, snapshot.waiting, snapshot.legacy_blocks) == (before, quiet.waiting, quiet.legacy_blocks)
+    assert room.replace(f"head {snapshot.room['head']}", "head H") == room_before.replace(f"head {quiet.room['head']}", "head H")
+    assert offered["node_id"] not in {entry["id"] for entry in snapshot.story} and "told_by" not in entry_of(snapshot, mine)
+    # A helper's telling over rows it read is a draft that acts at once: it stands in my story marked as a page's
+    # draft is, and it is counted where a helper's page waits for my decision.
+    read_rows(kid, 1, rows[2], rows[3])
+    draft = tell(kid, text="What the helper saw.", over=[span(rows[2], rows[3])])["node_id"]
+    snapshot, text, _room = story_of(tmp_path)
+    entry = entry_of(snapshot, draft)
+    assert entry["status"] == "draft" and snapshot.waiting["drafts"] == {
+        "count": 1, "oldest": store.get(draft)["ts"][:10], "rooms": [["1", 1]], "in_rooms": 1}
+    assert f"(draft by a helper ({entry['signer']}), not yet accepted or rejected by me)" in block(text, draft)
+    # My decision meets it: accepted, it stands as an accepted draft and waits no more.
+    assert store.decide(draft, True, shared.MIND, "matches the rows").ok
+    snapshot, text, _room = story_of(tmp_path)
+    assert snapshot.waiting["drafts"]["count"] == 0 and f"(drafted by a helper ({entry['signer']}), accepted by me)" in block(text, draft)
+    # The offer, once I take it, stands in my story and holds the page; until then it held nothing.
+    assert store.decide(offered["node_id"], True, shared.MIND, "I take it").ok
+    snapshot, text, _room = story_of(tmp_path)
+    assert entry_of(snapshot, mine)["told_by"] == offered["node_id"] and "My page, said better by a helper." in block(text, offered["node_id"])
+    assert snapshot.waiting["drafts"]["count"] == 0
+
