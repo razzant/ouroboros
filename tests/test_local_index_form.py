@@ -385,10 +385,17 @@ def test_calibration_survives_a_server_process_restart_only_for_same_load(monkey
     native = tmp_path / "fixture-native"
     native.write_bytes(b"native")
 
+    launch_kwargs = local_model.server_popen_kwargs
+    monkeypatch.setattr(local_model, "server_popen_kwargs",
+                        lambda port: {**launch_kwargs(port), "stdout": subprocess.PIPE, "stderr": None})
+    monkeypatch.setattr("ouroboros.process_custody.record_process", lambda *_a, **_kw: None)
+
     @contextmanager
     def launch(template, port=0):
-        proc = subprocess.Popen([sys.executable, "-c", child, str(model), template, str(native), str(port)],
-                                stdout=subprocess.PIPE, text=True)
+        launcher = local_model.LocalModelManager()
+        launcher._port = port
+        with launcher._lock:
+            proc = launcher._spawn([sys.executable, "-c", child, str(model), template, str(native), str(port)])
         try:
             yield proc, int(proc.stdout.readline())
         finally:
