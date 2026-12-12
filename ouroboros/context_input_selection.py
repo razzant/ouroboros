@@ -130,21 +130,22 @@ def helper_owner_rows_in_system(ctx, messages, system=None, notice=None, parts=N
         The comparison is the lane's own declared projection of the same message
         (``llm_messages.split_leading_system_prefix``): its leading system items and the one
         notice row it puts before the task, at their own positions, with the same roles and
-        text. The ``after_task`` placement and a route that keeps more marked blocks are other
-        shapes, and keep the ordinary delivery.
+        text, in either form a sender takes: resident memory cut at its shared head (an item-end
+        cache) or whole (``keep_marked``, a route whose marks are breakpoints). The ``after_task``
+        placement is another shape, and keeps the ordinary delivery.
         """
         from ouroboros.llm_messages import split_leading_system_prefix
 
-        sent, moved = split_leading_system_prefix([composed, {"role": "user", "content": ""}],
-                                                  placement="before_task")
-        if not moved:
-            return False
-        lead = next((index for index, row in enumerate(sent) if row.get("role") != "system"), len(sent))
-        if len(rows) <= lead or not all(isinstance(row, dict) for row in rows[:lead + 1]):
-            return False
-        return all(row.get("role") == sent[index].get("role")
-                   and block_texts(row.get("content")) == block_texts(sent[index].get("content"))
-                   for index, row in enumerate(rows[:lead + 1]))
+        for marked in (False, True):
+            sent, moved = split_leading_system_prefix([composed, {"role": "user", "content": ""}],
+                                                      placement="before_task", keep_marked=marked)
+            lead = next((index for index, row in enumerate(sent) if row.get("role") != "system"), len(sent))
+            if (moved and len(rows) > lead and all(isinstance(row, dict) for row in rows[:lead + 1])
+                    and all(row.get("role") == sent[index].get("role")
+                            and block_texts(row.get("content")) == block_texts(sent[index].get("content"))
+                            for index, row in enumerate(rows[:lead + 1]))):
+                return True
+        return False
 
     def local_matches(composed, rows):
         """Whether the sealed rows open with the local projection of the composed message its insertion

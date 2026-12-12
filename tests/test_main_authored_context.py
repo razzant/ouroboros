@@ -341,6 +341,53 @@ def test_a_helpers_owner_words_are_attested_in_a_send_laid_out_for_its_cache(mai
     assert digest not in helper_owner_rows_in_system(f.ctx, sent["messages"], sent.get("system"))
 
 
+def test_a_helpers_owner_words_are_attested_in_both_forms_of_the_item_end_split(main_loop, tmp_path):
+    """A helper with a story is sent resident memory as two leading items by an item-end cache (its shared head,
+    then the story: ``llm_messages._item_blocks``) and as one by a route whose marks are breakpoints
+    (``keep_marked``). The words in C's notice are attested in either form of that projection; a send whose leading
+    items hold another text, or that cut the block elsewhere, attests nothing and keeps the ordinary delivery."""
+    import dataclasses
+
+    from ouroboros import context, dialogue_store, owner_relay
+    from ouroboros.context_input_selection import helper_owner_rows_in_system
+    from ouroboros.llm_messages import SHARED_HEAD_KEY, split_leading_system_prefix
+    from ouroboros.task_results import write_task_result
+
+    f = main_loop
+    env, memory = _make_env_and_memory(tmp_path / "source")
+    f.ctx.task_metadata = {"delegation_role": "subagent", "root_task_id": "quarterly-report"}
+    task = {"id": "authored-main", "type": "task", "text": "Draft a summary of the quarter.",
+            "metadata": f.ctx.task_metadata, "drive_root": str(f.ctx.drive_root), "budget_drive_root": str(f.ctx.drive_root)}
+    evidence = SimpleNamespace(route_fp="route-a", status="confirmed", stale=False, window_tokens=900_000)
+    row = {"direction": "in", "chat_id": 1, "ts": "2026-10-04T06:00:00+00:00", "text": "Use the final figures.",
+           "client_message_id": "quarterly-figures"}
+    dialogue_store.append(f.ctx.drive_root, "chat", row)
+    held = {owner_relay.owner_row_address(row): {**row, "carried": {"went_to": "sibling"}}}
+    write_task_result(f.ctx.drive_root, task["id"], "running", delegation_role="subagent",
+                      parent_task_id="quarterly-report", root_task_id="quarterly-report", held_owner_messages=held)
+    context.build_llm_messages(env, memory, {**task, "held_owner_messages": held}, ctx=f.ctx, reasoning_effort="medium",
+        route_resolver=lambda *_a, **_kw: ({"provider": "openai", "model": "openai::test-model"}, evidence))
+    plan, f.ctx.task_id = f.ctx.context_fit_plan, task["id"]
+    content = json.loads(plan.max_projection.system_content_json)
+    content[-2][SHARED_HEAD_KEY] = {"chars": len(content[-2]["text"]) // 2, "story_whole": True}  # a head, then a story
+    f.ctx.context_fit_plan = dataclasses.replace(plan, max_projection=dataclasses.replace(
+        plan.max_projection, system_content_json=json.dumps(content)))
+    source = [f.ctx.context_fit_plan.projection("max").system_message(), {"role": "user", "content": task["text"]}]
+    digest = owner_relay.owner_row_identity(row)["row_sha256"]
+    cut, whole = (split_leading_system_prefix(source, keep_marked=marked)[0] for marked in (False, True))
+    stable = len(content) - 1
+    assert [sum(item["role"] == "system" for item in sent) for sent in (cut, whole)] == [stable + 1, stable]
+    assert digest in helper_owner_rows_in_system(f.ctx, cut) and digest in helper_owner_rows_in_system(f.ctx, whole)
+    elsewhere = deepcopy(cut)  # the same text, the block cut one character later: no form of the projection
+    moved = elsewhere[stable]["content"][0]["text"][0]
+    elsewhere[stable - 1]["content"][0]["text"] += moved
+    elsewhere[stable]["content"][0]["text"] = elsewhere[stable]["content"][0]["text"][1:]
+    other = deepcopy(whole)
+    other[0]["content"][0]["text"] += " "
+    assert digest not in helper_owner_rows_in_system(f.ctx, elsewhere)
+    assert digest not in helper_owner_rows_in_system(f.ctx, other)
+
+
 @pytest.mark.parametrize("standing", ["context", "tree"])
 @pytest.mark.parametrize("carrier", ["origin", "marked"])
 def test_a_background_row_in_the_starting_words_is_answered_as_addressed(main_loop, carrier, standing):
