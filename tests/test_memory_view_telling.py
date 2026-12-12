@@ -563,3 +563,26 @@ def test_the_readers_list_a_telling_what_stands_under_it_and_who_holds_a_record(
     assert store.decide(told, False, shared.MIND, "told wrongly").ok
     assert f"members of telling {told} (room:1), withdrawn: it formerly stood over " in _memory_read(reader, members=True, node_id=told)
     assert _memory_read(reader, story=True).split("\n")[0].split(";")[0] == plain["story"].split("\n")[0].split(";")[0]
+
+
+def test_the_gates_composition_names_tellings_apart_and_a_story_without_one_has_no_such_kind(tmp_path):
+    from ouroboros.context_view_facts import _story_kind, kind_chars
+
+    rooms, _rows = _install(tmp_path)
+    rows = [say(tmp_path, 30 + n, f"word {n}") for n in range(4)]
+    mind_page(tmp_path, 1, rows[0], rows[1], "A page beside it.")
+    before = kind_chars(story_of(tmp_path)[0])[0]
+    assert "tellings" not in before and before["pages whole"] > 0
+    ctx = ctx_for(tmp_path, "close001")
+    read_rows(ctx, 1, rows[2], rows[3])
+    told = tell(ctx, text="A telling of mine.", over=[span(rows[2], rows[3])])["node_id"]
+    snapshot, text, _room = story_of(tmp_path)
+    after = kind_chars(snapshot)[0]
+    # Its block and the line break that joins it to what follows; the page beside it is counted as before.
+    assert after["tellings"] == mv.json_chars(block(text, told) + "\n") and after["pages whole"] == before["pages whole"]
+    # A run of several records keeps the name it had: one that holds a part is "parts", whatever stands first.
+    page, part, telling = ({"kind": kind} for kind in ("page", "part", "telling"))
+    run = {"kind": "story_records", "form": "count"}
+    assert _story_kind({**run, "sources": [page, part, telling]}) == _story_kind({**run, "sources": [part]}) == "parts"
+    assert _story_kind({**run, "sources": [page, telling]}) == "tellings"
+    assert _story_kind({**run, "sources": [page]}) == "pages by opening, address or count"
