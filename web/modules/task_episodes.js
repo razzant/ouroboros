@@ -543,6 +543,7 @@ export function createTaskEpisodes({ records, isMain = true, reanchor = () => fa
 
     return {
         predecessorOf: id => predecessors.get(id),
+        successorOf: id => successors.get(id),
         /** Naming belongs with the chain: physical names and the work heading differ. */
         rename(record, name, title, frame = {}) {
             if (!record || record.isSubagent) return false;
@@ -566,14 +567,14 @@ export function createTaskEpisodes({ records, isMain = true, reanchor = () => fa
             record.episode = noteEpisodeFacts(record.episode, row);
             return link(record, admittedSuccessor(row));
         },
-        /** The host's `owner_continue_admitted` (written only once the successor is durably admitted, whatever the
-         *  predecessor's own record still says): the same edge, for a predecessor this chat holds. Its record's facts and
-         *  Continue control still come from its own reads. */
+        /** A durably admitted edge that this chat has a reason to keep (work_portal.js). Card facts and Continue controls
+         *  still come from the card's own reads. */
         admitted(predecessor, successor, anchor) {
-            if (anchor.groupId === predecessor) return link(anchor, successor);
-            // The intermediate card is not mounted yet; retain the physical edge, not a shortcut from its anchor.
+            if (anchor?.groupId === predecessor) return link(anchor, successor);
+            // The predecessor isn't mounted: keep its physical edge, not a shortcut from a mounted ancestor.
             predecessors.set(successor, predecessor);
             successors.set(predecessor, successor);
+            if (!anchor) return false;  // Back holds the IDs, not cards or detail reads.
             return Boolean(((!isMain || !records.get(successor)?.root?.isConnected) && follow?.(successor, anchor)) || sync(anchor));
         },
         /** A card let go (a page released under a reader elsewhere): the earlier episodes' original content it carries

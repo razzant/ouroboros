@@ -153,6 +153,41 @@ def test_multi_note_same_note_noop_transfer_targets_the_named_account_and_explic
     assert all(ref in view._actor_capsule(actor_notes(merged)[0])["source_refs"] for ref in selected["covered"])
 
 
+def test_a_review_binding_rides_each_note_that_takes_it_even_through_a_restored_source(harness):
+    """#5320: a note names only its own fold, but the exact review binding is what the review view reads from the note
+    itself. It rides the note that takes the review, the note that replaces that note, and the note that takes the
+    review's restored host source view; a review never folded stays uncovered."""
+    from ouroboros.context_compaction import _capsule_metadata
+
+    ctx, _ = _three(harness)
+    before = _capture(ctx)
+    taken = review_units(before)[0]
+    first, receipt, _ = apply_local(ctx, before, FIRST, remove=[taken.unit_id])
+    binding, = (ref for ref in view._actor_capsule(actor_notes(first)[0])["source_refs"]
+                if ref.get("kind") == view.BODY_KIND)
+    address = next(ref for ref in receipt["source_refs"] if ref.get("unit_id") == taken.unit_id)
+    restored, receipt, _ = apply_local(ctx, first, None, restore_unit_refs=[address])
+    assert receipt["status"] == "applied"
+
+    def unit_of(messages, retention):
+        return next(u for u in context_units(messages, scope="dialogue")
+                    if (_capsule_metadata(messages[u.start])[1] or {}).get("retention") == retention)
+
+    replaced, receipt, _ = apply_local(ctx, restored, SECOND, remove=[unit_of(restored, "summarized").unit_id])
+    assert receipt["status"] == "applied" and len(actor_notes(replaced)) == 1
+    covered = view.load_review_history_view(receipt["selected_review_history_view"],
+        lambda ref: read_actor_source_bytes(ctx.drive_root, ctx.task_id, ref))["covered"]
+    assert covered == [binding]
+    source = unit_of(replaced, "source_view")
+    folded, receipt, _ = apply_local(ctx, replaced, "I read the restored review again.", remove=[source.unit_id])
+    assert receipt["status"] == "applied" and actor_notes(folded)[0] == actor_notes(replaced)[0]
+    newest = view._actor_capsule(actor_notes(folded)[-1])
+    assert binding in newest["source_refs"] and newest["generation"] == 2
+    covered = view.load_review_history_view(receipt["selected_review_history_view"],
+        lambda ref: read_actor_source_bytes(ctx.drive_root, ctx.task_id, ref))["covered"]
+    assert covered == [binding]
+
+
 def test_bad_optional_transfer_keeps_its_attachment_while_valid_transfer_and_note_apply(harness):
     # One clean closed round over two attachments, one.txt ("FIRST ATTACHMENT") and
     # two.txt ("SECOND ATTACHMENT"), as recorded.

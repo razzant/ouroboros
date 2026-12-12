@@ -377,7 +377,9 @@ def _applied_payload_cache_ttl(payload: Dict[str, Any]) -> Optional[str]:
 
 # What the sealed manifest keeps of how a send placed its system blocks, from the sender's ``target["wire_layout"]``: the
 # local projection's insertion fact, each block's range in a system message sent as one string, and the sent blocks that
-# hold each one where the send cut or moved some. Every reader of the sent copy locates a block by these alone.
+# hold each one where the send cut or moved some. Every reader of the sent copy locates a block by these alone, save
+# one cut that records nothing: an item-end send's two items of resident memory (``llm_messages._item_blocks``) are
+# found by place, a block's head in its own item and its rest in the next, bound by the block's digest.
 _SEALED_LAYOUT = {"notice": "local_notice", "system_spans": "system_spans", "system_parts": "system_parts"}
 # A serving choice this send's routing set aside, and why (``openrouter_routing.compose_openrouter_routing_for_dispatch``).
 _ROUTE_DROP = ("_dropped_layer", "_drop_code", "_drop_message", "_dropped_keys")

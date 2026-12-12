@@ -57,12 +57,13 @@ export function statusMarkHtml(extraClass = '', view = null) {
         + `data-hue="${hue}"${shape === 'none' ? ' hidden' : ''}><i></i><i></i><i></i></span>`;
 }
 
-/** Paint `view` ({ shape, hue }) on a mark; a mark already showing it is not rewritten. Returns whether it changed. */
-export function paintStatusMark(node, view = {}) {
+/** Paint `view` ({ shape, hue }) on a mark; a mark already showing it is not rewritten. Returns whether it changed.
+ *  `stands`: the node stands for a member even at rest (the subagent map's bead, task_map.js), so no shape hides it. */
+export function paintStatusMark(node, view = {}, { stands = false } = {}) {
     if (!node) return false;
     const shape = MARK_SHAPES.includes(view.shape) ? view.shape : 'none';
     const hue = MARK_HUES.includes(view.hue) ? view.hue : 'ink';
-    const hidden = shape === 'none';
+    const hidden = shape === 'none' && !stands;
     if (node.dataset.shape === shape && node.dataset.hue === hue && node.hidden === hidden) return false;
     node.dataset.shape = shape;
     node.dataset.hue = hue;

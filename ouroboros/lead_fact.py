@@ -268,20 +268,39 @@ def processing_fact(metadata: Any, last: Any = None, route: Any = None) -> dict:
     ``route_choice.task_processing`` reads it), and the fact says so (``bound``): its helpers and its calls elsewhere
     take the default. While its calls go to another model or profile, or the confirmation a destination without a
     named profile needs no longer stands, the card says no choice and names the tier as ``withheld``, so its words
-    can say why those calls take the default."""
+    can say why those calls take the default. Its attempt and Standard retry are the census's, read from the work's
+    stored row (``gateway.state``)."""
     carrier = route_choice.processing_snapshot(metadata.get(route_choice.PROCESSING_KEY)) if isinstance(metadata, Mapping) else None
     fact: dict = {"choice": carrier["tier"], "source": carrier["source"]} if carrier and carrier.get("tier") else {"choice": ""}
     if carrier and "route" in carrier:
         fact = ({**fact, "bound": True} if route_choice.task_processing(metadata, route)
                 else {"choice": "", "withheld": carrier["tier"]})
-    if isinstance(last, Mapping) and last.get("observed"):
-        fact["last"] = {key: last.get(key) for key in RECEIPT_FIELDS if key in last}
+    if receipt := receipt_fact(last):
+        fact["last"] = receipt
     return fact
 
 
 # What a call's processing receipt keeps for the card: what was asked, sent and seen, natively too (an older Codex
 # may report a native mode the vocabulary folds into another one).
 RECEIPT_FIELDS = ("requested", "submitted", "submittedNative", "observed", "observedNative", "reason")
+# The work's own loop facts its ended card keeps (``task_finalization.model_execution_projection``), in its worker's
+# usage only: the attempt whose Standard retry its provider answered (``llm_observability.standard_retry_marker``, also
+# its once-only guard) and the newest receipt. The host's one fact is the stored row's
+# (``terminal_projection.STANDARD_RETRY_FIELD``); no queue row copies it.
+STANDARD_RETRY_KEY, PROCESSING_LAST_KEY = "_standard_retry_attempt", "_processing_last"
+
+
+def receipt_fact(last: Any) -> dict:
+    """A call's receipt as a card keeps it, once it observed a tier; else empty."""
+    return {key: last.get(key) for key in RECEIPT_FIELDS if key in last} if isinstance(last, Mapping) and last.get("observed") else {}
+
+
+def owner_only_execution(model_execution: Any) -> Any:
+    """``model_execution`` as it leaves the owner's own history (a connector's payload, a Place's row): without
+    ``standard_retry`` and ``processing``, every other key as it was."""
+    if not isinstance(model_execution, dict) or not {"standard_retry", "processing"} & model_execution.keys():
+        return model_execution
+    return {key: value for key, value in model_execution.items() if key not in ("standard_retry", "processing")}
 
 
 def _lead_primary_role(lead: Mapping | None, task: Mapping | None = None) -> str:

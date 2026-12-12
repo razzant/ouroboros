@@ -491,11 +491,14 @@ class Memory:
                     pass
 
     @staticmethod
-    def _read_scratchpad_blocks_unlocked(bp: pathlib.Path) -> List[Dict[str, Any]]:
-        if not bp.exists():
+    def _read_scratchpad_blocks_unlocked(bp: pathlib.Path, *, strict: bool = False) -> List[Dict[str, Any]]:
+        try:
+            data = bp.read_text(encoding="utf-8")
+        except FileNotFoundError:
             return []
-        data = bp.read_text(encoding="utf-8")
         blocks = json.loads(data) if data.strip() else []
+        if strict and (not isinstance(blocks, list) or any(not isinstance(block, dict) for block in blocks)):
+            raise ValueError("Scratchpad block source is not a list of blocks")
         return blocks if isinstance(blocks, list) else []
 
     def _write_scratchpad_markdown(self, blocks: List[Dict[str, Any]]) -> None:

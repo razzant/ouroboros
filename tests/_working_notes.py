@@ -3,8 +3,9 @@
 Moved verbatim out of ``tests/test_compaction.py``, which imports them back: a tool unit (``_unit``,
 ``_large_unit``), the reclaim request and the mind's authored fold over it (``_request``, ``_authored``, ``_fold``),
 one earlier note that fold leaves (``_note``) and the same note as older releases wrote it (``_unattributed``: no
-authorship; ``_undated``: no write time). ``tests/test_arrival_notes.py`` and ``tests/test_context_view_tool.py``
-read them here, never through a test module.
+authorship; ``_undated``: no write time), and the earlier capsules a note reaches through its checkpoints
+(``_lineage``). ``tests/test_arrival_notes.py`` and ``tests/test_context_view_tool.py`` read them here, never through
+a test module.
 """
 
 from __future__ import annotations
@@ -91,3 +92,22 @@ def _undated(capsule: dict) -> dict:
     block["_context_capsule"]["visible_sha256"] = cc._sha256(block["text"])
     assert cc._capsule_metadata(legacy)[1] is not None
     return legacy
+
+
+def _lineage(meta: dict, read) -> list[dict]:
+    """The capsules a note reaches, its own first: each address ``{checkpoint_ref, unit_id, raw_sha256}`` it names is
+    read from that checkpoint (``read``), its unit id and full raw hash checked there, and a capsule found at it leads
+    on through its own addresses. A note names only its own fold, so this walk is how an earlier source is found."""
+    reached, pending, seen = [meta], [meta], set()
+    while pending:
+        for ref in pending.pop(0)["source_refs"]:
+            if "unit_id" not in ref or (ref["checkpoint_ref"]["sha256"], ref["unit_id"]) in seen:
+                continue
+            seen.add((ref["checkpoint_ref"]["sha256"], ref["unit_id"]))
+            rows = json.loads(read(ref["checkpoint_ref"]))["messages"]
+            unit, = (u for u in cc.context_units(rows, scope="dialogue") if u.unit_id == ref["unit_id"])
+            assert unit.raw_sha256 == ref["raw_sha256"], ref
+            if (found := cc._capsule_metadata(rows[unit.start])[1]) is not None:
+                reached.append(found)
+                pending.append(found)
+    return reached

@@ -89,6 +89,7 @@ from ouroboros.task_finalization import (
 from ouroboros.dialogue_provenance import is_presence_task, presence_provenance_fields  # noqa: F401 -- the pipeline module keeps its historical import surface for the synthesis leaf
 from ouroboros.presence_runner import PRESENCE_DELIVERY_KEYS, build_presence_result_event
 from ouroboros.task_finalization import PROJECT_ROOM_ADDRESS, presence_root_project_room
+from ouroboros.terminal_time import source_task_attempt
 
 LOCAL_FINAL_ADDRESS = "local"
 
@@ -970,7 +971,6 @@ def emit_task_results(
     # origin label (a wake-up's "consciousness"), so the chat row keeps both.
     _message_meta = {**subagent_message_meta(task, task_id=str(task.get("id") or "")), **initiator_meta(task)}
     from ouroboros.post_task_synthesis import task_tool_metrics
-    from ouroboros.terminal_time import source_task_attempt
     tool_metrics = task_tool_metrics(llm_trace)
     attempt = source_task_attempt(task)
     attempt_field = {"task_attempt": attempt} if attempt is not None else {}
@@ -1363,7 +1363,7 @@ def _store_task_result(env: Any, task: Dict[str, Any], text: str,
             root_phase_checkpoint.setdefault("post_task_synthesis", "pending_once")
         review_projection = _compact_review_projection(llm_trace, task, env.drive_root)
         model_execution = model_execution_projection(usage, reason_code=reason_code, trace=llm_trace, attempt=task.get("_attempt", 0),
-                                                     plan_record_at=(task.get("budget_drive_root") or env.drive_root, task.get("id")))
+                                                     plan_record_at=(task.get("budget_drive_root") or env.drive_root, task.get("id")), standard_attempt=source_task_attempt(task))
         write_task_result(
             env.drive_root,
             str(task.get("id") or ""),

@@ -263,7 +263,7 @@ export function keepSelection(doc) {
 }
 
 const intactRange = ([start, , end]) => start.isConnected && end.isConnected;
-function restoreSelection(doc, scope, { active, caret, selection, ranges, endpoints }, partial = false) {
+export function restoreSelection(doc, scope, { active, caret, selection, ranges, endpoints }, partial = false) {
     if (active && scope.contains?.(active) && doc.activeElement !== active) restoreFocusWithoutReveal(active);
     if (caret) restoreTextControlCaret(active, caret);
     const connected = partial ? ranges.filter(intactRange) : ranges.every(intactRange) ? ranges : [];
@@ -721,7 +721,7 @@ export function createTimelineAnchors({ messagesDiv, liveCardRecords, band = () 
         };
     }
 
-    function restoreVisibleTimelineAnchor(anchor, { exact = false, cardOnly = false, out = null } = {}) {
+    function restoreVisibleTimelineAnchor(anchor, { exact = false, cardOnly = false, work = null, neighbours = true, out = null } = {}) {
         if (!anchor) return false;
         const inPlace = !exact && !cardOnly;
         const rect = messagesDiv.getBoundingClientRect(), scale = rect.height / messagesDiv.offsetHeight || 1;
@@ -734,7 +734,9 @@ export function createTimelineAnchors({ messagesDiv, liveCardRecords, band = () 
         const restoreNode = (node, offset) => {
             if (!isRendered(node)) return false;
             const nodeRect = node.getBoundingClientRect();
-            let targetOffset = inPlace && offset < bandOffset && (node.classList?.contains?.('chat-card-bubble')
+            // A card or bubble its offset would put wholly above the band stands at the band, also when it is only the
+            // nearest place (cardOnly): a card that shrank since (a portal now) is seen, not landed out of sight.
+            let targetOffset = (inPlace || cardOnly) && offset < bandOffset && (node.classList?.contains?.('chat-card-bubble')
                 || node.classList?.contains?.('chat-live-card')) && nodeRect.height / scale + offset <= bandOffset ? bandOffset : offset;
             if (inPlace && node === anchor.node && anchor.scrollBox && anchor.scrollBox !== node
                 && anchor.scrollBox.contains?.(node)) {
@@ -798,11 +800,14 @@ export function createTimelineAnchors({ messagesDiv, liveCardRecords, band = () 
         }
 
         const cardChain = Array.isArray(anchor.cardChain) && anchor.cardChain.length ? anchor.cardChain : [];
+        // The nearest place of a card folded into its next attempt (its hidden shell, task_episodes.js) is the card shown
+        // in its place, a Main portal once the work moved to a Project.
         const resolveCard = (entry) => {
             if (isRendered(entry?.node)) return entry.node;
             if (!entry?.taskId) return null;
-            const record = liveCardRecords.get(entry.taskId);
-            return isRendered(record?.root) ? record.root : null;
+            const root = liveCardRecords.get(entry.taskId)?.root;
+            const shown = cardOnly && root?.hidden && root.dataset?.episodeOf ? liveCardRecords.get(root.dataset.episodeOf)?.root : root;
+            return isRendered(shown) ? shown : null;
         };
         const ownerCard = resolveCard(cardChain[0]);
         if (ownerCard && anchor.reviewKey) {
@@ -830,7 +835,9 @@ export function createTimelineAnchors({ messagesDiv, liveCardRecords, band = () 
             if (inPlace && entry.offset < bandOffset && restoreFallback()) return true;
             if (restoreNode(resolveCard(entry), entry.offset)) return true;
         }
-        if (cardOnly) return restoreFallback();
+        // Before mere neighbours (`neighbours: false` leaves them to its caller: Back reads a let-go page first), the card
+        // its caller ties to the saved cards' work (room_work.js Back: its portal).
+        if (cardOnly) return restoreNode(work?.(), cardChain.at(-1)?.offset ?? anchor.offset) || (neighbours && restoreFallback());
 
         let node = isRendered(anchor.topNode) ? anchor.topNode : null;
         if (!node && anchor.clientMessageId) {

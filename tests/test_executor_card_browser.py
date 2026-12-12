@@ -8,6 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests._task_map_shared import pick_on_map
 from tests.test_delegated_activity_browser import engine_ui as engine_ui  # chromium and webkit
 from tests.test_subscription_setup_browser import PREVIEW_SCOPE, capture
 from tests.test_subscription_setup_browser import subscription_ui as subscription_ui
@@ -64,6 +65,8 @@ def test_observed_executor_role_activity_and_project_pointer_live_replay(subscri
         await executorProof.instance.refreshHistory();
     }''')
     card = page.locator('#executor-proof [data-task-id="child"]')
+    card.wait_for(state='attached')
+    pick_on_map(page, 'child', within='#executor-proof')  # a helper is read under its root's map once picked there
     card.wait_for()
     root_card = page.locator('#executor-proof [data-task-id="root"]')
     root_meta = root_card.locator(':scope > .chat-live-foot > .chat-live-meta')
@@ -218,7 +221,8 @@ def open_matrix(ui, page, theme, size):
     page.wait_for_selector('#chat-input')
     assert page.locator('html').get_attribute('data-theme') == theme
     page.evaluate(MOUNT, rows)
-    page.locator('#executor-matrix [data-task-id="m-blocked"]').wait_for()
+    # The helpers rest on their root's map and no card shows until it is picked there (DESIGN §5, the subagent map).
+    page.locator('#executor-matrix [data-task-id="m-blocked"]').wait_for(state='attached')
 
 
 def part(card, selector):
@@ -235,9 +239,14 @@ def test_quiet_executor_label_matrix_and_details_by_pointer_keyboard_touch(engin
     engine = page.context.browser.browser_type.name
     shot = f'executor-label-{engine}-{theme}-{size["width"]}x{size["height"]}'
     open_matrix(ui, page, theme, size)
-    cards = {task: page.locator(f'#executor-matrix [data-task-id="{task}"]') for task, *_ in MATRIX}
+
+    def look(task, on=page):
+        # One helper is read under its root's map at a time: the reader picks it there, then reads its card.
+        pick_on_map(on, task, within='#executor-matrix')
+        return on.locator(f'#executor-matrix [data-task-id="{task}"]')
+
     for task, _, label, fragment in MATRIX:
-        card = cards[task]
+        card = look(task)
         assert card.get_attribute('data-expanded') == '0', task
         assert part(card, '.chat-live-executor-chip').inner_text().strip() == label, task
         detail = executor_sentence(card)
@@ -262,8 +271,13 @@ def test_quiet_executor_label_matrix_and_details_by_pointer_keyboard_touch(engin
         const again = document.createElement('dl'); again.innerHTML = facts.innerHTML;
         return probe.innerHTML === html && facts.innerHTML.includes('"none"') && again.innerHTML === facts.innerHTML;
     }''', unreadable)
+    # The phase chip stays the work indicator: the quiet name is not a running proof. A nested card says its own
+    # member's state and a saved row proves no current one (#3929, DESIGN "Room work status"), so this replayed running
+    # helper, which no server read lists, is unconfirmed, whatever its executor chip names.
+    assert look('m-assigned').locator(':scope > .chat-live-summary-button [data-live-phase]').inner_text() == \
+        'Activity unconfirmed'
     # Pointer: the card's Details button opens the sentence as the details' Executor row; the compact line stays as it was.
-    mixed = cards['m-mixed']
+    mixed = look('m-mixed')
     part(mixed, '[data-live-disclosure]').click()
     assert mixed.get_attribute('data-expanded') == '1'
     detail_text = executor_sentence(mixed)
@@ -275,11 +289,6 @@ def test_quiet_executor_label_matrix_and_details_by_pointer_keyboard_touch(engin
     facts_copy = ' '.join(mixed.locator(':scope > .chat-live-details > [data-live-facts]').evaluate(COPY).split())
     assert f'Executor {sentence}' in facts_copy, facts_copy
     assert part(mixed, '.chat-live-executor-chip').inner_text().strip() == 'Codex · 1 of 2 runs failed'
-    # The phase chip stays the work indicator: the quiet name is not a running proof. A nested card says its own
-    # member's state and a saved row proves no current one (#3929, DESIGN "Room work status"), so this replayed running
-    # helper, which no server read lists, is unconfirmed, whatever its executor chip names.
-    assert cards['m-assigned'].locator(':scope > .chat-live-summary-button [data-live-phase]').inner_text() == \
-        'Activity unconfirmed'
     capture(page, f'{shot}-expanded')
     # Keyboard: Enter closes and Space reopens through the same control.
     mixed.locator(':scope > .chat-live-summary-button [data-live-disclosure]').focus()
@@ -289,9 +298,8 @@ def test_quiet_executor_label_matrix_and_details_by_pointer_keyboard_touch(engin
     assert mixed.get_attribute('data-expanded') == '1' and detail_text.is_visible()
     # Live: an assignment, then the run's own report, then the terminal receipt.
     emit = 'frame => { for (const fn of executorMatrix.handlers.get("chat") || []) fn({...frame, chat_id: 102}); }'
-    live = page.locator('#executor-matrix [data-task-id="m-live"]')
     page.evaluate(emit, {**child('m-live', 'live', executor_route='codex'), 'ts': '2026-09-09T10:02:00Z'})
-    live.wait_for()
+    live = look('m-live')  # a newcomer joins the map, and the reader picks it there
     assert part(live, '.chat-live-executor-chip').inner_text().strip() == 'Codex'
     page.evaluate(emit, {**child('m-live', 'live', executor_route='codex',
                                 executor_observation={**OBSERVED, 'harness_id': 'codex', 'task_id': 'm-live'}),
@@ -305,7 +313,7 @@ def test_quiet_executor_label_matrix_and_details_by_pointer_keyboard_touch(engin
     # Touch: the same sentence opens by tap on a touch context, not by hover.
     touch = ui['new_page'](has_touch=True, viewport={'width': 375, 'height': 812})
     open_matrix(ui, touch, theme, {'width': 375, 'height': 812})
-    unverified = touch.locator('#executor-matrix [data-task-id="m-unverified"]')
+    unverified = look('m-unverified', on=touch)
     unverified.locator(':scope > .chat-live-summary-button [data-live-disclosure]').tap()
     assert unverified.get_attribute('data-expanded') == '1'
     assert executor_sentence(unverified).is_visible()
@@ -546,10 +554,22 @@ def test_selected_model_from_queued_through_done_reload_and_missed_terminal_deta
     ui['backend']['task_gateway'] = _client(data)
     sockets, details = [], []
 
+    # The missed child's ending is in the store, so the page's own re-read of history (700 ms after a visible card
+    # settles) would settle it before the stored detail is ever needed. Until the recovery stage is measured the history
+    # the page reads leaves that ending out, so only the child's stored detail (the real task route) can settle it.
+    held_ending = {'on': True}
+    ENDING_ROWS = {'task_summary', 'subagent_terminal_notice'}
+
     def history_route(route):
         url = route.request.url
         response = history.get(url[url.index('/api/chat/history'):])
-        route.fulfill(status=response.status_code, content_type='application/json', body=response.text)
+        body = response.text
+        if held_ending['on'] and response.status_code == 200:
+            page_ = json.loads(body)
+            page_['messages'] = [row for row in page_['messages']
+                                 if not (row.get('task_id') == SEL_MISSED and row.get('system_type') in ENDING_ROWS)]
+            body = json.dumps(page_)
+        route.fulfill(status=response.status_code, content_type='application/json', body=body)
 
     def task_route(route):
         details.append(route.request.url)
@@ -578,25 +598,31 @@ def test_selected_model_from_queued_through_done_reload_and_missed_terminal_deta
     measured = {}
 
     def measure(stage):
-        page.evaluate(SEL_EXPAND, [SEL_ROOT, *ids])
-        page.wait_for_timeout(200)
-        measured[stage] = page.evaluate(SEL_META, ids)
-        capture(page, f'selected-model-{engine}-{theme}-{stage}')
-        if evidence := os.environ.get('OUROBOROS_UI_EVIDENCE_DIR'):  # each card whole, so none is judged off-screen
-            top = page.evaluate("document.getElementById('chat-messages').scrollTop")
-            for tid in ids:  # centred clear of the fixed header and composer, then the reader's place is restored
+        # A helper is read on its root's map: each is picked there, opened and read in turn, one plate at a time.
+        evidence = os.environ.get('OUROBOROS_UI_EVIDENCE_DIR')
+        top = page.evaluate("document.getElementById('chat-messages').scrollTop") if evidence else 0
+        page.evaluate(SEL_EXPAND, [SEL_ROOT])
+        measured[stage] = {}
+        for tid in ids:
+            pick_on_map(page, tid)
+            page.evaluate(SEL_EXPAND, [tid])
+            page.wait_for_timeout(200)
+            measured[stage].update(page.evaluate(SEL_META, [tid]))
+            if evidence:  # each card whole, so none is judged off-screen
                 card = page.locator(f'.chat-live-card[data-task-id="{tid}"]')
-                card.evaluate("el => el.scrollIntoView({block: 'center'})")
+                card.evaluate("el => el.scrollIntoView({block: 'center'})")  # centred clear of the header and composer
                 card.screenshot(path=str(Path(evidence) / f'selected-model-{engine}-{theme}-{stage}-{tid}.png'),
                                 animations='disabled')
+        if evidence:  # the reader's place is restored
             page.evaluate("top => { document.getElementById('chat-messages').scrollTop = top; }", top)
+        capture(page, f'selected-model-{engine}-{theme}-{stage}')
         return measured[stage]
 
     producers.message_bus.send_with_budget(1, 'Coordinating three helpers.', is_progress=True, task_id=SEL_ROOT,
                                            narration=True)
     push(producers.live)
     push(producers.queued())
-    page.locator(f'.chat-live-card[data-task-id="{SEL_MISSED}"]').wait_for()
+    page.locator(f'.chat-live-card[data-task-id="{SEL_MISSED}"]').wait_for(state='attached')
     queued = measure('1-queued')
     # Queued: each card names its selected executor and model as a request; an API row has no harness chip.
     assert queued[SEL_KID]['chip'] == 'Codex' and 'requested gpt-5.5' in queued[SEL_KID]['line'], queued
@@ -635,13 +661,12 @@ def test_selected_model_from_queued_through_done_reload_and_missed_terminal_deta
     assert [frame['data'].get('requested_executor_route') for frame in cancelled if frame.get('type') == 'log'
             and frame['data'].get('type') == 'task_done'] == [SEL_CHILDREN[SEL_CANCELLED][1]], cancelled
     push(cancelled)
-    producers.finish(SEL_MISSED)  # its terminal frames never reach this page
     page.wait_for_function(f"document.querySelector('.chat-live-card[data-task-id=\"{SEL_KID}\"]').dataset.finished === '1'")
     done = measure('3-done')
     # Done: the observed model takes the line and the request moves to Details; the missed child is still open.
     assert 'gpt-5.5-codex' in done[SEL_KID]['line'] and 'requested' not in done[SEL_KID]['line'], done[SEL_KID]
     assert done[SEL_KID]['facts'].get('Requested') == 'Codex · gpt-5.5', done[SEL_KID]
-    assert not done[SEL_MISSED]['finished'] and f'requested {SEL_LONG_MODEL}' in done[SEL_MISSED]['line']
+    assert not done[SEL_MISSED]['finished'] and f'requested {SEL_LONG_MODEL}' in done[SEL_MISSED]['line'], done[SEL_MISSED]
     # Cancelled before dispatch: it lost no run, so it keeps its selection and request with no missing-receipt warning.
     undispatched = 'Selected Codex, model gpt-5.5-mini (requested); no dispatch was recorded before it ended'
     assert done[SEL_CANCELLED]['finished'] and done[SEL_CANCELLED]['chip'] == 'Codex', done[SEL_CANCELLED]
@@ -655,16 +680,22 @@ def test_selected_model_from_queued_through_done_reload_and_missed_terminal_deta
     assert done[SEL_LOCAL]['finished'] and 'qwen.gguf' in done[SEL_LOCAL]['line'], done[SEL_LOCAL]
     assert 'requested' not in done[SEL_LOCAL]['line'] and 'Requested' not in done[SEL_LOCAL]['facts'], done[SEL_LOCAL]
     # The root ends: the page reads the missed child's stored detail (the real task route) and settles it from there.
+    # Its ending is stored only now: reading each helper on the map reads its stored detail again, so an ending stored
+    # earlier would be learned by the reader's own pick and the root's end would have nothing left to recover.
+    producers.finish(SEL_MISSED)  # its terminal frames never reach this page
+    reads_before_root_end = len(details)
     push(producers.finish(SEL_ROOT))
     page.wait_for_function(f"document.querySelector('.chat-live-card[data-task-id=\"{SEL_MISSED}\"]').dataset.finished === '1'")
     recovered = measure('4-missed-terminal-recovered')
-    assert any(SEL_MISSED in url for url in details), details
+    assert any(SEL_MISSED in url for url in details[reads_before_root_end:]), details[reads_before_root_end:]
+    held_ending['on'] = False  # history now tells the ending too: a reload replays what recovery showed
     assert 'claude-opus-5-5' in recovered[SEL_MISSED]['line'] and 'requested' not in recovered[SEL_MISSED]['line']
     assert recovered[SEL_MISSED]['chip'] == 'Claude Code', recovered[SEL_MISSED]
     assert recovered[SEL_MISSED]['facts'].get('Requested') == f'Claude Code · {SEL_LONG_MODEL}', recovered[SEL_MISSED]
     assert recovered[SEL_MISSED]['facts'].get('Coordinator') == coordinators[SEL_MISSED], recovered[SEL_MISSED]
     page.reload()
-    # A finished root opens collapsed, its finished children folded inside it (DESIGN §5): measure() opens it.
+    # A finished root opens collapsed and its settled helpers wait behind the team capsule on its map (DESIGN §5):
+    # measure() opens the root, then reads each helper where a reader meets it, on the plate.
     page.locator(f'.chat-live-card[data-task-id="{SEL_MISSED}"]').wait_for(state='attached')
     reloaded = measure('5-reloaded')
     for tid in ids:  # history replays what live showed
@@ -762,6 +793,7 @@ def test_failed_child_retry_keeps_addressed_report(engine_ui):
     phase = card.locator(f'{head} [data-live-phase]')
     activity = card.locator(f'{head} [data-live-activity]')
     expect(phase).to_have_text('Done')
+    pick_on_map(page, child_id)  # the helper is read under its root's map once the reader picks it there
     with page.expect_response(lambda r: r.url == detail_url and r.status == 503):
         card.locator(f'{head} [data-live-disclosure]').click()
     retry = card.locator('[data-review-hydrate-retry]')

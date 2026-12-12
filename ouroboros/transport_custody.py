@@ -59,12 +59,111 @@ def physical_attempt_tracker() -> Any:
     return _ATTEMPT_TRACKER.get()
 
 
+# A work's "Retried on Standard" mark has one source: the host's own Standard resend after a typed refusal before
+# generation (``ProcessingNotStarted``), once its provider answered that send: its stream opened (``stream_answered``),
+# its reply or refusal came (``provider_answered``) or Claudexor's engine said ``response_received``, whatever the body.
+# Its sender marks the sends (``standard_retry_send``, or Claudexor's and web_search's ``_processing_submission``);
+# only the solve send and its built-in web_search bind where the fact goes (``standard_retry_sink``), so Safety,
+# reviews, a Vision caption and other nested calls never mark it, nor a one-send substitution.
+_STANDARD_RETRY = contextvars.ContextVar("standard_retry_send", default=False)
+_STANDARD_RETRY_SINK = contextvars.ContextVar("standard_retry_sink", default=None)
+
+
+@contextlib.contextmanager
+def standard_retry_send(active: bool = True):
+    token = _STANDARD_RETRY.set(bool(active) or _STANDARD_RETRY.get())
+    try:
+        yield
+    finally:
+        _STANDARD_RETRY.reset(token)
+
+
+@contextlib.contextmanager
+def standard_retry_sink(sink):
+    token = _STANDARD_RETRY_SINK.set(sink)
+    try:
+        yield
+    finally:
+        _STANDARD_RETRY_SINK.reset(token)
+
+
+def _http_answer(response: Any) -> bool | None:
+    """Whether ``response`` is a real HTTP answer (an SDK's ``httpx`` or a lane's ``requests`` response with a valid
+    status); None when it is no such response at all: a ``status_code`` without a response is not one."""
+    import httpx
+    import requests
+
+    if isinstance(response, (httpx.Response, requests.Response)) and type(response.status_code) is int:
+        return 100 <= response.status_code < 600
+    return None
+
+
+def http_response_on_chain(error: Any) -> bool:
+    """A real HTTP answer on the error's chain, a refusal too."""
+    seen: set[int] = set()
+    while isinstance(error, BaseException) and id(error) not in seen:
+        seen.add(id(error))
+        if (answer := _http_answer(getattr(error, "response", None))) is not None:
+            return answer
+        error = transport_exception_cause(error)
+    return False
+
+
+def answer_on_chain(error: Any) -> bool:
+    """Typed proof on a failed send's chain that its provider answered it: its HTTP answer (a refusal too), the start
+    of its stream or Claudexor's ``response_received``. A receipt is none: its ``observed`` may say unknown."""
+    if not isinstance(error, BaseException):
+        return False
+    seen: set[int] = set()
+    current: Any = error
+    while isinstance(current, BaseException) and id(current) not in seen:
+        seen.add(id(current))
+        if getattr(current, "provider_response_received", False) is True:
+            return True
+        current = transport_exception_cause(current)
+    return http_response_on_chain(error) or stream_incomplete_on_chain(error)
+
+
+def provider_answered(capture: Any, error: Any) -> bool:
+    """Positive evidence that the provider answered this physical send: its response, an HTTP refusal too, or the
+    start of its stream. A dispatch, a count, preparation, an unresolved timeout or a local deadline is not."""
+    if capture is None or getattr(capture, "state", "") in {"reserved", "released"}:
+        return False
+    return error is None or answer_on_chain(error)
+
+
+def stream_answered(stream: Any) -> Any:
+    """``stream`` unchanged, once its consumer has it: a Standard retry whose stream opened on a real HTTP answer (a
+    native ``requests`` response, an SDK stream's ``httpx`` one) is answered now, before its first delta and whatever
+    ends it. A non-stream answer and an HTTP refusal are noted at the attempt's end (``report_attempt_end``)."""
+    if _STANDARD_RETRY.get() and (_http_answer(stream) or _http_answer(getattr(stream, "response", None))):
+        note_standard_retry_answer()
+    return stream
+
+
+def standard_retry_attempt() -> Any:
+    """The work attempt a bound sink marks (its loop's ``_task_attempt``; a first stored 0 too), else None."""
+    attempt = getattr(_STANDARD_RETRY_SINK.get(), "task_attempt", None)
+    return attempt if type(attempt) is int and attempt >= 0 else None
+
+
+def note_standard_retry_answer() -> None:
+    """The provider answered this work's Standard retry: its bound sink records it once. Never raises."""
+    if (sink := _STANDARD_RETRY_SINK.get()) is not None:
+        try:
+            sink()
+        except Exception:
+            log.debug("Could not record the Standard retry mark; the send goes on", exc_info=True)
+
+
 def report_attempt_end(capture: Any, error: Any, response_payload: Any = None) -> None:
     """Report one attempt's end; a reserved capture without error is not an end.
 
     Its optional observer sees the already retained wire dict, before another send can replace this capture.
     Neither the existing tracker's claim nor the attempt's settlement depends on that observation.
     """
+    if _STANDARD_RETRY.get() and provider_answered(capture, error):
+        note_standard_retry_answer()  # also from the sender's own thread when its answer comes late (``model_send``)
     tracker = _ATTEMPT_TRACKER.get()
     if tracker is not None and (error is not None or capture.state != "reserved"):
         tracker.attempt_ended(capture, error)

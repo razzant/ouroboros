@@ -7,6 +7,7 @@ import re
 
 import pytest
 
+from tests._task_map_shared import pick_on_map
 from tests.test_chat_history_paging_browser import (
     MAIN, _append, _assert_at_newest, _evidence_dir, _open, _open_project, _step, _idle, _result, _screenshot, _FRAMES,
 )
@@ -772,6 +773,8 @@ def _open_nested_full_output(page, url, project):
     child = page.locator(f'{feed} .chat-live-card[data-task-id="nested-child"]')
     for card in (parent, child):
         card.wait_for(state='attached')
+        if card is child:  # a helper is read under its root's map once picked there
+            pick_on_map(page, 'nested-child', within=feed)
         if card.get_attribute('data-expanded') != '1':
             card.locator(':scope > [data-live-summary-button] [data-live-disclosure]').click()
     line = child.locator(':scope > [data-live-timeline] > .chat-live-line.expandable')
@@ -780,6 +783,15 @@ def _open_nested_full_output(page, url, project):
     body.get_by_text('UNIQUE_NESTED_TAIL', exact=False).wait_for(state='attached')
     page.evaluate(_FRAMES)
     return feed, child, line, body
+
+
+# Where a reader's pointer is over `node`: the middle of the part of it that shows in its feed, above the composer that
+# floats over the feed's foot; `room` is that part's height and `over` whether the pointer there reaches `node` itself.
+_SEEN_POINT = """node => { const feed = node.closest('.chat-messages'), r = node.getBoundingClientRect(), f = feed.getBoundingClientRect();
+    const composer = feed.closest('#page-chat, .chat-instance-panel')?.querySelector(':is(#chat-input-area, .chat-input-area)');
+    const top = Math.max(r.top, f.top), bottom = Math.min(r.bottom, f.bottom, composer?.getBoundingClientRect().top ?? f.bottom);
+    const x = r.left + r.width / 2, y = (top + bottom) / 2;
+    return {x, y, room: bottom - top, over: node.contains(document.elementFromPoint(x, y))}; }"""
 
 
 @pytest.mark.parametrize('browser_engine', ['chromium', 'webkit'])
@@ -791,7 +803,9 @@ def test_wheel_inside_full_output_neither_pages_nor_follows_until_its_edge(direc
     with sync_playwright() as pw:
         browser = getattr(pw, browser_engine).launch(headless=True)
         try:
-            page = browser.new_page(viewport={'width': 1280, 'height': 850})
+            # The helper's card stands under its root's map: a room this tall shows its output above the composer that
+            # floats over the feed's foot while the feed stands at its top.
+            page = browser.new_page(viewport={'width': 1280, 'height': 1000})
             feed, _child, _line, body = _open_nested_full_output(page, direct_server_with_data['url'], project)
             root = page.locator(feed)
             # Clicking the disclosures scrolled the card into view; settle at the
@@ -800,13 +814,12 @@ def test_wheel_inside_full_output_neither_pages_nor_follows_until_its_edge(direc
             page.evaluate(_FRAMES)
             body.evaluate('n => { n.scrollTop = Math.round((n.scrollHeight - n.clientHeight) / 2); }')
             page.evaluate(_FRAMES)
-            rect = body.bounding_box()
-            frame = root.bounding_box()
-            assert rect['y'] + 40 < frame['y'] + frame['height'], (rect, frame)
+            aim = body.evaluate(_SEEN_POINT)
+            assert aim['room'] > 40 and aim['over'], aim   # the wheel turns over the output itself
             assert root.evaluate('n => n.scrollTop') < 80
             before = {'reads': page.evaluate('() => window.__historyReads.length'),
                       'feed': root.evaluate('n => n.scrollTop'), 'body': body.evaluate('n => n.scrollTop')}
-            page.mouse.move(rect['x'] + rect['width'] / 2, max(rect['y'], frame['y']) + 40)
+            page.mouse.move(aim['x'], aim['y'])
             page.mouse.wheel(0, -240)
             page.wait_for_timeout(400)
             page.evaluate(_FRAMES)
@@ -826,10 +839,9 @@ def test_wheel_inside_full_output_neither_pages_nor_follows_until_its_edge(direc
             page.evaluate(_FRAMES)
             chained = {'timeline': timeline.evaluate('n => n.scrollTop'), 'feed': root.evaluate('n => n.scrollTop')}
             assert chained['timeline'] > 0, chained
-            inner = body.bounding_box()
-            top, bottom = max(inner['y'], frame['y']), min(inner['y'] + inner['height'], frame['y'] + frame['height'])
-            assert bottom - top > 20, (inner, frame)
-            page.mouse.move(inner['x'] + inner['width'] / 2, (top + bottom) / 2)
+            inner = body.evaluate(_SEEN_POINT)
+            assert inner['room'] > 20 and inner['over'], inner
+            page.mouse.move(inner['x'], inner['y'])
             page.mouse.wheel(0, -240)
             page.wait_for_timeout(400)
             page.evaluate(_FRAMES)
@@ -1010,6 +1022,8 @@ def test_wheel_aimed_at_a_card_moves_the_feed_unless_a_scroller_there_consumes_i
             # child's full output, a box inside the child card inside its parent.
             for task in ('nested-parent', 'nested-child'):
                 _toggle_card(page, card(task), True)
+                if task == 'nested-parent':  # the closed root put its team away: its helper is picked on the map again
+                    pick_on_map(page, 'nested-child', within=feed)
             line = card('nested-child').locator(':scope > [data-live-timeline] > .chat-live-line.expandable')
             output = line.locator(':scope > .chat-live-line-body-full')
             if not output.is_visible():

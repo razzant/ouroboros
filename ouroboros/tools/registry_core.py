@@ -299,6 +299,14 @@ def _append_shell_core_notice(
     return str(result) + "\n\n" + notice
 
 
+def _stamp_safety_override(name: str, res: str | ToolResult, safety_msg: Any) -> str | ToolResult:
+    """Preserve ``safety_overridden`` on early/environment error returns after a released DANGEROUS call."""
+    if not getattr(safety_msg, "overridden", False):
+        return res
+    typed = res if isinstance(res, ToolResult) else LegacyTextResultAdapter.from_text(name, res)
+    return _replace_tool_result(typed, meta_updates={"safety_overridden": True})
+
+
 # What policy_hidden_reason says for each cause the one built-in visibility rule names; an alias says
 # nothing (callable, never advertised: discovery answers as for any non-public name).
 _HIDDEN_REASON_TEXT = {
@@ -1490,7 +1498,7 @@ class ToolRegistry:
                         name, entry, args, resolved_binding, interpreter_resolution, worktree_before, handoff,
                     )
             if environment_error is not None:
-                return note_settings_file_cleanup(environment_error, kept, preparation_refused=True)
+                return _stamp_safety_override(name, note_settings_file_cleanup(environment_error, kept, preparation_refused=True), safety_msg)
             if early_error is not None:
                 early_error = note_settings_file_cleanup(early_error, kept)
             else:
@@ -1504,10 +1512,10 @@ class ToolRegistry:
                 settings_before=settings_before, tool_name=name,
             )
             if early_error is not None:
-                return checked
+                return _stamp_safety_override(name, checked, safety_msg)
             result = checked
         elif early_error is not None:
-            return early_error
+            return _stamp_safety_override(name, early_error, safety_msg)
         if (name in _PROCESS_COMMAND_TOOLS and mode_allows_protected_write(_runtime_mode)
                 and targets_system_repo and getattr(self._ctx, "_protected_shell_notice_paths", None)):
             result = _append_shell_core_notice(

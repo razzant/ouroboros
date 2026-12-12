@@ -279,7 +279,7 @@ def task_design_navigation(ctx: Any, task: Mapping[str, Any]) -> str:
     """Capture once before context fitting; the task-specific root stays out of A'.
 
     The author's view is a host section whose operative form is the book's navigation. Its whole excerpt stays
-    while the physical request can hold it beside my shortest tellings, in every mode."""
+    while the request can hold it beside my shortest tellings and, on an owned local Nano text start, its reserves."""
     root, installed = author_design_source(ctx, task)
     if root is None:
         return ""

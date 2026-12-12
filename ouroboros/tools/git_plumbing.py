@@ -334,13 +334,13 @@ COMMIT_REVIEW_CALL_FIELDS = (
     "_last_review_critical_findings", "_last_review_block_reason", "_review_override_this_call",
     "_last_review_advisory_findings", "_last_scope_raw_result", "_last_review_structured", "_review_degraded_reasons",
     "_current_review_tool_name", "_current_review_retry_key", "_current_review_record_id", "_review_reconcile_only",
+    "_review_resume_pending", "_pending_review_attempt", "_review_open_peers", "_review_cyber_pending", "_review_moved_peer",
     "_review_frozen_rows", "_last_review_slot_executions", "_review_custody_lost", "_current_review_attempt_number",
     "_collect_commit_source", "_review_collected_peer", "_author_commit_source", "_author_commit_scope",
     "_author_commit_source_root", "_author_commit_decision", "_author_commit_record", "_commit_review_status",
     "_commit_preflight", "_commit_panel_buys_wave", "_commit_review_panel", "_preflight_execution", "_review_since",
-    "_commit_attribution", "_tests_gate_outcome", "_commit_review_frames", "_review_dispute_input",
-    "_review_detached_operations", "_staged_selection", "_staging_left", "_stage_working_files", "_index_drift",
-    "_index_outside", "_index_forced", "_unstaged_edits_held",
+    "_commit_attribution", "_tests_gate_outcome", "_commit_review_frames", "_review_dispute_input", "_review_detached_operations",
+    "_staged_selection", "_staging_left", "_stage_working_files", "_index_drift", "_index_outside", "_index_forced", "_unstaged_edits_held",
 )
 
 
@@ -469,17 +469,14 @@ def _spend_carried(ctx: ToolContext, record_id: str) -> bool:
 
 def _stage_own(ctx: ToolContext, paths: Optional[List[str]], staged: Dict[str, str], gone: List[str], *,
                exact: bool) -> None:
-    """Prepare and record one selection under DEVELOPMENT 08's index rules; an exact rejoin changes nothing.
+    """Record one selection from the worktree top (DEVELOPMENT 08). An exact rejoin stages nothing.
 
-    Adopt only an unchanged entry from this task's open wave (same HEAD). A closed wave may be returned once on
-    collection, never restaged. An entry forced over the author's staging is still the index's choice until a
-    new call explicitly takes the working version. Check kept entries for drift before sync, and keep replaced
-    originals in Git before any index write, including the sync's.
-
-    The flag takes differing entries and exact reviewed deletions, past the binary filter and never over a kept
-    neighbour. Remove a missing entry or one that became a plain directory by exact name, not a pathspec.
-    A kept carrier that differs only by the due version projection stages only that projection, as do synced
-    carriers on an unflagged continuation. The working-tree top owns the path names and the index reads."""
+    Adopt unchanged entries only from this task's open wave at the same HEAD. A closed wave gets one handback
+    on collection, never restaging. A forced replacement of manual staging stays until explicitly taken again.
+    Check drift and keep originals in Git before any write, including sync. Version-only drift on kept carriers
+    and synced carriers on unflagged continuations take just the version projection. The flag takes differing
+    entries and exact reviewed deletions despite binary filters, never a kept neighbour. Remove missing entries
+    and those replaced by plain directories by exact name, never by pathspec."""
     repo = pathlib.Path(ctx.repo_dir)
     ctx._unstaged_edits_held, ctx._index_forced = False, []  # this call's, whichever way it returns
     if paths is None and _git()._authorized_managed_update_resolver(ctx):
@@ -597,9 +594,12 @@ def _stage_own(ctx: ToolContext, paths: Optional[List[str]], staged: Dict[str, s
     gone, names = [p for p in gone if p not in taken], sorted((names - taken) | set(synced))
     watched = sorted(set(names) | set(gone) | set(synced) | set(adopted) | forced | projected)
     before = {**patch_staging.index_entries(top, watched), **{p: carriers.get(p) for p in watched if p in first}}
+    # Git 2.54+ can silently skip an indexed submodule set to ignore=all. Force only the selected gitlinks.
+    gitlinks = {p for p in names if before.get(p) and before[p][0].startswith("160000 ")}
+    add = ["--literal-pathspecs", "add", "--pathspec-from-file=-", "--pathspec-file-nul"]
     failure = None
     try:
-        for args, group in ((["--literal-pathspecs", "add", "--pathspec-from-file=-", "--pathspec-file-nul"], names),
+        for args, group in ((add, [p for p in names if p not in gitlinks]), ([*add, "--update", "--force"], sorted(gitlinks)),
                             (["-c", "core.precomposeunicode=false", "update-index", "-z", "--force-remove", "--stdin"],
                              gone)):  # exact entries, never pathspecs: nothing below a gone one is added
             if group and (proc := patch_staging._git_paths(top, args, group)).returncode:

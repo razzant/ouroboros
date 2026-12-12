@@ -217,7 +217,8 @@ def test_reprepare_selected_vision_route_preserves_source_and_accounts_caption(m
     from ouroboros import vision_routing
     from ouroboros.loop_llm_call import _prepare_main_messages
     from ouroboros.llm_attempt import single_physical_send, single_physical_send_active, track_physical_attempts
-    from ouroboros.transport_custody import physical_attempt_tracker
+    from ouroboros.transport_custody import (note_standard_retry_answer, physical_attempt_tracker, standard_retry_attempt,
+                                             standard_retry_sink)
 
     ctx, _gateway, _controller, _events, _decide, _observations = main_call
     image = {"type": "image_url", "image_url": {"url": "data:image/png;base64,eA=="}}
@@ -225,11 +226,15 @@ def test_reprepare_selected_vision_route_preserves_source_and_accounts_caption(m
     monkeypatch.setattr(vision_routing, "get_image_input_mode", lambda: "auto")
     monkeypatch.setattr(vision_routing, "supports_vision", lambda model, **kw: (model == MODEL) == inline_first)
     monkeypatch.setattr(vision_routing, "resolve_vision_caption_model", lambda *a, **kw: "fixture/vision")
-    captions = []
+    captions, marked = [], []
     def caption(*args, **kwargs):
         assert ua.current_physical_attempt_context() is None
-        captions.append((single_physical_send_active(), physical_attempt_tracker()))
+        captions.append((single_physical_send_active(), physical_attempt_tracker(), standard_retry_attempt()))
+        note_standard_retry_answer()  # an answered Standard retry of the caption's own: never Main's mark
         return "A complete caption", {"prompt_tokens": 2, "completion_tokens": 3, "cost": 0.01}
+    def solve_mark():  # Main's solve-send sink, as ``llm_observability.solve_send_mark`` binds it
+        marked.append(1)
+    solve_mark.task_attempt = 1
     monkeypatch.setattr(ctx.llm, "vision_query", caption)
     sent = _prepare_main_messages(ctx.messages, model=MODEL, model_role="main", model_account_override=None,
         llm=ctx.llm, accumulated_usage=ctx.accumulated_usage, drive_root=ctx.drive_root,
@@ -237,14 +242,17 @@ def test_reprepare_selected_vision_route_preserves_source_and_accounts_caption(m
     assert (sent[-1]["content"] == [image]) is inline_first
     physical = loop._physical_context_for_fit(loop._measure_round_main_fit(ctx, automatic_pass_used=False))
     tracker = object()  # no Main send happens in this probe; only its scope is read
-    with ua.bind_physical_attempt_context(physical), single_physical_send(lambda _reservation: None), track_physical_attempts(tracker):
+    with (ua.bind_physical_attempt_context(physical), single_physical_send(lambda _reservation: None),
+          track_physical_attempts(tracker), standard_retry_sink(solve_mark)):
         prepared = _reprepare_waiting_main(ctx, {"messages": sent, "model": "openai::vision-route",
                                                 "model_role": "main", "tools": []})
-        assert single_physical_send_active() and physical_attempt_tracker() is tracker  # Main's scopes resume after helper preparation
+        # Main's scopes resume after helper preparation, its Standard retry sink too
+        assert single_physical_send_active() and physical_attempt_tracker() is tracker and standard_retry_attempt() == 1
     prepared_source = _without_context_facts(prepared.kwargs["messages"])
     assert (prepared_source[-1]["content"] == [image]) is not inline_first
     assert "image caption" in str(prepared_source[-1]["content"] if inline_first else sent[-1]["content"])
-    assert _without_context_facts(ctx.messages)[-1]["content"] == [image] and captions == [(False, None)]
+    assert _without_context_facts(ctx.messages)[-1]["content"] == [image] and captions == [(False, None, None)]
+    assert marked == []
     assert ctx.accumulated_usage["cost"] == 0.01
 
 
@@ -531,8 +539,8 @@ def test_same_round_delivery_uses_the_route_changed_inside_model_call(tmp_path, 
         call.active_model, call.active_use_local = "local-destination", True
         return {"role": "assistant", "content": "finished"}, 0, "max"
 
-    def final(_content, limit, trace, tools, *_args, explicit_candidate=False, resume_candidate=False):
-        assert not explicit_candidate and not resume_candidate  # This fixture's first ordinary reply stays plain.
+    def final(_content, limit, trace, tools, *_args, explicit_candidate=False, resume_candidate=False, kept_candidate=False):
+        assert not (explicit_candidate or resume_candidate or kept_candidate)  # This fixture's first ordinary reply stays plain.
         assert limit.active_model == tools._ctx.active_model == "local-destination"
         assert limit.active_use_local is tools._ctx.active_use_local is True
         return "finished", limit.accumulated_usage, trace
@@ -638,10 +646,12 @@ def _run_loop(tmp_path, monkeypatch, rounds, registry=None):
         # they must never be read as the start of a new transport turn (P5).
         messages.append({"role": "user", "content": "[SYSTEM NOTICE]\nkeep going"})
 
+    def ordinary_reply(_content, limit, trace, *_args, explicit_candidate=False, resume_candidate=False, kept_candidate=False):
+        assert not (explicit_candidate or resume_candidate or kept_candidate)
+        return "finished", limit.accumulated_usage, trace
+
     monkeypatch.setattr(loop, "_call_round_model", call_round)
-    monkeypatch.setattr(loop, "_no_tool_final_answer",
-                        lambda _content, limit, trace, *_args, explicit_candidate=False, resume_candidate=False:
-                        ("finished", limit.accumulated_usage, trace))
+    monkeypatch.setattr(loop, "_no_tool_final_answer", ordinary_reply)
     monkeypatch.setattr(loop, "handle_tool_calls", tools_then_steering)
     registry = registry if registry is not None else ToolRegistry(repo_dir=tmp_path, drive_root=tmp_path)
     loop.run_llm_loop(

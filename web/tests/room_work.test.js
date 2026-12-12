@@ -1839,6 +1839,88 @@ test('Back to reading and bookmark serialization keep a straddling top card when
     } finally { shade?.destroy(); restoreDom(prior); }
 });
 
+test('Back to a let-go card lands on its moved work\'s portal when the work facts tie them, else reads its page before a neighbour', async () => {
+    // The reader read a card (`saved`) and went to another work; that card's page was let go, a neighbouring message
+    // stays. The work went on in an attempt now in a Project (`r-last`), its portal shown here. Back lands on the portal,
+    // reading nothing, when the work facts tie it to the saved card (the census's work id, its first root: listed now, or
+    // kept by the portal once listed, as after that attempt ended), directly or through the Continue links this chat saw
+    // either way. Otherwise it reads the page left again first: drawn (200), the card itself; refused (409, the room's
+    // view changed), the neighbour.
+    const after = (id) => ({ 'r-next': 'r-last' })[id], before = (id) => ({ 'r-next': 'r-root' })[id];
+    // [saved, the census's work id of r-last (none: it ended, no snapshot lists it), the work id its portal kept, links, read, lands]
+    for (const [saved, workId, kept, episodes, read, lands] of [
+        ['r-root', 'r-root', '', undefined, 409, 'portal'], ['r-root', 'r-last', '', undefined, 409, 'neighbour'],
+        ['r-next', 'r-root', '', { predecessorOf: before }, 409, 'portal'], ['r-next', 'r-root', '', { successorOf: after }, 409, 'portal'],
+        ['r-next', 'r-root', '', undefined, 409, 'neighbour'], ['r-root', '', 'r-root', undefined, 409, 'portal'],
+        ['r-next', '', 'r-root', { predecessorOf: before }, 409, 'portal'], ['r-next', '', '', { successorOf: after }, 409, 'portal'],
+        ['r-next', '', 'r-root', undefined, 409, 'neighbour'], ['r-root', '', 'r-last', undefined, 409, 'neighbour'],
+        ['r-root', 'r-last', '', undefined, 200, 'card']]) {
+        const { prior, mount } = installDom(async () => ({ ok: true, json: async () => ({}) }));
+        let shade;
+        try {
+            const node = (cls, parent) => { const el = document.createElement('div'); el.className = cls; parent.appendChild(el); return el; };
+            const page = node('page', mount);
+            const header = node('chat-page-header', page);
+            const titleRow = node('app-page-title-row', node('app-page-title-block', header));
+            const badge = node('status-badge thinking', node('app-page-actions ui-chrome-group', header));
+            const messages = node('chat-messages', page);
+            messages.offsetHeight = 750;
+            messages.clientHeight = 750;
+            let scrollTop = 2000;
+            Object.defineProperty(messages, 'scrollTop', { get: () => scrollTop, set: (value) => { scrollTop = Math.max(0, Math.min(5250, value)); } });
+            messages.getBoundingClientRect = () => ({ top: 0, bottom: 750, left: 0, right: 600, width: 600, height: 750 });
+            messages.scrollHeight = 6000;
+            const placeRow = (el, y, height) => {
+                el.getBoundingClientRect = () => ({ top: y - scrollTop, bottom: y - scrollTop + height, left: 0, right: 600, width: 600, height });
+                el.getClientRects = () => [el.getBoundingClientRect()];
+                el.closest = (selector) => ((selector === '[data-history-id]' && el.dataset.historyId)
+                    || (selector === '.chat-live-card' && el.classList.contains('chat-live-card')) ? el : null);
+                return el;
+            };
+            const card = (id, y, height) => { const el = placeRow(node('chat-live-card', messages), y, height); el.dataset.taskId = id; return el; };
+            const savedCard = card(saved, 1700, 900);
+            const neighbour = placeRow(node('chat-bubble', messages), 2600, 80);
+            neighbour.dataset.historyId = 'chat:after';
+            const portal = card('r-last', 4300, 120);
+            portal.dataset.portal = '1';
+            const records = new Map([[saved, savedCard], ['r-far', card('r-far', 3800, 200)], ['r-last', portal]]
+                .map(([id, root]) => [id, { root, groupId: id }]));
+            if (kept) records.get('r-last').portalWork = kept;
+            const anchors = createTimelineAnchors({ messagesDiv: messages, liveCardRecords: records });
+            const revisits = [];
+            let letGo = false;
+            const revisit = async (cursor) => {
+                revisits.push(cursor);
+                if (read !== 200) return { status: 'error', error: { status: read } };
+                messages.insertBefore(savedCard, neighbour);  // the page read again draws the card left
+                records.set(saved, { root: savedCard, groupId: saved });
+                letGo = false;
+                return { status: 'applied' };
+            };
+            const reading = { stick: false, nearBottom: () => false, cancel() {}, scroll() {}, claim: () => () => true };
+            const listed = workId ? [work_({ activity_id: 'r-last', chat_id: 7, kind: 'managed_task', project_id: 'alpha' }, { work_id: workId })] : [];
+            shade = createRoomWork({
+                page, statusBadge: badge, messagesDiv: messages, ws: { isConnected: () => true }, reading, episodes,
+                historyPager: { pageOf: () => (letGo ? null : 'replay:left'), revisit },
+                captureVisibleTimelineAnchor: anchors.captureVisibleTimelineAnchor, restoreVisibleTimelineAnchor: anchors.restoreVisibleTimelineAnchor,
+                works: () => workState([running('r-far'), ...listed], room('working')),
+                liveCardRecords: records, pendingSubmissions: new Map(),
+            });
+            titleRow.children.find((el) => el.classList.contains('rw-trigger')).click();
+            header.children.find((el) => el.classList.contains('rw-shade-anchor')).children[0].querySelector('.rw-list').children[0]
+                .querySelector('.rw-main').click();
+            savedCard.remove();  // its page let go
+            records.delete(saved);
+            letGo = true;
+            page.children.find((el) => el.classList.contains('rw-back')).click();
+            await new Promise((resolve) => setTimeout(resolve, 0));
+            assert.deepEqual([page.children.find((el) => el.getAttribute('role') === 'status').textContent, scrollTop, revisits],
+                [lands === 'card' ? 'Returned to where you were reading.' : 'Returned to the nearest loaded place.',
+                    lands === 'portal' ? 4300 : 2000, lands === 'portal' ? [] : ['replay:left']], `${saved} ${workId} ${kept} ${read} ${lands}`);
+        } finally { shade?.destroy(); restoreDom(prior); }
+    }
+});
+
 test('Back to reading restores the +74 px neighbour message when a straddling temporary card above it disappears', async () => {
     for (const viaQuestion of [false, true]) {
         const { prior, mount } = installDom(async () => ({ ok: true, json: async () => ({}) }));

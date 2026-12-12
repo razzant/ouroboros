@@ -967,20 +967,20 @@ def _handle_text_response(
 CONTEXT_FACTS_HEADER = "[CONTEXT_FACTS]"
 
 
-def subagents_fact_line() -> str:
-    """The room's current delegation choice belongs only to the round's dynamic tail."""
+def subagents_fact_line(*, main_settings=None) -> str:
+    """Live room choice, or the detached Main meter's captured choice, in the dynamic tail."""
     from ouroboros import config
     from ouroboros.settings_integrity import actor_is_scheduled, live_subagents_mode, room_subagents_mode_applies
     from ouroboros.subagent_runtime import subagents_availability
 
-    if not room_subagents_mode_applies():
+    if main_settings is None and not room_subagents_mode_applies():
         return ""
     try:
-        settings = config.load_settings()
+        settings = config.load_settings() if main_settings is None else main_settings
         if subagents_availability(settings) != "available":
             return "Subagents: Off — off in Settings"
-        mode = live_subagents_mode(settings=settings)
-        if mode == "auto" and actor_is_scheduled():
+        mode = live_subagents_mode(settings=settings, task={"chat_id": 1} if main_settings is not None else None)
+        if mode == "auto" and main_settings is None and actor_is_scheduled():
             return "Subagents: Auto — scheduled work"
         return f"Subagents: {mode.title()} — set by my human for this chat"
     except Exception:
@@ -1030,13 +1030,17 @@ def _build_context_facts(ctx: Any, *, money: Optional[Dict[str, Any]] = None, me
         delta_state["round_limit"] = gloss
     notes = [note for note in (f"largest accepted input {int(accepted):,}" if accepted and accepted != anchor else "",
                                f"refused at ~{int(refused):,}" if refused else "") if note]
-    source = window_fact(getattr(ctx, "context_fit_plan", None), usage.get("_context_response_reserve_tokens")) if measured else ""
+    source = window_fact(getattr(ctx, "context_fit_plan", None), usage.get("_context_response_reserve_tokens"),
+                         record=getattr(ctx, "reference_window", None)) if measured else ""
     evidence = "; ".join(notes) or ("largest accepted input is the anchor" if accepted else ("unmeasured" if not measured else "none on this route"))
     for key, seg, shown in (("mode", mode_seg, None), ("model", model_seg, None),
             ("window", source or ("window unknown" if capacity is None else f"window {int(capacity):,}"), None),
             ("window_evidence", "; ".join(notes), f"window evidence: {evidence}")):
         delta_segment(parts, carried, delta_state, key, seg, shown=shown)
-    parts.extend(filter(None, [memory_facts(getattr(ctx, "context_fit_plan", None), ctx.active_context_mode, ctx.messages)]))
+    memory = memory_facts(getattr(ctx, "context_fit_plan", None), ctx.active_context_mode, ctx.messages,
+                          reference=getattr(ctx, "reference_memory_view", None))
+    if memory:
+        parts.append(memory)
     effective_target = target_input if target_input is not None else target
     capped = False
     if effective_target is not None:

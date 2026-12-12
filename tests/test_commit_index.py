@@ -2422,7 +2422,8 @@ def test_a_submodule_set_to_ignore_all_still_shows_its_staged_gitlink(task, monk
     _git(repo, "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(lib), name)
     _git(repo, "-C", name, "checkout", "-q", old)
     _git(repo, "config", "-f", ".gitmodules", f"submodule.{name}.ignore", "all")
-    _git(repo, "add", ".gitmodules")
+    (repo / ".gitignore").write_bytes(b"*.ignored\n")
+    _git(repo, "add", ".gitmodules", ".gitignore")
     # Submodule add staged the newest commit. Establish the old baseline entry even on Git that honours ignore=all at add.
     _git(repo, "update-index", "--cacheinfo", f"160000,{old},{name}")
     _git(repo, "commit", "-qm", "submodule")
@@ -2433,7 +2434,24 @@ def test_a_submodule_set_to_ignore_all_still_shows_its_staged_gitlink(task, monk
     assert _git(repo, "rev-parse", f":{name}").strip() == new
     assert _git(repo, "diff", "--cached", "--name-only") == "", "Git's own diff hides it"
     (repo / "own.txt").write_bytes(b"task change\n")
+    (repo / "deps/neighbor.ignored").write_bytes(b"excluded\n")
     head, calls = _git(repo, "rev-parse", "HEAD"), []
+
+    def worktree_gitlink(index_gitlink):
+        # This is the optional preflight's real subject builder, without sending to a reviewer.
+        index_tree = freeze_subject(task, ReviewSubjectSpec("system_repo", str(repo), "index")).tree_sha
+        index_path = repo / ".git/index"
+        index = index_path.read_bytes()
+        worktree = freeze_subject(task, ReviewSubjectSpec("system_repo", str(repo), "worktree"))
+        assert _git(repo, "rev-parse", f"{index_tree}:{name}").strip() == index_gitlink
+        assert _blob(repo, "own.txt", worktree.tree_sha) == b"task change\n"
+        assert "deps/neighbor.ignored" not in _git(repo, "ls-tree", "-r", "--name-only", worktree.tree_sha).splitlines()
+        assert index_path.read_bytes() == index
+        actual = _git(repo, "rev-parse", f"{worktree.tree_sha}:{name}").strip()
+        assert actual == new, f"HEAD={old}; index={index_gitlink}; worktree snapshot={actual}; checked-out={new}"
+        assert name in worktree.diff_text and any(row[1] == name for row in worktree.name_status)
+
+    worktree_gitlink(new)
 
     refused = _commit(task, monkeypatch, ["own.txt"], calls=calls)
     assert "GIT_INDEX_OUTSIDE_SELECTION_BLOCKED" in refused and name in refused and calls == [], refused
@@ -2444,7 +2462,14 @@ def test_a_submodule_set_to_ignore_all_still_shows_its_staged_gitlink(task, monk
         assert name in subject.diff_text and name in subject.render_prompt_diff(unified=0)
         assert any(row[1] == name for row in subject.name_status)
     _git(repo, "restore", "--staged", name)  # this wave stages the move itself and returns the previous link
-    shown = _commit(task, monkeypatch, ["own.txt", name], land=False)
+    worktree_gitlink(old)  # the worktree subject takes the live commit, not the real index
+    at_gate = []  # Git 2.54+ ``add`` skips an ignore=all submodule unless forced, exit 0
+
+    def gate(*_a, **_kw):
+        at_gate.append(_git(repo, "rev-parse", f":{name}").strip())
+
+    shown = _commit(task, monkeypatch, ["own.txt", name], land=False, tests=gate)
+    assert at_gate == [new], shown
     assert _git(repo, "ls-files", "-s", name).split()[:2] == ["160000", old]
     landed = git._repo_commit_push(task, "candidate", skip_advisory_review=True,
                                     review_reference=returned_reference(shown), author_disposition=LANDING_DECISION)
@@ -2736,6 +2761,33 @@ def test_every_attribute_the_commit_review_reset_assigns_is_saved_and_restored_b
     assert len(fields) == len(set(fields))
     assert all(isinstance(name, str) and name.isidentifier() for name in fields)
     assert set(fields) <= set(review_change._CTX_FIELDS)
+
+
+@pytest.mark.parametrize("outer_has_state", [True, False], ids=["outer-values", "outer-absence"])
+def test_nested_review_wave_restores_outer_retry_state(outer_has_state):
+    from types import SimpleNamespace
+
+    from ouroboros.tools import review_change
+
+    outer = {
+        "_review_resume_pending": True,
+        "_pending_review_attempt": object(),
+        "_review_open_peers": [object()],
+        "_review_cyber_pending": "outer-pending",
+        "_review_moved_peer": True,
+    } if outer_has_state else {}
+    ctx = SimpleNamespace(**outer)
+    wave = SimpleNamespace(
+        request=SimpleNamespace(subject="worktree", surface="preflight", since_review=""),
+        frames={}, retry_key="inner-key", record_id="inner-record", rebuttal_sha="", contract_fp="",
+        execution=None, usage_wave_id="", rejoin=None,
+    )
+    with review_change._wave_context(ctx, wave):
+        assert ctx._current_review_retry_key == "inner-key"
+        assert not ctx._review_resume_pending and not ctx._review_moved_peer
+        assert ctx._pending_review_attempt is None and ctx._review_open_peers == []
+        assert ctx._review_cyber_pending == ""
+    assert vars(ctx) == outer
 
 
 # --- #5180: a staged entry stage_working_files replaces is kept in Git before the first index write -----------------

@@ -13,6 +13,7 @@
  *   question    the instance's revealQuestion (chat_decision.js); it navigates and never answers
  *   reading     the instance's reading intent and timeline anchors (`Back to reading`); an unloaded row reads
  *               the page around its task through the instance's pager (`around`), Back its own page (`revisit`)
+ *               unless a moved work's portal stands for it (the work facts, through the instance's Continue links)
  *   commands    the list's last group, Room commands: the room's `search` (chat_search.js) first, then what a narrow
  *               bar keeps here (page_header.js: Main's Restart and budget; Telegram's row: the consciousness chip)
  */
@@ -171,8 +172,17 @@ export function createRoomWork({
     cancelRunFromCard = null, refreshHeaderControlState = async () => {},
     captureVisibleTimelineAnchor = () => null, restoreVisibleTimelineAnchor = () => false, hostReady = () => true, hostBoot = () => null,
     historyPager = null, showLatest = null, search = null, surfaceRow = (node) => node,
+    episodes: { predecessorOf = () => undefined, successorOf = () => undefined } = {},
 } = {}) {
     if (!page || !statusBadge || !messagesDiv) return null;
+    // A card's task with the episodes this chat saw Continue link to it (task_episodes.js keeps a host-admitted link
+    // after its cards leave), both ways.
+    const chained = (id) => {
+        const ids = new Set([id]);
+        for (const step of [predecessorOf, successorOf]) for (let at = step(id); at && !ids.has(at); at = step(at)) ids.add(at);
+        return ids;
+    };
+    const readingEpisodes = anchor => listOf(anchor?.cardChain).flatMap(link => link?.taskId ? [...chained(String(link.taskId))] : []);
     const doc = page.ownerDocument;
     const uid = `room-work-${(sequence += 1)}`;
     const scope = asPanel ? 'project' : 'main';
@@ -1225,9 +1235,40 @@ export function createRoomWork({
         // The reader was following the present: Back is the return to it.
         if (place?.present && showLatest) { backAnchor = null; hideBack(); await showLatest(); return; }
         reading.cancel();
-        const restore = () => (restoreVisibleTimelineAnchor(anchor, { exact: true }) ? 'exact'
-            : restoreVisibleTimelineAnchor(anchor, { cardOnly: true }) ? 'near' : '');
-        let returned = restore();
+        // The member card the reader was reading under a team's map shows again first (a later pick may have put it
+        // away), its notes open when a line of them was read (a page read again draws the card folded), so its line
+        // lands exactly.
+        const reshow = () => {
+            const link = anchor.cardChain?.[0], record = records.get(link?.taskId || '');
+            const card = link?.node?.isConnected ? link.node : record?.root;
+            if (!card?.isConnected || !card.matches?.('.chat-live-card.subagent')) return;
+            const notes = anchor.lineKey && record?.root === card ? record.timelineEl : null;
+            surfaceRow(notes && card.contains(notes) ? notes : card);
+        };
+        // The work left went on in a Project after its page was let go: its portal here (its Project's, so a landing
+        // opens and reads nothing under it) stands for the saved cards when the work facts tie it to them (a work's first
+        // root or current episode, as the room's snapshot lists it or the portal kept it once listed, so also after that
+        // episode ended) or the Continue links this chat saw (task_episodes.js); one such card only, never by that page's
+        // cursor, a neighbour or a name.
+        const portal = () => {
+            const ids = new Set(readingEpisodes(anchor));
+            const found = new Set([...(works()?.episodes?.values?.() || [])]
+                .filter((work) => ids.has(String(work.work_id)) || ids.has(String(work.episode?.task_id || '')))
+                .map((work) => String(work.episode?.task_id || '')));
+            for (const [id, record] of records) {
+                if (record.root?.dataset?.portal === '1' && drawnCard(record) && (ids.has(id) || ids.has(record.portalWork))) found.add(id);
+            }
+            const card = found.size === 1 ? records.get([...found][0])?.root : null;
+            return card?.dataset?.portal === '1' && drawnCard({ root: card }) ? card : null;
+        };
+        // In that order: the passage itself, the work's own portal, the page left read again when it was let go, and only
+        // then a mere neighbour (also when that page cannot be read again: 409, a binding changed the room's view since).
+        const restore = (neighbours = true) => {
+            reshow();
+            return restoreVisibleTimelineAnchor(anchor, { exact: true }) ? 'exact'
+                : restoreVisibleTimelineAnchor(anchor, { cardOnly: true, work: portal, neighbours }) ? 'near' : '';
+        };
+        let returned = restore(!(place?.cursor && history && place.held?.() === false));
         if (!returned && place?.cursor && history) {  // the page the reader left was let go: read it again
             const drawn = await history.revisit(place.cursor, () => intent === navigationIntent);
             if (drawn === null) return;
@@ -1235,7 +1276,7 @@ export function createRoomWork({
                 live.textContent = 'The earlier reading place could not be read. Try again.';
                 return;
             }
-            if (drawn === true) returned = restore();
+            returned = restore();  // drawn again (200), or refused for good ('gone'): what stays loaded
         }
         reading.stick = false;
         reading.scroll();
@@ -1385,6 +1426,7 @@ export function createRoomWork({
     render();
     return {
         update() { schedule(); remote.update(); },
+        holdsReadingEpisode: id => !backPlace?.present && readingEpisodes(backAnchor).includes(id),
         extras,
         close: () => close({ restoreFocus: false }),
         // The room leaves the screen: the list closes, a Model sheet its composer or a card opened closes, and the saved

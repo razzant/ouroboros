@@ -442,11 +442,12 @@ def resolve_pending_result_review(drive_root: Any, task_id: str, record_id: str)
 # ``_completion_verdict``, their ``log_events.js`` twins ``taskOutcomeSeverity`` and ``taskReasonDetail``): the
 # stored axes whole, as the ending row and event carry them (``terminal_projection._project_row``,
 # ``agent_task_pipeline``'s ``task_done``), less the late resolution's record of what it replaced; of the row, the
-# facts those readers take, of two mappings the one key they read. Never the row's answer, traces or evidence.
+# facts those readers take, of three mappings the one key they read. Never the row's answer, traces or evidence.
 _CARD_FACTS = ("task_id", "parent_task_id", "root_task_id", "status", "task_terminal_status", "reason_code",
                "reason_detail", "artifact_status", "review_status", "task_completion", "cancel_origin",
                "terminal_origin", "finalization_recovery", "terminal_plan_review_open", "delegated_runs_unreconciled")
-_CARD_PARTS = {"artifact_bundle": "status", "root_phase_checkpoint": "post_task_synthesis"}
+_CARD_PARTS = {"artifact_bundle": "status", "root_phase_checkpoint": "post_task_synthesis",
+               "model_execution": "standard_retry"}  # a late Standard retry answer (``mark_standard_retry``)
 _RESOLUTION_FACTS = ("pending_finish_resolved", "late_verdict")
 
 

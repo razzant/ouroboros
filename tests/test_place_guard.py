@@ -1,4 +1,5 @@
 """Every dispatch guard refuses its target case and permits its working neighbor."""
+import json
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -27,8 +28,8 @@ def places(monkeypatch, tmp_path):
             Place("active", "connector", "service", "account", "C2", "Active")]
     monkeypatch.setattr(guard.places, "places_of_connector", lambda root, connector: rows if connector == "connector" else [])
     monkeypatch.setattr(guard.places, "load_places", lambda root: rows)
-    monkeypatch.setattr(guard.places, "place_records", lambda root: guard.places.PlaceRecords(
-        0, {row.place_id: row for row in rows}, (), {}))
+    monkeypatch.setattr(guard.places, "place_records", lambda root, *, persist_import=True: guard.places.PlaceRecords(
+        0, {row.place_id: row for row in rows}, (), {}))  # the real signature: readers pass persist_import=False
 
     def resolve(root, *, connector, targets, conversation="", thread=""):
         values = [v for values in targets.values() for v in values]
@@ -573,6 +574,33 @@ def test_a_group_address_meets_its_place_and_only_words_take_an_author(published
     assert ctx._place_message_calls[-1]["conversation_keys"] == [conversation_key("service", "A", "C1")]
 
 
+@pytest.mark.parametrize("places_by_thread", [("t1", "t2"), ("t1",), ("",)],
+                         ids=["two-places", "absent-second-place", "whole-room"])
+def test_safety_attribution_pairs_threads_to_their_places(published_tool, tmp_path, places_by_thread):
+    from ouroboros import safety
+
+    made, ctx = _store(tmp_path, *(("C1", f"Place {t}", "active", t) for t in places_by_thread))
+    name, tool = published_tool("message", target="room", conversation="room", thread="topic")
+    args = {"room": "C1", "topic": ["t1", "t2"], "text": "Fixture words"}
+    facts = guard.call_place_facts(ctx, name, args, ext_tool=tool, routes=True)
+    assert facts["attributable"] is (places_by_thread != ("t1",))
+    expected = {place.place_id: [
+        {"provider": "service", "account_id": "A", "conversation_id": "C1", "thread_id": t}
+        for t in args["topic"] if place.thread_id in ("", t)] for place in made.values()}
+    assert {row["place_id"]: row["routes"] for row in facts["places"]} == expected
+
+    effect = _tool_effects.effect_of(name, ext_tool=tool, args=args)
+    words, lines, exact, _ = safety._exit_subject(ctx, name, args, effect, tool)
+    assert words == args["text"] and not exact
+    audience = [{**route, "place_id": place_id} for place_id, routes in expected.items() for route in routes]
+    if places_by_thread == ("t1",):
+        audience.append({"recipient": "C1", "thread_id": "t2", "connector": "connector"})
+    assert len(lines) == len(audience)
+    assert all(line.startswith("Audience: ") for line in lines)
+    assert {tuple(sorted(json.loads(line.removeprefix("Audience: ")).items())) for line in lines} == {
+        tuple(sorted(row.items())) for row in audience}
+
+
 def test_the_declared_targets_threads_pair_without_a_product(published_tool, tmp_path):
     """One conversation with several threads, or several with one, pairs exactly; several of each is refused for words
     and changes, named for the repair, while a read is never refused."""
@@ -600,6 +628,21 @@ def test_one_argument_naming_conversation_and_thread_pairs_each_id_with_itself(p
     assert "Cross is Paused" in guard.dispatch_refusal(ctx, name, {"room": "C1", "topic": "C2"}, ext_tool=tool)
 
 
+@pytest.mark.parametrize("target", ["room", "account_id"])
+def test_shared_conversation_and_thread_resolves_without_account(published_tool, tmp_path, target):
+    made, ctx = _store(tmp_path, ("C1", "Room", "active", "C1"), ("C2", "Other", "paused", "C2"))
+    name, tool = published_tool("message", target=target, conversation="room", thread="room")
+    args = {"room": "C1"}
+    facts = guard.call_place_facts(ctx, name, args, ext_tool=tool, routes=True)
+    assert facts["attributable"] and facts["targets"] == {"room": ["C1"]}
+    row = _only(facts)
+    assert row["place_id"] == made["Room"].place_id
+    assert row["routes"] == [{"provider": "service", "account_id": "A", "conversation_id": "C1", "thread_id": "C1"}]
+    assert guard.dispatch_refusal(ctx, name, args, ext_tool=tool) == ""
+    assert "Other is Paused" in guard.dispatch_refusal(ctx, name, {"room": "C2"}, ext_tool=tool)
+    assert "cannot be attributed" in guard.dispatch_refusal(ctx, name, {"room": "C9"}, ext_tool=tool)
+
+
 @pytest.mark.parametrize("rooms,threads,pairs,thread_selector", [
     ("C1", ["t1", "t2"], [("C1", "t1"), ("C1", "t2")], "topic"),
     (["C1", "C2"], "t1", [("C1", "t1"), ("C2", "t1")], "topic"),
@@ -612,14 +655,15 @@ def test_optional_groups_preserve_each_primary_pair_and_its_keys(
     made, ctx = _store(tmp_path, *((room, str(i), "active", thread) for i, (room, thread) in enumerate(pairs)))
     args = {"account_id": "A", "room": rooms, "topic": threads}
     declaration = dict(target=["account_id", "room", "topic"], conversation="room", thread=thread_selector)
-    name, tool = published_tool("message", **declaration)
-    assert {row["place_id"] for row in guard.call_place_facts(ctx, name, args, ext_tool=tool)["places"]} == {
-        place.place_id for place in made.values()}
-    name, tool = _grouped(published_tool, **declaration, touches=[{"conversation": "copies", "effect": "read"}])
-    facts = guard.call_place_facts(ctx, name, args, ext_tool=tool)
-    assert {row["place_id"]: row["conversation_keys"] for row in facts["places"]} == {
+    expected = {
         made[str(i)].place_id: [conversation_key("service", "A", room, thread)]
         for i, (room, thread) in enumerate(pairs)}
+    name, tool = published_tool("message", **declaration)
+    assert {row["place_id"]: row["conversation_keys"] for row in
+            guard.call_place_facts(ctx, name, args, ext_tool=tool)["places"]} == expected
+    name, tool = _grouped(published_tool, **declaration, touches=[{"conversation": "copies", "effect": "read"}])
+    assert {row["place_id"]: row["conversation_keys"] for row in
+            guard.call_place_facts(ctx, name, args, ext_tool=tool)["places"]} == expected
 
 
 _ADDRESS_GROUPS = [{"conversation": "to", "effect": "write"}, {"conversation": "folder", "effect": "write"},
@@ -809,7 +853,8 @@ def test_the_automatic_replys_addresses_meet_their_places_now(tmp_path, monkeypa
     exact = [{"conversation": "peer@x", "effect": "write", "match": "exact_casefold"},
              {"conversation": "other@x", "effect": "write", "match": "exact"}]
     hold = place_reply.reply_hold(tmp_path, _reply_metadata(made, {"reply_targets": exact}), "t1", "Answer")
-    assert hold == "Reply held: Peer is Paused" and notices[-1]["held_text"] == "Answer"
+    assert hold == "Reply held: Peer is Paused" and notices[-1]["text"] == "Reply held."
+    assert "held_text" not in notices[-1]
     assert place_reply.reply_hold(tmp_path, _reply_metadata(made, {}), "t1", "Answer") == ""  # legacy: no field
     guard.places.edit_place(tmp_path, made["Peer"].place_id, "set_state", author="owner", state="active")
     assert place_reply.reply_hold(tmp_path, _reply_metadata(made, {"reply_targets": exact}), "t1", "Answer") == ""

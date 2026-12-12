@@ -40,6 +40,26 @@ def result(*, outcome="completed", cash=None, knowledge="unknown", route=None, p
         "appliedOptions": {"reasoningEffort": "high"}, "problem": problem}
 
 
+def receipt(preference="standard", native="default", observed="standard"):
+    return {"requested": preference, "submitted": preference, "submittedNative": native,
+            "observed": observed, "observedNative": [native], "reason": None,
+            "source": "codex.service_tier"}
+
+
+def refusal(preference="economy", reason="capacity"):
+    # Claudexor 6.2.0's emptyModelResult + processingAdmissionProblem after a non-OK POST.
+    refused = result(outcome="failed", route={**ROUTE, "model": None})
+    native = {"economy": "flex", "fast": "priority", "ultrafast": "ultrafast"}[preference]
+    return {**refused, "message": None, "appliedOptions": {}, "usage": dict.fromkeys(refused["usage"]),
+            "cost": {**refused["cost"], "valuationUsd": None, "valuationKnowledge": "unknown"},
+            "processing": {**receipt(preference, native, "unknown"), "observedNative": []},
+            "problem": {"code": "processing_unavailable", "message": "Engine refused processing",
+                "context": {"httpStatus": 429 if reason == "capacity" else 400,
+                    "vendorCode": "resource_unavailable" if reason == "capacity" else "unsupported_parameter",
+                    "parameter": "service_tier", "generationStarted": False,
+                    "processingFallback": "standard", "processingRefusal": reason}}}
+
+
 class Gateway:
     def __init__(self, results=None, dispatch=None):
         self.results = results or [result()]

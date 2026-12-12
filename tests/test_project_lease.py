@@ -236,7 +236,7 @@ def test_a_grandchild_writing_its_trees_folder_in_place_from_a_childs_copy_waits
     from ouroboros.tools.registry import ToolContext
     from supervisor import events
     from tests._shared import configure_test_subagent
-    from tests.test_subagent_optional_role import _supervisor
+    from tests._helper_owner_words_shared import _supervisor
     from tests.test_subagent_role_texts import _env
 
     repo, drive, _state = _env(tmp_path)

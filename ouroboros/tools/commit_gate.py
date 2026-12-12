@@ -648,8 +648,9 @@ def _check_overlapping_review_attempt(ctx: ToolContext) -> Optional[str]:
     )
     from ouroboros.tool_capabilities import REVIEWED_MUTATIVE_TOOLS
 
+    from ouroboros.review_state_model import attempt_sent_nothing
     from ouroboros.tools.review_change_custody import repair_held_commit_attempts
-    repair_held_commit_attempts(ctx)  # outside the lock: a settled row an earlier collector left held, repaired exactly
+    repair_held_commit_attempts(ctx)  # before taking the review-state lock; callers already hold the Git lock
     repo_key = make_repo_key(pathlib.Path(ctx.repo_dir))
     expiration_window = _REVIEW_ATTEMPT_TTL_SEC + _REVIEW_ATTEMPT_GRACE_SEC
     ctx._review_resume_pending = False
@@ -662,17 +663,23 @@ def _check_overlapping_review_attempt(ctx: ToolContext) -> Optional[str]:
         from ouroboros.review_state_custody import _attempt_review_roster_rows
 
         expired = state.expire_stale_attempts(now_ts=_utc_now())
-        open_rows = [item for item in state.get_active_attempts(repo_key=repo_key) if item.tool_name in REVIEWED_MUTATIVE_TOOLS]
-        rows = [item for item in open_rows if counted_pending(_attempt_review_roster_rows(item), pending=True)]
-        # Advisers alone (Cyber Pro) hold no overlap, yet their open operations are still this round's paid custody:
-        # only the exact same request rejoins them (``exact_open_peer``), never a counted one.
-        alone = [item for item in open_rows if item not in rows and _attempt_review_roster_rows(item)
-                 and all(row.get("additional") or (row.get("review_plan") or {}).get("additional")
-                         for row in _attempt_review_roster_rows(item))]
-        return ReviewStateMutation((rows, alone), changed=bool(expired))
+        rows, alone, unsent = [], [], []
+        for item in state.get_active_attempts(repo_key=repo_key):
+            if item.tool_name not in REVIEWED_MUTATIVE_TOOLS:
+                continue
+            if item.status == "reviewing" and attempt_sent_nothing(item):
+                unsent.append(item)  # exact retry only; there is no index reader to protect
+                continue
+            roster = _attempt_review_roster_rows(item)
+            if counted_pending(roster, pending=True):
+                rows.append(item)
+            elif roster and all(row.get("additional") or (row.get("review_plan") or {}).get("additional")
+                                for row in roster):
+                alone.append(item)  # advisers alone keep exact custody but do not hold the index
+        return ReviewStateMutation((rows, alone, unsent), changed=bool(expired))
 
     try:
-        active_attempts, advisers_alone = update_state(pathlib.Path(ctx.drive_root), _mutate)
+        active_attempts, advisers_alone, unsent = update_state(pathlib.Path(ctx.drive_root), _mutate)
     except Exception as e:
         log.warning("Failed to check overlapping review attempts: %s", e)
         if cyber_review_authority():
@@ -684,8 +691,11 @@ def _check_overlapping_review_attempt(ctx: ToolContext) -> Optional[str]:
             "review state store is readable."
         )
     source = getattr(ctx, "_author_commit_source", None)
+    task_id = str(getattr(ctx, "task_id", "") or "")
+    tool_name = _current_review_tool_name(ctx)
     if source is not None:
         # Free author work gets a new invocation; same-task critics keep their custody.
+        unsent = []
         active_attempts = [item for item in active_attempts if
             (item.repo_key, item.tool_name, item.task_id) !=
             (source.repo_key, source.tool_name, source.task_id)]
@@ -695,18 +705,15 @@ def _check_overlapping_review_attempt(ctx: ToolContext) -> Optional[str]:
         # A round whose recorded continuation a crash left unprojected is this task's open work too: the staged
         # bytes decide whether this call rejoins it (``recorded_round_choice``), so no new attempt row opens first.
         ctx._review_open_peers = [*decided_round_attempts(ctx, repo_key), *(
-            item for item in advisers_alone if item.task_id == str(getattr(ctx, "task_id", "") or "")
-            and item.tool_name == _current_review_tool_name(ctx) and item.review_retry_key)]
-    if not active_attempts:
-        return None
-    task_id = str(getattr(ctx, "task_id", "") or "")
-    tool_name = _current_review_tool_name(ctx)
-    if _readers_frozen(ctx, active_attempts):
+            item for item in advisers_alone if item.task_id == task_id
+            and item.tool_name == tool_name and item.review_retry_key)]
+    if not active_attempts or _readers_frozen(ctx, active_attempts):
         # Their reviewers keep custody over retained frozen checkouts, so restaging the live
         # index changes nothing they read: this call stages its own candidate and either
         # rejoins its exact-identity attempt or gets its own panel (``exact_open_peer``).
-        ctx._review_open_peers = [*ctx._review_open_peers, *(item for item in active_attempts if item.task_id == task_id
-                                  and item.tool_name == tool_name and item.review_retry_key)]
+        ctx._review_open_peers.extend(item for item in (*active_attempts, *unsent)
+                                      if item.task_id == task_id and item.tool_name == tool_name
+                                      and item.review_retry_key)
         return None
     # The caller's own exact open attempt is rejoined in every mode before any
     # free-cycle or Cyber continuation: one request never buys a second wave.
@@ -762,22 +769,55 @@ def _readers_frozen(ctx: ToolContext, attempts: Sequence[Any]) -> bool:
 
 
 def exact_open_peer(ctx: ToolContext, commit_message: str, *, goal: str, scope: str, review_rebuttal: str,
-                    fingerprint: str) -> Any:
-    """The caller's own open attempt whose exact identity this call repeats — the same staged
-    bytes and intent under that attempt's own paid contract — or ``None``: a distinct candidate
-    then gets its own panel and the open attempt keeps its custody, never blessing these bytes."""
+                    fingerprint: str, fresh_retry_key: str = "") -> Any:
+    """Collect real custody under its historical contract. An untouched preparation can only
+    defer an exact fresh request, and only if no collectable peer comes first."""
+    from ouroboros.review_state_model import attempt_sent_nothing
     from ouroboros.tools.parallel_review import commit_round_keys
 
     current = getattr(ctx, "_current_review_contract_fingerprint", "")
+    unsent = None
     try:
         for peer in getattr(ctx, "_review_open_peers", None) or []:
+            if attempt_sent_nothing(peer):
+                if current and fresh_retry_key == peer.review_retry_key:
+                    unsent = peer
+                continue
             ctx._current_review_contract_fingerprint = str(peer.review_contract_fingerprint or current)
             if peer.review_retry_key in commit_round_keys(ctx, commit_message, goal=goal, scope=scope,
                                                           review_rebuttal=review_rebuttal, binding_fingerprint=fingerprint):
                 return peer
     finally:
         ctx._current_review_contract_fingerprint = current
-    return None
+    return unsent
+
+
+def undispatched_retry_refusal(ctx: ToolContext, peer: Any) -> str:
+    """A proven-empty attempt may cross its expiry while this Git-locked call prepares the next subject."""
+    from datetime import datetime, timezone
+
+    from ouroboros.review_state import ReviewStateMutation, _parse_iso_ts, _utc_now, update_state
+    from ouroboros.review_state_model import attempt_expiry_epoch, attempt_sent_nothing
+
+    expiry, now = attempt_expiry_epoch(peer), _utc_now()
+    if expiry is not None and (epoch := _parse_iso_ts(now)) is not None and epoch >= expiry:
+        def expire(state):
+            closed = state.expire_stale_attempts(now_ts=now)
+            row = state.latest_attempt_for(repo_key=peer.repo_key, tool_name=peer.tool_name,
+                                           task_id=peer.task_id, attempt=peer.attempt)
+            expired = row is None or (row.review_retry_key == peer.review_retry_key and row.phase == "expired"
+                                      and attempt_sent_nothing(row))
+            return ReviewStateMutation(expired, changed=bool(closed))
+
+        try:
+            if update_state(pathlib.Path(ctx.drive_root), expire):
+                return ""
+        except Exception as exc:
+            return f"⚠️ REVIEW_STATE_UNAVAILABLE: could not expire the empty review attempt ({exc}); nothing was sent."
+        return "⚠️ REVIEWED_ATTEMPT_IN_PROGRESS: the earlier attempt changed; read its current custody before retrying."
+    retry = (f"Repeat this request at or after {datetime.fromtimestamp(expiry, timezone.utc).isoformat()}."
+             if expiry is not None else "The recorded start time is unreadable; inspect the attempt before retrying.")
+    return ("⚠️ REVIEWED_ATTEMPT_IN_PROGRESS: no commit panel was dispatched for the earlier attempt or this retry. " + retry)
 
 
 def review_failure_is_technical(facts: Dict[str, Any]) -> bool:

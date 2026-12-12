@@ -207,8 +207,9 @@ export function createChatReplies({ chatId, feed, input, composerArea = null, ke
     }
 
     const drawn = (address) => history()?.exact(address) || (!history() && rowOf(address));
-    /** Whether a reveal of `address` lands here without a read, on the exact row or its named task card. */
-    const draws = (address) => Boolean(drawn(address));
+    /** Whether a reveal of `address` lands here without a read, on the exact row or its named task card: a look only
+     * (chat_history_reveal.js `draws`), as app.js asks before it shows this room. */
+    const draws = (address) => Boolean(history() ? history().draws(address) : rowOf(address));
 
     /** A search's first matching words, when what the reader sees left them out: first each scrolling box between them
      * and the feed (a wide code line, table or formula) brings them inside its own clip on the axis it scrolls, then

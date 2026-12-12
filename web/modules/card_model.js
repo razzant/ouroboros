@@ -15,11 +15,11 @@
  * and one whose decision the server saved (a 503) offers the same request again. Without the control the fact is plain
  * text: a control is the server's decision and is never guessed here. Inside a non-fallback fact stands the compact
  * tier word when not Standard (and the remote server glyph when on another computer). Beside it the face says only
- * what changes the reader's next step (DESIGN principle 7): a choice that is not inherited, what a fallback left, a
- * pending switch, and what the newest call was sent or served as when that differs from what was asked
- * (`servedWords`; a call sent and served as asked says nothing). The basis of an inherited model is the sheet's head,
- * the fact's accessible name and Details' Agent row; the whole receipt (asked, sent, served) is the sheet's receipt
- * line and Details' Processing row.
+ * what changes the reader's next step (DESIGN principle 7): a choice that is not inherited, what a fallback left and a
+ * pending switch. What the newest call was asked, sent and served as is a receipt, never the face's: it stays whole in
+ * the sheet's receipt line and Details' Processing row (`receiptWords`). The one receipt that reaches the face is a
+ * repeat on Standard the server proved, a short mark of its own in the facts row (standard_retry.js). The basis of an
+ * inherited model is the sheet's head, the fact's accessible name and Details' Agent row.
  */
 import { taskModel } from './api_client.js';
 import { renderLiveCardMeta } from './chat_activity.js';
@@ -31,7 +31,7 @@ import { isCoarsePointer, isStackLayout } from './layout.js';
 import { modelCatalog } from './model_catalog_store.js';
 import { closeModelSheet, openModelSheet } from './model_sheet.js';
 import { sourceMark } from './model_source_mark.js';
-import { receiptWords, resolvedTier, routeTiers, servedWords, tierNamed, tierWord } from './processing_choice.js';
+import { receiptWords, resolvedTier, routeTiers, tierNamed, tierWord } from './processing_choice.js';
 import { modelWaitReasonLabel, modelWaitRoleLabel } from './model_wait.js';
 import { controlIcon } from './page_icons.js';
 import { bindScrollFade } from './scroll_fade.js';
@@ -424,10 +424,9 @@ export function paintCardModel(record, view, deps = {}) {
     write(state.pendingWords, said.pending);
     state.why.hidden = !said.faceWhy;
     state.pending.hidden = !said.pending;
-    // A fallback's named tier follows what it left, then what the newest call was sent or served as when that differs
-    // from what it asked (a receipt, never a claim of why); a gap parts them from the other facts, so a wrap strands no
-    // separator.
-    const outsideTier = [said.fallback ? namedTier : '', servedWords(state.view.processing?.last)].filter(Boolean).join(' · ');
+    // A fallback's named tier follows what it left; a gap parts it from the other facts, so a wrap strands no separator.
+    // The newest call's receipt is Details' (below), never the face's.
+    const outsideTier = said.fallback ? namedTier : '';
     write(state.tierWords, outsideTier);
     state.tier.hidden = !outsideTier;
     // Full model/source/basis provenance rides into the existing Agent model row in Details; receipt rides in Processing.

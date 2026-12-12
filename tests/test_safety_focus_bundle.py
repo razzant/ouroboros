@@ -113,9 +113,9 @@ def _reply_bundle(root, monkeypatch, prompts, *, thread="", before_reply=None, t
 
 @pytest.mark.parametrize("status", ["SUSPICIOUS", "SAFE"])
 def test_a_flagged_reply_returns_once_and_its_later_send_leaves_a_note(focus, monkeypatch, checker, status):
-    """A SUSPICIOUS reply returns unsent; the mind's finish from a later model call posts it, and that decision with
-    the check's reason stays in the room's record beside it, where the next round in this place reads it. A SAFE
-    reply is posted at once and leaves no note."""
+    """A SUSPICIOUS reply returns unsent; the mind's finish from a later model call posts it, and that decision stays
+    in the room's record beside it as a status only: the check's reason is private to its work, never the room's
+    (``place_reply.record_reply_safety``). A SAFE reply is posted at once and leaves no note."""
     from ouroboros import dialogue_store, safety
     from ouroboros.loop_messages import _initialize_owner_directives
     from ouroboros.place_reply import _reply_digest, prepare_focus_reply, reply_carrier
@@ -139,8 +139,8 @@ def test_a_flagged_reply_returns_once_and_its_later_send_leaves_a_note(focus, mo
     carrier = reply_carrier(ctx.task_metadata)
     client_id = f"place-notice:{ctx.task_id}:{_reply_digest(carrier, 'A short reply')}:safety-note"
     rows = dialogue_store.rows_by_client_id(root, client_id, chat_id=conversation_chat_id(carrier["conversation_key"]))
-    assert [(r.row["direction"], "names a colleague the note keeps out" in r.row["text"]) for r in rows] == (
-        [("system", True)] if status == "SUSPICIOUS" else [])
+    assert [(r.row["direction"], r.row["text"]) for r in rows] == (
+        [("system", "Safety warning on this turn's reply.")] if status == "SUSPICIOUS" else [])
 
 
 def test_an_owner_answer_reaches_the_supervisor_with_the_card_it_answers(focus, monkeypatch, checker, tmp_path):
@@ -1126,7 +1126,7 @@ def test_a_placement_i_made_carries_my_humans_words_as_labelled_restriction_into
     _ctx, bundle, _prompt = _reply_bundle(root, monkeypatch, checker)
     [entry] = [n for n in bundle["standing_delegation"]["place_notes"] if "circle" in n]
     assert entry["placed_by"] == "ouroboros" and entry["standing_delegation"] is False  # words kept, not filtered
-    lines = safety._destination_lines({"place": bundle["subject"]["place"], "notes": bundle["standing_delegation"]["place_notes"]})
+    lines = safety._destination_lines(bundle)  # the masked bundle its reading read
     assert len(lines) == 1 and "its circle \"Friends\"'s words, by your human, placed there by you" in lines[0]
     # Their restriction still binds there; only consent needs their own placement (prompts/SAFETY.md).
     assert "(they still restrict here; consent needs your human's placement)" in lines[0] and "CIRCLE WORDS" in lines[0]

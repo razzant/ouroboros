@@ -21,7 +21,7 @@ from ouroboros.local_model_launch import (
     names_a_local_file, on_processor, runtime_load_error, runtime_missing_words, served_gpu_layers, server_popen_kwargs,
 )
 from ouroboros.platform_layer import (
-    IS_WINDOWS, terminate_process_tree, kill_process_tree, job_has_running_member,
+    IS_WINDOWS, direct_python_command, terminate_process_tree, kill_process_tree, job_has_running_member,
     subprocess_new_group_kwargs, subprocess_hidden_kwargs,
 )
 
@@ -773,9 +773,10 @@ class LocalModelManager:
         log.info("Starting local model server: %s", " ".join(cmd))
         try:
             kwargs = server_popen_kwargs(self._port)
+            argv, launcher_env = direct_python_command(cmd)
             # The memory the built-in model may keep for its saved states (``local_model_checkpoints``; 0 is off).
-            kwargs["env"] = local_model_checkpoints.with_cache_limit(kwargs["env"])
-            self._proc = proc = subprocess.Popen(cmd, **_with_hidden_subprocess(kwargs))
+            kwargs["env"] = local_model_checkpoints.with_cache_limit({**kwargs["env"], **launcher_env})
+            self._proc = proc = subprocess.Popen(argv, **_with_hidden_subprocess(kwargs))
         except OSError as error:  # no interpreter, or no memory or file handles for one more process
             self._proc, self._status = None, "error"
             self._error = ("Python executable not found. Cannot start local model server."
@@ -788,7 +789,7 @@ class LocalModelManager:
         try:  # the session's custody row; one that cannot be written never stops the start
             from ouroboros.config import DATA_DIR
             from ouroboros.process_custody import record_process
-            record_process(pathlib.Path(DATA_DIR), pid=proc.pid, cmd=cmd, purpose="local_model_server", scope="session")
+            record_process(pathlib.Path(DATA_DIR), pid=proc.pid, cmd=argv, purpose="local_model_server", scope="session")
         except Exception:
             log.debug("local model custody record failed", exc_info=True)
         self._launch_cmd, self._stderr_buf, self._loader_said = cmd, b"", b""
@@ -1114,9 +1115,10 @@ class LocalModelManager:
         return {"context_window": window, "confirmed": True, "source": "published_server_arguments",
                 "process_id": int(binding["pid"]), "port": port}
 
-    def measure_prepared_input(self, payload: Dict[str, Any], *, expected_port: Optional[int] = None) -> Dict[str, Any]:
+    def measure_prepared_input(self, payload: Dict[str, Any], *, expected_port: Optional[int] = None,
+                               loaded_only: bool = False) -> Dict[str, Any]:
         """Bounded read-only I/O to the same owned server; it never generates tokens."""
-        from ouroboros.local_model_server import input_fingerprint
+        from ouroboros.local_model_server import LOCAL_WIRE_API_KEY, MEASURE_CHAT_PATH, MEASURE_LOADED_CHAT_PATH, input_fingerprint
 
         evidence = self.serving_context_evidence(bind_endpoint=True)
         unknown = {"supported": False, "input_is_exact": False, "reason": "measurement_unavailable"}
@@ -1132,8 +1134,10 @@ class LocalModelManager:
 
             with requests.Session() as session:
                 session.trust_env = False  # Owned loopback must not use an external proxy.
-                response = session.post(f"http://127.0.0.1:{port}/extras/measure_chat",
-                                        json=payload, timeout=5.0, allow_redirects=False)
+                path = MEASURE_LOADED_CHAT_PATH if loaded_only else MEASURE_CHAT_PATH
+                response = session.post(f"http://127.0.0.1:{port}{path}", json=payload, timeout=5.0,
+                                        allow_redirects=False, **({"headers": {"Authorization": f"Bearer {LOCAL_WIRE_API_KEY}"}}
+                                                                  if loaded_only else {}))
                 if response.status_code != 200:
                     return unknown
                 measured = response.json()
@@ -1141,12 +1145,25 @@ class LocalModelManager:
             if (not isinstance(measured, dict) or measured.get("process_id") != expected_pid
                     or not current.get("confirmed")
                     or any(current.get(key) != evidence.get(key) for key in ("source", "process_id", "port", "context_window"))
-                    or measured.get("native_input_sha256") != input_fingerprint(payload)
+                    or loaded_only and measured.get("loaded_only") is not True):
+                return {**unknown, "reason": "measurement_route_changed"}
+            if loaded_only and measured.get("reason") in (
+                "count_busy", "selected_model_not_loaded", "no_weights", "no_decoder",
+                "embedding_or_pooling_mode", "selected_formatter_unverified",
+            ):
+                return {**unknown, "reason": measured["reason"]}
+            if (measured.get("native_input_sha256") != input_fingerprint(payload)
                     or measured.get("context_window") != current.get("context_window")):
                 return {**unknown, "reason": "measurement_route_changed"}
             return measured
         except Exception as error:
             return {**unknown, "reason": f"measurement_unavailable:{type(error).__name__}"}
+
+    def count_text_tokens(self, texts, *, expected_port: Optional[int] = None) -> Dict[str, Any]:
+        """One bounded call counting every text with the loaded model's own vocabulary (``local_model_server``)."""
+        from ouroboros.local_model_server import request_text_counts
+
+        return request_text_counts(self, texts, expected_port=expected_port)
 
     def get_context_length(self) -> int:
         """Metadata (launch value while loading), or 0; not serving capacity or health."""

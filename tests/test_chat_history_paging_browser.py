@@ -22,6 +22,7 @@ from tests import _dialogue as dialogue_test
 from tests._shared import producer_evidence_dir
 from tests._room_archive_world import lost_registry
 from tests._store_shared import seed_result
+from tests._task_map_shared import pick_on_map
 from tests.test_ui_smoke_playwright import direct_server_with_data as direct_server_with_data
 from tests.ui_chat_viewport_smoke import _CAPTURE_TEST_SOCKET, _SETTLE_RESTORE_FRAMES, _emit_ws_frame
 
@@ -291,8 +292,8 @@ def test_delivered_attempt_survives_older_pages_and_reload(direct_server_with_da
             [hidden] = [r for r in earlier["messages"] if r.get("task_id") == child]
             assert hidden["summary_kind"] == "terminal_result_projection" and not hidden["text"]
             expect(child_phase).to_have_text("Done")
-            if not child_card.is_visible():
-                page.locator(f'{MAIN} [data-task-id="{task}"] > [data-live-summary-button] [data-live-disclosure]').click()
+            # A helper is read under its root's map once picked there (a settled team waits behind its capsule).
+            pick_on_map(page, child, within=MAIN)
             if child_card.get_attribute("data-expanded") != "1":
                 child_card.locator(':scope > [data-live-summary-button] [data-live-disclosure]').click()
             detail = child_card.locator(':scope > [data-live-timeline] .chat-live-line.done [data-live-line-toggle][aria-expanded="false"]')
@@ -1312,12 +1313,10 @@ def test_history_details_selection_replay_and_project_reopen(direct_server_with_
                     _to_beginning(page, feed)
                     child = page.locator(f'{feed} .chat-live-card[data-task-id="linked-child"]')
                     assert child.get_attribute("data-finished") == "1"
-                    if not child.is_visible():
-                        # A finished subagent folds into its finished, collapsed root's Details (DESIGN, live
-                        # cards: owner 09.11 A); the root's own disclosure brings it back.
-                        page.locator(f'{feed} .chat-live-card[data-task-id="far-parent"]'
-                                     ' > [data-live-summary-button] [data-live-disclosure]').click()
-                        child.wait_for(state="visible")
+                    # A finished helper is read under its root's map once picked there: a settled team under a finished,
+                    # collapsed root waits behind its capsule (DESIGN §5, the subagent map).
+                    pick_on_map(page, "linked-child", within=feed)
+                    child.wait_for(state="visible")
                     if child.get_attribute("data-expanded") != "1":
                         child.locator(':scope > [data-live-summary-button] [data-live-disclosure]').click()
                     assert "EARLY_CHILD_NARRATION" in child.inner_text()

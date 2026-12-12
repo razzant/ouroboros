@@ -23,9 +23,9 @@ from tests._vision_media_fixtures import FIXTURE, GEMINI, MP4, OGG, PDF, PNG, SU
 
 @pytest.mark.parametrize("name,raw,kind,wire_type", [
     ("clip.mp4", MP4, "video", "video_url"), ("voice.ogg", OGG, "audio", "input_audio"),
-    ("voice.wav", _wav(), "audio", "input_audio"), ("scan.pdf", PDF, "file", "file")])
+    ("voice.wav", _wav(), "audio", "input_audio"), ("scan.pdf", PDF, "file", "file")], ids=["mp4", "ogg", "wav", "pdf"])
 @pytest.mark.parametrize("base,public", [("https://openrouter.ai/api/v1", True),
-                                         ("https://openrouter.ai/other/v1", False)])
+                                         ("https://openrouter.ai/other/v1", False)], ids=["public", "custom"])
 def test_the_original_goes_on_the_wire_unchanged(isolated, monkeypatch, name, raw, kind, wire_type, base, public):
     from ouroboros.llm import LLMClient
     from ouroboros.tools.vision_media import media_kind, media_part

@@ -393,8 +393,8 @@ def output_exhaustion_facts(usage: Any, sent_max_tokens: Any) -> Dict[str, Optio
 
 def processing_receipt(provider: str, usage: Dict[str, Any], *, requested: str = "", submitted_native: str = "",
                        reason: Optional[str] = None, stated: Tuple[str, ...] = ()) -> Optional[Dict[str, Any]]:
-    """Keep native observations separate from captured intent on the shared receipt. ``stated`` (a stream's frames,
-    ``StreamTiers``) joins the usage's own tier on a copy: the reply's tier field stays as the wire gave it."""
+    """Keep native observations separate from captured intent. Merge a stream's extra tiers (``StreamTiers``) on a
+    copy: the reply retains its original wire field even when the receipt reports a conflict."""
     usage = stream_tier(dict(usage), None, stated) if stated else usage
     if provider not in {"openai", "openrouter", "anthropic"} and isinstance(usage.get("processing"), dict):
         return copy.deepcopy(usage["processing"])
@@ -406,7 +406,7 @@ def processing_receipt(provider: str, usage: Dict[str, Any], *, requested: str =
         modes = {"standard": "standard", "fast": "fast"}
     else:
         observed_native, modes = None, {}
-    # A failed stream's disagreeing tiers (``stream_tier``) are all observed and none is the mode served.
+    # A failed or priced-pin stream's disagreeing tiers (``stream_tier``) are all observed and none is the mode served.
     natives = list(tier_reports(usage))
     observed_native = observed_native if isinstance(observed_native, str) and observed_native else None
     reported_tier = provider in {"openai", "openrouter"} and "service_tier" in usage or len(natives) > 1
@@ -620,7 +620,7 @@ class ChatUsageReceipt:
     def __init__(self, attempt_id: str):
         self.attempt_id = attempt_id
         self.counts: dict | None = None
-        self.tiers = StreamTiers()  # what its frames stated (Chat only): one reading for a finished or failed send
+        self.tiers = StreamTiers()  # Chat frame evidence for failed sends and a priced manual pin
 
     def observe(self, usage: Any) -> None:
         if isinstance(usage, dict):
@@ -804,8 +804,8 @@ def usage_from_response(response: Any, *, payload=_UNREAD_PAYLOAD, provider: str
             normalized["response_provider"] = upstream
         if has_reported_service_tier(response, payload):
             normalized["service_tier"] = payload["service_tier"]
-        if receipt := chat_usage_receipt(response):  # a finished stream answers to every tier its frames stated
-            stream_tier(normalized, None, receipt.tiers.words())
+        if (receipt := chat_usage_receipt(response)) and (stated := receipt.tiers.for_reply()):
+            stream_tier(normalized, None, stated)
     creation = usage.get("cache_creation")
     if isinstance(creation, dict):
         ttl_bins = {

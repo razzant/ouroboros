@@ -20,6 +20,18 @@ log = logging.getLogger(__name__)
 PROMOTE_CONFIRM_POLL_SEC = 0.05
 
 
+def routing_contract_for_turn(*, source_lane: str, source_chat_id: int | None = None,
+                              live_roots_gap: str = "") -> dict:
+    """The turn's stable routing vocabulary, independent of routing observations or receipts."""
+    return {
+        "llm_first": True,
+        "source_lane": source_lane,
+        **({"source_chat_id": source_chat_id} if source_chat_id is not None else {}),
+        "valid_actions": ["answer_inline", "tell_task", "start_task", "move_to_project", "continue_task"],
+        **({"live_roots_unavailable": live_roots_gap} if live_roots_gap else {}),
+    }
+
+
 def is_own_admission_stub(result: Any, routing_token: str) -> bool:
     """The admission gates' form: a stub is read around ONLY by the token that wrote
     it. No token is no claim, so a tokenless admission meets any stub as a row that

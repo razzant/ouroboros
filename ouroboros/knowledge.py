@@ -362,7 +362,7 @@ def _navigation_row(address: KnowledgeAddress, bodies: dict | None = None,
 def inventory_knowledge(address: KnowledgeAddress, *, navigation: bool = False,
                         known_note: KnowledgeNote | None = None, after: str = "",
                         limit: int | None = None, bodies: dict | None = None,
-                        body_claims: tuple[str, ...] = ()) -> tuple[dict[str, Any], ...]:
+                        body_claims: tuple[str, ...] = (), strict: bool = False) -> tuple[dict[str, Any], ...]:
     """Enumerate the current shelf without writes; navigation omits source proofs.
 
     A note already read by this operation can be reused. A note's navigation is
@@ -372,11 +372,24 @@ def inventory_knowledge(address: KnowledgeAddress, *, navigation: bool = False,
     is compared in on every platform (``WindowsPath`` would sort them case-folded):
     only that page's notes are opened.
     """
-    if not address.shelf.exists():
+    def fail(exc):
+        raise exc
+
+    if strict:
+        try:
+            address.shelf.stat()
+        except FileNotFoundError:
+            return ()
+        # pathlib glob can silently skip unreadable subdirectories. A complete measure cannot.
+        paths = (Path(folder) / name for folder, _, files in os.walk(address.shelf, onerror=fail)
+                 for name in files if Path(name).match("*.md"))
+    elif not address.shelf.exists():
         return ()
+    else:
+        paths = address.shelf.rglob("*.md")
     rows, listed, past = [], set(), tuple(f"{after}.md".split("/")) if after else ()
     names = frozenset(body_claims)
-    for path in sorted(address.shelf.rglob("*.md"), key=lambda found: found.relative_to(address.shelf).parts):
+    for path in sorted(paths, key=lambda found: found.relative_to(address.shelf).parts):
         if path == address.shelf / INDEX_FILE or path.relative_to(address.shelf).parts <= past:
             continue
         if limit is not None and len(rows) >= limit:
@@ -392,8 +405,12 @@ def inventory_knowledge(address: KnowledgeAddress, *, navigation: bool = False,
             rows.append(note_descriptor(known_note) if known_note is not None and item.path == known_note.address.path
                         else _navigation_row(item, bodies, names) if navigation else note_descriptor(read_knowledge_note(item)))
         except (OSError, UnicodeDecodeError) as exc:
+            if strict:
+                raise
             rows.append({**item.as_dict(), "title": topic, "summary": "", "revision": None,
                          "read_error": type(exc).__name__})
+        if strict and (rows[-1].get("parse_error") or rows[-1].get("archive_error")):
+            raise ValueError("Malformed knowledge navigation source")
     if navigation and not after and limit is None:  # only a whole listing proves a note gone
         # A snapshot: an extension's paged read may keep a row from another thread meanwhile.
         for gone in [held for held in list(_NAVIGATION) if held.shelf == address.shelf and held not in listed]:

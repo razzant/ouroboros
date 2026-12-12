@@ -548,6 +548,13 @@
       "acceptance_clause": "Tool errors remain in the record."
     },
     {
+      "name": "a call the mind repeated over a DANGEROUS Safety reading warns, beside an accepted review",
+      "record": {"status": "completed", "reason_code": "final_message", "outcome_axes": {"execution": {"status": "ok", "reason_code": "final_message"}, "objective": {"status": "pass", "warnings": ["dangerous_safety_return_overridden"], "warning": "dangerous_safety_return_overridden"}, "review": {"status": "skipped"}}},
+      "phase": "warn",
+      "headline": "Done with warnings",
+      "acceptance_clause": "Ouroboros repeated a call the Safety Supervisor had read as DANGEROUS, and the host let it through."
+    },
+    {
       "name": "an awaited plan review does not hide missing artifacts",
       "record": {"status": "completed", "reason_code": "final_message", "outcome_axes": {"execution": {"status": "ok", "reason_code": "final_message", "plan_review": "awaiting"}, "artifacts": {"status": "missing"}, "review": {"status": "skipped"}}},
       "phase": "error",

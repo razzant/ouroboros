@@ -761,7 +761,8 @@ def request_pause(limit_ctx: Any, *, rail: str, scope: str, reason_text: str,
     carrier = getattr(getattr(ctx, "model_wait_context", None), "task", None)
     park_task = (parkable_direct_task(carrier) if isinstance(carrier, dict)
                  and carrier.get("id") == task_id and (carrier.get("_is_direct_chat") or carrier.get("_presence_turn")) else None)
-    envelope = {"cause": cause, "auto_resume": True, "resume_policy": "authority_readable"} if cause and authority else {}
+    from ouroboros.pause_notices import authority_envelope, observe_pause_save, pause_save_failure
+    envelope = authority_envelope(cause) if cause and authority else {}  # a Safety record's waits for Resume
     seed = {"pause_id": pause_id, "state": STATE_PAUSING,
             "reason": _RAIL_REASONS.get(rail, "budget"), "rail": rail,
             "pause_generation": generation,
@@ -774,7 +775,6 @@ def request_pause(limit_ctx: Any, *, rail: str, scope: str, reason_text: str,
     prepared: Optional[Dict[str, Any]] = None
     published, opened, interrupted = "", False, None
     from ouroboros.model_wait import ModelWaitInterrupted  # a typed transfer control ends the hold as itself, at once
-    from ouroboros.pause_notices import observe_pause_save, pause_save_failure
     while True:
         fault, save_error = {}, None
         control = interrupted.control_reason if interrupted is not None else _hold_control_reason(ctx)

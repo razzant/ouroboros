@@ -302,21 +302,27 @@ def test_a_question_waits_on_user_and_the_same_answer_is_the_same_letter(ctx, re
     assert again["receipt"] == answered["receipt"] and len(receiver.posts) == posts
 
 
-def test_an_answer_whose_words_are_refused_sends_nothing(ctx, receiver, monkeypatch):
+@pytest.mark.parametrize("typed", [False, True], ids=["boundary_text", "safety_refusal"])
+def test_an_answer_whose_words_are_refused_sends_nothing(ctx, receiver, monkeypatch, typed):
     """The answer's exact words meet the link's words boundary before any wire call: refused, no answer letter
-    leaves, its bytes are not pinned and the question stays open for another answer."""
+    leaves, its bytes are not pinned and the question stays open for another answer. The Safety reading's own
+    refusal keeps its typed ``SAFETY_RETURNED`` (whole delivery, kept at a fold); other refusals keep theirs."""
     from ouroboros.delegate_interactions import _delegate_answer
+    from ouroboros.safety_records import SafetyRefusal
 
     seen: list = []
 
     def refuse(_ctx, entry, interaction_id, answers):
         seen.append((entry.engine_ref, interaction_id, answers))
-        return "⚠️ SAFETY_RETURNED: not run. (a fictional reading)"
+        text = "⚠️ SAFETY_RETURNED: not run. (a fictional reading)"
+        return SafetyRefusal(text) if typed else text
     monkeypatch.setattr("ouroboros.peer_letters.answer_refusal", refuse)
     run_id = _call(ctx, place_id=PLACE_ID, text="ask me")["run_id"]
     receiver.letters[run_id].update(state="needs_input", question={"question_id": "q1", "text": "which?"})
     posts = len(receiver.posts)
-    out = json.loads(_delegate_answer(ctx, run_id, "q1", [{"question_id": "q1", "free_text": "the secret path"}]).text)
+    result = _delegate_answer(ctx, run_id, "q1", [{"question_id": "q1", "free_text": "the secret path"}])
+    assert (result.code == "SAFETY_RETURNED") is typed, result.code
+    out = json.loads(result.text)
     assert (out["status"], out["reason"]) == ("refused", "answer_words_refused"), out
     assert out["detail"] == "⚠️ SAFETY_RETURNED: not run. (a fictional reading)", "this side's refusal alone"
     assert len(receiver.posts) == posts and "answers" not in receiver.letters[run_id], "nothing left"
@@ -555,7 +561,8 @@ def test_a_letter_through_the_real_receiver_of_a_second_installation(tmp_path, m
                                                    [{"question_id": question["question_id"], "free_text": "/tmp"}]).text)
         assert answered["status"] == "delivered", answered
         (letter_tool, letter), answer = reads  # the letter read once as sent, the answer once as words there
-        assert answer == ("place_reply", {"text": "/tmp", "place_id": pair.place_a}), reads
+        assert answer == ("place_reply", {"text": "/tmp", "place_id": pair.place_a, "link_id": pair.link_id,
+                                          "publication_id": answered["receipt"]["letter_id"]}), reads
         assert letter_tool == "delegate_to_ouroboros" and "letter_id" not in letter, letter
         assert (letter["text"], letter["cost_ceiling_usd"], letter["place_id"], letter["link_id"]) == (
             "Count the files in /tmp.", 0.5, pair.place_a, pair.link_id), letter

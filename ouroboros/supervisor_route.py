@@ -15,30 +15,67 @@ from typing import Any
 _INHERIT = object()
 
 
-def cognitive_parent_context(ctx: Any = None, task: Any = None) -> Any:
-    """A live conversation's supervisor follows the room's ordinary cognitive role.
+def cognitive_parent_context(ctx: Any = None, task: Any = None, *, room: str | None = None) -> Any:
+    """A live conversation's supervisor follows the room's ordinary cognitive route.
 
-    The transport model is the speaking parent's route, not a cognition choice.
-    Use the same role resolver as an ordinary turn; explicit supervisor rows are
-    selected separately. Text turns retain their actual send binding unchanged.
+    The transport model is the speaking parent's route, not a cognition choice. An owner call's supervisor takes
+    the model ordinary new work in its current room starts on (``_call_room_choice``): the Project's or
+    the Main chat's own, as a text turn there hands it down. A room following Main, a Presence or other autonomous
+    call, a chat no room names or an unreadable room follows the call's opening role. ``room`` is the Project a
+    caller already read for the work it prepares (``control_scheduling._child_project``; ``""``: none): the call is
+    then judged in that room, never read again, so a move mid-assignment cannot split a request from its supervisor.
+    Explicit supervisor rows are selected separately. Text turns retain their actual send binding unchanged.
     """
     from types import SimpleNamespace
-    from ouroboros.route_choice import following, following_route, opening_role
+    from ouroboros.route_choice import LEAD_ROLE, explicit, following, following_route, opening_role
 
     task = task if isinstance(task, dict) else {}
     metadata = (task.get("task_metadata") or task.get("metadata")
                 or getattr(ctx, "task_metadata", None) or {})
     if (metadata.get("execution_transport") or {}).get("kind") != "live_conversation":
         return ctx
-    parent = SimpleNamespace(task_metadata=metadata)
-    role = opening_role(parent)
-    model, local = following_route(role)
+    role = opening_role(SimpleNamespace(task_metadata=metadata))
+    saved = _call_room_choice(ctx, task, metadata, room)
+    if saved and saved.get("kind") == "model":
+        # The room's own model, with its fit role and Auto account as a turn carrying it (``task_model_binding``).
+        model, local, choice, role = saved["model"], saved["use_local"], explicit("room"), LEAD_ROLE
+    else:
+        (model, local), choice = following_route(role), following(role)
     return SimpleNamespace(task_metadata={key: value for key, value in metadata.items()
                                          if key not in {"model", "use_local_model", "execution_transport"}},
         active_model=model, active_use_local=local,
         active_effort=getattr(ctx, "active_effort", "") or metadata.get("reasoning_effort", ""),
-        context_fit_plan=SimpleNamespace(model_role=role), route_choice=following(role),
+        context_fit_plan=SimpleNamespace(model_role=role), route_choice=choice,
         model_wait_context=getattr(ctx, "model_wait_context", None))  # the owner's wait-card replacement carries over
+
+
+def _call_room_choice(ctx: Any, task: dict, metadata: dict, room: str | None = None) -> dict | None:
+    """An owner call's saved room choice from its canonical room (``room`` when its caller already read it), or None
+    (a Presence, scheduled or autonomous call, no named room, an unreadable one)."""
+    import logging
+
+    from ouroboros.composer_cognition import saved_choice
+    from ouroboros.settings_integrity import SettingsIntegrityError, _actor_project, _actor_scope
+    from ouroboros.store import StoreError
+
+    root = task.get("drive_root") or getattr(ctx, "drive_root", None)
+    if not root:
+        return None
+    record = {**task, "metadata": metadata,
+              "id": task.get("id") or getattr(ctx, "task_id", ""),
+              "chat_id": task.get("chat_id") or metadata.get("chat_id") or getattr(ctx, "current_chat_id", None),
+              "project_id": task.get("project_id") or metadata.get("project_id") or getattr(ctx, "project_id", "")}
+    canonical_root, actor = _actor_scope(record, root)
+    if actor["presence"] or actor["scheduled"] or actor["autonomous"]:
+        return None
+    try:
+        project_id = _actor_project((canonical_root, actor)) if room is None else room
+        if project_id or (not actor["project_id"] and actor["chat_id"] == 1):
+            return saved_choice(canonical_root, project_id)["model_choice"]
+        return None  # An unmapped room is not evidence about Main chat's own model.
+    except (OSError, ValueError, SettingsIntegrityError, StoreError):
+        logging.getLogger(__name__).warning("Call room's model unreadable; its supervisor follows Main", exc_info=True)
+        return None
 
 
 def validate_cognitive_route(raw: Any) -> dict:

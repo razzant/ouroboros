@@ -341,6 +341,7 @@ def test_short_obsolete_host_rows_and_review_indexes_share_one_exact_source(tmp_
 
 def test_repeated_host_copies_keep_legacy_and_new_sources_through_an_authored_fold(tmp_path, monkeypatch):
     from ouroboros import observability
+    from tests._working_notes import _lineage
     from tests.test_context_reclaim_materializer import _authored, _fold
 
     task = "source-view"
@@ -405,12 +406,15 @@ def test_repeated_host_copies_keep_legacy_and_new_sources_through_an_authored_fo
     assert len(set(list_retained_sources(tmp_path, task)) - existing_handles) == 2
     assert json.loads(read_actor_source_bytes(tmp_path, task, legacy))["messages"] == legacy_view
 
-    # The ordinary fold owns the new note. Its checkpoint keeps the whole exact source chain: the latest card names
-    # its source, whose rows hold the earlier card, whose source in turn holds the legacy card and its checkpoint.
+    # The ordinary fold owns the new note. Its checkpoint keeps the whole exact source chain: the note names the card
+    # it took there, the card names its source, whose rows hold the earlier card, whose source holds the legacy card.
     (latest_card,) = _records(shown)
     folded, result = _fold(shown, _authored(shown, note="The earlier evidence was retained."), tmp_path, task_id=task)
     assert result.status == "applied" and latest_card not in folded
-    assert passes[-1][0] in result.source_refs
+    note = next(meta for row in folded if (meta := cc._capsule_metadata(row)[1]) and meta.get("authorship") == "actor")
+    chain = _lineage(note, lambda ref: read_actor_source_bytes(tmp_path, task, ref))
+    assert passes[-1][0] not in result.source_refs and chain == [note, cc._capsule_metadata(latest_card)[1]]
+    assert passes[-1][0] in chain[-1]["source_refs"]
     parent = tmp_path / "promoted"
     # The public entry a round uses after a fold promotes the whole closure and raises on any pending or
     # unavailable source, so its return proves the promotion completed without a gap.

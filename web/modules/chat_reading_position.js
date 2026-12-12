@@ -135,10 +135,9 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
     // newest message follows it still, whatever a write finds in between (mutate).
     let settledBox = feedBox();
     // A node's top as drawn, in the feed's own scroll pixels (a phone's drawer scales the room).
-    const topIn = (node) => {
+    const topIn = (node, viewportTop = node?.getBoundingClientRect?.().top) => {
         const box = feed.getBoundingClientRect?.();
-        return box && node?.getBoundingClientRect
-            ? (node.getBoundingClientRect().top - box.top) / (box.height / (feed.offsetHeight || feed.clientHeight) || 1) : NaN;
+        return box ? (viewportTop - box.top) / (box.height / (feed.offsetHeight || feed.clientHeight) || 1) : NaN;
     };
     const unappliedShift = (anchor) => {
         if (typeof anchor?.shift === 'function') return anchor.shift();
@@ -935,9 +934,9 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
         replyArrived(node) { if (mutationDepth) reply = node; },
         /** Where `node` lies in the feed's flow, in feed px from its top edge: the bookmark's measure too (chat.js). */
         flowTop,
-        /** `keep`: the node whose place the write keeps (what follows a box that changes above the read band), in place
-         * of the line the write would find passing. */
-        mutate(write, { forceFollow = false, remoteContent = false, excludeAnchorNode = null, keep = null } = {}) {
+        /** `keep` replaces the passing line with a node's flow position. A gesture retiring its own transform may give
+         * `keepViewportTop` instead: the node's drawn top at the press, in viewport CSS pixels, to restore in flow. */
+        mutate(write, { forceFollow = false, remoteContent = false, excludeAnchorNode = null, keep = null, keepViewportTop } = {}) {
             if (typeof write !== 'function') return undefined;
             if (!alive()) return false;
             if (mutationDepth) return write();
@@ -955,6 +954,7 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
             // end once that lets go (keepEdge); Send and ↓ (`forceFollow`) go to the end at once.
             const staying = forceFollow || (sticking && !leftEnd()), follow = forceFollow || (staying && !holding());
             const limited = !follow && !keep?.isConnected && !dragging && !excludeAnchorNode && heldByLimit(viewportAnchor);
+            const keepDrawn = !follow && keep?.isConnected && !dragging && !pulled() && Number.isFinite(keepViewportTop);
             const anchor = follow ? null : keep?.isConnected ? { node: keep, offset: flowTop(keep) }
                 : limited ? viewportAnchor : anchors.capture(excludeAnchorNode);
             // Capture before the write. Only a newly drawn reply chooses this alternative;
@@ -990,6 +990,11 @@ export function createChatReadingPosition({ visible, alive, ready, feed, anchors
                     const unbanded = reband();
                     for (const mark of unbanded ? [anchor, shown] : []) {
                         if (mark && mark !== viewportAnchor) shiftAnchor(mark, -unbanded);
+                    }
+                    // Restore only the drawn delta left by the write. A surviving transform still draws its own
+                    // share; the flow bookmark, clamps and scroll compensation otherwise keep their usual meaning.
+                    if (keepDrawn && !pulled() && drawn(keep)) {
+                        anchor.offset = flowTop(keep) + topIn(keep, keepViewportTop) - topIn(keep);
                     }
                     const kept = survivor(passage);
                     const moved = kept ? flowTop(kept.node) - passage.flow - kept.gap - unbanded : NaN;

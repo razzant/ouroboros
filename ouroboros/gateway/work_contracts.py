@@ -177,6 +177,11 @@ class WorkProcessing(TypedDict):
     # longer stands in the chat: ``choice`` is '' and they take the default resolution.
     bound: NotRequired[Literal[True]]
     withheld: NotRequired[ProcessingTier]
+    # ``task_attempt``: the physical attempt these facts are of, whenever the host knows it (``captured_task_attempt``:
+    # a first direct turn's 0, never its queue's 1), as its ending names it; ``standard_retry``: that attempt's provider
+    # answered the host's Standard resend (``terminal_projection.mark_standard_retry``).
+    standard_retry: NotRequired[Literal[True]]
+    task_attempt: NotRequired[int]
 
 
 class WorkLeadFields(TypedDict):
@@ -427,6 +432,8 @@ class WorkMemberState(TypedDict):
     tails: List[WorkTail]  # run/review IDs are external run IDs; model IDs are attempt IDs
     mark: str  # the member's own mark, independent of its tails
     queue_attempt: NotRequired[int]  # observed queue ordinal of this member's state, not an executor ordinal
+    task_attempt: NotRequired[int]  # its physical attempt, as ``WorkProcessing.task_attempt`` names a root's
+    standard_retry: NotRequired[Literal[True]]  # that attempt's provider answered the host's Standard resend
     last_resume: NotRequired[LastResume]
     close_expired: NotRequired[WorkControl]
 

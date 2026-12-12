@@ -81,6 +81,8 @@ def test_promote_tool_emits_event_with_chat_and_project(tmp_path, monkeypatch):
                                 project_id="racer")
     assert out.startswith("OK: task")
     assert "accepted and durably scheduled" in out
+    # A text turn may wait for the work; only a live call's receipt drops wait_task.
+    assert "Use wait_task/get_task_result if its result is needed in this conversation." in out
     assert len(events) == 1
     evt = events[0]
     assert evt["type"] == "promote_chat_to_task"

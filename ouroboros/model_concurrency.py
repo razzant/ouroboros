@@ -169,21 +169,16 @@ def enabled(engine: bool = False) -> bool:
     return _cap(engine) > 0
 
 
-def stated_local_engine(target) -> bool:
-    """Whether a resolved route reaches a model engine of the person's own that stated itself one: the built-in model,
-    or their llama.cpp, vLLM, LM Studio or Ollama on a private or tailnet address (``llm_openai_compatible.
-    local_server_route``). Its calls share one computation, so they share this queue, a call the owner awaits goes
-    first on it, and a naming call does not wait behind a turn on it (``project_naming``). Read from the records
-    alone, never fetched.
+def stated_local_engine(target, *, include_capacity: bool = True) -> bool:
+    """Read saved engine evidence without a network probe. The built-in model qualifies. For a private or tailnet
+    compatible route, use the identified program (``llm_ollama_guard.checked_program``) or, for native Ollama,
+    the ``local_model`` fact from its model-specific ``/api/show`` record. The current send's observation wins.
+    A native model can be unloaded or hosted in the cloud, so its serving window never decides locality.
 
-    Native Ollama by its own record of the model (``llm_ollama._model_record`` ``local_model``: its ``/api/show`` names
-    a chat model with a file of its own, asked by no cloud tag), never by a window: an unloaded model's window is
-    retired (``llm_ollama_policy.forget_load``) and a cloud model's is stated too; a send that read ``/api/show`` itself
-    goes by that answer (``ollama_local_model``), saved or not. Another compatible server by its own
-    window (capability evidence from ``server_metadata``: llama.cpp, vLLM; an owner's window acknowledgement keeps the
-    statement beneath it) or by the program its last check before a send identified (``llm_ollama_guard.
-    checked_program``: llama.cpp, LM Studio). A gateway on a private address forwarding to a cloud model, an unknown
-    proxy and a server that has not stated itself yet are none; so is a record that cannot be read."""
+    Queue policy also accepts another compatible server's stated window (including the statement beneath an owner
+    acknowledgement): calls sharing a computation should yield to a waiting human, including over project naming.
+    An executor label must pass ``include_capacity=False`` because a relay can report a hosted model's window too.
+    An unreadable record or a private address alone establishes neither."""
     if not isinstance(target, dict):
         return False
     if str(target.get("provider") or "").strip().lower() == "local":
@@ -206,6 +201,8 @@ def stated_local_engine(target) -> bool:
             return (record.get("local_model") if fresh is None else fresh) is True
         if checked_program(target) in {name for name, _path, _shaped in PROGRAM_DOCUMENTS}:
             return True
+        if not include_capacity:
+            return False
         identity = target.get("capability_route") or target
         evidence = ce.probe(ce.canonical_evidence_root(), provider=target.get("provider", ""),
                             model=str(identity.get("model") or target.get("usage_model") or ""),
@@ -214,6 +211,21 @@ def stated_local_engine(target) -> bool:
         return SOURCE_SERVER_METADATA in (evidence.source, (evidence.server_window or {}).get("source"))
     except Exception:
         return False
+
+
+def model_has_stated_local_engine(model: str, settings: dict, *, use_local: bool | None = None) -> bool:
+    """Project an executor's saved locality evidence, excluding capacity-only observations, without probing."""
+    from ouroboros.llm_attempt import ConnectionUnavailable
+    from ouroboros.llm_routing import resolve_target
+    from ouroboros.provider_models import provider_for_model
+
+    provider = provider_for_model(model, use_local=use_local)
+    if provider != "openai-compatible":
+        return provider == "local"
+    try:
+        return stated_local_engine(resolve_target(model, settings, require_configured=True), include_capacity=False)
+    except ConnectionUnavailable:
+        return False  # no known locality for a missing or disabled connection
 
 
 def _local_engine(use_local: bool, route: dict | None) -> bool:
@@ -731,7 +743,7 @@ def _attempt_measurement_slot(model: str, route: dict) -> _Waiter | None:
     except Exception:
         return None
     try:
-        if waiter.step():
+        if waiter.step() and waiter.acquired:  # a limit saved as zero or less meanwhile admits without a slot: none held
             return waiter
     except Exception:  # a passed deadline, a Stop/Pause fence or an unreadable queue drops the count; the work's own
         pass          # send still checks every one of those controls before it dispatches

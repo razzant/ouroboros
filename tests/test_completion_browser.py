@@ -6,6 +6,7 @@ import uuid
 import pytest
 
 from devtools.benchmarks.common.server_runner import _api
+from tests._task_map_shared import pick_on_map
 from tests.ci_evidence import output_dir
 from tests.system_e2e.harness import (
     ArtifactOracle, KeylessIsolatedServer, ModelGate, keyless_settings, message_text,
@@ -496,7 +497,10 @@ def test_unfinished_project_parent_preserves_running_child_and_full_output(
                     parent_order = _wire_order(page, parent_id, chat_id=project["chat_id"])
                     page.locator(f'{feed} .chat-live-card[data-task-id="{parent_id}"][data-finished="1"]').wait_for(timeout=30000)
                     _presentation(page, feed, parent_id, parent_answer, "unfinished_stop", project, managed=True)
-                    page.locator(f'{feed} .chat-live-card[data-task-id="{child_id}"]').wait_for(timeout=30000)
+                    running_child = page.locator(f'{feed} .chat-live-card[data-task-id="{child_id}"]')
+                    running_child.wait_for(state="attached", timeout=30000)
+                    pick_on_map(page, child_id, within=feed)  # the running helper is read under its root's map once picked
+                    running_child.wait_for(timeout=30000)
                     page.screenshot(path=str(evidence / "parent-stopped-child-running.png"), full_page=True, animations="disabled")
                     child_at_release = oracle.task_result(child_id)
                     assert child_at_release["status"] in {"scheduled", "running"}, child_at_release
@@ -519,6 +523,8 @@ def test_unfinished_project_parent_preserves_running_child_and_full_output(
                         child_card = page.locator(f'{feed} .chat-live-card[data-task-id="{child_id}"]')
                         for card in (parent, child_card):
                             card.wait_for(state="attached", timeout=30000)
+                            if card is child_card:  # a helper is read under its root's map once picked there
+                                pick_on_map(page, child_id, within=feed)
                             if card.get_attribute("data-expanded") != "1":
                                 card.locator(":scope > [data-live-summary-button] [data-live-disclosure]").click()
                         # Replay can insert a lifecycle preview before the selected

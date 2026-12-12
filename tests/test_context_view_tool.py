@@ -300,6 +300,89 @@ def test_inspect_identifies_capsule_authorship_and_first_line_for_a_named_merge(
     assert helper not in merged and note in merged and legacy in merged
 
 
+def test_page_one_gathers_the_notes_in_view_and_places_the_observed_sends_cache_read(tmp_path, monkeypatch):
+    """Page one's two facts about a fold's ground. ``notes``: every note standing in the view, by the id
+    ``replace_note_ids`` takes, with its size and write time and their total, on page one whichever page its unit row
+    lands on; a host source view is no note. Before, a fold without a full walk of the pages had a count of notes and
+    no id to replace one by. ``cached_prefix``: the provider's own counts of the observed send and the first listed
+    unit its cache read did not hold whole, counted back from the request's end; "unknown" where no send of this view
+    reported both counts (no usable send recorded, another round's answer, a provider that names no cache read). The
+    place is derived only where the cached count is known to be a part of the input count: a provider that reports
+    them apart, one whose cache semantics are unrecorded, or a gateway row that adds the read on top keeps its two
+    counts as given and an unknown place, never a read that "held every unit"."""
+    from ouroboros import tool_capabilities
+    from ouroboros.context_measurement import estimate_context_prompt_tokens
+    from tests._working_notes import _note
+
+    older, newer = _note(tmp_path, "Goal: keep the owner's exact wording.", "older"), _note(tmp_path, "r1 checked.")
+    restored = copy.deepcopy(newer)  # a host source view: a capsule, never a note
+    restored["content"][0]["_context_capsule"]["retention"] = "source_view"
+    messages = [*_source()[:2], older, *_read("r1"), newer, restored, *_read("r2"), *_read("r3")]
+    ctx = SimpleNamespace(active_context_mode="low")
+    record_context_view(ctx, messages, [])
+    with monkeypatch.context() as paged:
+        paged.setattr(tool_capabilities, "tool_result_limit", lambda _name: 4000)  # the units take several pages
+        pages, offset = [], 0
+        while offset is not None:
+            pages.append(json.loads(_compact_context(ctx, inspect=True, offset=offset)))
+            offset = pages[-1].get("next_offset")
+    page, capsules = pages[0], {row["unit_id"]: row for seen in pages for row in seen["units"] if row["kind"] == "capsule"}
+    listed = page["notes"]["listed"]
+    assert len(capsules) == 3 and [set(row) for row in listed] == [{"unit_id", "tokens", "written"}] * 2
+    assert [row["unit_id"] for row in listed] == [unit_id for unit_id, row in capsules.items() if "written" in row]
+    assert not {row["unit_id"] for row in listed} <= {row["unit_id"] for row in page["units"]}, "a note of a later page"
+    assert page["notes"]["count"] == 2 and page["notes"]["tokens"] == sum(row["tokens"] for row in listed) > 0
+    assert all(row["tokens"] == capsules[row["unit_id"]]["tokens"] and row["written"].endswith("UTC") for row in listed)
+    assert page["cached_prefix"] == "unknown" and all("notes" not in later and "cached_prefix" not in later
+                                                      for later in pages[1:])
+    assert "requested" in _compact_context(ctx, working_note="Both notes, merged.", keep_last_n=1,
+                                           replace_note_ids=[row["unit_id"] for row in listed])
+    merged = _run_round_compaction(copy.deepcopy(messages), _context(tmp_path, ctx, [], monkeypatch))
+    assert ctx._context_view_receipt["status"] == "applied" and older not in merged and newer not in merged
+
+    # The observed send's own counts place its cache read: the rows from the end that hold the uncached tail.
+    sizes = [estimate_context_prompt_tokens([row]) for row in messages]
+    units = [row["unit_id"] for seen in pages for row in seen["units"]]
+    assert len(units) == page["total"] == 6
+
+    def placed(cached, *, total=sum(sizes), round_id="x:round:7", provider="openai"):
+        usage = {"_last_llm_call_meta": {"usable_solve_response": True, "round_id": "x:round:7"},
+                 "_last_round_cache_usage": {"round": 7, "prompt_tokens": total, "cached_tokens": cached,
+                                             **({"provider": provider} if provider else {})}}
+        seen = SimpleNamespace(active_context_mode="low", _accumulated_usage=usage)
+        record_context_view(seen, messages, [], physical_capture=SimpleNamespace(
+            physical_context=SimpleNamespace(round_id=round_id), provider="openai", attempt_id="a"))
+        return json.loads(_compact_context(seen, inspect=True))["cached_prefix"]
+
+    whole = placed(sum(sizes))
+    assert {key: whole[key] for key in ("round", "input_tokens", "cached_tokens", "first_uncached_unit",
+                                        "uncached_units")} == {
+        "round": 7, "input_tokens": sum(sizes), "cached_tokens": sum(sizes), "first_uncached_unit": None, "uncached_units": 0}
+    assert "host estimate" in whole["basis"]
+    last = placed(sum(sizes) - sizes[-1] - sizes[-2])  # exactly the newest tool turn was not read from cache
+    assert (last["first_uncached_unit"], last["uncached_units"]) == (units[-1], 1)
+    inside = placed(sum(sizes) - sizes[-1] + 1)  # the read ended inside that turn: it did not hold it whole
+    assert (inside["first_uncached_unit"], inside["uncached_units"]) == (units[-1], 1)
+    cold = placed(sizes[0] // 2)  # it ended inside the system row, before every listed unit
+    assert (cold["first_uncached_unit"], cold["uncached_units"]) == (units[0], len(units))
+    doubled = placed(2 * sum(sizes) - 2 * (sizes[-1] + sizes[-2]), total=2 * sum(sizes))  # the provider's own scale
+    assert (doubled["first_uncached_unit"], doubled["uncached_units"]) == (units[-1], 1)
+    assert placed(None) == placed(10, round_id="x:round:6") == placed(10, total=0) == "unknown"
+
+    # Counts that cannot be compared keep their numbers and name no place (the other direction of the cases above).
+    apart = placed(2 * sum(sizes), provider="gigachat")  # reported beside the input, larger than it
+    assert (apart["input_tokens"], apart["cached_tokens"]) == (sum(sizes), 2 * sum(sizes))
+    assert (apart["first_uncached_unit"], apart["uncached_units"]) == ("unknown", "unknown") and "no place" in apart["basis"]
+    none = placed(0)  # a reported zero read on an inclusive route is a place too: every listed unit was read anew
+    assert (none["cached_tokens"], none["first_uncached_unit"], none["uncached_units"]) == (0, units[0], len(units))
+    for unplaced in (placed(sum(sizes) // 3, provider="gigachat"),  # inside the input by number, apart by its provider alone
+                     placed(sum(sizes) // 3, provider=""),  # a route that names no provider, by that alone
+                     placed(sum(sizes) + 1),  # more than the input on a provider whose total is inclusive
+                     placed(sum(sizes), total=2 * sum(sizes) + 1)):  # a gateway that added the read on top
+        assert (unplaced["first_uncached_unit"], unplaced["uncached_units"]) == ("unknown", "unknown")
+        assert unplaced["part_of_input"] is False and whole["part_of_input"] is True
+
+
 def test_keeping_and_replacing_one_note_or_naming_a_non_note_is_an_argument_error(tmp_path, monkeypatch):
     from tests._working_notes import _note
 
@@ -1319,8 +1402,9 @@ def test_inspect_system_origins_follow_build_not_room_text(tmp_path, split_engin
     assert "producer_kind" not in json.dumps(prepared)
     if split_engine:  # Claudexor's own request shaper moves the changing block to a separate notice
         assert route["wire_layout"] == {"system_prefix_split": True, "moved_blocks": 1}
-        assert [row["role"] for row in prepared] == ["system", "system", "system", "user", "user", "assistant"]
-        notice = str(prepared[3]["content"])
+        leading = 3 if declared else 4  # with my story, B goes as its shared head and the story: two items
+        assert [row["role"] for row in prepared] == ["system"] * leading + ["user", "user", "assistant"]
+        notice = str(prepared[leading]["content"])
         assert HOST_CONTEXT_NOTICE_BEFORE_TASK in notice and (quote in notice) is (not declared)
         assert core.dynamic_text in notice
     else:

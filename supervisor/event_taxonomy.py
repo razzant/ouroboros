@@ -127,6 +127,9 @@ EVENT_DISPOSITIONS: Dict[str, EventDisposition] = {
         note="the envelope every worker log line rides; the payload types that "
              "need their own answer are the nested_log_event rows below"),
     "work_lead": _handled("supervisor.events", "ouroboros/lead_fact.py"),
+    "processing_standard_retry": _handled(
+        "supervisor.events_budget", "ouroboros/llm_observability.py",
+        note="the provider answered a work's own Standard retry: its live card, or that attempt's ended one"),
     "main_llm_call_state": _handled(
         "supervisor.events", "ouroboros/llm_observability.py",
         note="the last handler still resolving on the facade itself", idle_input=True),

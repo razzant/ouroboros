@@ -1385,31 +1385,21 @@ class _Sse:
         pass
 
 
-@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
-@pytest.mark.parametrize("tier,nested,later,bill,observed,cost,unpriced", [
-    pytest.param("priority", "default", "default", 0.42, "mixed", 0.42, "processing_mode", id="priority-then-default"),
-    pytest.param("default", "auto", "default", 0.0, "mixed", 0.0, "processing_mode", id="default-auto-free"),
-    pytest.param("priority", "default", "default", None, "mixed", None, "processing_mode", id="unbilled-disagreement"),
-    pytest.param("priority", None, None, None, "fast", None, "processing_mode", id="null-after-the-counters"),
-    pytest.param("default", "default", "default", None, "standard", 0.003, None, id="ordinary-estimate"),
-])
-def test_a_finished_streams_stated_tiers_reach_the_ledger_costs_and_receipt(
-        root, monkeypatch, asynchronous, tier, nested, later, bill, observed, cost, unpriced):
-    """A completed Chat stream answers to every tier its frames stated, as an interrupted one does: disagreeing tiers
-    (and a counted ``priority`` a later bare null cannot withdraw) leave a bill whole, zero included, and an unbilled
-    send unknown. The reply's public ``service_tier`` stays the wire's last field; a same-named provider JSON fact
-    (the ordinary control's) states nothing."""
+def _finished_chat(root, monkeypatch, asynchronous, tier, nested, later, bill, *, table, content="hi", finish="stop",
+                   **extensions):
+    """One Chat stream through the real client, with the same frames whether or not a tariff applies. A stream that
+    completes with an error finish reaches the caller as ``UnusableReplyError``, which carries the reply's usage."""
     from types import SimpleNamespace
 
     from ouroboros import request_wire_contract
+    from ouroboros._usage_response import UnusableReplyError
     from ouroboros.llm import LLMClient
 
-    forged = {} if unpriced else {"service_tier_reports": ["priority", "default"]}
     counters = {"prompt_tokens": 1000, "completion_tokens": 100, "total_tokens": 1100,
                 "prompt_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 0},
-                **({"service_tier": nested} if nested else {}), **forged}
+                **({"service_tier": nested} if nested else {}), **extensions}
     counted = {"id": "g", "model": "m", "service_tier": tier, "usage": counters,
-               "choices": [{"index": 0, "delta": {"role": "assistant", "content": "hi"}, "finish_reason": "stop"}],
+               "choices": [{"index": 0, "delta": {"role": "assistant", "content": "hi"}, "finish_reason": finish}],
                **({"total_cost_usd": bill} if bill is not None else {})}
     reply = _Sse(counted, {"id": "g", "model": "m", "choices": [], "service_tier": later})
 
@@ -1426,18 +1416,44 @@ def test_a_finished_streams_stated_tiers_reach_the_ledger_costs_and_receipt(
     monkeypatch.setattr(client, "_get_remote_client", lambda route: sdk)
     monkeypatch.setattr(client, "_get_async_remote_client", lambda route: sdk)
     monkeypatch.setattr(request_wire_contract, "canonical_wire_evidence_root", lambda: root)
-    _owner_table(monkeypatch, {"openai::m": {key: PIN[key] for key in ("input", "cache_read", "cache_write", "output")}})
-    sent = {"messages": [{"role": "user", "content": "hi"}], "model": "openai::m", "max_tokens": 100, "stream": True}
+    _owner_table(monkeypatch, table)
+    sent = {"messages": [{"role": "user", "content": content}], "model": "openai::m", "max_tokens": 100, "stream": True}
 
     # A task that is its own root: the scope an ordinary local task runs under. A child id with no recorded root
     # has no billing lineage and is refused before dispatch (``root_lineage_missing``), which is the product's rule.
     with ua.usage_scope(ua.UsageScope(drive_root=root, task_id="task", root_task_id="task", global_limit_usd=100.0)):
-        _message, usage = asyncio.run(client.chat_async(**sent)) if asynchronous else client.chat(**sent)
+        if finish == "stop":
+            _message, usage = asyncio.run(client.chat_async(**sent)) if asynchronous else client.chat(**sent)
+        else:
+            with pytest.raises(UnusableReplyError) as failed:
+                asyncio.run(client.chat_async(**sent)) if asynchronous else client.chat(**sent)
+            usage = failed.value.usage
 
     attempt_id, = usage["ledger_attempt_ids"]
     with usage_store.read(root) as txn:
-        row = txn.attempt(attempt_id)
+        return usage, txn.attempt(attempt_id)
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("tier,nested,later,bill,observed,cost,unpriced", [
+    pytest.param("priority", "default", "default", 0.42, "mixed", 0.42, "processing_mode", id="priority-then-default"),
+    pytest.param("default", "auto", "default", 0.0, "mixed", 0.0, "processing_mode", id="default-auto-free"),
+    pytest.param("priority", "default", "default", None, "mixed", None, "processing_mode", id="unbilled-disagreement"),
+    pytest.param("priority", None, None, None, "fast", None, "processing_mode", id="null-after-the-counters"),
+    pytest.param("default", "default", "default", None, "standard", 0.003, None, id="ordinary-estimate"),
+])
+def test_a_finished_streams_stated_tiers_reach_the_ledger_costs_and_receipt(
+        root, monkeypatch, asynchronous, tier, nested, later, bill, observed, cost, unpriced):
+    """Under the owner's tariff it pinned, a completed Chat stream answers to every tier its frames stated, as an
+    interrupted one does: disagreeing tiers (and a counted ``priority`` a later bare null cannot withdraw) leave a bill
+    whole, zero included, and an unbilled send unknown. The reply's public ``service_tier`` stays the wire's last
+    field; a same-named provider JSON fact (the ordinary control's) states nothing."""
+    forged = {} if unpriced else {"service_tier_reports": ["priority", "default"]}
+    rates = {key: PIN[key] for key in ("input", "cache_read", "cache_write", "output")}
+    usage, row = _finished_chat(root, monkeypatch, asynchronous, tier, nested, later, bill,
+                                table={"openai::m": rates}, **forged)
     amount = None if cost is None else pytest.approx(cost)
+    assert row["processing"] == usage["processing"]
     assert (row["cost_usd"], row["cost_evidence"].get("tariff_pricing", {}).get("unpriced")) == (amount, unpriced)
     assert (usage["cost"], usage["cost_final"], usage["processing"]["observed"]) == (amount, bill is not None, observed)
     assert "service_tier" in usage and usage["service_tier"] == later
@@ -1446,6 +1462,54 @@ def test_a_finished_streams_stated_tiers_reach_the_ledger_costs_and_receipt(
     assert view["cost"] == amount and view["unshared_cost"] == pytest.approx((cost or 0.0) if unpriced else 0.0)
     assert view["by_class"] == (None if unpriced else pytest.approx(
         {"uncached_input": 0.002, "cache_read": 0.0, "cache_write": 0.0, "output": 0.001}))
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("tier,nested,later,bill,observed", [
+    pytest.param("priority", "default", "default", 0.42, "standard", id="priority-then-default"),
+    pytest.param("priority", None, None, None, "unknown", id="null-after-the-counters"),
+    pytest.param("default", "ultrafast", "default", None, "standard", id="nested-ultrafast"),
+])
+def test_an_unpinned_finished_stream_keeps_the_tier_its_envelope_last_stated(
+        root, monkeypatch, asynchronous, tier, nested, later, bill, observed):
+    """Without a matching rate, neither an earlier billed tier nor a nested one supersedes the envelope."""
+    usage, row = _finished_chat(root, monkeypatch, asynchronous, tier, nested, later, bill, table={})
+    assert row.get("manual_tariff") is None and row["processing"] == usage["processing"]
+    assert usage["processing"]["observed"] == observed
+    assert (row.get("service_tier"), usage["service_tier"]) == (later, later)
+    amount = None if bill is None else pytest.approx(bill)
+    assert (row["cost_usd"], usage["cost"]) == (amount, amount)
+    assert "tariff_pricing" not in (row.get("cost_evidence") or {})
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+def test_a_finished_stream_whose_pin_prices_nothing_keeps_the_tier_its_envelope_last_stated(
+        root, monkeypatch, asynchronous):
+    """A matching rate the call pinned ``unpriced`` (an image in its prompt) prices nothing, so the completed reply
+    reads as an unpinned one: a ``priority`` on its billed frame does not outlast the envelope's last word."""
+    rates = {key: PIN[key] for key in ("input", "cache_read", "cache_write", "output")}
+    image = [{"type": "text", "text": "hi"}, {"type": "image_url", "image_url": {"url": "data:image/png;base64,QUFBQQ=="}}]
+    usage, row = _finished_chat(root, monkeypatch, asynchronous, "priority", "default", "default", 0.42,
+                                table={"openai::m": rates}, content=image)
+    assert row["manual_tariff"]["unpriced"] == row["cost_evidence"]["tariff_pricing"]["unpriced"] == "nontext"
+    assert row["processing"] == usage["processing"] and usage["processing"]["observed"] == "standard"
+    assert (row.get("service_tier"), usage["service_tier"]) == ("default", "default")
+
+
+@pytest.mark.parametrize("asynchronous", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("later,observed,served", [
+    pytest.param("default", "mixed", None, id="priority-then-default"),
+    pytest.param(None, "fast", "priority", id="null-after-the-counters"),
+])
+def test_an_unpinned_stream_returned_with_an_error_finish_keeps_every_frames_tier(
+        root, monkeypatch, asynchronous, later, observed, served):
+    """A stream completed with an error finish the accumulator lets through (``ERROR``) is a failed send
+    (``failed_chat_completion``): without a tariff both receipts still read every frame's tier, as a raised stream's
+    do, and a billed ``priority`` outlasts a later null. The reply's public ``service_tier`` stays the wire's last."""
+    usage, row = _finished_chat(root, monkeypatch, asynchronous, "priority", None, later, 0.42, table={}, finish="ERROR")
+    assert row.get("manual_tariff") is None and row["processing"] == usage["processing"]
+    assert usage["processing"]["observed"] == observed
+    assert (row.get("service_tier"), usage["service_tier"]) == (served, later)
 
 
 # The PR's own route and rates (#5094); a bare-name entry and the public price list beside them would divide differently.

@@ -349,6 +349,23 @@ def canonical_name_fields(canonical_fields: Dict[str, Any]) -> tuple:
     return tuple(field for field in fields if field in canonical_fields)
 
 
+def _keep_canonical_retry(canonical: dict, replica: dict, overlay: dict, own: bool) -> None:
+    """The work's Standard retry is the canonical row's one host fact (``terminal_projection.mark_standard_retry``): no
+    replica writes it, and a same-attempt replica's execution never drops what canonical says of that attempt, a late
+    proof written after the copy-back included. A foreign one lends nothing (its overlay is metadata and mail)."""
+    from ouroboros.terminal_projection import INTERNAL_RETRY_FIELDS, standard_retry_for_attempt
+
+    for field in INTERNAL_RETRY_FIELDS:
+        overlay.pop(field, None)
+    if not own or "model_execution" not in overlay:
+        return
+    held = canonical.get("model_execution") if isinstance(canonical.get("model_execution"), dict) else {}
+    if held.get("standard_retry") is True or standard_retry_for_attempt(
+            {**canonical, "task_id": canonical.get("task_id") or replica.get("task_id")}):
+        execution = overlay["model_execution"] if isinstance(overlay["model_execution"], dict) else {}
+        overlay["model_execution"] = {**execution, "standard_retry": True}
+
+
 def project_replica_task_result_fields(
     canonical_fields: Dict[str, Any],
     replica_fields: Dict[str, Any],
@@ -385,6 +402,7 @@ def project_replica_task_result_fields(
     # The receiving drive's first accepted terminal transition owns provenance,
     # including its absence on historical rows; replicas cannot originate it.
     overlay.pop("canonical_terminal_projection_origin", None)
+    _keep_canonical_retry(canonical_fields, replica_fields, overlay, own)
     overlay.pop("pause_notices", None)  # confirmed host transitions alone own pending chat disclosure
     for field in CANONICAL_CUSTODY_FIELDS:  # a replica never revives a retired claim nor erases a live one
         overlay.pop(field, None)

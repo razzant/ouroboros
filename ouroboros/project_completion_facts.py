@@ -257,6 +257,11 @@ def _card_role_facts(result: dict, rooms, drive_root) -> dict:
     return facts
 
 
+def _says_retry(fact) -> bool:
+    execution = fact.get("model_execution") if isinstance(fact, dict) else None
+    return isinstance(execution, dict) and execution.get("standard_retry") is True
+
+
 def attach_current_outcomes(carriers, result, drive_root, *, offer, open_phase=None, rooms=None):
     """Join one task's page carriers to its current result. Each receipt keeps its own attempt and delivery; ``rooms``:
     the page's one strict resolver, which its stated sending (``with_stated_finish``) reads."""
@@ -285,6 +290,7 @@ def attach_current_outcomes(carriers, result, drive_root, *, offer, open_phase=N
     vouched = title or (name and result.get("model_coined_name") == result.get("suggested_name"))
     backfill = _card_role_facts(result, rooms, drive_root)
     separate = None
+    retried = attempt is not None and _says_retry(result)
     for carrier in carriers:
         recorded = carrier.get("historical_terminal") or carrier
         nested = carrier.get("current_outcome") or carrier.get("task_outcome")
@@ -324,7 +330,11 @@ def attach_current_outcomes(carriers, result, drive_root, *, offer, open_phase=N
         revised = (nested and (delivery or result.get("reason_code") or result.get("outcome_axes"))
                    or current is not None and carrier.get("terminal_delivery")
                    and carrier["terminal_delivery"] != current.get("terminal_delivery"))
-        if not (late or different or delivery_revised or revised or (status and status != result["status"])):
+        # This very attempt's Standard retry its store took after the row was saved (``mark_standard_retry``): the row
+        # takes that attempt's current outcome, as the ``task_outcome_updated`` a closed page missed would have brought.
+        unsaid = retried and publication_attempt == attempt and not any(
+            map(_says_retry, (carrier, carrier.get("historical_terminal"), nested)))
+        if not (late or different or delivery_revised or revised or unsaid or (status and status != result["status"])):
             continue
         if current is None:
             current = current_card_outcome(drive_root, result, rooms=rooms)
@@ -647,6 +657,17 @@ def apply_current_ending(row: dict, facts: dict) -> None:
         facts = {key: value for key, value in facts.items()
                  if key not in {"title", "convertible_to_project", "main_message_sent"}}
     row.update(facts)
+
+
+def answer_ending(row: dict, truth: dict) -> dict:
+    """``truth`` as an answer row reads it. One naming no attempt of its own (``recorded_attempt``, as it was saved)
+    keeps its work's current ending without the Standard retry only that attempt's answer carries
+    (``mark_standard_retry``): a task id does not lend it. Any other row or fact as it was."""
+    execution = truth.get("model_execution")
+    if (not isinstance(execution, dict) or execution.get("standard_retry") is not True or row.get("role") != "assistant"
+            or row.get("is_progress") or row.get("system_type") or recorded_attempt(row) is not None):
+        return truth
+    return {**truth, "model_execution": {key: value for key, value in execution.items() if key != "standard_retry"}}
 
 
 def recorded_task_name(row: dict) -> dict:

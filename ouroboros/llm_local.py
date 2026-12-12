@@ -13,7 +13,7 @@ from __future__ import annotations
 import logging
 import re
 from collections import OrderedDict
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from threading import Lock
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -42,11 +42,81 @@ from ouroboros.llm_attempt import (
     is_size_refusal,
     pages_fit,
 )
-from ouroboros.usage_accounting import UsageAccountingError
+from ouroboros.usage_accounting import PhysicalAttemptPreconditionFailed, UsageAccountingError
 from ouroboros.transport_custody import outcome_unknown_on_chain
 
 # The moved warnings keep the logger identity they were emitted under.
 log = logging.getLogger("ouroboros.llm")
+
+
+class StartViewYield(PhysicalAttemptPreconditionFailed):
+    """The queued count needs the next view before this unsent start can dispatch."""
+
+    def __init__(self, view, price):
+        super().__init__("The local Nano start needs another form before dispatch")
+        self.view, self.price = view, price
+
+
+@contextmanager
+def local_start_send(plan, canonical, captions):
+    from ouroboros.local_index_form import capture_start_price
+    from ouroboros.vision_routing import retain_start_captions
+
+    with (capture_start_price(plan, canonical) as prices,
+          retain_start_captions(captions if getattr(plan(), "start_index_forms", None) is not None else None)):
+        yield prices
+
+
+def _queued_start_guard(source):
+    """Decide against the exact wire count in the sender's slot, while this Main round is still unsent."""
+    from ouroboros.context_budget import NANO_MEMORY_RESERVE_TOKENS, nano_work_reserve_tokens
+    from ouroboros.local_index_form import _calibration_key, _reserve_total, start_price_for
+    from ouroboros.local_model_server import template_arguments
+    from ouroboros.usage_accounting import (POSITIVE_PHYSICAL_ATTEMPT_STATES, current_physical_attempt_context,
+                                            last_physical_attempt_capture)
+
+    context = current_physical_attempt_context()
+    if getattr(context, "rendered_mode", "") != "nano":
+        return None
+    prior = last_physical_attempt_capture()
+    if (getattr(prior, "state", None) in POSITIVE_PHYSICAL_ATTEMPT_STATES
+            and getattr(prior.physical_context, "round_id", None) == context.round_id):
+        return None
+    if (price := start_price_for(source)) is None:
+        return None
+    offer = price.design
+
+    def check(target, candidate, *, overflow=False):
+        if overflow:
+            if price.next_index and (step := price.next_index()):
+                raise StartViewYield(*step)
+            return
+        if offer is None:
+            return
+        measured = _exact_local_measurement(target, candidate)
+        window = min(offer.window, measured.get("context_window") or offer.window)
+        total = measured.get("input_tokens")
+        if total is None or total + offer.reserve > window:
+            raise StartViewYield(offer.outline, offer.outline_price)
+        calibration = measured.get("calibration_identity", "")
+        comparable = price.calibration and price.calibration == _calibration_key(calibration, template_arguments(candidate))
+        credits = {name: price.parts[name][2] if comparable else None for name in offer.credits}
+
+        def fits():
+            memory = sum(n or 0 for name, n in credits.items() if name != "work")
+            return _reserve_total(total, offer.reserve, NANO_MEMORY_RESERVE_TOKENS, nano_work_reserve_tokens(window),
+                                  memory, credits.get("work") or 0) <= window
+
+        if not fits():
+            missing = [name for name, count in credits.items() if count is None]
+            if missing and (values := local_text_token_counts(["\n\n" + price.parts[k][0] for k in missing],
+                    instance=str(measured.get("process_id") or ""), calibration=calibration,
+                    held_port=_endpoint_port(target.get("local_dispatch_base_url")))) is not None:
+                credits.update(zip(missing, values))
+            if not fits():
+                raise StartViewYield(offer.outline, offer.outline_price)
+
+    return check
 
 
 def local_context_limits(max_tokens: int, evidence: Optional[Dict[str, Any]] = None) -> Tuple[int, int]:
@@ -106,6 +176,63 @@ def counted_think_opened(target: Dict[str, Any], payload: Dict[str, Any]) -> Opt
     ``counted_gemma4_tail``)."""
     opened = _exact_local_measurement(target, payload).get("think_opened")
     return opened if isinstance(opened, bool) else None
+
+
+def local_calibration_identity(instance: str) -> str:
+    from ouroboros.local_model import get_manager
+    from ouroboros.local_model_server import read_calibration_identity
+
+    manager = get_manager()
+    return read_calibration_identity(manager, instance) if hasattr(manager, "serving_context_evidence") else ""
+
+
+def local_text_token_counts(texts: List[str], *, instance: str = "", calibration: str = "",
+                            held_port: Optional[int] = None) -> Optional[List[int]]:
+    """The running owned local server's own vocabulary count of each text, in one bounded call, or None.
+
+    No chat template, no formatter, no generation: ``LocalModelManager.count_text_tokens`` asks the loaded
+    model for each text's tokens. A busy or disabled host measurement slot skips this planning call without
+    waiting, and so does an engine whose inference lock a generation holds (the server answers that at once,
+    ``COUNT_TEXT_BUSY``). An unsupported count or a changed instance also leaves None; any unpriced form uses
+    the existing estimate and exact wire guard, which may need an extra count. Every count binds these texts
+    (``text_fingerprint``). ``held_port`` belongs to the dispatcher's already admitted exact count; never take its slot again.
+    """
+    from ouroboros.local_model import get_manager
+    from ouroboros.local_model_server import text_fingerprint
+    from ouroboros.model_concurrency import _attempt_measurement_slot, _chosen_cap, built_in_route
+
+    if not texts or not all(isinstance(text, str) for text in texts):
+        return None
+    held = None
+    if held_port is None:
+        cap, queue = _chosen_cap(), built_in_route()
+        held = _attempt_measurement_slot(queue["usage_model"], queue) if cap is None or cap > 0 else None
+        if held is None:  # busy, or no queue at all: a generation may hold the server
+            return None
+    try:
+        counter = getattr(get_manager(), "count_text_tokens", None)
+        options = {"expected_port": held_port} if held_port is not None else {}
+        measured = counter(texts, **options) if callable(counter) else None
+    except Exception:
+        measured = None
+    finally:
+        if held is not None:
+            held.close()
+    counts = measured.get("counts") if isinstance(measured, dict) else None
+    if not (isinstance(measured, dict) and measured.get("supported") and measured.get("input_is_exact")
+            and (not instance or str(measured.get("process_id") or "") == instance)
+            and (not calibration or measured.get("calibration_identity") == calibration)
+            and measured.get("native_input_sha256") == text_fingerprint(texts)
+            and isinstance(counts, list) and len(counts) == len(texts)
+            and all(type(count) is int and count >= 0 for count in counts)):
+        return None
+    return list(counts)
+
+
+def count_local_text_tokens(text: str) -> Optional[int]:
+    """``local_text_token_counts`` of one text."""
+    counts = local_text_token_counts([text])
+    return counts[0] if counts else None
 
 
 def _endpoint_port(base_url: Optional[str]) -> Optional[int]:
@@ -378,7 +505,7 @@ class _LocalLaneMixin:
         return target, kwargs
 
     def _finalize_local_candidate(self, target: Dict[str, Any], payload: Dict[str, Any],
-                                  *, measure: bool = True) -> Dict[str, Any]:
+                                  *, measure: bool = True, check=None) -> Dict[str, Any]:
         """Measure on the serving instance, then bind the output allowance before send.
 
         This explicit stage may perform bounded, non-generating loopback I/O. The payload
@@ -418,7 +545,14 @@ class _LocalLaneMixin:
             target["dispatch_account"] = f"local-instance:{pid}"
         # Rebuild from the original prepared source so the exact measured
         # input and output cap are sealed together.
-        return _finalized_physical_candidate(target, payload, "chat.completions")
+        if check:
+            check(target, candidate)
+        try:
+            return _finalized_physical_candidate(target, payload, "chat.completions")
+        except LocalContextTooLargeError as refused:
+            if check and refused.refused_candidate:
+                check(target, candidate, overflow=True)
+            raise
 
     def _prepared_local_candidate(self, messages, tools, max_tokens, tool_choice, processing_preference, reasoning_effort,
                                   *, queued=False, base_url=None, held=False, alternating=None, model_role="",
@@ -462,18 +596,21 @@ class _LocalLaneMixin:
             return stamp_clock_note(payload, alternating=alternating_layout(target), joined=joined_tail_layout(target),
                                     fresh_source=True)
 
+        check = _queued_start_guard(messages) if queued else None
+
         def finalized(alternating, measure=True, built=None):
             target, payload = built or prepared(alternating)
+            options = {"check": check} if check else {}
             try:
-                return target, self._finalize_local_candidate(target, stamped(target, payload), measure=measure)
-            except LocalContextTooLargeError:
+                return target, self._finalize_local_candidate(target, stamped(target, payload), measure=measure, **options)
+            except (LocalContextTooLargeError, StartViewYield):
                 if "pieces" not in ((target.get("wire_layout") or {}).get("notice") or {}):
                     raise
                 # The exact count left the paged copy's frames no room beside the whole reply ceiling, or the reply
                 # none at all: the one notice, counted again in the same slot, so no frame takes reply room and a
                 # refusal's facts carry none, before any memory is changed (``local_request_pages``).
                 target, payload = prepared(alternating, paged=False)
-                return target, self._finalize_local_candidate(target, stamped(target, payload), measure=measure)
+                return target, self._finalize_local_candidate(target, stamped(target, payload), measure=measure, **options)
 
         def unconfirmed():  # no window confirmed now on the endpoint this send names (``_serving_evidence``)
             return _serving_evidence(base_url).get("confirmed") is not True
@@ -486,8 +623,11 @@ class _LocalLaneMixin:
         # unconfirmed window is read again at the admission and, after a sealing with no count, once more: confirmed
         # then, the request takes the slot and is sealed again with its count.
         if not held and built[0].get("context_window_confirmed") is not True and unconfirmed():
-            estimated = finalized(alternating, False, built)
+            unmeasured_target, payload = built
+            estimated = unmeasured_target, self._finalize_local_candidate(unmeasured_target, stamped(unmeasured_target, payload), measure=False)
             if unconfirmed():
+                if check:
+                    check(*estimated)
                 return estimated
         slot = nullcontext(True) if held else measurement_slot(built[0], wait=queued)
         with slot as admitted:
@@ -500,7 +640,7 @@ class _LocalLaneMixin:
                     and alternating_turns(candidate["messages"])[0] is not candidate["messages"]):
                 strict_target, strict = prepared(alternating=True)
                 strict = self._finalize_local_candidate(strict_target, stamp_clock_note(
-                    strict, alternating=alternating_layout(strict_target), fresh_source=True))
+                    strict, alternating=alternating_layout(strict_target), fresh_source=True), **({"check": check} if check else {}))
                 if counted_by(strict_target) != counted_by(target):
                     # Another process answered the second count: both counts and the record bind to one
                     # instance, so its own ordinary copy is counted before the choice.
@@ -514,6 +654,8 @@ class _LocalLaneMixin:
                 else:
                     target["local_counts_refused"] = all(  # both copies: the template's own raise (``_chat_local``)
                         t.get("local_input_unmeasured") == TEMPLATE_REFUSED for t in (target, strict_target))
+            if check and not _exact_local_measurement(target, candidate):
+                check(target, candidate)  # no confirmed reserve price after trying the sender's supported layouts
             if queued and admitted:  # the sender's own count, never the lookahead's
                 _rendered_without_tools(target, candidate)
             return target, candidate
@@ -544,6 +686,15 @@ class _LocalLaneMixin:
         # the attempts it authorises.
         try:
             request = _attempt_request(local_target, candidate, source="llm.local")
+            try:  # Evidence for the next start's price, never a precondition of this send: an observer that
+                # fails on a form it cannot read (a block without its text, a layout it does not know) is
+                # skipped, and the send below is checked and made as it would be without it.
+                from ouroboros.local_index_form import observe_candidate
+
+                observe_candidate(request, candidate, local_target.get("wire_layout"), source=messages, calibration=(
+                    local_target.get("local_input_measurement") or {}).get("calibration_identity", ""))
+            except Exception as exc:
+                log.debug("Local start price observation skipped: %s: %s", type(exc).__name__, exc)
             before = _candidate_before_dispatch(candidate, request)
 
             def check_instance(reservation):

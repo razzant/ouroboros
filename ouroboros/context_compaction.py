@@ -5,9 +5,8 @@ dialogue scope, completed prose rows. Owner turns and malformed, interrupted or 
 opaque slices stay verbatim, and an unfinished Anthropic native unit is ineligible. A
 selection first writes an exact private checkpoint, then replaces the chosen units by one
 capsule whose text the mind wrote (``_authored_view``) or the host derived without a model
-(``context_source_view``); each original stays restorable from the checkpoint. No host
-summarizer exists: a request without ``working_note`` is ``authored_note_required``.
-"""
+(``context_source_view``); each original stays restorable from the checkpoint. A note
+addresses its fold's units, earlier ones through them, and their exact review bindings."""
 
 from __future__ import annotations
 
@@ -42,7 +41,7 @@ from ouroboros.anthropic_native_custody import ANTHROPIC_NATIVE_RECEIPT_KEY, cus
 from ouroboros.openai_responses_custody import RESPONSES_PRIVATE_KEYS
 from ouroboros.reasoning_artifacts import redundant_reasoning_text
 from ouroboros.tool_result_record import read_tool_result_record
-from ouroboros.review_history_view import REVIEW_HISTORY_MESSAGE_KEY
+from ouroboros.review_history_view import BODY_KIND, REVIEW_HISTORY_MESSAGE_KEY
 
 log = logging.getLogger(__name__)
 
@@ -910,14 +909,16 @@ def _authored_view(
                                                          drive_root=drive_root, task_id=task_id)
             if checkpoint_ref is None:
                 return messages, _receipt("checkpoint_failed", before_sha=before_sha, selection=selection, **facts)
-            source_refs = _unique_refs([ref for u in removed for ref in (*u.source_refs, {
-                "checkpoint_ref": checkpoint_ref, "unit_id": u.unit_id, "raw_sha256": u.raw_sha256})])
+            source_refs, lineage = [], []
+            for u in removed:  # a raw row adds its own sources, an earlier capsule only its exact review bindings
+                source_refs += [r for r in u.source_refs if not u.generation or r.get("kind") == BODY_KIND]
+                source_refs.append({"checkpoint_ref": checkpoint_ref, "unit_id": u.unit_id, "raw_sha256": u.raw_sha256})
+                lineage += [u.raw_sha256, u.source_sha256]
             source = [m for u in removed for m in observed[u.start:u.end + 1]]
             combined = _unit_from_slice(source, 0, len(source) - 1, trace_refs_by_tool_call_id=trace_refs,
                                         measurement_density=request.measurement_density)
             combined = replace(combined, unit_id=f"view:{fingerprint}", generation=max((u.generation for u in removed), default=0),
-                               lineage_hashes=_unique_strings([h for u in removed for h in u.lineage_hashes]),
-                               source_refs=source_refs)
+                               lineage_hashes=_unique_strings(lineage), source_refs=_unique_refs(source_refs))
             replaced, label, written_at = [u for u in removed if u.unit_id in named], None, _written_at(written_at)
             if replaced:
                 # The new note itself keeps the restorable addresses of the notes it replaces, since a later fold may

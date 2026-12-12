@@ -1108,6 +1108,39 @@ def test_kept_editor_reading_and_card_are_bound_to_the_resolved_target(superviso
     assert call_subject("write_file", args, (a, b)) != call_subject("write_file", args, (b, a))
 
 
+
+@pytest.mark.parametrize("change", ["same", "folder", "profile", "skill"])
+def test_a_process_call_is_bound_to_where_and_as_whom_it_runs(supervisor, tmp_path, change):
+    """The same script in another folder, or in the same folder under another access profile or selected skill, is
+    another call: it earns its own reading, its SAFE leaves the reading returned here standing (the mind's one repeat
+    of it still stands), and my human's card for one names its own checked call, which never answers the other's."""
+    import re
+    from dataclasses import replace
+
+    h = supervisor
+    args, danger = {"script": "make publish\n"}, {"script": "make release\n"}
+    here = _binding(tmp_path, "active_workspace", tmp_path / "one", op="shell")
+    there = {"same": here, "folder": replace(here, target_path=tmp_path / "two"),
+             "profile": replace(here, profile="self_modification"), "skill": replace(here, skill_name="fixture-skill")}[change]
+    h.replies.append({"status": "SUSPICIOUS", "reason": "fixture"})
+    assert not safety.check_safety("run_script", args, ctx=h.ctx, resolved_binding=here)[0]
+    h.later()
+    assert safety.check_safety("run_script", args, ctx=h.ctx, resolved_binding=there)[0]
+    assert len(h.calls) == (1 if change == "same" else 2)  # the same scope is the mind's repeat, unread
+    if change == "same":
+        return
+    h.later()
+    ok, note = safety.check_safety("run_script", args, ctx=h.ctx, resolved_binding=here)
+    assert ok and note.startswith("⚠️ SAFETY_NOTE: let through on your later identical call") and len(h.calls) == 2
+    h.replies.extend([{"status": "DANGEROUS", "reason": "fixture"}] * 2)
+    cards = [re.search(r"on its own line: (.+ · checked call [0-9a-f]{64})\.", safety.check_safety(
+        "run_script", danger, ctx=h.ctx, resolved_binding=binding)[1]).group(1) for binding in (here, there)]
+    assert cards[0] != cards[1] and str(tmp_path) not in "".join(cards)
+    h.ctx._owner_directives = [{"source": "owner_quiz_answer", "quiz_id": "q1",
+                                "reply_to": {"address": "quiz q1 of task work", "text": cards[1]}}]
+    assert safety._owner_yes(h.ctx, lambda: (cards[1], ["run_script"], True, [])) == "q1"
+    assert safety._owner_yes(h.ctx, lambda: (cards[0], ["run_script"], True, [])) == ""
+
 # --- Review wave F8: a browser reading keeps the document it was made on -----------------------------------------
 # Inert doubles: a generation (``ctx.browser_state``) with a page URL, the ``document_epoch`` that
 # ``browser_download.watch_document`` advances on a new document commit (a reload included, never a same-document

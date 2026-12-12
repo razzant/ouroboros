@@ -72,24 +72,10 @@ def measure_core(core, schemas, *, root, window, reserve, mode='max', prepared=N
     snapshot = mv.snapshot_from_json(core.memory_view_json)
     if not snapshot.active:
         raise ValueError('Memory capture is unavailable; a partial view cannot certify a fit')
-    frames, memory = [], []
-    system, render = cf._system_blocks, mf.render_view_for_mode
-
-    def capture_system(*args, **kwargs):
-        result = system(*args, **kwargs)
-        frames.append((kwargs.get('mode') or (args[4] if len(args) > 4 else mode), kwargs.get('addressed', {})))
-        return result
-
-    def capture_memory(*args, **kwargs):
-        result = render(*args, **kwargs)
-        memory.append(result)
-        return result
-
     evidence = declared_evidence(window, reserve, route_facts, response_limit)
     route = route or {'provider': 'diagnostic', 'model': 'diagnostic'}
     failure, plan = None, prepared
-    with cold_density(ratio), patch.object(
-            cf, '_system_blocks', capture_system), patch.object(mf, 'render_view_for_mode', capture_memory):
+    with cold_density(ratio):
         try:
             if plan is None:
                 plan = cf.build_context_fit_plan(SimpleNamespace(drive_root=root), core, task or {
@@ -98,25 +84,25 @@ def measure_core(core, schemas, *, root, window, reserve, mode='max', prepared=N
                     route_resolver=lambda *a, **kw: (route, evidence))
         except cf.MinimumViewUnfit as exc:
             failure = exc
-    selected = plan.initial_mode if plan else frames[-1][0]
-    sent = schemas if prepared is not None else list(select_tool_schemas(schemas, context_mode=selected).schemas)
+    selected = failure.mode if failure else plan.initial_mode
+    sent = list(failure.schemas) if failure else (
+        schemas if prepared is not None else list(select_tool_schemas(schemas, context_mode=selected).schemas))
     projection = plan.projection(selected) if plan else None
     book_mode = 'low' if selected == 'nano' else selected
     governance = cf._governance_blocks(None, core, mode=book_mode)
+    sections = (*core.semi_stable_sections, *core.dynamic_head_sections, *core.dynamic_sections, *governance[0])
     if projection:
         facts = projection.memory_facts
         level = mf.kept_level(snapshot, facts)
-        addressed = section_views((*core.semi_stable_sections, *core.dynamic_head_sections, *core.dynamic_sections, *governance[0]),
-                                  facts.get('host_sections_addressed', ()))
+        addressed = section_views(sections, facts.get('host_sections_addressed', ()))
         if fit is None:
             with cold_density(ratio):
                 fit = physical_fit(plan, plan.messages_for(selected), sent, root=root)
         input_tokens = fit['measurement']['estimated_input_tokens']
     else:
-        facts = memory[-1].facts if memory else {}
-        level = mf.kept_level(snapshot, facts) if memory else mv.FloorLevel(tuple(
+        level = failure.level or mv.FloorLevel(tuple(
             (step, tuple(ident for s, ident, *_ in mf.floor_elements(snapshot) if s == step)) for step in mf.LADDER))
-        addressed = frames[-1][1]
+        addressed = section_views(sections, failure.host_sections)
         input_tokens = failure.estimated_input_tokens
     blocks = []
 
@@ -193,23 +179,27 @@ def measure_core(core, schemas, *, root, window, reserve, mode='max', prepared=N
     blocks.append(dict(block='headings, floor note and envelope', form='framing',
                        tokens=input_tokens - sum(row['tokens'] for row in blocks)))
     actual_reserve = failure.response_reserve_tokens if failure else fit['measurement']['response_reserve_tokens']
-    capacity = window if failure else fit['measurement']['capacity_total_tokens']
-    margin = capacity - actual_reserve - input_tokens
-    profile = fit['measurement']['profile'] if fit else ('owner_' if selected == mode else 'task_local_') + selected
     record = replace(evidence.window_record, reserve=actual_reserve) if failure else cf.resolve_window(
         plan, actual_reserve, root=root, bound=plan.window_witness_bound)
+    # A refused offline start has a declared total; the fitter's equivalent frame can exceed it when reserve > total.
+    capacity = record.total.tokens if failure else fit['measurement']['capacity_total_tokens']
+    margin = capacity - actual_reserve - input_tokens
+    profile = fit['measurement']['profile'] if fit else ('owner_' if selected == mode else 'task_local_') + selected
     target = context_budget.context_mode_limits(selected, mode, actual_reserve)[0]
     budget = context_budget.request_context_budget(window_tokens=capacity, output_reserve_tokens=actual_reserve,
         non_memory_tokens=0, target_tokens=target, margin_count=snapshot.spec.work_room_levels,
         boundary_tokens=record.boundary)
     start_room = budget['working_margin_tokens']
     requested_room = start_room if prepared is None else 0  # a renewal asks for no new start room (owner 5A)
+    start_shortfall = max(0, requested_room - margin)
+    # The refusal's work-room deficit prices fixed input only, using the work room it actually charged.
+    work_deficit = (max(0, failure.work_room_tokens - (margin + failure.memory_view_tokens)) if failure
+                    else start_shortfall if prepared is None else 0)
     result = dict(mode=selected, requested_mode=mode, density=ratio, window=capacity, reserve=actual_reserve,
         input_tokens=input_tokens, total_tokens=input_tokens + actual_reserve, margin_tokens=margin,
         verdict='MinimumViewUnfit' if failure else 'context_capacity' if fit.get('refusal') else 'fits',
-        deficit_tokens=failure.deficit_tokens if failure else max(0, -margin),
-        work_room_deficit_tokens=failure.work_room_deficit_tokens if failure else max(0, start_room - margin) if prepared is None else 0,
-        ladder=dict(level.steps), ladder_basis='selected' if projection or memory else 'minimum bound before ladder',
+        deficit_tokens=max(0, -margin), work_room_deficit_tokens=work_deficit,
+        ladder=dict(level.steps), ladder_basis='selected' if projection or failure.level is not None else 'minimum bound before ladder',
         view={**view_counts(snapshot, level), 'work_room_tokens': margin, 'requested_work_room_tokens': requested_room},
         blocks=blocks, profile=profile, work_room_levels=snapshot.spec.work_room_levels,
         start_work_room_tokens=requested_room, work_room_applies_to_verdict=False,
@@ -218,7 +208,7 @@ def measure_core(core, schemas, *, root, window, reserve, mode='max', prepared=N
                     'room_after_reserve_tokens': margin, 'start_work_room_tokens': requested_room,
                     'start_input_allowance_tokens': budget['with_margin_tokens'],
                     'room_above_start_tokens': margin - requested_room,
-                    'start_room_shortfall_tokens': max(0, requested_room - margin)},
+                    'start_room_shortfall_tokens': start_shortfall},
         window_record=asdict(record), fit=fit, tools={'count': len(sent), 'by_surface': surface_counts(sent)},
         phase='prepared_candidate' if prepared is not None else 'task_preparation',
         input_basis='minimum_bound_not_a_candidate' if failure else 'measured_candidate',
@@ -237,7 +227,8 @@ def measure_core(core, schemas, *, root, window, reserve, mode='max', prepared=N
         result['reply_allowance'] = fit['measurement']['reply_allowance_tokens']
     else:
         result['diagnostic_notes'].append(
-            'MinimumViewUnfit is a fresh-start refusal, not a session verdict; the input number is a lower bound, not a sent candidate.')
+            'MinimumViewUnfit is a fresh-start refusal, not a session verdict; the input number is a lower bound, not a sent candidate. '
+            'Deficits use the declared total. The fixed/work-room deficit excludes memory and uses the work room charged by the refusal.')
     if dump is not None and plan is None:
         result['diagnostic_notes'].append('No start text is written: the start was refused.')
     elif dump is not None:

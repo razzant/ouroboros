@@ -1157,7 +1157,7 @@ def safety_sources(ctx: Any, *, _private: bool = False, cites: str = "") -> List
     copy's path, never whom my human wrote to); one row per source (``source_refs``), the first kept with the card and time
     a later copy adds, the opening dated by its door (``_opening``). Never a room, context or marked row: a permission my
     human gave another work is not this one's. ``_private`` (``safety_owner_ids``) keeps each row's exact ``row_sha256``
-    for the identities, never shown to the check. Reads the context's attributes and writes nothing."""
+    for the identities, never shown to the check. Listed by carrier, not by time; reads the context, writes nothing."""
     from ouroboros.chat_chain import _FULL_DIGEST, format_address
     from ouroboros.dialogue_provenance import excerpt_citation
     from ouroboros.owner_relay import owner_row_address, owner_row_identity
@@ -1244,18 +1244,18 @@ def safety_sources(ctx: Any, *, _private: bool = False, cites: str = "") -> List
     return rows if _private else [{k: v for k, v in row.items() if k not in ("row_sha256", COPY_EVENT, COPY_WORDS)} for row in rows]
 
 
-def safety_owner_ids(ctx: Any) -> List[set]:
-    """One identity per row of my human's that ``safety_sources`` lists (``OWNER_SOURCES`` and ``PLACE_CONFIRMED``):
-    the references it names its message by (``source_refs``), the opening message's with the door's (``_door_ref``),
-    which its copy in a helper carries too; a row naming no message, its words and time. Two rows are one message
-    when their identities meet. Reads the context's attributes and writes nothing."""
+def safety_owner_ids(ctx: Any, *, with_rows: bool = False) -> List[Any]:
+    """One identity per owner row ``safety_sources`` lists (``OWNER_SOURCES`` and ``PLACE_CONFIRMED``): its
+    ``source_refs``, the opening's ``_door_ref`` (its copy in a helper carries it too), else its words and time;
+    ``with_rows``: ``(row, ids)`` pairs from that listing. Identities that meet are one message. Writes nothing."""
     from ouroboros.project_dialogue import _text_sha256
 
     origin = _mapping(_ctx_metadata(ctx).get("origin_message_ref"))
     door = source_refs(origin) if origin.get("row_sha256") else ({_door_ref(ctx)} if origin else set())
-    return [_listed_refs(row) | (door if _opening(row, origin) else set())
-            or {f"words {_text_sha256(row.get('content'))} {row.get('ts') or ''}"}
-            for row in safety_sources(ctx, _private=True) if row.get("source") in OWNER_SOURCES | {PLACE_CONFIRMED}]
+    pairs = [(row, _listed_refs(row) | (door if _opening(row, origin) else set())
+              or {f"words {_text_sha256(row.get('content'))} {row.get('ts') or ''}"})
+             for row in safety_sources(ctx, _private=True) if row.get("source") in OWNER_SOURCES | {PLACE_CONFIRMED}]
+    return pairs if with_rows else [ids for _, ids in pairs]
 
 
 def _inbound_rows(drive_root: Any, client_ids: Mapping[str, str], accounts: Any = None) -> List[Dict[str, Any]]:

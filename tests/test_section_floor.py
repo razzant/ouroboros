@@ -115,7 +115,7 @@ def test_host_steps_measure_once_then_only_after_each_new_address(monkeypatch, w
     calls = []
     sections = [HostSection(name, "whole " * 1000, "operative")  # walk order: the registry outline is last
                 for name in ("runtime", "installed_skills", "registry")]
-    monkeypatch.setattr(memory_floor, "retain_section",
+    monkeypatch.setattr(section_floor, "retain_section",
                         lambda part, **_kw: {"section_id": part.section_id, "reader": "test-reader"})
 
     def measure(addressed):
@@ -134,7 +134,7 @@ def test_a_frame_whose_least_request_overflows_takes_every_step_for_the_window_u
     """Every section at its shorter form and no memory at all (``bare``) already past the window (physical 11,808 here):
     no price can fit, so each section steps for the window and neither the held request nor memory's shortest view is
     measured. A least request the window holds is priced as before and, here, takes the same steps."""
-    monkeypatch.setattr(memory_floor, "retain_section",
+    monkeypatch.setattr(section_floor, "retain_section",
                         lambda part, **_kw: {"section_id": part.section_id, "reader": "test-reader"})
     sections = [HostSection(name, "whole " * 1000, "operative") for name in ("runtime", "installed_skills", "registry")]
     priced, bare = [], []
@@ -594,7 +594,7 @@ def test_retained_host_source_is_exact_immutable_and_readable(tmp_path, monkeypa
 def test_failed_retention_keeps_the_whole_section(tmp_path, monkeypatch):
     def unavailable(*_a, **_kw):
         raise OSError("synthetic unavailable store")
-    monkeypatch.setattr(memory_floor, "retain_section", unavailable)
+    monkeypatch.setattr(section_floor, "retain_section", unavailable)
     section = _service(size=400)
     plan = _plan(_core(tmp_path, [section]), 2_000_000).reproject_for_route(
         window_tokens=RESERVE + 1, known_window=True, ratio=1, output_reserve=RESERVE, tool_schemas=[])
@@ -1142,9 +1142,9 @@ def test_a_low_start_the_window_cannot_hold_steps_the_body_map_to_its_parts(tmp_
 
 def test_a_required_book_yields_optional_maps_then_the_body_map_and_never_one_that_saves_nothing(monkeypatch):
     """A directly required handbook's first request takes every optional attachment's map first, then the Body Map's
-    parts, one at a time (``memory_floor.yield_for_book``; owner 23.11.2026, 1); a Map whose parts list with its
+    parts, one at a time (``section_floor.yield_for_book``; owner 23.11.2026, 1); a Map whose parts list with its
     receipt saves nothing, or one with nowhere to retain its full text, stays whole."""
-    monkeypatch.setattr(memory_floor, "retain_section", lambda part, **_kw: {
+    monkeypatch.setattr(section_floor, "retain_section", lambda part, **_kw: {
         "section_id": part.section_id, "reader": "read_file(root='artifact_store', path='host.md')"})
     body = HostSection("body_map", "## Body map\n\n" + "### Part\nSource: `docs/a/part.md`\nIts opening.\n" * 200,
                        "## Body map (parts and addresses)\n\n- Part: `docs/architecture/part.md`")
@@ -1155,16 +1155,16 @@ def test_a_required_book_yields_optional_maps_then_the_body_map_and_never_one_th
     def ids(rows):
         return None if rows is None else [row["section_id"] for row in rows]
 
-    first = memory_floor.yield_for_book([design, body], [], held, maps=True)
+    first = section_floor.yield_for_book([design, body], [], held, maps=True)
     assert ids(first) == ["design_bible"]
-    second = memory_floor.yield_for_book([design, body], first, held, maps=True)
+    second = section_floor.yield_for_book([design, body], first, held, maps=True)
     assert ids(second) == ["design_bible", "body_map"] and second[-1]["tokens_saved"] > 0
-    assert memory_floor.yield_for_book([design, body], second, held, maps=True) is None
-    assert memory_floor.yield_for_book([body], [], held) is None  # not an unread Low start
+    assert section_floor.yield_for_book([design, body], second, held, maps=True) is None
+    assert section_floor.yield_for_book([body], [], held) is None  # not an unread Low start
     small = HostSection("body_map", "## Body map\n\n- Core: `docs/architecture/core.md`",
                         "## Body map (parts and addresses)\n\n- Core")  # shorter than its own, but not beside its receipt
-    assert memory_floor.yield_for_book([small], [], held, maps=True) is None
-    assert memory_floor.yield_for_book([body], [], readerless, maps=True) is None
+    assert section_floor.yield_for_book([small], [], held, maps=True) is None
+    assert section_floor.yield_for_book([body], [], readerless, maps=True) is None
 
 
 @pytest.mark.parametrize("reader", ["retained", "source", "none"])
@@ -1184,7 +1184,7 @@ def test_the_maps_parts_point_at_what_their_actor_can_read(tmp_path, monkeypatch
     source = "read_file(root='system_repo', path='docs/ARCHITECTURE.md')"
     assert body.reader == ("" if reader == "none" else source)
     retained = []
-    monkeypatch.setattr(memory_floor, "retain_section", lambda part, **_kw: retained.append(part.section_id) or {
+    monkeypatch.setattr(section_floor, "retain_section", lambda part, **_kw: retained.append(part.section_id) or {
         "section_id": part.section_id, "source_ref": {"path": "kept.md"}, "reader": "read_file(root='artifact_store', path='kept.md')"})
     root = "store" if reader == "retained" else ""
     core = SimpleNamespace(section_root=root, section_task_id="t")
@@ -1194,7 +1194,7 @@ def test_the_maps_parts_point_at_what_their_actor_can_read(tmp_path, monkeypatch
               "source": f"omitted for the physical window; each part's opening is at its address above; the book's entry: {source}.]"}
     for stepped in (memory_floor._host_steps([body], [], measure=price, window=over, reserve=RESERVE, ratio=1.0, saving=0,
                                              root=root, task_id="t")[0],
-                    memory_floor.lowered_maps([body], core, [])):
+                    section_floor.lowered_maps([body], core, [])):
         if reader == "none":
             assert stepped == [] and section_views([body], stepped) == {}
             continue

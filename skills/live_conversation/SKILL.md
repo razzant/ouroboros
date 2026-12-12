@@ -1,7 +1,7 @@
 ---
 name: live_conversation
 description: Talk with Ouroboros using this room's ordinary memory, tools and controls.
-version: 0.1.57
+version: 0.1.59
 type: extension
 runtime: python3
 entry: plugin.py
@@ -62,7 +62,11 @@ update written and never acknowledged switches to a fresh connection at once
 (the withheld-result refit), since everything behind it waits on that socket.
 Later calls start with the recorded list.
 The engine-neutral Live calls instructions belong to this feature and precede
-the owner's call instructions on every connection.
+the owner's call instructions on every connection. In an owner call, the voice
+can start ordinary work on the room's configured local model without a helper
+row, or choose an exact executor from Available subagents. Speech stays on the
+selected voice engine.
+Long work on that model can take minutes; the voice gives no fixed wait.
 
 With providers declaring silent context updates, fresh renewals prepare the next
 fitted connection while this one keeps listening; older providers renew sequentially.

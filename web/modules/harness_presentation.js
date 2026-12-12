@@ -386,5 +386,31 @@ export function modelWords(fact) {
     return fact.requested ? fmt('requested {model}', { model: fact.model }) : String(fact.model || '');
 }
 
+/** A model identifier's shorter forms for a narrow caption beside its executor's mark, fullest first. The start names the
+ *  family and stays while it can: the identifier less a first word the mark's own name already says (`claude-opus-5-5`
+ *  beside Claude Code reads `opus-5-5`), less a trailing build stamp (`deepseek-v4.1-flash…`), less the word after its
+ *  start (`deepseek…flash`), and where a stamp would spend the room, the start alone (`deepseek…`). Then its ends from a
+ *  word's edge (`…v4-flash`, `…flash`) while a letter stays in them. Each cut is marked by an ellipsis; a bracketed tag and
+ *  `(local)` ride along. No family is renamed, so a future identifier is shortened the same way; the whole identifier
+ *  stays the card line's, an accessible name's and a list's, and the map parts siblings whose forms read alike. */
+export function modelShortForms(model, markLabel = '') {
+    const id = String(model || '').trim(), tag = (id.match(/(?:\[[^\]]*\]|\s\(local\))+$/) || [''])[0];
+    let base = id.slice(0, id.length - tag.length);
+    const out = [], word = String(markLabel || '').trim().split(/\s+/)[0].toLowerCase();
+    const lead = base.match(/^([a-z][a-z0-9]*)-(?=[a-z])/i);
+    if (lead && word && lead[1].toLowerCase() === word) { base = base.slice(lead[0].length); out.push(base + tag); }
+    const ends = [];
+    for (let i = base.indexOf('-'); i > 0; i = base.indexOf('-', i + 1)) {
+        if (/[a-z]/i.test(base.slice(i + 1))) ends.push(`…${base.slice(i + 1)}${tag}`);
+    }
+    // A build stamp: trailing words of digits from one of four or more (`-1017`, `-2026-10-17`).
+    const stamp = (base.match(/-\d{4,}(?:-\d+)*$/) || [''])[0], kept = base.slice(0, base.length - stamp.length);
+    const head = (kept.match(/^[a-z][a-z0-9.]*(?=-)/i) || [''])[0], core = head ? kept.slice(head.length + 1).split('-') : [];
+    if (stamp && kept) out.push(`${kept}…${tag}`);
+    if (core.length > 1 && /[a-z]/i.test(core.slice(1).join(''))) out.push(`${head}…${core.slice(1).join('-')}${tag}`);
+    if (stamp && head && ends.length) out.push(`${head}…${tag}`);
+    return [...new Set([...out, ...ends])];
+}
+
 /** A task attempt as cards compare it (`task_attempt`: a frame's integer, an observation's decimal string), or null. */
 export const taskAttempt = (value) => (/^\d+$/.test(String(value ?? '')) ? Number(value) : null);

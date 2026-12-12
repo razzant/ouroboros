@@ -350,7 +350,7 @@ def _mail_sources(call):
             for fact in verified_contributions(wire, bound.contribution_input)["entries"] if fact["family"] == "task_mail"]
 
 
-def _saved_working_state(tmp_path, monkeypatch, task_id):
+def _saved_working_state(tmp_path, monkeypatch, task_id, usage=None):
     """The dead attempt 1: a batch accepted, one call answered, one not."""
     from types import SimpleNamespace
 
@@ -365,8 +365,8 @@ def _saved_working_state(tmp_path, monkeypatch, task_id):
         {"role": "tool", "tool_call_id": "done", "content": "Saved object 42"},
     ]
     limit = SimpleNamespace(tools=registry, messages=messages, llm_trace={"tool_calls": []},
-                            accumulated_usage={"cost": 3.0}, round_idx=7, tool_schemas=[], owner_msg_seen=set(),
-                            budget_tail="tool")
+                            accumulated_usage=usage or {"cost": 3.0}, round_idx=7, tool_schemas=[],
+                            owner_msg_seen=set(), budget_tail="tool")
     wc.save_round(limit, "pre_effect")
     task: dict = {"id": task_id}
     assert wc.attach_recovery(tmp_path, task, source_task_id=task_id, from_attempt=1, cause="worker_crash")
@@ -410,6 +410,35 @@ def test_the_real_loop_continues_the_frozen_state_and_never_reruns_the_unknown_c
     assert registry._ctx.working_recovery is None
     assert usage.get("cost", 0.0) == (0.0 if new_id else 3.0), "a new id keeps its own accounting"
     assert not wc.checkpoint_path(tmp_path, "t-wait", 1).exists(), "the consumer retired the captured file"
+
+
+@pytest.mark.parametrize("attempt", [2, 1], ids=["crash-retry", "control-same-attempt"])
+def test_a_new_attempt_names_no_last_call_its_predecessors_provider_answered(tmp_path, monkeypatch, attempt):
+    """A crash retry continues the saved usage (its cost, its predecessor's Standard mark, its model request), but its
+    ending names a Last call only once its own provider answers. Control: the same attempt's continuation keeps it
+    (an exact Pause/Resume and an owner wait restore through ``owner_wait.restore_continuation_state`` alone)."""
+    from ouroboros import owner_wait
+    from ouroboros.lead_fact import PROCESSING_LAST_KEY, STANDARD_RETRY_KEY
+    from ouroboros.task_finalization import model_execution_projection
+
+    last = {"requested": "economy", "submitted": "economy", "observed": "standard"}
+    saved = {"cost": 3.0, "_task_attempt": 1, STANDARD_RETRY_KEY: 1, PROCESSING_LAST_KEY: last,
+             "initial_model_request": {"model": "same-model"}}
+    handoff = _saved_working_state(tmp_path, monkeypatch, "t-wait", usage=saved)
+    registry = _registry(tmp_path, monkeypatch, "t-wait", attempt)
+    registry._ctx.working_recovery = handoff
+    monkeypatch.setattr("ouroboros.owner_mailbox.write_task_message", lambda *a, **k: True)
+    monkeypatch.setattr(owner_wait, "rebind_restored_route", lambda *_a, **_k: (None, "max"))
+    usage: dict = {}
+    wc.resume_from_working(registry, wc.load_recovery(registry._ctx), [], {}, usage, set())
+    assert usage["cost"] == 3.0 and usage[STANDARD_RETRY_KEY] == 1 and usage["_task_attempt"] == attempt
+    execution = model_execution_projection(usage)
+    assert execution["requested_model"] == "same-model"
+    if attempt == 1:
+        assert usage[PROCESSING_LAST_KEY] == last and execution["processing"] == last
+        assert execution["standard_retry"] is True
+    else:
+        assert PROCESSING_LAST_KEY not in usage and not {"processing", "standard_retry"} & execution.keys()
 
 
 @pytest.mark.parametrize("new_id", [False, True])

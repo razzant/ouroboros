@@ -8,12 +8,13 @@ import { bindSourcePickers } from './source_picker.js';
 import { createScopedModelCatalog, modelSlotCatalogQuery, catalogReadNote, catalogReadRetryable, invalidateModelCatalogReads, mergeModelCatalog, refreshModelCatalog, summarizeReadErrors, watchAccountModelCatalog, withConnectionCatalogs } from './settings_catalog.js';
 import { CODECS, CONFIRMS, bindSettingRows, commitSetting, doorSign, outcomeLine, paintWithRow, setButtonBusy, settingsRow, searchModelAfterSourceSwitch, searchModelForKey, settingsReadMessage, settingsSnapshot, syncSearchKey, truthy, webSearchPreviewWords } from './settings_controls.js';
 import { registerSettingsPage } from './settings_pages.js';
+import { bindMainMemoryMeter, mainMemoryDisclosure } from './settings_main_memory.js';
 import { HAND_WRITTEN, rowById, rowsOf } from './settings_rows.js';
 import { setResult } from './ui_primitives.js';
 import { accountRows, bindStatusSurface, claudexorStatus } from './claudexor_status_store.js';
 import { parseModelSource, composeModelSource, catalogEntryIdentity, apiConnections, configuredApiProviders, indexProfilesByHarness,
-    profileOptionsFor, routeChoiceGroups, selectHtml, optionsOf, mintStableId, unavailableConnectionState, API_CHOICE_PREFIX,
-    DEFAULT_API_PROVIDER, MODEL_PROCESSING_PREFERENCES_KEY, MODEL_ACCOUNTS_KEY, PROCESSING_CHOICES,
+    profileOptionsFor, routeChoiceGroups, selectHtml, optionsOf, mintStableId, unavailableConnectionState, sourceChoice,
+    sourceFromChoice, MODEL_PROCESSING_PREFERENCES_KEY, MODEL_ACCOUNTS_KEY, PROCESSING_CHOICES,
     processingSelectHtml, processingIntentLabel, catalogModelOptions, catalogRouteModelOption, routeCatalogPick,
     modelPriceWords, withoutPrice, tierPriced, KEY_PROBLEM_WORDS, PRICE_UNKNOWN, routeKeyProblem, keyProblemLine,
     apiProviderLabel, isSubscriptionSource, remoteCatalogItems, remoteProfileOptions } from './route_editor_primitives.js';
@@ -34,24 +35,7 @@ import { MAP_KEYS, MODEL_CONTEXT_KEY, bindWindowField, fallbackBody, fallbackEnt
 
 export { MODEL_ACCOUNTS_KEY, MODEL_CONTEXT_KEY, fallbackBody, fallbackEntries, inheritTargetOf, modelContextNote, modelRoleMap, roleBody, routeWords, safetyChain, usesLocalSuffix };
 export { resolveModelRoleAssignments } from './model_role_values.js';
-export { parseModelSource, composeModelSource } from './route_editor_primitives.js';
-
-/**
- * The row's stored source spelling (`openrouter`, `openai`, `subscription:x`,
- * `inherit`) as the shared select vocabulary. Mapping happens only here and in
- * `sourceFromChoice`, so the stored model strings never learn a new spelling.
- */
-export function sourceChoice(source) {
-    const raw = String(source || '');
-    if (!raw || raw === 'inherit' || raw.startsWith('subscription:') || raw.startsWith('remote:')) return raw;
-    return `${API_CHOICE_PREFIX}${raw}`;
-}
-
-export function sourceFromChoice(choice) {
-    const raw = String(choice || '');
-    return raw.startsWith(API_CHOICE_PREFIX)
-        ? raw.slice(API_CHOICE_PREFIX.length) || DEFAULT_API_PROVIDER : raw;
-}
+export { parseModelSource, composeModelSource, sourceChoice, sourceFromChoice } from './route_editor_primitives.js';
 
 /**
  * The Models source select. One vocabulary with Agents: the same groups, the
@@ -1148,6 +1132,7 @@ function mountModels(container, { path, ctx }) {
             <p class="settings-card-lead">${escapeHtml(wordsOf('models:main').meta)}</p>
             <div class="settings-rows models-main" data-entry-id="main"></div>
             <p class="settings-card-note">${escapeHtml(MAIN_FOLLOW_NOTE)}</p>
+            ${mainMemoryDisclosure}
         </section>
         <section class="ui-card settings-card" data-setting-row="models:fallbacks">
             <div class="settings-card-head"><h3 class="settings-card-title">Fallback models</h3>
@@ -1278,8 +1263,9 @@ function mountModels(container, { path, ctx }) {
         }
         fold.paint();
         bound.paint();
+        return mainLocal || parseModelSource(mainValue).source.startsWith('openai-compatible');
     };
-    const read = async () => { try { paint(await ctx.readSettings()); } catch { /* the page keeps what it shows */ } };
+    const { read, dispose: disposeMemoryMeter } = bindMainMemoryMeter(container, { path, ctx, paint });
     // The fallbacks as one write: `change` answers the next list from the fresh one, or null to leave it.
     const writeFallbacks = async (button, change, saved) => {
         setResult(entryResult, {});
@@ -1315,19 +1301,14 @@ function mountModels(container, { path, ctx }) {
         } else if (head && !hit('[data-setting-door]')) ctx.openSettings(`models/role/${head.dataset.entryId}`);
     };
     container.addEventListener('click', onClick);
-    const onShown = (event) => { if (event.detail?.path === path) void read(); };
-    const onSaved = (event) => { if (event.detail?.source === 'settings-row') void read(); };
-    globalThis.window?.addEventListener('ouro:settings-page-shown', onShown);
-    globalThis.window?.addEventListener('ouro:settings-updated', onSaved);
     // A descriptor adopted after the rows were drawn (a model sheet's read, Read again) brands the Main and
     // fallback routes it names in place: only those meta slots change, keeping buttons and focus intact, and the
     // routes drawn from the same settings stay the ones compared, so settings changes still arrive through `read`.
     const offCatalog = watchModelCatalog(paintCatalogMeta);
     void read();
     return { unmount() {
+        disposeMemoryMeter();
         container.removeEventListener('click', onClick);
-        globalThis.window?.removeEventListener('ouro:settings-page-shown', onShown);
-        globalThis.window?.removeEventListener('ouro:settings-updated', onSaved);
         offCatalog();
         bound.dispose(); fold?.dispose();
     } };

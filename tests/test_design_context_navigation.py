@@ -353,11 +353,12 @@ def _fitting(tmp_path, monkeypatch, *, section_root=None, required_words=0, othe
         section_root=str(tmp_path) if section_root is None else section_root, section_task_id="task-1",
         memory_view_json=memory_view.snapshot_json(snapshot))
 
-    def fitted(window, preferred, known=True, *, core=core):
+    def fitted(window, preferred, known=True, *, core=core, provider="test", metadata=None, instance=""):
         evidence = SimpleNamespace(route_fp="route", status="confirmed" if known else "unprobeable", stale=False,
-                                   window_tokens=window, source="synthetic")
-        plan = fit.build_context_fit_plan(SimpleNamespace(drive_root=tmp_path), core, {"id": "task-1"},
-            preferred_mode=preferred, route_resolver=lambda *_a, **_kw: ({"provider": "test", "model": "synthetic"},
+                                   window_tokens=window, source="synthetic", window_instance_id=instance,
+                                   route_facts={"basis": "estimator"} if provider == "local" else {})
+        plan = fit.build_context_fit_plan(SimpleNamespace(drive_root=tmp_path), core, {"id": "task-1", "metadata": metadata},
+            preferred_mode=preferred, route_resolver=lambda *_a, **_kw: ({"provider": provider, "model": "synthetic"},
                                                                          evidence))
         view = plan.projection(plan.initial_mode)
         return plan, view, *_shown(view)
@@ -483,6 +484,280 @@ def test_nano_prices_design_after_the_cuts_the_map_needs_anyway(tmp_path, monkey
     assert design_steps == (["nano"] if needs_map else [])
     assert (design.full_text in text) is not needs_map
     assert (map_text in text) is needs_map
+
+
+def test_nano_reserves_price_the_whole_bible_beyond_memory_and_work_once():
+    """``optional_excerpt_fits`` on a Nano start's known window: the whole excerpt stays only beyond the rooms the
+    window holds for memory, work and the reply. The memory and the work the same price carries count toward their
+    rooms once: under a room they move nothing, past it their excess alone; a request one token over is the rooms'
+    step while the window still holds it, and the window's own bound decides first."""
+    from ouroboros import context_budget
+    from ouroboros.memory_floor import NANO_RESERVES_ROOM, optional_excerpt_fits, tokens_of
+
+    window, reply, held = 100_000, 8_192, 20_000
+    work = context_budget.nano_work_reserve_tokens(window)
+    assert work == 18_750 and context_budget.nano_work_reserve_tokens(80_000) == 15_000
+    room = window - reply - held - work  # 53 058: a request holding neither memory nor work
+
+    def fits(frame, memory=0, task=0, ratio=1.0, bound=10**9, refused=0):
+        # one measure: the request carries the frame, its memory and its work; a double count would show as a moved edge
+        return optional_excerpt_fits(bound, refused, (40_000 - 4, 0),
+            lambda story, room_: frame + tokens_of(story) + tokens_of(room_) + task // 4,
+            lambda: SimpleNamespace(story_chars=memory * 4 - 4 if memory else 0, room_chars=0),
+            reserves=(window, reply, held, work, task // 4, 0), ratio=ratio)
+
+    assert fits(room, memory=9_000, task=3_000) is True           # both under their rooms: held forward, not added
+    assert fits(room + 1, memory=9_000, task=3_000) == NANO_RESERVES_ROOM
+    assert fits(48_058, memory=25_000) is True                    # memory past its room pays itself, once
+    assert fits(48_059, memory=25_000) == NANO_RESERVES_ROOM
+    assert fits(room, task=75_000) is True                       # work at K(W) is that room, never a second charge
+    assert fits(room + 1, task=75_000) == NANO_RESERVES_ROOM
+    assert fits(room // 2, ratio=2.0) is True                     # a denser route: the same rooms through the ratio
+    assert fits(room // 2 + 1, ratio=2.0) == NANO_RESERVES_ROOM
+    assert fits(room, bound=room - 1) is False                   # the window refused it before the rooms asked
+    assert fits(room, refused=10_000) is True                    # a refusal's saving is still owed in full
+    assert fits(room, refused=10_001) is False
+
+
+def test_a_nano_start_holds_its_memory_and_work_rooms_before_the_whole_bible(tmp_path, monkeypatch):
+    """A Nano start on a known window keeps the DESIGN bible whole only beyond its memory and work rooms; short of
+    them the start sends its outline with the reader, and the receipt names the rooms' step, not the window's (which
+    held the same request). A Max start at the same window keeps the chapter whole."""
+    from dataclasses import replace
+
+    from ouroboros import context_budget, memory_floor as floor
+    from ouroboros.context_fit import MinimumViewUnfit
+
+    design, fitted = _fitting(tmp_path, monkeypatch, authored=True, others=False)
+
+    work_text = 'Work includes "quoted statements" and newlines.\n' * 150
+    core = replace(fitted.core, user_content_json=json.dumps(work_text))
+
+    def start(window, preferred="nano"):
+        try:
+            return fitted(window, preferred, core=core, provider="local")
+        except MinimumViewUnfit:
+            return None
+
+    def whole(window):
+        shown = start(window)
+        return bool(shown) and design.full_text in shown[4]
+
+    low, high = 30_000, 400_000
+    while high - low > 1:  # the smallest window whose Nano start keeps the bible whole
+        middle = (low + high) // 2
+        low, high = (low, middle) if whole(middle) else (middle, high)
+    plan, view, *_ = start(high)
+    assert plan.initial_mode == "nano" and design.full_text in start(high)[4]
+    # The edge is where the window holds both rooms beside the request's own memory and work, each counted once:
+    # the smallest whole window leaves the memory room, K(W) and the reply less exactly what the request carried.
+    index = next(part for part in fitted.core.dynamic_head_sections if part.section_id == "knowledge_index")
+    blocks = view.memory_facts["blocks"]
+    carried = (blocks["story_tokens"] + blocks["room_tokens"] + floor.view_tokens(index.full_text)
+               + floor.view_tokens(work_text))
+    assert abs(high - view.estimated_tokens - 8_192 - (context_budget.NANO_MEMORY_RESERVE_TOKENS
+               + context_budget.nano_work_reserve_tokens(high) - carried)) <= 2
+    *_, rows, steps, text = start(high - 1)
+    assert rows == ["design_bible"] and design.operative_view in text and design.full_text not in text
+    addressed = {row["section_id"]: row for row in start(high - 1)[1].memory_facts.get("host_sections_addressed", ())}
+    assert addressed["design_bible"]["start_room"] == floor.NANO_RESERVES_ROOM
+    assert addressed["design_bible"]["reader"] in text
+    assert "the rooms a Nano start holds for memory and work, not for the physical window" in text
+    assert design.full_text in start(high - 1, "max")[4]  # another mode's start at the same window: the chapter whole
+    for provider in ("openai", "openai-compatible"):
+        assert design.full_text in fitted(high - 1, "nano", core=core, provider=provider)[4]
+    with monkeypatch.context() as patch:  # the rooms, not the window, took it: with no memory room held the same start is whole
+        patch.setattr(context_budget, "NANO_MEMORY_RESERVE_TOKENS", 0)
+        patch.setattr(context_budget, "nano_work_reserve_tokens", lambda _window: 0)
+        assert whole(high - 1)
+
+
+def _root_sized_fitting(tmp_path, monkeypatch):
+    """A root's work room (two eighths) beside the fixture's ordinary Body Map and a complete assignment."""
+    from dataclasses import replace
+
+    from ouroboros import memory_view as mv
+
+    design, fitted = _fitting(tmp_path, monkeypatch, authored=True, others=False)
+    memory = mv.snapshot_from_json(fitted.core.memory_view_json)
+    memory = replace(memory, spec=replace(memory.spec, work_room_levels=2))
+    core = replace(fitted.core, memory_view_json=mv.snapshot_json(memory))
+    return design, fitted, core
+
+
+def _law_edge(fitted, core, design):
+    """``(start, high)``: the smallest window whose Nano start keeps the whole bible (binary-searched), with its plan."""
+    from ouroboros.context_fit import MinimumViewUnfit
+
+    def start(window):
+        try:
+            return fitted(window, "nano", core=core, provider="local")
+        except MinimumViewUnfit:
+            return None
+
+    def whole(window):
+        shown = start(window)
+        return bool(shown) and design.full_text in shown[4]
+
+    # The opposite states must exist on this frame before searching for a transition.
+    low, high = 30_000, 100_000
+    assert not whole(low) and whole(high)
+    while high - low > 1:
+        middle = (low + high) // 2
+        low, high = (low, middle) if whole(middle) else (middle, high)
+    return start, high
+
+
+def test_nano_holds_the_whole_bible_at_the_law_edge_and_maps_below_it(tmp_path, monkeypatch):
+    """With a root's work room (two eighths), a Nano start on a known window bounds the optional excerpt by the physical
+    input bound plus the reserve law — not by the window's working-margin bound, which cuts a whole chapter the law still
+    holds. At the law's edge the whole bible goes out; one token below, the rooms take its map (``NANO_RESERVES_ROOM``)."""
+    from ouroboros import memory_floor as floor
+
+    design, fitted, core = _root_sized_fitting(tmp_path, monkeypatch)
+    start, high = _law_edge(fitted, core, design)
+
+    seen = []
+    real = floor.optional_excerpt_fits
+
+    def spy(bound, refused, before, measure, tellings, reserves=None, ratio=1.0):
+        if reserves is not None:
+            seen.append(bound)
+        return real(bound, refused, before, measure, tellings, reserves=reserves, ratio=ratio)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(floor, "optional_excerpt_fits", spy)
+        plan, view, rows, _steps, text = start(high)
+        assert design.full_text in text and "design_bible" not in rows
+        allowances = floor.floor_allowances(window_tokens=high, output_reserve_tokens=plan.output_reserve_tokens,
+                                            non_memory_tokens=0, work_room_levels=2)
+        assert seen and all(bound == allowances["physical"] for bound in seen)  # not the margin bound
+        assert allowances["physical"] > allowances["window"]
+        plan, view, rows, _steps, text = start(high - 1)
+        assert "design_bible" in rows and design.full_text not in text
+        design_rows = [row for row in view.memory_facts["host_sections_addressed"] if row["section_id"] == "design_bible"]
+        assert [row.get("start_room") for row in design_rows] == [floor.NANO_RESERVES_ROOM]
+
+
+def test_a_resent_nano_start_keeps_the_first_sends_side_of_the_bible_boundary(tmp_path, monkeypatch):
+    """A start kept from before a sleep (``start_lease.KeptStart``) and sent again at the same window takes the same side
+    of the reserve-law boundary as its first send: whole at the edge, the rooms' map one token below."""
+    import dataclasses
+    from dataclasses import replace
+
+    from ouroboros import start_lease
+
+    design, fitted, core = _root_sized_fitting(tmp_path, monkeypatch)
+    start, high = _law_edge(fitted, core, design)
+    for window, whole_expected in ((high, True), (high - 1, False)):
+        plan, view, rows, _steps, text = start(window)
+        assert (design.full_text in text) is whole_expected
+        shown = plan.nano_projection
+        kept = start_lease.KeptStart(**({field.name: getattr(shown, field.name) for field in dataclasses.fields(shown)}
+                                        | {"drawn_from": "before", "own": shown}))
+        resent = replace(plan, nano_projection=kept)
+        rebound = resent.reproject_for_route(window_tokens=window, known_window=True, ratio=1.0,
+                                            output_reserve=plan.output_reserve_tokens, tool_schemas=[], start_mode="nano")
+        rows2, _steps2, text2 = _shown(rebound.projection(rebound.initial_mode))
+        assert (design.full_text in text2) is whole_expected
+        assert ("design_bible" in rows2) is (not whole_expected)
+
+
+def test_owner_rules_reserve_credit_does_not_depend_on_the_capture_id(tmp_path, monkeypatch):
+    from dataclasses import replace
+
+    from ouroboros.section_floor import HostSection, capture_sections, report_text
+
+    design, fitted, core = _root_sized_fitting(tmp_path, monkeypatch)
+    rules = "Permanent owner rule.\n" * 600
+    explicit = replace(core, semi_stable_sections=(HostSection("owner_rules", rules),))
+    _, high = _law_edge(fitted, explicit, design)
+    captured = replace(core, semi_stable_sections=capture_sections([report_text(rules, "owner_rules")], prefix="stable"))
+    assert captured.semi_stable_sections[0].section_id == "stable_0"
+    assert design.full_text in fitted(high, "nano", core=captured, provider="local")[4]
+
+
+def test_an_own_wake_does_not_hold_the_ordinary_text_starts_design_reserves(tmp_path, monkeypatch):
+    from ouroboros.consciousness_authority import CONSCIOUSNESS_CATEGORY
+
+    design, fitted, core = _root_sized_fitting(tmp_path, monkeypatch)
+    start, edge = _law_edge(fitted, core, design)
+    window = edge - 1
+    assert "design_bible" in start(window)[2]
+    plan, _, addressed, _, text = fitted(window, "nano", core=core, provider="local",
+                                        metadata={"usage_category": CONSCIOUSNESS_CATEGORY})
+    assert plan.view_kind == "own_wake"
+    assert "design_bible" not in addressed and design.full_text in text
+
+
+def test_an_unread_nano_refit_spends_design_before_the_body_map(tmp_path, monkeypatch):
+    from dataclasses import replace
+
+    from ouroboros.context_fit import estimate_context_prompt_tokens
+
+    design, fitted, core = _root_sized_fitting(tmp_path, monkeypatch)
+    core = replace(core, body_map="THE WHOLE MAP\n" + "Chapter explaining a system's part.\n" * 1_500,
+                   body_map_parts="THE MAP AT ITS PARTS")
+    plan = fitted(128_000, "nano", core=core, provider="local")[0]
+    assert design.full_text in _shown(plan.nano_projection)[2]
+    late = "A late, material addition to the original task.\n" * 300
+    messages = [*plan.messages_for("nano"), {"role": "user", "content": late}]
+    raw = estimate_context_prompt_tokens(messages, [], provider="local")
+    window = raw + 8_192 - 1_000
+
+    def refit(unread):
+        return plan.reproject_for_route(window_tokens=window, known_window=True, ratio=1.0, output_reserve=8_192,
+                                        tool_schemas=[], start_mode="nano", current_messages=messages,
+                                        refused_tokens=1_000, unsent_start=unread)
+
+    unread = refit(True)
+    addressed, _, text = _shown(unread.nano_projection)
+    assert "design_bible" in addressed and "body_map" not in addressed and core.body_map in text
+    assert unread.reproject_transcript(messages, "nano")[-1]["content"] == late
+    assert design.full_text in _shown(refit(False).nano_projection)[2]  # no held-forward DESIGN choice after the start
+
+
+def test_two_large_estimates_do_not_preempt_the_owned_local_wire_count(tmp_path, monkeypatch):
+    from ouroboros import context_fit as fit, llm_local
+    from ouroboros.llm import LLMClient
+    from ouroboros.local_model_server import input_fingerprint
+
+    _, fitted = _fitting(tmp_path, monkeypatch, authored=True, others=False)
+    wire_measure = fit._wire_measure
+    estimated = set()
+
+    def overestimated(*args, **kwargs):
+        measure, complete = wire_measure(*args, **kwargs)
+
+        def estimate(mode, sent, forms, *memory):
+            value = max(73_205 if "knowledge_index" in forms else 75_202, measure(mode, sent, forms, *memory))
+            estimated.add(value)
+            return value
+
+        return estimate, complete
+
+    monkeypatch.setattr(fit, "_wire_measure", overestimated)
+    monkeypatch.setattr(llm_local, "local_calibration_identity", lambda _instance: "known-vocabulary")
+    monkeypatch.setattr(llm_local, "local_text_token_counts", lambda *args, **kwargs: None)  # busy lookahead
+    plan, _, addressed, _, _ = fitted(80_000, "nano", provider="local", instance="7")
+    assert min(estimated) >= 73_205 and "knowledge_index" not in addressed
+
+    serving = {"confirmed": True, "context_window": 80_000, "process_id": 7, "port": 1}
+    counts = []
+
+    def count(candidate, **_kw):
+        counts.append(candidate["messages"])
+        full = any("a durable lesson told whole" in row["content"] for row in counts[-1])
+        return {**serving, "supported": True, "input_is_exact": True, "input_tokens": 69_400 if full else 67_400,
+                "native_input_sha256": input_fingerprint(candidate), "output_limit_enforced": True,
+                "reasoning_included_in_limit": True}
+
+    manager = SimpleNamespace(serving_context_evidence=lambda **_kw: serving, measure_prepared_input=count)
+    monkeypatch.setattr("ouroboros.local_model.get_manager", lambda: manager)
+    target, sealed = LLMClient(api_key="unused")._prepared_local_candidate(
+        plan.messages_for("nano"), [], 8_192, "auto", None, "", held=True, base_url="http://127.0.0.1:1/v1", alternating=False)
+    assert target["local_input_measurement"]["input_tokens"] == 69_400 and counts == [sealed["messages"]]
+    assert sealed["max_tokens"] == 8_192
 
 
 def test_the_guard_asks_again_where_only_the_window_took_the_bible_to_its_map_under_a_nano_budget(tmp_path, monkeypatch):
@@ -726,7 +1001,9 @@ def test_a_required_handbook_start_takes_the_bible_map_before_it_refuses(tmp_pat
         assert starts(window), (window, refusals.get(window))
     assert starts(whole_from - 1)[2] == ["design_bible"]  # the bible's map alone, where it is enough
     # The bible's map is what made the room: with its retention failing it stays whole and the same window refuses.
-    monkeypatch.setattr(floor, "retain_section", lambda *_a, **_kw: (_ for _ in ()).throw(OSError("unavailable")))
+    from ouroboros import section_floor
+
+    monkeypatch.setattr(section_floor, "retain_section", lambda *_a, **_kw: (_ for _ in ()).throw(OSError("unavailable")))
     assert starts(high) is None and "directly required handbook" in refusals[high]
 
 

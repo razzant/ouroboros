@@ -847,8 +847,8 @@ def export_facts(root: Any) -> Dict[str, Any]:
     with store.open_store(root, write=True, service=True) as txn:  # T1: the plan, durable before the first write
         baseline = txn.meta("baseline") or {}
         task_ids = txn.task_ids()
-        # A discharged set no longer has a SQL row naming it. Overwrite its old export with {}.
-        previous = {name for name in (*REGISTRATION_SETS, HISTORICAL_WINDOWS) if set_file_path(root, name).exists()}
+        ended = (*REGISTRATION_SETS, HISTORICAL_WINDOWS, o.SAFETY_FLAGS)  # a discharged set has no SQL row naming it:
+        previous = {name for name in ended if set_file_path(root, name).exists()}  # its old export becomes {}
         names = sorted(set(txn.set_names()) | set(o.BOOT_SETS) | previous)
         stale = sorted(path.stem for path in task_results_dir(root, create=False).glob("*.json")
                        if path.stem not in task_ids and not (baseline.get(path.stem) or {}).get("refused"))

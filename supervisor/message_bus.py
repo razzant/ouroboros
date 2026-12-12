@@ -437,7 +437,7 @@ class LocalChatBridge:
         system_type: str = "",
         *,
         local_only: bool = False,
-        committed_project_chat_id: Optional[int] = None,
+        committed_project_chat_id: Optional[int] = None, task_attempt: Optional[int] = None,
     ) -> Tuple[bool, str]:
         """Send text to UI, A2A subscribers, and host event stream.
 
@@ -446,7 +446,7 @@ class LocalChatBridge:
         skill event — so it can never be rendered as Ouroboros's own speech
         (Q4 non-mimicry). Absent = the historical assistant framing.
         A local-only publisher may pass its Project admission bound to the committed chat id;
-        a live frame for that same room need not read the registry again.
+        a live frame for that same room need not read the registry again. Only its socket frame carries ``task_attempt``.
         """
         # Text rides VERBATIM end to end: the live frame carries the same
         # bytes as the durable chat.jsonl row, and plain-vs-rich presentation
@@ -493,6 +493,7 @@ class LocalChatBridge:
                 payload["system_type"] = str(system_type)
             if meta:
                 payload.update(meta)
+            payload.update({"task_attempt": task_attempt} if type(task_attempt) is int and task_attempt >= 0 else {})
             # Last writer on the FINAL chat_id: meta cannot spoof/erase the stamp.
             payload.pop("project_thread", None)
             if local_only and committed_project_chat_id == chat_id == payload["chat_id"]:
@@ -516,6 +517,9 @@ class LocalChatBridge:
                 event["system_type"] = str(system_type)
             if meta:
                 event.update(meta)
+                if "model_execution" in event:  # the owner's processing facts stay in the owner's own history
+                    from ouroboros.lead_fact import owner_only_execution
+                    event["model_execution"] = owner_only_execution(event["model_execution"])
             stamp_message_origin(DATA_DIR, event, chat_id=chat_id, task_id=task_id)
             publish_event(CHAT_OUTBOUND, event)
         return True, "ok"
@@ -1233,7 +1237,7 @@ def _send_markdown(
     role: str = "",
     system_type: str = "",
     *,
-    local_only: bool = False,
+    local_only: bool = False, task_attempt: Optional[int] = None,
 ) -> Tuple[bool, str]:
     """Send markdown text through the bridge."""
     bridge = get_bridge()
@@ -1249,7 +1253,7 @@ def _send_markdown(
         progress_meta=progress_meta,
         role=role,
         system_type=system_type,
-        **({"local_only": True} if local_only else {}),
+        **({"local_only": True} if local_only else {}), **({"task_attempt": task_attempt} if task_attempt is not None else {}),
     )
 
 
@@ -1263,7 +1267,7 @@ def send_with_budget(chat_id: int, text: str, log_text: Optional[str] = None,
                      require_write: bool = False,
                      ensure_record_boundary: bool = False,
                      replay_delivery_id: str = "",
-                     *, local_only: bool = False, reply_attempt: Optional[int] = None) -> Dict[str, Any] | bool:
+                     *, local_only: bool = False, reply_attempt: Optional[int] = None, task_attempt: Optional[int] = None) -> Dict[str, Any] | bool:
     """Send an owner-visible row with one voice and timestamp for history and live.
 
     Narration True means model speech, False host speech; absent legacy rows keep
@@ -1278,7 +1282,9 @@ def send_with_budget(chat_id: int, text: str, log_text: Optional[str] = None,
     Replay records dispatch only after those writes, before transport; False
     means its outbox debt no longer permits sending. First live sends are unchanged.
     ``reply_attempt``: the attempt that wrote these words, as their producer stamped the frame; the chat row alone.
+    ``task_attempt``: the attempt whose answer this is (``source_task_attempt``): an answer's row and its owner's frame.
     """
+    answer_attempt = task_attempt if type(task_attempt) is int and task_attempt >= 0 and not is_progress and role != "system" else None
     producer_owned = require_write and not (progress_meta or {}).get("delivery_id")
     with (contextlib.nullcontext() if producer_owned
           else acquisition_budget(0 if is_progress and not require_write else ACQUISITION_SLICE_SEC)):
@@ -1366,7 +1372,7 @@ def send_with_budget(chat_id: int, text: str, log_text: Optional[str] = None,
                 ts=msg_ts,
                 fmt=fmt,
                 source=str(meta.get("source") or ""),
-                task_id=task_id, reply_attempt=reply_attempt,
+                task_id=task_id, reply_attempt=reply_attempt, task_attempt=answer_attempt,
                 record_type=system_type,
                 message_meta={k: v for k, v in progress_meta.items() if k != "convertible_to_project"} if progress_meta else progress_meta,
                 require_write=require_write,
@@ -1377,6 +1383,7 @@ def send_with_budget(chat_id: int, text: str, log_text: Optional[str] = None,
 
         if not is_progress and stored:
             from ouroboros.room_appearances import frame_project, frame_rooms
+            answer_attempt = answer_attempt if stored.get("task_attempt") == answer_attempt else None  # what its row keeps
             rooms = frame_rooms(DATA_DIR, stored)
             meta.update(projection_fields(stored), **rooms, **frame_project(DATA_DIR, stored, rooms.get("also_rooms", [])))
         if not meta.get("reply_to"):
@@ -1404,7 +1411,7 @@ def send_with_budget(chat_id: int, text: str, log_text: Optional[str] = None,
             if not record_replay_dispatch(DATA_DIR, replay_delivery_id):
                 return False
         try:
-            local = {"local_only": True} if local_only else {}
+            local = {**({"local_only": True} if local_only else {}), **({"task_attempt": answer_attempt} if answer_attempt is not None else {})}
             if fmt == "markdown":
                 receipt = _send_markdown(chat_id, full, **transport, role=role, system_type=system_type, **local)
             else:

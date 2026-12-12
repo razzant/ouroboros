@@ -362,6 +362,11 @@ def settlement_fields(reservation, usage, cost_usd, cost_final, *, estimate_cost
                                  submitted_native=reservation.submitted_processing_mode)
     if receipt is not None:
         normalized["processing"] = receipt
+        if isinstance(token_source, BaseException):  # a raised send's own receipt, its Last call (failed_call_last)
+            try:  # a display annotation, bound to its attempt; an exception refusing it never changes what this settles
+                token_source.settled_processing = (reservation.attempt_id, copy.deepcopy(receipt))
+            except (AttributeError, TypeError):
+                pass
     prompt_tokens, completion_tokens = text_token_counts(normalized)
     cached_tokens = _reported_token_count(normalized, "cached_tokens")
     split = cache_write_split(normalized)

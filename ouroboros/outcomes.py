@@ -27,19 +27,16 @@ from ouroboros._outcome_tool_errors import (  # explicit re-exports, one stateme
     HOST_INTERRUPTED as HOST_INTERRUPTED,
     _BLOCKING_TOOL_STATUSES as _BLOCKING_TOOL_STATUSES,
     _classify_tool_errors as _classify_tool_errors,
-    _COSMETIC_TOOL_NAMES as _COSMETIC_TOOL_NAMES,
     _is_ignored_readonly_block as _is_ignored_readonly_block,
-    _NON_BLOCKING_READONLY_BLOCK_STATUSES as _NON_BLOCKING_READONLY_BLOCK_STATUSES,
-    _NON_BLOCKING_RECOVERABLE_STATUSES as _NON_BLOCKING_RECOVERABLE_STATUSES,
     _NON_EFFECT_OBSERVATION_STATUSES as _NON_EFFECT_OBSERVATION_STATUSES,
     _OK_TOOL_STATUSES as _OK_TOOL_STATUSES,
     _POLICY_DENIAL_STATUSES as _POLICY_DENIAL_STATUSES,
-    _RECOVERY_TOOL_NAMES as _RECOVERY_TOOL_NAMES,
     _ROOT_WRITE_TOOLS as _ROOT_WRITE_TOOLS,
     SAFETY_HELD_STATUSES as SAFETY_HELD_STATUSES,
+    SAFETY_OVERRIDE_FACT, safety_overridden as safety_overridden,
     _unresolved_tool_errors as _unresolved_tool_errors,
+    WARN_SAFETY_OVERRIDDEN as WARN_SAFETY_OVERRIDDEN,
     warns_without_review as warns_without_review,
-    _user_file_basenames as _user_file_basenames,
 )
 from ouroboros.headless import (
     ARTIFACT_STATUS_FAILED,
@@ -774,7 +771,7 @@ def _advisory_procedural_refusal(axes: Dict[str, Any], result: Dict[str, Any]) -
 
 
 def normalize_outcome_axes(result: Dict[str, Any]) -> Dict[str, Any]:
-    """Return canonical axes for new and historical task result records."""
+    """Return canonical axes for new and historical task result records (a work's own Safety override fact told)."""
 
     legacy = str(result.get("result_status") or "").strip().lower()
     reason = str(result.get("reason_code") or "").strip()
@@ -874,6 +871,7 @@ def normalize_outcome_axes(result: Dict[str, Any]) -> Dict[str, Any]:
         normalized["execution"].get("unresolved_tool_errors"), normalized["execution"].get("cosmetic_tool_errors"),
     ):
         _merge_objective_warning(normalized["objective"], WARN_RESIDUAL_TOOL_ERRORS_WITHOUT_REVIEW)
+    _merge_objective_warning(normalized["objective"], WARN_SAFETY_OVERRIDDEN if result.get(SAFETY_OVERRIDE_FACT) is True else "")
     return normalized
 
 
@@ -926,13 +924,11 @@ def public_task_result(result: Dict[str, Any], *, include_outcome_axes: bool = T
     public = project_task_output_readers(public, readers=False)
     from ouroboros.history_retention import retention_summary
 
-    retention = retention_summary(result)
-    if retention:
+    if retention := retention_summary(result):
         public["history_retention"] = retention
     from ouroboros.task_finalization import terminal_host_notice_text
 
-    notice = terminal_host_notice_text(public)
-    if notice:
+    if notice := terminal_host_notice_text(public):
         public["terminal_host_notice"] = notice
     plan_state = public.get("plan_review_state")
     if isinstance(plan_state, dict) and plan_state.get("schema_version") == 1:
@@ -944,8 +940,10 @@ def public_task_result(result: Dict[str, Any], *, include_outcome_axes: bool = T
         public["outcome_axes"] = normalize_outcome_axes(result)
         if isinstance(public.get("artifact_bundle"), dict) and public["artifact_bundle"].get("status"):
             public["artifact_status"] = public["outcome_axes"]["artifacts"]["status"]
-    from ouroboros.terminal_projection import provider_completion_fields
+    from ouroboros.terminal_projection import INTERNAL_RETRY_FIELDS, provider_completion_fields
 
+    for field in INTERNAL_RETRY_FIELDS:
+        public.pop(field, None)
     public.update(provider_completion_fields(public))
     return public
 
@@ -1184,6 +1182,8 @@ def derive_loop_outcome(final_text: str, usage: Dict[str, Any], llm_trace: Dict[
     # failure or an automatic review. Any recorded critic already judged its subject.
     if warns_without_review(cosmetic_tool_errors, tool_errors) and objective.get("status") == OBJECTIVE_NOT_EVALUATED:
         _merge_objective_warning(objective, WARN_RESIDUAL_TOOL_ERRORS_WITHOUT_REVIEW)
+    if safety_overridden(llm_trace):  # whatever any review judged: the mind ran a call over a DANGEROUS reading
+        _merge_objective_warning(objective, WARN_SAFETY_OVERRIDDEN)
     final_answer_payload = selected_final_answer(text, llm_trace)
     headline_reason = reason_code
     headline_failure = failure

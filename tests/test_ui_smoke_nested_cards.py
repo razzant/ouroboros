@@ -22,6 +22,7 @@ import re
 
 import pytest
 
+from tests._task_map_shared import pick_on_map
 from tests.test_ui_smoke_playwright import direct_server_with_data  # noqa: F401 - pytest fixture import
 from tests.ui_chat_viewport_smoke import _CAPTURE_TEST_SOCKET, _emit_ws_frame, set_viewport
 
@@ -71,6 +72,13 @@ FACTS = """sel => {
             .map((row) => `${row.querySelector('dt').textContent}: ${row.querySelector('dd').textContent}`).join(' · '),
     };
 }"""
+
+
+def _read(page, task_id):
+    """A helper's facts as its reader sees them: the helper stands on its root's subagent map and is read under it once
+    picked there, one plate at a time (docs/DESIGN.md §5 "The subagent map")."""
+    pick_on_map(page, task_id, within="#page-chat")
+    return page.evaluate(FACTS, CHILD % task_id)
 
 
 def _seed(data_dir):
@@ -125,9 +133,9 @@ def test_ui_smoke_nested_cards_are_one_identity_row_and_text_selects(direct_serv
                 )
                 page.wait_for_timeout(300)
                 root = page.evaluate(FACTS, ROOT)
-                twin_a = page.evaluate(FACTS, CHILD % "a1b2c3d4e5f6-twin")
-                twin_b = page.evaluate(FACTS, CHILD % "f6e5d4c3b2a1-twin")
-                lone = page.evaluate(FACTS, CHILD % "nest-review")
+                twin_a = _read(page, "a1b2c3d4e5f6-twin")
+                twin_b = _read(page, "f6e5d4c3b2a1-twin")
+                lone = _read(page, "nest-review")
                 # Identity, not status: twins keep the short id, a lone child does not.
                 assert twin_a["text"] == "scout (a1b2c3d4)", twin_a
                 assert twin_b["text"] == "scout (f6e5d4c3)", twin_b
@@ -177,7 +185,7 @@ def test_ui_smoke_nested_cards_are_one_identity_row_and_text_selects(direct_serv
                 # switch the room has no sidebar beside it since #1998, so a narrow window alone no longer squeezes
                 # it); the row never wraps and the side controls stay inside the card.
                 set_viewport(page, 390, 800)
-                long = page.evaluate(FACTS, CHILD % "nest-long")
+                long = _read(page, "nest-long")
                 assert long["titleCut"] and 1.8 <= long["titleLines"] <= 2.2, long
                 assert abs(long["titleTop"] - long["chipTop"]) <= 4 and long["toggleShown"], long
                 assert long["sideRight"] <= long["cardRight"] + 1 and not long["cardHScroll"], long
@@ -200,10 +208,10 @@ def test_ui_smoke_nested_cards_are_one_identity_row_and_text_selects(direct_serv
                                       "subagent_role": "reviewer", "subagent_event": "running", "content": "second reviewer"})
                 page.wait_for_selector(CHILD % "0badc0de9999-rev", state="attached", timeout=30_000)
                 page.wait_for_timeout(300)
-                assert page.evaluate(FACTS, CHILD % "a1b2c3d4e5f6-twin")["text"] == "scout (a1b2c3d4)"
-                assert page.evaluate(FACTS, CHILD % "nest-review")["text"] == "reviewer (nest-rev)"
-                assert page.evaluate(FACTS, CHILD % "0badc0de9999-rev")["text"] == "reviewer (0badc0de)"
+                assert _read(page, "nest-review")["text"] == "reviewer (nest-rev)"
+                assert _read(page, "0badc0de9999-rev")["text"] == "reviewer (0badc0de)"
                 # A selection being copied survives a sibling's lineage frame (no-op title writes).
+                assert _read(page, "a1b2c3d4e5f6-twin")["text"] == "scout (a1b2c3d4)"   # left on the plate for the drag
                 twin_title = page.locator(f'{CHILD % "a1b2c3d4e5f6-twin"} > .chat-live-summary-button [data-live-title]')
                 twin_title.evaluate("el => el.scrollIntoView({block: 'center'})")
                 page.wait_for_timeout(150)
@@ -228,8 +236,8 @@ def test_ui_smoke_nested_cards_are_one_identity_row_and_text_selects(direct_serv
                                           "subagent_role": "planner", "subagent_event": "scheduled", "content": "queued"})
                 page.wait_for_selector(CHILD % "33334444bbbb-pln", state="attached", timeout=30_000)
                 page.wait_for_timeout(300)
-                assert page.evaluate(FACTS, CHILD % "11112222aaaa-pln")["text"] == "planner (11112222)"
-                assert page.evaluate(FACTS, CHILD % "33334444bbbb-pln")["text"] == "planner (33334444)"
+                assert _read(page, "11112222aaaa-pln")["text"] == "planner (11112222)"
+                assert _read(page, "33334444bbbb-pln")["text"] == "planner (33334444)"
                 # A system task_summary row (the summary-only replay shape) finishes the child
                 # without renaming it to the status word.
                 _emit_ws_frame(page, {"type": "chat", "role": "system", "system_type": "task_summary", "chat_id": 1,
@@ -237,19 +245,19 @@ def test_ui_smoke_nested_cards_are_one_identity_row_and_text_selects(direct_serv
                                       "delegation_role": "subagent", "parent_task_id": "nest-root", "subagent_task_id": "33334444bbbb-pln",
                                       "subagent_role": "planner", "task_terminal_status": "completed"})
                 page.wait_for_timeout(300)
-                summed = page.evaluate(FACTS, CHILD % "33334444bbbb-pln")
+                summed = _read(page, "33334444bbbb-pln")
                 assert summed["text"] == "planner (33334444)", summed
                 # A generic log frame ("Working on it" / "Getting ready") lands in the timeline
                 # only: the child's title stays its identity.
                 _emit_ws_frame(page, {"type": "log", "chat_id": 1, "data": {"type": "task_started", "task_id": "11112222aaaa-pln",
                                                                             "ts": "2026-09-02T10:00:10+00:00"}})
-                assert page.evaluate(FACTS, CHILD % "11112222aaaa-pln")["text"] == "planner (11112222)"
+                assert _read(page, "11112222aaaa-pln")["text"] == "planner (11112222)"
                 for cid, model in (("11112222aaaa-pln", "openai/gpt-5.6-sol"), ("33334444bbbb-pln", "google/gemini-3.6-flash")):
                     _emit_ws_frame(page, {**child_frame, "model": model, "task_id": cid, "subagent_task_id": cid,
                                           "subagent_role": "planner", "subagent_event": "running", "content": "planning"})
                 page.wait_for_timeout(300)
-                first_planner = page.evaluate(FACTS, CHILD % "11112222aaaa-pln")
-                second_planner = page.evaluate(FACTS, CHILD % "33334444bbbb-pln")
+                first_planner = _read(page, "11112222aaaa-pln")
+                second_planner = _read(page, "33334444bbbb-pln")
                 assert first_planner["text"] == "planner (11112222)"
                 assert second_planner["text"] == "planner (33334444)"
                 assert "Agent model: gpt-5.6-sol" in first_planner["factsText"]
@@ -266,7 +274,7 @@ def test_ui_smoke_nested_cards_are_one_identity_row_and_text_selects(direct_serv
                     "() => document.querySelector('%s [data-live-review-summary]')?.textContent === 'Reviews 1'" % (CHILD % "nest-review"),
                     timeout=10_000,
                 )
-                reviewed = page.evaluate(FACTS, CHILD % "nest-review")
+                reviewed = _read(page, "nest-review")
                 assert reviewed["expanded"] == "0" and not reviewed["reviewsHidden"] and reviewed["reviewsDisplay"] != "none", reviewed
                 assert reviewed["reviewsTop"] >= reviewed["metaTop"] - 2, reviewed
                 # Expanding a child reveals its narration line (metadata was already there).

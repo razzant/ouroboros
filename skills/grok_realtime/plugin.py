@@ -35,7 +35,8 @@ ROUTE = RealtimeRoute('grok_realtime', ENDPOINT, 'xai::')
 # Written facts were recalled from instructions up to 231,828 o200k (19.10): acceptance only.
 # A long call growing past that cliff is not measured.
 CATALOG = ProviderCatalog(
-    label='Grok \u00b7 xAI', credential_settings=('XAI_API_KEY',), privacy='Call audio goes to xAI.',
+    label='Grok \u00b7 xAI', credential_settings=('XAI_API_KEY',),
+    privacy='Call audio and the call\'s context — including whatever Ouroboros memory and this room\'s messages entered the call — go to xAI.',
     models=(CatalogModel(
         'grok-voice-3.0', 'grok-voice-3.0 \u2014 xAI\u2019s voice model',
         RouteFacts(conversation_window_tokens=80_000, working_reserve_tokens=10_000, basis='estimator',

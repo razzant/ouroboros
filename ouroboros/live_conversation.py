@@ -124,6 +124,8 @@ class LiveConversationTurn(RealtimeTurn):
     def run(self, ctx, messages, tools, *, task, initial_effort, incoming_messages=None, event_queue=None):
         from ouroboros.call_peers import close_hub, get_hub
         from ouroboros.extension_registry_state import extension_work_scope
+        from ouroboros.llm_observability import standard_retry_marker, work_attempt
+        from ouroboros.tool_access_paths import canonical_data_root
         from ouroboros.usage_accounting import BudgetExceeded
 
         hub = get_hub(self.spec.call_id)
@@ -193,6 +195,7 @@ class LiveConversationTurn(RealtimeTurn):
 
         reason, status, detail = "finished", "ok", ""
         failure = notice = None
+        marks = {}  # this call's own Standard retry, its built-in web_search's (``search``), kept in its ended usage
         try:
             presence = (task.get("metadata") or {}).get("presence") or {}
             admitted_presence = (self.spec.opened_by == "skill"
@@ -201,6 +204,8 @@ class LiveConversationTurn(RealtimeTurn):
                 raise RealtimeSetupError("owner_ingress", "call requires a canonical admitted owner turn")
             host = ConversationHost(self, ctx, messages, tools, task, initial_effort, hub)
             host.incoming, host.event_queue = incoming_messages, event_queue
+            ctx._standard_retry_mark = standard_retry_marker(marks, event_queue, ctx.task_id, work_attempt(ctx, ctx.task_id),
+                                                             drive_root=canonical_data_root(ctx))
             host.warm()  # catalog I/O finishes before the audio loop exists
             asyncio.run(owned())
         except BudgetExceeded:
@@ -243,6 +248,7 @@ class LiveConversationTurn(RealtimeTurn):
                     **({"failure": failure} if failure is not None else {})}))
         finally:
             close_admission()  # also covers setup failures before owned() starts
+            ctx._standard_retry_mark = None  # nothing after this call marks it
             try:
                 if host is not None:
                     host.executor.shutdown(wait=True)
@@ -262,7 +268,7 @@ class LiveConversationTurn(RealtimeTurn):
                     self.publish({"type": "conversation_finished", "chat_id": self.spec.chat_id,
                                   "call_id": self.spec.call_id, "task_id": ctx.task_id, "reason": reason})
         words, usage = call_ending(reason, status, detail, notice, opened=opened)
-        return words, {**usage, **({"failure": failure} if failure is not None else {})}, (
+        return words, {**usage, **marks, **({"failure": failure} if failure is not None else {})}, (
             host.trace if host is not None else {"reasoning_notes": [], "tool_calls": []})
 
 

@@ -18,7 +18,7 @@ from typing import Any, Callable, Dict, List, Literal, Mapping, Optional, Sequen
 from ouroboros import context_compaction as compaction
 from ouroboros.context_budget import (HOST_CONTEXT_KIND_KEY, NATIVE_TOOL_FOLD_HOLD_KEY, ContextReclaimRequest,
                                       ContextReclaimReceipt, _AtomicUnit, _Selection, bound_host_row, host_row_intact)
-from ouroboros.tool_result_record import logical_tool_result_text, read_tool_result_record
+from ouroboros.tool_result_record import TOOL_RESULT_RECORD_KEY, logical_tool_result_text, read_tool_result_record
 
 log = logging.getLogger(__name__)
 # The one record of superseded host state retired at a departure; a later record supersedes it.
@@ -580,11 +580,13 @@ def _unit_facts(messages: Sequence[Mapping[str, Any]], unit: _AtomicUnit, *, err
 
 def _holds_chosen_read(messages, start, end, *, usable_input=None, density=1.0) -> bool:
     """Whether the exchange from its call row ``start`` to ``end`` holds an explicitly chosen body that fits known
-    usable input alone (any size when it is unknown). Only its tool rows are results, read in place: a row the batch
-    attached between the call and them (an image a viewing call appended) changes nothing."""
+    usable input alone (any size when it is unknown). An unanswered Safety return (no later assistant reply) is chosen
+    too: its copy of my human's sources is what the mind compares a repeat with (``tool_result_delivery._measured_frame``).
+    Only its tool rows are results, read in place: a row the batch attached between the call and them (an image a viewing
+    call appended) changes nothing."""
     from ouroboros.tool_capabilities import requested_call_view
 
-    rows = messages[start:end + 1]
+    rows, answered = messages[start:end + 1], None  # whether the mind replied after it: read once, for a return only
     results = {str(row.get("tool_call_id") or ""): row for row in rows if row.get("role") == "tool"}
     for call in rows[0].get("tool_calls") or ():
         if not (isinstance(call, Mapping) and isinstance(call.get("function"), Mapping)):
@@ -594,9 +596,18 @@ def _holds_chosen_read(messages, start, end, *, usable_input=None, density=1.0) 
         except (ValueError, TypeError, RecursionError):  # nesting past the decoder's depth chose no read
             continue
         row = results.get(str(call.get("id") or ""))
-        if (row is None or requested_call_view(str(call.get("function", {}).get("name") or ""), arguments) is None
-                or read_tool_result_record(row)["state"] == "not_started"):  # only a chosen read's result is hashed
-            continue
+        mark = row.get(TOOL_RESULT_RECORD_KEY) if row is not None else None  # a return's own code, verified below
+        returned = isinstance(mark, Mapping) and isinstance(mark.get("facts"), Mapping) and (
+            mark["facts"].get("code") == "SAFETY_RETURNED")
+        if returned and answered is None:  # forward to the mind's next reply, never a copy of the rows after it
+            answered = any(later.get("role") == "assistant" and not (
+                later.get(HOST_CONTEXT_KIND_KEY) == "owner_dialogue" and host_row_intact(later))
+                for later in map(messages.__getitem__, range(end + 1, len(messages))))
+        returned = returned and not answered
+        chosen = row is not None and requested_call_view(str(call["function"].get("name") or ""), arguments) is not None
+        if not (chosen or returned) or (record := read_tool_result_record(row))["state"] == "not_started" or not (
+                chosen or record["facts"].get("code") == "SAFETY_RETURNED"):
+            continue  # only a chosen read's result, or an unanswered Safety return's by its mark, is hashed
         cost = compaction._context_tokens_for_messages([row], density) - compaction._context_tokens_for_messages(
             [{**row, "content": ""}], density)
         if usable_input is None or cost <= usable_input:

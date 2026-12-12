@@ -209,3 +209,15 @@ def task_count(root: pathlib.Path) -> int:
         if not (root / "state").exists():
             return 0
         return len(newest_ids(root))
+
+
+def letter_root(tmp_path, monkeypatch, **fields):
+    """B's root of one accepted letter from A, with the context its run reads."""
+    pair = introduce(tmp_path, monkeypatch)
+    body = letter(**fields)
+    with receiver_client(pair, monkeypatch) as client:
+        assert client.post("/api/letters", json=body, headers=pair.headers()).status_code == 200
+    root_id = pair.task_id(body["letter_id"])
+    ctx = SimpleNamespace(task_id=root_id, task_metadata=pair.row(body["letter_id"])["metadata"],
+                          drive_root=pair.root_b, budget_drive_root=pair.root_b)
+    return pair, body, ctx

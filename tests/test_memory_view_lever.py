@@ -217,6 +217,9 @@ def test_compact_context_inspect_keeps_base_governance_addresses(mode, folded, t
     protected = {'identity', 'scratchpad', 'shared_understanding'}
     assert [(row['view_address'], row['section_id'], row['protected']) for row in host] == [
         ('host:' + key, key, key in protected) for key in expected_ids]
+    # Counting this authored page toward Nano's reserve must not rename its inspect address or split its text.
+    workpad = next(part for part in core.dynamic_head_sections if part.section_id == 'head_4')
+    assert section_floor.reserve_memory_section(workpad) and wire.count(b'Working notes') == 1
 
     local_families = {group['family'] for row in p.projection(mode).assembly_witnesses for group in row['groups']}
     assert {'system', 'bible', 'body_map', 'development', 'project_journal', 'project_workpad', 'connections',

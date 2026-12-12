@@ -646,6 +646,9 @@ def write_task_result(
         if projected_fields["unread_mailbox"] is None:
             projected_fields.pop("unread_mailbox")
         projected_fields = preserve_terminal_attempt(existing, projected_fields)
+        from ouroboros.terminal_projection import keep_standard_retry  # the work's Standard retry: one host fact
+
+        projected_fields = keep_standard_retry(existing, projected_fields, status=projected_status, task_id=task_id)
         if "read_spans" not in projected_fields and (not existing or task_attempt_witness(existing) != task_attempt_witness(
                 {**existing, **projected_fields}) or transition.get("terminal") and "read_spans" not in existing):
             # A work under the reading rule starts, and each new attempt restarts, with an empty stamp: one that never

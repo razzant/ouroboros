@@ -582,8 +582,12 @@ def record_token_density(
     route_fp: str = "",
     basis: str = "raw",
     view_kind: str = "",
+    local_start: Optional[Dict[str, Any]] = None,
 ) -> None:
     """Persist one timestamped raw witness, best-effort and write-throttled.
+
+    ``local_start`` carries prices and digests of the accepted local Nano start's text sections (``local_index_form``).
+    An unchanged scalar density may not suppress a new section price.
 
     ``basis`` names how ``prompt_chars`` was measured — "raw" (base64 bytes,
     pre-fix rows), the retired "bounded_proxy" or ``MAIN_DENSITY_BASIS`` (the
@@ -600,10 +604,11 @@ def record_token_density(
     # the same numeric density must not throttle the FIRST witness as "no drift" —
     # that left the resolver cold for the whole freshness window on an
     # upgraded store (final-lane finding, probe-reproduced).
-    memo_key = f"{drive_root}\0{fp}\0{route}\0{basis}\0{view_kind}"
+    carried = bool(local_start)
+    memo_key = f"{drive_root}\0{fp}\0{route}\0{basis}\0{view_kind}\0{carried}"
     memo = _DENSITY_MEMO.get(memo_key)
     if (
-        memo and _age_seconds(memo[1]) < _TOKEN_DENSITY_FRESH_SEC
+        not carried and memo and _age_seconds(memo[1]) < _TOKEN_DENSITY_FRESH_SEC
         and abs(density - memo[0]) <= _TOKEN_DENSITY_DRIFT_TOLERANCE * memo[0]
         and int(prompt_chars) / 2 <= memo[2] <= int(prompt_chars) * 2
     ):
@@ -638,6 +643,7 @@ def record_token_density(
                 and _age_seconds(str(newest.get("observed_at") or "")) < _TOKEN_DENSITY_FRESH_SEC
                 and abs(density - known) <= _TOKEN_DENSITY_DRIFT_TOLERANCE * known
                 and int(prompt_chars) / 2 <= int(newest["prompt_chars"]) <= int(prompt_chars) * 2
+                and (not carried or local_start == newest.get("local_start"))
             ):
                 _DENSITY_MEMO[memo_key] = (known, str(newest.get("observed_at") or ""), int(newest["prompt_chars"]))
                 return
@@ -654,6 +660,7 @@ def record_token_density(
                 "route_fp": route,
                 "basis": str(basis or "raw"),
                 "view_kind": view_kind,
+                **({"local_start": dict(local_start)} if carried else {}),
             })
             other_views = [pair for pair in pairs if str(pair.get("view_kind") or "") != view_kind]
             indexed_pairs = list(enumerate(pair for pair in pairs if str(pair.get("view_kind") or "") == view_kind))
@@ -735,19 +742,26 @@ _SUBAGENT_TREE_VIEWS = frozenset({"child", "nanny"})
 
 
 def _main_density_witnesses(store: Dict[str, Any], route_fp: str, model_id: str,
-                            view_kind: str, *, include_parent_turn: bool = False) -> Tuple[List[Tuple[Dict[str, Any], float]], List[Tuple[Dict[str, Any], float]]]:
-    """Fresh ``MAIN_DENSITY_BASIS`` witnesses of ``view_kind`` (plus ``owner_turn`` when ``include_parent_turn``)."""
+                            view_kind: str, *, include_parent_turn: bool = False, estimate_tokens: Optional[int] = None
+                            ) -> Tuple[List[Tuple[Dict[str, Any], float]], List[Tuple[Dict[str, Any], float]]]:
+    """Fresh Main witnesses of this view; a supplied estimate requires a comparable (0.5x..2x) raw input."""
     route = str(route_fp or "").strip()
     allowed = {view_kind, "owner_turn"} if include_parent_turn and view_kind in _SUBAGENT_TREE_VIEWS else {view_kind}
 
-    def same_view(item):
-        return str(item[0].get("view_kind") or "") in allowed
+    def eligible(item):
+        row = item[0]
+        return str(row.get("view_kind") or "") in allowed and (estimate_tokens is None or
+                estimate_tokens / 2 <= int(row["prompt_chars"]) / 4 <= estimate_tokens * 2)
 
     route_pairs = [item for item in _fresh_density_pairs(store, basis=MAIN_DENSITY_BASIS)
-                   if route and str(item[0].get("route_fp") or "") == route and same_view(item)]
+                   if route and str(item[0].get("route_fp") or "") == route and eligible(item)]
     model_pairs = [item for item in _fresh_density_pairs(store, _normalized_density_model(model_id), basis=MAIN_DENSITY_BASIS)
-                   if _engine_route(model_id) and item[0].get("route_fp") and same_view(item)]
+                   if _engine_route(model_id) and item[0].get("route_fp") and eligible(item)]
     return route_pairs, model_pairs
+
+
+def _recency(item):
+    return (*_density_recency_key(item[1][0]), item[0])
 
 
 def lowest_main_token_density(drive_root: Any, route_fp: str, model_id: str, *, view_kind: str) -> Optional[float]:
@@ -770,22 +784,14 @@ def resolve_main_token_density(
     ``owner_turn``/``own_wake``/``focus`` stay isolated (THESIS I-8); ``child``/``nanny`` fall back only to ``owner_turn``."""
     try:
         store = _read(drive_root).get("token_density", {}) or {}
-
-        def comparable(item):
-            return estimate_tokens is None or estimate_tokens / 2 <= int(item[0]["prompt_chars"]) / 4 <= estimate_tokens * 2
-
         def newest(items):
-            return max(enumerate(items), key=lambda item: (*_density_recency_key(item[1][0]), item[0]))[1][1]
+            return max(enumerate(items), key=_recency)[1][1]
 
-        route_pairs, model_pairs = ([item for item in pairs if comparable(item)]
-                                    for pairs in _main_density_witnesses(store, route_fp, model_id, view_kind))
+        route_pairs, model_pairs = _main_density_witnesses(store, route_fp, model_id, view_kind, estimate_tokens=estimate_tokens)
         if route_pairs:
             return newest(route_pairs), "fresh_route_usage"
         if view_kind in _SUBAGENT_TREE_VIEWS:
-            parent_route, parent_model = (
-                [item for item in pairs if comparable(item)]
-                for pairs in _main_density_witnesses(store, route_fp, model_id, "owner_turn")
-            )
+            parent_route, parent_model = _main_density_witnesses(store, route_fp, model_id, "owner_turn", estimate_tokens=estimate_tokens)
             if parent_route:
                 return newest(parent_route), "fresh_route_usage"
             model_pairs = model_pairs or parent_model
@@ -797,6 +803,18 @@ def resolve_main_token_density(
     from ouroboros.provider_models import parse_model_route
     native = parse_model_route(str(model_id).lower(), use_local=False).model
     return (4 / 2.7 if "claude" in native else 1.0), "cold_estimate"
+
+
+def comparable_main_density_witnesses(
+    drive_root: Any, route_fp: str, model_id: str, view_kind: str, *, estimate_tokens: Optional[int] = None,
+) -> List[Dict[str, Any]]:
+    """The exact route/view's whole comparable density witnesses, newest first, without role or model fallback."""
+    try:
+        store = _read(drive_root).get("token_density", {}) or {}
+        route, _ = _main_density_witnesses(store, route_fp, model_id, view_kind, estimate_tokens=estimate_tokens)
+        return [pair[0] for _, pair in sorted(enumerate(route), key=_recency, reverse=True)]
+    except Exception:
+        return []
 
 
 def resolve_review_token_density(drive_root: Any, model_id: str) -> Tuple[float, str]:
@@ -1168,6 +1186,7 @@ def _probe_window(
     force: bool = False,
     target: Optional[dict] = None,
     api_key: Optional[str] = None,
+    serving_window: Optional[int] = None,
 ) -> Tuple[CapabilityEvidence, str]:
     """Resolve Capability Evidence for a route, using the cache unless ``force``; with the fact of this call's
     own metadata read: ``answered``, ``failed`` (the failure of the attempt, also when a prior record is kept), or
@@ -1184,13 +1203,12 @@ def _probe_window(
         "source_id", "credential_profile_id", "account_fingerprint",
     ))
 
-    if use_local:
-        # Stored local rows have no serving-instance binding and may contain
-        # training metadata or an invented fallback. Keep them as history only.
-        window = _local_health_window(model)
+    if use_local or serving_window is not None:
+        # The meter brings a physical MetadataWindow from its own bound read. Never publish or re-probe it here.
+        window = _local_health_window(model) if serving_window is None else serving_window
         return stamp_receipt(CapabilityEvidence(
-            window, STATUS_CONFIRMED if window > 0 else STATUS_UNPROBEABLE,
-            SOURCE_LOCAL_HEALTH if window > 0 else SOURCE_NONE, fp, model, provider,
+            int(window), STATUS_CONFIRMED if window > 0 else STATUS_UNPROBEABLE,
+            getattr(window, "source", SOURCE_LOCAL_HEALTH) if window > 0 else SOURCE_NONE, fp, model, provider,
             ts=utc_now_iso(), detail="live serving window" if window > 0 else "serving window unknown",
         ), instance_id=getattr(window, "instance_id", "")), "answered" if window > 0 else ""
 
@@ -1408,7 +1426,8 @@ def _pinned_record(drive_root: Any, route: Dict[str, Any], fingerprint: str = ""
                             detail="recorded capacity of the pinned account (catalog unavailable)")
 
 
-def probe(drive_root: Any, *, ask: Optional[Dict[str, Any]] = None, target: Optional[dict] = None, **route) -> CapabilityEvidence:
+def probe(drive_root: Any, *, ask: Optional[Dict[str, Any]] = None, target: Optional[dict] = None,
+          include_response_limit: bool = True, **route) -> CapabilityEvidence:
     """Resolve independent context and output facts; one owner's window ack cannot suppress output discovery.
 
     Declaration precedence, owned here: a role window (``with_role_window``) > the route's acknowledgement > fresh
@@ -1473,8 +1492,9 @@ def probe(drive_root: Any, *, ask: Optional[Dict[str, Any]] = None, target: Opti
             ts=str(ack.get("ts") or ""), detail=f"owner-ack by {ack.get('owner') or 'owner'}",
             **{key: str(options.get(key) or "") for key in (
                 "source_id", "credential_profile_id", "account_fingerprint")})
-    evidence.response_limit = asdict(probe_response_limit(drive_root, evidence, route if lent is None else {
-        **route, "allow_fetch": False}, read_failed=read_failed, read=stated, target=target))  # this read's failure is never that account's
+    if include_response_limit:  # A bound Nano meter needs only the window, not a new response-limit target read.
+        evidence.response_limit = asdict(probe_response_limit(drive_root, evidence, route if lent is None else {
+            **route, "allow_fetch": False}, read_failed=read_failed, read=stated, target=target))  # not that account's failure
     evidence.read = read
     return evidence
 

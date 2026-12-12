@@ -125,7 +125,7 @@ export function reconcilePortalNotes(feed, scope = feed) {
  * is the card's own action row.
  */
 export function createWorkPortals({ isMain, chatId = MAIN_CHAT_ID, feed, records, card, onDomWrite, isConnected = () => true, onConverted = () => {},
-    append, remember = () => {}, actionsOf, predecessorOf = () => undefined }) {
+    append, remember = () => {}, actionsOf, predecessorOf = () => undefined, holdsReadingEpisode = () => false }) {
     const census = new Map();
     let censusComplete = false;
     let projectedEpisodes = null;
@@ -293,6 +293,9 @@ export function createWorkPortals({ isMain, chatId = MAIN_CHAT_ID, feed, records
     function present(record) {
         if (!isPortal(record)) return false;
         const { room, row, work: projected, attempt } = presentSources(record);
+        // The work this portal stands for, as a listed snapshot proved it (an episode's work never changes): Back still
+        // ties it to that work's let-go cards once the episode ended and left the snapshot (room_work.js goBack).
+        if (projected?.work_id) record.portalWork = String(projected.work_id);
         const moved = room !== null && record.portalRoom != null && record.portalRoom !== room;
         if (moved) record.controlEpisode = {};
         if (room !== null) record.portalRoom = room;
@@ -532,22 +535,26 @@ export function createWorkPortals({ isMain, chatId = MAIN_CHAT_ID, feed, records
         }
         return null;
     }
-    // Only edges reachable from this room's mounted roots take room in a hold. A successor proved by an earlier
-    // kept edge or binding row need not have its own card yet.
-    function keepsContinue(event, seen) {
+    // A mounted root or the room's Back bookmark vouches for an edge. During a hold, earlier kept edges and
+    // binding rows also count: the room will process those first when shown.
+    function continueEdge(event, seen) {
         const before = key(event.predecessor_task_id), next = key(event.task_id);
-        if (event._historical || !before || !next || before === next) return false;
-        if (!seen.continues?.has(before) && !continueAnchor(before)) return false;
-        (seen.continues ||= new Set()).add(next);
+        if (event._historical || !before || !next || before === next) return null;
+        const anchor = continueAnchor(before);
+        return anchor || seen?.continues?.has(before) || holdsReadingEpisode(before) ? { before, next, anchor } : null;
+    }
+    function keepsContinue(event, seen) {
+        const edge = continueEdge(event, seen);
+        if (!edge) return false;
+        (seen.continues ||= new Set()).add(edge.next);
         return true;
     }
     function continued(event) {
-        const before = key(event.predecessor_task_id), next = key(event.task_id);
-        if (event._historical || !before || !next || before === next) return;
-        const anchor = continueAnchor(before);
-        if (!anchor) return;
+        const edge = continueEdge(event);
+        if (!edge) return;
+        const { before, next, anchor } = edge;
         onDomWrite(() => card.admit?.(before, next, anchor));
-        ask(drawnRoot(before), [next]);
+        if (anchor) ask(drawnRoot(before), [next]);
     }
 
     // A Continue made anywhere else (another chat or tab, the mind) is written on the predecessor's own record. A work

@@ -160,13 +160,11 @@ def build_presence_result_event(task: dict[str, Any], text: str, ctx: Any, *, te
         # new round: preserve the flag as a held reply instead of releasing unchecked speech.
         # No round reads a record note now, so a records-only finish is simply the record.
         ctx._records_only_noted = True
-        allowed, refusal = prepare_focus_reply(ctx, str(text or ""), quiet=terminal_origin != "model_final" or silent)
+        allowed, refusal = prepare_focus_reply(ctx, str(text or ""), quiet=terminal_origin != "model_final" or silent,
+                                               **({"host_final": True} if retain_scheduled_handoff else {}))
         if not allowed:
-            from ouroboros.place_reply import record_notice
-            from ouroboros.tool_access import canonical_data_root
-            record_notice(canonical_data_root(ctx), place_id=carrier["place_id"],
-                          conversation_key=carrier["conversation_key"], task_id=task["id"],
-                          text="Reply held after finalization: " + refusal, identity=task["id"] + ":forced-hold")
+            from ouroboros.place_reply import record_reply_safety
+            record_reply_safety(ctx, carrier, receipt=refusal, held=True, identity=task["id"] + ":forced-hold")
             ctx._presence_completion = {"outcome": "silent", "quiet": True}
             ctx._presence_completion_accepted = True
     completion = getattr(ctx, "_presence_completion", None)
@@ -392,11 +390,13 @@ def _retry_reset(row: Mapping[str, Any], task_id: str, identity: str) -> datetim
     return reset if reset.tzinfo is not None else None
 
 
-def _retry_target(drive_root: Path, first_id: str, identity: str, *, claim: bool = False) -> str:
+def _retry_target(drive_root: Path, first_id: str, identity: str, *, claim: bool = False,
+                  read: Callable[[str], Mapping[str, Any]] | None = None) -> str:
     """Follow immutable predecessor links; only the conversation-lock holder may claim one.
 
     The current failed row stays intact. A crashed claim points at an unused
     successor, whose own RUNNING barrier still precedes every model/tool effect.
+    ``read``: a reader's own row source in place of the transport's strict one; it never claims.
     """
     from ouroboros.task_results import write_task_result
 
@@ -404,7 +404,7 @@ def _retry_target(drive_root: Path, first_id: str, identity: str, *, claim: bool
     visited: set[str] = set()
     while current_id not in visited:
         visited.add(current_id)
-        row = _stored_turn(drive_root, current_id, identity)
+        row = read(current_id) if read else _stored_turn(drive_root, current_id, identity)
         next_id = str(row.get("presence_retry_next") or "")
         if next_id:
             if next_id != _successor_id(current_id):
@@ -412,7 +412,7 @@ def _retry_target(drive_root: Path, first_id: str, identity: str, *, claim: bool
             current_id = next_id
             continue
         reset = _retry_reset(row, current_id, identity)
-        if reset is None or reset > datetime.now(timezone.utc) or not claim:
+        if reset is None or reset > datetime.now(timezone.utc) or not claim or read:
             return current_id
         metadata = row.get("metadata") if isinstance(row.get("metadata"), dict) else {}
         proof = metadata.get("presence_retry_proof")

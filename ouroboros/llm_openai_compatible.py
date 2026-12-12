@@ -641,9 +641,9 @@ class _OpenAICompatibleLaneMixin:
         usage.pop("service_tier", None)
         if "service_tier" in resp_dict:
             usage["service_tier"] = resp_dict["service_tier"]
-        # The reply keeps the wire's own tier field; the receipt alone also reads every tier the stream's frames stated.
+        # The reply keeps the wire's own tier field; its receipt reads the stream's tiers as its settled row does.
         receipt = chat_usage_receipt(wire_completion)
-        attach_processing_receipt(target, usage, stated=receipt.tiers.words() if receipt else ())
+        attach_processing_receipt(target, usage, stated=receipt.tiers.for_reply() if receipt else ())
         usage.pop("stream_receipt", None)  # host-owned stream receipt, never a provider usage extension
         # Physical timings are ledger facts (settlement reads the attempt's own), never returned usage.
         usage.pop("duration_ms", None)

@@ -426,7 +426,11 @@ def test_private_main_contact_is_not_a_local_row_and_keeps_its_custody_without_a
     frame = {"type": "send_message", "chat_id": 1, "text": "private", "task_id": turn["id"],
              "system_type": "main_notice", "progress_meta": {"presence_contact": {"task_id": turn["id"]}}}
     assert not local_room_frame(frame)
-    assert deliver_owner_event(ctx, frame) == "deferred" and ctx.pending_events == [frame]
+    assert deliver_owner_event(ctx, frame) == "deferred"
+    assert "answers_owner_rows" not in frame["progress_meta"]
+    assert ctx.pending_events == [
+        {**frame, "progress_meta": {**frame["progress_meta"], "answers_owner_rows": []}},
+    ]
     assert UNDELIVERED != "deferred" and ctx._owner_message_sent is True
 
 

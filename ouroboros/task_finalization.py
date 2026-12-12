@@ -368,8 +368,15 @@ def prepare_terminal_send_event(
                       delegation_role=task.get("delegation_role", ""),
                       initiator=(task.get("metadata") or {}).get("initiator", ""))
         send_event["_finalization_timing"] = timing
-    if model_execution := model_execution_projection(usage, reason_code=str(usage.get("reason_code") or "")):
-        send_event.setdefault("progress_meta", {})["model_execution"] = model_execution
+    from ouroboros.terminal_time import source_task_attempt
+
+    if model_execution := model_execution_projection(usage, reason_code=str(usage.get("reason_code") or ""),
+                                                     standard_attempt=source_task_attempt(task)):  # its answer's own
+        from ouroboros.lead_fact import owner_only_execution
+
+        # A Place's own row and payload keep their shape; its owner reads these facts on the work's card.
+        send_event.setdefault("progress_meta", {})["model_execution"] = (
+            owner_only_execution(model_execution) if presence else model_execution)
     if not presence and task.get("_is_direct_chat") and (task.get("metadata") or {}).get("_host_operation"):
         correlation = host_operation_reply_kwargs(task.get("origin_message_ref"))
         send_event.setdefault("progress_meta", {}).update(correlation.get("progress_meta", {}))
@@ -1288,10 +1295,11 @@ def _terminal_resource_observation(usage: Dict[str, Any], reason_code: str,
 
 
 def model_execution_projection(usage: Dict[str, Any], *, reason_code: str = "", trace: Dict[str, Any] | None = None,
-                               attempt: Any = None, plan_record_at: Any = None) -> Dict[str, Any] | None:
+                               attempt: Any = None, plan_record_at: Any = None, standard_attempt: Any = None) -> Dict[str, Any] | None:
     """Project the ordinary solve response or terminal resource observation, not post-task authorship.
     ``plan_record_at`` is the task's plan record location, ``(root, task_id)``, read only for a quota Continue
-    candidate whose last obstacle is a saved Plan ask's unknown dispatch outcome."""
+    candidate whose last obstacle is a saved Plan ask's unknown dispatch outcome. ``standard_attempt``: the physical
+    attempt this projection is (``source_task_attempt``, a first direct turn's 0), else the loop's ``_task_attempt``."""
     initial = usage.get("initial_model_request")
     initial = initial if isinstance(initial, dict) else {}
     calls = usage.get("llm_call_refs")
@@ -1299,7 +1307,15 @@ def model_execution_projection(usage: Dict[str, Any], *, reason_code: str = "", 
                  if isinstance(row, dict) and row.get("usable_solve_response") is True
                  and row.get("llm_call_id")), {})
     resource = _terminal_resource_observation(usage, reason_code, trace, attempt, plan_record_at)
-    if not initial and not call and not resource:
+    from ouroboros.lead_fact import PROCESSING_LAST_KEY, STANDARD_RETRY_KEY, receipt_fact
+
+    # The owner's own facts of this attempt (never a Place's row or payload: ``owner_only_execution``): its provider
+    # answered the host's Standard retry, also when that answer failed or the solve had no usable response; its newest
+    # own receipt, independent of that mark.
+    own = standard_attempt if type(standard_attempt) is int and standard_attempt >= 0 else usage.get("_task_attempt")
+    retried = type(own) is int and usage.get(STANDARD_RETRY_KEY) == own
+    receipt = receipt_fact(usage.get(PROCESSING_LAST_KEY))
+    if not initial and not call and not resource and not retried:
         return None
     return {
         "requested_model": initial.get("model"),
@@ -1315,6 +1331,8 @@ def model_execution_projection(usage: Dict[str, Any], *, reason_code: str = "", 
         "last_llm_error_kind": usage.get("_last_llm_error_kind") or None,
         "source": "usable_solve_response" if call else "not_observed",
         **({"resource_refusal": resource} if resource else {}),
+        **({"standard_retry": True} if retried else {}),
+        **({"processing": receipt} if receipt else {}),
     }
 
 

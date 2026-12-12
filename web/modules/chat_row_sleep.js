@@ -19,6 +19,11 @@
 // contained (layout, style and paint) and clips what reaches past it, such as a control's larger touch area. Near the
 // view the browser renders every row anyway: nothing is lost there. What a row's size, asleep or awake, does to the
 // passage read is the reading owner's to take back (chat_reading_position.js; the feed has no engine anchoring).
+// Where a row is, only the IntersectionObserver says. Its first report about a row comes from the frame that first laid
+// the row out, its size remembered by then; until that report the row is neither near nor far, and it stays awake.
+// Counted frames prove neither: they can run back to back before the page is laid out (a driven clock catching up), and
+// the report can come late. A row marked before its first layout is skipped at the placeholder size: the newest card,
+// marked so at the end the reader followed, left that end 37 px short (a work card on a phone, WebKit).
 
 const MARK = 'data-laid';
 const ADDED_FRAMES = 2;     // a row added is laid out by the next frame; it sleeps after the one after
@@ -26,8 +31,8 @@ const CHANGED_FRAMES = 30;  // a row that changes often (a streaming answer, a l
 const HELD_FRAMES = 12;     // a width that held this long has stopped moving (chat_reading_position.js)
 // What changes a row's size besides its text and children: its classes, a part hidden or opened, an inline size,
 // a picture's source, a note a deck tucks away or brings back, the ledges a stack's front card reserves room for
-// (chat_relay_deck.js).
-const RESIZING = ['class', 'hidden', 'open', 'style', 'src', 'data-deck-tucked', 'data-deck-edges'];
+// (chat_relay_deck.js), the member a team's map shows or puts away (task_map.js).
+const RESIZING = ['class', 'hidden', 'open', 'style', 'src', 'data-deck-tucked', 'data-deck-edges', 'data-map', 'data-map-place'];
 // What on the page's root restyles every row: the theme, the layout, the language and its direction.
 const RESTYLING = ['data-theme', 'data-layout', 'lang', 'dir'];
 const ROWS = '.chat-bubble, .chat-live-card';  // the rows that sleep; a history control or notice never does
@@ -37,7 +42,9 @@ const WINDOW_SIZED = '.review-facts[open] > .review-facts-body, .skill-review-fu
 // `onRestyle`: the room's reading owner places the passage again once a restyle (theme, layout, language, fonts) has
 // woken every row: rows far from the view change size at once, in one layout.
 export function createRowSleep({ feed, win = globalThis.window, onRestyle } = {}) {
-    if (!feed || typeof win?.requestAnimationFrame !== 'function' || typeof win.MutationObserver !== 'function') {
+    // Without an IntersectionObserver no row is ever known to be far from the view: none sleeps.
+    if (!feed || typeof win?.requestAnimationFrame !== 'function' || typeof win.MutationObserver !== 'function'
+        || typeof win.IntersectionObserver !== 'function') {
         return { flush() {}, destroy() {} };
     }
     const doc = feed.ownerDocument;
@@ -64,24 +71,35 @@ export function createRowSleep({ feed, win = globalThis.window, onRestyle } = {}
     };
     const wakeAll = () => { for (const row of feed.children) wake(row, ADDED_FRAMES); };
 
-    // The rows near the view, which never carry the mark; one that leaves may sleep again.
+    // The rows near the view, which never carry the mark; one that leaves may sleep again. `placed`: the rows the
+    // observer has reported since they were put in the feed; the others are neither near nor far.
     const near = new Set();
-    const watch = typeof win.IntersectionObserver === 'function' ? new win.IntersectionObserver((entries) => {
-        for (const entry of entries) {
-            if (entry.isIntersecting) {
-                near.add(entry.target);
-                if (entry.target.hasAttribute(MARK)) entry.target.removeAttribute(MARK);
-            } else if (near.delete(entry.target)) queue(entry.target, ADDED_FRAMES);
+    const placed = new WeakSet();
+    const watch = new win.IntersectionObserver((entries) => {
+        for (const { target, isIntersecting } of entries) {
+            const first = !placed.has(target);
+            placed.add(target);
+            if (isIntersecting) {
+                near.add(target);
+                if (target.hasAttribute(MARK)) target.removeAttribute(MARK);
+            } else if (near.delete(target)) queue(target, ADDED_FRAMES);
+            else if (first) queue(target, 1);  // laid out by now: it may sleep from the next frame
         }
-    }, { root: feed, rootMargin: NEAR }) : null;
+    }, { root: feed, rootMargin: NEAR });
+    // A row put in, or in again (a card moved), is unknown until the observer reports it where it now is. One that slept
+    // wakes at once: the size it kept is not known to hold where it now stands, so it is laid out there first.
     const arrived = (row) => {
         if (!row.matches?.(ROWS)) return;
-        watch?.observe(row);
+        if (row.hasAttribute(MARK)) row.removeAttribute(MARK);
+        placed.delete(row);
+        near.delete(row);
+        watch.unobserve(row);
+        watch.observe(row);
         queue(row, ADDED_FRAMES);
     };
 
     function sleep(row) {
-        if (near.has(row) || !row.matches?.(ROWS) || row.querySelector?.(WINDOW_SIZED)) return;
+        if (!placed.has(row) || near.has(row) || !row.matches?.(ROWS) || row.querySelector?.(WINDOW_SIZED)) return;
         // A picture or a video whose size has not arrived yet (a video's box is 300x150 until its metadata).
         const pictures = [...row.querySelectorAll('img, video')]
             .filter((media) => (media.tagName === 'VIDEO' ? media.readyState === 0 : !media.complete));
@@ -162,7 +180,7 @@ export function createRowSleep({ feed, win = globalThis.window, onRestyle } = {}
             destroyed = true;
             changes.disconnect();
             restyled?.disconnect();
-            watch?.disconnect();
+            watch.disconnect();
             resized?.disconnect();
             doc?.fonts?.removeEventListener?.('loadingdone', restyle);
             due.clear();

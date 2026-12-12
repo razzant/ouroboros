@@ -918,6 +918,9 @@ def read_task_result_source_bytes(
     for key in ("completion_observations", "acceptance_debt"):
         if isinstance(value := result.get(key), dict):
             refs.append(value.get("source_ref"))
+    reply_safety = result.get("presence_reply_safety")
+    if isinstance(reply_safety, dict):
+        refs.extend(row.get("source_ref") for row in reply_safety.values() if isinstance(row, dict))
     for ref in refs:
         if isinstance(ref, dict) and ref.get("path") == source_path and pathlib.PurePosixPath(source_path).name == name:
             return read_actor_source_bytes(drive_root, validate_task_id(result.get("task_id")), ref, anchor=drive_root)

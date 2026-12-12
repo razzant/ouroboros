@@ -13,13 +13,26 @@ installation's own permissions or money are my human's, through ``escalate``.
 """
 from __future__ import annotations
 
+from uuid import uuid4
+
 from ouroboros.tools.registry import ToolContext, ToolEntry
-from ouroboros.tools.tool_result import ToolResult, _publish_tool_result
+from ouroboros.tools.tool_result import TOOL_CODE_SPECS, ToolResult, _publish_tool_result
+
+
+def _not_asked(ctx: ToolContext, refusal: str, tail: str) -> str:
+    """A refused question: nothing recorded, nothing waits. A Safety refusal keeps its typed code (whole delivery, kept
+    at a fold: ``safety_records.safety_code``); a boundary's refusal its ``ACCESS_BLOCKED``."""
+    from ouroboros.safety_records import safety_code
+
+    code = safety_code(refusal) or "ACCESS_BLOCKED"
+    return _publish_tool_result(ctx, ToolResult(status=TOOL_CODE_SPECS[code].status, code=code,
+                                                text=f"{refusal}\nASK_SENDER_NOT_SENT: {tail}"))
 
 
 def _ask_sender(ctx: ToolContext, question: str = "") -> str:
     from ouroboros.peer_letters import (QUESTION_MAX_CHARS, QUESTION_RESERVED, admit_words, ask, can_disclose_stamp,
                                         is_letter_root, open_again, refresh_question_publication)
+    from ouroboros.safety_records import safety_code
     from ouroboros.tool_access import canonical_data_root
     from ouroboros.tools.arg_feedback import argument_refusal
 
@@ -41,12 +54,14 @@ def _ask_sender(ctx: ToolContext, question: str = "") -> str:
     root = canonical_data_root(ctx)
     asked = open_again(root, task_id)  # a terminal letter or an open/reserved question, read as it stands
     if asked is None:  # a new one is recorded only with the publication fact of its own words
-        published, refusal = admit_words(ctx, place_id, text, link_id=link_id)
+        question_id = getattr(ctx, "_peer_pending_question_id", "") or uuid4().hex[:16]
+        ctx._peer_pending_question_id = question_id
+        published, refusal = admit_words(ctx, place_id, text, publication_id=f"question:{question_id}", link_id=link_id)
         if refusal:
-            return _publish_tool_result(ctx, ToolResult(status="blocked", code="ACCESS_BLOCKED", text=(
-                f"{refusal}\nASK_SENDER_NOT_SENT: no question was recorded and the task does not wait. Ask "
-                "differently, decide it yourself, or ask my human (escalate).")))
-        asked = ask(root, task_id, text, published=published)
+            return _not_asked(ctx, refusal, "no question was recorded and the task does not wait. Ask "
+                              "differently, decide it yourself, or ask my human (escalate).")
+        ctx._peer_pending_question_id = ""
+        asked = ask(root, task_id, text, published=published, question_id=question_id)
     if asked.get("settled"):
         return _publish_tool_result(ctx, ToolResult(status="blocked", code="OWNER_OPERATION_REFUSED", text=(
             "⚠️ ASK_SENDER_SETTLED: this letter's task is already terminal; "
@@ -62,12 +77,15 @@ def _ask_sender(ctx: ToolContext, question: str = "") -> str:
             f"({asked['text']!r}). A letter has at most one open question at a time; call ask_sender with that "
             "same question to wait for it again, or continue without opening a second question. The open question "
             "was kept unchanged and the task does not wait.")))
-    if asked.get("repeated") and not can_disclose_stamp(root, place_id, link_id, asked.get("published")):
-        published, refusal = admit_words(ctx, place_id, text, link_id=link_id)
+    stamp = asked.get("published") or {}
+    expected_publication = f"question:{asked['question_id']}"
+    if asked.get("repeated") and (stamp.get("publication_id", expected_publication) != expected_publication
+                                  or not can_disclose_stamp(root, place_id, link_id, stamp)):
+        published, refusal = admit_words(ctx, place_id, text, publication_id=expected_publication, link_id=link_id)
         if refusal:
-            return _publish_tool_result(ctx, ToolResult(status="blocked", code="ACCESS_BLOCKED", text=(
-                f"{refusal}\nASK_SENDER_NOT_SENT: this link or its rules no longer allow serving that question; "
-                "the task does not wait.")))
+            return _not_asked(ctx, refusal, "that question was not served again; the task does not wait."
+                              if safety_code(refusal) else "this link or its rules no longer allow serving that "
+                              "question; the task does not wait.")
         refresh_question_publication(root, task_id, asked["question_id"], text, published=published)
     ctx._peer_question_wait = {"question_id": asked["question_id"], "sender": sender}
     ctx._owner_wait_requested = f"peer-question:{asked['question_id']}"

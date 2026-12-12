@@ -1,16 +1,12 @@
 """Canonical Project dialogue projections and routing annotations.
 
-Project conversion stores a reference to the original owner row on the immutable
-task binding. A Project room projects that row instead of copying it into
-``chat.jsonl``. Terminal task projections append to that same canonical biography;
-``chat_annotations.jsonl`` is presentation-first and owns no Project state; its
-token-bound ``needs_manual_target`` decision card is the one routing-authority
-exception.
+Project conversion keeps the original owner-row reference on the immutable task binding. The room projects
+that row without copying it into ``chat.jsonl``; terminal task projections append to the canonical biography.
+``chat_annotations.jsonl`` owns no Project state; only its token-bound ``needs_manual_target`` decision card
+carries routing authority.
 """
 
 from __future__ import annotations
-
-from ouroboros.room_membership import room_membership  # noqa: F401 — public compatibility surface
 
 import hashlib
 import json
@@ -22,7 +18,9 @@ from ouroboros.chat_annotations import (  # noqa: F401 — receipt readers and w
     AGENT_RECEIPT_ID_PREFIX, ROUTING_DESTINATION_FIELDS, ROUTING_RECEIPT_FIELDS,
     append_chat_annotation, chat_annotation_receipt, latest_chat_annotations, scoped_chat_annotations,
 )
+from ouroboros.pause_notices import SAFETY_RECORD_UNWRITABLE
 from ouroboros.review_records import recorded_author_stop
+from ouroboros.room_membership import room_membership  # noqa: F401 — public compatibility surface
 from ouroboros.task_finalization import TERMINAL_ORIGIN_HOST_SALVAGE, provider_incident_line, schedule_report_run
 from ouroboros import dialogue_store
 from ouroboros.utils import strip_markdown
@@ -756,6 +754,7 @@ TASK_CAUSE_PHRASES = {
     "budget_exhausted": "The task ran out of budget before it could finish cleanly",
     "billing_authority_unreadable": "Ouroboros could not read this task's billing authority, so it admitted no further paid call; budget exhaustion was not established",
     "control_authority_unreadable": "Ouroboros could not read a control this task needs before a call, so it admitted none; budget exhaustion was not established",
+    SAFETY_RECORD_UNWRITABLE: "This work's Safety record could not keep the objection a reading raised to a call, so the call did not run; budget exhaustion was not established",
     "billing_authority_refused": "This task's billing lineage was missing or not its own, so it admitted no further paid call; budget exhaustion was not established",
     # The other forced-finalization rails (outcomes.BEST_EFFORT_REASON_CODES, ACCEPTANCE_BYPASS_REASON_BY_RAIL keys):
     # the loop's typed reason_code when a limit ended it; each names only its limit, the status word says the rest.
@@ -800,9 +799,8 @@ TASK_CAUSE_PHRASES = {
     "configured_actor_first_refused": "First coding attempt: start refused.",
     "configured_actor_not_started": "First coding attempt did not start.",
     "delegated_custody_unreconciled": "Some delegated work was never reconciled.",
-    # The one non-reason-code key: the task-result FIELD terminal_plan_review_open
-    # (task_finalization.terminal_result_fields), a standing limitation of the
-    # answer rather than the thing that ended the task.
+    # The one non-reason-code key, a task-result FIELD (task_finalization.terminal_result_fields): a standing
+    # limitation of the answer rather than the thing that ended the task.
     "terminal_plan_review_open": "The plan review was still open when this answer was delivered",
     "child_results_deferred": "Some sub-task results were deferred instead of being folded into this answer",
     "tool_failure": "A tool this task used failed and nothing recovered it",
@@ -811,6 +809,7 @@ TASK_CAUSE_PHRASES = {
     "children_undecided": "Some finished sub-task results carry no recorded decision on how this answer used them.",
     "expected_output_ungrounded": "A retired check recorded no tool calls or structured answer; it does not assess the written result.",
     "residual_tool_errors_without_review": "Tool errors remain in the record.",
+    "dangerous_safety_return_overridden": "Ouroboros repeated a call the Safety Supervisor had read as DANGEROUS, and the host let it through.",
     "artifacts_unavailable": "Some result files are missing or could not be preserved.",
     "partial_result": "The result is partial; remaining work is described in task details.",
     "task_exception": "The task stopped on an internal error",

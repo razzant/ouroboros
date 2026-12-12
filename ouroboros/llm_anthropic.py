@@ -58,6 +58,7 @@ from ouroboros.request_wire_recovery import (
     request_wire_scoped,
 )
 
+from ouroboros.transport_custody import is_processing_refusal, standard_retry_send, stream_answered
 from ouroboros.usage_accounting import UsageAccountingError, last_physical_attempt_capture, UsageScope, usage_scope
 from ouroboros._usage_settlement import settled_cost_facts
 from ouroboros._usage_response import (
@@ -792,7 +793,7 @@ class _AnthropicLaneMixin:
                         if refusal is error:
                             raise error
                         raise refusal from error
-                    return consume_stream(sent, native=True, started_mono=t_dispatch) if candidate.get("stream") else sent
+                    return consume_stream(stream_answered(sent), native=True, started_mono=t_dispatch) if candidate.get("stream") else sent
 
                 def post(sender):
                     nonlocal t_dispatch
@@ -845,6 +846,7 @@ class _AnthropicLaneMixin:
                 self._pop_effort_clamp_disclosure()
                 raise
             retry_payload = plan_next_wire_retry(payload, error=exc, target=target)
+            standard = retry_payload is not None and is_processing_refusal(exc)  # its Standard retry
             if (retry_payload is None and reasoning_strip_retry_allowed(exc)
                     and any(block.get("type") in {"thinking", "redacted_thinking"}
                             for row in payload["messages"] for block in row["content"])):
@@ -860,7 +862,8 @@ class _AnthropicLaneMixin:
                 raise
             for _ in range(8):
                 try:
-                    response, prompt_cache_ttl = _send(retry_payload)
+                    with standard_retry_send(standard):
+                        response, prompt_cache_ttl = _send(retry_payload)
                     break
                 except UsageAccountingError:
                     raise
@@ -868,6 +871,7 @@ class _AnthropicLaneMixin:
                     retry_payload = plan_next_wire_retry(
                         retry_payload, error=retry_exc, target=target,
                     )
+                    standard = retry_payload is not None and is_processing_refusal(retry_exc)
                     if retry_payload is None:
                         self._pop_effort_clamp_disclosure()
                         raise

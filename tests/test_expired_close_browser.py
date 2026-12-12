@@ -20,6 +20,8 @@ from urllib.parse import urlsplit
 
 import pytest
 
+from tests._task_map_shared import pick_on_map
+
 pytestmark = [pytest.mark.ui_browser]
 WEB = Path(__file__).resolve().parents[1] / "web"
 DESKTOP = {"width": 1100, "height": 800}
@@ -418,15 +420,18 @@ def test_chat_card_uses_authoritative_controls_and_describes_each_helper_close(s
     page.locator(f"{root_card} > .chat-live-foot [data-close-expired-run]").wait_for(state="visible", timeout=15_000)
     # Close-only authoritative work: no dummy legacy Stop… on the managed root card.
     assert page.locator(f"{root_card} > .chat-live-foot [data-cancel-run]").count() == 0
-    # Two expired helper cards: each Close button is described by its own unique card title.
+    # Two expired helper cards: each Close button is described by its own unique card title. A helper is read under
+    # its root's map once picked there, so each card is picked in turn and its own Close and title are read on it.
+    pick_on_map(page, helper_a)
     page.locator(f"{card_a} [data-close-expired-run]").wait_for(state="visible", timeout=15_000)
-    page.locator(f"{card_b} [data-close-expired-run]").wait_for(state="visible", timeout=15_000)
     desc_a = page.locator(f"{card_a} [data-close-expired-run]").get_attribute("aria-describedby")
+    title_a = page.locator(f"#{desc_a}").inner_text()
+    pick_on_map(page, helper_b)
+    page.locator(f"{card_b} [data-close-expired-run]").wait_for(state="visible", timeout=15_000)
     desc_b = page.locator(f"{card_b} [data-close-expired-run]").get_attribute("aria-describedby")
+    title_b = page.locator(f"#{desc_b}").inner_text()
     desc_root = page.locator(f"{root_card} > .chat-live-foot [data-close-expired-run]").get_attribute("aria-describedby")
     assert desc_root and desc_a and desc_b and len({desc_root, desc_a, desc_b}) == 3
-    title_a = page.locator(f"#{desc_a}").inner_text()
-    title_b = page.locator(f"#{desc_b}").inner_text()
     assert helper_a[:8] in title_a and helper_b[:8] in title_b and title_a != title_b
     assert page.locator(f"#{desc_root}").inner_text() == "Release verification"
     shot(page, f"chat-card-close-only-{theme}", page.locator(root_card))
@@ -446,9 +451,11 @@ def test_chat_card_uses_authoritative_controls_and_describes_each_helper_close(s
     page.keyboard.press("Escape")
 
     # Pressing helper A's Close targets only helper A with its exact token.
+    pick_on_map(page, helper_a)
     page.locator(f"{card_a} [data-close-expired-run]").click()
     page.locator(f"{card_a} [data-close-expired-run]").wait_for(state="detached", timeout=15_000)
     assert core.cancels == [(helper_a, {"stop_policy": "close_expired", "close_expired": TOKEN})]
+    pick_on_map(page, helper_b)  # helper B is still open: its Close stays on its own card
     assert page.locator(f"{card_b} [data-close-expired-run]").is_visible()
     assert not errors
 

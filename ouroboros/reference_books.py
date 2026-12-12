@@ -10,6 +10,7 @@ stamps, and selected views carry physical refs separately.
 
 from __future__ import annotations
 
+import logging
 import posixpath
 from copy import deepcopy
 from dataclasses import dataclass, replace
@@ -81,6 +82,23 @@ class BookView:
     text: str
     sources: tuple[BookSourceRef, ...]
     source_complete: bool
+
+
+def capture_context_books(repo_dir, *, read_bytes, manuals_readable, development_required):
+    """One set of book sources for the map and any required handbook of this request."""
+    books, errors = {}, []
+    for book_id, entrypoint in BOOK_ENTRYPOINTS.items():
+        try:
+            books[book_id] = load_reference_book(repo_dir, book_id, read_bytes=read_bytes)
+        except (OSError, ValueError) as exc:
+            logging.getLogger(__name__).warning("Reference book unavailable (%s): %s", entrypoint, exc)
+            errors.append(f"Reference book source unavailable: {entrypoint}. {exc}. Full context is not established.")
+    full_map, parts = "", ""
+    if "architecture" in books:
+        view, parts = body_map(books["architecture"], books.get("development"), readable=manuals_readable())
+        full_map = view.text
+    handbook = compose_book(books["development"]) if development_required and "development" in books else ""
+    return tuple(books.values()), tuple(errors), full_map, parts, handbook
 
 
 def _ref(book: ReferenceBook, source: MarkdownSource, span: SourceRange) -> BookSourceRef:

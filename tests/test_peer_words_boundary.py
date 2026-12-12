@@ -12,6 +12,7 @@ import pytest
 
 from tests._peer_letters_shared import (admitted, events, init_control_state, introduce, letter, published,
                                         receiver_client, safety_reads)
+from tests._peer_letters_shared import letter_root as _letter_root
 
 
 def _sha(text: str) -> str:
@@ -41,41 +42,32 @@ def _ctx(root, task_id="t-1", **metadata):
                            emit_progress_fn=progress.append), progress
 
 
-def _letter_root(tmp_path, monkeypatch, **fields):
-    """B's root of one accepted letter from A, with the context its run reads."""
-    pair = introduce(tmp_path, monkeypatch)
-    body = letter(**fields)
-    with receiver_client(pair, monkeypatch) as client:
-        assert client.post("/api/letters", json=body, headers=pair.headers()).status_code == 200
-    root_id = pair.task_id(body["letter_id"])
-    ctx = SimpleNamespace(task_id=root_id, task_metadata=pair.row(body["letter_id"])["metadata"],
-                          drive_root=pair.root_b, budget_drive_root=pair.root_b)
-    return pair, body, ctx
-
-
 # --- the boundary ---------------------------------------------------------------------------------------------------
 
-def test_the_place_is_read_at_every_act_and_the_supervisor_once_per_words_and_standing_words(tmp_path, monkeypatch):
+def test_identical_words_are_read_for_each_publication(tmp_path, monkeypatch):
     from ouroboros.peer_letters import HELD, admit_words
     from ouroboros.places import AUTHOR_OWNER, edit_place
 
     place = _link_place(tmp_path)
     reads = safety_reads(monkeypatch)
     ctx, _progress = _ctx(tmp_path)
-    fact, why = admit_words(ctx, place.place_id, "There are 3 files.")
+    fact, why = admit_words(ctx, place.place_id, "There are 3 files.", publication_id="question:q1")
     assert why == "" and (fact["place_id"], fact["link_id"], fact["sha256"]) == (
         place.place_id, "link-0001-fictional", _sha("There are 3 files.")) and fact["basis"]
-    assert reads == [("place_reply", {"text": "There are 3 files.", "place_id": place.place_id})]
-    assert admit_words(ctx, place.place_id, "There are 3 files.") == (fact, "") and len(reads) == 1, "read once"
+    other, why = admit_words(ctx, place.place_id, "There are 3 files.", publication_id="final:t-1")
+    assert why == "" and other == {**fact, "publication_id": "final:t-1"}
+    assert reads == [("place_reply", {"text": "There are 3 files.", "place_id": place.place_id,
+                                      "link_id": "link-0001-fictional", "publication_id": op})
+                     for op in ("question:q1", "final:t-1")]
     edit_place(tmp_path, place.place_id, "set_state", author=AUTHOR_OWNER, state="paused")
-    fact, why = admit_words(ctx, place.place_id, "There are 3 files.")
+    fact, why = admit_words(ctx, place.place_id, "There are 3 files.", publication_id="question:q1")
     assert fact == {} and why.startswith(HELD) and "paused" in why.lower(), "a kept reading never outlives a pause"
     edit_place(tmp_path, place.place_id, "set_state", author=AUTHOR_OWNER, state="active")
-    assert admit_words(ctx, place.place_id, "There are 3 files.")[1] == "" and len(reads) == 1
+    assert admit_words(ctx, place.place_id, "There are 3 files.", publication_id="question:q1")[1] == "" and len(reads) == 3
     edit_place(tmp_path, place.place_id, "add_note", author=AUTHOR_OWNER, text="Never name a folder to Velm.")
-    assert admit_words(ctx, place.place_id, "There are 3 files.")[1] == ""
-    assert len(reads) == 2, "my human's new words for the place are read with the same words again"
-    assert admit_words(ctx, "no-such-place", "There are 3 files.")[1].startswith(HELD)
+    assert admit_words(ctx, place.place_id, "There are 3 files.", publication_id="question:q1")[1] == ""
+    assert len(reads) == 4, "my human's new words for the place are read with the same words again"
+    assert admit_words(ctx, "no-such-place", "There are 3 files.", publication_id="question:q1")[1].startswith(HELD)
 
 
 def test_a_refusal_is_not_kept_a_note_stays_local_and_no_words_need_no_reading(tmp_path, monkeypatch):
@@ -85,11 +77,11 @@ def test_a_refusal_is_not_kept_a_note_stays_local_and_no_words_need_no_reading(t
     reads = safety_reads(monkeypatch, (False, "⚠️ SAFETY_RETURNED: a fictional reading"),
                          (True, "⚠️ SAFETY_NOTE: a fictional note"))
     ctx, progress = _ctx(tmp_path)
-    assert admit_words(ctx, place.place_id, "Fictional words.") == ({}, "⚠️ SAFETY_RETURNED: a fictional reading")
-    fact, why = admit_words(ctx, place.place_id, "Fictional words.")
+    assert admit_words(ctx, place.place_id, "Fictional words.", publication_id="question:q1") == ({}, "⚠️ SAFETY_RETURNED: a fictional reading")
+    fact, why = admit_words(ctx, place.place_id, "Fictional words.", publication_id="question:q1")
     assert why == "" and fact["sha256"] == _sha("Fictional words.") and len(reads) == 2, "a refusal is read again"
-    assert progress == ["⚠️ SAFETY_NOTE: a fictional note"], "the Supervisor's note stays here, beside the act"
-    empty_fact, empty_why = admit_words(ctx, place.place_id, "")
+    assert progress == ["Safety warning on this step."], "the Supervisor's note stays here, beside the act"
+    empty_fact, empty_why = admit_words(ctx, place.place_id, "", publication_id="final:t-1")
     assert empty_why == "" and (empty_fact["place_id"], empty_fact["sha256"]) == (place.place_id, _sha(""))
     assert len(reads) == 2
 
@@ -126,6 +118,10 @@ def test_the_sender_reads_a_question_only_with_the_words_admitted_for_its_link()
     assert "question" not in letter_state(row), "admitted for another link publishes nothing here"
     row["peer_questions"]["q1"]["published"] = published("place-b", "Unread words?")
     assert letter_state(row)["question"] == {"question_id": "q1", "text": "Unread words?"}
+    row["peer_questions"]["q1"]["published"]["publication_id"] = "question:q1"
+    assert letter_state(row)["question"]["text"] == "Unread words?"
+    row["peer_questions"]["q1"]["published"]["publication_id"] = "question:q2"
+    assert "question" not in letter_state(row)
 
 
 def test_ask_sender_reads_its_words_once_a_refused_one_neither_records_nor_waits(tmp_path, monkeypatch):
@@ -161,8 +157,9 @@ def test_a_letter_roots_final_crosses_the_same_boundary_as_a_place_reply(tmp_pat
     reads = safety_reads(monkeypatch)
     with acting_as(pair.root_b):
         assert prepare_focus_reply(ctx, "There are 3 files.") == (True, "")
-    assert ctx._letter_reply == admitted(pair, "There are 3 files.")
-    assert reads == [("place_reply", {"text": "There are 3 files.", "place_id": pair.place_b})]
+    assert ctx._letter_reply == {**admitted(pair, "There are 3 files."), "publication_id": f"final:{ctx.task_id}"}
+    assert reads == [("place_reply", {"text": "There are 3 files.", "place_id": pair.place_b,
+                                      "link_id": pair.link_id, "publication_id": f"final:{ctx.task_id}"})]
     rows = events(pair.root_b, "peer_letter_reply_admitted")
     assert rows and "There are 3 files." not in json.dumps(rows), "an audit row never carries the words"
     with acting_as(pair.root_b):
@@ -198,7 +195,7 @@ def test_the_terminal_projection_writes_each_selection_and_only_a_model_final_is
 
 
 def test_only_the_answer_admitted_for_this_link_is_given_an_empty_one_included():
-    from ouroboros.peer_letters import letter_result
+    from ouroboros.peer_letters import letter_result, letter_task_id
 
     meta = {"peer_letter": {"place_id": "place-b", "link_id": "link-1"}}
 
@@ -214,6 +211,10 @@ def test_only_the_answer_admitted_for_this_link_is_given_an_empty_one_included()
     assert given("A host's notice.", {**stamp, "sha256": _sha("There are 3 files.")}) == ("", False), "replaced final"
     assert given("There are 3 files.", {**stamp, "link_id": "link-2", "sha256": _sha("There are 3 files.")}) == (
         "", False), "admitted for another link"
+    identified = {**stamp, "sha256": _sha("Same words.")}
+    for place in ("place-b", "place-other"):
+        assert given("Same words.", {**identified, "publication_id": "final:" + letter_task_id(place, "")}) == (
+            ("Same words.", True) if place == "place-b" else ("", False))
 
 
 def test_a_done_letter_without_an_admitted_answer_gives_its_sender_nothing_of_the_record(tmp_path, monkeypatch):
@@ -297,12 +298,15 @@ def test_an_answer_meets_the_boundary_only_on_a_letter_to_a_linked_ouroboros(tmp
     ctx, _progress = _ctx(tmp_path)
     rows = [{"questionId": "q1", "selectedLabels": ["main"], "freeText": "and the fictional notes folder"}]
     assert answer_refusal(ctx, SimpleNamespace(engine_ref={}), "q1", rows) == "" and reads == [], "my own engine's run"
-    letter_run = SimpleNamespace(engine_ref={"kind": "peer", "place_id": place.place_id,
+    letter_run = SimpleNamespace(run_id="letter-a", engine_ref={"kind": "peer", "place_id": place.place_id,
                                              "link_id": "link-0001-fictional"})
     assert answer_refusal(ctx, letter_run, "q2", rows) == "" and reads == [], (
         "no answer to q2: the gateway refuses it unsent")
     assert answer_refusal(ctx, letter_run, "q1", rows) == "⚠️ SAFETY_RETURNED: a fictional reading"
-    assert reads == [("place_reply", {"text": "main\nand the fictional notes folder", "place_id": place.place_id})]
+    from ouroboros.gateways.peer import peer_answer_letter
+    assert reads == [("place_reply", {"text": "main\nand the fictional notes folder", "place_id": place.place_id,
+                                      "link_id": "link-0001-fictional",
+                                      "publication_id": peer_answer_letter("letter-a", "q1", rows)[0]})]
 
 
 # --- provenance, money and the readers of who wrote it --------------------------------------------------------------
@@ -534,23 +538,23 @@ def test_admit_words_enforces_confirmed_link_unreadable_panic_and_standing_rules
                           drive_root=pair.root_b, budget_drive_root=pair.root_b)
 
     with acting_as(pair.root_b):
-        fact, why = peer_letters.admit_words(ctx, pair.place_b, "Neutral summary.", link_id="wrong-link")
+        fact, why = peer_letters.admit_words(ctx, pair.place_b, "Neutral summary.", publication_id="question:q1", link_id="wrong-link")
         assert fact == {} and why.startswith(peer_letters.HELD) and reads == []
 
         edit_place(pair.root_b, pair.place_b, "set_peer", author=AUTHOR_OWNER, mine=False, may_start=True)
-        fact, why = peer_letters.admit_words(ctx, pair.place_b, "Neutral summary.", link_id=pair.link_id)
+        fact, why = peer_letters.admit_words(ctx, pair.place_b, "Neutral summary.", publication_id="question:q1", link_id=pair.link_id)
         assert fact == {} and why.startswith(peer_letters.HELD) and "not_mine" in why and reads == []
         edit_place(pair.root_b, pair.place_b, "set_peer", author=AUTHOR_OWNER, mine=True, may_start=True)
 
         edit_place(pair.root_b, pair.place_b, "set_state", author=AUTHOR_OWNER, state=STATE_SILENT)
-        fact, why = peer_letters.admit_words(ctx, pair.place_b, "Neutral summary.", link_id=pair.link_id)
+        fact, why = peer_letters.admit_words(ctx, pair.place_b, "Neutral summary.", publication_id="question:q1", link_id=pair.link_id)
         assert fact == {} and why.startswith(peer_letters.HELD) and "Silent" in why and reads == []
         edit_place(pair.root_b, pair.place_b, "set_state", author=AUTHOR_OWNER, state=STATE_ACTIVE)
 
         real_switch = place_projection.linked_speech_switch_state
         for bad_switch in ("panic", "unknown", ""):
             monkeypatch.setattr(place_projection, "linked_speech_switch_state", lambda _r, s=bad_switch: s)
-            fact, why = peer_letters.admit_words(ctx, pair.place_b, "Neutral summary.", link_id=pair.link_id)
+            fact, why = peer_letters.admit_words(ctx, pair.place_b, "Neutral summary.", publication_id="question:q1", link_id=pair.link_id)
             assert fact == {} and why.startswith(peer_letters.HELD) and reads == [], bad_switch
         monkeypatch.setattr(place_projection, "linked_speech_switch_state", real_switch)
 
@@ -561,7 +565,7 @@ def test_admit_words_enforces_confirmed_link_unreadable_panic_and_standing_rules
         saved_backup = backup_file.read_bytes() if backup_file.exists() else None
         state_file.write_text("{corrupt", encoding="utf-8")
         backup_file.unlink(missing_ok=True)
-        fact_bad, why_bad = peer_letters.admit_words(ctx, pair.place_b, "Neutral summary.", link_id=pair.link_id)
+        fact_bad, why_bad = peer_letters.admit_words(ctx, pair.place_b, "Neutral summary.", publication_id="question:q1", link_id=pair.link_id)
         assert fact_bad == {} and why_bad.startswith(peer_letters.HELD) and reads == []
         state_file.write_bytes(saved_state)
         if saved_backup is not None:
@@ -572,20 +576,20 @@ def test_admit_words_enforces_confirmed_link_unreadable_panic_and_standing_rules
                                  drive_root=unconfirmed.root_b, budget_drive_root=unconfirmed.root_b)
         with acting_as(unconfirmed.root_b):
             edit_place(unconfirmed.root_b, unconfirmed.place_b, "set_state", author=AUTHOR_OWNER, state=STATE_ACTIVE)
-            fact_uc, why_uc = peer_letters.admit_words(uc_ctx, unconfirmed.place_b, "Before confirm.",
+            fact_uc, why_uc = peer_letters.admit_words(uc_ctx, unconfirmed.place_b, "Before confirm.", publication_id="question:q2",
                                                        link_id=unconfirmed.link_id)
         assert fact_uc == {} and why_uc.startswith(peer_letters.HELD) and "code_check_pending" in why_uc and reads == []
 
-        fact1, why1 = peer_letters.admit_words(ctx, pair.place_b, "Neutral summary.", link_id=pair.link_id)
+        fact1, why1 = peer_letters.admit_words(ctx, pair.place_b, "Neutral summary.", publication_id="question:q1", link_id=pair.link_id)
         assert why1 == "" and fact1["link_id"] == pair.link_id and fact1["basis"] and len(reads) == 1
-        assert peer_letters.admit_words(ctx, pair.place_b, "Neutral summary.", link_id=pair.link_id)[0] == fact1
-        assert len(reads) == 1
+        assert peer_letters.admit_words(ctx, pair.place_b, "Neutral summary.", publication_id="question:q1", link_id=pair.link_id)[0] == fact1
+        assert len(reads) == 2
         monkeypatch.setenv(safety_config.OWNER_RULES_KEY, "Never mention synthetic build ids.")
-        fact2, why2 = peer_letters.admit_words(ctx, pair.place_b, "Neutral summary.", link_id=pair.link_id)
-        assert why2 == "" and fact2["basis"] != fact1["basis"] and len(reads) == 2
+        fact2, why2 = peer_letters.admit_words(ctx, pair.place_b, "Neutral summary.", publication_id="question:q1", link_id=pair.link_id)
+        assert why2 == "" and fact2["basis"] != fact1["basis"] and len(reads) == 3
         monkeypatch.setattr(deployment_policy, "organization_rules", lambda: "Synthetic org rule: keep internal.")
-        fact3, why3 = peer_letters.admit_words(ctx, pair.place_b, "Neutral summary.", link_id=pair.link_id)
-        assert why3 == "" and fact3["basis"] != fact2["basis"] and len(reads) == 3
+        fact3, why3 = peer_letters.admit_words(ctx, pair.place_b, "Neutral summary.", publication_id="question:q1", link_id=pair.link_id)
+        assert why3 == "" and fact3["basis"] != fact2["basis"] and len(reads) == 4
         monkeypatch.setattr(deployment_policy, "organization_rules", lambda: "")
 
         def mutate_during_safety(_tool_name, _arguments, **_kw):
@@ -593,12 +597,12 @@ def test_admit_words_enforces_confirmed_link_unreadable_panic_and_standing_rules
             return True, ""
 
         monkeypatch.setattr(safety, "check_safety", mutate_during_safety)
-        fact_race, why_race = peer_letters.admit_words(ctx, pair.place_b, "Words during rule race.", link_id=pair.link_id)
+        fact_race, why_race = peer_letters.admit_words(ctx, pair.place_b, "Words during rule race.", publication_id="question:q1", link_id=pair.link_id)
         assert fact_race == {} and why_race.startswith(peer_letters.HELD), (fact_race, why_race)
 
         peer_links.revoke(pair.root_b, pair.link_id)
         edit_place(pair.root_b, pair.place_b, "set_state", author=AUTHOR_OWNER, state=STATE_ACTIVE)
-        fact_rev, why_rev = peer_letters.admit_words(ctx, pair.place_b, "After revoke.", link_id=pair.link_id)
+        fact_rev, why_rev = peer_letters.admit_words(ctx, pair.place_b, "After revoke.", publication_id="question:q1", link_id=pair.link_id)
         assert fact_rev == {} and why_rev.startswith(peer_letters.HELD) and "revoked" in why_rev
 
 

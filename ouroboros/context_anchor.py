@@ -85,7 +85,7 @@ def _anchor_model_key(plan: Any) -> str:
 
 
 def record_input_anchor(usage: Dict[str, Any], plan: Any, *, round_idx: int, rewrite_epoch: int = 0,
-                        estimate_tokens: Optional[int], candidate: Any = None) -> None:
+                        estimate_tokens: Optional[int], candidate: Any = None, start_price: Any = None) -> None:
     """Make the Main request just accepted this conversation's size anchor and raise its accepted floor.
 
     U is the adapter-normalized input of the settled response (``_last_round_cache_usage``), B
@@ -146,6 +146,8 @@ def record_input_anchor(usage: Dict[str, Any], plan: Any, *, round_idx: int, rew
         from ouroboros.capability_evidence import canonical_evidence_root, record_token_density, MAIN_DENSITY_BASIS
         from ouroboros.provider_models import normalize_model_identity
         root = canonical_evidence_root()
+        # Only this accepted wire may teach the next local start. A rounded usage count is not its exact price.
+        carried = start_price if provider == "local" and getattr(candidate, "prompt_tokens_exact", None) == real else None
         if statement is None or order is not None:
             record_observation(root, scope, accepted=accepted, kind="input",
                                reserve=int(usage.get("_context_response_reserve_tokens", plan.output_reserve_tokens) or 0),
@@ -154,7 +156,8 @@ def record_input_anchor(usage: Dict[str, Any], plan: Any, *, round_idx: int, rew
                                read_sequence=order)
         record_token_density(root, normalize_model_identity(plan.model), prompt_chars=estimate * 4,
                              prompt_tokens=real, route_fp=plan.route_fp, basis=MAIN_DENSITY_BASIS,
-                             view_kind=getattr(plan, "view_kind", ""))
+                             view_kind=getattr(plan, "view_kind", ""),
+                             **({"local_start": carried} if carried else {}))
 
 
 def main_input_anchor(usage: Optional[Mapping[str, Any]], plan: Any, *,
@@ -352,6 +355,25 @@ def measured_units(refused_density: Optional[float], measurement: Any,
     scale = measurement.measurement_density / refused_density if refused_density else 1.0
     return tuple(None if value is None else math.ceil(value * scale) if refused_density else int(value)
                  for value in tokens)
+
+
+def admission_price(plan: Any, raw_input: int, *, anchor: Optional[InputAnchor] = None,
+                    refused_density: Optional[float] = None, reasoning_effort: str = "") -> Tuple[Any, float, str, Any]:
+    """``(price, density, basis, anchor used)`` at which ``context_measurement.measure_main_fit`` admits a request of
+    ``raw_input`` estimated tokens: an estimator window raw; a refusal's own density while its passes size it; else this
+    conversation's anchor (it carries its accepted U, so a send's image preparation stays counted, never priced twice);
+    else the route's witness or start count at that size (``start_density``: another size can read another band)."""
+    from ouroboros.capability_evidence import canonical_evidence_root
+    from ouroboros.context_measurement import start_density
+
+    estimator = plan.window_basis == "estimator"
+    used = anchor if not estimator and not refused_density else None
+    density, basis = ((1.0, "cold_estimate") if estimator else
+                      (float(refused_density), "refused_input") if refused_density else
+                      (float(used.density), "fresh_route_usage") if used is not None else
+                      start_density(canonical_evidence_root(), plan.route_fp, plan.model,  # its own count
+                                    plan.view_kind, raw_input, getattr(plan, "cold_sample", None), reasoning_effort))
+    return (used.measure if used is not None else lambda raw: math.ceil(raw * density)), density, basis, used
 
 
 #: The acting route's round needing size recovery (``context_renewal`` reads it).

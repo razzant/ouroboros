@@ -569,7 +569,7 @@ def test_what_is_said_in_a_call_never_takes_its_openings_facts_as_its_own(tmp_pa
     from starlette.routing import Route
     from starlette.testclient import TestClient
 
-    from ouroboros import dialogue_store
+    from ouroboros import dialogue_store, terminal_projection
     from ouroboros.dialogue_provenance import dialogue_text
     from ouroboros.gateway.history import make_chat_history_endpoint
     from ouroboros.presence_runner import _log_dialogue
@@ -609,6 +609,17 @@ def test_what_is_said_in_a_call_never_takes_its_openings_facts_as_its_own(tmp_pa
     assert "Ann renamed the room to Launch review" in dialogue_text(stored["joined the call"])
     assert [dialogue_text(stored[words]) for words in (said, "An earlier caption")] == [said, "An earlier caption"]
     assert door.call_utterance(stored[said]) and not door.call_utterance(stored["joined the call"])
+    # Its search ran again on Standard and the focus is still closing: history lends that current ending to every row
+    # of the task, and in the place only the row that opened the work says the retry.
+    write_task_result(tmp_path, task["id"], "running", task_attempt=0)
+    terminal_projection.mark_standard_retry(tmp_path, task["id"], 0, repaint=False)
+    write_task_result(tmp_path, task["id"], "completed", result="Yes, the agenda first.",
+                      root_phase_checkpoint={"post_task_synthesis": "pending_once"})
+    with TestClient(Starlette(routes=[Route("/api/chat/history", make_chat_history_endpoint(tmp_path))])) as history:
+        page = history.get("/api/chat/history", params={"chat_id": task["chat_id"]}).json()["messages"]
+    rows = {row["text"]: row for row in page if "place_history" in row}
+    assert {rows[words]["task_phase"] for words in (said, "joined the call")} == {"finalizing"}
+    assert [words for words, row in rows.items() if "standard_retry" in json.dumps(row)] == ["joined the call"]
 
 
 def test_a_call_freezes_what_its_connector_calls_each_matched_kind(tmp_path, place, opened, monkeypatch):

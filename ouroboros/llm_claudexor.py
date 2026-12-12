@@ -42,13 +42,14 @@ from ouroboros.observability import persist_call, update_call_manifest_metadata
 from ouroboros.context_timing import host_step, mark, span_since, timed
 from ouroboros.owner_pause import launch_admission, OwnerPauseRefused, model_handed_off
 from ouroboros.transport_custody import (LegacyResumeSend, ProcessingNotStarted, ProviderNotDispatched,
-                                         is_processing_refusal, single_physical_send_active, single_send_claim)
+                                         is_processing_refusal, note_standard_retry_answer, single_physical_send_active,
+                                         single_send_claim, standard_retry_attempt)
 from ouroboros.tool_result_record import TOOL_RESULT_RECORD_KEY
 from ouroboros.review_history_view import REVIEW_HISTORY_MESSAGE_KEY, REVIEW_CONTEXT_INDEX_KEY
 from ouroboros.usage_accounting import (
     PhysicalAttemptPreconditionFailed, PhysicalAttemptPreparationFailed, current_physical_attempt_context, current_usage_scope,
     execute_physical_attempt, execute_physical_attempt_async, last_physical_attempt_capture)
-from ouroboros.utils import append_jsonl, read_json_dict, sanitize_tool_result_for_log, utc_now_iso
+from ouroboros.utils import append_jsonl, sanitize_tool_result_for_log, utc_now_iso
 
 log = logging.getLogger(__name__)
 _PROCESSING_PREFERENCES: dict = {}  # each source's processingPreferences per exact engine build and source id
@@ -575,6 +576,8 @@ class _ModelInvocation:
 
     def __init__(self, target: dict, payload: dict, parameters: dict):
         self.target, self.payload = target, payload
+        standard = parameters.get("_processing_submission") == "standard"
+        self.standard_retry = standard_retry_attempt() if standard else None
         self.model_turn_state = parameters.get("model_turn_state")
         self.role = str(parameters.get("model_role") or "")
         self.output_reserve = int(parameters.get("max_tokens") or 0)
@@ -729,7 +732,9 @@ class _ModelInvocation:
                          manifest={"invocation_id": self.invocation_id, "request_ref": self.request_ref,
                                    "model_role": self.role, **self.engine_binding(),
                                    "capture_failure_evidence": self.capture_failure_evidence,
-                                   "capture_effort_evidence": self.capture_effort_evidence})["manifest_ref"]
+                                   "capture_effort_evidence": self.capture_effort_evidence,
+                                   **({} if self.standard_retry is None
+                                      else {"standard_retry": self.standard_retry})})["manifest_ref"]
             host_step("daemon_upload")
         except ClaudexorUnavailable as error:
             raise ClaudexorModelNotDispatched({"code": error.code, "message": str(error)}, model_role=self.role) from None
@@ -827,13 +832,15 @@ class _ModelInvocation:
                 log.warning("Model custody observer unavailable: %s", type(error).__name__)
 
     def error(self, problem: dict | None, detail: dict | None = None, *, unknown: bool = False, rejoinable: bool = False):
-        route = ((detail or {}).get("dispatch") or {}).get("route") or {}
+        dispatch = (detail or {}).get("dispatch") or {}
         cls = ClaudexorModelError if unknown else ClaudexorModelNotDispatched
         if not unknown:  # an engine refusal on a limit asks the subscription census for a read
             _note_limit_failure(problem)
         error = cls(problem or {"code": "model_operation_failed", "message": "The engine returned no model result."}, model_role=self.role,
-                   operation_id=self.operation_id, route=route, unknown=unknown, same_operation_recoverable=rejoinable)
-        dispatch = (detail or {}).get("dispatch") or {}
+                   operation_id=self.operation_id, route=dispatch.get("route") or {}, unknown=unknown,
+                   same_operation_recoverable=rejoinable)
+        # The engine's typed answer, its body lost too.
+        error.provider_response_received = dispatch.get("state") == "response_received"
         error.dispatch_not_started = bool(self.operation_id and detail and detail.get("id") == self.operation_id
                                           and detail.get("state") == "failed" and dispatch.get("state") == "not_started"
                                           and dispatch.get("startedAt") is None)
@@ -867,6 +874,9 @@ class _ModelInvocation:
                     detail = self.gateway.get_model_operation(self.operation_id, timeout_sec=min(self.timeout, _READ_TIMEOUT_SEC))
                 self.detail = detail
                 self.observe_operation()
+                answered = (detail.get("dispatch") or {}).get("state") == "response_received"
+                if self.standard_retry is not None and answered:
+                    note_standard_retry_answer()  # the engine's typed answer on this very operation, whatever its body
                 if self.outage_episode is not None:
                     self._control_outage(recovered=True)
                 if detail.get("state") not in {"queued", "running"}:
@@ -1420,76 +1430,10 @@ def chat_claudexor(target: dict, messages: list, tools: list | None, **parameter
 
 
 def recover_model_attempt(drive_root, row: dict, *, gateway_factory=None):
-    """Read retained receipts offline; without terminal facts (custody's ``TERMINAL_STATES``, ``interrupted`` too), read the
-    exact operation. Missing/live/unknown custody defers, unknown dispatch abandons at unknown price; never create or cancel.
-    An operation created on a remote engine is read only there: ``gateway_factory(request)`` opens its recorded engine (the
-    caller's own probe policy, Retry-After included), else ``run_gateway`` does."""
-    from ouroboros.delegate_custody import TERMINAL_STATES
-    from ouroboros.observability import call_manifest_path, read_call_payload
-    task_id, attempt_id = str(row.get("task_id") or ""), str(row.get("attempt_id") or "")
-    call_id = f"{attempt_id}_model_response"
-    manifest, payload = {}, {}
-    try:
-        manifest, payload, _ = read_call_payload(drive_root, task_id=task_id, call_id=call_id)
-    except FileNotFoundError:
-        pass
-    if manifest and manifest.get("invocation_id") != attempt_id:
-        return None
-    request = read_json_dict(call_manifest_path(drive_root, task_id, f"{attempt_id}_model_request")) or {}
-    if request and (request.get("invocation_id") != attempt_id or request.get("task_id") != task_id):
-        return None
-    operation_id = manifest.get("operation_id") or request.get("operation_id")
-    if not operation_id or (request.get("operation_id") and request["operation_id"] != operation_id):
-        return None
-    operation_state, dispatch_state = manifest.get("operation_state"), manifest.get("dispatch_state")
-    image = request.get("request_kind") == "image"
-    raw = payload.get("result_json_utf8") if isinstance(payload, dict) else None
-    from ouroboros.execution_domain import is_remote_ref, run_gateway
+    """Restart reconciliation of one model operation (``claudexor_model_recovery``), on this engine's owned reader."""
+    from ouroboros.claudexor_model_recovery import recover_model_attempt as recover
 
-    gateway, remote = None, is_remote_ref(request.get("engine_ref"))
-    try:
-        if (operation_state not in TERMINAL_STATES or not dispatch_state
-                or (raw is None and (image or dispatch_state == "response_received"))):
-            # The engine this operation was created on, never another (``remote_engines``).
-            gateway = ((gateway_factory or (lambda bound: run_gateway(bound, read_owned_gateway)))(request) if remote
-                       else (gateway_factory or read_owned_gateway)())
-            detail = gateway.get_model_operation(operation_id, timeout_sec=_READ_TIMEOUT_SEC)
-            operation_state = detail.get("state")
-            dispatch_state = (detail.get("dispatch") or {}).get("state")
-            if operation_state not in TERMINAL_STATES:
-                return None
-            response = detail.get("response") or {}
-            response_ref = response.get("ref") or manifest.get("response_ref") or {}
-            if raw is None and response.get("state") == "ready":
-                raw = gateway.get_model_result(operation_id, expected_ref=response_ref,
-                                               timeout_sec=_READ_TIMEOUT_SEC, raw_bytes=True).decode("utf-8")
-            payload = {"result_json_utf8": raw} if raw is not None else {"operation": detail}
-            persist_call(drive_root, task_id=task_id, call_id=call_id,
-                         call_type="llm_claudexor_response", payload=payload, keep_raw=True,
-                         manifest={"operation_id": operation_id, "invocation_id": attempt_id,
-                                   "response_ref": response_ref, "operation_state": operation_state,
-                                   "dispatch_state": dispatch_state,
-                                   "request_kind": request.get("request_kind", "chat")})
-            # Image ACK belongs to its artifact consumer AFTER ledger reconciliation.
-            # Terminal maintenance retains the receipt but cannot claim artifact custody.
-            if not image and raw is not None and response.get("state") == "ready":
-                try:
-                    gateway.acknowledge_model_result(operation_id, response_ref["sha256"])
-                except Exception:
-                    log.debug("Recovered model response retained without ACK", exc_info=True)
-        if dispatch_state == "not_started":
-            return "released", {}, None, False
-        if raw is None or (not image and dispatch_state != "response_received"):
-            return "abandoned", {}, None, False
-        result = json.loads(raw)
-        outcomes = {"completed", "failed", "unknown"} if image else {"completed", "incomplete", "failed"}
-        if not isinstance(result, dict) or result.get("outcome") not in outcomes:
-            return "abandoned", {}, None, False
-        usage, cost, final = _usage(result, row.get("effort"), request_kind=request.get("request_kind", "chat"))
-        return "settled", usage, cost, final
-    finally:
-        if gateway is not None and (gateway_factory is None or remote):
-            gateway.close()
+    return recover(drive_root, row, gateway_factory=gateway_factory, owned=read_owned_gateway)
 
 
 async def chat_claudexor_async(target: dict, messages: list, tools: list | None, **parameters: Any) -> tuple[dict, dict]:

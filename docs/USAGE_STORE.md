@@ -533,6 +533,11 @@ unknown write rate or a non-finite amount leaves the bound unknown), settles an 
 OpenRouter, OpenCode Go Chat or the Z.ai Coding Plan, nor where settlement's one verdict (`cost_evidence.tariff_pricing`)
 finds the text counts cannot carry the bill: a provider-run tool asked or reported, media, a special or conflicting processing mode,
 a partial bill, a missing or contradicted total, or reads and writes beyond it.
+The client returns the last top-level `service_tier` of a Chat stream, including an explicit null.
+On success without a usable manual tariff (`manual_pricing.pinned`), that field alone supplies the tier.
+With a usable tariff or on failure (including an error finish), `StreamTiers` also contributes frame reports;
+conflicting tiers give `mixed`. For example, on OpenAI with a usable tariff, a billed `priority` followed by
+null leaves `priority` in the ledger and `fast` in both `processing` receipts. The public `service_tier` stays null.
 Older unflagged rows are neither guessed nor repriced; an OpenRouter one whose binding names a non-public
 endpoint is not split by public ratios either.
 

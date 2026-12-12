@@ -697,18 +697,13 @@ def _decision_turn_metadata(ctx: Any, chat_id: int, client_message_id: str, task
         md["client_message_id"] = client_message_id
     from ouroboros.chat_annotations import receipt_source_room, routing_source_address
     from ouroboros.chat_references import TURN_ADDRESS
+    from ouroboros.routing_wait import message_routing_acts, routing_contract_for_turn
+
     ref = md.get("origin_message_ref")
     source_room = receipt_source_room(ref, client_message_id, chat_id)
-    routing_contract = {
-        "llm_first": True,
-        "source_lane": "main" if is_main_lane else "project",
-        **({"source_chat_id": source_room} if client_message_id else {}),
-        "valid_actions": [
-            "answer_inline", "tell_task", "start_task", "move_to_project", "continue_task",
-        ],
-        # Unknown, never none: the roots of this chat and of Main could not be read now.
-        **({"live_roots_unavailable": roots.gap} if roots.gap else {}),
-    }
+    routing_contract = routing_contract_for_turn(
+        source_lane="main" if is_main_lane else "project",
+        source_chat_id=source_room if client_message_id else None, live_roots_gap=roots.gap)
     if fallback := md.pop("work_reply_fallback", None):
         from ouroboros.work_reply import FALLBACK_RULE
 
@@ -717,7 +712,6 @@ def _decision_turn_metadata(ctx: Any, chat_id: int, client_message_id: str, task
 
     if new_work_carriers(md.get("new_work")):  # its acceptance's answer; the seed turns it into the turn's carriers
         routing_contract["new_work"] = {"rule": NEW_WORK_RULE}
-    from ouroboros.routing_wait import message_routing_acts
     try:
         address = routing_source_address(ref, source_room, client_message_id)
         acts = ([] if md.get("origin_suppressed") or (not address and md.get(TURN_ADDRESS)) else

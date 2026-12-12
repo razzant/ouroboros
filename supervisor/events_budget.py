@@ -67,17 +67,6 @@ def _handle_llm_usage(evt: Dict[str, Any], ctx: Any) -> None:
             # the RUNNING record only fills a gap an older or partial emitter
             # left (emitter-supplied values win).
             _task = _m.get("task") if isinstance(_m.get("task"), dict) else {}
-            # The newest receipt of the work's own calls (the loop's), so its card says what ran beside what was
-            # chosen; a helper's or a review's call reports under its own id and never lands here. A call that
-            # asked no tier has no receipt: an older call's must not speak for it.
-            _receipt = usage.get("processing")
-            if evt.get("source") == "loop" and _tid == str(_task.get("id") or _tid):
-                from ouroboros.lead_fact import RECEIPT_FIELDS
-
-                if isinstance(_receipt, dict):
-                    _m["processing_last"] = {key: copy.deepcopy(_receipt[key]) for key in RECEIPT_FIELDS if key in _receipt}
-                else:
-                    _m.pop("processing_last", None)
             for _field in (
                 "root_task_id", "parent_task_id", "delegation_role",
                 "task_group_id", "requested_model_lane", "effective_model_lane",
@@ -178,6 +167,27 @@ def _handle_llm_usage(evt: Dict[str, Any], ctx: Any) -> None:
         ctx.bridge.push_log(usage_event)
     except Exception:
         log.debug("Failed to forward llm_usage to live logs", exc_info=True)
+
+
+def _handle_processing_standard_retry(evt: Dict[str, Any], ctx: Any) -> None:
+    """The provider answered this work's own Standard retry (``llm_observability.standard_retry_marker``), whose
+    worker stored it first (``terminal_projection.mark_standard_retry``), an ended attempt's too. The store takes it
+    here when that worker could not, and an ending's card is repainted here once, the repaint its worker owed or this
+    write's own. The live card reads that stored fact (``gateway.state``): the write moves the store's revision, so no
+    queue row copies it. Another attempt's frame and a repeated one change nothing."""
+    task_id, attempt = str(evt.get("task_id") or ""), evt.get("task_attempt")
+    if not task_id or type(attempt) is not int or attempt < 0:  # a direct or Presence turn's first stored attempt is 0
+        return
+    from ouroboros.terminal_projection import mark_standard_retry
+    from supervisor.queue import _queue_lock
+
+    with _queue_lock:  # a forked child's canonical store
+        meta = (getattr(ctx, "RUNNING", None) or {}).get(task_id)
+        task = meta.get("task") if isinstance(meta, dict) and isinstance(meta.get("task"), dict) else next(
+            (row for row in getattr(ctx, "PENDING", None) or () if isinstance(row, dict) and row.get("id") == task_id), {})
+        root = task.get("budget_drive_root") or getattr(ctx, "DRIVE_ROOT", None)
+    if root:
+        mark_standard_retry(root, task_id, attempt)
 
 
 @contextmanager

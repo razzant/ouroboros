@@ -230,6 +230,7 @@ def _chat_record(
     require_write: bool = False,
     room_echo: bool = False,
     reply_attempt: Optional[int] = None,  # the attempt that wrote an outgoing row's words, as its producer stamped it
+    task_attempt: Optional[int] = None,  # the attempt whose answer an outgoing row is, as its producer stamped the frame
 ) -> Tuple[Any, Optional[dict]]:
     """``(root, the chat row as every reader expects it)``; ``(None, None)`` without a data root."""
     from supervisor import message_bus
@@ -320,9 +321,11 @@ def _chat_record(
                     record[key] = dict(meta[key])
         if direction == "out" and meta.get("logical_room_chat_id") == 1:
             record["logical_room_chat_id"] = 1
-        if (direction == "out" and record_type != "relay_entry" and record.get("role") != "system"
-                and type(reply_attempt) is int and reply_attempt >= 0):  # the host's words have no author attempt
-            record["reply_attempt"] = reply_attempt  # a first attempt's is 0 (``ToolContext.authoring_attempt``)
+        if direction == "out" and record_type != "relay_entry" and record.get("role") != "system":  # host words: neither
+            if type(reply_attempt) is int and reply_attempt >= 0:
+                record["reply_attempt"] = reply_attempt  # a first attempt's is 0 (``ToolContext.authoring_attempt``)
+            if type(task_attempt) is int and task_attempt >= 0:  # its own ending's attempt (``recorded_attempt``)
+                record["task_attempt"] = task_attempt
         if direction == "out" and task_id and record_type != "relay_entry" and "reply_to" not in meta:
             from ouroboros.chat_references import origin_reply
             meta["reply_to"] = origin_reply(root, task_id, meta, chat_id=chat_id, display_row={**meta, **record, "quiz": quiz})

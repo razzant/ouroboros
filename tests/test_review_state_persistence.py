@@ -374,9 +374,19 @@ def test_expiration_callers_skip_reads_but_persist_real_expiration(tmp_path, mon
         return (pending_round_attempt(ctx, root=repo, retry_key="round") if tool == "review_change"
                 else _check_overlapping_review_attempt(ctx))
 
-    assert read() is not None and writes == []
+    before = _path(ctx.drive_root).read_bytes()
+    pending = read()
+    if tool == "review_change":
+        assert pending is not None  # the change reader exposes the open row directly
+    else:
+        # An empty commit preparation is an exact-retry peer, not an index hold.
+        assert pending is None and not ctx._review_resume_pending
+        assert ctx._review_open_peers == store.load_state(ctx.drive_root).attempts
+    assert writes == [] and _path(ctx.drive_root).read_bytes() == before
     monkeypatch.setattr(store, "_utc_now", lambda: "2026-10-09T10:00:00+00:00")
     assert read() is None and writes == [_path(ctx.drive_root)]
     expired = store.load_state(ctx.drive_root).attempts[0]
     assert expired.status == "failed" and expired.phase == "expired"
     assert read() is None and writes == [_path(ctx.drive_root)]
+    if tool == "commit_reviewed":
+        assert ctx._review_open_peers == []

@@ -16,8 +16,9 @@ from __future__ import annotations
 
 import os
 import time
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass, field
+from functools import partial
 from typing import Any, Dict, List, Literal, Optional, Tuple
 
 from supervisor import git_ops as _g
@@ -46,19 +47,20 @@ def _git_run(
     cmd: List[str], *, cwd: Optional[str] = None,
     extra_env: Optional[Dict[str, str]] = None,
     timeout: float = _GIT_RUN_TIMEOUT_SEC, require_settled: bool = False,
-) -> Tuple[int, str, str]:
+    text: bool = True, input_data: bytes | None = None,
+) -> Tuple[int, str | bytes, str]:
     """Run a git command with an optional cwd / extra env (e.g. GIT_INDEX_FILE), WITHOUT
     the REPO_DIR pin and index-repair retry of ``git_capture``. For merge-planning in a
     temp index / temp worktree only — never the live-repo control path. BOUNDED: reuses
     ``git_ops._run_git_process_bounded`` (timeout + process-group kill), so a hung git
-    can never wedge the update lock; a timeout returns ``(FETCH_TIMEOUT_RC, "", msg)``."""
-    env = dict(os.environ)
-    if extra_env:
-        env.update(extra_env)
+    can never wedge the update lock. ``text=False`` preserves raw path bytes on stdin/stdout."""
+    env = _g.host_git_env({**os.environ, **(extra_env or {})})
     rc, out, err = _g._run_git_process_bounded(
-        cmd, timeout=timeout, cwd=cwd or _g.REPO_DIR, env=_g.host_git_env(env), text=True,
+        cmd, timeout=timeout, cwd=cwd or _g.REPO_DIR, env=env, text=text, input_data=input_data,
         **({"require_settled": True} if require_settled else {}),
     )
+    if not text:
+        return rc, out, err.decode("utf-8", "replace").strip()
     return rc, str(out or "").strip(), str(err or "").strip()
 
 
@@ -142,34 +144,36 @@ def quarantine_corrupt_update_tx_marker() -> Dict[str, Any]:
 
 
 def worktree_snapshot_tree(base_ref: str, *, cwd: Optional[str] = None) -> Tuple[str, str]:
-    """Serialize the LIVE worktree (tracked edits, deletions, untracked files —
-    conflict markers as plain file content) into a tree object via a PRIVATE
-    index. The repository's real index (which may hold unmerged conflict stages
-    that ``git write-tree`` refuses to serialize) and the worktree itself are
-    never touched. Returns ``(tree_sha, error)``."""
+    """Serialize tracked edits, deletions and nonignored untracked files, with
+    conflict markers as plain content, as ``(tree_sha, error)``. A private index
+    seeded by base_ref leaves the worktree and real (possibly unmerged) index alone."""
     import tempfile
 
     fd, tmp_index_path = tempfile.mkstemp(prefix="ouro-snapshot-index-")
     os.close(fd)
     # `git read-tree` wants a NON-existent index path.
     os.unlink(tmp_index_path)
-    env = {"GIT_INDEX_FILE": tmp_index_path}
+    git = partial(_git_run, cwd=cwd, extra_env={"GIT_INDEX_FILE": tmp_index_path, "GIT_LITERAL_PATHSPECS": "0"})
     try:
-        rc_r, _ro, read_error = _git_run(["git", "read-tree", base_ref], cwd=cwd, extra_env=env)
-        if rc_r != 0:
-            return "", read_error or f"read-tree {base_ref[:12]} failed"
-        rc_a, _ao, add_error = _git_run(["git", "add", "-A"], cwd=cwd, extra_env=env)
-        if rc_a != 0:
-            return "", add_error or "git add -A failed"
-        rc_w, tree, write_error = _git_run(["git", "write-tree"], cwd=cwd, extra_env=env)
-        if rc_w != 0 or not tree:
-            return "", write_error or "git write-tree failed"
-        return tree, ""
+        for args in (["read-tree", base_ref], ["add", "-A"]):
+            rc, _, error = git(["git", *args])
+            if rc:
+                return "", error or f"git {args[0]} {args[1][:12]} failed"
+        # Git may silently skip ignore=all submodules in add -A. Read their live HEADs through
+        # update-index on exact private-index entries, keeping paths relative to cwd even with the whole-tree :/ match.
+        rc, rows, error = git(["git", "ls-files", "-t", "--stage", "-z", "--", ":/"], text=False)
+        if rc:
+            return "", error or "git ls-files failed"
+        gitlinks = b"".join(row.partition(b"\t")[2] + b"\0" for row in rows.split(b"\0") if row.startswith(b"H 160000 "))
+        if gitlinks:
+            rc, _, error = git(["git", "update-index", "--remove", "-z", "--stdin"], text=False, input_data=gitlinks)
+            if rc:
+                return "", error or "git update-index of live submodules failed"
+        rc, tree, error = git(["git", "write-tree"])
+        return ("", error or "git write-tree failed") if rc or not tree else (tree, "")
     finally:
-        try:
+        with suppress(OSError):
             os.unlink(tmp_index_path)
-        except OSError:
-            pass
 
 
 def live_unmerged_paths() -> Optional[List[str]]:

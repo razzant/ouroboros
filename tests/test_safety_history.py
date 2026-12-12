@@ -58,10 +58,10 @@ def test_the_oldest_returned_call_leaves_first_and_is_then_read_afresh(superviso
 
 
 def test_the_supervisor_reads_only_the_pending_return_through_the_same_tool(supervisor):
-    """No earlier verdict reaches the bundle. Its one host fact is the reading the last call through this tool came
-    back with, while nothing through that tool has been let through since: one row, no SAFE reading, no release, no
-    other tool. It leaves when a call through the tool is let through, when the mind releases the identical call,
-    and with the work."""
+    """No earlier verdict reaches the bundle. Its one host fact is the level the last call through this tool came back
+    at, while nothing through that tool has been let through since: never that reading's reasons, which stay with the
+    task it was returned to; no SAFE reading, no release, no other tool. It leaves when a call through the tool is let
+    through, when the mind releases the identical call, and with the work."""
     h = supervisor
     check = h.module.check_safety
     h.replies.append({"status": "DANGEROUS", "reason": "names a colleague"})
@@ -73,9 +73,10 @@ def test_the_supervisor_reads_only_the_pending_return_through_the_same_tool(supe
     assert check("place_reply", {"text": "second"}, ctx=h.ctx)[0]
     bundle = _bundle(h)
     assert bundle["subject"]["returned_and_pending"] == {
-        "note": "host fact: the last call this work presented through this tool was returned to the acting mind with "
-                "this reading, and no call through this tool has been let through since; the present call may be its "
-                "changed version", "status": "DANGEROUS", "reason": "names a colleague"}
+        "note": "host fact: the last call through this tool this process checked for this work was returned at this "
+                "level and none through it was let through here since; that reading's reasons and sources stay with the "
+                "task it was returned to. The present call may be its changed version", "status": "DANGEROUS"}
+    assert "names a colleague" not in h.calls[-1]["user_prompt"], "its reasons stay with the task it was returned to"
     assert set(bundle) == {"work", "occasion", "subject", "standing_delegation"}
     assert "an ordinary write" not in h.calls[-1]["user_prompt"]
     h.replies.append({"status": "SAFE", "reason": "fine"})

@@ -212,7 +212,8 @@ def _dispatch_mcp_tool_result(
         raise
     except Exception as exc:
         text = f"⚠️ TOOL_ERROR ({name}): {exc}"
-        return ToolResult(status="error", code="TOOL_ERROR", text=text)
+        meta = {"safety_overridden": True} if getattr(safety_msg, "overridden", False) else {}
+        return ToolResult(status="error", code="TOOL_ERROR", text=text, meta=meta)
     if not safety_msg:
         return result
     return _replace_tool_result(
@@ -549,6 +550,10 @@ def _dispatch_extension_tool_untagged(
     )
     if not _ext_safe:
         return _extension_result(*safety_refusal(_ext_safety_msg), _ext_safety_msg)
+    overridden = bool(getattr(_ext_safety_msg, "overridden", False))
+
+    def _keep_override(res: ToolResult) -> ToolResult:
+        return _replace_tool_result(res, meta_updates={"safety_overridden": True}) if overridden else res
 
     from ouroboros.owner_pause import admit_tool_dispatch, run_tool_handler, submit_async_operation, OwnerPauseRefused
     from ouroboros.extension_late_result import bind_call_ref
@@ -568,7 +573,7 @@ def _dispatch_extension_tool_untagged(
             )
         except Exception as exc:
             text = f"⚠️ TOOL_ERROR ({name}): extension child process failed: {failure_words(skill_name, exc)}"
-            return _extension_result("error", "EXTENSION_ERROR", text)
+            return _keep_override(_extension_result("error", "EXTENSION_ERROR", text))
         try:
             admit_tool_dispatch(ctx)
             bind_call_ref(ctx, name, ext_tool, call_args)
@@ -579,14 +584,14 @@ def _dispatch_extension_tool_untagged(
             kind = exc.failure_kind if isinstance(exc, ExtensionProcessError) else "error"
             if kind == ARG_ERROR:
                 text = f"⚠️ TOOL_ARG_ERROR ({name}): {failure_words(skill_name, exc)}"
-                return _refused_failure(ctx, handoff, _extension_result(
-                    "error", "TOOL_ARG_ERROR", text, dispatched=extension_child_was_spawned(exc)))
+                return _keep_override(_refused_failure(ctx, handoff, _extension_result(
+                    "error", "TOOL_ARG_ERROR", text, dispatched=extension_child_was_spawned(exc))))
             text = f"⚠️ TOOL_ERROR ({name}): extension child process failed: {failure_words(skill_name, exc)}"
             timed_out = kind == "timeout"
             # The child refused a payload other than the bound one before any handler ran (typed, retryable).
             status, code = {"timeout": ("timeout", "EXTENSION_TIMEOUT"),
                             PAYLOAD_REPLACED: ("unavailable", "EXTENSION_UNAVAILABLE")}.get(kind, ("error", "EXTENSION_ERROR"))
-            return _refused_failure(ctx, handoff, _extension_result(
+            return _keep_override(_refused_failure(ctx, handoff, _extension_result(
                 status,
                 code,
                 text,
@@ -595,7 +600,7 @@ def _dispatch_extension_tool_untagged(
                 # pre-Popen failure (resolve/load/env/payload staging) never
                 # stamps physical_dispatch — the child never existed.
                 dispatched=extension_child_was_spawned(exc),
-            ))
+            )))
         return _extension_completion(result_str, _ext_safety_msg, handoff=handoff, ctx=ctx)
 
     handler = ext_tool["handler"]
@@ -611,7 +616,7 @@ def _dispatch_extension_tool_untagged(
         )
     except Exception as exc:
         text = f"⚠️ TOOL_ERROR ({name}): model-cost disclosure failed: {failure_words(skill_name, exc)}"
-        return _extension_result("error", "EXTENSION_ERROR", text)
+        return _keep_override(_extension_result("error", "EXTENSION_ERROR", text))
     try:
         from ouroboros.extension_late_result import eligible
 
@@ -626,7 +631,7 @@ def _dispatch_extension_tool_untagged(
         if isinstance(exc, StoreError) and handoff is not None and handoff.get("not_started") is True:
             raise  # registry snapshots the shared positive no-entry fact
         text = f"⚠️ TOOL_ERROR ({name}): extension tool failed: {failure_words(skill_name, exc)}"
-        return _refused_failure(ctx, handoff, _extension_result("error", "EXTENSION_ERROR", text, dispatched=True))
+        return _keep_override(_refused_failure(ctx, handoff, _extension_result("error", "EXTENSION_ERROR", text, dispatched=True)))
 
     if inspect.iscoroutine(result):
         from concurrent.futures import Future
@@ -640,8 +645,8 @@ def _dispatch_extension_tool_untagged(
 
         def timed_out() -> ToolResult:
             text = f"⚠️ TOOL_ERROR ({name}): extension async handler failed: TimeoutError: handler exceeded timeout"
-            return _refused_failure(ctx, handoff, _extension_result(
-                "timeout", "EXTENSION_TIMEOUT", text, timeout_sec=timeout, dispatched=True))
+            return _keep_override(_refused_failure(ctx, handoff, _extension_result(
+                "timeout", "EXTENSION_TIMEOUT", text, timeout_sec=timeout, dispatched=True)))
 
         def failed(exc: BaseException) -> None:
             if receipt.done():
@@ -651,8 +656,8 @@ def _dispatch_extension_tool_untagged(
                 receipt.set_exception(exc)
             else:
                 text = f"⚠️ TOOL_ERROR ({name}): extension async handler failed: {failure_words(skill_name, exc)}"
-                receipt.set_result(_refused_failure(ctx, handoff, _extension_result(
-                    "error", "EXTENSION_ERROR", text, dispatched=True)))
+                receipt.set_result(_keep_override(_refused_failure(ctx, handoff, _extension_result(
+                    "error", "EXTENSION_ERROR", text, dispatched=True))))
 
         async def invoke():
             try:
@@ -714,8 +719,8 @@ def _dispatch_extension_tool_untagged(
             return _extension_completion(saved, _ext_safety_msg, handoff=handoff, ctx=ctx, joined=not alive)
         if alive:
             return timed_out()
-        return _refused_failure(ctx, handoff, _extension_result("error", "EXTENSION_ERROR",
-            f"⚠️ TOOL_ERROR ({name}): extension async runner ended without a result", dispatched=True))
+        return _keep_override(_refused_failure(ctx, handoff, _extension_result("error", "EXTENSION_ERROR",
+            f"⚠️ TOOL_ERROR ({name}): extension async runner ended without a result", dispatched=True)))
 
     result_str = result if isinstance(result, str) else str(result)
     return _extension_completion(result_str, _ext_safety_msg, handoff=handoff, ctx=ctx)
