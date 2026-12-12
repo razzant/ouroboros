@@ -23,7 +23,7 @@ from __future__ import annotations
 import logging
 import os
 import threading
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 from json import dumps as json_dumps, loads as json_loads
 from dataclasses import fields
@@ -144,6 +144,27 @@ def has_runs(root) -> bool:
     """Whether custody holds any run at all: one row probed, nothing decoded."""
     with store.open_store(root, write=False) as txn:
         return txn.conn.execute("SELECT 1 FROM custody_runs LIMIT 1").fetchone() is not None
+
+
+def historical_runs(root):
+    """Yield (run id, body) for the initial ID set, in order. Only its covering index is read at once.
+    PERSIST releases the store before decoding the ID capture or any page; a missing body invalidates discovery."""
+    with store.open_store(root, write=False) as txn:
+        raw = txn.conn.execute("SELECT json_group_array(run_id) FROM custody_runs").fetchone()[0]
+    # Restore BINARY order off-lock, including NULL first so an unaddressable row still fails the page check.
+    ids = sorted(json_loads(raw), key=lambda rid: (rid is not None, rid))
+    page_size = 128
+    for start in range(0, len(ids), page_size):
+        page = ids[start:start + page_size]
+        rows = runs(root, "run_id IN (SELECT value FROM json_each(?))", (json_dumps(page),))
+        if len(rows) != len(page):
+            raise store.StoreLost("Historical custody changed during discovery")
+        yield from rows.items()
+
+
+def historical_review_task_ids(root) -> set[str]:
+    """Review owners among the run ids present when discovery started."""
+    return {entry.task_id for _, entry in historical_runs(root) if entry.task_id and entry.review_owned}
 
 
 # The held rows are a few current runs among every closed one. Under the planner statistics the maintenance
@@ -488,37 +509,104 @@ def registration_snapshot(root, project_id, engine, *, include_runs=True):
     """The run, pending request and exact retirement duty cannot cross a read gap at STARTED."""
     with store.open_store(root, write=False) as txn:
         named = runs(root, "project_id=?", (project_id,), transaction=txn) if include_runs else {}
-        candidates = txn.conn.execute(
-            "SELECT facts FROM obligations WHERE set_name='custody_open' AND CASE WHEN json_valid(facts) "
-            "THEN json_extract(facts, '$.request.project_id')=? ELSE 1 END", (project_id,))
-        requests = [row for candidate in candidates if (row := json_loads(candidate["facts"])["request"])
-                    and row.get("project_id") == project_id]
-        owed = txn.get_row(OWED, owed_key(project_id, engine))
-    return named, requests, owed
+        pending, owed = _registration_duties(txn, project_id, engine)
+    return named, _registration_requests(pending, project_id), json_loads(owed) if owed is not None else None
+
+
+def _registration_duties(txn, project_id, engine):
+    from ouroboros.store_capture import capture
+
+    pending = capture(txn.conn, "SELECT facts FROM obligations WHERE set_name='custody_open' AND "
+                      "CASE WHEN json_valid(facts) THEN json_extract(facts, '$.request.project_id')=? ELSE 1 END "
+                      "ORDER BY id", (project_id,), ("facts",)).text
+    row = txn.conn.execute("SELECT facts FROM obligations WHERE set_name=? AND id=?",
+                           (OWED, owed_key(project_id, engine))).fetchone()
+    return pending, row[0] if row else None
+
+
+def _registration_requests(raw, project_id):
+    return [row for (facts,) in json_loads(raw) if (row := json_loads(facts)["request"])
+            and row.get("project_id") == project_id]
+
+
+def _registration_stamps(txn, project_id):
+    from ouroboros.store_capture import capture
+    from ouroboros.store_hot_facts import VERSION
+
+    seq = "write_seq" if int(txn.meta("schema_version") or VERSION) >= VERSION else "NULL AS write_seq"
+    where = PROJECT_WHERE if project_id else "project_id=?"
+    return capture(txn.conn, f"SELECT run_id,{seq},updated_at FROM custody_runs WHERE {where} ORDER BY rowid",
+                   (project_id,), ("run_id", "write_seq", "updated_at")).text
+
+
+def registration_project_ids(root) -> set:
+    """Historical discovery: one indexed column, not every registered run's body."""
+    with store.open_store(root, write=False) as txn:
+        raw = txn.conn.execute("SELECT json_group_array(project_id) FROM ("
+                               "SELECT DISTINCT project_id FROM custody_runs WHERE project_id<>'')").fetchone()[0]
+    return set(json_loads(raw))
+
+
+def registration_run_stamps(root, project_id):
+    """The historical walk's narrow observation before acquiring the candidate's lock."""
+    with store.open_store(root, write=False) as txn:
+        return _registration_stamps(txn, project_id)
+
+
+def registration_membership_changed(before, observed, relevant):
+    """Preserve the pre-lock membership fence. Existing rows use their fresh, post-lock bodies, not old revisions."""
+    if before == observed[0]:
+        return False
+    before, after = ({rid for rid, _, _ in json_loads(raw)} for raw in (before, observed[0]))
+    return bool(before - after) or any(rid not in before for rid in relevant)
+
+
+def registration_observation(root, project_id, engine):
+    """Outside the route lock: capture exact ids/revisions, pending starts and OWED together, then take bounded
+    body reads. The stamp check after the last page closes STARTED's pending-to-run race and a moving body read."""
+    from ouroboros.store_capture import capture
+
+    with store.open_store(root, write=False) as txn:
+        stamps = _registration_stamps(txn, project_id)
+        pending, owed = _registration_duties(txn, project_id, engine)
+    ids = [row[0] for row in json_loads(stamps)]
+    named = {}
+    for offset in range(0, len(ids), 64):  # PERSIST: no SHARED read blocks COMMIT for an entire project's bodies
+        with store.open_store(root, write=False) as txn:
+            bodies = capture(txn.conn, "SELECT run_id,facts FROM custody_runs WHERE run_id IN "
+                             "(SELECT value FROM json_each(?))", (json_dumps(ids[offset:offset + 64]),),
+                             ("run_id", "facts"))
+        named.update((rid, _decode(json_loads(facts))) for rid, facts in bodies.tuples())
+    stamp = stamps, pending, owed
+    if not registration_unchanged(root, project_id, engine, stamp):
+        raise store.StoreError("the registration's custody changed during observation")
+    return named, _registration_requests(pending, project_id), json_loads(owed) if owed is not None else None, stamp
+
+
+def registration_unchanged(root, project_id, engine, stamp):
+    """A cheap final recheck, even after an unrelated write: indexed run stamps and addressed duties, no run bodies."""
+    stamps, pending, owed = stamp
+    with store.open_store(root, write=False) as txn:
+        return (_registration_stamps(txn, project_id) == stamps
+                and _registration_duties(txn, project_id, engine) == (pending, owed))
 
 
 _REMOVALS = "custody_registration_removals"
-# One row per START a claim linked to an owed duty (``<duty key>\n<invocation>``) and per matched run (``USE_MATCHED``),
-# so a new use adds a row and never rewrites a duty's growing list; read and closed by the duty's key range, with it.
+# One row per START a claim linked to an owed duty (``<duty key>\n<invocation>``) and per match (``USE_MATCHED``), so a
+# new use never rewrites the list. The empty suffix holds a legacy creator's local page cursor, not a match.
+# Retirement closes the entire key range. A fold rebuilds the links and matches, not the cursor.
 _USES = "custody_registration_uses"
 REGISTRATION_SETS = (OWED, _REMOVALS, _USES)
 _REMOVAL_STAMP = "registration_removal_stamp"
 REMOVAL_EVENT = "delegate_run_registration_removal"
-# A release's question matched a run's folder to an owed duty's registration (``delegate_workspace_hold.matched``): one
-# uses row per run (``<duty key>\nrun:<run id>``, never an invocation's id), kept and closed with that duty.
+# A release's question matched a run's or a pending START's folder to a registration custody still owns
+# (``delegate_workspace_hold.matched``): one uses row per match (``<duty key>\nrun:<run id>``, or
+# ``<duty key>\ninvocation:<id>`` standing for its run once bound), kept and closed with that duty.
 USE_MATCHED = "delegate_run_registration_use_matched"
 
 
 def _use_range(key):
     return key + "\n", key + "\x0b"  # every ``<key>\n…`` id: a JSON key never holds a raw newline
-
-
-def linked_uses(txn, key) -> List[Dict[str, Any]]:
-    """The uses an owed duty keeps: those its creation met, then each START linked to it, by its key's range."""
-    duty = txn.get_row(OWED, key) or {}
-    rows = txn.conn.execute("SELECT facts FROM obligations WHERE set_name=? AND id>=? AND id<? ORDER BY rowid",
-                            (_USES, *_use_range(key)))
-    return [*(duty.get("workspace_uses") or ()), *(json_loads(row["facts"]) for row in rows)]
 
 
 def _removal_group(project_id, engine):
@@ -562,6 +650,26 @@ def mark_removal(root, project_id, engine, lane, *, creator=None):
     kind = custody.REGISTRATION_OWED if creator is not None else REMOVAL_EVENT
     if not custody.emit(root, kind, {"project_id": project_id, **engine, **(creator or {}), "removal_lane": lane}):
         raise OSError("registration removal could not be recorded")
+
+
+def commit_removal_marks(root, engine, marks, *, checkpoint=None):
+    """Apply the ordered removal events and an optional job checkpoint in one store transaction. The outbox is
+    committed with them; its archive is serviced outside the route lock. No creating duty or START uses this door."""
+    from ouroboros.delegate_custody import _event_row
+    from ouroboros.delegate_invocation import ORDINAL
+
+    if not marks and checkpoint is None:
+        return
+    with store.open_store(root, write=True) as txn:
+        if int(txn.meta("schema_version") or 1) < store.SCHEMA_VERSION:
+            raise store.StoreMigrating("registration release waits for the current custody schema")
+        if checkpoint is not None:
+            checkpoint(txn)
+        for project_id, lane in marks:
+            event = _event_row(REMOVAL_EVENT, {**engine, "project_id": project_id, "removal_lane": lane,
+                                             "custody_ordinal": int(txn.meta(ORDINAL) or 0) + 1})
+            _reduce(txn, event, {}, {})
+            txn.outbox_put(event)
 
 
 def _removal_change(marks, store_id, event):
@@ -762,11 +870,33 @@ def owed_key(project_id, engine) -> str:
     return json_dumps([project_id] if descriptor is None and not store_id else [project_id, descriptor, store_id])
 
 
+def registration_owner_matches(row, project_id, engine, folder) -> bool:
+    """An older creator's run can own a bound registration without an OWED row, never by a match alone."""
+    from ouroboros.execution_domain import registration_engine
+
+    if not row or not row.project_owned or row.project_id != project_id or not folder:
+        return False
+    route = registration_engine(engine)
+    origin = row.project_resolution
+    return (bool(route[1]) and registration_engine(row) == route and isinstance(origin, dict)
+            and registration_engine(origin) == route
+            and origin.get("registration_store_id") == route[1] and origin.get("registration_root") == folder)
+
+
+def _matched_registration(event, state, duty) -> bool:
+    folder = event.get("registration_root")
+    if not folder:  # old events carried the duty key only
+        return bool(duty)
+    return ((duty or {}).get("registration_root") == folder
+            or registration_owner_matches(state.get(str(event.get("run_id") or "")), event["project_id"],
+                                          event, folder))
+
+
 def _owed_updates(event, state, read):
     """``(set, key, value or None)`` per owed duty an event opens (the first wins) or closes, and per use it links: a
     START adds its invocation, as its own row (``_USES``), to each duty its claim found alive (``registration_links``,
-    ``delegate_workspace_hold``), and a release's match adds each run it matched to its live duty (``USE_MATCHED``);
-    no duty's row is rewritten for either."""
+    ``delegate_workspace_hold``), and a release's match adds each run and pending START it matched to its live duty
+    (``USE_MATCHED``), including an older bound creator that still owns it; neither rewrites a duty."""
     from ouroboros import delegate_custody as c
 
     kind, use = event.get("type"), {"invocation_id": str(event.get("invocation_id") or "")}
@@ -775,8 +905,16 @@ def _owed_updates(event, state, read):
                 for key in map(str, event.get("registration_links") or ()) if use["invocation_id"] and read(key)]
     if kind == USE_MATCHED:
         key = owed_key(str(event.get("project_id") or ""), event)
-        return [(_USES, f"{key}\nrun:{run_id}", {"run_id": run_id, "same": True})
-                for run_id in map(str, event.get("matched_runs") or ()) if run_id and read(key)]
+        duty = read(key)
+        if not _matched_registration(event, state, duty):
+            return []
+        # A legacy creator's match is bound to its root even if the duty row was missing (or had another address).
+        folder = event.get("registration_root")
+        binding = {"registration_root": folder} if folder and (duty or {}).get("registration_root") != folder else {}
+        return [(_USES, f"{key}\n{prefix}:{name}", {field: name, "same": True, **binding})
+                for prefix, field, names in (("run", "run_id", "matched_runs"),
+                                             ("invocation", "invocation_id", "matched_invocations"))
+                for name in map(str, event.get(names) or ()) if name]
     if kind == c.START_FAILED:
         if event.get("definite") is not True or not isinstance(event.get("registration_owed"), dict):
             return []
@@ -835,6 +973,28 @@ def _loaded(txn, event: Dict[str, Any]) -> Dict[str, Any]:
     return state
 
 
+_DEFERRED_OUTBOX = threading.local()
+
+
+@contextmanager
+def defer_outbox():
+    """In this synchronous thread, flush committed publications at the exit of the outermost deferral."""
+    if getattr(_DEFERRED_OUTBOX, "roots", None) is not None:
+        yield
+        return
+    roots = _DEFERRED_OUTBOX.roots = set()
+    try:
+        yield
+    finally:
+        del _DEFERRED_OUTBOX.roots
+        for root in roots:
+            try:
+                flush_outbox(root)
+            except Exception:
+                # The new rows already committed. A fault in this forensic copy cannot undo them or retry admission.
+                log.warning("Custody archive drain failed under %s; its outbox stays owed", root, exc_info=True)
+
+
 def publish(root, event: Dict[str, Any], *, propagate_contention: bool = False) -> bool:
     """Returns whether custody + outbox COMMITTED; append failure does not undo custody.
     A failed append keeps the outbox for the next flush, so the chain never leads the store.
@@ -873,6 +1033,9 @@ def publish(root, event: Dict[str, Any], *, propagate_contention: bool = False) 
                         event = {**event, "custody_ordinal": int(txn.meta(inv.ORDINAL) or 0) + 1}
                         loaded = _loaded(txn, event)
                         entry = loaded.get(event.get("run_id"))
+                        if event["type"] == USE_MATCHED and not _matched_registration(
+                                event, loaded, txn.get_row(OWED, owed_key(event["project_id"], event))):
+                            return False  # a lost binding did not keep a match
                         if (event["type"] == PROJECT_RETIRED and event.get("project_id") and event.get("run_id")
                                 and (entry is None or entry.project_id != event["project_id"]
                                      or registration_engine(entry) != registration_engine(event))):
@@ -916,7 +1079,11 @@ def publish(root, event: Dict[str, Any], *, propagate_contention: bool = False) 
         from ouroboros.delegate_resume import recovered_writer_changed
         for tree in changed:
             recovered_writer_changed(root, tree)
-    flush_outbox(root)
+    deferred = getattr(_DEFERRED_OUTBOX, "roots", None)
+    if deferred is None:
+        flush_outbox(root)
+    else:
+        deferred.add(root)
     if owed:  # the refreshed receipt names its cause: the spill, or the attempt that recorded the facts' folder
         _refresh_owed_receipt(root, owed, "output_spilled" if event.get("type") == OUTPUT_SPILLED
                               else "fact_snapshot_recorded")

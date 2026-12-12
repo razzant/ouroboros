@@ -125,7 +125,7 @@ class LiveConversationTurn(RealtimeTurn):
         from ouroboros.call_peers import close_hub, get_hub
         from ouroboros.extension_registry_state import extension_work_scope
         from ouroboros.llm_observability import standard_retry_marker, work_attempt
-        from ouroboros.tool_access_paths import canonical_data_root
+        from ouroboros.tool_access_paths import optional_canonical_data_root
         from ouroboros.usage_accounting import BudgetExceeded
 
         hub = get_hub(self.spec.call_id)
@@ -205,7 +205,7 @@ class LiveConversationTurn(RealtimeTurn):
             host = ConversationHost(self, ctx, messages, tools, task, initial_effort, hub)
             host.incoming, host.event_queue = incoming_messages, event_queue
             ctx._standard_retry_mark = standard_retry_marker(marks, event_queue, ctx.task_id, work_attempt(ctx, ctx.task_id),
-                                                             drive_root=canonical_data_root(ctx))
+                                                             drive_root=optional_canonical_data_root(ctx))
             host.warm()  # catalog I/O finishes before the audio loop exists
             asyncio.run(owned())
         except BudgetExceeded:

@@ -60,7 +60,8 @@ from ouroboros.loop_tool_execution import (
     reclaim_trace_refs,  # noqa: F401 -- the loop module keeps its historical import surface for the L-B leaves
 )
 from ouroboros.loop_llm_call import TIMEOUT_REPEAT_KEY, RESTORED_UNKNOWN_ROUND_KEY, call_llm_with_retry, emit_llm_usage_event, forced_response_is_incomplete, forced_response_parts, provider_no_call_source  # noqa: F401 -- the loop module keeps its historical import surface for the L-B leaves
-from ouroboros.loop_llm_call import TRANSPORT_WAIT_REDIAL_KEY, timeout_repeat_blocked
+from ouroboros.loop_llm_call import TRANSPORT_WAIT_REDIAL_KEY, timeout_repeat_blocked  # noqa: F401
+from ouroboros.failure_classification import avoid_profiles_scoped, stamp_transport_wait_redial_flags
 from ouroboros.transport_custody import legacy_resume_held, legacy_transport_round, prepare_legacy_round, round_provider_outcome_unknown
 from ouroboros.primary_route_observation import ROUND_REFUSALS_KEY, round_failure_words, terminal_display_cause
 from ouroboros.preflight_receipts import canonical_data_root
@@ -838,6 +839,7 @@ def _note_low_start(ctx: Any, plan: Any, mode: str, task_id: str, event_queue: A
         log.warning("The Low-start line of task %s was not queued", task_id, exc_info=True)
 
 
+@avoid_profiles_scoped
 @task_timing_scope(reuse=True)
 def run_llm_loop(
     messages: List[Dict[str, Any]], tools: ToolRegistry, llm: LLMClient,
@@ -1018,7 +1020,7 @@ def run_llm_loop(
                         event_queue=event_queue, accumulated_usage=accumulated_usage, task_type=task_type,
                         active_use_local=active_use_local, active_context_mode=active_context_mode,
                         drive_root=drive_root, emit_progress=emit_progress)
-                    accumulated_usage[TRANSPORT_WAIT_REDIAL_KEY] = transport_wait is not None  # an open episode paces it
+                    stamp_transport_wait_redial_flags(accumulated_usage, transport_wait, PRIMARY_REFUSAL_KINDS)
                     with round_window(ctx), receiver_abandonable(), working_checkpoint.model_call_scope(limit_ctx):
                         msg, cost, active_context_mode = _call_round_model(model_call)
                     active_model, active_use_local = model_call.active_model, model_call.active_use_local

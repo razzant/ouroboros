@@ -581,10 +581,8 @@ def test_rejected_stream_settles_and_walks_the_fallback_chain_without_a_wait_epi
     (``reserved, dispatched, settled``), the classifier files it as ``provider_error``
     with no same-model repeat, the configured cross-model fallback is dialed and answers,
     and neither a ``network_wait`` episode nor a ``[SYSTEM NOTICE]`` continuation exists."""
-    from ouroboros import fallback_cooldown
     from ouroboros.llm_stream import RejectedProviderStream
 
-    fallback_cooldown.reset_for_tests()
     monkeypatch.setenv("OUROBOROS_TASK_REVIEW_MODE", "off")
     monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", "other/model")
     monkeypatch.delenv("USE_LOCAL_FALLBACK", raising=False)
@@ -668,10 +666,8 @@ def test_code_less_stream_error_without_usage_keeps_the_upper_bound_and_still_wa
     same-model repeat, the cross-model fallback dialed, no wait episode — while the first attempt
     keeps its unresolved upper bound (message_start's snapshot is deliberately not settled), so the
     budget fence still counts that money."""
-    from ouroboros import fallback_cooldown
     from ouroboros.llm_stream import ProviderStreamError
 
-    fallback_cooldown.reset_for_tests()
     monkeypatch.setenv("OUROBOROS_TASK_REVIEW_MODE", "off")
     monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", "other/model")
     monkeypatch.delenv("USE_LOCAL_FALLBACK", raising=False)

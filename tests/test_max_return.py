@@ -915,7 +915,7 @@ def test_voluntary_max_preserves_both_limits_with_the_same_recipient(monkeypatch
 
 
 # The engine build whose contract a ``codex.responses.v1`` row's binding was read at (``llm_substitution._BOUND_FORMS``).
-BOUND_ENGINE = ("6.6.5", "a30d70ac4fa66f610988179533877a8495ec6d46")
+BOUND_ENGINE = ("6.7.0", "2d782c92c866ea97c81f02e1620c2c214a7a689b")
 
 
 def test_a_row_binds_on_the_shipped_build_its_contract_was_read_at_and_on_no_other(monkeypatch):

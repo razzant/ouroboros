@@ -1800,16 +1800,12 @@ def test_after_panic_each_open_remote_model_operation_gets_one_best_effort_cance
 
 # --- what returns: fact files, products and evidence (``remote_engines``, ``remote_workspace``) --------------------
 
-def test_a_remote_runs_facts_are_read_through_its_artifact_routes_and_an_unread_file_is_never_absent(
-        host, tmp_path, monkeypatch):
+def test_a_remote_runs_facts_are_read_through_its_artifact_routes_and_an_unread_file_is_never_absent(host, tmp_path):
     """Observed model, containment and session events come from the engine's own artifact routes, each read whole
     now into a snapshot of this read (a size never stands for content), the event log only once the run is terminal;
     a text fact the route refuses for its size (413) is read whole from the run's own folder over SSH. A read that is
     not complete names what it did not read and offers no run folder, never an earlier read's files as current."""
-    from ouroboros import remote_returns
     from ouroboros.gateways.claudexor import attempt_containment, final_attempt_facts
-
-    monkeypatch.setattr(remote_returns, "MAC_FREE_FLOOR", 0)
 
     run = "run-facts"
     telemetry = (f"run_id: {run}\nfinal_attempt_id: a01\nattempts:\n  - attempt_id: a01\n    harness_id: codex\n"
@@ -1929,13 +1925,10 @@ def test_short_remote_poll_shares_transport_budget_with_live_facts_and_leaves_fu
     assert full["remoteArtifacts"]["state"] == "mirrored" and "runDir" not in short["summary"]
 
 
-def test_a_fact_snapshot_belongs_to_one_engine_address_and_one_read(host, tmp_path, monkeypatch):
+def test_a_fact_snapshot_belongs_to_one_engine_address_and_one_read(host, tmp_path):
     """Two engines behind one connection name (a re-pointed address or home, a reinstalled store) never share a
     run's fact snapshots; two reads of the same content share one, two of different content never do."""
     one = {"connection": "vps", "ssh_host": "ouroboros@vds", "engine_home": "/e", "store": "s1"}
-    from ouroboros import remote_returns
-
-    monkeypatch.setattr(remote_returns, "MAC_FREE_FLOOR", 0)
     for other in ({**one, "ssh_host": "root@vds"}, {**one, "engine_home": "/f"}, {**one, "store": "s2"},
                   {**one, "principal": "uid-2"}):
         assert remote_engines.fact_mirror_root(one, "run-1") != remote_engines.fact_mirror_root(other, "run-1")
@@ -2051,6 +2044,38 @@ def test_the_result_waits_for_the_runs_evidence_and_never_carries_it_in_the_patc
     refused = remote_workspace.mirror_result(SimpleNamespace(execution_root=str(plain), invocation_id="x"), ref,
                                              tmp_path / "cap2")
     assert refused["state"] == "local_copy_not_git"  # an honest limitation, never "the copy is gone"
+
+
+def test_a_result_waits_while_the_captures_or_the_copys_own_disk_is_at_the_floor(host, tmp_path):
+    """A disk with 512 MiB free may hold a preflight's folders (``test_environment.disk_alternate``); a result comes
+    home only above 10 GiB, asked of the very disk each step writes: the capture folder's for the host's stream, the
+    local copy's for the changed files (#5339). With exactly that on one and a MiB more on the other, nothing is
+    applied and the capture is asked again; with the MiB on both, the same result comes home."""
+    copy, capture = _local_copy(tmp_path), tmp_path / "capture"
+    client = remote_engines.gateway("vps")
+    try:
+        client.start_run({"prompt": "p", "scope": {"kind": "project", "root": str(copy)}}, idempotency_key="inv-room")
+        ref = dict(client.engine_ref)
+    finally:
+        client.close()
+    work = host.remote_root / "inv-room" / "work"
+    (work / "a.txt").write_text("alpha changed remotely\n")
+    (work / "new.txt").write_text("added remotely\n")
+    entry = SimpleNamespace(execution_root=str(copy), invocation_id="inv-room")
+    floor = 10 * 1024 ** 3
+    above = floor + 1024 ** 2
+    for short, kept in ((capture, []), (copy, [remote_workspace.RESULT_PATCH_NAME])):
+        host.local_free.update({capture: above, copy: above, short: floor})
+        held = remote_workspace.mirror_result(entry, ref, capture)
+        assert [held.get(key) for key in ("state", "code", "retry", "patch_state")] == [
+            "no_room_here", "mac_free_space_floor", "transient", "not_applied"], (short, held)
+        assert (copy / "a.txt").read_text() == "alpha\n" and not (copy / "new.txt").exists()
+        assert [path.name for path in capture.iterdir() if remote_workspace.RESULT_PATCH_NAME in path.name] == kept
+    assert b"+alpha changed remotely\n" in pathlib.Path(held["patch"]).read_bytes()  # here whole, the copy's disk short
+    host.local_free[copy] = above
+    done = remote_workspace.mirror_result(entry, ref, capture)
+    assert done["state"] == "applied" and (copy / "a.txt").read_text() == "alpha changed remotely\n", done
+    assert (copy / "new.txt").read_text() == "added remotely\n"
 
 
 def test_evidence_return_accepts_another_report_without_replacing_a_file_with_link_metadata(tmp_path, monkeypatch):

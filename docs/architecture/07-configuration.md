@@ -98,15 +98,13 @@ One row per key (`settings_defaults.py`). `unset`-default and `Env-only` rows ha
 | OUROBOROS_IMAGE_INPUT_MODE | auto | Send-time image routing (`vision_routing.py`) |
 | OUROBOROS_VISION_CAPTION_TIMEOUT_SEC | 90 | Caption ceiling |
 | OUROBOROS_MODEL_CONSCIOUSNESS | "" | Consciousness model (empty inherits) |
-| OUROBOROS_MODEL_FALLBACKS | openai/gpt-6.1-terra | Fallback chain, Safety too on outage (not owner-guarded; `fallback_cooldown.py`; blank = none) |
+| OUROBOROS_MODEL_FALLBACKS | openai/gpt-6.1-terra | Fallback chain, Safety too on outage (not owner-guarded; `failure_classification.py`; blank = none) |
 | OUROBOROS_SERVED_MODEL_REDOS | 2 | Redos when another model answers (0-5) |
 | OUROBOROS_MODEL_MAX_CONCURRENCY | "" | Install-wide fair queue per model/credential/endpoint, a local engine's per server (awaited turns first, a background call on a local engine yields to one when every slot is taken, always with blank; blank: 1 for the built-in model, its count and Test, and an own server that stated itself a local engine (`model_concurrency.stated_local_engine`) and that this process reaches directly (`net_transport.reaches_directly`: only there can a send be cut), unlimited elsewhere; ≤0 off everywhere; live in Settings › Models › More; Claudexor owns its queue) |
 | OUROBOROS_PROJECT_NAMING_TIMEOUT_SEC | 60 | Project-naming ceiling |
 | OUROBOROS_PROJECT_NAMING_ASYNC_TIMEOUT_SEC | 8 | Inline naming bound on card→project (`gateway/projects.py`) |
 | OUROBOROS_UI_TRANSLATION_TIMEOUT_SEC | 120 | Translation batch ceiling, slot wait + call (`ui_translation.py`) |
 | OUROBOROS_UI_LANGUAGE | "" | BCP-47 UI language (`""` = not chosen; live; `POST /api/ui/i18n/language` only, `ENDPOINT_WRITTEN_SETTINGS`; §3) |
-| OUROBOROS_FALLBACK_COOLDOWN_ENABLED | true | 429-aware per-process cooldown |
-| OUROBOROS_FALLBACK_COOLDOWN_SEC | 120 | Cooldown window |
 | OUROBOROS_FALLBACK_ATTEMPTS_PER_MODEL | 1 | Attempts per model in fallback walk |
 | OUROBOROS_MODEL_DEEP_SELF_REVIEW | (migrated) | Deep-review helper row in `OUROBOROS_SUBAGENTS`, no Reviewer mark (§6) |
 | OUROBOROS_MAX_WORKERS | "" | Acting-project cap (blank: memory admits) |

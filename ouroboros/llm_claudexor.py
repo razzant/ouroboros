@@ -35,7 +35,7 @@ from ouroboros.send_clock import stamp_clock_note
 from ouroboros.llm_substitution import (
     CONTINUATION_ENGINE_KEY, AccountRotation, CapabilityRetry, SubstitutionBudget,
     _PROCESSING_REPLACEMENT, _processing_replacement_key, replacing_processing_repair as replacing_processing_repair,
-    binds_continuations, capability_refusal_text, sought_continuation, substitution_fact, send_account)
+    binds_continuations, capability_refusal_text, clear_avoided_profiles, sought_continuation, substitution_fact, send_account)
 from ouroboros.model_wait import (ModelWaitInterrupted, accepted_operation_scope, current_model_wait,
                                   dispatch_deadline_remaining_sec, prepared_call_scope)
 from ouroboros.observability import persist_call, update_call_manifest_metadata
@@ -157,6 +157,9 @@ class ClaudexorModelError(RuntimeError):
         self.status_code = 0 if unknown else int(context.get("httpStatus") or 0)
         self.reset_at = str(context.get("resetsAt") or "")
         self.retryable = False if unknown else problem.get("retryable") is True
+        from ouroboros.failure_classification import claudexor_error_fields
+        self.failure, self.failure_cause, self.retry_after_sec, self.other_clean_accounts_available = (
+            claudexor_error_fields(problem, unknown=unknown))
         if self.code == "response_rejected":
             # Reconstructed process-boundary errors retain the same local
             # rejection: no unknown outcome or same-request wire repair.
@@ -274,7 +277,10 @@ DIAGNOSTIC_VENDOR_TYPES = {
     "resource_unavailable": "The provider reported that a requested resource was unavailable.",
     "request_timeout": "The provider reported that the request timed out.",
     "server_error": "The provider reported a server error.",
+    "server_is_overloaded": "The provider reported server overload.",
     "server_overloaded": "The provider reported server overload.",
+    "overloaded_error": "The provider reported server overload.",
+    "service_unavailable_error": "The provider reported server overload.",
 }
 
 
@@ -330,21 +336,15 @@ def _ends_on_content_denial(error: ClaudexorModelError, capability: CapabilityRe
 
 
 def propagate_model_error(error: Exception) -> None:
-    """Preserve control/resource waits and unknown custody across helper fallbacks.
-
-    A confirmed ordinary provider refusal still belongs to the helper's existing
-    retry or disclosed-unavailable path, just as it does for direct API calls.
-    """
+    """Preserve control/resource waits and unknown custody across helper fallbacks."""
     from ouroboros.model_wait import ModelWaitInterrupted, model_wait_reason
     from ouroboros.transport_custody import outcome_unknown_on_chain
 
-    if isinstance(error, ModelWaitInterrupted):
+    if isinstance(error, ModelWaitInterrupted) or (
+            isinstance(error, ClaudexorModelError) and (
+                error.code in {"model_outcome_unknown", "model_operation_interrupted"}
+                or model_wait_reason(error) or outcome_unknown_on_chain(error))):
         raise error
-    if isinstance(error, ClaudexorModelError):
-        if (error.code in {"model_outcome_unknown", "model_operation_interrupted"}
-                or model_wait_reason(error)
-                or outcome_unknown_on_chain(error)):
-            raise error
 
 
 class ModelTurnState:
@@ -1364,7 +1364,9 @@ def chat_claudexor(target: dict, messages: list, tools: list | None, **parameter
                         payload = _request(target, payload["messages"], payload["tools"], {**(prepared or parameters), "_no_account_preference": True})
                         continue
                     adopt_turn_state((prepared or parameters).get("model_turn_state"), invocation.payload, result)
-                return capability.disclose(rotation.disclose(substitution.disclose(invocation.finish(result))))
+                out = capability.disclose(rotation.disclose(substitution.disclose(invocation.finish(result))))
+                clear_avoided_profiles(target, parameters)
+                return out
         except ClaudexorModelNotDispatched as error:
             all_operations_not_started &= getattr(getattr(error, "physical_attempt_capture", None), "state", None) == "released"
             error.presence_all_operations_not_started = all_operations_not_started
@@ -1474,7 +1476,9 @@ async def chat_claudexor_async(target: dict, messages: list, tools: list | None,
                         payload = _request(target, payload["messages"], payload["tools"], {**(prepared or parameters), "_no_account_preference": True})
                         continue
                     adopt_turn_state((prepared or parameters).get("model_turn_state"), invocation.payload, result)
-                return capability.disclose(rotation.disclose(substitution.disclose(await invocation.offload(invocation.finish, result))))
+                out = capability.disclose(rotation.disclose(substitution.disclose(await invocation.offload(invocation.finish, result))))
+                clear_avoided_profiles(target, parameters)
+                return out
         except ClaudexorModelNotDispatched as error:
             all_operations_not_started &= getattr(getattr(error, "physical_attempt_capture", None), "state", None) == "released"
             error.presence_all_operations_not_started = all_operations_not_started

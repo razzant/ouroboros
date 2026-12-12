@@ -111,14 +111,13 @@ def test_a_route_switch_before_any_response_is_measured_again(tmp_path, monkeypa
 
 @pytest.mark.parametrize('overflow', [False, True])
 def test_failed_cross_family_fallback_projects_each_actual_candidate(main_call, monkeypatch, overflow):
-    from ouroboros import context, fallback_cooldown
+    from ouroboros import context, failure_classification
     from ouroboros.context_fit import extract_plain_text_from_content
 
     ctx, gateway, _controller, _events, _decide, _observations = main_call
     targets = ['claudexor::claude=claude-test', 'claudexor::gemini=gemini-test']
     monkeypatch.setenv('OUROBOROS_MODEL_FALLBACKS', ','.join(targets))
-    monkeypatch.setattr(fallback_cooldown, 'is_cooling_down', lambda *_args: False)
-    monkeypatch.setattr(fallback_cooldown, 'attempts_per_model', lambda: 1)
+    monkeypatch.setattr(failure_classification, 'attempts_per_model', lambda: 1)
     route_evidence = context._context_fit_route
     def capacity(task, **kwargs):
         route, evidence = route_evidence(task, **kwargs)

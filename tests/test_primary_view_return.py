@@ -14,7 +14,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from ouroboros import config, context, fallback_cooldown, loop, model_wait
+from ouroboros import config, context, loop, model_wait
 from ouroboros import memory_floor as floor
 from ouroboros.capability_evidence import utc_now_iso
 from ouroboros.model_slots import MODEL_ACCOUNTS_KEY
@@ -139,7 +139,6 @@ def test_a_failed_primary_row_leaves_the_acting_view(tmp_path, monkeypatch, rese
     primary = "openai/gpt-primary"  # the same family as the first reserve: both rows share one transcript list
     _windows_by(monkeypatch, "model", {primary: 1_000_000, reserve: 65_537})
     monkeypatch.setattr(config, "fallback_candidate_targets", lambda **_kw: [])
-    fallback_cooldown.reset_for_tests()
     plan, registry, messages = _primary_on(primary, tmp_path, monkeypatch)
     shown = messages[0]
     away, away_mode = _leave(plan, registry, messages, reserve, "max")
@@ -167,8 +166,6 @@ def test_the_deferred_fallback_owns_its_view_and_schema_facts_only_when_it_answe
     from ouroboros.route_choice import explicit
 
     monkeypatch.setattr(config, "fallback_candidate_targets", lambda **_kw: [SimpleNamespace(model_id="reserve")])
-    monkeypatch.setattr(fallback_cooldown, "is_cooling_down", lambda *_: False)
-    monkeypatch.setattr(fallback_cooldown, "mark_cooldown", lambda *_: None)
     waiter = SimpleNamespace(overrides={}, waits_allowed=True)
     monkeypatch.setattr(model_wait, "current_model_wait", lambda: waiter)
     _core, build = _built(tmp_path, monkeypatch, ratio=1, page_chars=400_000)
@@ -243,8 +240,6 @@ def test_a_discarded_same_family_send_carries_the_capability_change_to_the_next_
     _windows_by(monkeypatch, 'model', {model: 1_000_000 for model in (primary, refused, answering)})
     monkeypatch.setattr(config, 'fallback_candidate_targets', lambda **_kw: [
         SimpleNamespace(model_id=model) for model in (refused, answering)])
-    monkeypatch.setattr(fallback_cooldown, 'is_cooling_down', lambda *_a: False)
-    monkeypatch.setattr(fallback_cooldown, 'mark_cooldown', lambda *_a: None)
     monkeypatch.setattr(cb, 'read_facts', lambda *_a, **_kw: cb.Observed(broken={'mcp:fixture': 'temporarily unavailable'}))
     plan, tools, messages = _primary_on(primary, tmp_path, monkeypatch)
     setattr(tools._ctx, cb._TOLD, {'facts': {}, 'mcp': True})

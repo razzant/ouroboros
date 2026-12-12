@@ -228,8 +228,8 @@ def _ctx(usage):
 def _opens_the_engine_wait(stand, usage, tmp_path, code):
     """The recorded row and what the wait-first gate makes of it: three released $0 sends of one request, no create
     and no daemon start, a typed not-delivered ``code``, the configured-route walk closed, the engine wait open."""
-    # The real burst: three sends of one request, paused 4 s then 8 s, each released unsent ($0, no operation).
-    assert stand.pauses == [4.0, 8.0]
+    # The real burst: three sends of one request, paused ~4 s then ~8 s (+-25% jitter), each released unsent ($0, no operation).
+    assert len(stand.pauses) == 2 and all(0.75 * b <= s <= 1.25 * b for s, b in zip(stand.pauses, (4.0, 8.0)))
     rows = ledger_rows(stand.root)
     assert len(rows) == 3 and {row["state"] for row in rows} == {"released"}
     assert stand.starts == []  # the proven generation was reused: nothing started or probed a daemon

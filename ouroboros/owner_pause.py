@@ -667,6 +667,7 @@ def admit_delegated_start(drive_root: Any, payload: Dict[str, Any]) -> bool:
     from types import SimpleNamespace
     from ouroboros._usage_wait import retry_presend
     from ouroboros.delegate_custody import emit, START_REQUESTED
+    from ouroboros.delegate_custody_current import defer_outbox
     from ouroboros.delegate_workspace_hold import start_fence
     from ouroboros.model_wait import current_model_wait
     from ouroboros.usage_admission import task_billing_fields
@@ -702,7 +703,8 @@ def admit_delegated_start(drive_root: Any, payload: Dict[str, Any]) -> bool:
         with start_fence(drive_root, payload), launch_admission(source, wait=False):  # links and claim: one fence
             return emit(drive_root, START_REQUESTED, payload, propagate_contention=True)
 
-    return retry_presend(claim_once, check=False)  # The POST remains outside this unsent claim.
+    with defer_outbox():  # Drain outside both fences, and outside the proven-unsent retry.
+        return retry_presend(claim_once, check=False)
 
 
 def _member_coordinates(source: Any) -> Tuple[str, str, str]:

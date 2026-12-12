@@ -2130,7 +2130,7 @@ def test_a_folder_copys_host_folder_waits_for_no_continuation_and_every_other_ho
 
 @pytest.mark.parametrize("engine_at", ["here", "remote"])
 def test_only_bytes_another_host_sent_keep_this_macs_floor_when_published(tmp_path, monkeypatch, engine_at):
-    """A disk just under this Mac's 10 GB floor (``remote_returns.MAC_FREE_FLOOR``) and no clone: this computer's own
+    """A disk just under this Mac's 10 GiB floor (``remote_returns.MAC_FREE_FLOOR``) and no clone: this computer's own
     engine's results need only fit, and are published; the bytes a remote engine sent keep the floor, so their
     publication waits (transient) with nothing placed and the engine's copy kept."""
     import shutil
@@ -2152,8 +2152,9 @@ def test_only_bytes_another_host_sent_keep_this_macs_floor_when_published(tmp_pa
     custody._CUSTODY.clear()
     _results(engine)
     monkeypatch.setattr(artifact_storage, "clone_file", lambda *_a, **_k: False)
-    monkeypatch.setattr(shutil, "disk_usage", lambda _where: SimpleNamespace(total=1 << 40, used=0,
-                                                                            free=MAC_FREE_FLOOR - 1))
+    store = _store(ctx)  # Only the remote case has room for capture but not publication.
+    monkeypatch.setattr(shutil, "disk_usage", lambda where: SimpleNamespace(
+        total=1 << 40, used=0, free=MAC_FREE_FLOOR - 1 if engine_at == "here" or Path(where) == store else 1 << 40))
     block = _capture(ctx, held, engine)
     if engine_at == "here":
         assert block["disposition"] == custody.EVIDENCE_RETAINED, block
@@ -3122,6 +3123,7 @@ def test_a_publication_stopped_between_placing_and_registering_is_completed_by_t
     assert _root_files(ctx) == []
     exits = ("import os, pathlib, sys\n"  # the exit itself, in a process of its own: nothing after it runs
              "from ouroboros import artifacts, delegate_custody as custody, delegate_folder_results as results\n"
+             "results._space = lambda where: 1 << 40\n"  # its free bytes, the floor kept: no patch above reaches it
              "artifacts._register_task_artifact_records = lambda store, rows: os._exit(17)\n"
              "drive = pathlib.Path(sys.argv[1])\n"
              "results.publish_results(drive, custody.replay(drive)[sys.argv[2]])\n")

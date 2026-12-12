@@ -2052,10 +2052,8 @@ def test_a_configured_route_takes_a_refused_count_planned_start_whole_before_any
     configured, allowed route that can take the round takes it whole, with my human's words, and no pointer is ever
     tried (the two tests beside this one: without such a route, or where the routes send nothing, the pointer goes
     out)."""
-    from ouroboros import fallback_cooldown
 
     monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", "openai::fallback-fixture")
-    fallback_cooldown.reset_for_tests()
     env, core, task, _lines, plan, usable, _counted, counts = _count_planned_edge_start(
         routes, monkeypatch, tmp_path, mark_lines=1_650)
     text, said = _later_words(2_000)
@@ -2093,11 +2091,9 @@ def test_the_last_rescue_follows_configured_routes_that_sent_nothing(routes, mon
     (each has the other to follow, and both refuse the request for its size). The rescue is tried exactly where the
     round would otherwise end with nothing sent, after the walk: its redial sends ONE pointer, my human's words
     kept."""
-    from ouroboros import fallback_cooldown
 
     for name, value in configured.items():
         monkeypatch.setenv(name, value)
-    fallback_cooldown.reset_for_tests()
     _one_notice(monkeypatch)
     env, core, task, lines, plan, usable, _counted, counts = _count_planned_edge_start(
         routes, monkeypatch, tmp_path, mark_lines=1_650)

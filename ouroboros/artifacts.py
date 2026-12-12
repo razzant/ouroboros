@@ -71,6 +71,7 @@ _MAX_SCRATCH_PATHS = 1000
 _ATTACHMENTS_SUBDIR = "attachments"
 _CHAT_MEDIA_SUBDIR = "chat_media"
 _SOURCE_HANDLES_SUBDIR = "source_handles"
+LATE_REVIEW_PLACEMENT_PREFIX = "late_review_placement_"  # checked by the scoped retained-source reader
 _SOURCE_HANDLE_CATEGORIES = frozenset({"tool_results", "context_checkpoints", "delegated_activity", "native_visible_results",
                                        "review_frames"})
 _LEGACY_TOOL_RESULT_TRUNCATION_RE = re.compile(

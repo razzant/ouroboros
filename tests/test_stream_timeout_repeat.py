@@ -264,7 +264,7 @@ def test_durable_error_row_carries_the_typed_facts(wire_env, sleeps):
 def test_first_timeout_then_success_sends_exactly_twice_and_keeps_the_failed_attempt(wire_env, sleeps):
     llm, usage = WireLLM(timeout_wire(), ok_wire()), {}
     msg, _cost = round_call(llm, wire_env, usage)
-    assert msg["content"] == "Recovered answer." and len(llm.sent) == 2 and sleeps == [4.0]
+    assert msg["content"] == "Recovered answer." and len(llm.sent) == 2 and len(sleeps) == 1 and 3.0 <= sleeps[0] <= 5.0
     rows = attempts(wire_env)
     assert len({row["attempt_id"] for row in rows}) == 2 and rows[0]["physical_failure"]
     assert rows[-1]["state"] == "settled" and rows[-1]["cost_usd"] == 0.01

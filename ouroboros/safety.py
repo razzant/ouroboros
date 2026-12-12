@@ -19,7 +19,7 @@ from ouroboros.config import get_runtime_mode, get_safety_call_timeout_sec, get_
 from ouroboros.model_slots import safety_route
 from ouroboros.runtime_mode_policy import mode_has_unrestricted_agency
 from ouroboros.llm import LLMClient
-from ouroboros.loop_llm_call import classify_llm_exception, is_rate_limit_text
+from ouroboros.loop_llm_call import classify_llm_exception
 from ouroboros.pricing import emit_llm_usage_event, normalize_usage_cost
 from ouroboros.provider_models import provider_for_model
 from ouroboros.utils import sanitize_tool_result_for_log, utc_now_iso
@@ -784,98 +784,67 @@ _SAFETY_RATE_LIMIT_BACKOFF_SEC = 2.0
 
 # Process-local storm latch: after a NON-fallback-lane check (remote, or a local
 # PRIMARY whose vLLM/proxy 429s) exhausted both attempts on a provider rate limit, every
-# safety check in this process skips the Supervisor's own route for this window WITHOUT a
-# provider call: to the owner's Fallback chain, else the same blocked SAFETY_UNAVAILABLE
-# answer (the mark/is-cooling shape of ouroboros/fallback_cooldown.py, kept apart from it so a
-# checker storm never reroutes Main; a chain route keeps its own window). The safety lane is the
-# highest-frequency LIGHT consumer — every guarded tool call on every in-process subagent
-# thread — so re-probing a storming route on each call would amplify the very storm it reports.
+# Binding-keyed storm latches for non-Auto routes (Claudexor Auto pools never latch: engine handles
+# account ordering via AccountObservationLedger). Vendor Retry-After overrides the 30s default.
 _SAFETY_STORM_COOLDOWN_SEC = 30.0
 _SAFETY_STORM_UNTIL = 0.0
-_CHAIN_STORMS: Dict[tuple, float] = {}  # a Fallback route's own storm window, by its complete binding
+_LAST_MARKED_STORM_UNTIL = 0.0
+_PRIMARY_STORMS: Dict[tuple, float] = {}
+_CHAIN_STORMS: Dict[tuple, float] = {}
 
 
-class _SafetyRateLimited(Exception):
-    """Both safety attempts hit a provider rate limit: the route answered nothing (the chain is tried next, else
-    the caller BLOCKS this one call with the typed SAFETY_UNAVAILABLE outcome; infrastructure, not a verdict).
-    ``latched`` marks the storm-window short-circuit shape: it carries no NEW storm
-    evidence, so the outcome must not extend the window (else the advised retry would
-    keep re-arming it forever). ``attempts`` is the PHYSICAL call count behind this
-    outcome (0 latched, 1 deadline-expired-before-retry, 2 full), so the durable audit
-    row can name what actually happened instead of always claiming a retry."""
+from ouroboros.failure_classification import SafetyRateLimited as _SafetyRateLimited
 
-    def __init__(self, message: str, *, latched: bool = False, attempts: int = 2) -> None:
-        super().__init__(message)
-        self.latched = latched
-        self.attempts = 0 if latched else attempts
-
-
-def _arm_storm_latch() -> None:
-    global _SAFETY_STORM_UNTIL
-    _SAFETY_STORM_UNTIL = time.time() + _SAFETY_STORM_COOLDOWN_SEC
-
+def _primary_storm_until(binding: tuple) -> float:
+    from ouroboros.failure_classification import safety_primary_storm_until
+    return safety_primary_storm_until(binding, _SAFETY_STORM_UNTIL, _LAST_MARKED_STORM_UNTIL, _PRIMARY_STORMS, now=time.time())
 
 def _mark_storm(error: BaseException, binding: tuple, *, own: bool, fail_open: bool) -> None:
-    """Close a route for the latch window after a CONFIRMED storm (both attempts 429ed): the Supervisor's own
-    route through the process latch (never on the fail-open local lane), a chain route through its own window.
-    A deadline-expired single 429 is one data point, and a latched skip carries no new evidence."""
-    if not isinstance(error, _SafetyRateLimited) or error.attempts < 2:
+    if not isinstance(error, _SafetyRateLimited):
         return
-    if not own:
-        _CHAIN_STORMS[binding] = time.time() + _SAFETY_STORM_COOLDOWN_SEC
-    elif not fail_open:
-        _arm_storm_latch()
+    from ouroboros.failure_classification import safety_mark_storm_entry
+    global _SAFETY_STORM_UNTIL, _LAST_MARKED_STORM_UNTIL
+    updated = safety_mark_storm_entry(
+        error, binding, own=own, fail_open=fail_open, default_sec=_SAFETY_STORM_COOLDOWN_SEC,
+        primary_storms=_PRIMARY_STORMS, chain_storms=_CHAIN_STORMS, current_global_until=_SAFETY_STORM_UNTIL,
+        last_marked=_LAST_MARKED_STORM_UNTIL, now=time.time())
+    if updated is not None:
+        _SAFETY_STORM_UNTIL = _LAST_MARKED_STORM_UNTIL = updated
 
 
 def _is_throughput_rate_limit(kind: str, status_code: Optional[int], safe_error: str) -> bool:
-    """True only for provider THROTTLING, never for a plain outage (408/5xx/timeout).
-
-    A KNOWN status code is the authority and the text is never consulted beside it: the
-    short markers `429`, `rpm` and `tpm` are bounded only by letters and digits, so they
-    still match the separated ids and hostnames real outages carry ("503 ... (request id:
-    req-429-ab0)", "504 Gateway Timeout ... rpm-edge-proxy-3"). The text branch runs ONLY when
-    no status code was recoverable at all, which is the case it exists for — a transport
-    that raised a bare throttling message.
-    """
-    if kind == _SAFETY_BODY_RATE_LIMIT_KIND:
-        return True
-    if kind != "provider_transient":
-        return False
-    return status_code == 429 or (status_code is None and is_rate_limit_text(safe_error))
+    from ouroboros.failure_classification import is_throughput_rate_limit
+    return is_throughput_rate_limit(kind, status_code, safe_error, body_rate_limit_kind=_SAFETY_BODY_RATE_LIMIT_KIND)
 
 
 def _safety_rate_limit_reason(
-    exc: Optional[Exception], usage: Optional[Dict[str, Any]], safe_error: str,
+    exc: Optional[Exception], usage: Optional[Dict[str, Any]], safe_error: str, *, is_auto: bool = True,
 ) -> Optional[str]:
     """Sanitized bounded description when THIS attempt was rate-limited, else None."""
     if exc is not None:
+        from ouroboros.failure_classification import safety_claudexor_rate_limit_override
+        handled, override = safety_claudexor_rate_limit_override(exc, safe_error, is_auto=is_auto)
+        if handled:
+            return override
         found = classify_llm_exception(exc, safe_error)
-        if not _is_throughput_rate_limit(found.kind, found.status_code, safe_error):
-            return None
-        return f"{found.kind}: {safe_error}"[:300]
+        return f"{found.kind}: {safe_error}"[:300] if _is_throughput_rate_limit(found.kind, found.status_code, safe_error) else None
     body = usage.get("provider_error") if isinstance(usage, dict) else None
-    if isinstance(body, dict) and _body_is_quota_refusal(body):
-        return None  # structured insufficient-quota is PERMANENT: no retry on this route
-    if not isinstance(body, dict) or str(body.get("kind") or "") != _SAFETY_BODY_RATE_LIMIT_KIND:
+    if not isinstance(body, dict) or _body_is_quota_refusal(body) or str(body.get("kind") or "") != _SAFETY_BODY_RATE_LIMIT_KIND:
         return None
-    return sanitize_tool_result_for_log(
-        f"{body.get('kind')} (code={body.get('code')}): {body.get('message')}"
-    )[:300]
+    return sanitize_tool_result_for_log(f"{body.get('kind')} (code={body.get('code')}): {body.get('message')}")[:300]
 
 
 def _safety_rate_limit_backoff(ctx: Optional[Any]) -> None:
-    """One bounded backoff, capped by the task deadline. Called BETWEEN physical calls:
-    the provider slot is held only inside a physical send, so this sleep parks no route."""
-    delay = _SAFETY_RATE_LIMIT_BACKOFF_SEC
-    deadline = _safety_deadline_epoch(ctx)
-    if deadline is not None:
-        delay = min(delay, max(0.0, float(deadline) - time.time()))
-    if delay > 0:
+    """One bounded backoff, capped by the task deadline."""
+    from ouroboros.failure_classification import safety_rate_limit_backoff_delay
+    delay = safety_rate_limit_backoff_delay(_safety_deadline_epoch(ctx), _SAFETY_RATE_LIMIT_BACKOFF_SEC, now=time.time())
+    if delay and delay > 0:
         time.sleep(delay)
 
 
 def _rate_limited_outcome(
-    ctx: Optional[Any], tool_name: str, error: str, *, local_fallback: bool, attempts: int = 2, first: Optional[dict] = None,
+    ctx: Optional[Any], tool_name: str, error: str, *, local_fallback: bool, attempts: int = 2,
+    first: Optional[dict] = None, retry_after_skipped: bool = False, exhausted_retry: bool = False,
 ) -> "_Assessment":
     "Terminal outcome of a rate-limited check, split by lane; ``first``: the size refusal its repair retry followed."
     first = first or {}
@@ -890,17 +859,18 @@ def _rate_limited_outcome(
         opened.audit = {"type": "safety_check_rate_limited", "tool": tool_name,  # said once it is let through
                         "action": "fail_open_local_fallback", "error": error, **first.get("facts", {})}
         return opened
-    return _safety_unavailable_blocked(ctx, tool_name, error, attempts=attempts, before=before, first=first)
+    return _safety_unavailable_blocked(ctx, tool_name, error, attempts=attempts, before=before, first=first,
+                                       retry_after_skipped=retry_after_skipped, exhausted_retry=exhausted_retry)
 
 
 def _safety_unavailable_blocked(
-    ctx: Optional[Any], tool_name: str, error: str, *, attempts: int = 2, before: str = "", first: Optional[dict] = None,
+    ctx: Optional[Any], tool_name: str, error: str, *, attempts: int = 2, before: str = "",
+    first: Optional[dict] = None, retry_after_skipped: bool = False, exhausted_retry: bool = False,
 ) -> "_Assessment":
     'Rate-limited safety lane: BLOCK this one call with a typed non-verdict outcome (``_mark_storm`` closes the route).'
+    from ouroboros.failure_classification import safety_rate_limited_shape_action
     first = first or {}
-    shape, action = (("storm latch, no attempt", "blocked_unchecked_storm_latched") if not attempts else
-                     ("deadline expired before the retry", "blocked_unchecked_deadline_expired") if attempts < 2 else
-                     ("after one retry", "blocked_unchecked_after_retry"))
+    shape, action = safety_rate_limited_shape_action(attempts, retry_after_skipped=retry_after_skipped, exhausted_retry=exhausted_retry)
     log.error("Safety check rate-limited for %s (%s); blocking unchecked: %s", tool_name, shape, error)
     _emit_durable_safety_event(ctx, {"type": "safety_check_rate_limited", "tool": tool_name, "action": action,
                                      "error": error, **first.get("facts", {})})
@@ -950,18 +920,27 @@ def _safety_model_call(
         if processing is None:
             processing = resolve_processing_preference("safety")
 
-    if latch and time.time() < _SAFETY_STORM_UNTIL:
+    from ouroboros.failure_classification import (
+        extract_retry_after_sec, is_claudexor_auto_binding, safety_overload_fast_retry, safety_retry_backoff_step,
+    )
+    binding = (light_model, use_local, account or "")
+    is_auto = is_claudexor_auto_binding(binding)
+    if latch and time.time() < _primary_storm_until(binding):
         raise _SafetyRateLimited("safety lane cooling down after a recent rate-limit storm; no attempt made", latched=True)
     with safety_check_wait(ctx, tool_name), checking():  # the tool waits on this check, its retry included
-        reason = ""
+        reason, fast_retry, last_retry_after, attempts, last_overload, ra_skipped, physical = "", False, None, 0, None, False, 0
         for attempt in range(attempts_limit):
             if attempt:
                 deadline = _safety_deadline_epoch(ctx)
                 if deadline is not None and time.time() >= deadline:
                     break  # the task deadline is spent: the retry would be a paid call past it
-                _safety_rate_limit_backoff(ctx)
-                if deadline is not None and time.time() >= deadline:
-                    break  # the backoff sleep itself consumed the deadline
+                if not fast_retry:
+                    ok_retry, ra_skipped = safety_retry_backoff_step(
+                        ctx, deadline, _SAFETY_RATE_LIMIT_BACKOFF_SEC, last_retry_after, _safety_rate_limit_backoff, now=time.time())
+                    if not ok_retry or (deadline is not None and time.time() >= deadline):
+                        break
+            fast_retry = False
+            physical += 1
             exc: Optional[Exception] = None
             msg: Dict[str, Any] = {}
             usage: Optional[Dict[str, Any]] = None
@@ -997,18 +976,23 @@ def _safety_model_call(
                 propagate_model_error(e)
                 exc = e
             safe_error = sanitize_tool_result_for_log(f"{type(exc).__name__}: {exc}") if exc else ""
-            rate_limited = _safety_rate_limit_reason(exc, usage, safe_error)
+            rate_limited = _safety_rate_limit_reason(exc, usage, safe_error, is_auto=is_auto)
             on_usage(usage)
             if rate_limited is None:
+                if safety_overload_fast_retry(exc, binding=binding) and attempt < attempts_limit - 1:
+                    fast_retry, last_overload = True, exc
+                    log.warning("Safety check overloaded for %s (fast sibling retry): %s", tool_name, safe_error)
+                    continue
                 if exc is not None:
                     raise exc
                 return msg, usage
-            reason = rate_limited
-            attempts = attempt + 1
-            log.warning(
-                "Safety check rate-limited for %s (attempt %d/2): %s", tool_name, attempts, reason,
-            )
-        raise _SafetyRateLimited(reason, attempts=attempts)
+            reason, attempts = rate_limited, attempts + 1
+            last_retry_after = extract_retry_after_sec(exc) if exc is not None else last_retry_after
+            log.warning("Safety check rate-limited for %s (attempt %d/2): %s", tool_name, attempts, reason)
+        if attempts == 0 and last_overload is not None:
+            raise last_overload
+        raise _SafetyRateLimited(reason, attempts=attempts, retry_after_sec=last_retry_after,
+                                 retry_after_skipped=ra_skipped, exhausted_retry=physical >= attempts_limit)
 
 
 def _safety_routes(model: str, use_local: bool, overrides: Optional[dict] = None) -> List[Tuple[str, bool, str, tuple]]:
@@ -1045,7 +1029,9 @@ def _unanswered(ctx: Optional[Any], tool_name: str, error: Exception, *, fail_op
     """The outcome of a route that answered nothing: the one-route rule. Only the Supervisor's own fallback
     local route may ``fail_open``; any storm is already marked (``_mark_storm``)."""
     if isinstance(error, _SafetyRateLimited):
-        return _rate_limited_outcome(ctx, tool_name, str(error), local_fallback=fail_open, attempts=error.attempts, first=first)
+        return _rate_limited_outcome(ctx, tool_name, str(error), local_fallback=fail_open, attempts=error.attempts,
+                                     first=first, retry_after_skipped=error.retry_after_skipped,
+                                     exhausted_retry=error.exhausted_retry)
     from ouroboros.llm_claudexor import propagate_model_error
     propagate_model_error(error)
     safe_error = sanitize_tool_result_for_log(f"{type(error).__name__}: {error}")
@@ -1160,6 +1146,19 @@ def _run_llm_check(
             own_reply = (msg, usage) if failure and not index else own_reply
         except Exception as error:
             if not isinstance(error, _SafetyRateLimited) and not model_wait_reason(error):
+                from ouroboros.llm_claudexor import codex_content_policy_denial
+                if codex_content_policy_denial(error):
+                    if index:
+                        skipped.append({"model": light_model, "role": role,
+                                        "error": sanitize_tool_result_for_log(f"{type(error).__name__}: {error}")[:300]})
+                    if skipped:
+                        record_skips(None)
+                    if index and own_reply is not None:
+                        light_model, _use_local_light, role, binding = routes[0]
+                        msg, usage = own_reply
+                        break
+                    use_own = index and fail_open and own_failure is not None
+                    return _unanswered(ctx, tool_name, own_failure if use_own else error, fail_open=fail_open and (not index or use_own))
                 stops = True  # an interruption, unknown outcome or unconfirmed server never moves to another route
                 try:
                     propagate_model_error(error)

@@ -11,11 +11,12 @@ record kinds, the author kinds, which focus roles are delegated, and what marks 
 """
 from __future__ import annotations
 
+import hashlib
 import json
 from typing import Any, Dict, Iterable, Mapping, NamedTuple, Optional, Tuple
 
 KINDS = frozenset({"page", "part", "note", "correction", "decision", "mark", "mark_view", "mark_release",
-                   "legacy", "gap", "activation", "account", "selection", "telling"})
+                   "mark_place", "legacy", "gap", "activation", "account", "selection", "telling"})
 AUTHOR_KINDS = frozenset({"mind", "helper", "host", "legacy_helper", "source_author"})
 CORRECTABLE = frozenset({"page", "part", "note", "legacy", "gap", "account", "telling"})
 DRAFTABLE = ("page", "part", "telling")  # written by the mind or drafted by a helper; a decision accepts or withdraws one
@@ -57,7 +58,7 @@ def nonblank(value: Any) -> bool:
 
 # A host-signed mark that keeps late reviewer feedback in view in its room (``late_review_marks``). The
 # feedback waits for the integrating mind: a delegated child or nanny is a helper, so only another
-# focus releases it, with a reason (``_rule_mark_release``); a first show, a page seal or a read never does.
+# focus releases it, with a reason (``_rule_mark_change``); a first show, a page seal or a read never does.
 LATE_REVIEW_OPERATION = "late_review"
 DELEGATED_FOCUS_ROLES = frozenset({"child", "nanny"})
 
@@ -107,7 +108,8 @@ class RecordRules:
         if kind in (*DRAFTABLE, "account") and record.get("quotes") and not quotes_verified:
             return refuse("quote_mismatch", "quotes are verified by the record's own publisher (publish_page, "
                           "publish_part, publish_account, publish_telling)")
-        rule = getattr(self, "_rule_" + kind, None)
+        policy = "mark_change" if kind in ("mark_view", "mark_release", "mark_place") else kind
+        rule = getattr(self, "_rule_" + policy, None)
         return rule(db, record) if rule else None
 
     def _rule_page(self, db, record):
@@ -338,21 +340,29 @@ class RecordRules:
                 return refuse("quote_mismatch", "the quote is not an exact substring of the marked record")
         return None
 
-    def _rule_mark_view(self, db, record):
-        if db.execute("SELECT 1 FROM active_marks WHERE id=?", (record.get("target_id", ""),)).fetchone() is None:
-            return refuse("target_missing", "no active mark has this id", conflict_ids=(str(record.get("target_id")),))
-        if record.get("visibility") not in ("full", "meaning") or not nonblank(record.get("reason")):
-            return refuse("invalid", "a mark view is full or meaning, with a reason")
-        return None
-
-    def _rule_mark_release(self, db, record):
-        active = db.execute("SELECT body FROM active_marks WHERE id=?", (record.get("target_id", ""),)).fetchone()
+    def _rule_mark_change(self, db, record):
+        kind = record["kind"]
+        target = record.get("target_id", None if kind == "mark_place" else "")
+        active = db.execute("SELECT room,body FROM active_marks WHERE id=?", (target,)).fetchone()
+        if kind == "mark_place":
+            if not active or active[0] or not is_late_review_mark(mark := json.loads(active[1])):
+                return refuse("target_missing", "no active late review without a room has this id")
+            text = record.get("text")
+            preview = (mark.get("review") or {}).get("placement_text") or {}
+            if (mark["author"] != record["author"] or not record["room_id"].isdigit() or record["room_id"] == "0"
+                    or not isinstance(text, str) or hashlib.sha256(text.encode()).hexdigest() != preview.get("sha256")):
+                return refuse("invalid", "only the late-review producer can place the mark in its proven room")
+            return None
         if active is None:
             return refuse("target_missing", "no active mark has this id", conflict_ids=(str(record.get("target_id")),))
-        if not nonblank(record.get("reason")):
+        reason = nonblank(record.get("reason"))
+        if kind == "mark_view":
+            return None if reason and record.get("visibility") in ("full", "meaning") else refuse(
+                "invalid", "a mark view is full or meaning, with a reason")
+        if not reason:
             return refuse("invalid", "a mark release needs an explicit reason")
         author = record["author"]
-        if is_late_review_mark(json.loads(active[0])) and (
+        if is_late_review_mark(json.loads(active[1])) and (
                 author["kind"] != "mind" or author["focus"]["role"] in DELEGATED_FOCUS_ROLES):
             return refuse("not_integrator", "late review feedback the host keeps in view is released by the "
                           "integrating mind with its reason; a delegated helper reports it instead",

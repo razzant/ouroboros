@@ -197,7 +197,9 @@ _STREAM_403_CAUSES = {"content_filter": "provider_content_refusal", "access_refu
 _SERVER_CAUSES = ("server_is_overloaded", "server_error", "server_timeout")
 _OUTAGE = ("provider_outage", "A model-provider outage stopped this task")
 _DIAGNOSTIC_INCIDENTS = {
-    "server_overloaded": "server_is_overloaded", "server_error": "server_error", "request_timeout": "server_timeout",
+    "server_overloaded": "server_is_overloaded", "server_is_overloaded": "server_is_overloaded",
+    "overloaded_error": "server_is_overloaded", "service_unavailable_error": "server_is_overloaded",
+    "server_error": "server_error", "request_timeout": "server_timeout",
     "insufficient_quota": "quota_exhausted", "quota_exceeded": "quota_exhausted", "usage_limit_reached": "quota_exhausted",
     "rate_limit_error": "rate_limit", "rate_limit_exceeded": "rate_limit",
     "invalid_token": "auth_error", "context_length_exceeded": "request_too_large", "resource_unavailable": "resource_unavailable",

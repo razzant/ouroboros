@@ -617,3 +617,25 @@ def test_the_agent_form_is_drawn_once_in_the_shared_sheet():
                                                    ".agent-page .available-subagent-route { grid-template-columns: 1fr; }\n"
                                                    ".agent-page .available-subagent-purpose textarea { min-height: 84px; max-height: none; }\n"
                                                    ".settings-head-glyph .harness-identity-label { display: none; }"}) == []
+
+
+# Older WebKit collapses a size container's auto-fit columns (WebKit 256047, #5348); CI browsers don't.
+# Check container/container-type and grid-template-columns on identical selectors within one sheet.
+# This catches the original combination, not direct contain, grid shorthands or the full cascade.
+def auto_fit_size_containers(css):
+    containers, grids = set(), set()
+    for selectors, body in re.findall(r"([^{}]+)\{([^{}]*)\}", without_comments(css)):
+        if re.search(r"(?:^|;)\s*container(?:-type\s*:|\s*:[^;/]+/)\s*(?:inline-)?size(?![\w-])", body):
+            containers.update(top_level(selectors, ","))
+        if re.search(r"(?:^|;)\s*grid-template-columns\s*:[^;]*\brepeat\(\s*auto-fit\s*,", body):
+            grids.update(top_level(selectors, ","))
+    return sorted(containers & grids)
+
+
+def test_a_size_container_has_no_auto_fit_columns():
+    found = [f"{path.name}: {selector}" for path in first_party_sheets()
+             for selector in auto_fit_size_containers(path.read_text(encoding="utf-8"))]
+    assert not found, f"Use auto-fill, or make a parent the container: {found}"
+    sheet = (".a, .b { container: x / inline-size; } .c { container-type: size; } .d { container: card-size; }"
+             " @media print { .b, .c, .d { grid-template-columns: repeat(auto-fit, 9px); } }")
+    assert auto_fit_size_containers(sheet) == [".b", ".c"]

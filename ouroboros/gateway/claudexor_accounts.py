@@ -553,19 +553,23 @@ def _read_status_payload(include_models: bool) -> Dict[str, Any]:
                 return {"snapshots": gateway.quota_snapshots(), "absences": []}
 
             def _capability_marks() -> Dict[str, Any] | None:
-                from ouroboros.gateways.claudexor_routing import capability_marks_supported, read_capability_marks
+                from ouroboros.gateways.claudexor_routing import (
+                    capability_marks_supported, observation_marks_supported, read_capability_marks,
+                )
                 from ouroboros.utils import utc_now_iso
 
                 # Optional and passive: an engine that does not advertise the rows (or
                 # whose catalog is unreadable: resource_capabilities_read owns that) is
                 # not asked, and a failed read is one dated fact, never "no marks".
                 try:
-                    if not capability_marks_supported(operations_call.result()):
+                    ops = operations_call.result()
+                    if not capability_marks_supported(ops):
                         return None
+                    include_obs = observation_marks_supported(ops)
                 except Exception:
                     return None
                 try:
-                    return {"evidence": read_capability_marks(gateway)}
+                    return {"evidence": read_capability_marks(gateway, include_observations=include_obs)}
                 except Exception:
                     return {"failed_at": utc_now_iso()}
             # The catalog, profile and quota reads are INDEPENDENT GETs over one

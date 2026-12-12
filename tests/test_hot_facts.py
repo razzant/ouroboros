@@ -163,12 +163,16 @@ def test_old_custody_upsert_invalidates_columns_in_its_own_transaction(tmp_path)
 
 
 def _workspace_holds(root, project_id, folder):
-    """A release's reading of its folder's uses (``remove_custody_registration``): local reads under the route's
-    lock, the word on each folder after it (equal to the root here: no engine is asked), the verdict under it."""
-    from ouroboros.delegate_workspace_hold import ask_folders, folder_uses, judged, workspace_lock
+    """A release's reading of its folder's uses (``remove_custody_registration``): observed outside the route's lock
+    and read again under it (``FolderView``), the word on each folder after it (equal to the root here: no engine is
+    asked), the verdict under it."""
+    from ouroboros.delegate_workspace_hold import MOVED, FolderView, ask_folders, judged, workspace_lock
 
+    view = FolderView(root, project_id, folder, {}, live_task_ids=set())
+    view.observe()
     with workspace_lock(root, {}):
-        uses = folder_uses(root, project_id, folder, {}, live_task_ids=set())
+        uses = view.final()
+    assert uses is not None and uses is not MOVED, uses
     answers = {}
     ask_folders(None, project_id, folder, {}, uses, answers, exhaustive=True)
     with workspace_lock(root, {}):

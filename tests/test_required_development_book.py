@@ -2142,7 +2142,7 @@ def test_a_fallback_too_small_for_the_book_changes_no_memory(tmp_path, fixed_den
     """A primary outage walks to a configured route the book does not fit: the request is refused there and the
     primary's view stays. The book costs the candidate no form: its memory is exactly what the same move shows
     without the book."""
-    from ouroboros import config, fallback_cooldown
+    from ouroboros import config
     from tests.test_primary_view_return import _registry
 
     primary, reserve = "openai/gpt-primary", "openai/gpt-reserve"
@@ -2155,7 +2155,6 @@ def test_a_fallback_too_small_for_the_book_changes_no_memory(tmp_path, fixed_den
     monkeypatch.setattr(config, "fallback_candidate_targets", lambda **_kw: [SimpleNamespace(model_id=reserve)])
 
     def walk(root, plan):
-        fallback_cooldown.reset_for_tests()
         registry = _registry(root)
         registry._ctx.primary_route["model"] = registry._ctx.active_model = primary
         plan = replace(plan, model=primary, model_role="main")

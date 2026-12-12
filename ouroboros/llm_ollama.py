@@ -279,6 +279,8 @@ def _metadata(target, path, body=None):
             f"Could not read the {path} metadata of {_address(target)} (HTTP {response.status_code}); "
             "model request not sent")
         error.status_code = response.status_code
+        from ouroboros.failure_classification import parse_retry_after_header
+        error.retry_after_sec = parse_retry_after_header(response.headers)
         raise error from None
 
 

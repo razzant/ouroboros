@@ -63,7 +63,7 @@ import os
 import pathlib
 import sqlite3
 import uuid
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from contextvars import ContextVar
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Tuple
 
@@ -77,7 +77,7 @@ from ouroboros.platform_layer import (acquire_exclusive_file_lock, kernel_file_l
                                       release_exclusive_file_lock)
 from ouroboros.utils import append_jsonl, assert_test_data_path, utc_now_iso
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 # What a story reader lists by default. A telling is listed only where it is asked for by kind, until the view draws it.
 STORY_KINDS = ("page", "part", "note", "legacy", "gap", "account")
 # An account or its selection changes the common view, not what one room's story says: neither moves a room head.
@@ -533,18 +533,13 @@ class ChronicleStore(RecordRules):
         no schema script and no catch-up: SQLite's own locks order the read against a publisher's commit.
         Otherwise, and where kernel locks are not enforced (the name tier), the publisher's locked catch-up."""
         read_only = read_only or self._passive_capture()
-        db = self._current(probe_lock=False) if read_only else self._current()
-        if db is None:
-            if read_only:
-                raise OSError("The chronicle index is not current")
-            with self._publishing() as db:
-                yield db
-            return
-        store_timing.count("chronicle.read")
-        try:
+        current = self._current(probe_lock=False) if read_only else self._current()
+        if current is not None:
+            store_timing.count("chronicle.read")
+        elif read_only:
+            raise OSError("The chronicle index is not current")
+        with (closing(current) if current is not None else self._publishing()) as db:
             yield db
-        finally:
-            db.close()
 
     def _current(self, *, probe_lock: bool = True) -> Optional[sqlite3.Connection]:
         # The platform layer keeps each directory's decided lock tier; an undecided probe is asked again.
@@ -681,11 +676,14 @@ class ChronicleStore(RecordRules):
             elif kind == "mark":
                 db.execute("INSERT INTO active_marks VALUES (?,?,?,?,?)",
                            (record_id, room, record.get("scope", "room"), seq, encoded))
-            elif kind == "mark_view":
-                active = db.execute("SELECT body FROM active_marks WHERE id=?", (record["target_id"],)).fetchone()
-                if active:
-                    mark = {**json.loads(active[0]), "visibility": record["visibility"], "view_decision": record}
-                    db.execute("UPDATE active_marks SET body=? WHERE id=?", (_json(mark), record["target_id"]))
+            elif kind in ("mark_view", "mark_place"):
+                target = record["target_id"]
+                if active := db.execute("SELECT body FROM active_marks WHERE id=?", (target,)).fetchone():
+                    fields = {"room_id": room, "text": record["text"]} if kind == "mark_place" else {
+                        "visibility": record["visibility"], "view_decision": record}
+                    body = _json({**json.loads(active[0]), **fields})
+                    db.execute("UPDATE active_marks SET room=COALESCE(?,room), body=? WHERE id=?",
+                               (fields.get("room_id"), body, target))
             elif kind == "mark_release":
                 db.execute("DELETE FROM active_marks WHERE id=?", (record["target_id"],))
             elif kind in ("page", "telling") and not record.get("metadata", {}).get("candidate"):

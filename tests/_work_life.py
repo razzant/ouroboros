@@ -421,7 +421,7 @@ class World:
     def __init__(self, main_call: Any, monkeypatch: Any, tmp_path: Any, places: Dict[str, Place], *, primary: str,
                  fallbacks: Tuple[str, ...], light: str = "", mode: str = "max", memory: float = 1.0,
                  pinned: bool = True):
-        from ouroboros import context, fallback_cooldown, loop_transport
+        from ouroboros import context, loop_transport
         from ouroboros.memory_view import snapshot_json
         from ouroboros.model_slots import MODEL_ACCOUNTS_KEY
         from tests import _memory_scale_fixture as msf
@@ -447,7 +447,6 @@ class World:
             monkeypatch.delenv(MODEL_ACCOUNTS_KEY, raising=False)
         monkeypatch.delenv("USE_LOCAL_MAIN", raising=False)
         monkeypatch.delenv("USE_LOCAL_FALLBACK", raising=False)
-        monkeypatch.setattr(fallback_cooldown, "is_cooling_down", lambda *_a: False)
         monkeypatch.setattr(loop_transport, "upstream_transport_reachable", lambda *_a, **_kw: {})
         monkeypatch.setattr(loop_transport, "interruptible_wait_sleep", lambda *_a: False)
         monkeypatch.setattr(context, "_context_fit_route", self.route)

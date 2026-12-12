@@ -776,25 +776,55 @@ def test_rebuilt_index_has_the_same_rows_folds_sequences_and_page_order(tmp_path
     assert snapshot() == before
 
 
-def test_index_schema_is_version_four_and_another_version_replays_the_journal(tmp_path):
+def test_index_schema_is_version_five_and_an_index_of_either_four_or_a_foreign_one_replays_the_journal(tmp_path):
+    """Two bodies numbered their index 4: one that knew a telling's claims (``held_by``) and no placed late review,
+    one the reverse. This body's index is 5, and it trusts neither of them, nor one from before both (3), nor a
+    foreign number: each replays the journal once and ends with both projections, the claims and the mark's room."""
+    import hashlib
+
     store = ChronicleStore(tmp_path)
     kept = page(store, "a1", room="a").record
     told = telling(store, rooms={"a": ["a2"]}, over=[kept["id"]]).record
+    host = {"kind": "host", "operation": "late_review"}
+    words = "The reviewer's late words, placed where its work lives."
+    late = store.publish([{"kind": "mark", "room_id": "", "target_ref": {"kind": "task", "id": "t9"}, "text": "a late review waits",
+                           "author": host, "scope": "room", "visibility": "full",
+                           "review": {"placement_text": {"sha256": hashlib.sha256(words.encode()).hexdigest()}}}]).record
+    assert store.publish([{"kind": "mark_place", "target_id": late["id"], "room_id": "7", "author": host, "text": words}]).ok
     claims = _index_tables(store, "page_rows", "held_by")
     assert claims["held_by"] == [[kept["id"], told["id"]]] and ["a", told["id"], "a2"] in claims["page_rows"]
+
+    def placed():
+        return [(mark["id"], mark["room_id"], mark["text"]) for mark in store.active_marks("7", include_global=False)]
+
+    assert placed() == [(late["id"], "7", words)] and store.active_marks("", include_global=False) == []
     with closing(sqlite3.connect(store.index_path)) as db:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 4
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 5
         names = {name for (name,) in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         assert {"records", "state", "active_marks", "page_rows", "folded", "tail_rows", "told", "held_by"} <= names
-        # What a body from before the telling leaves behind: its own version, every record indexed, no claim of a
-        # telling projected. The version is what tells this body not to trust it.
-        db.execute("DELETE FROM held_by")
-        db.execute("DELETE FROM page_rows WHERE page_id=?", (told["id"],))
-        db.execute("PRAGMA user_version=3")
-        db.commit()
-    assert store.holder_of(kept["id"]) == told["id"] and store.sealed_row_refs("a") == {"a1", "a2"}
-    assert _index_tables(store, "page_rows", "held_by") == claims
-    assert store.get(kept["id"])["sequence"] == kept["sequence"]
+
+    def leave(version, *statements):
+        with closing(sqlite3.connect(store.index_path)) as db:
+            for sql, args in statements:
+                db.execute(sql, args)
+            db.execute(f"PRAGMA user_version={version}")
+            db.commit()
+
+    no_claims = (("DELETE FROM held_by", ()), ("DELETE FROM page_rows WHERE page_id=?", (told["id"],)))
+    unplaced = (("UPDATE active_marks SET room='', body=? WHERE id=?",
+                 (json.dumps({**late, "sequence": late.get("sequence")}), late["id"])),)
+    for version, left in ((4, no_claims),  # the four that placed late reviews and knew no telling
+                          (4, unplaced),  # the four that knew a telling and left a late review roomless
+                          (3, (*no_claims, *unplaced)), (7, ())):
+        leave(version, *left)
+        assert store.holder_of(kept["id"]) == told["id"] and store.sealed_row_refs("a") == {"a1", "a2"}, version
+        assert _index_tables(store, "page_rows", "held_by") == claims and placed() == [(late["id"], "7", words)], version
+        assert store.get(kept["id"])["sequence"] == kept["sequence"]
+        with closing(sqlite3.connect(store.index_path)) as db:
+            assert db.execute("PRAGMA user_version").fetchone()[0] == 5
+    # The other direction: this body's own number is read as it stands, without a replay.
+    leave(5, *no_claims)
+    assert store.holder_of(kept["id"]) is None and store.sealed_row_refs("a") == {"a1"}
 
 
 def test_scan_state_merges_by_top_level_key(tmp_path):

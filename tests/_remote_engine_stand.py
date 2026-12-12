@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import json
 import os
+import pathlib
+import shutil
 import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -509,8 +511,20 @@ def host(tmp_path, monkeypatch):
     descriptor = engine_home / "daemon" / "control-api.json"
     descriptor.write_text(json.dumps({"host": "127.0.0.1", "port": server.server_address[1],
                                       "tokenPath": str(token)}), encoding="utf-8")
-    from ouroboros import remote_deadline, remote_identity
+    from ouroboros import remote_deadline, remote_identity, remote_returns
 
+    # This computer's free bytes as a return reads them (``ReturnBudget._free``, its module's one use of ``shutil``):
+    # ample wherever the test's folders are, a small in-memory /tmp too (#5339), or what a test sets in ``local_free``
+    # for a folder and all below it. The floor and every sum stay the product's, a folder that is not there still
+    # raises, and no other reader of a disk sees this.
+    local_free = {}
+
+    def disk_usage(where):
+        place = pathlib.Path(where)
+        free = next((local_free[top] for top in (place, *place.parents) if top in local_free), 1 << 40)
+        return shutil.disk_usage(place)._replace(free=free)
+
+    monkeypatch.setattr(remote_returns, "shutil", SimpleNamespace(disk_usage=disk_usage))
     # This installation's folder under the connection's remote_root (``remote_workspace.run_folder``).
     monkeypatch.setattr(remote_identity, "installation_id", lambda: INSTALLATION)
     # Each test's own permission records: a key is never sent twice (``RemoteEngineGateway.start_run``).
@@ -549,7 +563,7 @@ def host(tmp_path, monkeypatch):
         monkeypatch.setenv(remote_recipients.SCOPES_KEY, json.dumps(granted))
 
     yield SimpleNamespace(state=state, rows=rows, set_rows=set_rows, set_trust=set_trust, confirm=confirm,
-                          ssh_calls=ssh_calls, engine_home=engine_home,
+                          ssh_calls=ssh_calls, engine_home=engine_home, local_free=local_free,
                           remote_root=remote_root, workspace=workspace, descriptor=descriptor, server=server)
     for name in ("vps", "other"):
         remote_engines.retire(name)
