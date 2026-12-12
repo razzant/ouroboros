@@ -323,12 +323,23 @@ class RecordRules:
         missing = tuple(str(i) for i in ids if self._get(db, i) is None)
         if missing:
             return refuse("target_missing", "replaces names records of this chronicle", conflict_ids=missing)
-        holders = {telling for (telling,) in db.execute(
-            "SELECT holder_id FROM held_by WHERE member_id IN (%s)" % ",".join("?" * len(ids)),
-            [str(i) for i in ids])} if ids and record["shown"] else set()
-        if holders:  # hiding an account (shown false) takes nothing and is never refused
+        if not record["shown"]:  # hiding an account takes nothing and is never refused
+            return None
+
+        def holders(named):
+            return {telling for (telling,) in db.execute(
+                "SELECT holder_id FROM held_by WHERE member_id IN (%s)" % ",".join("?" * len(named)), named)} if named else set()
+
+        # The account itself: shown again while a telling holds it, it would stay under that telling and take the
+        # records it replaces under itself, that telling among them, so nothing of the branch would stand at the top.
+        over = holders([target["id"]])
+        if over:
+            return refuse("already_held", "the account stands under a telling and cannot be shown in its place: "
+                          "withdraw that telling, or stand over it", conflict_ids=self._by_sequence(db, over))
+        taken = holders([str(i) for i in ids])
+        if taken:
             return refuse("already_held", "a record it would replace stands under a telling: to take it, stand over "
-                          "that telling", conflict_ids=self._by_sequence(db, holders))
+                          "that telling", conflict_ids=self._by_sequence(db, taken))
         return None
 
     def _rule_mark(self, db, record):

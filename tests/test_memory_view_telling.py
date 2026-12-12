@@ -236,6 +236,45 @@ def test_a_retelling_of_two_accounts_stands_in_their_place_and_they_keep_what_th
     assert all(store.holder_of(entry["id"]) == entry.get("told_by") for entry in snapshot.story)
 
 
+def test_an_account_a_telling_holds_cannot_be_shown_over_it_and_something_always_stands_at_the_top(tmp_path):
+    """A telling T stands over account A. Showing A again, over T or over anything else, would hide both: A stays
+    under T while T (or the other record) goes under A. The selection is refused ``already_held`` with the holder,
+    and the story keeps its top. Hiding A, withdrawing T and then showing A, and showing a free account are free."""
+    import json
+
+    from ouroboros.tools.chronicle import _chronicle_write
+    from tests.test_memory_reading_follows_delivery import read
+
+    _install(tmp_path)
+    store = ChronicleStore(tmp_path)
+    rows = [say(tmp_path, 30 + n, f"word {n}") for n in range(6)]
+    pages = [mind_page(tmp_path, 1, rows[2 * n], rows[2 * n + 1], f"Page {n}.") for n in range(3)]
+    held, free = (store.publish_account(room_id="1", text=f"Account over {page}.", sources=[page],
+                                        author=shared.MIND).record["id"] for page in pages[:2])
+    assert store.select_account(held, replaces=[pages[0]], author=shared.MIND, reason="told").ok
+    ctx = ctx_for(tmp_path, "retell01")
+    read(ctx, call_id="a0", node_id=held)
+    told = tell(ctx, text="The stretch, told again.", over=[held])["node_id"]
+    assert tops(story_of(tmp_path)[0]) == [pages[1], pages[2], told]
+    before = (tmp_path / "memory" / "chronicle" / "records.jsonl").read_bytes()
+    for replaces in ([told], [pages[2]], []):
+        refused = store.select_account(held, replaces=replaces, author=shared.MIND, reason="back on top")
+        assert (refused.ok, refused.reason, refused.conflict_ids) == (False, "already_held", (told,)), replaces
+    read(ctx, call_id="t0", node_id=told)
+    by_tool = json.loads(_chronicle_write(ctx, kind="selection", target_id=held, replaces=[told], reason="back on top"))
+    assert (by_tool["ok"], by_tool["reason"], by_tool["conflict_ids"]) == (False, "already_held", [told])
+    assert (tmp_path / "memory" / "chronicle" / "records.jsonl").read_bytes() == before
+    snapshot, text, _room = story_of(tmp_path)
+    assert tops(snapshot) == [pages[1], pages[2], told] and "The stretch, told again." in block(text, told)
+    # The other direction: a free account is shown, the held one is hidden, and once the telling is withdrawn the
+    # account it held is shown again.
+    assert store.select_account(free, replaces=[pages[1]], author=shared.MIND, reason="told").ok
+    assert store.select_account(held, replaces=[], shown=False, author=shared.MIND, reason="not in view").ok
+    assert store.decide(told, False, shared.MIND, "told wrongly").ok
+    assert store.select_account(held, replaces=[pages[0]], author=shared.MIND, reason="back on top").ok
+    assert set(tops(story_of(tmp_path)[0])) == {held, free, pages[2]}
+
+
 def test_a_storyless_nanny_keeps_a_held_record_and_its_rooms_telling_on_its_page(tmp_path):
     from tests.test_memory_reading_follows_delivery import read
     from tests.test_memory_view_day0 import _role
