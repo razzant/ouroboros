@@ -862,6 +862,18 @@ def exists(path: Any) -> bool:
         raise
 
 
+def present(path: Any) -> Optional[bool]:
+    """Whether a path exists by one ``lstat`` of its own (a link counts as itself; a work path through the confined
+    descent, never a work-domain command): None when it cannot be read now, which is never taken for absence."""
+    try:
+        lstat(path)
+        return True
+    except FileNotFoundError:
+        return False
+    except (OSError, ValueError):  # unreadable now, or a mapping refused: unknown
+        return None
+
+
 def is_file(path: Any) -> bool:
     """``Path.is_file``; a work path by its own metadata (``kind``: a link there is not followed)."""
     return kind(path) == "file" if work_spelling(path) else pathlib.Path(path).is_file()

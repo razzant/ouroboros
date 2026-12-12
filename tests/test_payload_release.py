@@ -332,7 +332,7 @@ def test_the_owners_exact_choice_moves_exactly_the_files_and_keeps_every_ref(fin
 
     root, store_dir, _ = finished
     requests = []
-    monkeypatch.setattr(maintenance.child, "request", lambda: requests.append(1))
+    monkeypatch.setattr(maintenance.child, "request", lambda **_asked: requests.append(1))
     report_sha, script_sha = _sha(store_dir / REPORT), _sha(store_dir / SCRIPT)
     _propose(root)
     owner = _ready(root)
@@ -521,6 +521,7 @@ def test_a_partial_batch_counts_only_what_moved_and_leaves_the_rest(finished, mo
     root, store_dir, _ = finished
     _propose(root, files=[{"path": SNAP, "role": "snapshot", "loss": "l1"}, {"path": SECOND, "role": "disk", "loss": "l2"}])
     owner = _ready(root)
+    page = owner.items(root, owner.projection(root)["plan"], "manual", 0, 500, None)
     real, calls = pr._move_selected, []
 
     def flaky(source, target, root, stamp):
@@ -534,12 +535,58 @@ def test_a_partial_batch_counts_only_what_moved_and_leaves_the_rest(finished, mo
         _choose(owner, root)
     outcome, _reason, cause = _outcome(owner, root)
     assert (outcome, cause) == ("deleting", "release_partial")
+    assert all("operation" not in item.row for group in owner._plan["groups"] for item in group["excluded"] if item.layout == "payload")
+    assert owner.items(root, owner.projection(root)["plan"], "manual", 0, 500, None) == page, \
+        "the bytes that moved and the partial cause are the run's outcome: the plan's page, its order and version stay"
     run = owner.projection(root)["run"]
     assert (run["deleting"], run["deleting_bytes"], run["kept"]) == (1, 70_000, []), "only the snapshot's bytes moved"
     assert not (store_dir / SNAP).exists() and (store_dir / SECOND).is_file()
     record = _record(root)
     assert list(record["released"]) == [SNAP]
     assert list(record["operations"].values())[0]["not_moved"] == [{"path": SECOND, "reason": "not_moved"}]
+
+
+@pytest.mark.parametrize("data", [b"S" * 70_000, b""], ids=["bytes", "zero_bytes"])
+def test_free_says_what_moved_before_it_asks_the_trash_lane_alone(finished, monkeypatch, data):
+    """The entry's deletion is the trash lane's, asked once the run says the files moved, so a deletion never precedes
+    the run's own word. Files of no bytes moved as any other: the batch says so by its files, not by their size."""
+    from ouroboros import maintenance
+
+    root, store_dir, _ = finished
+    (store_dir / SNAP).write_bytes(data)
+    _propose(root, files=[{"path": SNAP, "role": "snapshot", "loss": "l1"}, {"path": SECOND, "role": "disk", "loss": "l2"}])
+    owner = _ready(root)
+    [chosen] = _manual(owner, root)
+    asked, move = [], pr._move_selected
+    monkeypatch.setattr(maintenance.child, "request", lambda **lane: asked.append(
+        (lane, list(owner._run["moved"]), [entry.name for entry in _trash(root)])))
+
+    def second_is_busy(source, *rest):
+        if source == store_dir / SECOND:
+            raise OSError("busy")
+        move(source, *rest)
+
+    monkeypatch.setattr(pr, "_move_selected", second_is_busy)
+    assert _choose(owner, root) == {"started": True, "reason": ""}
+    [entry] = _trash(root)
+    assert asked and all(told == ({"lane": "trash"}, [chosen["id"]], [entry.name]) for told in asked)
+    outcome, _reason, cause = _outcome(owner, root)
+    assert (outcome, cause) == ("deleting", "release_partial")
+    run = owner.projection(root)["run"]
+    assert (run["deleting"], run["deleting_bytes"], run["kept"], run["failed"]) == (1, len(data), [], 0)
+    assert (store_dir / SECOND).is_file() and not (store_dir / SNAP).exists()
+
+
+def test_a_release_asked_without_a_run_still_asks_every_lane_itself(finished, monkeypatch):
+    from ouroboros import maintenance
+
+    root, _store_dir, _ = finished
+    _propose(root)
+    [proposal] = pr.candidates(root, lambda _task: False)
+    asked = []
+    monkeypatch.setattr(maintenance.child, "request", lambda *lanes, **lane: asked.append((lanes, lane, len(_trash(root)))))
+    assert pr.release(root, proposal["row"], lambda _task: False, _guard) == ("", 70_000)
+    assert asked == [((), {}, 1)], "nobody publishes this move for it: the maintenance child is asked whole, once"
 
 
 def test_a_stop_after_the_rename_keeps_the_staging_until_it_is_accounted_and_published(finished, monkeypatch):
@@ -937,6 +984,8 @@ def test_recovery_reconciles_the_same_free_result_and_wakes_trash(real_finished,
     requests = []
     monkeypatch.setattr(maintenance.child, "request", lambda: requests.append(True))
     assert pr.recover(root)["accounted"] and requests
+    first = owner.projection(root)["run"]  # _outcome reads twice; the first read alone must see the recovered move
+    assert (first["removed"], first["deleting"], first["deleting_bytes"]) == (0, 1, 70_000)
     assert _outcome(owner, root)[0] == "deleting"
     view = owner.projection(root)["run"]
     assert view["deleting_bytes"] == 70_000 and view["kept"] == [] and view["not_started"] == 0

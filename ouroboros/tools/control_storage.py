@@ -30,7 +30,7 @@ WAIT_SEC_MAX = 300  # the longest one tool call waits for the receipt; a longer 
 
 def _free_storage(ctx: ToolContext, dry_run: bool = False, wait_sec: int = 90) -> str:
     from ouroboros import maintenance_jobs
-    from ouroboros.storage_free import REQUEST_JOB
+    from ouroboros.storage_free import REQUEST_JOB, RUN_EVIDENCE
     from ouroboros.tool_access_paths import canonical_data_root
     from ouroboros.tools.control_events import _emit_control_event
     from ouroboros.utils import utc_now_iso
@@ -54,8 +54,8 @@ def _free_storage(ctx: ToolContext, dry_run: bool = False, wait_sec: int = 90) -
         if time.monotonic() >= deadline:
             break
         time.sleep(RECEIPT_POLL_SEC)
+    outcome = receipt.get("outcome") if isinstance(receipt.get("outcome"), dict) else {}
     if receipt.get("state") in ("done", "failed"):
-        outcome = receipt.get("outcome") if isinstance(receipt.get("outcome"), dict) else {}
         status = ("refused" if receipt.get("refusal") else "failed" if receipt["state"] == "failed" or outcome.get("error")
                   else "stopped" if outcome.get("stopped") else "done")
     else:
@@ -63,13 +63,14 @@ def _free_storage(ctx: ToolContext, dry_run: bool = False, wait_sec: int = 90) -
     return json.dumps({
         "ok": status in ("done", "requested", "queued"), "status": status, "request_id": request_id, "transport": transport,
         "receipt": {key: value for key, value in receipt.items() if key not in ("updated_at",)},
-        "note": ("The run continues on the server; its receipt lands on the storage_free job row "
-                 "(query_data kind=storage reads the removers; the owner sees the outcome in Main)."
+        "note": ("No final receipt yet. Check the storage_free job row before requesting anything again."
                  if status in ("requested", "queued") else
-                 "Not run: Free was busy or stopping; only this refusal receipt was written, and Main was not told."
-                 if receipt.get("refusal") == "busy" and "finished_at" not in receipt else  # refused at request time
-                 "Recorded as a storage_free event with actor=this task and reported to the owner in Main."
-                 if receipt.get("outcome") else "No run, so no storage_free event; reported to the owner in Main."),
+                 "Not run: Free was busy, stopping or could not start; only this refusal receipt was written, and Main was not told."
+                 if receipt.get("refusal") and "finished_at" not in receipt else  # refused at request time
+                 "The storage_free job row records this request. The server also tries to notify the owner in Main "
+                 + ("and log a storage_free event. This receipt confirms neither."
+                    if any(outcome.get(key) for key in RUN_EVIDENCE) else
+                    "but delivery is unconfirmed. No storage_free event: no item was removed, moved, kept or marked failed.")),
     }, ensure_ascii=False, default=str)
 
 
@@ -126,17 +127,16 @@ def storage_tool_entries() -> list[ToolEntry]:
         ToolEntry("free_storage", {
             "name": "free_storage",
             "description": (
-                "Run the same Storage -> Free the owner has on the Dashboard: the app's own retirers release the work "
-                "folders of finished tasks, finished working copies and declared temporary environments whose proofs "
-                "hold (results saved into the task record, task over and not live, not kept by the owner), with the "
-                "retention wait at zero. Nothing a proof refuses goes; every kept item carries its typed reason, and the "
-                "owner's Keep is always respected. Read the Runtime storage fact first (free space, what each retirer "
-                "holds and why, what the last passes released): use this when, in your judgment, the disk needs room now "
-                "and the finished folders are worth less than their space; the owner's retention days are their "
-                "inspection window, so say in Main why you freed early. dry_run previews the ordinary pool and the "
-                "saved-work groups the owner can review and free from the Dashboard, without removing anything. Every run "
-                "is recorded with you as the actor and reported to the owner in Main; the tool waits wait_sec for the "
-                "receipt, else the run goes on and the receipt is on the storage_free job row."
+                "Run the same Storage -> Free as the owner's Dashboard: the app's own retirers release the work folders of "
+                "finished tasks, finished working copies and declared temporary environments whose proofs hold (results saved "
+                "into the task record, task over and not live, not under the owner's Keep), with the retention wait at zero. "
+                "What a proof refuses stays, each with its typed reason. Read the Runtime storage fact first (free space, "
+                "what each retirer holds and why, what the last passes released): use this when, in your judgment, the disk "
+                "needs room now and the finished folders are worth less than their space; the owner's retention days are "
+                "their inspection window, so say in Main why you freed early. dry_run previews the ordinary pool and the "
+                "saved-work groups the owner can review and free from the Dashboard. Sizes are not counted (null, never "
+                "zero); the owner can count them there. The server tries to notify Main and log any item outcomes as a "
+                "storage_free event. Waits wait_sec for the storage_free job receipt naming you as actor; a longer run continues."
             ),
             "parameters": {"type": "object", "properties": {
                 "dry_run": {"type": "boolean", "default": False, "description": "Preview only: what would go and what stays, with reasons."},

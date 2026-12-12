@@ -39,8 +39,8 @@ one created while the count runs, so the places sum to the headline whatever the
 one millisecond of sleep per 512 ``stat`` calls. A descriptor limit a very deep tree exhausts makes that subtree
 unreadable, counted as such; the walk goes on.
 
-``--size-paths`` sizes only the directories named on stdin with the same walker (the free-space
-preview's sizing, ``storage_free``): one JSON string per line in, one JSON line per path out, so
+``--size-paths`` sizes only the directories named on stdin with the same walker (Temporary space's
+optional Count sizes, ``storage_free``): one JSON string per line in, one JSON line per path out, so
 the pipe carries ASCII whatever the platform's code page; nothing saved.
 """
 
@@ -254,7 +254,7 @@ class StorageResponse(TypedDict):
     write_amplification: NotRequired[Optional[StorageWriteAmplification]]  # None: no count measured it
     crossed: NotRequired[Literal[True]]  # a count was admitted while this was read: no count's state here, read again
     started: NotRequired[bool]
-    reason: NotRequired[str]  # why a free run did not start: preview_outdated | busy | unknown_group | unknown_item | not_offered | nothing_selected | selection_conflict | loss_not_accepted.
+    reason: NotRequired[str]  # why a free count or run did not start: preview_outdated | busy | start_failed | unknown_group | unknown_item | not_offered | nothing_selected | selection_conflict | loss_not_accepted | view_changed.
 
 
 class StorageUnavailable(Exception):

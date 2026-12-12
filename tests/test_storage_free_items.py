@@ -171,7 +171,7 @@ def test_an_outcome_page_says_when_the_trash_settled_it(tmp_path, monkeypatch):
     root = tmp_path / "data"
     probes = _drives(root, [("done", "direct", "completed", OLD)])
     _fake_sizer(monkeypatch)
-    monkeypatch.setattr("ouroboros.maintenance.child.request", lambda: None)
+    monkeypatch.setattr("ouroboros.maintenance.child.request", lambda **_asked: None)
     env = (root, tmp_path)
     owner = _owner(probes)
     _preview(owner, root, tmp_path)
@@ -273,7 +273,7 @@ def test_a_kept_drive_is_never_moved_and_a_moved_drive_is_never_called_kept(tmp_
     root = tmp_path / "data"
     _drives(root, [("kept", "direct", "completed", OLD), ("gone", "direct", "completed", OLD)])
     _fake_sizer(monkeypatch)
-    monkeypatch.setattr("ouroboros.maintenance.child.request", lambda: None)
+    monkeypatch.setattr("ouroboros.maintenance.child.request", lambda **_asked: None)
     assert owner_keep.set_owner_keep(root, "kept", keep=True, source=KEEP)["status"] == "kept"
     outcome = task_custody.settle_child_drive(root, "kept", root / "task_drives" / "kept", live=lambda _t: False)
     assert (outcome["status"], outcome["reason"]) == ("retained", "owner_keep") and (root / "task_drives" / "kept").is_dir()

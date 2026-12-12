@@ -1408,15 +1408,14 @@ def settle_child_drive(canonical_root: Any, task_id: str, drive: Any, *, live: O
                        owed: Any = None, adopt_budget: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """The one decision to delete one of TASK's own execution drives; see the module docstring.
 
-    ``live(task_id)`` is the caller's supervisor probe (True live, False proven not live,
-    None unknown); without one nothing is deleted. ``guard()`` is the supervisor's
-    ownership interlock (its queue lock, yielding False once the generation closed): the
-    final census, probe and move happen inside it. ``stop()`` closes a maintenance
-    generation between phases. ``admission_rollback`` additionally lets a never-started
-    task's drive go without a settled row. Returns ``{"status": "removed" | "retained",
-    "reason", "published"}`` and, given a prune ``report``, records a kept drive and Phase B's step seconds
-    (``under_q_sec``, on the event of a pass that writes its ``headless_task_drive_prune`` event, never its job row). ``owed``: the pass's one
-    read of the kept-output debts (``owed_declarations``) for the first gate; the move rechecks with its own.
+    ``live(task_id)`` is the caller's supervisor probe (True live, False proven not live, None unknown); without one
+    nothing is deleted. ``guard()`` is the supervisor's ownership interlock (its queue lock, yielding False once the
+    generation closed): the final census, probe and move happen inside it. ``stop()`` closes a maintenance generation
+    between phases. ``admission_rollback`` additionally lets a never-started task's drive go without a settled row.
+    Returns ``{"status": "removed" | "retained", "reason", "published"}``. A prune ``report`` also gets a kept drive,
+    the entry a moved one became (where it has ``trash``) and Phase B's step seconds (``under_q_sec``, on the
+    ``headless_task_drive_prune`` event of a pass that writes one, never its job row). ``owed``: the pass's one read
+    of the kept-output debts (``owed_declarations``) for the first gate; the move rechecks with its own.
     """
     canonical = pathlib.Path(canonical_root).resolve(strict=False)
     tid = validate_task_id(task_id)
@@ -1509,6 +1508,8 @@ def settle_child_drive(canonical_root: Any, task_id: str, drive: Any, *, live: O
                 if closed():
                     raise _Retained("generation_closed")
                 os.replace(base, trash)
+                if report is not None and "trash" in report:  # at the move: whatever fails later, the drive is this entry
+                    report["trash"][tid] = trash.name
         outcome.update(status="removed")  # the moved drive is deleted by the maintenance child (remove_custody_trash)
     except _Retained as retained:
         # A fenced write surfaces as its caller's own failure reason: a closed generation names the close.
@@ -1521,14 +1522,13 @@ def settle_child_drive(canonical_root: Any, task_id: str, drive: Any, *, live: O
             log.warning("Child drive %s kept: custody could not be proven", drive, exc_info=True)
     finally:
         shutil.rmtree(staging, ignore_errors=True)
-    if report is not None and len(under_q) > 1:
-        report.setdefault("under_q_sec", []).append({"task_id": tid, **{step: round(b - a, 3) for step, a, b in zip(
-            ("rechecks", "locks", "move"), under_q, under_q[1:])}})
     if report is not None:
+        if len(under_q) > 1:
+            report.setdefault("under_q_sec", []).append({"task_id": tid, **{step: round(b - a, 3) for step, a, b in zip(
+                ("rechecks", "locks", "move"), under_q, under_q[1:])}})
         if outcome["published"]:
             report.setdefault("custodied", []).append({"task_id": tid, "published": outcome["published"]})
         if outcome["status"] != "removed":
-            kept = {"task_id": tid, "reason": outcome["reason"]}
-            report.setdefault("skipped", []).append(kept)
-            report.setdefault("custody_pending", []).append(kept)
+            for rows in ("skipped", "custody_pending"):
+                report.setdefault(rows, []).append({"task_id": tid, "reason": outcome["reason"]})
     return outcome

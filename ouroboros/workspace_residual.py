@@ -498,9 +498,9 @@ def plain_copy_verdict(row: Dict[str, Any], data_dir: Optional[Any] = None, *, p
     path, base = pathlib.Path(str(row.get("path") or "")), str(row.get("base_sha") or "")
     if not path.is_dir():
         return {"remove": True, "keep_branch": _branch_may_hold_commits(row, base), "reason": "checkout_missing"}
-    keep = {"remove": False, "keep_branch": True, "reason": CAPTURE_UNPROVEN}
+    keep: Dict[str, Any] = {"remove": False, "keep_branch": True, "reason": CAPTURE_UNPROVEN}
     try:
-        work = safe_checkout_work(path)
+        work = keep["work"] = safe_checkout_work(path)  # a held copy's inventory, for its discard offer (``discard_offer``)
         if not work.get("tip"):
             return keep
         kb = _branch_may_hold_commits(row, base)
@@ -636,10 +636,15 @@ def _discard_refusal(row: Dict[str, Any], path: pathlib.Path, data_dir: Optional
     return ""
 
 
-def discard_offer(row: Dict[str, Any], data_dir: Optional[Any], live: Any, root: pathlib.Path) -> Dict[str, Any]:
+def discard_offer(row: Dict[str, Any], data_dir: Optional[Any], live: Any, root: pathlib.Path,
+                  work: Optional[Dict[str, Any]] = None, walk: bool = True) -> Dict[str, Any]:
     """Free-page discard offer for held copies (zero persistent task writes; matching ``storage_free_view`` keys). A
-    repository inside the copy is named with the bytes it holds (no capture saves it); a bare repository's own layout
-    is refused."""
+    folder in the inventory (a repository Git does not enter, a folder now standing where a tracked file was) is
+    counted once, with all it holds: ``nested`` names it with those bytes once walked whole, None while not walked
+    (WALK false: the listing names it, Count sizes it) or partly unreadable, and no path inside it is listed or counted
+    again. A bare repository's own layout is refused. WORK is the copy's inventory its verdict just read
+    (``plain_copy_verdict``); the discard itself reads it afresh, so a copy that changed since answers a different
+    signature, and walks the folders again (``discard_unsaved_copy``)."""
     from ouroboros.storage import size_paths
 
     path = pathlib.Path(str(row.get("path") or ""))
@@ -647,24 +652,43 @@ def discard_offer(row: Dict[str, Any], data_dir: Optional[Any], live: Any, root:
         return {"refusal": refusal}
     keep_branch, commits_alone = False, False
     try:
-        work = safe_checkout_work(path)
+        work = work or safe_checkout_work(path)
         nested = [rel for rel in work["ignored"] if is_nested_repository_entry(path, rel)]
         if any(not (path / rel).is_dir() for rel in nested):
             return {"refusal": "nested_repository"}
         base = str(row.get("base_sha") or "")
-        unsaved = sorted({*work["tracked"], *work["untracked"], *nested, *safe_staged_diverging_paths(path)})
+        # One spelling per path, for what is shown and counted only (the signature reads the inventory as listed): a
+        # repository standing where a tracked file was deleted is listed as both ``name`` and ``name/``.
+        unsaved = {rel.rstrip("/") for rel in (
+            *work["tracked"], *work["untracked"], *nested, *safe_staged_diverging_paths(path))}
         keep_branch = _branch_may_hold_commits(row, base)
         commits_alone = bool(not base or work["tip"] != base)
         if not unsaved and not commits_alone:
             return {"refusal": "nothing_unsaved"}
-        sizes: Dict[str, int] = {}
-        for rel in unsaved:
+        sizes: Dict[str, Optional[int]] = {}
+        folders: Dict[str, Optional[int]] = {}
+        # Sort with the separator: a folder immediately precedes its contents, even beside e.g. a.txt-beside. Two spellings
+        # of one folder (a case-insensitive volume) are one loss: the same device and inode as a folder already counted
+        # (never an inode of 0, which names nothing). The cursor moves to each spelling before that check, so the contents
+        # under either spelling are neither listed nor counted.
+        folder = None
+        counted: set = set()
+        for rel in sorted(unsaved, key=lambda name: name + '/'):
+            if folder and rel.startswith(folder):
+                continue
             try:
                 seen_lstat = (path / rel).lstat()
             except OSError:
                 seen_lstat = None
-            if seen_lstat is not None and stat.S_ISDIR(seen_lstat.st_mode):  # a repository inside it: what it holds
-                sizes[rel] = int(size_paths([str(path / rel)])[0]["bytes"] or 0)
+            if seen_lstat is not None and stat.S_ISDIR(seen_lstat.st_mode):  # whole: what it holds
+                folder = rel + '/'
+                identity = (seen_lstat.st_dev, seen_lstat.st_ino) if seen_lstat.st_ino else None
+                if identity is not None:
+                    if identity in counted:
+                        continue
+                    counted.add(identity)
+                whole = size_paths([str(path / rel)])[0] if walk else {}
+                folders[rel] = sizes[rel] = None if whole.get("unreadable") else whole.get("bytes")
             else:
                 sizes[rel] = int(seen_lstat.st_size) if seen_lstat is not None else 0
         index = safe_index_path(path)
@@ -674,16 +698,19 @@ def discard_offer(row: Dict[str, Any], data_dir: Optional[Any], live: Any, root:
     except Exception:
         log.debug("Discard of %s refused: work unreadable", path, exc_info=True)
         return {"refusal": "record_unreadable"}
-    ranked = sorted(sizes.items(), key=lambda pair: (-pair[1], pair[0]))
-    return {"refusal": "", "unsaved": ranked,
-            "unsaved_bytes": sum(sizes.values()), "keep_branch": keep_branch, "signature": sig}
+    ranked = sorted(sizes.items(), key=lambda pair: (pair[1] is not None, -(pair[1] or 0), pair[0]))  # unknown first
+    return {"refusal": "", "unsaved": ranked, "nested": folders,
+            "unsaved_bytes": None if None in sizes.values() else sum(sizes.values()),  # type: ignore[arg-type]
+            "keep_branch": keep_branch, "signature": sig}
 
 
 def discard_unsaved_copy(
     preview: Dict[str, Any], signature: str, *, worktree_root: Optional[Any] = None,
     data_dir: Optional[Any] = None, live: Any, reasons: Optional[Dict[str, str]] = None,
+    nested: Optional[Dict[str, Optional[int]]] = None,
 ) -> bool:
-    """Explicit owner discard under the copy's record lock."""
+    """Explicit owner discard under the copy's record lock, of the copy the owner read: its SIGNATURE, and the bytes
+    of each folder inside it walked again equal to NESTED (``discard_offer``), else ``changed``."""
     from ouroboros import subagent_worktrees as sw
 
     reasons = {} if reasons is None else reasons
@@ -701,7 +728,8 @@ def discard_unsaved_copy(
 
     def holds(match: Dict[str, Any], branch: str) -> Optional[str]:
         offer = discard_offer(match, data_dir, lambda _: False, root)
-        refusal = offer["refusal"] or ("" if offer["signature"] == signature else "changed")
+        refusal = offer["refusal"] or (  # a refused offer carries neither
+            "" if offer["signature"] == signature and offer["nested"] == (nested or {}) else "changed")
         if refusal:
             reasons[path] = refusal
             return None
