@@ -162,7 +162,9 @@ def sort_rows(root: Any, record: Mapping[str, Any], author: Mapping[str, Any],
 
     - ``running``: a row of running work, for a delegated writer only (as ``bound_delegated`` keeps it);
     - ``read``: shown whole or read (``_shown_row``); or a row of the writer's own work (its task, or a task under
-      it, signed the row: its own bound output); or the opening that work was delivered (``opening``: row digests);
+      it, signed the row: its own bound output, never a person's words: my human's answer to the work's question is
+      stored under the work's id before the work is delivered it); or the opening that work was delivered
+      (``opening``: row digests);
     - ``gist``: a row of a finished work whose gist the writer was carried whole, at or before that gist: one that
       stands in a view only as its task's line, or a reply of mine the gist is established for. Never a row read;
     - ``unread``: the rest, a human row of such a work among them."""
@@ -179,7 +181,8 @@ def sort_rows(root: Any, record: Mapping[str, Any], author: Mapping[str, Any],
         told = next((gists[task] for task in tasks if task in gists and pos <= int(gists[task]["pos"])), None)
         if busy.intersection(tasks):
             name = RUNNING
-        elif (own and own in tasks) or address.get("row_sha256") in first or _shown_row(record, room, entry, cls["lane"]):
+        elif ((own and own in tasks and cls["author"].get("kind") != "human") or address.get("row_sha256") in first
+              or _shown_row(record, room, entry, cls["lane"])):
             name = READ
         elif told is not None and (cls["lane"] != 1 or cls["author"].get("kind") == "ouroboros"
                                    and pos in (told.get("replies") or {}).get(room, ())):

@@ -236,6 +236,35 @@ def test_a_works_own_rows_and_its_opening_are_its_own_and_a_foreign_works_rows_a
     assert {sha(row) for row in own} <= store.sealed_row_refs("1") and sha(foreign) not in store.sealed_row_refs("1")
 
 
+def test_a_humans_answer_that_carries_the_works_id_is_not_the_works_own_row(tmp_path):
+    """A work's id on a row proves the work wrote it only for its own output. My human's answer to the work's
+    question is stored with the asking work's id before the work is delivered it: closing by ``task_ids`` leaves
+    that answer open, named with its reader, until the work was shown it whole or read it. Its own replies and
+    host facts, the opening it was delivered and an answer it read keep their credit."""
+    _install(tmp_path)
+    store = ChronicleStore(tmp_path)
+    opening = say(tmp_path, 30, "please count the crates", client_message_id="open-1")
+    asked = say(tmp_path, 31, "Twelve or thirteen?", direction="out", task_id="own00001", root_task_id="own00001")
+    answer = say(tmp_path, 32, "Thirteen, and recount the blue ones", direction="in", type="quiz_answer",
+                 task_id="own00001", root_task_id="own00001", quiz={"quiz_id": "q1"})
+    typed = say(tmp_path, 33, "also: the red crates are mine", direction="in", task_id="own00001", root_task_id="own00001",
+                client_message_id="steer-1")
+    done = say(tmp_path, 34, "counted: 13", direction="out", task_id="own00001", root_task_id="own00001")
+    meta = {"origin_message_ref": chat_chain.row_address(opening)}
+    ctx = ctx_for(tmp_path, "own00001", meta=meta)
+    closed = tell(ctx, text="I counted the crates.", over=[{"task_ids": ["own00001"]}])
+    assert closed["ok"] and closed["rows"] == 2, closed
+    assert {sha(asked), sha(done)} <= store.sealed_row_refs("1")
+    assert not {sha(answer), sha(typed)} & store.sealed_row_refs("1")  # my human's words stay open and in view
+    [left] = closed["left"]["unread"]
+    assert (left["count"], left["from"], left["to"]) == (2, _addr(answer), _addr(typed))
+    # The other direction: delivered whole or read, the answer is taken; the opening was the work's from the start.
+    later = ctx_for(tmp_path, "own00001", meta=meta)
+    read_rows(later, 1, answer, typed)
+    rest = tell(later, text="And what my human answered.", over=[{"from": _addr(opening), "to": _addr(typed)}])
+    assert rest["ok"] and store.get(rest["node_id"])["over"]["rooms"] == {"1": [sha(opening), sha(answer), sha(typed)]}
+
+
 def test_a_finished_work_is_taken_through_its_gist_only_when_the_gist_was_carried_whole(tmp_path):
     _install(tmp_path)
     gist = "The count is done. Two crates were short."
