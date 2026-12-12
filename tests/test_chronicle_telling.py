@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import json
 
-from ouroboros import chat_chain, memory_coverage as coverage, memory_reading as reading
+from ouroboros import chat_chain, memory_coverage as coverage, memory_reading as reading, memory_view as mv
 from ouroboros.chronicle_import import row_lineage
 from ouroboros.chronicle_store import ChronicleStore
 from ouroboros.tools.chronicle import _chronicle_write, _memory_read, publish_covered_page
@@ -202,6 +202,44 @@ def test_a_finished_work_is_taken_through_its_gist_only_when_the_gist_was_carrie
     assert {sha(finish), sha(reply)} <= sealed and sha(late) not in sealed  # the unseen human row stays open, named
     assert any(item.get("from") == _addr(late) for item in told["left"]["unread"])
     assert "taken through the gist of their finished work, not as rows read: task done0001" in told["effect"]
+
+
+def test_a_reply_drawn_as_its_works_line_is_taken_through_the_gist_and_left_when_the_gist_is_cut(tmp_path):
+    """The view's own build: this room at the form that draws a finished work's replies as one line with its gist.
+    The reply is then no row its reader was shown whole; the gist, proved the finishing attempt's own telling of that
+    reply, carries it. With the gist cut the same reply is left where it stood and named."""
+    _install(tmp_path)
+    gist = "The count is done. Two crates were short."
+    reply = say(tmp_path, 30, "Counted every crate in the hall: " + "the tally by row and by shelf, " * 12, direction="out",
+                task_id="done0001", root_task_id="done0001", reply_attempt=1)
+    finish = _finish(31, 1, "done0001", wake_summary=gist, wake_summary_own=True,
+                     terminal_time={"attempt": {"task_id": "done0001", "task_attempt": 1}})
+    _append(tmp_path, finish)
+    snapshot, _whole = _view(tmp_path, MAIN_TASK)
+    form = ("F2", ("work:done0001:final",))
+    drawn = mv.render_room(snapshot, mv.FloorLevel((form,)))
+    assert f"work done0001] «{gist}»; 1 replies" in drawn and "the tally by row" not in drawn  # the work's line alone
+    store = ChronicleStore(tmp_path)
+
+    def focus(task, sent):
+        ctx = ctx_for(tmp_path, task)
+        ctx.context_fit_plan, ctx.active_context_mode = _ctx(snapshot, [form]).context_fit_plan, "max"
+        reading.note_view(ctx, None, [{"role": "system", "content": sent}])
+        return ctx
+
+    cut = focus("cut00001", drawn.replace(gist, "The count is done."))
+    refused = tell(cut, text="What the count found.", over=[{"task_ids": ["done0001"]}], room_id="1")
+    assert (refused["ok"], refused["reason"]) == (False, "not_read")
+    assert refused["left"]["unread"][0]["from"] == _addr(reply) and sha(reply) not in store.sealed_row_refs("1")
+    carried = focus("gist0001", drawn)
+    record = reading.record_of(carried)
+    positions = {address["row_sha256"]: pos for address, _row, pos in chat_chain.iter_room_rows(tmp_path, "1")}
+    assert record["gists"]["done0001"]["replies"] == {"1": [positions[sha(reply)]]}
+    assert not reading.inside(record["rooms"].get("1", {}).get("spans") or (), positions[sha(reply)])  # never a row read
+    told = tell(carried, text="What the count found.", over=[{"task_ids": ["done0001"]}], room_id="1")
+    assert told["ok"] and told["rows"] == 2 and told["through_gist"] == {"count": 2, "task_ids": ["done0001"]}
+    assert {sha(reply), sha(finish)} <= store.sealed_row_refs("1") and "left" not in told
+    assert "2 rows of them taken through the gist of their finished work, not as rows read" in told["effect"]
 
 
 def test_a_helpers_telling_is_its_draft_and_over_the_minds_page_an_offer_the_mind_takes(tmp_path):
