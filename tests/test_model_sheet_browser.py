@@ -55,8 +55,7 @@ _SEG = '.ui-popup.model-sheet .model-tier-seg[data-tier="{}"]'
 _LEGACY_OFFERED = ["economy", "standard", "fast"]
 _PINNED = "() => [...document.querySelectorAll('.ui-popup.model-sheet .chat-model-row[data-pinned=\"true\"]')].map((row) => row.dataset.row)"
 # The tier words on a card's face: compact tier inside the pill (non-fallback) joined with what stands outside it (a
-# fallback's tier, and what the newest call was sent or served as when that differs from what it asked); the whole
-# receipt is the sheet's receipt line and Details'.
+# fallback's tier); the newest call's receipt is never on the face: it is the sheet's receipt line and Details'.
 _CARD_TIER = """(sel) => {
     const pill = document.querySelector(sel + ' .card-model-pill-tier');
     const out = document.querySelector(sel + ' .card-model-tier');
@@ -173,8 +172,8 @@ def _wait_work(page, task: str, ready, what: str, timeout: float = 60) -> dict:
 
 
 def _usage(data_dir: pathlib.Path, task: str) -> list:
-    """The work's own model calls the supervisor recorded (``logs/events.jsonl`` ``llm_usage``), in their order. A
-    call's receipt becomes the work's ``processing.last`` in the same handler, before its row is written."""
+    """Recorded ``llm_usage`` rows for this work. The matching call's closing control frame publishes
+    ``processing.last`` independently, so the test waits for that fact on the card as well."""
     log = pathlib.Path(data_dir) / "logs" / "events.jsonl"
     rows = []
     for line in log.read_text(encoding="utf-8", errors="replace").splitlines() if log.exists() else []:
@@ -260,9 +259,8 @@ def test_a_works_tier_switches_at_its_next_call_and_a_paused_work_has_no_model_c
             recorded = len(_wait_usage(page, server["data_dir"], task, 1))
             in_flight = len(provider.models_of(MARK))
             assert in_flight == 2, ("one call answered, the next one in flight", provider.models_of(MARK))
-            # The card paints the receipt on the next state body it receives: wait for its words, never a fixed pause
-            # (an absent fact would also read as nothing). An unsent tier is an exception, so the face says it.
-            page.wait_for_function(f"(sel) => ({_CARD_TIER})(sel) === 'Standard asked · sent with no tier'", arg=card, timeout=30_000)
+            # The card paints the receipt on the next state body it receives: the sheet's held line is where its words
+            # arrive, never a fixed pause (an absent fact would also read as nothing). The face says none of it.
             page.click(f"{card} button.card-model-fact")
             page.wait_for_selector(".ui-popup.model-sheet .card-model-head", timeout=20_000)
             page.wait_for_function("(words) => document.querySelector('.ui-popup.model-sheet .card-model-served')?.innerText === words",
@@ -309,7 +307,7 @@ def test_a_works_tier_switches_at_its_next_call_and_a_paused_work_has_no_model_c
             provider.advance(MARK)
             assert provider.held(MARK), "the work never reached the call after its first Fast one"
             _wait_usage(page, server["data_dir"], task, recorded + 2)
-            third = _work_of(_state(page), task)
+            third = _wait_work(page, task, lambda work: _receipt(work)[0] == "fast", "first Fast receipt")
             seen["third"] = third
             assert _receipt(third) == ("fast", None, "unknown", "processing_not_submitted"), ("the next call asked Fast", third)
             assert {key: third["processing"].get(key) for key in ("choice", "source")} == {"choice": "fast", "source": "owner"}, third
@@ -317,8 +315,8 @@ def test_a_works_tier_switches_at_its_next_call_and_a_paused_work_has_no_model_c
             # The open sheet says it in its head, above the field: the strip at its foot keeps its words and place.
             page.wait_for_function("(words) => document.querySelector('.ui-popup.model-sheet .card-model-served')?.innerText === words",
                                    arg="asked Fast · sent with no tier · served as not reported", timeout=30_000)
-            # The face names the tier and that it went unsent; the sheet's line says the whole receipt.
-            assert page.evaluate(_CARD_TIER, card) == "Fast · Fast asked · sent with no tier", page.evaluate(_CARD_LINE, card)
+            # The face names the chosen tier and nothing of the call; the sheet's line says the whole receipt.
+            assert page.evaluate(_CARD_TIER, card) == "Fast", page.evaluate(_CARD_LINE, card)
             seen["strip_top_after_receipt"] = page.evaluate(strip_at)
             assert seen["strip_top_after_receipt"] == seen["strip_top_before_receipt"], \
                 ("the receipt filled its held line: the strip at the sheet's foot did not move", seen)
@@ -350,12 +348,12 @@ def test_a_works_tier_switches_at_its_next_call_and_a_paused_work_has_no_model_c
             page.wait_for_function("() => !document.querySelector('.ui-popup.model-sheet')", timeout=10_000)
             _shot(page, evidence, f"tier-card-paused-{engine}")
             assert not _sent(writes, "owner/chat-model") and len(_sent(writes, f"tasks/{task}/model")) == 1, writes
-            # DESIGN "A work's model on its card": a tier other than Standard is named on the face, and what the newest
-            # call was sent or served as only when that differs; the whole receipt is the sheet's line and Details'. An
-            # omission leaves the explicit Standard request unsubmitted, and both say so.
+            # DESIGN "A work's model on its card": a tier other than Standard is named on the face; what the newest call
+            # was sent or served as is the sheet's line and Details', never the face's. An omission leaves the explicit
+            # Standard request unsubmitted, and both of those say so.
             assert (seen["standard_words"], seen["standard_scope"], seen["standard_face"]) == (
                 "asked Standard · sent with no tier · served as not reported", f"Standard · {WORK_SCOPE_OWN}",
-                "Standard asked · sent with no tier"), ("the unsent Standard request stays visible", seen)
+                ""), ("the unsent Standard request stays visible in the sheet, not on the face", seen)
         except Exception as failure:
             # A failed check leaves its words, its line, the page and the card's line as they then read in this
             # case's evidence; the case keeps its own failure.

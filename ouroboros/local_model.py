@@ -21,7 +21,7 @@ from ouroboros.local_model_launch import (
     names_a_local_file, on_processor, runtime_load_error, runtime_missing_words, served_gpu_layers, server_popen_kwargs,
 )
 from ouroboros.platform_layer import (
-    IS_WINDOWS, terminate_process_tree, kill_process_tree, job_has_running_member,
+    IS_WINDOWS, direct_python_command, terminate_process_tree, kill_process_tree, job_has_running_member,
     subprocess_new_group_kwargs, subprocess_hidden_kwargs,
 )
 
@@ -773,9 +773,10 @@ class LocalModelManager:
         log.info("Starting local model server: %s", " ".join(cmd))
         try:
             kwargs = server_popen_kwargs(self._port)
+            argv, launcher_env = direct_python_command(cmd)
             # The memory the built-in model may keep for its saved states (``local_model_checkpoints``; 0 is off).
-            kwargs["env"] = local_model_checkpoints.with_cache_limit(kwargs["env"])
-            self._proc = proc = subprocess.Popen(cmd, **_with_hidden_subprocess(kwargs))
+            kwargs["env"] = local_model_checkpoints.with_cache_limit({**kwargs["env"], **launcher_env})
+            self._proc = proc = subprocess.Popen(argv, **_with_hidden_subprocess(kwargs))
         except OSError as error:  # no interpreter, or no memory or file handles for one more process
             self._proc, self._status = None, "error"
             self._error = ("Python executable not found. Cannot start local model server."
@@ -788,7 +789,7 @@ class LocalModelManager:
         try:  # the session's custody row; one that cannot be written never stops the start
             from ouroboros.config import DATA_DIR
             from ouroboros.process_custody import record_process
-            record_process(pathlib.Path(DATA_DIR), pid=proc.pid, cmd=cmd, purpose="local_model_server", scope="session")
+            record_process(pathlib.Path(DATA_DIR), pid=proc.pid, cmd=argv, purpose="local_model_server", scope="session")
         except Exception:
             log.debug("local model custody record failed", exc_info=True)
         self._launch_cmd, self._stderr_buf, self._loader_said = cmd, b"", b""

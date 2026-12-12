@@ -14,6 +14,8 @@ import { delegatedActivityBodyHtml, delegatedHeadline, delegatedLineView } from 
 import { REUSABLE_TASK_IDS } from './task_control_menu.js';
 import { ownLiveDetail, paintLiveDetail, resetChildStart } from './task_phase_chip.js';
 import { fmt, tr } from './i18n.js';
+import { retriedOnStandardWords, signalStandardRetry, standardRetryStands, takeExecution } from './standard_retry.js';
+import { receiptWords } from './processing_choice.js';
 import { ownerMessageBubble } from './chat_history_replay.js';
 import { placeIngressNote } from './chat_attachments.js';
 import { hostRowDisplayText, hostSentenceText, noticeBody } from './host_notice_text.js';
@@ -84,11 +86,9 @@ export function createSubagentCardSummarizer(readLineage, readRequestedExecutor)
     };
 }
 
-export function applyHistoricalModelExecution(record, historical) {
-    if (!record || record.modelExecution || !historical?.model_execution) return false;
-    record.modelExecution = historical.model_execution;
-    return true;
-}
+// A retained ending names the model only where no live frame did; the repeat is its attempt's own fact either way.
+export const applyHistoricalModelExecution = (record, historical) =>
+    takeExecution(record, historical?.model_execution, historical?.task_attempt, true);
 
 export function senderLabel(role, isProgress = false, systemType = '', opts = {}) {
     if (role === 'user') {
@@ -896,6 +896,7 @@ export function clearStickyCardState(record) {
         if (record.activityEl.dataset) delete record.activityEl.dataset.lead;
     }
     record.modelExecution = null;
+    record.standardRetry = null;  // a repeat on Standard is one attempt's fact of one card (standard_retry.js)
     record.effort = null;
     record.toolCalls = null;
     record.rounds = null;
@@ -1458,6 +1459,9 @@ export function renderLiveCardMeta(record, { agentModel = record?.agentModel || 
     const keyRoute = chip || record.isSubagent || (execution && !execution.observed) ? '' : execution ? record.modelExecution?.used_model : agentModel;
     const key = connectionLabel(routeConnectionId(keyRoute));
     const updated = record.finished ? updatedTime(record) : '';
+    const retried = !portal && standardRetryStands(record);
+    const settledCall = record.finished && receiptWords(record.modelExecution?.processing);
+    const processingDetail = record.processingDetail || (settledCall ? fmt('Last call: {receipt}', { receipt: settledCall }) : '');
     // The executor block is ONE part of this line, joined by the same text
     // separator as the rest: concatenating it left the chip and the first fact
     // touching in a copied line and running together for a screen reader,
@@ -1472,6 +1476,8 @@ export function renderLiveCardMeta(record, { agentModel = record?.agentModel || 
     ].filter(Boolean).map(text)) : metaLineHtml([
         chip ? executorIdentityMarkup(chip, { model: fact }) : (lineModel.model && !record.lead ? text(key ? `${modelWords(lineModel)} · ${key}` : modelWords(lineModel)) : ''),
         effortChipMarkup(record.effort),
+        // A proven repeat on Standard stands with the model in the facts row, live and settled alike (standard_retry.js).
+        retried ? `<span class="chat-live-meta-text chat-live-meta-retried">${escapeHtml(retriedOnStandardWords())}</span>` : '',
         ...[
             ...[
                 record.historicalUnavailable ? 'Outcome unavailable' : (record.historicalUnconfirmed ? 'Activity unconfirmed' : ''),
@@ -1514,13 +1520,20 @@ export function renderLiveCardMeta(record, { agentModel = record?.agentModel || 
             ? `${[rounds, toolCalls].filter(Boolean).join(META_PART_SEPARATOR)} (supervising agent; executor session counts are not reported)` : ''],
         ['Updated', escapeHtml(updated)],
         // Its tier and what its newest call was asked, sent and served as (card_model.js; CLIENT_CONTRACT works[].processing).
-        ['Processing', record.processingDetail ? `<span data-i18n-skip>${escapeHtml(record.processingDetail)}</span>` : ''],
+        // A settled card keeps its last call from the ending's own receipt, whether or not the repeat was said (`model_execution.processing`).
+        ['Processing', processingDetail ? `<span data-i18n-skip>${escapeHtml(processingDetail)}</span>` : ''],
+        // What the face's mark means (standard_retry.js): one call of the work, a search too and not necessarily the last one
+        // the Processing row holds, said once the server proved it and never read from that receipt. The copy claims no
+        // success and no charge: the provider refused the requested tier before generation and the call ran again on Standard.
+        [tr('task.fact.retried', 'Retry'), retried ? escapeHtml(tr('task.fact.retried_standard',
+            'A call in this work (possibly a web search) was retried on Standard after the provider refused the requested tier before generation.')) : ''],
         ...(record.costBreakdownRows || []),  // a root's detail: where its money and work went
     ]);
     const detailChanged = paintLiveDetail(record, 'liveCostDetail', String(record.costMeta?.detail || ''));
-    if (record.metaEl.innerHTML === html) return (detailChanged || factsChanged || clockChanged) && Boolean(record.metaEl.isConnected);
-    record.metaEl.innerHTML = html;
-    return Boolean(record.metaEl.isConnected);
+    const lineChanged = record.metaEl.innerHTML !== html;
+    if (lineChanged) record.metaEl.innerHTML = html;
+    signalStandardRetry(record, retried && !record.isSubagent);
+    return (lineChanged || detailChanged || factsChanged || clockChanged) && Boolean(record.metaEl.isConnected);
 }
 
 // The head's clock (`data-live-when`, beside the chip): written only on change, hidden while it says nothing.

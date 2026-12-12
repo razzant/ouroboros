@@ -585,6 +585,7 @@ D20 = ["docs/architecture/12-host-service-companions-and-chat-ids.md"]
 "ouroboros/gateways/claudexor_route_health.py" = "D07"
 "ouroboros/gateways/claudexor_live_runs.py" = "D07"
 "ouroboros/llm_claudexor.py" = "D02"
+"ouroboros/claudexor_model_recovery.py" = "D02"  # one model operation reconciled after a restart
 "ouroboros/git_shell_policy.py" = "D13"
 "ouroboros/git_observation.py" = "D18"
 "ouroboros/headless.py" = "D17"

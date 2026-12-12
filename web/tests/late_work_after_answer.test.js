@@ -20,6 +20,11 @@ test('open upkeep keeps the answered card open; the Pause cutting it settles the
             assert.equal(summarizeChatLiveEvent(record).observedOutcome, status === 'failed' ? 'error' : 'done');
         }
     }
+    // A late outcome of work still open revises the card's facts and ends nothing.
+    const late = (post_task_synthesis) => summarizeChatLiveEvent({ type: 'task_outcome_updated', task_id: 't',
+        current_outcome: { status: 'completed', root_phase_checkpoint: { post_task_synthesis } } });
+    assert.equal(late('running').terminal, false);
+    assert.equal(late('completed').terminal, true);
     // The Pause ends the upkeep `degraded` with its skip disclosed: the card closes like any settled phase.
     for (const post_task_synthesis of ['completed', 'degraded']) {
         assert.equal(isTerminalTaskDetail({ status: 'completed', root_phase_checkpoint: { post_task_synthesis } }), true);

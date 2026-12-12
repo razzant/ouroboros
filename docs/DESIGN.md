@@ -2872,14 +2872,19 @@ mark collisions such as OpenAI API beside Codex subscription, connections that c
 line sharing one short model name). Full `Provider · connection · model [· on Computer] · basis` always stands in the
 Model sheet, the card's existing `Agent model` row in Details, and the button's `aria-label` (starting with the
 visible pill words in order for Label in Name). When the route runs on a remote server engine, its server mark and
-name stand inside the fact beside the model; when the work's tier is not Standard on a non-fallback card, that single
-tier word (`· Flex`, `· Fast`, `· Ultrafast`) sits inside the fact as well. Gaps part a choice, what a fallback left
-and its tier, and a pending switch. The existing live mismatch receipt stays (`Fast asked · sent as Standard`,
-`Ultrafast asked · served Fast`, `not confirmed`); it proves neither a retry, a charge nor generation. A matching call
-says nothing. In this band a growing fact can wrap and move `Stop…` down rather than clip. An inherited basis (`follows Main`,
-`this room's initial model`, `follows Consciousness`) is the sheet's head, the accessible name and Details' `Agent
-model` row. The whole receipt (`asked Fast · sent Fast · served Standard`) is Details' `Processing` row and the
-sheet's held receipt line; a longer report scrolls without moving the choices. The sheet quotes
+name stand inside the fact beside the model; a non-Standard tier on a non-fallback card is one word inside it (`· Flex`,
+`· Fast`, `· Ultrafast`). Gaps part a choice, what a fallback left and its tier, and a pending switch. The newest call's
+receipt (`asked Fast · sent Fast · served Standard`) is never on the face: it is Details' `Processing` row and the sheet's
+held line (a longer report scrolls without moving the choices), and proves no retry, charge or generation. Only a repeat
+the server proved (strict `standard_retry: true`, one physical attempt's by its own `task_attempt`, never inferred from
+a receipt or price) says itself on each card from its own state (a child's, or a paused or leadless root's, from its member), live, after Done, after a
+late outcome and after a reload: the flat word `Retried on Standard` in the telemetry line beside the model, not
+pressable, changing no phase, offer or place and lent to no other attempt: a newer attempt's start or own state retires it. Details' `Retry` row says one call of the work (a search too), not necessarily the last that
+`Processing` holds, was refused at the requested tier and ran again on Standard. A reply with no card on screen carries
+it as a quiet note; a Place history row, as `Ouroboros retried on Standard` on the incoming event that opened the work.
+In this band a growing fact can wrap and move
+`Stop…` down rather than clip. An inherited basis (`follows Main`, `this room's initial model`, `follows Consciousness`)
+is the sheet's head, the accessible name and Details' `Agent model` row. The sheet quotes
 the citation after `you asked for it` (owner's words) or `you pressed this option` (label), the primary's too while
 the work runs elsewhere. The pending arrow marks a primary awaiting application. Authored text keeps its exact case
 and whitespace and is never translated. CSS alone clips a long quotation, the shared `Show all` / `Show less` control

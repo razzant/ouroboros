@@ -1113,13 +1113,13 @@ def _reprepare_waiting_main(ctx: _RoundModelCallContext, kwargs: dict, max_token
     kwargs.pop("schema_reader", None)  # the waiting route's reader belongs to its previous schemas
     if (reader := _main_schema_reader(ctx.tool_schemas, use_local=use_local)) is not None:
         kwargs["schema_reader"] = reader
-    from ouroboros.llm_attempt import single_physical_send, track_physical_attempts
-    from ouroboros.transport_custody import physical_attempt_tracker
+    from ouroboros.transport_custody import physical_attempt_tracker, single_physical_send, standard_retry_sink, track_physical_attempts
 
     # Any vision work belongs to this actual reprepare, outside both the Main
     # fit probe and the failed attempt's physical precondition/measurement —
-    # and outside Main's clock and send claim: a helper is not a Main request.
-    with bind_physical_attempt_context(None), MainSendClock(None).bound(), single_physical_send(None), track_physical_attempts(None):
+    # and outside Main's clock, send claim and Standard retry mark: a helper is not a Main request.
+    with (bind_physical_attempt_context(None), MainSendClock(None).bound(), single_physical_send(None),
+          track_physical_attempts(None), standard_retry_sink(None)):
         kwargs["messages"] = _prepare_main_messages(
             ctx.messages, model=model, model_role=role,
             model_account_override=kwargs.get("model_account_override"),

@@ -119,6 +119,8 @@ class ToolContext:
 
     # Borrowed loop trace; restored when the owning loop exits.
     _execution_trace: Optional[Dict[str, Any]] = field(default=None, repr=False)
+    # The running loop's "Retried on Standard" sink (``run_llm_loop``; its exit drops it), read by built-in web_search.
+    _standard_retry_mark: Optional[Any] = field(default=None, repr=False)
 
     # Structured task constraints, e.g. skill repair payload confinement.
     task_constraint: Optional[TaskConstraint] = None

@@ -138,22 +138,22 @@ def _failure(exc: BaseException) -> Tuple[str, str]:
 
 
 def _queue_revision() -> Tuple[Any, ...]:
-    """The queue's revision, the live ids, each RUNNING row's model activity, sent attempt context and start
-    step (``turn_phase``, #2862: in-memory facts the documents omit), and the admission reservations (id and token:
-    one withholds an expired park's Close offer, and its arrival or release moves no document). Read without Q:
-    ``list()``/``dict()`` copy a dict or list whole."""
+    """The queue's revision, the live ids, each RUNNING row's model activity, sent attempt context, lead, tier receipt
+    and start step (``turn_phase``, #2862: in-memory facts the documents omit), and the admission reservations (id and
+    token: one withholds an expired park's Close offer, and its arrival or release moves no document). A work's Standard
+    retry is its stored row's, which the store revision covers. Read without Q: ``list()``/``dict()`` copy a dict or
+    list whole."""
     from supervisor import queue
     from supervisor.queue_publication import queue_revision
 
     pending = [str(task.get("id") or "") for task in list(queue.PENDING) if isinstance(task, dict)]
     running = []
     for task_id, meta in list(queue.RUNNING.items()):
-        active = (meta.get("active_llm_call") or {}) if isinstance(meta, dict) else {}
-        running.append((str(task_id), meta.get("attempt") if isinstance(meta, dict) else None,
-                        json.dumps([active.get("model_activity"), meta.get("context_attempt") if isinstance(
-                            meta, dict) else None, meta.get("lead") if isinstance(meta, dict) else None,
-                            meta.get("_lead_request_id") if isinstance(meta, dict) else None], sort_keys=True, default=str),
-                        str(meta.get("turn_phase") or "") if isinstance(meta, dict) else ""))
+        meta = meta if isinstance(meta, dict) else {}
+        live = [(meta.get("active_llm_call") or {}).get("model_activity"), *(meta.get(key) for key in (
+            "context_attempt", "lead", "_lead_request_id", "processing_last"))]
+        running.append((str(task_id), meta.get("attempt"), json.dumps(live, sort_keys=True, default=str),
+                        str(meta.get("turn_phase") or "")))
     reserved = tuple(sorted((str(tid), str(token)) for tid, token in dict(queue.ADMISSION_RESERVATIONS).items()))
     return (queue_revision(), tuple(pending), tuple(running), reserved)
 

@@ -43,7 +43,7 @@ from ouroboros.host_notice import phrase, view as _notice_view
 from ouroboros.gateway.completion_gist import short_gist
 from ouroboros.post_task_checkpoint import post_task_synthesis_is_open
 from ouroboros.project_completion_facts import (
-    PageRooms, apply_current_ending, attach_current_outcomes, copied_answer_row, copy_task_summary_metadata as _copy_task_summary_metadata,
+    PageRooms, answer_ending, apply_current_ending, attach_current_outcomes, copied_answer_row, copy_task_summary_metadata as _copy_task_summary_metadata,
     matches_history_attempt, matches_result_attempt, recorded_attempt, recorded_task_name, remember_terminal, restate_copied_endings,
     same_attempt_ending,
 )
@@ -559,7 +559,7 @@ def _annotate_terminal_task_truth(
                 historical = (historical_terminals or {}).get(task_id)
                 if historical and matches_history_attempt(message, historical.get("task_attempt")):
                     message["historical_terminal"] = dict(historical)
-            truth = terminal_truth_by_task.get(task_id, {})
+            truth = answer_ending(message, terminal_truth_by_task.get(task_id, {}))  # the row as saved, not backfilled
             same_attempt = matches_history_attempt(message, recorded_attempt(cache.get(task_id, {})))
             if same_attempt and message.get("system_type") == "task_model_wait":
                 if task_id in terminal_status_by_task:
