@@ -264,6 +264,8 @@ def classify_member(row: Mapping[str, Any], raw: Optional[Mapping[str, Any]] = N
                              "reasons": [], "turn": [], "release": "self", "confirmed": True, "live": False}
     if type(attempt := raw.get("queue_attempt")) is int and attempt >= 0:
         state["queue_attempt"] = attempt
+    if type(attempt := raw.get("task_attempt")) is int and attempt >= 0:  # its physical one, and its Standard retry
+        state.update({"task_attempt": attempt, **({"standard_retry": True} if raw.get("standard_retry") is True else {})})
     if phase == "unknown":
         state["confirmed"] = False
         return state
@@ -584,7 +586,7 @@ def _member_state(member: Mapping[str, Any], runs: List[Mapping[str, Any]],
     return {**state, "because": member["reasons"], "tails": tails,
             "mark": mark_of(member["activity"], member["confirmed"], live=member["live"]),
             **({"close_expired": member["close_expired"]} if member.get("close_expired") else {}),
-            **({"queue_attempt": member["queue_attempt"]} if "queue_attempt" in member else {}),
+            **{key: member[key] for key in ("queue_attempt", "task_attempt", "standard_retry") if key in member},
             **({"last_resume": member["last_resume"]} if member.get("last_resume") else {})}
 
 

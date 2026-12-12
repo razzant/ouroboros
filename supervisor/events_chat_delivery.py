@@ -51,6 +51,14 @@ def _said(evt: Dict[str, Any]) -> Dict[str, int]:
     return {"reply_attempt": evt["reply_attempt"]} if type(evt.get("reply_attempt")) is int else {}
 
 
+def _answered(evt: Dict[str, Any]) -> Dict[str, int]:
+    """The attempt whose answer a frame carries, as its producer stamped it (``agent_task_pipeline``:
+    ``source_task_attempt``, a first direct turn's 0 too; its replay keeps it): its row and the owner's frame
+    name it (``ChatOutbound.task_attempt``), so another attempt's ending never revises it."""
+    attempt = evt.get("task_attempt")
+    return {"task_attempt": attempt} if type(attempt) is int and attempt >= 0 else {}
+
+
 def _beneath_lineage(meta: Any, child: Dict[str, Any]) -> Any:
     """A frame's metadata over its child's lineage (the event's own facts win); unchanged without child lineage."""
     if not child:
@@ -615,7 +623,7 @@ def _send_message(evt: Dict[str, Any], ctx: Any) -> Any:
                 role=str(evt.get("role") or ""),
                 system_type=system_type,
                 **({"local_only": True} if local_only else {}),
-                **({} if is_progress else _said(evt)),
+                **({} if is_progress else {**_said(evt), **_answered(evt)}),
                 **({"require_write": True} if delivery_id else {}),
                 **({"replay_delivery_id": delivery_id}
                    if delivery_id and evt.get("_delivery_replay") and not publication_token else {}),

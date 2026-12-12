@@ -390,11 +390,13 @@ def _retry_reset(row: Mapping[str, Any], task_id: str, identity: str) -> datetim
     return reset if reset.tzinfo is not None else None
 
 
-def _retry_target(drive_root: Path, first_id: str, identity: str, *, claim: bool = False) -> str:
+def _retry_target(drive_root: Path, first_id: str, identity: str, *, claim: bool = False,
+                  read: Callable[[str], Mapping[str, Any]] | None = None) -> str:
     """Follow immutable predecessor links; only the conversation-lock holder may claim one.
 
     The current failed row stays intact. A crashed claim points at an unused
     successor, whose own RUNNING barrier still precedes every model/tool effect.
+    ``read``: a reader's own row source in place of the transport's strict one; it never claims.
     """
     from ouroboros.task_results import write_task_result
 
@@ -402,7 +404,7 @@ def _retry_target(drive_root: Path, first_id: str, identity: str, *, claim: bool
     visited: set[str] = set()
     while current_id not in visited:
         visited.add(current_id)
-        row = _stored_turn(drive_root, current_id, identity)
+        row = read(current_id) if read else _stored_turn(drive_root, current_id, identity)
         next_id = str(row.get("presence_retry_next") or "")
         if next_id:
             if next_id != _successor_id(current_id):
@@ -410,7 +412,7 @@ def _retry_target(drive_root: Path, first_id: str, identity: str, *, claim: bool
             current_id = next_id
             continue
         reset = _retry_reset(row, current_id, identity)
-        if reset is None or reset > datetime.now(timezone.utc) or not claim:
+        if reset is None or reset > datetime.now(timezone.utc) or not claim or read:
             return current_id
         metadata = row.get("metadata") if isinstance(row.get("metadata"), dict) else {}
         proof = metadata.get("presence_retry_proof")

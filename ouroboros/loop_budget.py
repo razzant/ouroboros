@@ -732,8 +732,8 @@ def _cleanup_loop_resources(
     ctx: _LoopExitContext,
 ) -> None:
     """Release attempt-scoped executors, services, and delegated runs."""
-    if ctx.trace_ctx is not None:
-        ctx.trace_ctx._execution_trace = ctx.previous_execution_trace
+    if ctx.trace_ctx is not None:  # its web_search's Standard retry sink (``run_llm_loop``) ends with the loop
+        ctx.trace_ctx._execution_trace, ctx.trace_ctx._standard_retry_mark = ctx.previous_execution_trace, None
     # Caller release has already transferred any physical tail before this
     # logical exit. Prune only joined observations; old-attempt tails stay owned.
     try:

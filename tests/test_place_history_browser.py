@@ -337,6 +337,140 @@ def test_place_reader_reads_again_when_an_import_changes_its_room(skills_browser
         client.close()
 
 
+RETRY_WORDS = 'Ouroboros retried on Standard'
+
+
+@pytest.mark.parametrize('engine,width,theme', [('chromium', 1280, 'light'), ('webkit', 390, 'dark')])
+def test_place_reader_says_a_repeat_on_the_incoming_event_that_opened_the_work_only(skills_browser, tmp_path, monkeypatch, engine, width, theme):
+    """A work that ran again on Standard is one quiet fact of the owner's local reading, on the incoming event that
+    opened it (the backend's `model_execution.standard_retry`, proved by the event's identity): "Ouroboros retried on
+    Standard", never the sender's words and never painted on Ouroboros's own replies, a receipt or another row. It
+    survives Refresh history, a cold re-open of the room and a page reload, and a stray flag on an outgoing row paints
+    nothing. The producer is the real projection: the work's stored ending marked by `mark_standard_retry`."""
+    from ouroboros.task_results import write_task_result
+    from ouroboros.task_status import execution_owner_record
+    from ouroboros.terminal_projection import mark_standard_retry
+    client, place, task, _ = scenario(tmp_path, monkeypatch)
+    write_task_result(tmp_path, task['id'], 'completed', metadata=task['metadata'], chat_id=task['chat_id'], task_attempt=0,
+                      execution_owner=execution_owner_record(tmp_path, task, 'presence'), model_execution={})
+    assert mark_standard_retry(tmp_path, task['id'], 0, repaint=False)['model_execution'] == {'standard_retry': True}
+    skill = fixture('extensions_fix_r1.json')['skills'][0]
+    skill.update(name='bridge', description='Synthetic connector for captured conversations.', connects=['chat'], install=None)
+    evidence = Path(os.environ.get('OUROBOROS_UI_EVIDENCE_DIR', str(tmp_path / 'evidence'))) / 'place-retry'
+    evidence.mkdir(parents=True, exist_ok=True)
+    prefix = f'{engine}-{width}-{theme}'
+    browser = getattr(skills_browser, engine).launch(headless=True)
+    page = browser.new_page(viewport={'width': width, 'height': 844 if width == 390 else 900}, device_scale_factor=1,
+                            locale='en-US', timezone_id='UTC')
+    errors, served, stray = [], [], {'outgoing': False}
+    page.on('pageerror', lambda error: errors.append(str(error)))
+    skills = open_skills(page, extensions=[skill])
+    page.route(URL, lambda route: route.fulfill(content_type='text/html; charset=utf-8',
+        body=_document().replace('<head>', '<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">')))
+
+    def api(request):
+        assert request.method == 'GET', request.url
+        url = urlsplit(request.url)
+        response = client.get(url.path + ('?' + url.query if url.query else ''))
+        body = response.json()
+        if url.path == '/api/chat/history':
+            if stray['outgoing']:  # not the contract: the page must not paint an outgoing row from it
+                body = {**body, 'messages': [{**m, 'model_execution': {'standard_retry': True}} if m.get('role') != 'user' else m
+                                             for m in body.get('messages', [])]}
+            # exactly the rows the browser received
+            served.append([{'role': m.get('role'), 'text': m.get('content') or m.get('text'), 'execution': m.get('model_execution'),
+                            'shown': not m.get('is_progress') and m.get('role') != 'system'}  # the sheet draws no progress or evidence row
+                           for m in body.get('messages', [])])
+        return response.status_code, body
+    for path in ('/api/places', f'/api/places/{place.place_id}/rooms', '/api/chat/history'):
+        skills.answers[path] = api
+    sheet = page.locator('.place-sheet')
+    reader = sheet.locator('.place-convo')
+
+    def decorate():  # once per document: the harness's page carries its scripts, styles and theme only as injected here
+        page.add_script_tag(url='/static/purify.min.js')
+        page.add_script_tag(url='/static/marked.min.js')
+        page.add_style_tag(url='/static/settings.css')
+        page.add_style_tag(url='/static/consciousness.css')
+        page.evaluate("({theme,width}) => { document.documentElement.classList.add('ouro-ui'); document.documentElement.dataset.theme=theme; document.documentElement.dataset.layout=width < 720 ? 'stack' : 'docked'; }", {'theme': theme, 'width': width})
+
+    def open_room():
+        open_place_sheet(page, place.place_id)
+        sheet.locator('[data-place-room]').first.click()
+        reader.locator('.place-convo-row').first.wait_for()
+        settled()
+
+    def settled():
+        page.wait_for_function("() => { const s = document.querySelector('.place-convo [data-history-status]');"
+                               " return s && !/Reading captured history/.test(s.textContent); }")
+
+    def facts():
+        return reader.locator('.place-convo-row').evaluate_all('''rows => rows.map(row => ({
+            voice: [...row.classList].find(name => name.startsWith('is-')), who: row.querySelector('.place-convo-who')?.textContent || '',
+            text: (row.querySelector('.place-convo-text')?.textContent || '').trim(),
+            facts: [...row.querySelectorAll('.place-convo-meta .place-convo-fact')].map(node => node.textContent.trim()),
+            authored: [...row.querySelectorAll('.place-convo-meta .place-convo-fact')].filter(node => node.hasAttribute('data-i18n-authored')).length}))''')
+
+    def only_the_opening_event():
+        rows = facts()
+        said = [row for row in rows if RETRY_WORDS in row['facts']]
+        assert len(said) == 1 and sum(row['facts'].count(RETRY_WORDS) for row in rows) == 1, rows
+        assert (said[0]['voice'], said[0]['who'], said[0]['text']) == ('is-participant', 'Maya Private', 'Please check **frame 6**.'), said
+        assert said[0]['authored'] == 0 and RETRY_WORDS not in said[0]['text'], said  # the host's reading, not the sender's words
+        assert 'Focus started' in said[0]['facts'], said  # beside the attention fact of the same event
+        assert not any(RETRY_WORDS in row['facts'] for row in rows if row['voice'] in ('is-assistant', 'is-system')), rows
+        return rows
+
+    def capture(scene):
+        page.screenshot(path=str(evidence / f'{prefix}-{scene}.png'))
+    observations = {'synthetic': True, 'engine': engine, 'viewport': [width, 844 if width == 390 else 900], 'theme': theme}
+    try:
+        page.goto(URL, wait_until='networkidle')
+        decorate()
+        open_room()
+        rows = only_the_opening_event()
+        # The real projection named exactly one row the sheet draws, the incoming event, and no reply of Ouroboros: the rows
+        # as received (the work's hidden progress and evidence rows carry its ending too; the sheet draws neither).
+        named = [(m['role'], m['text']) for m in served[-1] if m['shown'] and m['execution'] == {'standard_retry': True}]
+        assert named == [('user', 'Please check **frame 6**.')], served[-1]
+        assert any(row['voice'] == 'is-assistant' for row in rows), 'Ouroboros replies are in the room and carry none of it'
+        capture('opening-event')
+        observations['geometry'] = page.evaluate("() => ({width: innerWidth, scrollWidth: document.documentElement.scrollWidth})")
+        assert observations['geometry']['scrollWidth'] <= width
+        fact = reader.locator('.place-convo-fact', has_text=RETRY_WORDS)
+        box, shell = fact.bounding_box(), sheet.bounding_box()
+        assert box['x'] >= shell['x'] and box['x'] + box['width'] <= shell['x'] + shell['width'] + 1, (box, shell)
+        # Refresh history re-reads the room: still one fact on the same row, even when an outgoing row carries the field.
+        stray['outgoing'] = True
+        reader.locator('[data-history-refresh]').click()
+        settled()
+        assert any(m['shown'] and m['role'] == 'assistant' and m['execution'] == {'standard_retry': True} for m in served[-1]), 'the stray flag reached the page'
+        only_the_opening_event()
+        capture('refreshed-with-a-stray-outgoing-flag')
+        stray['outgoing'] = False
+        reader.locator('[data-history-refresh]').click()
+        settled()
+        only_the_opening_event()
+        # A cold re-open of the room, then a real page reload.
+        reader.locator('[data-history-back]').click()
+        sheet.locator('[data-place-room]').first.click()
+        reader.locator('.place-convo-row').first.wait_for()
+        settled()
+        only_the_opening_event()
+        page.reload(wait_until='networkidle')
+        decorate()
+        open_room()
+        only_the_opening_event()
+        capture('after-reload')
+        assert skills.posts == [], skills.posts
+        assert errors == [], errors
+    finally:
+        observations.update(pageerrors=errors, browser=browser.version)
+        (evidence / f'{prefix}.json').write_text(json.dumps(observations, indent=2))
+        skills.close(browser)
+        client.close()
+
+
 # The places listing's rows as Circles draws them, inside that page's own wrappers (circles.js initCircles: the body is
 # the container its narrow layout reads); each row's state words, tone and overflow by its place id.
 CIRCLE_ROWS = """async () => {

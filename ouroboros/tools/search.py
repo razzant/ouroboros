@@ -18,7 +18,9 @@ from typing import Any, Dict, List, Optional
 from ouroboros._usage_response import refusal_conflicts, refusal_failure_payload, typed_search_refusal
 from ouroboros.gateways import search_api
 from ouroboros.tools.registry import ToolContext, ToolEntry
-from ouroboros.transport_custody import _capture_on_chain, is_processing_refusal, release_pre_dispatch_attempt, stream_incomplete_on_chain
+from ouroboros.transport_custody import (_capture_on_chain, http_response_on_chain, is_processing_refusal,
+                                         note_standard_retry_answer, release_pre_dispatch_attempt,
+                                         standard_retry_sink, stream_incomplete_on_chain)
 from ouroboros.usage_accounting import (
     AttemptRequest,
     PhysicalAttemptCapture,
@@ -696,6 +698,8 @@ def _web_search_openai(
         except Exception as error:
             from ouroboros.llm_attempt import processing_refusal
 
+            if _processing_submission == "standard" and http_response_on_chain(error):
+                note_standard_retry_answer()  # its Standard retry's HTTP answer, a refusal too
             refusal = processing_refusal(target, candidate, error)
             if refusal is not error:
                 raise refusal from error
@@ -709,6 +713,8 @@ def _web_search_openai(
             if isinstance(native, dict):
                 refused_before_work = typed_search_refusal(_provider_status_code(error), native.get("code"), native.get("type"))
             raise
+        if _processing_submission == "standard":  # the Standard retry's stream started: its provider answered
+            note_standard_retry_answer()
         text_parts: list[str] = []
         usage: dict = {}
         sources: List[Dict[str, str]] = []
@@ -899,7 +905,7 @@ def _web_search(ctx: ToolContext, query: str, model: str = "", search_context_si
             _search_progress(ctx, f"↪ Trying {_SOURCE_LABELS[leg['source']]} after {_SOURCE_LABELS[tried[-1]['source']]} "
                                   "web search failed; details in Logs")
         try:
-            with capture_attempt_ids() as ids:
+            with capture_attempt_ids() as ids, standard_retry_sink(getattr(ctx, "_standard_retry_mark", None)):
                 # The selection's named key travels with its leg; other legs use the built-in key.
                 named = {"connection": leg["connection"]} if leg.get("connection") else {}
                 if leg["source"] == "openai":

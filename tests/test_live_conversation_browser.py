@@ -1067,3 +1067,50 @@ def test_a_call_that_spoke_then_ended_opens_its_notice_details(
     expect(card.locator("details.ui-disclosure")).to_have_count(1)
     expect(card.locator("details.ui-disclosure pre")).to_be_hidden()
     assert not subscription_ui["errors"].unexpected(), subscription_ui["errors"].report()
+
+
+@pytest.mark.parametrize("width,scheme", [(390, "dark"), (1280, "light")])
+def test_a_call_says_its_search_ran_again_on_standard_while_its_work_card_is_folded(
+    subscription_ui, monkeypatch, tmp_path, width, scheme, record_property,
+):
+    """A finished call whose built-in web search was answered on a Standard retry: the call card folds the work card
+    that carries the mark, so the call card says it, folded or opened. Without the stored fact it says nothing."""
+    from playwright.sync_api import expect
+    from ouroboros import dialogue_store
+    from ouroboros.task_results import write_task_result
+    from ouroboros.terminal_projection import mark_standard_retry
+    from tests._room_browser_shared import serve_chat_history
+
+    root = tmp_path / "data"
+    (root / "state").mkdir(parents=True)
+    seed_refused_call(root, spoken=True)
+    # The search's own progress line is what keeps the call's work card in the room after a reload.
+    dialogue_store.append(root, "progress", {"ts": "2026-11-26T09:00:03+00:00", "chat_id": 1, "task_id": "t-refused",
+                                             "task_attempt": 0, "content": "🔍 Searching: a synthetic question"})
+    write_task_result(root, "t-refused", "completed", chat_id=1, task_attempt=0, _is_direct_chat=True,
+                      result="A synthetic call ending.")
+    page, _ = open_call_ui(subscription_ui, monkeypatch, width=width, scheme=scheme, engine="grok")
+    record_property("browser_engine", page.context.browser.browser_type.name)
+    serve_chat_history(page, root, page.evaluate(
+        "document.querySelector('meta[name=\"ouroboros-chat-preview-scope\"]')?.content || ''"))
+    page.reload()
+    card = page.locator("#page-chat .call-card")
+    work = page.locator('#page-chat .chat-live-card[data-task-id="t-refused"]')
+    expect(card).to_have_attribute("data-call-card", "ended")
+    expect(work).to_have_count(1)
+    expect(work).to_be_hidden()  # folded into the call
+    retry = card.locator(".call-card-retry")
+    expect(retry).to_be_hidden()
+    mark_standard_retry(root, "t-refused", 0)
+    page.reload()
+    expect(work).to_have_attribute("data-standard-retry", "1")  # chat's own reading of the fact, on the folded card
+    expect(work).to_be_hidden()
+    expect(retry).to_be_visible()
+    expect(retry).to_have_text("Web search retried on Standard")
+    voice.no_page_scroll(page)
+    browser.capture(page, f"call-search-retry-{width}-{scheme}")
+    card.locator(".call-card-head").click()
+    expect(card).to_have_attribute("data-call-open", "1")
+    expect(retry).to_be_visible()
+    browser.capture(page, f"call-search-retry-open-{width}-{scheme}")
+    assert not subscription_ui["errors"].unexpected(), subscription_ui["errors"].report()

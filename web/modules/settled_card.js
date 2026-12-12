@@ -14,6 +14,7 @@ import { selectedRoute } from './harness_presentation.js';
 import { isoMicros, plainCauseText } from './utils.js';
 import { READ_EPOCH, syncContinueAction } from './task_continue.js';
 import { noteOrigin } from './task_origin.js';
+import { addsOnlyRetry, attestedOutcome, bindStandardRetry, noteStandardRetry, saysStandardRetry } from './standard_retry.js';
 import { measure } from './layout_batch.js';
 import { observeChildStart } from './task_phase_chip.js';
 import { fetchTaskDetailStrict, withinRequestLifetime } from './api_client.js';
@@ -231,7 +232,7 @@ export function childFailureLine(record) {
 export const SUBAGENT_LIFECYCLE_EVENTS = new Set(['scheduled', 'running', 'interrupted', ...TERMINAL_SUBAGENT_EVENTS]);
 
 /** Apply the same lifecycle projection for live, replayed and stored child endings. The caller owns room placement. */
-export function childLifecycleWriter({ registerChild, routeSubagentProgressToCard, summarizeSubagentCardFrame,
+export function childLifecycleWriter({ registerChild, routeSubagentProgressToCard, summarizeSubagentCardFrame, isReplayActive,
     subagentTerminalChildren, getSubagentCardRecord, attachTaskDetailReviews, queueTaskLiveUpdate }) {
     return (evt, tsValue) => {
         const child = registerChild(evt);
@@ -252,6 +253,9 @@ export function childLifecycleWriter({ registerChild, routeSubagentProgressToCar
         if (summary.terminal) subagentTerminalChildren.add(childId);
         const record = getSubagentCardRecord(childId, parentId, role, rawTs);
         anchorCard(record, rawTs);
+        if (event === 'running' && evt.system_type === 'subagent_started' && !isReplayActive()) {
+            noteChildStartAttempt(record, evt.task_attempt);
+        }
         observeChildStart(record, evt);
         noteChildFailure(record, evt, summary);
         const reviewsChanged = attachTaskDetailReviews(childId, evt);
@@ -393,6 +397,7 @@ export function attemptOf(row) {
 export function selectCardAttempt(record, attempt) {
     if (attempt == null || (record.cardAttempt != null && attempt <= record.cardAttempt)) return;
     if (record.cardAttempt != null) {
+        record.modelExecution = null;  // the previous attempt's receipt
         record.controlEpisode = {};  // invalidate open commands even before a new state body
         if (record.root?.dataset?.portal === '1') {
             record.portalOutcome = null;
@@ -405,9 +410,33 @@ export function selectCardAttempt(record, attempt) {
     if (record.toolFold) record.toolFold.host = null;
     const observed = record.toolFold?.calls.size || record.toolFold?.legacy?.calls;
     const journal = observed ? toolEvidenceView(record.toolFold) : null;
+    bindStandardRetry(record, attempt);  // a repeat said before any attempt was known belongs to the first one selected
     Object.assign(record, { cardAttempt: attempt, attemptMetrics: {}, rounds: null, roundsRecorded: false, durationSec: null,
         toolCalls: record.portalActivity?.tool_calls ?? journal?.calls ?? null, toolErrors: journal?.errors ?? null,
         quietEffective: false, causeHeld: false, materialCauseHeld: undefined, mainMessageSent: false, wakeSummary: '', wakeLine: '', collapsedActivityLead: '' });
+}
+
+/** A live card that missed its start (the page opened while its work ran) is told its attempt by the first live body that
+ *  names one (work_status.js). What it already holds is that attempt's own — an observed journal, a held cause, its
+ *  outgoing line — so it adopts the number alone: `selectCardAttempt` drops a previous attempt's presentation, and there
+ *  is none. A repeat said before any attempt was known binds to this one, as to the first one selected. */
+export function adoptCardAttempt(record, attempt) {
+    if (!record || record.cardAttempt != null || !Number.isSafeInteger(attempt) || attempt < 0) return false;
+    bindStandardRetry(record, attempt);
+    record.cardAttempt = attempt;
+    return true;
+}
+
+// Either the worker's chat note or the log start can arrive first. A numbered start rules out earlier
+// snapshots even when the card has never seen a number. The child's own lifecycle decides when it ends.
+function noteChildStartAttempt(card, attempt) {
+    if (card.finished || !Number.isSafeInteger(attempt) || attempt < 0) return;
+    if (card.cardAttempt == null) {
+        if (attempt < card.standardRetry?.attempt) return;
+        adoptCardAttempt(card, attempt);
+    } else if (attempt > card.cardAttempt) selectCardAttempt(card, attempt);
+    else return;
+    card.paintMeta?.();
 }
 
 export function applyCardEnding(record, stamp) {
@@ -481,6 +510,14 @@ function olderEnding(next, known) {
     return next.rank === known.rank ? earlier : next.rank < known.rank;
 }
 
+// The repeat on Standard is its attempt's fact, not its ending's: an ending, or a frame, that the ordering refused still adds it
+// to the card of that very physical attempt (never one that shows another or none yet), and moves nothing of the ending, its
+// time, its words or its receipt (standard_retry.js).
+export function addAttemptRetry(card, attempt) {
+    if (attempt != null && attempt === card?.cardAttempt && noteStandardRetry(card, attempt)) card.paintMeta?.();
+}
+const addEndingRetry = (card, source) => saysStandardRetry(source?.model_execution) && addAttemptRetry(card, attemptOf(source));
+
 // The lifecycle a terminal statement claims; an older task_done spelling reads as its settled status.
 function lifecycleOf(detail) {
     const status = String(detail?.task_terminal_status || detail?.status || detail?.outcome_axes?.lifecycle?.status || '')
@@ -529,7 +566,11 @@ function drawsCompletion(row) {
 export function acceptLiveFrame(row, replayActive, getCard, noteWords) {
     if (!replayActive && !row._historical && (row.type || row.event) === 'task_started' && attemptOf(row) != null) {
         const card = getCard(), attempt = attemptOf(row), ended = card.replayedEnding?.attempt;
-        if (card.isSubagent) return true;
+        if (card.isSubagent) {
+            if (attempt < card.cardAttempt) return false;
+            noteChildStartAttempt(card, attempt);
+            return true;
+        }
         if (attempt < card.cardAttempt || attempt === ended) return false;
         const advances = ended == null ? card.cardAttempt == null || attempt > card.cardAttempt : attempt > ended;
         if (card.finished && !advances) return false;  // a live numbered start may reopen an unnumbered ending
@@ -554,6 +595,7 @@ export function acceptLiveFrame(row, replayActive, getCard, noteWords) {
     if (card.cardAttempt != null && (stamp.attempt == null || stamp.attempt < card.cardAttempt)) return false;
     const known = card.replayedEnding;
     if (olderEnding(stamp, known)) {
+        addEndingRetry(card, late ? attestedOutcome(row) : row);
         // A sparse own terminal notice at the same occurrence can clear its sentence, not replace the richer ending.
         if (!late && !row._historical && !row.wake_summary && ownsClosingSentence(row) && stamp.lifecycle
                 && stamp.attempt === known.attempt && stamp.lifecycle === known.lifecycle && stamp.time === known.time) {
@@ -569,6 +611,7 @@ export function acceptLiveFrame(row, replayActive, getCard, noteWords) {
  *  settles only a card other rows made, with its facts (`rich`) and, where one is recorded, its completion row (`drawn`). */
 export function replayedTerminalRecords(messages, cards, historicalTerminals) {
     const endings = new Map();
+    const retried = new Set();  // this page's task and attempt pairs that an ending of its own says the repeat of, winner or not
     const rows = messages.filter(row => row.task_id && row.role !== 'user' && !referencesTaskOnly(row)
         && (!row.system_type || row.is_progress || positiveTaskTerminalFact(row) || row.system_type === 'task_evidence'));
     const completions = new Map();  // task id → the attempts whose completion row this page holds
@@ -629,6 +672,11 @@ export function replayedTerminalRecords(messages, cards, historicalTerminals) {
         const source = fromOtherAttempt ? { ...historical, task_id: id, task_attempt: outcomeAttempt, terminal_time: null }
             : { ...row, ...historical };
         const detail = { ...source, ...(typeof outcome === 'object' && outcome), status, task_terminal_status: status };
+        // A late outcome that adds only the repeat leaves the ending's own model and receipt as they were; a full carrier is its own.
+        if (source.model_execution && outcome?.model_execution && addsOnlyRetry(outcome.model_execution)) {
+            detail.model_execution = saysStandardRetry(outcome.model_execution)
+                ? { ...source.model_execution, standard_retry: true } : source.model_execution;
+        }
         const named = [outcome, historical, !fromOtherAttempt && row].find((item) => item?.suggested_name != null);
         takeOwnTimeTitle(detail, detail.suggested_name != null ? named : null);
         if (current?.outcome_phase && !current.terminal_delivery) delete detail.terminal_delivery;
@@ -641,9 +689,11 @@ export function replayedTerminalRecords(messages, cards, historicalTerminals) {
         const recorded = hasOutcomeDetails(detail);
         const phase = published || (recorded ? measured : detail.outcome_phase || measured);
         const stamp = endingStamp(detail, current, historical, phase === measured);
+        if (stamp.attempt != null && saysStandardRetry(detail.model_execution)) retried.add(`${id}\u0000${stamp.attempt}`);
         const card = cards.get(id);
         const known = endings.get(id)?.stamp || card?.replayedEnding;
         if ((card?.cardAttempt != null && (stamp.attempt == null || stamp.attempt < card.cardAttempt)) || olderEnding(stamp, known)) {
+            addEndingRetry(card, detail);  // the repeat is the attempt's, not the ending's
             if (!endings.has(id)) endings.set(id, null);  // the already displayed ending wins this page
         } else {
             const newAttempt = stamp.attempt != null && stamp.attempt !== card?.replayedEnding?.attempt;
@@ -658,6 +708,11 @@ export function replayedTerminalRecords(messages, cards, historicalTerminals) {
         }
     }
     for (const [id, ending] of endings) {
+        // The repeat is its attempt's, not its ending's: another ending of that very attempt on this page, in either order, lends
+        // the one that won the mark alone, never its receipt, and no other attempt's.
+        if (ending?.stamp.attempt != null && retried.has(`${id}\u0000${ending.stamp.attempt}`) && !saysStandardRetry(ending.detail.model_execution)) {
+            ending.detail.model_execution = { ...ending.detail.model_execution, standard_retry: true };
+        }
         const frozen = historicalTerminals.get(id);
         if (!ending || !frozen) continue;
         if (ending.stamp.attempt !== attemptOf(frozen)) {

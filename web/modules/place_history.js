@@ -6,6 +6,7 @@ import { escapeHtmlAttr as escapeHtml } from './ui_primitives.js';
 import { bindRenderedMarkdown, mountChatMarkdown, destroyChatMarkdown } from './chat_markdown.js';
 import { fmt, tr } from './i18n.js';
 import { sendsAsHtml, signalLabels, heardFactWord, noKindChecked } from './consciousness_words.js';
+import { saysStandardRetry } from './standard_retry.js';
 
 export const INDEX_NOTE = 'The list finds conversations with saved incoming Place events. Older records and conversations where it only wrote may not be listed.';
 const LOCAL_NOTE = 'Only records saved by Ouroboros are shown. Some events may never have reached it. Attention and delivery appear only when recorded; a saved reply alone does not confirm delivery.';
@@ -66,7 +67,11 @@ export const HEARD_WORDS = { paused: 'Heard while Paused', off: 'Heard while con
 export function historyFactWords(row) {
     const facts = row.place_history || {};
     const attention = facts.attention;
-    return [facts.actor_origin === 'machine' ? tr('places.history.actor_program', 'Program') : '',
+    // The one anchor of a repeat is the incoming event whose work ran again on Standard (strict `true`); Ouroboros's own
+    // replies and receipts say none of it. The fact names who retried, since the row is someone else's: the owner's local
+    // reading, never the sender's words and never a message sent to the place.
+    return [row.role === 'user' && saysStandardRetry(row.model_execution) ? tr('places.history.retried_standard', 'Ouroboros retried on Standard') : '',
+        facts.actor_origin === 'machine' ? tr('places.history.actor_program', 'Program') : '',
         attention?.decision === 'focus_started' ? 'Focus started' : attention?.decision === 'heard'
         ? (attention.reason === 'conversation_work' && attention.recipient ? `Passed to work ${attention.recipient}` : HEARD_WORDS[attention.reason] || 'Heard') : '',
     { authored: 'Delivery not confirmed', accepted: 'Accepted by service; delivery not confirmed',
