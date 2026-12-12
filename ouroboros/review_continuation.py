@@ -178,7 +178,7 @@ def stopped_plan_operation(participant: Dict[str, Any]) -> str:
 
 
 def _offer(seat: Dict[str, Any], roster_row: Optional[Tuple[str, Dict[str, Any]]] = None) -> Optional[Dict[str, Any]]:
-    """One seat's offer from recorded facts only; ``None`` when nothing explicit can continue it."""
+    """Shape a ledger stop; a matching Plan roster row must also be stopped."""
     from ouroboros.review_ledger import ANSWERED_STATUSES, seat_open
 
     operation, decision = str(seat.get("operation_id") or ""), _last_decision(seat)
@@ -187,8 +187,10 @@ def _offer(seat: Dict[str, Any], roster_row: Optional[Tuple[str, Dict[str, Any]]
             or state == "custody_lost" or (state == "not_dispatched" or status == "not_dispatched") and not decision
             or seat.get("failure_code") == WINDOW_SPENT):
         return None
-    if roster_row and roster_row[0] == "plan_review" and stopped_plan_operation(roster_row[1]) != operation:
-        return None  # ledger settlement can land before the Plan participant's stop
+    if roster_row and roster_row[0] == "plan_review":
+        participant = roster_row[1]
+        if str(participant.get("operation_id") or "") == operation and not stopped_plan_operation(participant):
+            return None  # same operation not yet stopped in Plan; a different operation is a roster gap
     usage_ref = (seat.get("outcome") or {}).get("usage_ref") or seat.get("usage_ref") or {}
     own_run = str(usage_ref.get("delegated_run_id") or "")
     resumable = (seat.get("failure_details") or {}).get("resumable")

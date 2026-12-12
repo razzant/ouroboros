@@ -149,13 +149,16 @@ def settle_ledger_seat(state_root: pathlib.Path, task_id: str, record_id: str, s
             if str(seat.get("seat_id") or "") != seat_id:
                 continue
             before = dict(seat)
-            if seat.get("superseded_operation_ids") and str(facts.get("operation_id") or "") != seat.get("operation_id"):
+            operation = str(facts.get("operation_id") or "")
+            if seat.get("superseded_operation_ids") and operation != seat.get("operation_id"):
                 raise ledger.RecordUnchanged()  # a seat an explicit continuation reopened takes only its successor's facts
             status = _LEDGER_STATUS.get(facts.get("status"), "pending")
             if (status == "pending" or facts.get("continuation_return_lost")) and seat.get("status") != "pending":
                 raise ledger.RecordUnchanged()  # a same-operation terminal can win while the caller loses its return
-            seat.update(status=status, operation_state=str(facts.get("operation_state") or seat.get("operation_state") or ""),
-                        usd=facts.get("cost", seat.get("usd")))
+            usd = facts.get("cost", seat.get("usd"))
+            if usd is None and operation and operation == seat.get("operation_id") and seat.get("status") != "pending":
+                usd = seat.get("usd")  # a repeat without a measured amount does not retract the operation's known cost
+            seat.update(status=status, operation_state=str(facts.get("operation_state") or seat.get("operation_state") or ""), usd=usd)
             # The operation, its typed stop facts and its run: what an explicit continuation is offered from.
             seat.update({key: facts[key] for key in ("operation_id", "failure_code", "reported_cause", "failure_details")
                          if facts.get(key)})

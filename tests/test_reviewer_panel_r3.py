@@ -263,11 +263,12 @@ def test_a_displaced_councils_callback_writes_nothing_into_the_ask_now_holding_i
         return copy.deepcopy(stale) if len(reads) == 1 and displaced == "read_before_the_replacement" else real(root, task_id)
 
     announcements = []
+    operation = stale["asks"][0]["participants"][0].get("operation_id", "")
     with monkeypatch.context() as race:
         race.setattr(plan_record, "load_plan_record", read)
         race.setattr(plan_ask, "_announce_reply", lambda _ctx, _participant, facts: announcements.append(facts["status"]))
-        plan_ask.settle_released_reply(ctx, request=old, task_id="task-1", actor=_answer(slot, "Old council."), slot=slot,
-                                       settled_wave={"s1": "ok"})
+        plan_ask.settle_released_reply(ctx, request=old, task_id="task-1", slot=slot, settled_wave={"s1": "ok"},
+                                       actor=_answer(slot, "Old council.", operation_id=operation))
     assert announcements == []  # a guarded write that lands nowhere never announces an answer
     assert reads == ["task-1"]
     assert _record(harness) == current and _mailbox_entries(harness.drive, "task-1") == []
@@ -283,10 +284,16 @@ def test_a_displaced_councils_callback_writes_nothing_into_the_ask_now_holding_i
         assert seat["status"] == "responded" and len([ref for ref in seat["source_refs"] if ref["role"] == "response"]) == 1
         if displaced == "own_dispatch" and second_read == "readable":
             assert seat["usd"] is None
-            plan_ask.settle_released_reply(ctx, request=old, task_id="task-1", slot=slot, settled_wave={"s1": "ok"},
-                                          actor=_answer(slot, "Old council.", usage={"cost": 0.25}))
-            [refined] = load_record(harness.drive, own)["rows"]
-            assert refined["usd"] == 0.25 and refined["source_refs"] == seat["source_refs"]
+            for cost, known in ((0.25, 0.25), (None, 0.25), (0, 0), (None, 0), (0.30, 0.30)):
+                plan_ask.settle_released_reply(ctx, request=old, task_id="task-1", slot=slot, settled_wave={"s1": "ok"},
+                                               actor=_answer(slot, "Old council.", operation_id=operation, usage={"cost": cost}))
+                revised = load_record(harness.drive, own)
+                [refined] = revised["rows"]
+                assert refined["operation_id"] == operation and refined["usd"] == known
+                assert refined["source_refs"] == seat["source_refs"]
+                assert revised["cost"]["usd"] == known and not revised["cost"]["unknown"]
+                assert revised["revision"] == original["revision"] + int(cost is not None)
+                original = revised
             assert _record(harness) == current and _mailbox_entries(harness.drive, "task-1") == []
     request, later_slot = second.calls[0]["request"], second.calls[0]["slots"][0]
     plan_ask.settle_released_reply(ctx, request=request, task_id="task-1", actor=_answer(later_slot, "Second council."),
@@ -492,6 +499,68 @@ def test_displacement_at_the_barrier_uses_the_locked_snapshot_even_if_the_old_as
         [ref] = [value for value in seat["source_refs"] if value["role"] == "response"]
         assert seat["status"] == "responded" and seat["usd"] == 0.01
         assert review_ledger.read_source(h.drive, "task-1", ref) == _reply(prose).encode("utf-8")
+
+
+@pytest.mark.parametrize("second_pending", [False, True], ids=["two-ready-replies", "next-seat-still-pending"])
+def test_a_displacement_on_the_first_reply_keeps_its_barrier_snapshot(harness, monkeypatch, second_pending):
+    """After the first locked write sees another a1, even an unreadable Plan cannot cost us the receipt
+    or any of the other replies returned at this barrier. A pending echo has no Plan write left to do."""
+    from ouroboros import review_ledger, task_store
+    from ouroboros.loop_tool_execution import _typed_result_metadata
+    from ouroboros.store import StoreBusy
+    from ouroboros.task_finalization import _prior_tools_allow_quota_continue
+
+    h, ctx = harness, harness.make_ctx()
+    _write(ctx)
+    first, second = _reply("First seat."), _reply("Second seat.")
+    sub = h.install({"s1": first, "s2": PENDING if second_pending else {"raw_text": second, "usage": {"cost": 0.02}}})
+    later, reads, writes, announcements, invalidations = {}, [], [], [], []
+    real_update, real_read = plan_record.update_participant, plan_record.load_plan_record
+    real_reference = plan_ask._reference
+
+    def replace_at_first_reply(root, task_id, **kwargs):
+        if not later and kwargs["seat_id"] == "s1" and kwargs["facts"].get("reply_ref"):
+            assert [p["status"] for p in real_read(root, task_id)["asks"][0]["participants"]] == ["pending", "pending"]
+            later["record"] = _replace_lost_a1(root, task_id, seat_id="s2")
+            later["signature"] = task_store.signature(root, task_id)
+        writes.append(kwargs["seat_id"])
+        return real_update(root, task_id, **kwargs)
+
+    def read(root, task_id):
+        if later:
+            reads.append(task_id)
+            raise StoreBusy("the Plan is unreadable after the first reply saw its replacement")
+        return real_read(root, task_id)
+
+    def reference(*args):
+        if later:
+            invalidations.append(args[2])
+        return real_reference(*args)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(plan_record, "load_plan_record", read)
+        fault.setattr(plan_record, "update_participant", replace_at_first_reply)
+        fault.setattr(plan_ask, "_announce_reply", lambda *_: announcements.append(True))
+        fault.setattr(plan_ask, "_reference", reference)
+        text, result = _call(ctx, ask=["s1", "s2"])
+    assert not reads and writes == ["s1"] and not announcements and not invalidations
+    own = sub.calls[0]["request"].reconciliation_identity["plan_record_id"]
+    assert (result.meta["plan_ask_id"], result.meta["plan_ask_record"], result.meta["operation_outcome"]) == ("a1", own, "unknown")
+    summary, _, plan = text.partition("\n\n")
+    assert "dispatch outcome unknown" in summary and "A new ask may pay twice" in summary
+    assert "Awaiting dispatch confirmation" not in summary and "m/replacement" not in summary and "m/replacement" in plan
+    row = {"tool": "plan_task", **_typed_result_metadata("plan_task", text, False, result)}
+    assert not _prior_tools_allow_quota_continue([row], (h.drive, "task-1"))
+    assert _record(h) == later["record"] and task_store.signature(h.drive, "task-1") == later["signature"]
+    assert len(sub.calls) == 1 and not _mailbox_entries(h.drive, "task-1")
+
+    seats = review_ledger.load_record(h.drive, own)["rows"]
+    assert [seat["seat_id"] for seat in seats] == ["s1", "s2"]
+    expected = [(first, 0.01), (None, None) if second_pending else (second, 0.02)]
+    for seat, (answer, usd) in zip(seats, expected):
+        refs = [ref for ref in seat["source_refs"] if ref["role"] == "response"]
+        assert seat["status"] == ("pending" if answer is None else "responded") and seat["usd"] == usd
+        assert [review_ledger.read_source(h.drive, "task-1", ref) for ref in refs] == ([] if answer is None else [answer.encode("utf-8")])
 
 
 @pytest.mark.parametrize("own_row", [True, False])

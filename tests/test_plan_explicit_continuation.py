@@ -836,6 +836,11 @@ def test_a_participant_failed_before_its_ledger_seat_settled_is_not_offered_and_
     h = plan_session
     ctx = h.make_ctx()
     delayed, revise = [], review_ledger.revise_record
+    release, get_run = threading.Event(), FakeGateway.get_run
+
+    def held_run(self, run_id, **kwargs):
+        assert release.wait(20), "the test did not release the stopped outcome"
+        return get_run(self, run_id, **kwargs)
 
     def write_refused(*args):
         delayed.append(args)
@@ -843,7 +848,11 @@ def test_a_participant_failed_before_its_ledger_seat_settled_is_not_offered_and_
 
     with monkeypatch.context() as fault:
         fault.setattr(review_ledger, "revise_record", write_refused)
-        _write(ctx, ask=["s2"])
+        fault.setattr(FakeGateway, "get_run", held_run)
+        try:
+            _write(ctx, ask=["s2"])
+        finally:
+            release.set()  # only the released-reply hook can now see the stop
         stopped = _settled(h, "failed")
         _eventually(_live_operations, lambda ops: not ops, "the worker with the refused ledger write to exit")
     [deferred] = delayed
@@ -853,6 +862,8 @@ def test_a_participant_failed_before_its_ledger_seat_settled_is_not_offered_and_
     assert before["rows"][0]["status"] == "pending"
     chosen = [{"seat_id": "s2", "operation_id": stopped["operation_id"]}]
     assert plan_ask.continuation_offers(ctx, h.drive, "task-1", original)["continuable_seats"] == []
+    read, _ = _call(ctx)
+    assert OFFER not in read and UNAVAILABLE not in read, read
     text, result = _call(ctx, continue_seats=chosen)
     assert result.code == "TOOL_ARG_ERROR" and "PLAN_CONTINUATION_REFUSED" in text and len(h.engine.turns) == 1, text
     successor = successor_operation_id(rid, "s2", stopped["operation_id"])
@@ -938,6 +949,31 @@ def test_a_stop_only_in_the_ledger_cannot_be_selected_even_with_a_stopped_neighb
     assert delegate_custody.invocation_record(h.drive, tokens[1])["state"] == "started"
     text, result = _call(ctx, continue_seats=[lagging])
     assert result.status == "ok" and len(h.engine.turns) == 3, text
+
+
+def test_plan_read_names_a_roster_gap_when_the_stops_are_for_different_operations(plan_session):
+    from ouroboros import review_ledger
+
+    h, ctx = plan_session, plan_session.make_ctx()
+    _write(ctx, ask=["s2"])
+    stopped, [offered] = _offered(h, ctx)
+    _eventually(_live_operations, lambda ops: not ops, "the worker with the recorded stop to exit")
+    ask, _ = _participant(h)
+    assert offered["operation_id"] == stopped["operation_id"]
+
+    def different_stop(record):
+        record["rows"][0]["operation_id"] = "op-other-stop"
+        return record
+
+    rid = ask["record_id"]
+    review_ledger.revise_record(h.drive, rid, different_stop)
+    before = load_record(h.drive, rid)
+    text, result = _call(ctx)
+    assert result.status == "ok" and OFFER not in text and UNAVAILABLE in text, text
+    [gap] = json.loads(text.split(UNAVAILABLE, 1)[1].splitlines()[0])
+    assert (gap["ask_id"], gap["seat_id"], gap["operation_id"], gap["reason"]) == (
+        ask["ask_id"], "s2", "op-other-stop", "roster_unavailable")
+    assert len(h.engine.turns) == 1 and load_record(h.drive, rid) == before and _participant(h)[0] == ask
 
 
 def test_a_choice_made_while_the_stopped_worker_still_publishes_waits_for_it_then_sends_one_turn(plan_session, monkeypatch):

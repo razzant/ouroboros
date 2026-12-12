@@ -661,8 +661,9 @@ def dispatch_ask(ctx: Any, prepared: PreparedAsk, *, revision: Optional[Mapping[
         facts = reply_facts_from_row(row)
         if facts.get("status") != "pending":
             record = record_reply(ctx, state_root=state_root, task_id=task_id, ask_id=prepared.ask_id, seat_id=sid,
-                                  row=row, retry_key=prepared.retry_key, ledger_record_id=record_id,
-                                  keep_displaced_snapshot=True)
+                                  row=row, retry_key=prepared.retry_key, ledger_record_id=record_id, barrier_snapshot=record)
+            continue
+        if _ask_and_participant(record, prepared.ask_id, "", prepared.retry_key)[0] is None:
             continue
         # a seat the custody hook settled meanwhile keeps its answer: ``update_participant`` refuses the pending echo
         try:
@@ -677,7 +678,8 @@ def dispatch_ask(ctx: Any, prepared: PreparedAsk, *, revision: Optional[Mapping[
             _progress(ctx, f"📐 Plan: {sid}'s dispatch progress could not be recorded ({type(exc).__name__}); "
                            "the original ask is still pending. Collect it with plan_task(); do not send it again.")
             continue
-    _reference(ctx, task_id, record, state_root)
+    if _ask_and_participant(record, prepared.ask_id, "", prepared.retry_key)[0] is not None:
+        _reference(ctx, task_id, record, state_root)
     return record, record_id
 
 
@@ -732,12 +734,15 @@ def _announce_reply(ctx: Any, participant: Mapping[str, Any], facts: Mapping[str
 
 
 def record_reply(ctx: Any, *, state_root: pathlib.Path, task_id: str, ask_id: str, seat_id: str, row: Mapping[str, Any],
-                 retry_key: str = "", ledger_record_id: str = "", keep_displaced_snapshot: bool = False) -> Optional[Dict[str, Any]]:
-    """Settle the original dispatch's ledger before linking the reply in Plan. Displacement leaves the
-    callback no row to publish (``None``); the barrier uses the observed snapshot to describe what changed."""
+                 retry_key: str = "", ledger_record_id: str = "",
+                 barrier_snapshot: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
+    """Settle the original ledger before linking its reply in Plan. Once the barrier sees displacement, keep
+    that snapshot for the rest of its returned replies. A displaced callback has no Plan row to publish."""
     from ouroboros import late_review_marks as late
 
-    record = plan_record.load_plan_record(state_root, task_id)
+    record = barrier_snapshot
+    if record is None or _ask_and_participant(record, ask_id, "", retry_key)[0] is not None:
+        record = plan_record.load_plan_record(state_root, task_id)
     ask, participant = _ask_and_participant(record, ask_id, seat_id, retry_key)
     facts = reply_facts_from_row(row)
     if participant is not None and not plan_record.participant_patch(participant, facts):
@@ -745,14 +750,9 @@ def record_reply(ctx: Any, *, state_root: pathlib.Path, task_id: str, ask_id: st
     reply_ref = None
     target = ledger_record_id or str((ask or {}).get("record_id") or "")
     if target and facts.get("status") != "pending":
-        try:
-            reply_ref = settle_ledger_seat(state_root, task_id, target, seat_id, facts, raw_text=str(row.get("text") or ""))
-        except Exception:
-            if participant is not None:
-                raise
-            log.warning("plan ask %s: displaced reply of %s not settled into its ledger record", ask_id, seat_id, exc_info=True)
+        reply_ref = settle_ledger_seat(state_root, task_id, target, seat_id, facts, raw_text=str(row.get("text") or ""))
     if participant is None:
-        return record if keep_displaced_snapshot else None
+        return record if barrier_snapshot is not None else None
 
     if reply_ref:
         facts["reply_ref"] = reply_ref
@@ -767,7 +767,7 @@ def record_reply(ctx: Any, *, state_root: pathlib.Path, task_id: str, ask_id: st
     record = plan_record.update_participant(state_root, task_id, ask_id=ask_id, seat_id=seat_id, facts=facts,
                                             retry_key=retry_key, on_reply=stage if reply else None)
     if _ask_and_participant(record, ask_id, seat_id, retry_key)[0] is None:
-        return record if keep_displaced_snapshot else None  # write observed displacement; do not reread
+        return record if barrier_snapshot is not None else None  # write observed displacement; do not reread
     if duty is not None:
         late.finish_plan_reply(state_root, *duty)
     if ctx is not None:
