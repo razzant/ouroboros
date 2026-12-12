@@ -603,3 +603,23 @@ def test_the_gates_composition_names_tellings_apart_and_a_story_without_one_has_
     assert _story_kind({**run, "sources": [page, part, telling]}) == _story_kind({**run, "sources": [part]}) == "parts"
     assert _story_kind({**run, "sources": [page, telling]}) == "tellings"
     assert _story_kind({**run, "sources": [page]}) == "pages by opening, address or count"
+
+
+def test_a_retold_section_under_a_telling_leaves_my_story_and_returns_when_the_telling_is_withdrawn(tmp_path):
+    from tests.test_memory_reading_follows_delivery import read
+
+    _install(tmp_path)
+    store = ChronicleStore(tmp_path)
+    section = "legacy-b00-r1"
+    before, story_before, _room = story_of(tmp_path)
+    assert "Old Main talk." in story_before and "told_by" not in entry_of(before, section)
+    ctx = ctx_for(tmp_path, "close001")
+    read(ctx, call_id="l0", node_id=section)
+    told = tell(ctx, text="The old Main talk, in my own words.", over=[section])["node_id"]
+    snapshot, text, room = story_of(tmp_path)
+    assert entry_of(snapshot, section)["told_by"] == told == store.holder_of(section)
+    assert "Old Main talk." not in text and "Old Main talk." not in room and "The old Main talk, in my own words." in text
+    assert "- stands in place of 1 record; each with its reader, one read below" in block(text, told)
+    assert snapshot.room["told"][0]["tellings"] == [told] and snapshot.room["told"][0]["count"] == 1
+    assert store.decide(told, False, shared.MIND, "told wrongly").ok
+    assert story_of(tmp_path)[1] == story_before
