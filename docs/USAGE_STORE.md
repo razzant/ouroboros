@@ -533,6 +533,11 @@ unknown write rate or a non-finite amount leaves the bound unknown), settles an 
 OpenRouter, OpenCode Go Chat or the Z.ai Coding Plan, nor where settlement's one verdict (`cost_evidence.tariff_pricing`)
 finds the text counts cannot carry the bill: a provider-run tool asked or reported, media, a special or conflicting processing mode,
 a partial bill, a missing or contradicted total, or reads and writes beyond it.
+The client returns the last top-level `service_tier` of a Chat stream, including an explicit null.
+The ledger and both `processing` receipts use only that field on success without a usable manual tariff
+(`manual_pricing.pinned`). With a usable tariff or on failure (including an error finish), they also consult
+`StreamTiers`: conflicting reports give `mixed`. A `priority` on a frame with usage or a bill survives a
+later null in the ledger and receipts even though the client returns null in `service_tier`.
 Older unflagged rows are neither guessed nor repriced; an OpenRouter one whose binding names a non-public
 endpoint is not split by public ratios either.
 

@@ -23,13 +23,14 @@ import uuid
 from dataclasses import asdict, dataclass, field, replace
 from typing import Any, Callable, Dict, Iterator, Literal, Optional, Tuple, get_args
 
-from ouroboros._usage_settlement import pinned_reply_price
-from ouroboros.manual_pricing import pinned_bound
+from ouroboros._usage_settlement import frame_estimate_ttl, pinned_reply_price, settlement_fields
+from ouroboros.manual_pricing import pinned, pinned_bound
 from ouroboros.physical_attempt_context import PhysicalAttemptContext, dispatched as _observe_dispatched, with_dispatch_stamp
 from ouroboros.pricing import estimate_cost_optional, openrouter_has_conditional_media
 from ouroboros._usage_response import (
-    _normalized_input_token_usage, _reported_token_count, chat_usage_fields, observed_processing_mode, usage_from_failure, usage_from_response,
-    _plain, _provider_exception_facts, failure_settlement_price, physical_failure_evidence, physical_timing_fields, refusal_failure_payload, provider_cost_value, refusal_conflicts,
+    _normalized_input_token_usage, _plain, _provider_exception_facts, _reported_token_count, chat_usage_fields,
+    chat_usage_receipt, failed_chat_completion, failure_settlement_price, observed_processing_mode, physical_failure_evidence,
+    physical_timing_fields, provider_cost_value, refusal_conflicts, refusal_failure_payload, usage_from_failure, usage_from_response,
 )
 from ouroboros.review_dispatch import invoke_bound_api_review_paid_stamp
 from ouroboros.transport_custody import (
@@ -1245,8 +1246,6 @@ def _retain_physical_failure(reservation, *, exc=None, response=None):
 
 
 def _settlement_fields(reservation, usage, cost_usd, cost_final, *, estimate_cache_ttl=None, token_source=None) -> Dict[str, Any]:
-    from ouroboros._usage_settlement import settlement_fields
-
     return settlement_fields(reservation, usage, cost_usd, cost_final,
                              estimate_cost_optional=estimate_cost_optional, estimate_cache_ttl=estimate_cache_ttl,
                              token_source=token_source)
@@ -1358,8 +1357,6 @@ def _terminalize_failed_attempt(reservation: AttemptReservation, exc: BaseExcept
         _, _, billed = usage_from_response({"usage": stream_usage}, provider=provider, opencode_go=reservation.opencode_go)
         if not billed:  # A price rejected by priced_failure_usage cannot be recovered from a subset of that evidence.
             # An estimate uses the frame's own facts and its bound send's TTL; an empty TTL means unbound.
-            from ouroboros._usage_settlement import frame_estimate_ttl
-
             settle_attempt(reservation, usage, cost_usd=None, cost_final=False, token_source=exc,
                            estimate_cache_ttl=frame_estimate_ttl(reservation, request, exc))
             return "settled"
@@ -1504,6 +1501,9 @@ def _account_response(reservation, request, response, extractor, manifest_ref):
     payload = _retain_physical_failure(reservation, response=response)
     terminal_state, settled = "settled", None
     try:
+        if receipt := chat_usage_receipt(response):
+            receipt.tiers.every_frame = receipt.attempt_id == reservation.attempt_id and (
+                pinned(reservation.manual_tariff) is not None or failed_chat_completion(payload))
         reported_only = (request.provider_reported_cost_only or request.unpriced_add_on
                          or (request.has_nontext_input and openrouter_has_conditional_media(request.model)))
         usage, cost, final = (extractor(response, payload=payload, provider=request.provider, opencode_go=reservation.opencode_go,
