@@ -39,6 +39,9 @@ from ouroboros.memory_view_parts import mapping
 
 # The story's line about tellings: it follows the story's opening lines from the first telling on, and a story
 # without one says nothing (``status``).
+# What a telling across conversations is headed by: its own name, as an account across rooms has one, never
+# the label of the one room it is homed in. A telling within one conversation keeps its home room's label.
+ACROSS_LABEL = "My telling across rooms"
 ORDER_LINE = ("My tellings stand among those pages in the order I wrote them; each stands in place of what it retells, "
               "which stays one memory_read below it by the telling's id.")
 
@@ -60,7 +63,8 @@ def scope_of(record: Mapping[str, Any]) -> str:
 
 def facts(record: Mapping[str, Any], label: Callable[..., str], fixes: Mapping[str, List[Dict[str, Any]]],
           acceptances: Optional[Mapping[str, str]] = None) -> Dict[str, Any]:
-    """What a telling's story entry carries beside a page's keys: its scope, the counts of what it stands in
+    """What a telling's story entry carries beside a page's keys (and, across conversations, in place of its home
+    room's ``label``: ``ACROSS_LABEL``): its scope, the counts of what it stands in
     place of (rows and notes by the refs it recorded, the rooms they lie in, the records it holds) and those
     records as it froze them with what changed since (``sources``, as an account's:
     ``memory_view_account.source_entries`` over the story's ``fixes`` and ``acceptances``). {} for any other
@@ -71,8 +75,10 @@ def facts(record: Mapping[str, Any], label: Callable[..., str], fixes: Mapping[s
     rooms = mapping(over.get("rooms"))
     refs = [str(ref) for held in rooms.values() for ref in held]
     notes = sum(ref.startswith("note:") for ref in refs)
-    return {"scope": scope_of(record), "holds": {"rows": len(refs) - notes, "notes": notes, "rooms": len(rooms),
-                                                 "records": len(over.get("tellings") or ())},
+    scope = scope_of(record)
+    return {"scope": scope, **({"label": ACROSS_LABEL} if scope == "across" else {}),
+            "holds": {"rows": len(refs) - notes, "notes": notes, "rooms": len(rooms),
+                      "records": len(over.get("tellings") or ())},
             "sources": source_entries(over.get("tellings"), label, fixes, acceptances)}
 
 

@@ -66,6 +66,7 @@ def test_a_telling_stands_whole_in_my_story_where_it_was_written_and_the_old_rec
     assert entry["holds"] == {"rows": 2, "notes": 0, "rooms": 1, "records": 0} and snapshot.legacy_blocks["tellings"] == 1
     drawn = block(text, told)
     assert drawn.split("\n")[1] == f"### {entry['label']} · {entry['period']} · telling {told}"
+    assert entry["label"] == snapshot.room["label"] != tellings.ACROSS_LABEL  # within one conversation: its home room's
     assert mv._indented(words) in drawn and mv._minute(rows[4]["ts"]) in entry["period"] and mv._minute(rows[5]["ts"]) in entry["period"]
     assert (f"- stands in place of 2 rows of 1 room; each with its reader, one read below: memory_read(members=true, node_id='{told}')"
             in drawn.split("\n"))
@@ -96,6 +97,10 @@ def test_a_telling_over_several_rooms_and_records_names_how_much_it_stands_in_pl
     entry = entry_of(snapshot, told["node_id"])
     assert entry["scope"] == "across" and entry["holds"] == {"rows": 4, "notes": 0, "rooms": 2, "records": 0}
     assert "- stands in place of 4 rows of 2 rooms; each with its reader" in block(text, told["node_id"])
+    # Across conversations it is no one room's: it is headed in its own name, as an account across rooms is.
+    assert entry["label"] == tellings.ACROSS_LABEL == "My telling across rooms"
+    assert block(text, told["node_id"]).split("\n")[1] == f"### My telling across rooms · {entry['period']} · telling {told['node_id']}"
+    assert snapshot.room["label"] not in block(text, told["node_id"]).split("\n")[1]
     # Its period is the union of what it stands over: from Main's first taken row to alpha's last.
     assert mv._minute(main[1]["ts"]) in entry["period"] and mv._minute(a[1]["ts"]) in entry["period"]
     assert block(text, page)  # the page it did not read was left: it still stands at the top
@@ -179,7 +184,9 @@ def test_a_telling_homed_elsewhere_is_named_by_the_rooms_whose_rows_and_records_
     # Alpha's own view: the telling another room holds is named for the rows it took and for the page it tells.
     snapshot, _story, room = story_of(tmp_path, task, room_id=str(alpha))
     assert [(item["id"], item["room_id"], item["kind"]) for item in snapshot.room["sealed_by"]] == [(told, "1", "telling")]
-    assert f"- rows of this room stand under the telling {told} of {entry['label']}: memory_read(node_id='{told}')" in room
+    home = snapshot.room["sealed_by"][0]["label"]  # where it is recorded: its home room's label, not its heading
+    assert home != tellings.ACROSS_LABEL == entry["label"]
+    assert f"- rows of this room stand under the telling {told} of {home}: memory_read(node_id='{told}')" in room
     assert f"told in my story by my telling {told}; memory_read(room_id='{alpha}')" in room
     # The rows it took left the open conversation; as under a page, a project's root keeps its human's sealed
     # words whole in their own section: nothing my human said got shorter.
