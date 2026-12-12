@@ -121,10 +121,7 @@ def _memory_revision(root, memory):
         # The first writer creates a stable sidecar. Its appearance is a change, not an empty source.
         return witness(None)
     try:
-        try:
-            file_lock_shared(fd, blocking=False)
-        except BlockingIOError as exc:
-            raise MeasurementUnavailable("memory_snapshot_changed") from exc
+        file_lock_shared(fd, blocking=False)
         try:
             return witness(file_identity(os.fstat(fd)))
         finally:
@@ -224,6 +221,7 @@ def _measure_variants(meter, capture, binding, window, *, artifact=None, setting
 
     from ouroboros.agent_dispatch import _initial_effort_for
     from ouroboros.llm import LLMClient
+    from ouroboros.llm_local import _rendered_sha
     from ouroboros.memory_budget_counter import CounterUnavailable, owned_vocabulary_counter
     from ouroboros.model_concurrency import built_in_route
     from ouroboros.send_clock import MainSendClock, main_clock_policy
@@ -240,28 +238,47 @@ def _measure_variants(meter, capture, binding, window, *, artifact=None, setting
     model = route.get("resolved_model", "local-model")
 
     def read_count(facts, template=None):
-        if not facts.get("input_is_exact"):
+        if facts.get("input_is_exact") is not True:
             reason = str(facts.get("reason", ""))
             raise MeasurementUnavailable(reason if reason in {"count_busy", "selected_model_not_loaded", "no_weights",
                                                                "no_decoder", "embedding_or_pooling_mode"} else
                 "unverified_template" if reason.startswith(("selected_formatter", "formatter_measurement")) else
                 "route_changed" if reason == "measurement_route_changed" else
                 "counter_unavailable")
+        peer, capacity = facts.get("process_id"), facts.get("context_window")
+        peer_known = (isinstance(peer, str) and bool(peer)) if compatible else (type(peer) is int and peer > 0)
+        capacity_known = type(capacity) is int and capacity > 0
+        if (peer_known and peer != pid) or (capacity_known and capacity != binding["context_window"]):
+            raise MeasurementUnavailable("route_changed")
+        if not (peer_known and capacity_known):
+            raise MeasurementUnavailable("counter_unavailable")
         evidence = facts.get("tokenizer_template_provenance")
         if not isinstance(evidence, Mapping):
-            raise MeasurementUnavailable("unverified_template")
+            raise MeasurementUnavailable("counter_unavailable")
         observed = (evidence.get("source"), evidence.get("library_version"), evidence.get("formatter"),
                     evidence.get("chat_format"), facts.get("calibration_identity"))
+        if (not all(isinstance(value, str) and value for value in observed[:3])
+                or any(value is not None and not isinstance(value, str) for value in observed[3:])):
+            raise MeasurementUnavailable("counter_unavailable")
+        if template is not None and observed != template:
+            if (observed[:3] != template[:3]
+                    or (observed[3] and template[3] and observed[3] != template[3])
+                    or (observed[4] and template[4] and observed[4] != template[4])):
+                raise MeasurementUnavailable("route_changed")
+            raise MeasurementUnavailable("counter_unavailable")
         source = "llama_cpp_apply_template" if compatible else "serving_llama_formatter"
-        if observed[0] != source or not observed[1] or not observed[2]:
+        if observed[0] != source:
             raise MeasurementUnavailable("unverified_template")
-        if (template is not None and observed != template or facts.get("process_id") != pid
-                or facts.get("context_window") != binding["context_window"]):
-            raise MeasurementUnavailable("route_changed")
         size = facts.get("input_tokens")
         if type(size) is not int or size <= 0:
             raise MeasurementUnavailable("counter_unavailable")
-        return size, observed, evidence
+        return size, observed
+
+    def public_proof(facts, size):
+        lexical, rendered = facts.get("reference_text_tokens"), _rendered_sha(facts)
+        if type(lexical) is not int or lexical <= 0 or not rendered:
+            raise MeasurementUnavailable("counter_unavailable")
+        return lexical, rendered, size
 
     public_probe = probe(model, thinking)
     if compatible:
@@ -269,8 +286,8 @@ def _measure_variants(meter, capture, binding, window, *, artifact=None, setting
                                         effort, public=True)
     try:
         probe_facts = meter.probe(public_probe)
-        size, template, evidence = read_count(probe_facts)
-        proof = probe_facts.get("reference_text_tokens"), evidence.get("rendered_prompt_sha256"), size
+        size, template = read_count(probe_facts)
+        proof = public_proof(probe_facts, size)
         family = identify(thinking, *proof)
         if family is None:
             raise MeasurementUnavailable("reference_mismatch")
@@ -311,8 +328,8 @@ def _measure_variants(meter, capture, binding, window, *, artifact=None, setting
     # after preparation on the same owned instance. Once it is proven, do not reopen it for any reason.
     with meter.open_batch() as count:
         ready = count(public_probe)
-        ready_size, _, ready_evidence = read_count(ready, template)
-        if (ready.get("reference_text_tokens"), ready_evidence.get("rendered_prompt_sha256"), ready_size) != proof:
+        ready_size, _ = read_count(ready, template)
+        if public_proof(ready, ready_size) != proof:
             raise MeasurementUnavailable("route_changed")
         return [read_count(count(payload), template)[0] for payload in payloads], family
 
@@ -393,7 +410,7 @@ def measure_main_memory_budget(settings, drive_root, *, pending_edits=None):
     from ouroboros import config
     from ouroboros.local_model import get_manager, local_dispatch_port
     from ouroboros.local_model_server import LOCAL_WIRE_MODEL
-    from ouroboros.memory_budget_counter import CounterUnavailable, built_in_counter, standalone_counter
+    from ouroboros.memory_budget_counter import CounterUnavailable, built_in_binding_refusal, built_in_counter, standalone_counter
     from ouroboros.provider_models import parse_model_route
     from ouroboros.route_choice import following_route, live_route_scope
     from ouroboros.settings_integrity import SETTINGS_ENV_LOCK, task_settings_scope, task_settings_snapshot
@@ -434,8 +451,16 @@ def measure_main_memory_budget(settings, drive_root, *, pending_edits=None):
             window = _effective_window(settings, root, model, local, serving)
             counts, family = _measure_variants(meter, capture_variants, serving, window, artifact=artifact,
                                               settings=settings, pending=pending)
-        if manager and (binding != manager.serving_context_evidence(bind_endpoint=True) or artifact != manager.serving_artifact()):
-            raise MeasurementUnavailable("route_changed")
+        if manager:
+            reason = built_in_binding_refusal(binding, manager.serving_context_evidence(bind_endpoint=True))
+            if reason == "route_changed":
+                raise CounterUnavailable(reason)
+            current_artifact = manager.serving_artifact()
+            if artifact and current_artifact and current_artifact != artifact:
+                raise CounterUnavailable("route_changed")
+            # With no path at either observation the loaded-only counter can still prove the serving model.
+            if reason or current_artifact != artifact:
+                raise CounterUnavailable("counter_unavailable")
         capacity = min(serving["context_window"], window.total_equivalent)
         result = {**base, **_budget(capacity, counts[:3]), "reference": family}
         if pending:

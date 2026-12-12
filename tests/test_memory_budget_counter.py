@@ -44,6 +44,8 @@ def server(tmp_path, mode, host, tls=None, functions=None, idle=None):
                     result = {**result, "is_sleeping": True}
                 if mode == "changed_window" and len(events) > 5:
                     result = {**result, "default_generation_settings": {"n_ctx": 60_000}}
+                if mode == "missing_window" and len(events) > 5:
+                    result = {**result, "default_generation_settings": {}}
                 if mode == "wrong_alias":
                     result = {**result, "model_alias": "other"}
                 if mode == "redirect":
@@ -113,7 +115,7 @@ def server(tmp_path, mode, host, tls=None, functions=None, idle=None):
 @pytest.mark.parametrize("mode,reason", [
     ("stable", None), ("ipv6", None), ("sleeping", "selected_model_not_loaded"), ("busy", "count_busy"),
     ("became_busy", "count_busy"), ("redirect", "counter_unavailable"), ("wrong_alias", "unknown_window"),
-    ("changed", "route_changed"), ("changed_window", "route_changed"),
+    ("changed", "route_changed"), ("changed_window", "route_changed"), ("missing_window", "counter_unavailable"),
     ("changed_destination", "route_changed"), ("gone_to_sleep", "selected_model_not_loaded"),
     ("changed_render", "route_changed"), ("changed_lexical", "route_changed"), ("changed_count", "route_changed"),
     ("busy_before_private", "count_busy"), ("disconnected", "counter_unavailable"),
@@ -193,6 +195,8 @@ def test_standalone_reproves_its_batch_receiver_and_never_uses_the_host_file(tmp
             assert not after and len(timers) == 1 and all(e[1] is None for e in events)
         else:
             assert len(timers) == 2 and all(timer.finished.is_set() for timer in timers)
+        if mode in {"changed_window", "missing_window"}:
+            assert [(e[0], e[1]) for e in after] == [("/fixture/props", None)]
         if mode == "disconnected":
             assert len(after) == 5  # The closed proof socket was never replaced.
 
@@ -270,11 +274,22 @@ def _owned_receiver(port, pid, *, close_after_probe=False, idle=None, mode="same
                 count, digest = len(json.dumps(payload, ensure_ascii=False)), "fixture"
             window = 60_000 if second and mode == "changed_window" else 80_000
             busy = second and mode == "became_busy"
-            data = json.dumps(dict(process_id=pid, context_window=window, loaded_only=True, input_is_exact=not busy,
-                reason="count_busy" if busy else "",
+            key = {"missing_key": "" if second else "a" * 64, "changed_key": ("b" if second else "a") * 64}.get(mode, "")
+            facts = dict(process_id=pid, context_window=window, loaded_only=True, input_is_exact=not busy,
+                calibration_identity=key, reason="count_busy" if busy else "",
                 input_tokens=count, native_input_sha256=input_fingerprint(payload), reference_text_tokens=LEXICAL_COUNT,
                 tokenizer_template_provenance=dict(source="serving_llama_formatter", library_version="fixture",
-                                                    formatter="fixture", rendered_prompt_sha256=digest))).encode()
+                                                    formatter="fixture", rendered_prompt_sha256=digest))
+            if exact and second:
+                missing = {"missing_window": "context_window", "missing_fingerprint": "native_input_sha256",
+                           "missing_lexical": "reference_text_tokens"}.get(mode)
+                if missing:
+                    del facts[missing]
+                if mode == "missing_rendered":
+                    del facts["tokenizer_template_provenance"]["rendered_prompt_sha256"]
+                if mode == "changed_fingerprint":
+                    facts["native_input_sha256"] = "a" * 64
+            data = json.dumps(facts).encode()
             self.send_response(200 if self.path == MEASURE_LOADED_CHAT_PATH else 404)
             self.send_header("Content-Length", str(len(data)))
             if exact and close_after_probe:
@@ -298,6 +313,11 @@ def _owned_receiver(port, pid, *, close_after_probe=False, idle=None, mode="same
 @pytest.mark.parametrize("case,reason", [("same_peer", None), ("closed", "counter_unavailable"),
     ("replaced_at_same_port", "route_changed"), ("selection_changed", "route_changed"),
     ("changed_proof", "route_changed"), ("changed_window", "route_changed"), ("became_busy", "count_busy"),
+    ("missing_window", "counter_unavailable"), ("missing_fingerprint", "counter_unavailable"),
+    ("missing_lexical", "counter_unavailable"), ("missing_rendered", "counter_unavailable"),
+    ("changed_fingerprint", "route_changed"), ("missing_key", "counter_unavailable"), ("changed_key", "route_changed"),
+    ("binding_lost_before_count", "counter_unavailable"), ("binding_lost_after_count", "counter_unavailable"),
+    ("artifact_lost", "counter_unavailable"), ("artifact_changed", "route_changed"),
     ("old_deadline_expired", None), ("lost_reply", "counter_unavailable"), ("pending", "pending_counter_unavailable")])
 def test_built_in_meter_uses_the_probed_socket_and_sends_no_draft(tmp_path, monkeypatch, case, reason):
     from ouroboros import local_model
@@ -308,8 +328,19 @@ def test_built_in_meter_uses_the_probed_socket_and_sends_no_draft(tmp_path, monk
         port, events = original.enter_context(_owned_receiver(0, 302,
             close_after_probe=case in {"closed", "replaced_at_same_port"}, mode=case))
         current = dict(confirmed=True, context_window=80_000, process_id=302, port=port)
+
+        def serving_evidence(**_):
+            return {} if case == "binding_lost_after_count" and len(events) >= 3 else current.copy()
+
+        def serving_artifact():
+            if case in {"artifact_lost", "artifact_changed"} and len(events) < 5:
+                return {"model_path": "/synthetic/original.gguf", "port": port}
+            if case == "artifact_changed":
+                return {"model_path": "/synthetic/replacement.gguf", "port": port}
+            return {}
+
         monkeypatch.setattr(local_model, "get_manager", lambda: SimpleNamespace(
-            serving_context_evidence=lambda **_: current.copy(), serving_artifact=dict))
+            serving_context_evidence=serving_evidence, serving_artifact=serving_artifact))
         monkeypatch.setattr(local_model, "local_dispatch_port", lambda: port)
         monkeypatch.setattr(memory_budget, "_round_frame", lambda *_: ([], {"role": "user", "content": "Synthetic facts."}))
         registry = SimpleNamespace(_ctx=SimpleNamespace(task_metadata={}))
@@ -323,6 +354,8 @@ def test_built_in_meter_uses_the_probed_socket_and_sends_no_draft(tmp_path, monk
                 replacement_events.append(new_events)  # retain listener observations even if discovery has not updated
             if case == "selection_changed":
                 current["process_id"] = 987
+            if case == "binding_lost_before_count":
+                current.clear()
             if case == "old_deadline_expired":
                 monkeypatch.setattr(counter, "monotonic", lambda old=counter.monotonic: old() + 13)
             rows = [([{"role": "user", "content": text}], ()) for text in ("Frame", "Frame and extras", marker)]
@@ -339,12 +372,17 @@ def test_built_in_meter_uses_the_probed_socket_and_sends_no_draft(tmp_path, monk
             assert len(replacement_events[0]) == 1  # It saw only the fresh, public probe; the PID did not match.
         if reason:
             assert (result["status"], result["reason"]) == ("unavailable", reason), result
-            assert marker not in str(events)
-            if case == "lost_reply":
+            assert not {"used_tokens", "available_tokens", "pending"} & result.keys()
+            if case not in {"artifact_lost", "artifact_changed"}:
+                assert marker not in str(events)
+            if case in {"artifact_lost", "artifact_changed"}:
+                assert len(events) == 5 and len({event[0] for event in events[1:]}) == 1 and marker in str(events[-1])
+            elif case in {"lost_reply", "binding_lost_after_count"}:
                 assert [e[3]["messages"][0]["content"] for e in events[2:]] == ["Frame"]
                 assert events[2][0] == events[1][0]
             else:
-                assert len(events) == (1 if case in {"selection_changed", "replaced_at_same_port", "pending"} else 2)
+                assert len(events) == (1 if case in {"selection_changed", "replaced_at_same_port", "pending",
+                                                    "binding_lost_before_count"} else 2)
                 assert all(e[3] == events[0][3] for e in events)
         else:
             assert result["status"] == "measured" and result["reference"] == "qwen35"
@@ -379,6 +417,70 @@ def test_built_in_fallback_counts_after_real_keep_alive_expiration(tmp_path, mon
         assert events[0][3] == events[1][3] and events[0][0] != events[1][0]
         assert len({row[0] for row in events[1:]}) == 1
         assert "synthetic private memory" in str(events[-1][3])
+
+
+def test_busy_knowledge_lock_makes_snapshot_unavailable(tmp_path, monkeypatch):
+    from ouroboros import context, knowledge, platform_layer
+    from ouroboros.memory import Memory
+
+    memory = Memory(tmp_path)
+    memory.identity_path().parent.mkdir()
+    memory.identity_path().write_text("Synthetic identity", encoding="utf-8")
+    memory.scratchpad_path().write_text("Synthetic scratchpad", encoding="utf-8")
+    address = knowledge.resolve_knowledge_address(tmp_path, knowledge.OVERVIEW_TOPIC, "global")
+    address.shelf.mkdir(parents=True, exist_ok=True)
+    lock = address.shelf / f"{knowledge.INDEX_FILE}.lock"
+    monkeypatch.setattr(context, "_capture_context_core", lambda *_a, **_kw: pytest.fail("captured without a readable revision"))
+    with lock.open("w+b") as writer:
+        before = memory_budget._memory_revision(tmp_path, memory)
+        platform_layer.file_lock_exclusive(writer.fileno())
+        try:
+            with pytest.raises(memory_budget.MeasurementUnavailable, match="^memory_snapshot_unavailable$"):
+                memory_budget._capture(tmp_path, {})
+        finally:
+            platform_layer.file_unlock(writer.fileno())
+        assert memory_budget._memory_revision(tmp_path, memory) == before
+
+
+@pytest.mark.parametrize("case,reason", [
+    ("same", None), ("empty", "counter_unavailable"), ("http-unavailable", "counter_unavailable"),
+    ("different-key", "route_changed"), ("different-peer", "route_changed"),
+    ("unknown-binding", "counter_unavailable"), ("different-binding", "route_changed"),
+], ids=["same", "empty", "http-unavailable", "different-key", "different-peer", "unknown-binding", "different-binding"])
+def test_built_in_vocabulary_recheck_distinguishes_missing_proof_from_change(monkeypatch, case, reason):
+    import requests
+
+    from ouroboros import local_model
+    from ouroboros.local_model_server import MEASURE_CHAT_PATH
+
+    key = "a" * 64
+    binding = dict(confirmed=True, context_window=80_000, process_id=302, port=7777)
+    current = binding.copy()
+    manager = SimpleNamespace(serving_context_evidence=lambda **_: current.copy())
+    reads = []
+
+    def get(session, url, *, headers, timeout, allow_redirects):
+        assert not session.trust_env and not allow_redirects and timeout == 0.25
+        assert headers == {"Authorization": "Bearer local"}
+        reads.append(url)
+        if case == "unknown-binding":
+            current.update(confirmed=False, process_id=None)
+        if case == "different-binding":
+            current.update(process_id=987)
+        row = dict(process_id=987 if case == "different-peer" else 302,
+                   calibration_identity={"different-key": "b" * 64, "empty": "", "different-peer": ""}.get(case, key))
+        return SimpleNamespace(status_code=503 if case == "http-unavailable" else 200, json=lambda: row)
+
+    monkeypatch.setattr(local_model, "local_dispatch_port", lambda: 7777)
+    monkeypatch.setattr(requests.Session, "get", get)
+    monkeypatch.setattr(counter, "_pinned_json_exchange", lambda *_: pytest.fail("recheck opened a payload exchange"))
+    with counter.built_in_counter(manager, binding) as (meter, _):
+        if reason is None:
+            meter.revalidate_vocabulary(key)
+        else:
+            with pytest.raises(counter.CounterUnavailable, match=f"^{reason}$"):
+                meter.revalidate_vocabulary(key)
+    assert reads == [f"http://127.0.0.1:7777{MEASURE_CHAT_PATH}"]
 
 
 def test_a_pending_edit_does_not_open_standalone_transport(monkeypatch, tmp_path):
@@ -513,7 +615,8 @@ def _tiny_gguf(path, template):
     path.write_bytes(header + bytes(-len(header) % 32) + weights)
 
 
-@pytest.mark.parametrize("case", ["bound", "wrong_file", "changed_file", "changed_companion", "different_renderer"])
+@pytest.mark.parametrize("case", ["bound", "wrong_file", "changed_file", "unreadable_file", "changed_companion",
+                                  "different_renderer"])
 def test_owned_meter_uses_one_vocabulary_for_all_renders_or_one_serving_counter(tmp_path, monkeypatch, case):
     import os
 
@@ -608,11 +711,26 @@ def _measure_native_cases(case, tmp_path, file, template, port, instance, events
                 for message in ("Frame", "Frame plus installation", "Frame plus installation; новая память.",
                                 "Frame plus installation; pending память.")]
 
+    file_unreadable = False
+    if case == "unreadable_file":
+        original_stat = owned._local_file_identity
+        resolved_file = file.resolve()
+
+        def unreadable(path):
+            if file_unreadable and path == resolved_file:
+                raise PermissionError("fixture: cannot stat the serving file")
+            return original_stat(path)
+
+        monkeypatch.setattr(owned, "_local_file_identity", unreadable)
+
     def capture():
+        nonlocal file_unreadable
         if case == "changed_file":
             replacement = tmp_path / "replacement.gguf"
             _tiny_gguf(replacement, template + "new")
             replacement.replace(file)
+        if case == "unreadable_file":
+            file_unreadable = True
         if case == "changed_companion":
             # The reply-side calibration belongs to the launch's actual model object, not the pathname or pid alone.
             monkeypatch.setattr(proxy, "_current_model", SimpleNamespace())
@@ -626,10 +744,15 @@ def _measure_native_cases(case, tmp_path, file, template, port, instance, events
                                                   settings={"OUROBOROS_EFFORT_TASK": "high"}, pending=pending)
 
     events.clear()
-    if case.startswith("changed_"):
-        with pytest.raises((counter.CounterUnavailable, memory_budget.MeasurementUnavailable), match="^route_changed$"):
+    if case in {"changed_file", "unreadable_file", "changed_companion"}:
+        # An observed GGUF replacement differs from losing its stat or the same process's key.
+        reason = "route_changed" if case == "changed_file" else "counter_unavailable"
+        with pytest.raises(counter.CounterUnavailable, match=f"^{reason}$"):
             count(capture, pending=True)
-        assert [m for m, _ in events if m == "POST"] == ["POST"]  # no private reread or fallback
+        expected_events = [("POST", owned.MEASURE_LOADED_CHAT_PATH)]
+        if case == "changed_companion":
+            expected_events.append(("GET", owned.MEASURE_CHAT_PATH))
+        assert events == expected_events  # no private reread or fallback
         return
 
     if case == "bound":

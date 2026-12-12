@@ -125,7 +125,12 @@ def calibration_key(stamp, chat_format, template, bos, eos):
 
 
 def read_calibration_identity(manager, instance):
-    """Read immutable loader evidence without queuing on the model's inference lock."""
+    """Return the bound loader identity, or an empty string when it cannot be verified."""
+    return read_calibration_observation(manager, instance)[0]
+
+
+def read_calibration_observation(manager, instance) -> tuple[str, bool]:
+    """Read the loader key without waiting on inference; separately report a witnessed different process."""
     import requests
     from ouroboros.local_model import local_dispatch_port
 
@@ -135,8 +140,12 @@ def read_calibration_identity(manager, instance):
         return (evidence.get("confirmed") is True and str(evidence.get("process_id")) == instance
                 and evidence.get("port") == port)
 
-    if not bound(manager.serving_context_evidence(bind_endpoint=True)):
-        return ""
+    def different_process(pid):
+        return type(pid) is int and pid > 0 and str(pid) != instance
+
+    evidence = manager.serving_context_evidence(bind_endpoint=True)
+    if not bound(evidence):
+        return "", evidence.get("confirmed") is True and different_process(evidence.get("process_id"))
     try:
         with requests.Session() as session:
             session.trust_env = False
@@ -144,13 +153,18 @@ def read_calibration_identity(manager, instance):
                                headers={"Authorization": f"Bearer {LOCAL_WIRE_API_KEY}"},
                                timeout=0.25, allow_redirects=False)
         row = resp.json() if resp.status_code == 200 else {}
-        key = row.get("calibration_identity") if isinstance(row, dict) else None
-        if (isinstance(key, str) and re.fullmatch(r"[0-9a-f]{64}", key) and str(row.get("process_id")) == instance
-                and bound(manager.serving_context_evidence(bind_endpoint=True))):
-            return key
+        if isinstance(row, dict):
+            pid = row.get("process_id")
+            if different_process(pid):
+                return "", True
+            key = row.get("calibration_identity")
+            if isinstance(key, str) and re.fullmatch(r"[0-9a-f]{64}", key) and str(pid) == instance:
+                evidence = manager.serving_context_evidence(bind_endpoint=True)
+                if bound(evidence):
+                    return key, False
     except (requests.RequestException, ValueError):
         pass  # unsupported or expired observation: no durable price to reuse
-    return ""
+    return "", evidence.get("confirmed") is True and different_process(evidence.get("process_id"))
 
 
 def count_text_batches(texts):

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import http.client
 import json
+import re
 import socket
 import ssl
 from contextlib import ExitStack, closing, contextmanager
@@ -100,10 +101,13 @@ def owned_vocabulary_counter(artifact, facts, public_probe):
     def count_all(payloads):
         try:
             counts = [measure(payload)["input_tokens"] for payload in payloads]
-            if _local_file_identity(path) != stamp:
-                raise CounterUnavailable("route_changed")
+            current_stamp = _local_file_identity(path)
         except OSError as exc:
-            raise CounterUnavailable("route_changed") from exc
+            raise CounterUnavailable("counter_unavailable") from exc
+        if current_stamp is None:
+            raise CounterUnavailable("counter_unavailable")
+        if current_stamp != stamp:
+            raise CounterUnavailable("route_changed")
         return counts
 
     return count_all
@@ -219,20 +223,30 @@ def _pinned_json_exchange(parts, headers):
             timeout.cancel()
 
 
+def built_in_binding_refusal(binding, current):
+    """Losing the serving observation refuses the count without asserting a model change."""
+    if current.get("confirmed") is not True:
+        return "counter_unavailable"
+    return "route_changed" if current != binding else None
+
+
 @contextmanager
 def built_in_counter(manager, binding):
     """Probe without holding a socket over capture; the counting batch must prove its own socket."""
     from ouroboros.local_model_server import (
-        LOCAL_WIRE_API_KEY, MEASURE_LOADED_CHAT_PATH, input_fingerprint, read_calibration_identity,
+        LOCAL_WIRE_API_KEY, MEASURE_LOADED_CHAT_PATH, input_fingerprint, read_calibration_observation,
     )
     from ouroboros.model_concurrency import built_in_route
 
     parts = _loopback_root(built_in_route(binding["port"])["base_url"])
     pid = binding["process_id"]
 
+    def binding_refusal():
+        return built_in_binding_refusal(binding, manager.serving_context_evidence(bind_endpoint=True))
+
     def check_binding():
-        if manager.serving_context_evidence(bind_endpoint=True) != binding:
-            raise CounterUnavailable("route_changed")
+        if reason := binding_refusal():
+            raise CounterUnavailable(reason)
 
     @contextmanager
     def exchange():
@@ -241,11 +255,18 @@ def built_in_counter(manager, binding):
             def count(payload):
                 check_binding()
                 facts = read(MEASURE_LOADED_CHAT_PATH, payload)
+                reply_pid = facts.get("process_id")
+                if type(reply_pid) is int and reply_pid > 0 and reply_pid != pid:
+                    raise CounterUnavailable("route_changed")
                 check_binding()
-                if facts.get("loaded_only") is not True or facts.get("process_id") != pid:
-                    raise CounterUnavailable("route_changed")
-                if facts.get("input_is_exact") and facts.get("native_input_sha256") != input_fingerprint(payload):
-                    raise CounterUnavailable("route_changed")
+                if facts.get("loaded_only") is not True or type(reply_pid) is not int or reply_pid != pid:
+                    raise CounterUnavailable("counter_unavailable")
+                if facts.get("input_is_exact") is True:
+                    digest = facts.get("native_input_sha256")
+                    if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+                        raise CounterUnavailable("counter_unavailable")
+                    if digest != input_fingerprint(payload):
+                        raise CounterUnavailable("route_changed")
                 return facts
 
             yield count
@@ -256,9 +277,12 @@ def built_in_counter(manager, binding):
 
     def revalidate_vocabulary(key):
         # The local reader sends no private payload. This bodyless recheck can outlive HTTP keep-alive.
-        if read_calibration_identity(manager, str(pid)) != key:
+        observed, different_process = read_calibration_observation(manager, str(pid))
+        reason = binding_refusal()
+        if different_process or (observed and observed != key) or reason == "route_changed":
             raise CounterUnavailable("route_changed")
-        check_binding()
+        if not observed or reason:
+            raise CounterUnavailable("counter_unavailable")
 
     yield SimpleNamespace(probe=probe, open_batch=exchange, revalidate_vocabulary=revalidate_vocabulary), binding
 
@@ -298,8 +322,17 @@ def standalone_counter(settings, model):
         def check_source(current):
             if current.get("is_sleeping") is True:
                 raise CounterUnavailable("selected_model_not_loaded")
-            if current != props:
+            if current == props:
+                return
+            # Any mismatch refuses the count. Only two observations can establish a change.
+            capacity = _llama_props(current, wanted)
+            tools, _ = props_tools(current, wanted)
+            fields = ("model_alias", "model_path", "build_info", "chat_template", "role")
+            if (capacity and capacity != window or tools is False or any(
+                    isinstance(current.get(k), str) and current[k] and props.get(k) and current[k] != props[k]
+                    for k in fields)):
                 raise CounterUnavailable("route_changed")
+            raise CounterUnavailable("counter_unavailable")
 
         def available(read, current):
             check_source(current)

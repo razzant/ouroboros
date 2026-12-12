@@ -153,26 +153,36 @@ def _measure_pair(root, monkeypatch, ci, family, count, tokens, settings, *, loc
 
     from ouroboros import memory_budget_counter
     from ouroboros.llm_routing import resolve_target
-    from ouroboros.local_model_server import template_arguments
+    from ouroboros.local_model_server import input_fingerprint, template_arguments
     from ouroboros.nano_budget_reference import MIXED, prompt_sha
     from tests._nano_context_fixture import llama_cpp_template_arguments
 
     binding = dict(confirmed=True, context_window=ci.WINDOW, port=ci.PORT, process_id=ci.PID,
-                   calibration_identity=f"pinned:{family}")
+                   source="owned_server_arguments")
+    calibration = f"pinned:{family}"
+    standalone_id = prompt_sha(f"standalone:{family}")[:16]
     envelopes = []
 
-    def exact(payload):
+    def exact(payload, *, public=False):
         arguments = (template_arguments if local else llama_cpp_template_arguments)(payload)
         prompt = count(payload["messages"], payload.get("tools"), arguments=arguments, text=True)
         envelopes.append(payload)
-        return dict(**binding, input_is_exact=True, input_tokens=tokens(prompt), reference_text_tokens=tokens(MIXED),
-                    tokenizer_template_provenance=dict(source="serving_llama_formatter" if local else "llama_cpp_apply_template",
-                                                      library_version="pinned-reference",
-                                                      formatter=family, rendered_prompt_sha256=prompt_sha(prompt)))
+        facts = dict(process_id=ci.PID if local else standalone_id, context_window=ci.WINDOW,
+                     input_is_exact=True, input_tokens=tokens(prompt), tokenizer_template_provenance=dict(
+                         source="serving_llama_formatter" if local else "llama_cpp_apply_template",
+                         library_version="pinned-reference" if local else standalone_id,
+                         formatter=family if local else "apply-template", rendered_prompt_sha256=prompt_sha(prompt)))
+        if local:
+            facts["tokenizer_template_provenance"]["chat_format"] = family
+            facts.update(loaded_only=True, native_input_sha256=input_fingerprint(payload),
+                         calibration_identity=calibration)
+        if local or public:
+            facts["reference_text_tokens"] = tokens(MIXED)
+        return facts
 
     def probe(payload):
         assert not envelopes and payload["messages"][0]["content"] == "Keep the owner’s words."
-        return exact(payload)
+        return exact(payload, public=True)
 
     @contextmanager
     def builtin(_manager, serving):
@@ -183,17 +193,18 @@ def _measure_pair(root, monkeypatch, ci, family, count, tokens, settings, *, loc
 
     def standalone_measure(public, expected, payloads):
         assert captures and len(envelopes) == 1 and envelopes[0] == public
-        assert exact(public) == expected
+        assert exact(public, public=True) == expected
         return map(exact, payloads)
 
     @contextmanager
     def standalone(current, model):
         assert current == settings and model == "openai-compatible::reference"
-        yield SimpleNamespace(probe=probe, measure=standalone_measure), {
-            **binding, "target": resolve_target(model, settings=current)}
+        yield SimpleNamespace(probe=probe, measure=standalone_measure), dict(
+            port=None, process_id=standalone_id, context_window=ci.WINDOW,
+            target=resolve_target(model, settings=current))
 
     def vocabulary(_artifact, evidence, public):
-        assert evidence["calibration_identity"] == binding["calibration_identity"] and envelopes == [public]
+        assert evidence["calibration_identity"] == calibration and envelopes == [public]
         return lambda payloads: [exact(payload)["input_tokens"] for payload in payloads]
 
     manager = SimpleNamespace(serving_context_evidence=lambda **_: binding.copy(), serving_artifact=lambda: {})
@@ -212,9 +223,10 @@ def _measure_pair(root, monkeypatch, ci, family, count, tokens, settings, *, loc
         scope.setattr(local_model, "local_dispatch_port", lambda: ci.PORT)
         pending = {"identity": "Pending identity witness. Новое."} if local else None
         fact = memory_budget.measure_main_memory_budget(settings, root, pending_edits=pending)
+    diagnostic = (family, "built-in" if local else "standalone", fact, len(captures), len(envelopes))
+    assert fact["status"] == "measured" and fact["reference"] == family and fact["model"] == settings["OUROBOROS_MODEL"], diagnostic
     # Built-in: probe and four renders including the draft. Standalone: two public probes and three renders.
-    assert len(captures) == 1 and len(envelopes) == 5
-    assert fact["status"] == "measured" and fact["reference"] == family and fact["model"] == settings["OUROBOROS_MODEL"], fact
+    assert len(captures) == 1 and len(envelopes) == 5, diagnostic
     return fact, captures[0], envelopes[1 if local else 2:]
 
 
@@ -1065,7 +1077,8 @@ def test_actual_reviewers_and_passive_price_read_charge_installation_not_frame(m
     assert (root / "state" / f"review_price_table.{review_price.REVIEW_USAGE_CATEGORY}.json").is_file()
 
 
-@pytest.mark.parametrize("companion", ["old", "wrong_process", "unflagged", "busy", "no_weights", "formatter"])
+@pytest.mark.parametrize("companion", ["old", "wrong_process", "unflagged", "unflagged_wrong_process", "false_flag",
+                                       "busy", "no_weights", "formatter"])
 def test_first_models_request_in_fresh_worker_uses_published_instance_before_capture(tmp_path, monkeypatch, companion):
     from contextlib import contextmanager
     from ouroboros import memory_budget_counter, platform_layer, server_process, utils
@@ -1091,8 +1104,9 @@ def test_first_models_request_in_fresh_worker_uses_published_instance_before_cap
         if companion == "old":
             raise memory_budget_counter.CounterUnavailable("counter_unavailable")
         return {
-            "reason": reasons.get(companion, "count_busy"), "process_id": 456 if companion == "wrong_process" else 123,
-            "loaded_only": companion != "unflagged"}
+            "reason": reasons.get(companion, "count_busy"),
+            "process_id": 456 if companion in {"wrong_process", "unflagged_wrong_process"} else 123,
+            **({} if companion.startswith("unflagged") else {"loaded_only": companion != "false_flag"})}
 
     @contextmanager
     def exchange(parts, headers):
@@ -1101,9 +1115,11 @@ def test_first_models_request_in_fresh_worker_uses_published_instance_before_cap
 
     monkeypatch.setattr(memory_budget_counter, "_pinned_json_exchange", exchange)
     result = memory_budget.measure_main_memory_budget({"USE_LOCAL_MAIN": True}, tmp_path)
-    expected = {"old": "counter_unavailable", "wrong_process": "route_changed", "unflagged": "route_changed",
-                "busy": "count_busy", "no_weights": "no_weights", "formatter": "unverified_template"}
+    expected = {"old": "counter_unavailable", "wrong_process": "route_changed", "unflagged": "counter_unavailable",
+                "false_flag": "counter_unavailable", "unflagged_wrong_process": "route_changed", "busy": "count_busy", "no_weights": "no_weights",
+                "formatter": "unverified_template"}
     assert len(posts) == 1 and result["reason"] == expected[companion] and result["status"] == "unavailable"
+    assert "used_tokens" not in result
     assert local_model._manager is not None and local_model._manager._proc is None
 
 
