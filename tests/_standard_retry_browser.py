@@ -23,6 +23,7 @@ import pathlib
 import re
 
 from tests._card_model_stand import Stand, _open, _serve, _show
+from tests._work_projection_shared import work_fields
 
 WORDS = "Retried on Standard"
 FAST = {"requested": "fast", "submitted": "standard", "observed": "standard"}
@@ -376,6 +377,14 @@ def _walk(page, url: str, shots: pathlib.Path, tag: str, transcript: int | None)
     #     its Stop. A repeat the host proves later for the same attempt adds the word and nothing else: the card is not ended,
     #     the phase, the secondary word and the Stop stay.
     open_end = {"status": "completed", "root_phase_checkpoint": {"post_task_synthesis": "running"}}
+    # task_done triggers a fresh census. Omitting this open task there and returning a 404 for its detail would
+    # correctly withdraw Stop, independently of the late frame. Only that frame supplies the proof under test.
+    activity = {"activity_id": "f-final", "kind": "managed_task", "chat_id": 1, "phase": "finalizing",
+                "cancelable": True, **open_end}
+    stand.census["active_chat_activities"].append(activity)
+    stand.census["works"].extend(work_fields([activity], {"f-final": {"task_attempt": 1}})["works"])
+    stand.census["rooms"]["1"]["works"].append("f-final")
+    page.route("**/api/tasks/f-final", lambda route: route.fulfill(json={"task_id": "f-final", "task_attempt": 1, **open_end}))
     page.evaluate(_EMIT, [
         ["chat", {"type": "chat", "chat_id": 1, "task_id": "f-final", "role": "assistant", "is_progress": True, "content": "Working on it",
                   "cancelable": True}],
@@ -404,6 +413,8 @@ def _walk(page, url: str, shots: pathlib.Path, tag: str, transcript: int | None)
     assert shape(final) == ("0", "Done", "Finalizing…", True), ("a late proof ends nothing and takes no offer away", final)
     _show(page, "f-final")
     shoot("3d-finalizing")
+    final = read()["cards"]["f-final"]
+    assert shape(final) == ("0", "Done", "Finalizing…", True) and final["marks"] == 1, final
 
     # 4b. A bare reply (no card) takes a repeat the host says after it, by the reply's own attempt: by the Done that folded
     #     what the attempt heard while it ran, and by a late outcome of an attempt that had ended; an ordinal of 0 is one.
