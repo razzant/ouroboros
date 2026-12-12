@@ -102,6 +102,19 @@ def rooms_of(record: Mapping[str, Any]) -> Set[str]:
     return {str(room) for room in mapping(mapping(held_rows).get("rooms"))}
 
 
+def room_fact(sealing: Iterable[Mapping[str, Any]]) -> Dict[str, int]:
+    """``{"tellings": n}`` for a room whose rows ``n`` acting tellings stand over (``sealing``: the records that
+    seal rows there), else {}: a room without one keeps its facts' keys."""
+    count = sum(1 for record in sealing if record.get("kind") == "telling")
+    return {"tellings": count} if count else {}
+
+
+def room_words(facts: Mapping[str, Any]) -> str:
+    """What a room's standing facts add when tellings stand over its rows: a room all of whose rows a telling
+    took has no page and is told all the same."""
+    return f"; tellings over its rows: {facts['tellings']}" if facts.get("tellings") else ""
+
+
 def kind_fact(record: Mapping[str, Any]) -> Dict[str, str]:
     """``{"kind": "telling"}`` on a room's ``sealed_by`` item for a telling; a page's item keeps its keys."""
     return {"kind": "telling"} if record.get("kind") == "telling" else {}

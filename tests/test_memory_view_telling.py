@@ -489,3 +489,77 @@ def test_a_tellings_words_are_never_a_works_gist(tmp_path):
     later = focus("later001", snapshot, story + "\n" + room)
     record = reading.record_of(later)
     assert record["gists"] == {} and told["node_id"] in record["nodes"]
+
+
+# --- readers ------------------------------------------------------------------------------------------------------
+
+def test_the_readers_list_a_telling_what_stands_under_it_and_who_holds_a_record(tmp_path):
+    from ouroboros.memory_reader import read_memory
+    from ouroboros.tools.chronicle import _memory_read
+    from tests.test_memory_reading_follows_delivery import read
+
+    rooms, _rows = _install(tmp_path)
+    store, alpha = ChronicleStore(tmp_path), str(rooms["alpha"])
+    main = [say(tmp_path, 30 + n, f"word {n}") for n in range(5)]
+    a = [say(tmp_path, 40 + n, f"alpha {n}", room=int(alpha)) for n in range(2)]
+    held = mind_page(tmp_path, 1, main[0], main[1], "The page it will hold.")
+    cited = mind_page(tmp_path, 1, main[2], main[2], "The page it only cites.")
+    reader = ctx_for(tmp_path, "reader01")
+    plain = {"story": _memory_read(reader, story=True), "room": _memory_read(reader, room_id="1"),
+             "page": _memory_read(reader, members=True, node_id=held), "view": story_of(tmp_path)[2]}
+    assert plain["story"].startswith("My story: ") and " pages, parts and accounts; " in plain["story"]
+    assert "[telling " not in plain["room"] and "under my telling" not in plain["room"] and "tellings over its rows" not in plain["view"]
+    ctx = ctx_for(tmp_path, "wide0001")
+    for n, page in enumerate((held, cited)):
+        read(ctx, call_id=f"p{n}", node_id=page)
+    read_rows(ctx, 1, main[3], main[4], "r1")
+    read_rows(ctx, alpha, a[0], a[1], "ra")
+    told = tell(ctx, text="Main and alpha, told once.", over=[held, span(main[3], main[4]), span(a[0], a[1], alpha)],
+                cite=[cited])["node_id"]
+    # story=true lists it among the story's records and counts what it holds as not drawn.
+    listing = _memory_read(reader, story=True)
+    assert " pages, parts, accounts and tellings; " in listing and "1 records told by accounts or held by tellings, not drawn" in listing
+    assert f"; telling; memory_read(node_id='{told}')" in listing and f"memory_read(node_id='{held}')" not in listing
+    # A room's listing knows the kind and names the holder of a held record; the cited page keeps its place.
+    room = _memory_read(reader, room_id="1")
+    header = next(line for line in room.split("\n") if line.startswith(f"[telling {told}; room 1; "))
+    assert "stands over 4 rows of 2 rooms and 1 records, " in header
+    assert f"under my telling {told}" in next(line for line in room.split("\n") if line.startswith(f"[page {held}; "))
+    assert "under my telling" not in next(line for line in room.split("\n") if line.startswith(f"[page {cited}; "))
+    # members of a room: the telling among its acting records; in the other room it took rows of, as recorded elsewhere.
+    in_main = _memory_read(reader, members=True, room_id="1")
+    line = next(line for line in in_main.split("\n") if line.startswith(f"- telling {told} [room:1; "))
+    assert "stands over 4 rows of 2 rooms and 1 record" in line and f"under it: memory_read(members=true, node_id='{told}')" in line
+    assert f"under my telling {told}" in next(line for line in in_main.split("\n") if line.startswith(f"- page {held} ["))
+    assert f"- telling {told} [recorded in room:1, seals rows of room:{alpha}; " in _memory_read(reader, members=True, room_id=alpha)
+    # members under the telling: its rows by room with their readers, then the records it holds and cites by id.
+    under = _memory_read(reader, members=True, node_id=told)
+    assert under.startswith(f"members of telling {told} (room:1): it stands over rows (room:1 2 recorded, 2 found, 0 missing; "
+                            f"room:{alpha} 2 recorded, 2 found, 0 missing) and 0 notes")
+    assert "; then 1 record it holds and 1 record it cites, which keep their place, each at the version it froze" in under
+    assert f"- sealed rows of room:{alpha}: 2 rows, " in under and (
+        f"memory_read(room_id='{alpha}', rows=true, from='{_addr(a[0])}', to='{_addr(a[1])}')") in under
+    assert f"memory_read(room_id='1', rows=true, from='{_addr(main[3])}', to='{_addr(main[4])}')" in under
+    assert f"holds revision {held}" in under and f"memory_read(node_id='{held}', revision='{held}')" in under
+    assert f"cites revision {cited}" in under
+    assert _memory_read(reader, members=True, node_id=held) == plain["page"]  # a page's own listing is unchanged
+    # The view's room facts say that tellings stand over the room's rows.
+    assert "; tellings over its rows: 1" in story_of(tmp_path)[2]
+    # The extensions' reader returns it as the other story kinds: listed, dated, with what it holds as sources.
+    entry = read_memory(tmp_path, "catalog", {"area": "records", "kinds": ["telling"]})["entries"][0]
+    assert (entry["id"], entry["kind"], entry["status"]) == (told, "telling", "final") and entry["period"] and "over" in entry
+    story = {item["id"]: item for item in read_memory(tmp_path, "catalog", {"area": "story"})["entries"]}
+    assert story[told]["scope"] == "across" and story[told]["holds"]["records"] == 1 and story[held]["told_by"] == told
+    address = {"kind": "record", "id": told}
+    sources = read_memory(tmp_path, "catalog", {"area": "relations", "address": address, "relation": "sources"})
+    assert sources["count"] == 1 and (sources["entries"][0]["id"], sources["entries"][0]["revision"]) == (held, held)
+    assert sources["entries"][0]["later_corrections"]["count"] == 0
+    assert store.correct(held, "Corrected after the telling.", shared.MIND).ok
+    sources = read_memory(tmp_path, "catalog", {"area": "relations", "address": address, "relation": "sources"})
+    assert sources["entries"][0]["later_corrections"]["count"] == 1
+    held_entry = read_memory(tmp_path, "catalog", {"area": "records", "room_id": "1", "kinds": ["page"]})["entries"]
+    assert {item["id"]: item.get("held_by") for item in held_entry} == {held: told, cited: None}
+    # Withdrawn, it holds nothing and says what it once stood over.
+    assert store.decide(told, False, shared.MIND, "told wrongly").ok
+    assert f"members of telling {told} (room:1), withdrawn: it formerly stood over " in _memory_read(reader, members=True, node_id=told)
+    assert _memory_read(reader, story=True).split("\n")[0].split(";")[0] == plain["story"].split("\n")[0].split(";")[0]

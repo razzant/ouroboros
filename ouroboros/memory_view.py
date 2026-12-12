@@ -829,11 +829,12 @@ def _capture_room(store: ChronicleStore, root: pathlib.Path, spec: ViewSpec, lab
                              "lane1": [], "lane2": [], "told": [], "project_words": None, "newest": "", "sealed_by": []}
     if entries and spec.role not in DELEGATED_FOCUS_ROLES:  # S1: what a page in my finishing response covers here
         facts["newest"] = chat_chain.format_address(max(entries, key=lambda entry: entry[2])[0])
+    sealing = [record for record in store.room_records(None, kinds=("page", "telling")) if room in tellings.rooms_of(record)]
+    facts["facts"].update(tellings.room_fact(sealing))  # how many tellings stand over rows of this room, when any
     facts["sealed_by"] = [  # S3: a conversation page another room holds (``room_id``, its publisher) seals rows here too
         {"id": record["id"], "revision": record["revision"], "room_id": str(record["room_id"]),
          "label": str(_mapping(record.get("metadata")).get("room_label") or label(record["room_id"])), **tellings.kind_fact(record)}
-        for record in store.room_records(None, kinds=("page", "telling"))
-        if str(record["room_id"]) != room and room in tellings.rooms_of(record)]
+        for record in sealing if str(record["room_id"]) != room]
     if spec.room_page:
         units = {unit.record_id: unit for unit in memory_inventory.legacy_units(store, root)}
         retold = [record for record in records if record["kind"] in ("legacy", "gap")]
@@ -1200,7 +1201,7 @@ def _facts_text(facts: Mapping[str, Any], of: str = "this room") -> str:
     notes = f"; my notes not yet sealed: {facts['notes']}" if of == "this room" else ""
     pages = (f"pages of {of}: {facts['pages']}, last covered row {_minute(facts['last_covered'])}" if facts["pages"]
              else f"no page of {of} yet")
-    return f"{rows}{notes}; {pages}"
+    return f"{rows}{notes}; {pages}{tellings.room_words(facts)}"
 
 
 def _rooms_line(rooms: List[Dict[str, Any]]) -> str:

@@ -312,6 +312,7 @@ _WRITERS = {"telling": write_telling, "page": _write_page, "part": _write_part, 
 # corrections and decisions stay the mind's.
 _DRAFTING_ROLES = DELEGATED_FOCUS_ROLES
 _DRAFT_KINDS = frozenset({"telling", "page", "part"})
+_ROOM_KINDS = (*STORY_KINDS, "telling")  # what a room's listing holds: the story kinds the view filters by, and tellings
 
 
 def _signed_author(ctx: Any, kind: str) -> Tuple[Optional[Dict[str, Any]], str]:
@@ -371,8 +372,8 @@ def _span(span: Any) -> str:
 
 
 def _periods(store: ChronicleStore, root: Path, records: List[Dict[str, Any]]) -> Dict[str, memory_inventory.Period]:
-    """Each listed part's or account's period as read from its members' rooms (``memory_inventory.record_period``)."""
-    parts = [record for record in records if record.get("kind") in ("part", "account")]
+    """Each listed part's, account's or telling's period as read from its members' rooms (``memory_inventory.record_period``)."""
+    parts = [record for record in records if record.get("kind") in ("part", "account", "telling")]
     units = {unit.record_id: unit for unit in memory_inventory.legacy_units(store, root)} if parts else {}
     return {record["id"]: memory_inventory.record_period(store, record, units) for record in parts}
 
@@ -394,6 +395,12 @@ def _covers_summary(record: Dict[str, Any], period: Optional[memory_inventory.Pe
             src.get("missing") or src.get("later_corrections") or src.get("folded_into")
             or (src.get("status_now") and src.get("status_now") != src.get("status"))))
         return f"based on {len(sources)} sources, {dated}" + (f"; {changed} changed since" if changed else "")
+    if kind == "telling":  # what it stands in place of, by the refs and versions it recorded
+        over = record.get("over") if isinstance(record.get("over"), dict) else {}
+        refs = [str(ref) for held in (over.get("rooms") or {}).values() for ref in held]
+        dated = _span(period.span) + period.note() if period is not None else "period unknown"
+        return (f"stands over {sum(not ref.startswith('note:') for ref in refs)} rows of {len(over.get('rooms') or {})} rooms "
+                f"and {len(over.get('tellings') or [])} records, {dated}")
     if kind == "selection":
         return (f"replaces {len(record.get('replaces') or [])}; " + ("shown in the common view" if record.get("shown")
                                                                      else "withdrawn from the common view"))
@@ -454,7 +461,9 @@ def _record_header(record: Dict[str, Any], period: Optional[memory_inventory.Per
         parts.append(f"target {record['target_id']}")
     if record.get("folded_into"):
         parts.append(f"folded into {record['folded_into']}")
-    if told:  # the common view shows the account's words in its place: memory_view_account.told_map
+    if record.get("held_by"):  # a telling stands in its place (the store's one holder: before an account's selection)
+        parts.append(f"under my telling {record['held_by']}")
+    elif told:  # the common view shows the account's words in its place: memory_view_account.told_map
         parts.append(f"told in my story by account {told}")
     fixes = record.get("corrections") or []
     if fixes:  # the acting revision is the last correction's, signed by its own author, not the record's
@@ -531,10 +540,10 @@ def _read_records(root: Path, room: str, after_seq: int, limit: int) -> str:
     if store is not None:
         if in_force := sum(1 for mark in store.active_marks(None) if mark.get("scope") == "global"):
             head += f"; global marks in force: {in_force} (in the marks I keep in view; each listed where it was placed)"
-        entries = sorted(store.room_records(room, after_seq=after_seq) + _active_marks(store, room, after_seq),
+        entries = sorted(store.room_records(room, after_seq=after_seq, kinds=_ROOM_KINDS) + _active_marks(store, room, after_seq),
                          key=lambda record: record["sequence"])
         periods = _periods(store, root, entries)
-    told = told_by(store, [record["id"] for record in entries if record["kind"] in STORY_KINDS]) if entries else {}
+    told = told_by(store, [record["id"] for record in entries if record["kind"] in _ROOM_KINDS]) if entries else {}
     kept, texts, exhausted = _collect(iter(entries), lambda record: _listed(record, periods, told), limit)
 
     def continuation(k: int, done: bool) -> str:
@@ -655,7 +664,7 @@ def _node_document(store: ChronicleStore, record: Dict[str, Any], revision: str 
     quotes, then the host's lists once (a stamp line per task, sources, the accounts it informs)."""
     room, kind = record["room_id"], record["kind"]
     read = store.interpret([record], revision=revision or None)[0]  # the store's one composition at every revision
-    shown = read if revision or kind in STORY_KINDS and read.get("status") not in ("rejected", "candidate") else record
+    shown = read if revision or kind in _ROOM_KINDS and read.get("status") not in ("rejected", "candidate") else record
     later: List[str] = read.get("later_corrections") or []
     if kind == "mark":
         shown = next((m for m in store.active_marks(room) if m["id"] == record["id"]), None) or record
@@ -767,7 +776,7 @@ def _read_node(root: Path, node_id: str, start: int, limit: int, revision: str =
     links = terminal_links(root, shown) + closure_link(root, shown)
     if links:
         document += "\n\nHost-linked terminal facts (outside page coverage):\n" + "\n".join(links)
-    told = told_by(store, [shown["id"]]).get(shown["id"]) if shown.get("kind") in STORY_KINDS else None
+    told = told_by(store, [shown["id"]]).get(shown["id"]) if shown.get("kind") in _ROOM_KINDS else None
     header = _record_header(shown, _periods(store, root, [shown]).get(shown["id"]), told or "")
     at = f", revision={revision}" if revision else ""
     return _window(header, document, start, limit, lambda end: f"memory_read(node_id={node_id}{at}, start={end})"), read_at
@@ -829,7 +838,7 @@ def _read_rooms(root: Path, store: ChronicleStore, start: int, limit: int) -> st
 
 
 def _read_story(root: Path, store: ChronicleStore, start: int, limit: int) -> str:
-    """My story's pages, parts and accounts by the room and kind they already carry, the heaviest room first: each
+    """My story's pages, parts, accounts and tellings by the room and kind they already carry, the heaviest room first: each
     with its id, revision, period, the tokens the full view draws for it (``memory_floor.drawn_tokens``, the measure
     of ``unfolded_pages`` and the start's Max room) and its reader; the records accounts tell are counted, not drawn.
     Facts for the mind's choice of what to fold, never a choice."""
@@ -855,9 +864,11 @@ def _read_story(root: Path, store: ChronicleStore, start: int, limit: int) -> st
             revision = revisions.get(entry["id"]) or "not recorded"
             lines.append(f"{mv._page_pointer(entry)}; revision {revision}; ~{measure['drawn'].get(str(entry['id']), 0):,} tokens")
     unfolded, told = measure["unfolded"], sum(1 for entry in story if entry.get('told_by'))
-    head = (f"My story: {len(entries)} pages, parts and accounts; drawn whole ~{measure['tokens']:,} tokens, "
+    kinds, tellers = (("pages, parts, accounts and tellings", "accounts or held by tellings") if status.get("tellings")
+                      else ("pages, parts and accounts", "accounts"))  # a story without a telling reads as before
+    head = (f"My story: {len(entries)} {kinds}; drawn whole ~{measure['tokens']:,} tokens, "
             f"{unfolded['pages']} pages no part or account holds yet ~{unfolded['tokens']:,}; {told} records told by "
-            "accounts, not drawn")
+            f"{tellers}, not drawn")
     return _window(head, '\n'.join(lines), start, limit, lambda n: f'memory_read(story=true, start={n})')
 
 
