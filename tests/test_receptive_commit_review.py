@@ -302,22 +302,440 @@ def _closed_uncollected_wave(a):
 @pytest.mark.parametrize("restaged", [False, True])
 def test_a_new_subject_never_restages_a_closed_wave_s_index(author, monkeypatch, restaged):
     """A closed uncollected wave lends nothing to another subject: its staged ``value = 2`` (left by the wave, or
-    restored and added again by hand) is what the preflight sees and what stays, never the later ``value = 3``."""
+    restored and added again by hand) is never silently what a new subject reviews while the file holds
+    ``value = 3`` (#5180): the call stops at $0 naming it. With ``stage_working_files`` the preflight sees the file,
+    and the red gate returns exactly ``value = 2`` to the index, never HEAD."""
     a = author
     _closed_uncollected_wave(a)
     if restaged:
         _git(a.repo, "restore", "--staged", "--", "change.py")
         _git(a.repo, "add", "--", "change.py")
     (a.repo / "change.py").write_text("value = 3\n", encoding="utf-8")
-    seen, outcome = [], {}
+    seen, outcome, forced = [], {}, {}
     monkeypatch.setattr(a.git, "_run_review_preflight_tests", lambda *_a, **_kw: seen.append(
         _git(a.repo, "show", ":change.py")) or "1 failed")
 
     _join(_commit(a, outcome, message="Separate new change"))
 
-    assert "1 failed" in outcome["result"] and sorted(a.reviewer.rounds) == ["m1", "m2"], outcome
-    assert seen == ["value = 2"] and _git(a.repo, "show", ":change.py") == "value = 2"
+    assert "GIT_UNSTAGED_WORKTREE_EDITS_BLOCKED" in outcome["result"] and "change.py" in outcome["result"], outcome
+    assert seen == [] and sorted(a.reviewer.rounds) == ["m1", "m2"]
+    assert _git(a.repo, "show", ":change.py") == "value = 2"
     assert (a.repo / "change.py").read_text(encoding="utf-8") == "value = 3\n"
+
+    _join(_commit(a, forced, message="Separate new change", stage_working_files=True))
+
+    assert "1 failed" in forced["result"] and sorted(a.reviewer.rounds) == ["m1", "m2"], forced
+    assert seen == ["value = 3"] and _git(a.repo, "show", ":change.py") == "value = 2"
+    assert (a.repo / "change.py").read_text(encoding="utf-8") == "value = 3\n"
+
+
+def _hand_staged_newer_file(a):
+    """The author's hand-staged ``value = 2`` with the file already holding ``value = 3``: the #5180 state."""
+    _git(a.repo, "add", "--", "change.py")
+    (a.repo / "change.py").write_text("value = 3\n", encoding="utf-8")
+
+
+def _reference(result):
+    return json.loads(result.split("\n", 1)[1])["review_reference"]
+
+
+@pytest.mark.parametrize("flagged", [False, True])
+@pytest.mark.parametrize("new_doc", [False, True], ids=["one file", "file and new doc"])
+def test_a_flagged_wave_hands_back_the_earlier_staged_version_and_names_the_continuation(author, flagged, new_doc):
+    """A wave that took the working files (``stage_working_files``) read ``value = 3``; its settled handback releases that
+    staging, so the hand-staged ``value = 2`` is the index's again. The outcome says which path it released and how to land
+    the working files: the continuation repeats the flag (lands ``value = 3``) or, without it, is refused while the file
+    differs and lands the earlier staged ``value = 2`` once the file matches it. A new doc named with the file is
+    reviewed and landed the same way. One paid wave either way."""
+    a = author
+    head = _git(a.repo, "rev-parse", "HEAD")
+    paths = ["change.py", "notes.md"] if new_doc else ["change.py"]
+    if new_doc:
+        (a.repo / "notes.md").write_text("new doc\n", encoding="utf-8")
+    _hand_staged_newer_file(a)
+    a.reviewer.release()
+    outcome = {}
+    _join(_commit(a, outcome, paths=paths, stage_working_files=True))
+    result = outcome["result"]
+    assert result.startswith("Review outcome returned before commit."), result
+    assert set(a.reviewer.read.values()) == {"value = 3\n"} and sorted(a.reviewer.rounds) == ["m1", "m2"]
+    assert ("stage_working_files staged the working files of change.py for this review over their earlier staged entries; "
+            "this handback undoes that staging" in result and "review_reference and an author_disposition and repeat "
+            "stage_working_files=true" in result), result
+    assert "of the staged bytes" not in result  # the wave took the working files, so nothing was reviewed as staged bytes
+    assert _git(a.repo, "show", ":change.py") == "value = 2" and _git(a.repo, "rev-parse", "HEAD") == head
+    assert (a.repo / "change.py").read_text(encoding="utf-8") == "value = 3\n"
+    assert not _git(a.repo, "ls-files", "--", "notes.md") and (a.repo / "notes.md").exists() == new_doc
+
+    reference = _reference(result)
+    with _parent(a):  # a read-only read-back: the index no longer holds the reviewed bytes, and the file differs from it
+        drifted = a.git._commit_reviewed(a.ctx, review_reference=reference)
+    assert "the index no longer holds the bytes it reviewed" in drifted
+    # Readback notes the observed drift; the actual continuation below decides whether to stage it.
+    assert "Note: the working files of change.py differ from what the index stages now" in drifted, drifted
+    assert "stage_working_files=true" in drifted and "is refused while they differ" not in drifted, drifted
+    (a.repo / "change.py").write_text("value = 2\n", encoding="utf-8")  # the file as the index stages it: nothing to note
+    with _parent(a):
+        matching = a.git._commit_reviewed(a.ctx, review_reference=reference)
+    assert "the index no longer holds the bytes it reviewed" in matching and "Note: the working files" not in matching, matching
+    assert "stage_working_files" not in matching.split("\n", 1)[0], matching  # a plain continuation lands it
+    (a.repo / "change.py").write_text("value = 3\n", encoding="utf-8")
+
+    landed = {}
+    if not flagged:  # the owner's decision: without the flag the continuation is refused while the file differs
+        _join(_commit(a, landed, review_reference=reference, author_disposition={"disposition": "accepted", "rationale": "Landing."},
+                      paths=paths))
+        assert "GIT_UNSTAGED_WORKTREE_EDITS_BLOCKED" in landed["result"], landed
+        assert _git(a.repo, "rev-parse", "HEAD") == head and _git(a.repo, "show", ":change.py") == "value = 2", landed
+        assert (a.repo / "change.py").read_text(encoding="utf-8") == "value = 3\n"
+        assert not _git(a.repo, "ls-files", "--", "notes.md") and sorted(a.reviewer.rounds) == ["m1", "m2"] and not a.pushes
+        (a.repo / "change.py").write_text("value = 2\n", encoding="utf-8")  # the file as the index stages it
+    _join(_commit(a, landed, review_reference=reference, author_disposition={"disposition": "accepted", "rationale": "Landing."},
+                  paths=paths, stage_working_files=flagged))
+
+    assert landed["result"].startswith("OK: committed"), landed
+    assert _git(a.repo, "show", "HEAD:change.py") == ("value = 3" if flagged else "value = 2"), landed
+    assert not new_doc or _git(a.repo, "show", "HEAD:notes.md") == "new doc", landed
+    assert (a.repo / "change.py").read_text(encoding="utf-8") == ("value = 3\n" if flagged else "value = 2\n")
+    assert sorted(a.reviewer.rounds) == ["m1", "m2"] and len(a.pushes) == 1 and a.ctx._own_staging_tail is None
+
+
+@pytest.mark.parametrize("flagged", [False, True])
+def test_a_collected_wave_over_hand_staged_bytes_names_the_working_edits_and_keeps_both_continuations(author, flagged):
+    """A wave reviewed the hand-staged ``value = 2`` while the file held the same; the author then wrote ``value = 3``. The
+    same unchanged call collects that paid wave at $0: nothing was staged or bought, and the outcome says the working file
+    differs from the staged bytes the wave read. A plain continuation is refused while the file differs and lands those
+    staged bytes once the file matches them; with the flag the working ``value = 3`` lands. The earlier staging is never
+    described as returned, because this call staged nothing over it."""
+    a = author
+    head = _git(a.repo, "rev-parse", "HEAD")
+    _git(a.repo, "add", "--", "change.py")
+    a.reviewer.release()
+    outcome = {}
+    _join(_commit(a, outcome))
+    assert outcome["result"].startswith("Review outcome returned before commit."), outcome["result"]
+    assert set(a.reviewer.read.values()) == {"value = 2\n"}
+    reference = _reference(outcome["result"])
+    (a.repo / "change.py").write_text("value = 3\n", encoding="utf-8")
+    collected = {}
+    _join(_commit(a, collected))
+    text = collected["result"]
+
+    assert text.startswith("Review outcome returned before commit."), text
+    assert ("the working files of change.py differ from what the index stages, so this outcome is of those staged bytes"
+            in text and "repeat stage_working_files=true" in text), text
+    assert "returns the staging" not in text and "stage_working_files staged the working files" not in text
+    assert sorted(a.reviewer.rounds) == ["m1", "m2"] and _git(a.repo, "show", ":change.py") == "value = 2"
+    assert _git(a.repo, "rev-parse", "HEAD") == head
+
+    landed = {}
+    if not flagged:  # the owner's decision: a plain continuation is refused while the file differs from the staged bytes
+        _join(_commit(a, landed, review_reference=reference, author_disposition={"disposition": "accepted", "rationale": "Landing."}))
+        assert "GIT_UNSTAGED_WORKTREE_EDITS_BLOCKED" in landed["result"], landed
+        assert _git(a.repo, "rev-parse", "HEAD") == head and _git(a.repo, "show", ":change.py") == "value = 2", landed
+        assert (a.repo / "change.py").read_text(encoding="utf-8") == "value = 3\n" and not a.pushes
+        assert sorted(a.reviewer.rounds) == ["m1", "m2"]
+        (a.repo / "change.py").write_text("value = 2\n", encoding="utf-8")
+    _join(_commit(a, landed, review_reference=reference, author_disposition={"disposition": "accepted", "rationale": "Landing."},
+                  stage_working_files=flagged))
+
+    assert landed["result"].startswith("OK: committed"), landed
+    assert _git(a.repo, "show", "HEAD:change.py") == ("value = 3" if flagged else "value = 2"), landed
+    assert (a.repo / "change.py").read_text(encoding="utf-8") == ("value = 3\n" if flagged else "value = 2\n")
+    assert len(a.pushes) == 1
+    assert sorted(a.reviewer.rounds) == ["m1", "m2"]
+
+
+def test_a_collection_of_a_left_flagged_wave_names_the_staging_it_returns(author):
+    """A flagged wave the author left keeps the working ``value = 3`` staged while its reviewers answer; the same
+    unchanged call then collects it at $0. The pending outcome says the staging stays for the rejoin; the collected one
+    says the handback returns it to the hand-staged ``value = 2`` and how to land the working files, which the
+    continuation does with the flag. One paid wave."""
+    a = author
+    _hand_staged_newer_file(a)
+    outcome = {}
+    thread = _commit(a, outcome, stage_working_files=True)
+    assert a.reviewer.sent["m1"].wait(60) and a.reviewer.preparing_m2.wait(60)
+    write_owner_message(a.data, "Checking the file after the review.", TASK)
+    _join(thread)
+    reference = _reference(outcome["result"])
+    assert "that staging stays for this wave's free rejoin" in outcome["result"], outcome["result"]
+    assert _git(a.repo, "show", ":change.py") == "value = 3" and a.ctx._own_staging_tail is not None
+    a.reviewer.release()
+    until(lambda: _notices(a))
+    _read_mail(a)
+    collected = {}
+    _join(_commit(a, collected))
+    text = collected["result"]
+    assert ("this handback returns the staging this task's earlier wave left for change.py" in text
+            and "repeat stage_working_files=true" in text), text
+    reference = _reference(text)
+    assert sorted(a.reviewer.rounds) == ["m1", "m2"] and _git(a.repo, "show", ":change.py") == "value = 2"
+    assert a.ctx._own_staging_tail is None
+    landed = {}
+    _join(_commit(a, landed, review_reference=reference, author_disposition={"disposition": "accepted", "rationale": "Landing."},
+                  stage_working_files=True))
+    assert landed["result"].startswith("OK: committed") and _git(a.repo, "show", "HEAD:change.py") == "value = 3", landed
+    assert sorted(a.reviewer.rounds) == ["m1", "m2"] and a.ctx._own_staging_tail is None
+
+
+def _restarted(a):
+    """The task's worker started again: a new context over the same checkout, drive and task, holding nothing of the
+    earlier worker's memory; its loop reads its mailbox before its next call."""
+    from ouroboros.tools.registry import ToolContext
+
+    ctx = ToolContext(repo_dir=a.repo, drive_root=a.data, task_id=TASK, emit_progress_fn=lambda *_a, **_k: None)
+    ctx.task_attempt, ctx.current_task_type, ctx._loop_mailbox_seen_ids = 1, "task", set()
+    ctx.branch_dev, ctx.task_lifecycle_bound = _git(a.repo, "branch", "--show-current"), True
+    ctx.owner_wait_callback = lambda *_a, **_k: "parked"
+    a.ctx = ctx
+    _read_mail(a)
+
+
+@pytest.mark.parametrize("commit_uncertain,stage_by_hand", [(False, True), (True, True), (False, False)],
+                         ids=["confirmed", "uncertain", "confirmed-auto-stage"])
+def test_landing_a_read_only_collected_wave_releases_its_carried_staging(author, monkeypatch, commit_uncertain, stage_by_hand):
+    """A different index makes collection read-only. Restoring the reviewed index lets the author land it directly;
+    only a verified landing retires the carried record and its recovery ref, without touching later manual staging."""
+    from ouroboros.tools import kept_staging, patch_staging
+    from ouroboros.tools.git_plumbing import _carried_file, _settle_own_staging, _stage_own
+
+    a, outcome = author, {}
+    _hand_staged_newer_file(a)
+    head = _git(a.repo, "rev-parse", "HEAD")
+    thread = _commit(a, outcome, stage_working_files=True)
+    assert a.reviewer.sent["m1"].wait(60) and a.reviewer.preparing_m2.wait(60)
+    write_owner_message(a.data, "Checking a different index entry.", TASK)
+    _join(thread)
+    reference = _reference(outcome["result"])
+    carried = _carried_file(a.ctx)[0]
+    refs = "refs/ouroboros/kept-staging/"
+    [kept] = _git(a.repo, "for-each-ref", "--format=%(refname)", refs).split()
+    _git(a.repo, "restore", "--staged", "--", "change.py")
+    a.reviewer.release()
+    until(lambda: _notices(a))
+    _restarted(a)
+    with _parent(a):
+        collected = a.git._commit_reviewed(a.ctx, review_reference=reference)
+    assert "read-only" in collected and carried.is_file(), collected
+    assert _git(a.repo, "show", "HEAD:change.py") == "value = 1" and _git(a.repo, "diff", "--cached", "--name-only") == ""
+    if stage_by_hand:
+        _git(a.repo, "add", "--", "change.py")
+    else:
+        # An unrelated recovery entry for the same path must still be reported after landing.
+        (a.repo / "change.py").write_text("value = 8\n", encoding="utf-8")
+        _git(a.repo, "add", "--", "change.py")
+        [other] = kept_staging.keep(a.ctx, a.repo, patch_staging.index_entries(a.repo, ["change.py"]))
+        _git(a.repo, "restore", "--staged", "--", "change.py")
+        (a.repo / "change.py").write_text("value = 3\n", encoding="utf-8")
+    if commit_uncertain:
+        run_cmd = a.git.run_cmd
+
+        def lose_commit_confirmation(cmd, *args, **kwargs):
+            result = run_cmd(cmd, *args, **kwargs)
+            if cmd[:2] == ["git", "commit"]:
+                raise OSError("commit result lost")
+            return result
+
+        monkeypatch.setattr(a.git, "run_cmd", lose_commit_confirmation)
+    with _parent(a):
+        landed = a.git._commit_reviewed(a.ctx, review_reference=_reference(collected),
+                                        author_disposition={"disposition": "accepted", "rationale": "Land the reviewed index."})
+
+    assert _git(a.repo, "rev-parse", "HEAD") != head and _git(a.repo, "show", "HEAD:change.py") == "value = 3", landed
+    assert sorted(a.reviewer.rounds) == ["m1", "m2"]
+    if commit_uncertain:
+        assert "commit result lost" in landed and carried.is_file()
+        assert _git(a.repo, "show", f"{kept}:change.py") == "value = 2"
+    elif stage_by_hand:
+        assert landed.startswith("OK: committed") and not carried.exists(), landed
+        assert _git(a.repo, "for-each-ref", refs) == ""
+    else:
+        assert landed.startswith("OK: committed"), landed
+        assert _git(a.repo, "for-each-ref", "--format=%(refname)", refs) == other
+        # The next call stages fresh work, then exits without a commit.
+        (a.repo / "change.py").write_text("value = 7\n", encoding="utf-8")
+        _stage_own(a.ctx, ["change.py"], {}, [], exact=False)
+        later = _settle_own_staging(a.ctx, retain=False)
+        assert kept not in later and other in later, later
+    (a.repo / "change.py").write_text("value = 4\n", encoding="utf-8")
+    _git(a.repo, "add", "--", "change.py")
+    _restarted(a)
+    with _parent(a):
+        a.git._commit_reviewed(a.ctx, review_reference=reference)
+    assert _git(a.repo, "show", ":change.py") == "value = 4"
+
+
+@pytest.mark.parametrize("collect", ["review_reference", "same call", "carried-file cleanup refused", "attempt write refused"])
+def test_a_restarted_worker_returns_a_left_flagged_wave_s_staging_once(author, monkeypatch, collect):
+    """#5180: the flag staged the working ``value = 3`` over the hand-staged executable ``value = 2`` beside a hand-staged
+    neighbour, and the author left the wave; then the worker restarts. The new worker's $0 collection returns that exact
+    entry, blob and mode, from the task's drive, and leaves the neighbour as staged. The author then stages the working
+    file by hand again, and the next worker's read of the same reference changes nothing: the first collection spent
+    the right to return it."""
+    a = author
+    (a.repo / "notes.md").write_text("new doc\n", encoding="utf-8")
+    _git(a.repo, "add", "--", "notes.md")
+    (a.repo / "change.py").write_bytes(b"value = 2\n")  # pin the executable entry's blob ID across platforms
+    _git(a.repo, "add", "--chmod=+x", "--", "change.py")  # the hand-staged executable ``value = 2``
+    (a.repo / "change.py").write_text("value = 3\n", encoding="utf-8")
+    hand = _git(a.repo, "ls-files", "-s")
+    outcome = {}
+    thread = _commit(a, outcome, paths=("change.py", "notes.md"), stage_working_files=True)
+    assert a.reviewer.sent["m1"].wait(60) and a.reviewer.preparing_m2.wait(60)
+    write_owner_message(a.data, "Checking the file after the review.", TASK)
+    _join(thread)
+    reference = _reference(outcome["result"])
+    assert "that staging stays for this wave's free rejoin" in outcome["result"], outcome["result"]
+    left = _git(a.repo, "ls-files", "-s")
+    assert _git(a.repo, "show", ":change.py") == "value = 3", left
+    assert "100755 85ff5e81d7a1adb4de252446bfabeaa1211d2718 0\tchange.py" in hand, hand  # ``value = 2``, executable
+    # C's mode is Git's (``core.fileMode``): never asserted here. Before the flag replaced B, Git kept it under a ref.
+    kept = _git(a.repo, "for-each-ref", "--format=%(refname)", "refs/ouroboros/kept-staging/")
+    assert kept and "100755 blob 85ff5e81d7a1adb4de252446bfabeaa1211d2718\tchange.py" in _git(
+        a.repo, "ls-tree", "-r", kept), kept
+    a.reviewer.release()
+    until(lambda: _notices(a))
+    _read_mail(a)
+    _restarted(a)
+    from ouroboros.tools.git_plumbing import _carried_file
+
+    old_record = _carried_file(a.ctx)[0]
+    old_unlink = pathlib.Path.unlink
+    if collect == "attempt write refused":
+        from ouroboros import review_state
+
+        save_state = review_state._save_state_unlocked
+        with monkeypatch.context() as m:
+            def refuse_claim(root, state, **kwargs):
+                if any(row.staging_handback_consumed for row in state.attempts):
+                    raise PermissionError("attempt temporarily unwritable")
+                return save_state(root, state, **kwargs)
+            m.setattr(review_state, "_save_state_unlocked", refuse_claim)
+            with _parent(a):
+                blocked = a.git._commit_reviewed(a.ctx, review_reference=reference)
+        assert "attempt temporarily unwritable" in blocked and "Review outcome returned" not in blocked
+        assert old_record.is_file() and _git(a.repo, "ls-files", "-s") == left
+    if collect == "carried-file cleanup refused":
+        def unlink(path, *args, **kwargs):
+            if path == old_record:
+                raise PermissionError("carried staging cleanup refused")
+            return old_unlink(path, *args, **kwargs)
+        monkeypatch.setattr(pathlib.Path, "unlink", unlink)
+    if collect == "same call":
+        collected = {}
+        _join(_commit(a, collected, paths=("change.py", "notes.md")))
+        text = collected["result"]
+    else:
+        with _parent(a):
+            text = a.git._commit_reviewed(a.ctx, review_reference=reference)
+
+    assert text.startswith("Review outcome returned before commit."), text
+    if collect == "carried-file cleanup refused":
+        assert old_record.is_file() and "carried staging cleanup refused" in text
+        monkeypatch.setattr(pathlib.Path, "unlink", old_unlink)
+    else:
+        assert "GIT_WARNING" not in text
+    assert "this handback returns the staging this task's earlier wave left for change.py" in text, text
+    assert _git(a.repo, "ls-files", "-s") == hand and sorted(a.reviewer.rounds) == ["m1", "m2"], text
+    assert _git(a.repo, "for-each-ref", "refs/ouroboros/kept-staging/") == "", "returned: its ref goes"
+    assert (a.repo / "change.py").read_text(encoding="utf-8") == "value = 3\n"
+    _git(a.repo, "add", "--", "change.py")  # a later hand stages the working file again: the bytes the wave left
+    assert _git(a.repo, "ls-files", "-s") == left
+    _restarted(a)
+    with _parent(a):
+        again = a.git._commit_reviewed(a.ctx, review_reference=reference)
+
+    assert again.startswith("Review outcome returned before commit.") and "GIT_WARNING" not in again, again
+    assert "returns the staging" not in again and _git(a.repo, "ls-files", "-s") == left, again
+    assert sorted(a.reviewer.rounds) == ["m1", "m2"]
+
+
+def test_a_held_refusal_records_no_exhaustion_or_replay_and_the_review_only_cycle_refuses_alike(author, monkeypatch):
+    """The task's review allowance is spent and the author starts a new intent over the hand-staged ``value = 2`` while the
+    file holds ``value = 3``: the call stops at $0. It reads no cycle ceiling, so neither an exhaustion nor a free replay is
+    recorded for a review nothing bought; the review-only operator cycle refuses the same way, and nothing is staged."""
+    from ouroboros.tools import git as git_mod
+
+    a = author
+    monkeypatch.setenv("OUROBOROS_REVIEW_MAX_CYCLES", "1")
+    exhausted = []
+    monkeypatch.setattr(git_mod, "emit_review_cycles_exhausted", lambda *_a, **_k: exhausted.append(_a))
+    a.reviewer.release()
+    outcome = {}
+    _join(_commit(a, outcome))
+    assert outcome["result"].startswith("Review outcome returned before commit."), outcome["result"]
+    assert git_mod.check_review_cycles_ceiling(a.ctx, root_task_id=git_mod.resolve_root_task_id(a.ctx)) is not None
+    _hand_staged_newer_file(a)
+    refused = {}
+    events = a.ctx.drive_logs() / "events.jsonl"
+    before = events.read_text(encoding="utf-8") if events.exists() else ""
+
+    _join(_commit(a, refused, message="Separate new change"))
+    with _parent(a):
+        review_only = a.git._run_non_committing_review_cycle(a.ctx, "Separate new look", paths=["change.py"], goal="Look only")
+
+    assert "GIT_UNSTAGED_WORKTREE_EDITS_BLOCKED" in refused["result"] and exhausted == [], refused
+    assert "GIT_UNSTAGED_WORKTREE_EDITS_BLOCKED" in str(review_only.get("message") if isinstance(review_only, dict) else review_only)
+    assert "review_cycles_exhausted" not in events.read_text(encoding="utf-8")[len(before):]
+    assert "commit_review_free_replay" not in events.read_text(encoding="utf-8")[len(before):]
+    assert sorted(a.reviewer.rounds) == ["m1", "m2"] and _git(a.repo, "show", ":change.py") == "value = 2"
+    assert (a.repo / "change.py").read_text(encoding="utf-8") == "value = 3\n"
+
+
+def _tests_ran(ctx, *_args, **_kwargs):
+    """The hermetic tests runner's seam, as ``commit_admission.run_tests_preflight_with_proof`` reads it: every lane
+    passed and the proof covers the checkout as it is now."""
+    from ouroboros import commit_admission
+    from ouroboros.preflight_receipts import canonical_data_root
+
+    ctx._preflight_test_proof = commit_admission.capture_preflight_test_subject(ctx.repo_dir, data_root=canonical_data_root(ctx))
+    ctx._preflight_tests_passed = True
+
+
+def _record(a, reference):
+    from ouroboros import review_ledger
+
+    return review_ledger.load_record(review_ledger.ledger_root(a.ctx), reference["review_record_id"])
+
+
+def test_a_held_collection_keeps_the_paid_wave_s_own_tests_fact(author, monkeypatch):
+    """The paid wave ran its tests on the bytes it reviewed; the author then wrote a newer file, and the same unchanged call
+    collects the wave at $0 without testing those unreviewed edits. The record keeps the wave's own tests fact: this
+    call's fact, read against the working files of now, is NOT_RUN and overwrites nothing. A later collection that does
+    run the tests still records what it ran."""
+    a = author
+    monkeypatch.setattr(a.git, "_run_review_preflight_tests", _tests_ran)
+    settled, reference = _closed_uncollected_wave(a)
+    from ouroboros.tools import commit_gate
+
+    assert _record(a, reference)["tests"] == {"policy": "run", "result": "passed", "proof": "candidate_bound"}
+    (a.repo / "change.py").write_text("value = 3\n", encoding="utf-8")
+    outcome = {}
+    _join(_commit(a, outcome))
+
+    assert outcome["result"].startswith("Review outcome returned before commit."), outcome["result"]
+    assert commit_gate._review_tests_facts(a.ctx, True)["policy"] == "NOT_RUN", "the newer file is not the tested checkout"
+    assert _record(a, reference)["tests"] == {"policy": "run", "result": "passed", "proof": "candidate_bound"}
+    assert sorted(a.reviewer.rounds) == ["m1", "m2"]
+
+
+def test_a_collection_that_runs_the_tests_records_them(author, monkeypatch):
+    """A wave sent with ``skip_tests`` records no tests fact; the same commit intent, collected again at $0 with its tests
+    on, runs its tests gate (nothing is held), so the record then says that this checkout's tests passed."""
+    a = author
+    monkeypatch.setattr(a.git, "_run_review_preflight_tests", _tests_ran)
+    a.reviewer.release()
+    outcome = {}
+    _join(_commit(a, outcome, skip_tests=True))
+    reference = _reference(outcome["result"])
+    assert _record(a, reference)["tests"] == {"policy": "NOT_RUN", "result": "unknown"}
+    collected = {}
+    _join(_commit(a, collected))
+
+    assert collected["result"].startswith("Review outcome returned before commit."), collected["result"]
+    assert _record(a, reference)["tests"] == {"policy": "run", "result": "passed", "proof": "candidate_bound"}
+    assert sorted(a.reviewer.rounds) == ["m1", "m2"]
 
 
 def test_the_exact_collection_returns_a_closed_wave_s_index_to_head_and_keeps_the_newer_file(author):
@@ -557,8 +975,8 @@ def test_a_new_subject_beside_an_open_frozen_wave_keeps_its_own_selection(author
         assert second["attempt"] != first_attempt and len(a.reviewer.rounds) > len(rounds), outcome["second"]
         assert "selected with uncertain attribution: pyproject.toml" in outcome["second"]
     else:
-        assert "GIT_INDEX_OUTSIDE_SELECTION_BLOCKED" in outcome["second"], outcome["second"]
-        assert "pyproject.toml (attribution uncertain, not in paths)" in outcome["second"]
+        expected = ("REVIEW_SELECTION_CHANGED_BLOCKED" if same_intent else "GIT_INDEX_OUTSIDE_SELECTION_BLOCKED")
+        assert expected in outcome["second"] and "pyproject.toml" in outcome["second"], outcome["second"]
         assert a.reviewer.rounds == rounds and _git(a.repo, "ls-files", "-s", "-z") == entries
     assert _git(a.repo, "rev-parse", "HEAD") == head and not a.pushes
 
@@ -782,7 +1200,9 @@ def test_an_unconfirmed_checkout_preparation_of_a_frozen_subject_answers_the_too
     assert first.startswith("⚠️ TOOL_ERROR (review_change): isolated checkout could not be created: TimeoutExpired("), first
     assert "its end is not confirmed" in first and "folder present, .git present" in first
     assert "Git registration registered, locked (initializing)" in first and "no reviewer read it" in first
-    assert "the retirement pass never releases a lock" in first and "until its holder unlocks it" in first
+    # The add never confirmed its end, so its own marker holds the copy; unlocking Git's lock alone would not free it.
+    assert ("the retirement pass keeps it while its checkout.json records file materialization whose end no wave "
+            "confirmed, whatever Git lists now") in first and "unlocks it" not in first
     assert a.reviewer.rounds == []
     calls.clear()
     _join(_produce(a, lambda: run("again")))
@@ -1098,10 +1518,10 @@ def test_an_exact_reissue_while_the_left_wave_runs_waits_receptively_and_collect
     assert sorted(a.reviewer.rounds) == ["m1", "m2"] and _commit_count(a) == 1
 
 
-def test_a_later_pause_on_the_rejoin_claims_no_addressed_message(author):
-    """What an author left is per call: after a mail yield, the same unchanged call rejoins and
-    is then detached by Pause; it says no message reached it and arms no settlement wait."""
-    from ouroboros import owner_pause
+@pytest.mark.parametrize("by_reference", [False, True], ids=["unchanged", "reference"])
+def test_a_later_pause_on_the_rejoin_claims_no_addressed_message(author, monkeypatch, by_reference):
+    """After reading the first letter, rejoin the exact wave and Pause the new wait without new mail."""
+    from ouroboros import owner_pause, review_custody
 
     a, outcome = author, {}
     thread = _commit(a, outcome)
@@ -1109,20 +1529,43 @@ def test_a_later_pause_on_the_rejoin_claims_no_addressed_message(author):
     write_owner_message(a.data, "Status?", TASK)
     _join(thread)
     assert "An addressed message reached you" in outcome["result"]
+    reference = _payload(outcome["result"])["review_reference"]
+    retry_key = load_state(a.data).attempts[-1].review_retry_key
     _read_mail(a)
+    waiting = threading.Event()
+    detaches = review_custody.author_detaches
+
+    def observe(operation, pending):
+        result = detaches(operation, pending)
+        if not result and operation.retry_key == retry_key:
+            waiting.set()
+        return result
+
+    monkeypatch.setattr(review_custody, "author_detaches", observe)
+    request = {"review_reference": reference} if by_reference else {}
     again = {}
-    rejoin = _commit(a, again)
-    rejoin.join(0.8)
-    assert rejoin.is_alive()
+    rejoin = _commit(a, again, **request)
+    until(lambda: waiting.is_set() or not rejoin.is_alive(), timeout=60)
+    assert waiting.is_set() and rejoin.is_alive(), again.get("result", "did not enter the original review's drain")[:400]
     owner_pause.install_fence(a.data, TASK, request_id="pause-on-rejoin")
     try:
         _join(rejoin)
         assert "reviewers are still running" in again["result"], again["result"]
-        assert "An addressed message" not in again["result"], "an earlier call's mail is not this call's"
-        assert a.ctx._left_review_wait is None
+        assert {row["reason"] for row in a.ctx._review_detached_operations} == {"owner_pause"}
+        if not by_reference:
+            assert a.ctx._left_review_wait is None  # an unchanged reissue arms no new mail wait
+        assert "An addressed message" not in again["result"], again["result"].splitlines()[0]
+        assert "a [Review settled] notice follows" not in again["result"].splitlines()[0]
+        assert _payload(again["result"])["review_reference"]["review_record_id"] == reference["review_record_id"]
+        assert a.reviewer.rounds == ["m1"], "Pause did not dispatch a new reviewer or release unsent preparation"
     finally:
         owner_pause.release_fence(a.data, TASK, reason="owner_resume")
-    assert _commit_count(a) == 1
+    a.reviewer.release()
+    result = {}
+    _join(_commit(a, result, **request))
+    assert result["result"].startswith("Review outcome returned before commit."), result["result"].splitlines()[0]
+    assert _payload(result["result"])["review_reference"]["review_record_id"] == reference["review_record_id"]
+    assert a.reviewer.rounds == ["m1"] and _commit_count(a) == 1 and not a.pushes
 
 
 def test_a_seat_outside_live_custody_is_never_announced_as_settled():
@@ -1442,16 +1885,17 @@ def _open_uncertain_wave(a, out, *, feedback=False):
 def test_collection_exception_belongs_to_final_subject_after_lock_wait(author, monkeypatch, paths):
     a, out = author, {}
     reference = _open_uncertain_wave(a, out)
-    real_acquire, arrived, observed = a.git._acquire_git_lock, threading.Event(), []
+    real_acquire, arrived = a.git._acquire_git_lock, threading.Event()
     held = real_acquire(a.ctx)
 
     def acquire(ctx, *args, **kwargs):
-        observed.append(getattr(ctx._review_collected_peer, "attempt", None))
         arrived.set()
         return real_acquire(ctx, *args, **kwargs)
 
     monkeypatch.setattr(a.git, "_acquire_git_lock", acquire)
     rounds = list(a.reviewer.rounds)
+    entries = _git(a.repo, "ls-files", "-s", "-z")
+    [original] = load_state(a.data).attempts
 
     def run():
         with _parent(a):
@@ -1460,20 +1904,108 @@ def test_collection_exception_belongs_to_final_subject_after_lock_wait(author, m
     second = _produce(a, run)
     try:
         assert arrived.wait(60)
-        (a.repo / "change.py").write_text("value = 3\n")
+        (a.repo / "change.py").write_text("value = 3\n", encoding="utf-8")
     finally:
         a.git._release_git_lock(held)
     _join(second)
-    assert observed == [reference["attempt"]]
     if paths and "maybe.txt" in paths:
         current = json.loads(out["second"].split("\n", 1)[1])["review_reference"]
         assert current["attempt"] != reference["attempt"] and len(a.reviewer.rounds) > len(rounds)
     else:
         assert "REVIEW_SELECTION_CHANGED_BLOCKED" in out["second"], out["second"]
-        assert a.reviewer.rounds == rounds
-        assert "maybe.txt" in _git(a.repo, "diff", "--cached", "--name-only")
-    original = next(row for row in load_state(a.data).attempts if row.attempt == reference["attempt"])
-    assert (original.status, original.phase) == ("reviewing", "late_wait")
+        assert "maybe.txt" in out["second"] and a.reviewer.rounds == rounds
+        assert _git(a.repo, "ls-files", "-s", "-z") == entries
+        assert load_state(a.data).attempts == [original]
+    assert next(row for row in load_state(a.data).attempts if row.attempt == reference["attempt"]) == original
+
+
+@pytest.mark.parametrize("refusal", ["changed_index", "cleared_index", "commit_timeout", "review_only_timeout"])
+def test_two_git_calls_do_not_displace_the_paid_review_on_a_refusal(author, monkeypatch, refusal):
+    """Two real handlers contend for the same Git lock after a paid handback with feedback. The waiter changes
+    nothing about its old wave when a Git user stages another path or commits the index, or when the lock times out."""
+    import copy
+
+    from ouroboros.review_ledger import load_record
+    from ouroboros.task_continuation import load_review_continuation
+    from ouroboros.tools.commit_gate import resolve_commit_review_reference
+    from ouroboros.tools.preflight_review import _handle_review_status
+
+    a, out = author, {}
+    reference = _open_uncertain_wave(a, out, feedback=True)
+    before = load_state(a.data).attempts
+    old = resolve_commit_review_reference(a.ctx, reference)
+    record = load_record(a.data, old.review_record_id)
+    continuation = load_review_continuation(a.data, TASK)
+    status_reference = json.loads(_handle_review_status(a.ctx))["review_reference"]
+    assert old.paid and old.late_result_pending and status_reference["attempt"] == old.attempt
+    assert continuation.attempt == old.attempt and continuation.review_record_id == old.review_record_id
+    rounds = list(a.reviewer.rounds)
+    drift = refusal in {"changed_index", "cleared_index"}
+    holder, held, queued, release = copy.copy(a.ctx), threading.Event(), threading.Event(), threading.Event()
+    holder.task_id = "another-git-author"
+    acquire = a.git._acquire_git_lock
+
+    def ordered_lock(ctx):
+        if ctx is holder:
+            lock = acquire(ctx)
+            held.set()
+            if not release.wait(60):
+                a.git._release_git_lock(lock)
+                pytest.fail("test did not release the holder")
+            return lock
+        queued.set()
+        return acquire(ctx, timeout_sec=60 if drift else 1)
+
+    def retry():
+        with _parent(a):
+            if drift:
+                out["retry"] = a.git._commit_reviewed(a.ctx, review_reference=reference)
+            elif refusal == "review_only_timeout":
+                out["retry"] = a.git._run_non_committing_review_cycle(a.ctx, "Change value")["message"]
+            else:
+                out["retry"] = a.git._commit_reviewed(a.ctx, "Change value")
+
+    monkeypatch.setattr(a.git, "_acquire_git_lock", ordered_lock)
+    first = _produce(a, lambda: out.update(holder=a.git._commit_reviewed(
+        holder, "Another change", reviewers=["no-such-reviewer"])))  # absent selector refuses without creating a wave
+    try:
+        assert held.wait(60)
+        second = _produce(a, retry)
+        assert queued.wait(60) and first.is_alive()
+        if refusal == "cleared_index":
+            _git(a.repo, "commit", "-qm", "The other Git step consumed the staged changes")
+            assert not _git(a.repo, "diff", "--cached", "--name-only")
+        elif drift:
+            (a.repo / "unrelated.txt").write_text("another staged path\n", encoding="utf-8")
+            _git(a.repo, "add", "unrelated.txt")
+        entries, head = _git(a.repo, "ls-files", "-s", "-z"), _git(a.repo, "rev-parse", "HEAD")
+        if drift:
+            release.set()
+        _join(second)
+        after = load_state(a.data).attempts
+        selected = json.loads(_handle_review_status(a.ctx))
+        retained = load_record(a.data, old.review_record_id)
+        print(f"{refusal}: sends {len(rounds)} -> {len(a.reviewer.rounds)}; "
+              f"attempts {[(row.attempt, row.status, row.phase, row.paid) for row in after]}; "
+              f"default_reference={bool(selected.get('review_reference'))}; ledger_unchanged={retained == record}")
+        assert ("REVIEW_BINDING_BLOCKED" if drift else "GIT_ERROR (lock)") in out["retry"], out["retry"]
+        assert a.reviewer.rounds == rounds and _git(a.repo, "ls-files", "-s", "-z") == entries
+        assert _git(a.repo, "rev-parse", "HEAD") == head and not a.pushes
+        assert after == before and retained == record
+        assert selected["review_reference"] == status_reference
+        assert load_review_continuation(a.data, TASK) == continuation
+        assert resolve_commit_review_reference(a.ctx, reference) == old
+    finally:
+        release.set()
+    _join(first)
+    assert "TOOL_ARG_ERROR" in out["holder"], out["holder"]
+    a.reviewer.release()
+    until(lambda: load_record(a.data, old.review_record_id)["state"] == "settled")
+    with _parent(a):
+        read = a.git._commit_reviewed(a.ctx, review_reference=reference)
+    print(f"{refusal}: original reference read at {len(a.reviewer.rounds)} total sends (both original seats)")
+    assert old.review_record_id in read and "review_reference" in read, read
+    assert sorted(a.reviewer.rounds) == ["m1", "m2"] and _git(a.repo, "rev-parse", "HEAD") == head
 
 
 @pytest.mark.parametrize("mode", ["pro", "cyber_pro"])

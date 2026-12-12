@@ -240,14 +240,13 @@ def bound_target_scope(target, model) -> str:
     """Account, resolved route and routing headers of the dispatch whose server answered; digested, never in clear."""
     import hashlib
     import json
-    from ouroboros.credential_refusal import gigachat_effective_access_token
 
-    token = gigachat_effective_access_token(target) if target.get("provider") == "gigachat" else ""  # as its client is built
-    credentials = {key: target.get(key, "") for key in ("api_key", "user", "password", "scope")} | ({"access_token": token} if token else {})
-    if not any(credentials.values()) and not target.get("keyless"):
+    from ouroboros.credential_refusal import target_account, target_credentials
+
+    if not any(target_credentials(target).values()) and not target.get("keyless"):
         return ""
     identity = target.get("capability_route") or {}
-    payload = {"provider": identity.get("provider", target["provider"]), "credentials": credentials | (target.get("sdk_account") or {}),
+    payload = {"provider": identity.get("provider", target["provider"]), "credentials": target_account(target),
                "model": identity.get("model", model), "base_url": identity.get("dispatch_base_url", target.get("base_url", ""))}
     if target.get("default_headers") and target["provider"] == "openai-compatible":
         from ouroboros.capability_evidence import _canonical_headers

@@ -1,15 +1,17 @@
 // Preference-independent history start, waiter wakeup on
-// cancellation/supersession, no new reads on close, proper return/provisional
-// semantics, and one fresh newest read on ordinary close/open with a usable cursor.
+// cancellation/supersession, no new reads on close, a hidden window that leaves
+// the room live, and one fresh newest read on ordinary close/open with a usable cursor.
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import test from 'node:test';
+import vm from 'node:vm';
 import { createChatInstance } from '../modules/chat.js';
 import { createChatHistoryPager } from '../modules/chat_history.js';
 import { messageRow } from '../modules/message_actions.js';
 import { holdsHistory } from '../modules/chat_history_replay.js';
 import { createCatchUp, roomSocket } from '../modules/room_retire.js';
 import { createCallCards } from '../../skills/live_conversation/ui/call_card.js';
-import { ElementStub, PREVIEW_SCOPE, installDom, restoreDom, walkCard } from './chat_dom_fixture.js';
+import { ElementStub, PREVIEW_SCOPE, installDom, layOut, nextFrame, restoreDom, toastMessages, walkCard } from './chat_dom_fixture.js';
 
 const quiet = async (ticks = 12) => {
     for (let i = 0; i < ticks; i += 1) await new Promise((resolve) => setTimeout(resolve, 0));
@@ -39,7 +41,8 @@ function withSignal(promise, signal) {
     });
 }
 
-function makeReconnectRoom(t, { chatId = 2, hangPreferences = false, onPreferences = null, initialRows = null, hasMore = false, afterCursor = true } = {}) {
+function makeReconnectRoom(t, { chatId = 2, hangPreferences = false, onPreferences = null, initialRows = null, hasMore = false, afterCursor = true,
+    decide = null, detail = null, around = null, hidden = false } = {}) {
     const rows = initialRows ? [...initialRows] : [{
         role: 'assistant', chat_id: chatId, text: 'initial 1', content: 'initial 1',
         ts: ts(1), history_id: 'chat:1', history_position: { source: 'chat', offset: 1 },
@@ -105,7 +108,10 @@ function makeReconnectRoom(t, { chatId = 2, hangPreferences = false, onPreferenc
             }
             return { ok: true, status: 200, json: async () => ({}) };
         }
-        if (address.pathname === '/api/chat/history') return historyResponse(address, init);
+        if (address.pathname === '/api/chat/history') return address.searchParams.has('around') && around
+            ? around(address.searchParams) : historyResponse(address, init);
+        if (address.pathname === '/api/decisions' && decide) return decide(JSON.parse(init.body));
+        if (address.pathname.startsWith('/api/tasks/') && detail) return detail(decodeURIComponent(address.pathname.slice(11)));
         if (address.pathname === '/api/state') {
             return { ok: true, status: 200, json: async () => ({ active_direct_turns: [] }) };
         }
@@ -130,6 +136,21 @@ function makeReconnectRoom(t, { chatId = 2, hangPreferences = false, onPreferenc
         return null;
     };
     globalThis.WebSocket = { OPEN: 1 };
+    // The document's own listeners, so a test can hide and show the window (visibilitychange).
+    const documentListeners = new Map();
+    globalThis.document.addEventListener = (type, fn) => {
+        if (!documentListeners.has(type)) documentListeners.set(type, new Set());
+        documentListeners.get(type).add(fn);
+    };
+    globalThis.document.removeEventListener = (type, fn) => documentListeners.get(type)?.delete(fn);
+    // And the window's (focus, blur), so a test can move focus to another app's window with this one still on screen.
+    const windowListeners = new Map();
+    globalThis.window.addEventListener = (type, fn) => {
+        if (!windowListeners.has(type)) windowListeners.set(type, new Set());
+        windowListeners.get(type).add(fn);
+    };
+    globalThis.window.removeEventListener = (type, fn) => windowListeners.get(type)?.delete(fn);
+    let credits = 0, stateReads = 0;
 
     let connected = true, opened = true, seq = 0;
     const listeners = new Map();
@@ -150,23 +171,26 @@ function makeReconnectRoom(t, { chatId = 2, hangPreferences = false, onPreferenc
         send: () => ({ status: connected ? 'sent' : 'queued', clientMessageId: `cm-${++seq}` }),
     };
     const ws = roomSocket(rawWs);
+    // A window already hidden when the room mounts (no visibilitychange: the room is live, reading no state until shown).
+    if (hidden) Object.assign(globalThis.document, { hidden: true, visibilityState: 'hidden' });
     const instance = createChatInstance({
         ws,
-        state: { activePage: 'chat', projectChatIds: new Set([chatId]), unreadCount: 0 },
+        state: { activePage: 'chat', projectChatIds: new Set(chatId === 1 ? [] : [chatId]), unreadCount: 0 },
         updateUnreadBadge() {},
         stateSnapshots: {
             begin: () => ({ generation: 1, requestedAt: Date.now() }),
-            gate() { return Promise.resolve(this.begin()); },
+            gate() { stateReads += 1; return Promise.resolve(this.begin()); },
             isCurrent: () => true,
             apply() {},
             fail() {},
             latest: () => ({ supervisor_ready: true }),
         },
         chatId,
-        projectId: 'proj-r2',
+        projectId: chatId === 1 ? '' : 'proj-r2',
         idPrefix: 'chat',
         mountEl: mount,
-        asPanel: true,
+        asPanel: chatId !== 1,
+        onReadingLatest: () => { credits += 1; },
     });
     t.after(() => {
         instance.destroy();
@@ -193,8 +217,24 @@ function makeReconnectRoom(t, { chatId = 2, hangPreferences = false, onPreferenc
         return release;
     };
     return {
-        instance, ws, rawWs, rows, reads, messages, status, send, hold,
+        instance, ws, rawWs, rows, reads, messages, mount, status, send, hold,
         prefRequests: () => prefRequests,
+        credits: () => credits,
+        stateReads: () => stateReads,
+        setHidden(hidden) {
+            globalThis.document.hidden = hidden;
+            globalThis.document.visibilityState = hidden ? 'hidden' : 'visible';
+            for (const fn of [...(documentListeners.get('visibilitychange') || [])]) fn({ type: 'visibilitychange' });
+        },
+        pointer(type, target) {
+            for (const fn of documentListeners.get(type) || []) fn({ type, target, button: 0, pointerType: 'mouse', pointerId: 1 });
+        },
+        // WKWebView behind another window of the same desktop stays `visible`; only its focus goes (parent's native check).
+        setFocused(focused) {
+            globalThis.document.hasFocus = () => focused;
+            const type = focused ? 'focus' : 'blur';
+            for (const fn of [...(windowListeners.get(type) || [])]) fn({ type });
+        },
         shown: () => messages.querySelectorAll('[data-history-id]').map((n) => n.dataset.historyId),
         pushAssistant(n, extra = {}) {
             rows.push({
@@ -250,6 +290,32 @@ test('hung preferences never stall initial open, reconnect recovery, or read rec
         { mode: 'newest', reason: 'reconnect', decision: 'explicit_whole' },
         { mode: 'after', reason: 'read_receipt', decision: '' },
     ]);
+});
+
+// A hidden window keeps its own send's routing receipt and hands it over at the return itself, before any read answers
+// (room_retire `createHeldAdmission`: `own && routingSend`). A frame the host placed on no row, on another row or in
+// another room is not kept, so it cannot retire `Sending…` there. (chat_send_custody.test.js holds the live cases.)
+test('a hidden window keeps only its own send\'s routing receipt, and it retires Sending at the return before any read', async (t) => {
+    const r = makeReconnectRoom(t, { chatId: 2 });
+    await until(() => r.instance.hasPaintedHistory());
+    const cmid = r.send('Route me');
+    const bubble = r.messages.querySelectorAll('.chat-bubble.user').find((n) => n.dataset.clientMessageId === cmid);
+    const address = 'row:2@' + ts(1) + '#aaaaaaaaaaaa';
+    r.rawWs.emit('chat', { role: 'user', chat_id: 2, source: 'web', content: 'Route me', text: 'Route me', client_message_id: cmid,
+        sender_session_id: bubble.dataset.senderSessionId, row_address: address, ingress_accepted: true, ingress_pending: true, ts: ts(1) });
+    await quiet();
+    assert.equal(r.status(), 'Sending');
+    const ack = (extra = {}) => r.rawWs.emit('message_annotation', { annotation_type: 'routing_ack', chat_id: 2,
+        client_message_id: cmid, status: 'routed', action: 'new_task', source_row_address: address, ...extra });
+    r.setHidden(true);
+    for (const extra of [{ source_row_address: '' }, { source_row_address: 'row:2@' + ts(2) + '#bbbbbbbbbbbb' }, { chat_id: 99 },
+        { client_message_id: 'cm-other' }]) ack(extra);
+    r.setHidden(false);
+    assert.equal(r.status(), 'Sending', 'a receipt that is not ours settles nothing at the return');
+    r.setHidden(true);
+    ack();
+    r.setHidden(false);
+    assert.equal(r.status(), 'Online', 'our receipt, kept while hidden, retires Sending before the return read answers');
 });
 
 test('ordinary close/open requests one fresh newest even with a usable cursor, then resumes on-connected after', async (t) => {
@@ -336,55 +402,1174 @@ test('close aborts in-flight reads, wakes waiting receipt/showLatest immediately
     assert.deepEqual(r.reads.at(-1), { mode: 'newest', cursor: null, reason: 'reconnect', decision: 'explicit_whole', detail: '' });
 });
 
-test('return shares one newest with its receipt and ordinary after preserves provisional windowReturn bubbles', async (t) => {
-    const r = makeReconnectRoom(t, { hasMore: true });
+// Owner 2026-12-10 (option 1): a window hidden on a live connection leaves the room shown in it live. What the socket
+// brings while hidden is kept undrawn, asks no read and earns no credit; the moment the window is shown it is drawn,
+// readable and copyable before any HTTP; the return then reconciles once with the whole newest page, quietly, never
+// saying Updating…, and saved rows that echo the live ones keep one node each. A disconnect meanwhile is a real gap:
+// once shown, its reconnect reads whole and says so.
+for (const room of ['Main', 'Project']) {
+    test(`a hidden window leaves ${room} live and its return reconciles quietly, without duplicates`, async (t) => {
+        const chatId = room === 'Main' ? 1 : 2;
+        const r = makeReconnectRoom(t, { chatId });
+        await until(() => r.reads.length === 1);
+        await quiet();
+        const creditsBefore = r.credits();
+        const address = n => `row:${chatId}@${ts(n)}#00000000000${n}`;
+        // The kinds the probe found held back until history: another tab's message, an answer, a Main notice (or a
+        // proactive message in a Project) and a Project's completion summary with its answer.
+        const frames = [
+            { role: 'user', chat_id: chatId, content: 'From my other tab', client_message_id: 'cm-other-tab',
+                sender_session_id: 'session-other', source: 'web', ts: ts(2), row_address: address(2) },
+            { role: 'assistant', chat_id: chatId, content: 'Answer while the window was away', ts: ts(3),
+                row_address: address(3), task_id: 'root-3', root_task_id: 'root-3' },
+            { role: 'assistant', chat_id: chatId, system_type: room === 'Main' ? 'main_notice' : 'proactive_message',
+                content: 'A note sent while away', ts: ts(4), row_address: address(4), task_id: 'root-4', root_task_id: 'root-4' },
+            { role: 'system', chat_id: chatId, system_type: 'project_completion_summary', markdown: false,
+                content: 'Launch › Ship · Done', completion_answer: '**Shipped while away.**', project_id: 'launch',
+                project_name: 'Launch', task_id: 'launch-root', delivery_id: 'completion:launch-root', ts: ts(5),
+                row_address: address(5) },
+        ];
+        const words = ['From my other tab', 'Answer while the window was away', 'A note sent while away', 'Shipped while away.'];
+        const holding = word => r.messages.querySelectorAll('.chat-bubble').filter(node => node.innerHTML.includes(word));
+
+        r.setHidden(true);
+        const stateBefore = r.stateReads();
+        for (const frame of frames) r.rawWs.emit('chat', frame);
+        // Frames that ask a read when shown: a finished task (history and state) and a typing receipt (state).
+        r.rawWs.emit('log', { type: 'log', chat_id: chatId, data: { type: 'task_done', task_id: 'root-3', status: 'completed',
+            chat_id: chatId } });
+        r.rawWs.emit('typing', { chat_id: chatId, client_message_id: 'cm-other-tab' });
+        await new Promise(resolve => setTimeout(resolve, 800));  // past the history resync's debounce
+        assert.equal(r.reads.length, 1, 'hidden on a live connection, the room asks nothing');
+        assert.equal(r.stateReads(), stateBefore, 'nor reads state for the frames it kept');
+        assert.equal(r.credits(), creditsBefore, 'nothing counts as read while hidden');
+        for (const word of words) assert.equal(holding(word).length, 0, `${word}: kept, not drawn while hidden`);
+
+        // The host saved the same rows; the return's read brings them, and history adopts them in place.
+        frames.forEach((frame, i) => r.rows.push({ ...frame, text: frame.content, history_id: `chat:${i + 2}`,
+            history_position: { source: 'chat', offset: i + 2 }, ...(frame.role === 'user'
+                ? { ingress_accepted: true, ingress_dispatched: true } : {}) }));
+        const release = r.hold('newest');
+        r.setHidden(false);
+        for (const word of words) {
+            const [bubble] = holding(word);
+            assert.ok(bubble, `${word}: readable at once on return`);
+            assert.ok(bubble.querySelector('.chat-message-copy'), `${word}: Copy is there before any read`);
+        }
+        await new Promise(resolve => setTimeout(resolve, 1100));  // its 700 ms debounce, then past the 300 ms bound
+        assert.equal(r.reads.length, 2);
+        assert.ok(r.stateReads() > stateBefore, 'shown again, the state its frames asked for is read');
+        assert.deepEqual([r.reads[1].mode, r.reads[1].reason, r.reads[1].decision], ['newest', 'resume', 'explicit_whole'],
+            'one whole read of the newest page');
+        assert.notEqual(r.status(), 'Updating…', 'an ordinary reconciliation is quiet');
+        release();
+        await quiet();
+        for (const word of words) assert.equal(holding(word).length, 1, `${word}: one node after history`);
+        assert.deepEqual(holding(words[1])[0].dataset.historyId, 'chat:3', 'the live answer took its saved row');
+        assert.equal(r.reads.length, 2);
+
+        // A real gap while hidden is said: once shown, the reconnect reads the newest page whole and Updating… shows past
+        // its bound. What came before the close is that gap's, not kept.
+        r.setHidden(true);
+        r.rawWs.emit('chat', { role: 'assistant', chat_id: chatId, content: 'Before the close', ts: ts(9), row_address: address(9) });
+        r.disconnect();
+        const whole = r.hold('newest');
+        r.reconnect();
+        await quiet();
+        assert.equal(r.reads.length, 2, 'hidden, its reconnect reads nothing yet');
+        r.setHidden(false);
+        assert.equal(holding('Before the close').length, 0);
+        await new Promise(resolve => setTimeout(resolve, 350));
+        assert.equal(r.status(), 'Updating…', 'a reconnect after a gap says it is catching up');
+        assert.deepEqual([r.reads.at(-1).mode, r.reads.at(-1).reason], ['newest', 'reconnect']);
+        whole();
+        await quiet();
+        for (const word of words) assert.equal(holding(word).length, 1, `${word}: still once after the reconnect`);
+        await new Promise(resolve => setTimeout(resolve, 800));
+        assert.equal(r.reads.length, 3, 'the reconnect\'s whole read is its only one: no quiet read follows it');
+    });
+}
+
+// The words kept while hidden are drawn at once through the reading owner's write (chat_reading_position.js, #5281): a
+// reader scrolled up keeps the place read, a follower is taken to the newest message.
+for (const follows of [false, true]) test(`a window shown again draws its kept words where ${follows ? 'a follower follows' : 'a reader up stays'}`, async (t) => {
+    const initialRows = Array.from({ length: 40 }, (_, i) => ({ role: 'assistant', chat_id: 1, text: `row ${i + 1}`,
+        content: `row ${i + 1}`, ts: ts(i + 1), history_id: `chat:${i + 1}`, history_position: { source: 'chat', offset: i + 1 } }));
+    const r = makeReconnectRoom(t, { chatId: 1, initialRows });
+    await until(() => r.reads.length === 1);
+    await quiet(); nextFrame(); nextFrame();
+    const feed = r.messages;
+    if (!follows) {
+        layOut(feed);
+        feed.scrollTop = 200;
+        for (const fn of feed.listeners.get('wheel') || []) fn({ type: 'wheel', deltaY: -1, target: feed, timeStamp: 0 });
+        for (const fn of feed.listeners.get('scroll') || []) fn({});
+        nextFrame(); nextFrame();
+    }
+    const before = feed.scrollTop;
+    r.setHidden(true);
+    r.rawWs.emit('chat', { role: 'assistant', chat_id: 1, content: 'Kept while hidden', ts: ts(50),
+        row_address: `row:1@${ts(50)}#000000000050`, task_id: 'root-50', root_task_id: 'root-50' });
+    r.hold('newest');
+    r.setHidden(false);
+    assert.equal(feed.querySelectorAll('.chat-bubble').filter(n => n.innerHTML.includes('Kept while hidden')).length, 1,
+        'drawn at once, its whole read still held');
+    assert.equal(r.reads.at(-1).reason, 'resume');
+    nextFrame(); nextFrame();
+    if (follows) assert.equal(feed.scrollTop, feed.scrollHeight, 'the follower is at the newest message');
+    else assert.equal(feed.scrollTop, before, 'the reader up keeps the place read');
+});
+
+test('a mouse held between the two return frames keeps the text in place until release', async (t) => {
+    const initialRows = Array.from({ length: 40 }, (_, i) => ({ role: 'assistant', chat_id: 1, text: `row ${i + 1}`,
+        content: `row ${i + 1}`, ts: ts(i + 1), history_id: `chat:${i + 1}`, history_position: { source: 'chat', offset: i + 1 } }));
+    const r = makeReconnectRoom(t, { chatId: 1, initialRows });
+    const feed = r.messages, end = () => feed.scrollHeight - feed.clientHeight;
+    let scrollTop = 0;
+    Object.defineProperty(feed, 'scrollTop', { get: () => scrollTop, set: top => { scrollTop = Math.max(0, Math.min(top, end())); } });
+    const live = (n, content) => {
+        const frame = { role: 'assistant', chat_id: 1, content, ts: ts(n), row_address: `row:1@${ts(n)}#0000000000${n}` };
+        r.pushAssistant(n, { ...frame, text: content });
+        r.rawWs.emit('chat', frame);
+    };
+    const bubbles = text => feed.querySelectorAll('.chat-bubble').filter(node => node.innerHTML.includes(text));
+    await until(() => r.instance.hasPaintedHistory());
+    await quiet();
+    assert.equal(feed.scrollTop, end());
+    r.setHidden(true);
+    live(50, 'Kept while away');
+    // Hold the whole-page reconciliation so only live delivery affects these frames.
+    const release = r.hold('newest');
+    r.setHidden(false); nextFrame();
+    assert.equal(r.reads.at(-1).reason, 'resume');
+    const [kept] = bubbles('Kept while away');
+    assert.ok(kept?.isConnected, 'the kept row is drawn before HTTP completes');
+    assert.equal(feed.scrollTop, end(), 'the first positioning frame reaches the kept row');
+    layOut(feed);
+    const before = [feed.scrollTop, kept.getBoundingClientRect().top];
+    r.pointer('pointerdown', kept);
+    // Keep the after-start arrival in the live lane; the held full page already contains the first row.
+    live(51, 'Arrived during press');
+    assert.equal(end() - before[0], 20, 'the newer row moved the end by one row');
+    nextFrame(); nextFrame(); nextFrame();
+    assert.deepEqual([feed.scrollTop, kept.getBoundingClientRect().top], before, 'the held text did not move as the end grew');
+    r.pointer('pointerup', kept);
+    nextFrame(); nextFrame(); nextFrame();
+    assert.equal(feed.scrollTop, end(), 'release follows the new end, before HTTP can do so');
+    release(); await quiet();
+    assert.deepEqual([bubbles('Kept while away').length, bubbles('Arrived during press').length], [1, 1]);
+    assert.equal(r.reads.length, 2, 'one quiet return read');
+
+    live(52, 'Ordinary follow');
+    assert.equal(feed.scrollTop, end());
+    for (const [n, action] of [[53, () => { void r.instance.showLatest(); }], [54, () => { r.send('Sent during press'); }]]) {
+        r.pointer('pointerdown', kept);
+        live(n, `Before explicit action ${n}`);
+        assert.ok(feed.scrollTop < end());
+        action(); nextFrame(); nextFrame();
+        assert.equal(feed.scrollTop, end(), 'explicit navigation or Send follows without waiting for release');
+        r.pointer('pointerup', kept);
+    }
+});
+
+// Feed geometry for an actual chat instance: rows share one scroll, and the Details toggle changes its card's height.
+function returnWithReadingPlace(t) {
+    const rows = Array.from({ length: 26 }, (_, i) => ({ role: 'assistant', chat_id: 2, text: `row ${i + 1}`,
+        ts: ts(i + 1), history_id: `chat:${i + 1}`, history_position: { source: 'chat', offset: i + 1 } }));
+    rows.push({ role: 'assistant', chat_id: 2, is_progress: true, narration: true, task_id: 'the-card',
+        text: 'Earlier task', content: 'Earlier task', ts: ts(3), history_id: 'progress:1' });
+    const r = makeReconnectRoom(t, { initialRows: rows }), feed = r.messages;
+    const box = (top, height) => ({ top, bottom: top + height, height, width: 100, left: 0, right: 100 });
+    feed.getBoundingClientRect = () => box(0, 120);
+    globalThis.document.byId.get('chat-input-area').getBoundingClientRect = () => box(120, 40);
+    const height = n => n.hidden ? 0 : (n.dataset?.expanded === '1' ? 80 : 20) + (n.extraHeight || 0);
+    const before = node => feed.children.slice(0, feed.children.indexOf(node)).reduce((sum, n) => sum + height(n), 0);
+    const priorRect = ElementStub.prototype.getBoundingClientRect;
+    ElementStub.prototype.getBoundingClientRect = function () {
+        return this.parentNode === feed ? box(before(this) - feed.scrollTop, height(this)) : priorRect.call(this);
+    };
+    t.after(() => { ElementStub.prototype.getBoundingClientRect = priorRect; });
+    feed.offsetHeight = feed.clientHeight = 120;
+    feed.offsetWidth = feed.clientWidth = 100;
+    const writes = [];
+    let top = 0;
+    Object.defineProperties(feed, {
+        scrollHeight: { get: () => feed.children.reduce((sum, n) => sum + height(n), 0), set() {} },
+        scrollTop: { get: () => top, set: value => { writes.push(value); top = Math.max(0, Math.min(value, feed.scrollHeight - 120)); } },
+    });
+    const observers = [];
+    globalThis.window.ResizeObserver = class extends globalThis.ResizeObserver {
+        constructor(deliver) { super(); observers.push(this); this.deliver = deliver; }
+    };
+    const resize = row => {
+        const observer = observers.find(o => o.targets.has(row));
+        if (observer) observer.deliver([{ target: row, borderBoxSize: [{ blockSize: height(row) }] }]);
+        return Boolean(observer);
+    };
+    const go = node => {
+        feed.scrollTop = before(node);
+        for (const fn of feed.listeners.get('wheel') || []) fn({ type: 'wheel', deltaY: -1, target: feed, timeStamp: 0 });
+        for (const fn of feed.listeners.get('scroll') || []) fn({ target: feed });
+        nextFrame(); nextFrame();
+    };
+    const live = (n, content) => r.rawWs.emit('chat', { role: 'assistant', chat_id: 2, content, ts: ts(n),
+        row_address: `row:2@${ts(n)}#0000000000${n}` });
+    const bubble = text => feed.querySelectorAll('.chat-bubble').find(n => n.innerHTML.includes(text));
+    return { ...r, feed, writes, go, live, bubble, resize };
+}
+
+test('window return keeps a mounted live reading row before HTTP can give it a history key', async t => {
+    const r = returnWithReadingPlace(t);
+    await until(() => r.instance.hasPaintedHistory());
+    r.live(10, 'Unsaved live passage');
+    const row = r.bubble('Unsaved live passage');
+    assert.ok(row?.isConnected && !row.dataset.historyId && !row.dataset.clientMessageId);
+    r.go(row);
+    assert.equal(row.getBoundingClientRect().top, 0, 'an unkeyed live row is the first readable row, above the end');
+    r.writes.length = 0;
+    const credits = r.credits(), release = r.hold('newest');
+    try {
+        r.setHidden(true);
+        r.live(38, 'Kept below the passage');
+        nextFrame(); nextFrame();
+        assert.deepEqual(r.writes, [], 'the hidden feed does not scroll');
+        assert.equal(r.bubble('Kept below the passage'), undefined);
+        assert.equal(r.credits(), credits, 'a hidden frame earns no read credit');
+        r.setHidden(false);
+        assert.ok(r.bubble('Kept below the passage')?.isConnected);
+        assert.equal(r.reads.at(-1).reason, 'resume');
+        nextFrame(); nextFrame(); nextFrame();
+        assert.ok(!toastMessages(globalThis.document.body).includes('Saved position could not be restored exactly.'),
+            'showing a live feed does not attempt to restore a saved bookmark');
+        assert.equal(r.bubble('Unsaved live passage'), row);
+        assert.equal(row.getBoundingClientRect().top, 0);
+        assert.deepEqual(r.writes, []);
+    } finally { release(); }
+});
+
+test('a task disclosure above held text compensates its height on the first return frame', async t => {
+    const r = returnWithReadingPlace(t);
+    await until(() => r.instance.hasPaintedHistory());
+    const card = walkCard(r.feed, 'the-card'), row = r.feed.querySelectorAll('[data-history-id]')
+        .find(node => node.dataset.historyId === 'chat:14');
+    r.go(row);
+    const top = r.feed.scrollTop;
+    assert.equal(row.getBoundingClientRect().top, 0);
+    assert.ok(card.getBoundingClientRect().bottom < 0, 'the task is above the passage');
+    Object.defineProperty(card, 'offsetHeight', { get: () => card.getBoundingClientRect().height });
+    assert.ok(r.resize(card), 'the earlier card is observed while the reader is here');
+    r.setHidden(true);
+    assert.ok(r.resize(card), 'a delivery while hidden makes the reader detach its observer');
+    assert.equal(r.resize(card), false);
+    r.live(38, 'Kept while the task is closed');
+    const release = r.hold('newest');
+    try {
+        r.setHidden(false);
+        r.pointer('pointerdown', row);
+        card.querySelector('[data-live-disclosure]').click();
+        assert.equal(card.dataset.expanded, '1', 'the actual Details button opened its card');
+        assert.equal(r.feed.scrollTop, top + 60, 'the disclosure was taken back immediately, without waiting for HTTP');
+        assert.equal(row.getBoundingClientRect().top, 0);
+        card.extraHeight = 25;  // e.g. the opened Details body finished laying out after the read owner was restored
+        assert.ok(r.resize(card), 'earlier card sizes are heard again in the shown feed');
+        assert.equal(r.feed.scrollTop, top + 85, 'the separately delivered growth was taken back too');
+        nextFrame(); nextFrame(); nextFrame();
+        assert.equal(r.feed.scrollTop, top + 85, 'no later positioning frame undoes it');
+        assert.equal(row.getBoundingClientRect().top, 0);
+        r.pointer('pointerup', row);
+    } finally { release(); }
+});
+
+for (const [growth, narrower = false] of [['after show'], ['during Hide'], ['none'], ['after show', true]]) test(
+    `a history reply during Hide keeps the mounted passage with Details growth ${growth}${narrower ? ' and a narrower client box' : ''}`, async t => {
+    const r = returnWithReadingPlace(t);
+    await until(() => r.instance.hasPaintedHistory());
+    const card = walkCard(r.feed, 'the-card');
+    card.querySelector('[data-live-disclosure]').click();
+    assert.equal(card.dataset.expanded, '1');
+    const row = r.feed.querySelectorAll('[data-history-id]').find(n => n.dataset.historyId === 'chat:14');
+    Object.defineProperty(card, 'offsetHeight', { get: () => card.getBoundingClientRect().height });
+    r.go(row);
+    const top = r.feed.scrollTop;
+    assert.equal(row.getBoundingClientRect().top, 0);
+    assert.ok(card.getBoundingClientRect().bottom < 0);
+    assert.ok(r.resize(card), 'the already-open card is observed before Hide');
+
+    const oldPage = r.hold('newest');
+    r.pushAssistant(38, { content: 'Arrived only in the HTTP page' });
+    r.setFocused(false); r.setFocused(true);  // start a quiet newest read while still shown
+    await until(() => r.reads.length === 2);
+    assert.equal(r.bubble('Arrived only in the HTTP page'), undefined);
+    const credits = r.credits();
+    r.writes.length = 0;
+    r.setHidden(true);
+    oldPage();
+    await until(() => r.shown().includes('chat:38'));
+    if (growth === 'during Hide') {
+        card.extraHeight = 25;
+        r.resize(card);
+        assert.equal(row.getBoundingClientRect().top, 25, 'the fixture laid out the taller card before the window returned');
+    }
+    if (narrower) r.feed.clientWidth -= 6;  // a classic scrollbar, with the same outer box and its resize frame still due
+    await quiet();
+    assert.equal(r.reads.length, 2, 'no new read starts while hidden');
+    assert.equal(r.credits(), credits, 'the pre-Hide read earns no hidden read credit');
+    assert.deepEqual(r.writes, [], 'the hidden write does not scroll');
+
+    const freshPage = r.hold('newest');
+    try {
+        r.setHidden(false);  // no socket frame, disclosure click or reading gesture after showing
+        assert.equal(r.reads.length, 3);
+        assert.equal(r.reads[2].reason, 'resume');
+        assert.notEqual(r.status(), 'Updating…');
+        assert.equal(row.getBoundingClientRect().top, 0, 'the same passage is in place as soon as the window returns');
+        assert.equal(r.feed.querySelectorAll('[data-history-id]').find(n => n.dataset.historyId === 'chat:14'), row);
+        assert.equal(walkCard(r.feed, 'the-card'), card);
+        assert.equal(card.dataset.expanded, '1');
+        if (growth === 'after show') {
+            card.extraHeight = 25;
+            assert.ok(r.resize(card), 'the earlier card is observed again before the return read');
+        }
+        assert.equal(row.getBoundingClientRect().top, 0, 'asynchronous Details growth above the passage is compensated before the return read');
+        assert.deepEqual(r.writes, growth === 'none' ? [] : [top + 25]);
+        nextFrame(); nextFrame();
+        assert.equal(row.getBoundingClientRect().top, 0);
+        assert.equal(r.reads.length, 3, 'only one quiet return read');
+        assert.ok(!toastMessages(globalThis.document.body).includes('Saved position could not be restored exactly.'));
+    } finally { freshPage(); }
+});
+
+test('window return resumes a genuinely pending saved-place restoration', async t => {
+    const r = returnWithReadingPlace(t);
+    await until(() => r.instance.hasPaintedHistory());
+    const row = n => r.feed.querySelectorAll('[data-history-id]').find(node => node.dataset.historyId === `chat:${n}`);
+    r.go(row(10));
+    const restore = r.instance.captureReading(), savedTop = r.feed.scrollTop;
+    r.go(row(17));
+    const there = r.feed.scrollTop;
+    assert.notEqual(there, savedTop);
+    r.setHidden(true);
+    restore();
+    nextFrame(); nextFrame();
+    assert.equal(r.feed.scrollTop, there, 'the saved place stays pending while hidden');
+    const release = r.hold('newest');
+    try {
+        r.setHidden(false);
+        nextFrame(); nextFrame(); nextFrame();
+        assert.equal(r.feed.scrollTop, savedTop, 'the saved place lands on visibility, before the quiet read completes');
+        assert.equal(row(10).getBoundingClientRect().top, 0);
+    } finally { release(); }
+});
+
+// The page's one socket brings every room's frames, each also as `message` (ws.js). A room in a hidden window keeps only
+// its own, so another room's flood neither fills its bound (its own words would be lost and its return read as a gap)
+// nor is drawn; and a history read it had scheduled just before the window hid does not start while hidden.
+for (const [room, chatId] of [['Main', 1], ['a Project', 2]]) test(`${room} in a hidden window keeps its own frames through another room's flood and starts no scheduled read`, async (t) => {
+    const r = makeReconnectRoom(t, { chatId });
     await until(() => r.reads.length === 1);
     await quiet();
+    const holding = word => r.messages.querySelectorAll('.chat-bubble').filter(node => node.innerHTML.includes(word));
+    const emit = (type, frame) => { r.rawWs.emit('message', frame); r.rawWs.emit(type, frame); };
+    // A task's card settling schedules a history read (its debounce is 700 ms); the window hides before it runs.
+    emit('log', { type: 'log', chat_id: chatId, data: { type: 'tool_call', task_id: 'own-1', tool: 'read_file', chat_id: chatId, ts: ts(1) } });
+    await quiet();
+    emit('log', { type: 'log', chat_id: chatId, data: { type: 'task_done', task_id: 'own-1', status: 'completed', chat_id: chatId } });
+    r.setHidden(true);
+    const flood = (count) => {
+        for (let i = 0; i < count; i += 1) {
+            emit('chat', { type: 'chat', role: 'assistant', chat_id: 7, project_thread: true, content: `Elsewhere ${i}`, ts: ts(2) });
+            emit('log', { type: 'log', chat_id: 7, project_thread: true, data: { type: 'tool_call', chat_id: 7, task_id: 'other-7' } });
+        }
+    };
+    flood(300);
+    emit('chat', { type: 'chat', role: 'assistant', chat_id: chatId, content: 'Mine while hidden', ts: ts(3),
+        task_id: 'root-3', root_task_id: 'root-3', row_address: `row:${chatId}@${ts(3)}#000000000003` });
+    flood(300);
+    await new Promise(resolve => setTimeout(resolve, 800));
+    assert.equal(r.reads.length, 1, 'the read it had scheduled does not start while hidden');
+    assert.equal(holding('Mine while hidden').length, 0, 'nothing is drawn while hidden');
+    const release = r.hold('newest');
+    r.setHidden(false);
+    assert.equal(holding('Mine while hidden').length, 1, 'its own words, kept through 1 200 frames of another room, read at once');
+    assert.equal(holding('Elsewhere').length, 0, 'another room\'s are not drawn here');
+    await new Promise(resolve => setTimeout(resolve, 1100));
+    assert.equal(r.reads.length, 2);
+    assert.deepEqual([r.reads[1].mode, r.reads[1].reason], ['newest', 'resume'], 'one quiet reconciliation, no gap to catch up');
+    assert.notEqual(r.status(), 'Updating…');
+    release();
+    await quiet();
+});
 
-    // Hide window, capture a provisional assistant message while hidden, then return on the same connection.
-    const provisionalAddress = 'row:2@2026-11-26T12:00:05.000Z#0123456789ab';
-    globalThis.document.hidden = true;
-    r.instance.leave(true);
-    r.ws.pause();
-    r.rawWs.emit('chat', {
-        chat_id: 2, role: 'assistant', content: 'Provisional words', ts: ts(5), row_address: provisionalAddress,
+// The page's own state reads go on (a reconnect, the registry's change: app.js). One landing while the window is hidden
+// is not drawn in the room; shown again, the room reads the state once.
+test('a state snapshot reaching a room in a hidden window is read again once on its return, not drawn', async (t) => {
+    const r = makeReconnectRoom(t, { chatId: 2 });
+    await until(() => r.reads.length === 1);
+    await quiet();
+    r.setHidden(true);
+    const before = r.stateReads();
+    r.instance.hydrateStateSnapshot({ active_direct_turns: [{ chat_id: 2, task_id: 'late', client_message_id: 'cm-x' }] }, Date.now());
+    await quiet();
+    assert.equal(r.stateReads(), before, 'hidden, it reads nothing');
+    r.setHidden(false);
+    await until(() => r.stateReads() > before);
+    assert.equal(r.stateReads(), before + 1, 'shown, one read of its own');
+});
+
+// A question shown in a room the owner looked away from: its words, and the frames kept for it, show at once, and nothing
+// is read for it until a press. An action whose state may have changed on another device waits for confirmation (the
+// owner's choice): the first answer or close after the owner looked away (the window hidden or shown, a blur or focus, a
+// socket break, a return from away) reads its question's owner (its task's detail) first. Answered on the phone with no
+// frame here, the card shows that and nothing is sent; still open, the press is sent once. A read that fails or stalls,
+// or outlives its socket or room, sends nothing, the words staying in their field for the next press; a glance away
+// while it waits cancels nothing. The host is stateful and
+// first-wins; each detail read takes its snapshot when asked (its reply may be held back) and the host keeps every POST
+// this client makes apart from the answer it keeps.
+function quizRoom(t, chatId, { asked = true, live = false, projectMirror = false } = {}) {
+    const question = { quiz_id: 'q-1', task_id: 't-q', question: 'Merge now?', state: 'open',
+        options: [{ label: 'Yes' }, { label: 'No' }] };
+    const host = { quiz: { ...question }, posts: [], detailReads: 0, gate: null, fail: 0 };
+    const frame = { role: 'assistant', chat_id: chatId, msg_type: 'quiz', task_id: 't-q', text: 'Merge now?', content: 'Merge now?',
+        ts: ts(1), quiz: question };
+    // `live`: history draws the question as its owner holds it now (gateway/history.py `current_quiz`), as the detail
+    // read does; else as it was asked, a read that cannot know the phone's answer.
+    const rows = asked ? [{ ...frame, history_id: 'chat:1', history_position: { source: 'chat', offset: 1 } }] : undefined;
+    if (rows && live) Object.defineProperty(rows[0], 'quiz', { enumerable: true, get: () => ({ ...host.quiz, state_verified: true }) });
+    const answer = (index) => {  // the owner of the action, its own state: the first answer wins
+        if (host.quiz.state !== 'open') return false;
+        host.quiz = { ...host.quiz, state: 'answered', answered_index: index };
+        return true;
+    };
+    const decide = async (body) => {
+        host.posts.push(body);
+        if (body.action === 'close' && host.quiz.state === 'open') host.quiz = { ...host.quiz, state: 'closed', closed_reason: 'Closed by the owner.' };
+        else if (body.action === 'close' || !answer(body.option_index)) {
+            return { ok: false, status: 409, json: async () => ({ ok: false, error: 'quiz_already_answered', ...host.quiz }) };
+        }
+        return { ok: true, status: 200, json: async () => ({ ok: true, ...host.quiz }) };
+    };
+    const detail = async (taskId) => {
+        const read = { ...host.quiz }, gate = host.gate;  // the record as the read finds it, before any delay
+        host.detailReads += 1;
+        await gate?.promise;
+        if (host.fail > 0) { host.fail -= 1; return { ok: false, status: 503, json: async () => ({ error: 'busy' }) }; }
+        return { ok: true, status: 200, json: async () => ({ task_id: taskId,
+            owner_quiz: { 'q-1': { ...read, asked_at: ts(1) } },
+            question_rooms: { 'q-1': { state: 'known', chat_id: projectMirror ? 2 : chatId,
+                project_id: projectMirror || chatId !== 1 ? 'proj-r2' : '' } } }) };
+    };
+    const r = makeReconnectRoom(t, { chatId, ...(rows ? { initialRows: rows } : {}), decide, detail });
+    const card = () => r.messages.querySelector('.chat-quiz-card');
+    const note = () => card().querySelector('.chat-quiz-submission-note')?.textContent || '';
+    const press = async (index) => { card().querySelectorAll('.chat-quiz-option')[index].click(); await quiet(); };
+    const hold = () => { let open; host.gate = { promise: new Promise((resolve) => { open = resolve; }) }; return open; };
+    // The read that answers lets the press made meanwhile go: answered elsewhere, the card shows the phone's choice and
+    // nothing was sent; still open, that press was sent once.
+    const settles = async (elsewhere) => {
+        await quiet();
+        assert.equal(card().dataset.state, 'answered');
+        assert.equal(host.posts.length, elsewhere ? 0 : 1, elsewhere ? 'a settled question sends no new choice' : 'the press is sent once');
+        assert.equal(host.quiz.answered_index, elsewhere ? 1 : 0);
+        assert.ok(card().querySelectorAll('.chat-quiz-option')[elsewhere ? 1 : 0].classList.contains('chosen'), 'the kept choice shows');
+    };
+    return { r, host, frame, answer, card, note, press, hold, settles };
+}
+
+const RETURNS = [
+    ['hidden and shown', (r) => r.setHidden(true), (r) => r.setHidden(false)],
+    ['blurred and focused again', (r) => r.setFocused(false), (r) => r.setFocused(true)],
+];
+
+for (const outcome of ['closed', 'open', 'fresh']) test(`Main: the waiting pill preserves the census date (${outcome})`, async (t) => {
+    const priorCss = globalThis.CSS;
+    globalThis.CSS = { escape: String };
+    t.after(() => { globalThis.CSS = priorCss; });
+    const { r, host, card, press } = quizRoom(t, 1, { asked: false, projectMirror: true });
+    await until(() => r.instance.hasPaintedHistory());
+    const row = { ...host.quiz, quiz_state: 'open', project_id: 'proj-r2', project_chat_id: 2, project_name: 'Project', ts: ts(1),
+        row_address: `row:2@${ts(1)}#abcd00000000` };
+    const census = { current_questions: [row], current_questions_complete: true };
+    r.instance.hydrateStateSnapshot(census, Date.now());
+    const pill = r.mount.querySelector('.chat-question-nav');
+    assert.ok(pill && !pill.hidden, 'the old question is listed, not mounted');
+    r.setFocused(false);
+    if (outcome === 'closed') host.quiz = { ...host.quiz, state: 'closed', closed_reason: 'Closed on the phone.' };
+    r.setFocused(true);
+    await quiet();
+    if (outcome === 'fresh') r.instance.hydrateStateSnapshot(census, Date.now());
+    assert.equal(card(), null);
+    pill.click();
+    assert.equal(card()?.dataset.state, 'open');
+    assert.equal(host.detailReads, 0, 'opening the addressed copy does not re-date or re-read it');
+    await press(0);
+    assert.deepEqual([host.detailReads, host.posts.length, card()?.dataset.state],
+        [outcome === 'fresh' ? 0 : 1, outcome === 'closed' ? 0 : 1, outcome === 'closed' ? 'closed' : 'answered']);
+});
+
+for (const result of ['open', 'routed', 'foreign profile', 'different look']) test(`a slow addressed routing check (${result}) never sends its timed-out press`, async (t) => {
+    const realTimeout = globalThis.setTimeout;
+    globalThis.setTimeout = (fn, ms, ...rest) => realTimeout(fn, ms === 15000 ? 35 : ms, ...rest);
+    t.after(() => { globalThis.setTimeout = realTimeout; });
+    const address = `row:1@${ts(1)}#abcd00000000`;
+    const token = 'route-token', cmid = 'owner-source';
+    const annotation = { annotation_type: 'routing_ack', status: 'needs_manual_target', routing_token: token,
+        options: [{ label: 'Main' }, { label: 'Project' }] };
+    const row = { role: 'user', chat_id: 1, content: 'Route this', text: 'Route this', ts: ts(1),
+        row_address: address, client_message_id: cmid, chat_annotation: annotation,
+        history_id: 'chat:1', history_position: { source: 'chat', offset: 1 } };
+    const posts = [], gets = [];
+    let release;
+    const delayed = new Promise(resolve => { release = resolve; });
+    const r = makeReconnectRoom(t, { chatId: 1, initialRows: [row], around: async query => {
+        gets.push([query.get('around'), query.get('n_human'), query.get('n_progress')]);
+        const first = gets.length === 1;
+        if (first) await delayed;
+        return { ok: true, status: 200, json: async () => ({
+            profile_scope: first && result === 'foreign profile' ? 'ordinary:other-profile' : PREVIEW_SCOPE,
+            anchor: { state: 'found', row_address: address, history_id: row.history_id },
+            messages: [{ ...row, chat_annotation: result === 'routed' || !first && result === 'different look'
+                ? { ...annotation, status: 'routed', action: 'route_to_project', target: 'p-1' } : annotation }],
+        }) };
+    }, decide: body => { posts.push(body); return { ok: true, status: 200, json: async () => ({ answered_index: body.option_index }) }; } });
+    await until(() => r.instance.hasPaintedHistory());
+    const picker = () => r.messages.querySelector('.chat-routing-card');
+    r.setFocused(false); r.setFocused(true);
+    picker().querySelectorAll('.chat-quiz-option')[0].click();
+    await new Promise(resolve => realTimeout(resolve, 120));
+    assert.deepEqual([gets, posts], [[[address, '1', '1']], []], 'the first explicit click reads once and times out without sending');
+    if (result === 'different look') { r.setFocused(false); r.setFocused(true); }
+    release(); await quiet();
+    assert.equal(posts.length, 0, 'a late GET cannot send the original option');
+    if (result === 'routed') {
+        assert.equal(picker(), null, 'the late settled record replaces the picker');
+        return;
+    }
+    picker().querySelectorAll('.chat-quiz-option')[1].click();
+    await quiet();
+    assert.equal(gets.length, result === 'open' ? 1 : 2, 'only a fresh proof from this look can be reused');
+    if (result === 'different look') assert.deepEqual(posts, []);
+    else assert.deepEqual(posts.map(body => [body.decision_id, body.option_index]), [[`routing:${cmid}:${token}`, 1]]);
+});
+
+for (const scenario of ['live receipt wins', 'open picker reports 503', 'detached row stays silent',
+    'leaving keeps a late 503 silent', 'leaving and returning voids a late open read', 'blur keeps the press',
+    'hide keeps the press']) test(`routing check on return: ${scenario}`, async (t) => {
+    const address = `row:1@${ts(1)}#abcd00000000`;
+    const annotation = { annotation_type: 'routing_ack', status: 'needs_manual_target', routing_token: 'route-token',
+        options: [{ label: 'Main' }, { label: 'Project' }] };
+    const row = { role: 'user', chat_id: 1, content: 'Route this', ts: ts(1), row_address: address,
+        client_message_id: 'owner-source', chat_annotation: annotation,
+        history_id: 'chat:1', history_position: { source: 'chat', offset: 1 } };
+    const posts = [], reads = [];
+    let finishCheck;
+    const r = makeReconnectRoom(t, { chatId: 1, initialRows: [row], around: query => {
+        reads.push(query.get('around'));
+        return new Promise(resolve => { finishCheck = resolve; });
+    }, decide: body => { posts.push(body); return { ok: true, status: 200, json: async () => ({}) }; } });
+    await until(() => r.instance.hasPaintedHistory());
+    const picker = () => r.messages.querySelector('.chat-routing-card');
+    r.setFocused(false);
+    r.setFocused(true);
+    const card = picker();
+    const bubble = card.parentNode;
+    card.querySelector('.chat-quiz-option').click();
+    await until(() => Boolean(finishCheck));
+    assert.deepEqual([reads, posts], [[address], []]);
+    const settled = scenario === 'live receipt wins';
+    const detached = scenario === 'detached row stays silent';
+    const failed = scenario === 'open picker reports 503';
+    const send = scenario === 'blur keeps the press' || scenario === 'hide keeps the press';
+    if (settled) {
+        r.rawWs.emit('message_annotation', { ...annotation, chat_id: 1, source_row_address: address,
+            client_message_id: row.client_message_id, status: 'routed', action: 'route_to_project', target_label: 'Garden' });
+        assert.equal(picker(), null, 'the live receipt retired this open picker during the GET');
+        assert.match(r.messages.querySelector('.msg-routing-annotation').textContent, /Routed to project/);
+    } else if (detached) {
+        bubble.remove();
+        assert.ok(bubble.contains(card) && !r.messages.contains(bubble), 'retiring the row leaves the picker inside it');
+    } else if (scenario.startsWith('leaving')) {
+        r.instance.leave(); r.ws.pause();
+        if (scenario === 'leaving and returning voids a late open read') {
+            r.ws.resume(); r.instance.stay();
+        }
+        assert.ok(r.messages.contains(bubble), 'room leave itself does not retire the row');
+    } else if (scenario === 'blur keeps the press') r.setFocused(false);
+    else if (scenario === 'hide keeps the press') r.setHidden(true);
+
+    if (failed || scenario === 'leaving keeps a late 503 silent')
+        finishCheck({ ok: false, status: 503, text: async () => 'Unavailable' });
+    else finishCheck({ ok: true, status: 200, json: async () => ({ profile_scope: PREVIEW_SCOPE,
+        anchor: { state: 'found', row_address: address, history_id: row.history_id }, messages: [row] }) });
+    await until(() => !card.dataset.pending);
+    assert.deepEqual(posts.map(({ decision_id, option_index }) => [decision_id, option_index]),
+        send ? [[`routing:${row.client_message_id}:${annotation.routing_token}`, 0]] : []);
+    assert.equal(picker(), settled || detached ? null : card);
+    if (!settled) assert.equal(card.dataset.state, send ? 'answered' : 'open');
+    assert.deepEqual(toastMessages(document.body), failed
+        ? ['Not routed: this choice could not be confirmed. Check the message and try again.'] : []);
+});
+
+for (const [room, chatId] of [['Main', 1], ['a Project', 2]]) {
+    // On a live socket a hidden window keeps its question's own frames: the phone's answer is there the moment it is shown,
+    // and a press on it sends nothing. Shown, it reads no question before a press.
+    test(`${room}: a window hidden and shown draws the phone's answer it kept at once and reads no question unasked`, async (t) => {
+        const { r, host, answer, card, press } = quizRoom(t, chatId);
+        await until(() => r.reads.length === 1);
+        await quiet();
+        r.setHidden(true);
+        r.setHidden(false);
+        await new Promise(resolve => setTimeout(resolve, 800));
+        assert.deepEqual([host.detailReads, card().dataset.state], [0, 'open'], 'shown again, no question is read before a press');
+        r.setHidden(true);
+        answer(1);
+        r.rawWs.emit('quiz_state', { type: 'quiz_state', task_id: 't-q', quiz_id: 'q-1', state: 'answered', answered_index: 1 });
+        await quiet();
+        assert.equal(card().dataset.state, 'open', 'kept, not drawn while hidden');
+        r.setHidden(false);
+        assert.equal(card().dataset.state, 'answered', 'shown, the phone\'s answer is there at once');
+        await press(0);
+        await new Promise(resolve => setTimeout(resolve, 800));
+        assert.deepEqual([host.detailReads, host.posts.length], [0, 0], 'an answered card takes no press');
     });
-    globalThis.document.hidden = false;
-    r.instance.stay();
-    const provisional = r.messages.querySelector('[data-window-words]');
-    assert.ok(provisional, 'windowReturn mounted provisional bubble on stay');
-    // Hold focus on the provisional bubble so a bounded newest page that omits it keeps it mounted.
-    globalThis.document.activeElement = provisional;
 
-    // Return + immediate paint receipt share one newest read (no duplicate whole).
-    r.ws.resume();
-    const returnReceipt = await r.instance.refreshHistory({ revision: 2 });
-    await quiet();
-    assert.equal(returnReceipt.painted, true);
-    assert.equal(returnReceipt.read, true);
-    assert.equal(r.reads.slice(1).filter((e) => e.mode === 'newest').length, 1, 'return and receipt share one newest read');
-    assert.equal(provisional.isConnected, true, 'bounded newest keeps held provisional bubble');
+    // The owner's choice, through a real return on a live socket (a system Hide, or an ordinary blur behind another
+    // window) after the phone answered or closed the question with no frame reaching this window: the words typed keep
+    // their focus and nothing is read before a press; the press reads the question first. Settled on the phone, the card
+    // shows that and nothing is sent; still open, the press is sent once with its words.
+    for (const [how, away, back] of RETURNS) for (const elsewhere of ['answered', 'closed', '']) test(`${room}: a press after the window was ${
+        how} reads its question first (${elsewhere ? `${elsewhere} on the phone, no frame here` : 'still open'})`, async (t) => {
+        const { r, host, answer, card, press, settles } = quizRoom(t, chatId);
+        await until(() => r.reads.length === 1);
+        await quiet();
+        const field = card().querySelector('.chat-quiz-comment');
+        field.focus();
+        field.value = 'Ship it';
+        t.after(r.hold('newest'));  // this case exercises the press before return history can confirm it
+        away(r);
+        if (elsewhere === 'answered') answer(1);
+        if (elsewhere === 'closed') host.quiz = { ...host.quiz, state: 'closed', closed_reason: 'Not needed.' };
+        back(r);
+        await quiet();
+        assert.deepEqual([host.detailReads, field.disabled, field.readOnly === true, field.value, globalThis.document.activeElement === field],
+            [0, false, false, 'Ship it', true], 'nothing read; the words and their focus kept');
+        await press(0);
+        assert.equal(host.detailReads, 1, 'the press reads its question once');
+        if (elsewhere === 'closed') {
+            await quiet();
+            return assert.deepEqual([card().dataset.state, host.posts.length], ['closed', 0], 'a closed question sends nothing');
+        }
+        await settles(elsewhere === 'answered');
+        if (!elsewhere) assert.equal(host.posts[0].comment, 'Ship it');
+    });
 
-    // Keep focus held; an ordinary `after` read for another message must preserve the provisional bubble.
-    r.pushAssistant(3);
-    const afterReceipt = await r.instance.refreshHistory({ revision: 3 });
-    await quiet();
-    assert.equal(afterReceipt.painted, true);
-    assert.equal(afterReceipt.read, true);
-    assert.equal(r.reads.at(-1).mode, 'after');
-    assert.equal(provisional.isConnected, true, 'ordinary after does not clear away provisional bubble');
-    assert.ok(r.shown().includes('chat:3'));
+    // A read that fails (the host busy) sends nothing: the words return to their field, editable, with a note saying so,
+    // and the next press reads again and is sent once.
+    test(`${room}: a press whose question read fails sends nothing and keeps its words; the next press is sent once`, async (t) => {
+        const { r, host, card, note, press } = quizRoom(t, chatId);
+        await until(() => r.reads.length === 1);
+        await quiet();
+        const field = card().querySelector('.chat-quiz-comment');
+        field.value = 'Ship it';
+        r.setHidden(true);
+        r.setHidden(false);
+        host.fail = 1;
+        await press(0);
+        assert.deepEqual([host.detailReads, host.posts.length, card().dataset.state, field.readOnly === true, field.value],
+            [1, 0, 'open', false, 'Ship it'], 'nothing sent; the words kept and editable');
+        assert.match(note(), /^Not sent: the question could not be checked/);
+        await press(0);
+        assert.deepEqual([host.detailReads, host.posts.length, host.posts[0]?.comment, card().dataset.state], [2, 1, 'Ship it', 'answered']);
+    });
 
-    // When the provisional message's own canonical row arrives via `after`, it adopts the bubble in place.
-    r.pushAssistant(4, { text: 'Provisional words', content: 'Provisional words', ts: ts(5), row_address: provisionalAddress });
-    const adoptedReceipt = await r.instance.refreshHistory({ revision: 4 });
+    // A read that stalls sends nothing once its bound passes (shortened here), nor does its late open record.
+    test(`${room}: a press whose question read stalls sends nothing; a fresh press uses its late record without repeating the read`, async (t) => {
+        const realTimeout = globalThis.setTimeout;
+        globalThis.setTimeout = (fn, ms, ...rest) => realTimeout(fn, ms === 15000 ? 40 : ms, ...rest);
+        t.after(() => { globalThis.setTimeout = realTimeout; });
+        const { r, host, card, press, hold } = quizRoom(t, chatId);
+        await until(() => r.reads.length === 1);
+        await quiet();
+        r.setHidden(true);
+        r.setHidden(false);
+        const open = hold();
+        await press(0);
+        await new Promise(resolve => realTimeout(resolve, 150));
+        assert.deepEqual([host.detailReads, host.posts.length, card().dataset.state], [1, 0, 'open'], 'past its bound, nothing sent');
+        open(); host.gate = null;
+        await quiet();
+        assert.equal(host.posts.length, 0, 'its late open record sends nothing');
+        const field = card().querySelector('.chat-quiz-comment');
+        assert.equal(field.readOnly, false, 'the unsent answer is editable');
+        field.value = 'A deliberate second choice';
+        await press(1);
+        assert.deepEqual([host.detailReads, host.posts.length, host.posts[0]?.comment, host.quiz.answered_index],
+            [1, 1, 'A deliberate second choice', 1]);
+    });
+
+    // A press checked after a look-away, then the owner glances at another window (or hides this one) while that check
+    // is in flight: the glance cancels nothing. The check began after the press and the host keeps the first answer,
+    // so an open question is sent once. A broken socket ends the check (`breaks` in chat_decision): nothing is sent.
+    for (const [how, during] of [['a blur', r => r.setFocused(false)], ['a hide', r => { r.setHidden(true); r.setHidden(false); }],
+        ['a socket break', r => r.disconnect()]])
+        test(`${room}: ${how} while a press's question is checked ${how === 'a socket break' ? 'drops' : 'keeps'} that press`, async (t) => {
+            const { r, host, card, press, hold } = quizRoom(t, chatId);
+            await until(() => r.reads.length === 1);
+            await quiet();
+            r.setFocused(false); r.setFocused(true);
+            const open = hold();
+            await press(0);
+            during(r);
+            open(); host.gate = null;
+            await quiet();
+            if (how === 'a socket break') return assert.deepEqual([host.detailReads, host.posts.length], [1, 0], 'nothing sent');
+            assert.deepEqual([host.detailReads, host.posts.length, card().dataset.state], [1, 1, 'answered'], 'sent once');
+        });
+
+    // Closing commits too: after a return it reads its question first, and one the phone answered closes nothing.
+    test(`${room}: a close after the window was hidden reads its question first and closes nothing the phone answered`, async (t) => {
+        const { r, host, answer, card } = quizRoom(t, chatId);
+        await until(() => r.reads.length === 1);
+        await quiet();
+        r.setHidden(true);
+        answer(1);
+        r.setHidden(false);
+        card().querySelector('.chat-quiz-close').click();
+        await quiet();
+        assert.deepEqual([host.detailReads, host.posts.length, card().dataset.state], [1, 0, 'answered']);
+    });
+
+    // Past its bound while hidden the room could not keep what came: shown, it returns as from away with one whole read
+    // of the newest page, and its question's first press reads that question first.
+    test(`${room}: a hidden window past its bound reads its page once on return, and a press reads its question first`, async (t) => {
+        const { r, host, answer, press, hold, settles } = quizRoom(t, chatId);
+        await until(() => r.reads.length === 1);
+        await quiet();
+        r.setHidden(true);
+        for (let i = 0; i < 501; i += 1) r.rawWs.emit('chat', { type: 'chat', role: 'assistant', chat_id: chatId,
+            content: `Flood ${i}`, ts: ts(2), task_id: 'root-2', root_task_id: 'root-2' });
+        answer(1);
+        r.setHidden(false);
+        await until(() => r.reads.length === 2);
+        assert.equal(host.detailReads, 0, 'no question is read before a press');
+        const open = hold();
+        await press(0);
+        assert.deepEqual([host.detailReads, host.posts.length], [1, 0], 'the press waits for its question\'s read');
+        open(); host.gate = null;
+        await settles(true);
+        await new Promise(resolve => setTimeout(resolve, 1100));
+        assert.equal(r.reads.length, 2, 'one whole read, with no quiet one after it');
+        assert.deepEqual([r.reads[1].mode, r.reads[1].reason], ['newest', 'resume']);
+        assert.equal(host.detailReads, 1);
+    });
+
+    // Finish the new history read before pressing. Its request is newer than leaving either way, but only a page
+    // that read the current quiz block can confirm an open form; rereading the stored ask is not confirmation.
+    for (const outcome of ['stored open', 'closed on the phone', 'current open']) test(`${room}: away and back with ${outcome}`, async (t) => {
+        let now = Date.now();
+        t.mock.method(Date, 'now', () => ++now);
+        const current = outcome === 'current open', closed = outcome === 'closed on the phone';
+        const { r, host, card, press, hold, settles } = quizRoom(t, chatId, { live: current });
+        await until(() => r.instance.hasPaintedHistory());
+        const field = card().querySelector('.chat-quiz-comment');
+        field.value = 'Ship it';
+        r.instance.leave(); r.ws.pause();
+        if (closed) host.quiz = { ...host.quiz, state: 'closed', closed_reason: 'Closed on the phone.' };
+        const marker = 'The return history reached this window';
+        r.rows.push({ role: 'assistant', chat_id: chatId, text: marker, content: marker, ts: ts(2),
+            history_id: 'chat:2', history_position: { source: 'chat', offset: 2 } });
+        r.instance.stay(); r.ws.resume();
+        await until(() => r.shown().includes('chat:2'));
+        assert.deepEqual([host.detailReads, host.posts.length, card().dataset.state, field.value], [0, 0, 'open', 'Ship it']);
+        const open = hold();
+        await press(0);
+        assert.deepEqual([host.detailReads, host.posts.length], current ? [0, 1] : [1, 0], 'only a current open record lets the press skip the detail read');
+        if (!current) assert.equal(field.value, 'Ship it', 'the draft survives while the press is being checked');
+        open(); host.gate = null;
+        if (closed) {
+            await until(() => card().dataset.state === 'closed');
+            assert.equal(host.posts.length, 0, 'a closed question sends nothing');
+        } else {
+            await settles(false);
+            assert.equal(host.posts[0].comment, 'Ship it');
+        }
+    });
+}
+
+// A real reconnect while the window is hidden, in ws.js's order: the new socket opens before it names its profile, whose
+// frame comes first on it. Shown, the room reads the newest page whole once, with no quiet read after it, and its
+// question's first press reads that question first. (Main's own close withholds its forms until its census reads them,
+// covered with the census.)
+for (const elsewhere of [true, false]) test(`a Project reconnected while hidden reads its page once on return, and a press reads its question first (${
+    elsewhere ? 'answered on the phone meanwhile' : 'still open'})`, async (t) => {
+    const { r, host, answer, press, hold, settles } = quizRoom(t, 2);
+    await until(() => r.reads.length === 1);
     await quiet();
-    assert.equal(adoptedReceipt.painted, true);
-    assert.equal(adoptedReceipt.read, true);
-    assert.equal(r.reads.at(-1).mode, 'after');
-    assert.equal(provisional.isConnected, true, 'canonical row adopts provisional bubble in place');
-    assert.equal(provisional.dataset.historyId, 'chat:4');
-    assert.equal(Object.hasOwn(provisional.dataset, 'windowWords'), false);
+    let scope = PREVIEW_SCOPE;
+    r.rawWs.servingProfileScope = () => scope;
+    r.setHidden(true);
+    r.disconnect();
+    if (elsewhere) answer(1);  // the phone, during the outage: no frame reaches this window
+    r.rawWs.ws = { readyState: 0 };
+    scope = '';
+    r.reconnect();
+    scope = PREVIEW_SCOPE;
+    r.rawWs.emit('connection_profile', { type: 'connection_profile', profile_scope: PREVIEW_SCOPE });
+    await quiet();
+    assert.deepEqual([r.reads.length, host.detailReads], [1, 0], 'hidden, it reads nothing');
+    r.setHidden(false);
+    await until(() => r.reads.length === 2);
+    assert.equal(host.detailReads, 0, 'no question is read before a press');
+    const open = hold();
+    await press(0);
+    assert.deepEqual([host.detailReads, host.posts.length], [1, 0], 'the press waits for its question\'s read');
+    open(); host.gate = null;
+    await settles(elsewhere);
+    await new Promise(resolve => setTimeout(resolve, 1100));
+    assert.equal(r.reads.length, 2, 'one whole read, with no quiet one after it');
+    assert.deepEqual([r.reads[1].mode, r.reads[1].reason], ['newest', 'reconnect']);
+    assert.equal(host.detailReads, 1);
+});
+
+// A question that came while the window was hidden is drawn from its kept frame on return, as of the look that ended: the
+// phone may have answered it with no frame here, so its first press reads it first.
+test('a question kept while the window was hidden reads its owner at its first press', async (t) => {
+    const { r, host, frame, answer, card, press } = quizRoom(t, 2, { asked: false });
+    await until(() => r.reads.length === 1);
+    await quiet();
+    r.setHidden(true);
+    r.rawWs.emit('quiz', { ...frame, type: 'quiz' });
+    answer(1);
+    r.setHidden(false);
+    await quiet();
+    assert.deepEqual([card()?.dataset.state, host.detailReads], ['open', 0], 'drawn at once from its kept frame');
+    await press(0);
+    assert.deepEqual([host.detailReads, host.posts.length, card().dataset.state], [1, 0, 'answered']);
+});
+
+// A Project's form stays usable while its socket is down, but what it shows may be old: a press reads its question first.
+test('a Project press while its socket is down reads its question first', async (t) => {
+    const { r, host, answer, card, press } = quizRoom(t, 2);
+    await until(() => r.reads.length === 1);
+    await quiet();
+    r.disconnect();
+    answer(1);
+    await press(0);
+    assert.deepEqual([host.detailReads, host.posts.length, card().dataset.state], [1, 0, 'answered']);
+});
+
+// A room mounted in a hidden window is live but reads no state until shown. One that leaves before then lets that wait
+// go: nothing it owed reads later by itself; back and shown, it reads once.
+test('a room mounted hidden that leaves before it is shown keeps no state read waiting', async (t) => {
+    const r = makeReconnectRoom(t, { chatId: 2, hidden: true });
+    await until(() => r.reads.length === 1);
+    await quiet();
+    const before = r.stateReads();
+    r.instance.leave(); r.ws.pause();
+    r.setHidden(false);
+    await quiet();
+    assert.equal(r.stateReads(), before, 'away, it reads no state when the window is shown');
+    r.instance.stay(); r.ws.resume();
+    await quiet();
+    assert.equal(r.stateReads(), before + 1, 'back, its return reads the state once');
+    r.setHidden(true);
+    r.setHidden(false);
+    await quiet();
+    assert.equal(r.stateReads(), before + 1, 'no read it owed before it left comes later');
+});
+
+// Mounted in a window already hidden (no visibilitychange), or back from away while it still is, the room keeps its own
+// frames undrawn and its return's open with them; shown, they are drawn at once, before any read, and the open reads.
+for (const [room, chatId] of [['Main', 1], ['a Project', 2]]) test(`${room} mounted or back in a hidden window keeps its frames until shown`, async (t) => {
+    const r = makeReconnectRoom(t, { chatId, hidden: true });
+    await until(() => r.reads.length === 1);
+    await quiet();
+    const address = n => `row:${chatId}@${ts(n)}#00000000000${n}`;
+    const holding = word => r.messages.querySelectorAll('.chat-bubble').filter(node => node.innerHTML.includes(word));
+    const answer = (n, content) => r.rawWs.emit('chat', { role: 'assistant', chat_id: chatId, content, ts: ts(n),
+        row_address: address(n), task_id: `root-${n}`, root_task_id: `root-${n}` });
+    assert.equal(r.ws.holding, true, 'mounted hidden, it holds');
+    answer(2, 'Said while mounted hidden');
+    await quiet();
+    assert.equal(holding('Said while mounted hidden').length, 0, 'kept, not drawn');
+    let release = r.hold('newest');
+    r.setHidden(false);
+    assert.equal(holding('Said while mounted hidden').length, 1, 'shown, drawn before any read');
+    release();
+    await new Promise(resolve => setTimeout(resolve, 1100));
+    const reads = r.reads.length;
+    r.setHidden(true);
+    r.instance.leave(); r.ws.pause();
+    assert.equal(r.ws.holding, false, 'away, it keeps nothing');
+    r.instance.stay(); r.ws.resume();
+    answer(3, 'Said while back but hidden');
+    await new Promise(resolve => setTimeout(resolve, 800));
+    assert.deepEqual([r.ws.holding, r.reads.length, holding('Said while back but hidden').length], [true, reads, 0],
+        'back while hidden: its open and frames wait, nothing read');
+    release = r.hold('newest');
+    r.setHidden(false);
+    assert.equal(holding('Said while back but hidden').length, 1, 'shown, drawn before its read');
+    await until(() => r.reads.length === reads + 1);
+    assert.equal(r.reads.at(-1).mode, 'newest');
+    release();
+    await quiet();
+});
+
+// A press whose question read is still out when the owner leaves the room (another room chosen, the window still
+// focused) sends nothing, whatever the read then finds; back, a fresh press reads again and sends once if still open.
+for (const [room, chatId] of [['Main', 1], ['a Project', 2]]) for (const elsewhere of [true, false]) test(`${room}: a press whose read outlives a leave sends nothing (${
+    elsewhere ? 'answered on another client meanwhile' : 'still open'})`, async (t) => {
+    const { r, host, answer, card, press, hold } = quizRoom(t, chatId, { live: true });  // its focus's read may land after
+    await until(() => r.reads.length === 1);
+    await quiet();
+    r.setFocused(false); r.setFocused(true);
+    const open = hold();
+    await press(0);
+    r.instance.leave(); r.ws.pause();
+    if (elsewhere) answer(1);
+    open(); host.gate = null;
+    await quiet();
+    assert.deepEqual([host.detailReads, host.posts.length], [1, 0], 'a check its leave ended sends nothing');
+    r.instance.stay(); r.ws.resume();
+    await quiet();
+    if (card().dataset.state === 'open') await press(0);
+    await quiet();
+    assert.deepEqual([host.posts.length, host.quiz.answered_index], elsewhere ? [0, 1] : [1, 0]);
+});
+
+const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+// A card a history read drew is trusted from when that read began: one begun before a look-away and answered after it
+// proves nothing about the return, so the first press reads its question (Astra, RC2: it was trusted from its drawing).
+for (const [room, chatId] of [['Main', 1], ['a Project', 2]]) test(`${room}: a card drawn by a read begun before a look-away reads its question at the press`, async (t) => {
+    const { r, host, frame, card, press, settles } = quizRoom(t, chatId, { asked: false });
+    await until(() => r.reads.length === 1);
+    await quiet();
+    r.rows.push({ ...frame, quiz: { ...frame.quiz, state_verified: true }, history_id: 'chat:2', history_position: { source: 'chat', offset: 2 } });
+    const release = r.hold('after');
+    const reading = r.instance.refreshHistory({ revision: 2 });
+    r.setFocused(false); r.setFocused(true);
+    release();
+    await reading;
+    await quiet();
+    assert.ok(card(), 'drawn');
+    await press(0);
+    assert.equal(host.detailReads, 1, 'the press reads its question first');
+    await settles(false);
+});
+
+// The owner's own desktop: the window stays on screen behind another app's, so only its focus goes. What came meanwhile
+// was drawn live; an older row corrected meanwhile reaches it by one quiet whole read on focus. A blur and a hide of one
+// look-away read once, and focus moving into a frame of this page is no look-away.
+for (const [room, chatId] of [['Main', 1], ['a Project', 2]]) test(`${room}: focus back on a window left on screen reads its page once, quietly`, async (t) => {
+    const first = `row:${chatId}@${ts(1)}#000000000001`;
+    const r = makeReconnectRoom(t, { chatId, initialRows: [{ role: 'assistant', chat_id: chatId, text: 'First words',
+        content: 'First words', ts: ts(1), history_id: 'chat:1', history_position: { source: 'chat', offset: 1 }, row_address: first,
+        task_id: 'root-1', root_task_id: 'root-1' }] });
+    await until(() => r.reads.length === 1);
+    await quiet();
+    const holding = word => r.messages.querySelectorAll('.chat-bubble').filter(node => node.querySelector('.message')?.innerHTML.includes(word));
+    r.setFocused(false);
+    r.rows.push({ role: 'assistant', chat_id: chatId, text: 'Corrected words', content: 'Corrected words', ts: ts(2),
+        history_id: 'chat:2', history_position: { source: 'chat', offset: 2 }, row_address: `row:${chatId}@${ts(2)}#000000000002`,
+        version_of: { address: first, version: 2 }, task_id: 'root-1', root_task_id: 'root-1' });
+    r.setFocused(true);
+    await pause(1100);
+    assert.deepEqual(r.reads.slice(1).map(({ mode, reason }) => [mode, reason]), [['newest', 'resume']], 'one whole read');
+    assert.notEqual(r.status(), 'Updating…', 'quiet');
+    assert.deepEqual([holding('Corrected words').length, holding('First words').length], [1, 0], 'the correction, in its place');
+    r.setFocused(false); r.setHidden(true); r.setHidden(false); r.setFocused(true);
+    await pause(1100);
+    assert.equal(r.reads.length, 3, 'a blur, a hide, a show and a focus: one look-away, one read');
+    globalThis.document.activeElement = { tagName: 'IFRAME' };
+    r.setFocused(false); r.setFocused(true);
+    await pause(1100);
+    assert.equal(r.reads.length, 3, 'focus into a frame of this page reads nothing');
+    r.setFocused(false);
+    await quiet();
+    r.setFocused(true);  // an app switch can leave the inner frame as the activeElement
+    await until(() => r.reads.length === 4);
+    assert.equal(r.reads.at(-1).reason, 'resume');
+    globalThis.document.activeElement = null;
+});
+
+test('Main return starts the whole read before a state snapshot can ask history to certify an unread revision', async (t) => {
+    const r = makeReconnectRoom(t, { chatId: 1 });
+    await until(() => r.instance.hasPaintedHistory());
+    const source = readFileSync(new URL('../app.js', import.meta.url), 'utf8');
+    const functions = ['mainOnScreen', 'observeMainRevision', 'mergeMainSeenRevision', 'markMainViewed', 'acknowledgeMainAfterPaint']
+        .map(name => source.match(new RegExp(`^(?:async )?function ${name}\\([^\\n]*\\{[\\s\\S]*?^}`, 'm'))[0]);
+    const posts = [], state = { activePage: 'chat', mainVisibleRevision: 1, mainSeenRevision: 1, mainSeenLoaded: true };
+    const takeState = vm.runInNewContext(`let mainOpening = false, mainPaintRequest = null, mainBaselineRevision = 1;\n${functions.join('\n')}\nobserveMainRevision`, {
+        state, navState: { activeProjectId: null }, document, mainChat: r.instance, console,
+        noteReadAhead() {}, refreshSharedProjectSeen() {}, updateUnreadBadge() {}, ownerReads: () => true,
+        mainUnreadCount: () => state.mainVisibleRevision - state.mainSeenRevision,
+        fetchJson: async (_url, init) => { const body = JSON.parse(init.body); posts.push(body.main_seen_revision); return body; },
+    });
+    r.setHidden(true);
+    r.pushAssistant(2, { row_address: `row:1@${ts(2)}#aa0000000002` });
+    r.rawWs.emit('chat', { ...r.rows.at(-1), history_id: undefined, history_position: undefined });
+    takeState(2);  // the server can say it was saved while this window is hidden
+    assert.deepEqual(posts, []);
+    const held = r.reads.length;
+    // A stale arrivals cursor is not reusable: a delta from before this return would require a whole repair.
+    r.setWindow((mode, rows) => mode === 'after' && rows.length ? { latest_message: null } : { complete: mode === 'newest' });
+    r.setHidden(false);
+    assert.ok(r.messages.children.some(row => row.innerHTML.includes('msg 2')), 'already drawn before state or history answers');
+    takeState(2);  // the show’s /api/state answer offers the receipt independently
+    await pause(850);
+    assert.deepEqual(posts, [2], JSON.stringify(r.reads));
+    assert.deepEqual(r.reads.slice(held).map(({ mode, reason }) => [mode, reason]),
+        [['newest', 'resume'], ['after', 'read_receipt']], 'one whole and one cheap confirmation');
+});
+
+// An old final with no key of its own, kept while hidden and drawn on return, may come again (a redelivery): it is the
+// row already shown and ends no turn sent since (Astra, RC2: it cleared that send's Sending before dedupe).
+for (const [room, chatId] of [['Main', 1], ['a Project', 2]]) test(`${room}: an old final delivered again after a return ends no later send`, async (t) => {
+    const r = makeReconnectRoom(t, { chatId });
+    await until(() => r.reads.length === 1);
+    await quiet();
+    const final = { type: 'chat', role: 'assistant', chat_id: chatId, content: 'Old final', ts: ts(3),
+        row_address: `row:${chatId}@${ts(3)}#000000000003` };
+    r.setHidden(true);
+    r.rawWs.emit('chat', final);
+    r.setHidden(false);
+    await quiet();
+    r.send('A new question');
+    await quiet();
+    const sending = r.status();
+    r.rawWs.emit('chat', final);
+    await quiet();
+    assert.equal(r.status(), sending, 'the new send keeps its state');
+    assert.equal(r.messages.querySelectorAll('.chat-bubble').filter(node => node.innerHTML.includes('Old final')).length, 1);
+});
+
+test('Main: re-delivering the same stored final before its text correction does not end a new send', async (t) => {
+    const r = makeReconnectRoom(t, { chatId: 1 });
+    await until(() => r.instance.hasPaintedHistory());
+    const stem = `row:1@${ts(2)}#`;
+    const revised = { role: 'assistant', stored_history_id: 'chat:2', row_address: `${stem}aaaa00000002`, text: 'Revised reply' };
+    r.pushAssistant(2, revised);
+    r.setHidden(true); r.setHidden(false);
+    await until(() => r.reads.length === 2);
+    await quiet();
+    const bubbles = () => r.messages.querySelectorAll('.chat-bubble').filter(n => n.dataset.rowAddress?.startsWith(stem));
+    assert.deepEqual(bubbles().map(n => n.dataset.rowAddress), [revised.row_address]);
+    r.send('Next question'); await quiet();
+    const sending = r.status();
+    const old = { ...r.rows.at(-1), history_id: undefined, row_address: `${stem}bbbb00000002`, content: 'Old reply' };
+    r.rawWs.emit('chat', old); await quiet();
+    assert.equal(r.status(), sending);
+    assert.equal(bubbles().length, 1);
+    r.rawWs.emit('chat', { ...old, stored_history_id: 'chat:3', row_address: `${stem}cccc00000002`, content: revised.text });
+    await quiet();
+    assert.notEqual(r.status(), sending, 'a different append, even at the same time and with equal text, can end the turn');
+    assert.equal(bubbles().length, 2);
+});
+
+for (const chatId of [1, 2]) test(`room ${chatId}: hidden routing receipts only count if the room can apply them`, async (t) => {
+    const r = makeReconnectRoom(t, { chatId });
+    await until(() => r.instance.hasPaintedHistory());
+    const owner = (id, source, at) => ({ role: 'user', chat_id: source, client_message_id: id,
+        row_address: `row:${source}@${ts(at)}#abcd0000000${at}`, ts: ts(at), content: `Owner ${id}` });
+    const mounted = owner('already-shown', 8, 2);
+    const justArrived = owner('received-during-hide', chatId, 3);
+    if (chatId === 2) r.rawWs.emit('chat', { ...mounted, also_rooms: [chatId] });
+    const ack = (row, target) => r.rawWs.emit('message_annotation', { annotation_type: 'routing_ack',
+        chat_id: row.chat_id, client_message_id: row.client_message_id, source_row_address: row.row_address,
+        ...(chatId === 1 && row.chat_id !== 1 ? { project_thread: true } : {}),
+        status: 'scheduled', action: 'promote_chat_to_task', target });
+    const note = id => r.messages.querySelectorAll('.chat-bubble').find(n => n.dataset.clientMessageId === id)
+        ?.querySelector('.msg-routing-annotation');
+    t.after(r.hold('newest'));
+    r.setHidden(true);
+    r.rawWs.emit('chat', justArrived);
+    ack(justArrived, 'new-target');
+    ack(mounted, 'mounted-target');  // a Project can apply a foreign ack to its exact mounted row
+    for (let i = 0; i < 501; i += 1) ack(owner(`foreign-${i}`, 9, 4), `other-target-${i}`);
+    r.rawWs.emit('chat', { role: 'assistant', chat_id: chatId, content: 'Ready before history', ts: ts(5) });
+    r.setHidden(false);
+    assert.ok(note(justArrived.client_message_id), 'the addressed owner row and its ack from this hold are painted together');
+    if (chatId === 2) assert.ok(note(mounted.client_message_id));
+    assert.ok(r.messages.children.some(node => node.innerHTML.includes('Ready before history')));
+    // The quiet read can start in this turn; its result is held back until after these assertions.
+});
+
+// A text revision changes the address digest, not the append's physical identity. A different row at the same
+// timestamp keeps its own identity. The revised text owns the original node, even across a repeat of the first frame.
+for (const hidden of [true, false]) test(`Main: a host notice corrected before its first read keeps one node (${hidden ? 'hidden' : 'shown'})`, async (t) => {
+    const r = makeReconnectRoom(t, { chatId: 1 });
+    await until(() => r.reads.length === 1);
+    await quiet();
+    const notice = { role: 'system', system_type: 'host_notice', chat_id: 1, ts: ts(4), row_address: `row:1@${ts(4)}#000000000004`,
+        stored_history_id: 'chat:2', content: 'Notice, first words' };
+    const neighbour = { ...notice, row_address: `row:1@${ts(4)}#000000000006`, stored_history_id: 'chat:3', content: 'Different notice' };
+    const replies = [5, 6].map(n => ({ role: 'assistant', chat_id: 1, content: 'Same reply', ts: ts(n), row_address: `row:1@${ts(n)}#00000000000${n}` }));
+    if (hidden) r.setHidden(true); else r.setFocused(false);
+    for (const frame of [notice, neighbour, ...replies]) r.rawWs.emit('chat', { type: 'chat', ...frame });
+    [{ ...notice, row_address: `row:1@${ts(4)}#000000000005`, content: 'Notice, corrected' }, neighbour, ...replies].forEach((row, i) => r.rows.push({ ...row, text: row.content,
+        history_id: `chat:${i + 2}`, history_position: { source: 'chat', offset: i + 2 } }));
+    if (hidden) r.setHidden(false); else r.setFocused(true);
+    const bubbles = () => r.messages.querySelectorAll('.chat-bubble');
+    const [original] = bubbles().filter(node => node.dataset.rowAddress === notice.row_address);
+    assert.ok(original, 'the unconfirmed live words are visible before HTTP');
+    assert.equal(original.dataset.historyId, undefined, 'the live delivery has no read coverage');
+    await pause(1100);
+    await quiet();
+    assert.equal(r.reads.length, 2);
+    r.rawWs.emit('chat', { type: 'chat', ...notice });
+    const revised = `row:1@${ts(4)}#000000000005`;
+    assert.equal(bubbles().find(node => node.dataset.rowAddress === revised), original);
+    assert.match(original.querySelector(':scope > .message').innerHTML, /Notice, corrected/);
+    assert.deepEqual(bubbles().filter(node => node.dataset.rowAddress?.startsWith(`row:1@${ts(4)}#`))
+        .map(node => node.dataset.rowAddress), [revised, neighbour.row_address]);
+    assert.equal(bubbles().filter(node => node.innerHTML.includes('Same reply')).length, 2);
+});
+
+// Carbon, RC2: a hidden window kept the host's echo of the owner's own send undrawn, and a close (or its bound) then
+// dropped it; the reconnect's newest page no longer held that row, so the saved send said "Not confirmed as saved" and
+// offered Send again. The echo settles the send the moment it comes; the row itself is drawn on return.
+for (const [room, chatId] of [['Main', 1], ['a Project', 2]]) for (const how of ['a close', 'its bound']) {
+    test(`${room}: a send saved while the window is hidden stays saved through ${how}`, async (t) => {
+        const r = makeReconnectRoom(t, { chatId });
+        await until(() => r.reads.length === 1);
+        await quiet();
+        const cmid = r.send('Saved while hidden');
+        await quiet();
+        const mine = () => r.messages.querySelectorAll('.chat-bubble').find(n => n.dataset.clientMessageId === cmid);
+        const doubt = () => [mine()?.querySelector('[data-ingress-unconfirmed]') ? 'doubt' : '',
+            ...(mine()?.querySelectorAll('[data-unconfirmed-action]') || []).map(b => b.dataset.unconfirmedAction)].filter(Boolean);
+        r.setHidden(true);
+        r.rawWs.emit('chat', { type: 'chat', role: 'user', chat_id: chatId, content: 'Saved while hidden', source: 'web',
+            client_message_id: cmid, sender_session_id: mine().dataset.senderSessionId, ingress_accepted: true,
+            ingress_dispatched: true, ts: ts(2), row_address: `row:${chatId}@${ts(2)}#0000000000a2` });
+        if (how === 'a close') { r.disconnect(); r.reconnect(); }
+        else for (let i = 0; i < 501; i += 1) r.rawWs.emit('chat', { type: 'chat', role: 'assistant', chat_id: chatId,
+            content: `Flood ${i}`, ts: ts(3), task_id: 'root-3', root_task_id: 'root-3' });
+        assert.deepEqual(doubt(), [], 'hidden: settled, no doubt');
+        r.setHidden(false);  // its newest page does not hold the row
+        await pause(1100);
+        await quiet();
+        assert.ok(mine(), 'the sent words stay');
+        assert.deepEqual(doubt(), [], 'no "Not confirmed as saved", no Send again');
+    });
+}
+
+// Main kept, while hidden, a Project question's pointer and then that question's answer on the phone: shown, it draws
+// the pointer answered (Astra, RC2: the answer was not kept, its pointer standing open).
+test('Main: a Project question pointer kept while hidden takes the answer kept after it', async (t) => {
+    const r = makeReconnectRoom(t, { chatId: 1 });
+    await until(() => r.reads.length === 1);
+    await quiet();
+    r.setHidden(true);
+    r.rawWs.emit('chat', { type: 'chat', role: 'system', system_type: 'project_question_pointer', chat_id: 1, task_id: 't-9',
+        quiz_id: 'qz-9', project_id: 'p1', project_chat_id: 23, project_name: 'Storage', ts: ts(4), quiz_state: 'open',
+        question: 'Merge now?', options: ['Yes', 'No'], row_address: `row:1@${ts(4)}#000000000004` });
+    r.rawWs.emit('quiz_state', { type: 'quiz_state', task_id: 't-9', quiz_id: 'qz-9', state: 'answered', answered_index: 1 });
+    r.setHidden(false);
+    await quiet();
+    const card = r.messages.querySelector('.chat-quiz-card');
+    assert.ok(card, 'the pointer is drawn');
+    assert.equal(card.dataset.state, 'answered');
 });
 
 test('late preferences expand displayed non-explicit child cards without re-reading and newest response wins', async (t) => {

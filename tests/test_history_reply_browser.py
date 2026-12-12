@@ -20,6 +20,7 @@ from ouroboros.project_dialogue import build_owner_message_ref
 from ouroboros.projects_registry import bind_task_to_project, create_project
 from tests import _room_browser_shared as room_browser
 from tests._shared import producer_evidence_dir
+from tests._task_map_shared import pick_on_map
 from tests.test_chat_history_paging_browser import _FRAMES, _idle, _open, _open_project, _result, _step
 from tests.test_ui_smoke_playwright import direct_server_with_data as direct_server_with_data
 from tests.ui_chat_viewport_smoke import _CAPTURE_TEST_SOCKET, _SETTLE_RESTORE_FRAMES, _emit_ws_frame
@@ -1109,7 +1110,16 @@ def _search_both_themes(page, path):
 def test_ctrl_f_finds_saved_messages_of_the_room_in_front_and_lands_on_them(direct_server_with_data, browser_engine, tmp_path):
     from playwright.sync_api import sync_playwright
 
-    room = _seed_search_rooms(direct_server_with_data["data_dir"])
+    root = direct_server_with_data["data_dir"]
+    room = _seed_search_rooms(root)
+    parcel_words = "The parcel is ready for pickup."
+    for minute, payload in enumerate((
+        {"type": "project_notice", "source": "parcel-note", "client_message_id": "project-notice:fixture",
+         "text": "Notice · parcel-note", "agent_note_text": parcel_words},
+        {"text": "The parcel room is open."},
+    ), 6):
+        ds.append(root, "chat", {"chat_id": room["chat_id"], "ts": (SEARCH_START + timedelta(days=1, minutes=minute)).isoformat(),
+                                 "direction": "system", "role": "system", **payload}, feed=True)
     shots = _search_evidence(tmp_path)
     errors = []
     with sync_playwright() as pw:
@@ -1214,6 +1224,14 @@ def test_ctrl_f_finds_saved_messages_of_the_room_in_front_and_lands_on_them(dire
                 assert marks["in"] == {"along the alders": "chat-quiz-option-detail",
                                        "Nesting season": "chat-quiz-stake", "Weir": "chat-quiz-option-label"}[words], marks
             _search_both_themes(page, shots / f"{browser_engine}-project-question-landed.png")
+            # The same search and real history distinguish a signed note from an ordinary System row.
+            page.fill(f"{panel} .chat-find-input", "parcel")
+            _wait_search_results(page, panel, 2)
+            results = page.locator(f"{panel} .chat-find-result")
+            assert results.locator(".chat-find-author").all_text_contents() == [
+                "System", 'Program "parcel-note" (host-signed skill)']
+            assert parcel_words in results.locator(".chat-find-snippet").nth(1).inner_text()
+            _search_both_themes(page, shots / f"{browser_engine}-project-notice-search.png")
             page.keyboard.press("Escape")
             assert not _search_state(page, panel)["open"]
             assert page.locator(feed).is_visible(), "Esc closed the search, not the Project"
@@ -2598,6 +2616,8 @@ def test_reply_to_child_narration_and_final_report_live_and_reloaded(direct_serv
             parent = page.locator(f'{feed} .chat-live-card[data-task-id="parent-work"]')
             if parent.get_attribute("data-expanded") != "1":
                 page.locator(f'{feed} .chat-live-card[data-task-id="parent-work"] > .chat-live-summary-button [data-live-disclosure]').click()
+            # The reader reaches the helper through the open team's map; its card is then the one read under it.
+            pick_on_map(page, "child-work", within=feed)
             child = page.locator(f'{feed} .chat-live-card[data-task-id="child-work"]')
             expect(child).to_be_visible()
 
@@ -2727,6 +2747,8 @@ def test_reply_to_child_narration_and_final_report_live_and_reloaded(direct_serv
                 "content": live_narr_saved["text"], "ts": live_narr_saved["ts"],
                 "row_address": live_narr_addr, **live_lineage,
             })
+            # A helper that joins a running team stands on its map as a newcomer; the reader picks it to read it.
+            pick_on_map(page, "live-child", within=feed)
             live_card = page.locator(f'{feed} .chat-live-card[data-task-id="live-child"]')
             expect(live_card).to_be_visible()
             if live_card.get_attribute("data-expanded") != "1":
@@ -2913,6 +2935,8 @@ def test_quote_of_evolved_system_card_row_lands_on_exact_earlier_words_and_keeps
                 parent_btn.click()
             child = page.locator(f'{feed} .chat-live-card[data-task-id="child-ev"]')
             adj = page.locator(f'{feed} .chat-live-card[data-task-id="child-adj"]')
+            # The helper is read from its map first (the neighbour stays unpicked); the quote landings below open it themselves.
+            pick_on_map(page, "child-ev", within=feed)
             child.locator('> .chat-live-summary-button [data-live-disclosure]').click()
             timeline = child.locator('> [data-live-timeline]')
             expect(timeline.locator(f'.chat-live-line[data-row-address={json.dumps(addr_v2)}]')).to_be_visible()

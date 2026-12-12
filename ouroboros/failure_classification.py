@@ -727,3 +727,82 @@ def vendor_retry_after_wait(
     if other_clean is False or raw_sec > cap or remaining > cap or getattr(ctx, "route_wait_on_primary", False):
         return min(remaining, _MAX_RETRY_AFTER_SEC)
     return None
+
+
+RETRYABLE_PROVIDER_MARKERS = (
+    "rate limit", "rate_limit", "timeout", "temporarily", "server error", "502", "503", "504",
+)
+RATE_LIMIT_TEXT_MARKERS = (
+    "rate limit", "rate_limit", "tokens per minute", "requests per minute", "token per minute", "request per minute",
+)
+# Short markers count only as whole tokens, so "1004290 tokens" or "req_1f429ab0" is not a rate limit.
+RATE_LIMIT_TEXT_PATTERN = re.compile(r"(?<![a-z0-9])(?:429|tpm|rpm)(?![a-z0-9])")
+# Second code is OpenRouter's 402 for money held by requests still in flight (limits page 13 Nov 2026): a pause.
+RETRYABLE_PROVIDER_CODES = frozenset({"rate_limit_exceeded", "openrouter_in_flight_budget"})
+RECEIVED_SERVER_CODES = frozenset({
+    "server_is_overloaded", "server_overloaded", "overloaded_error", "service_unavailable_error", "server_error",
+})
+_GENERIC_BAD_REQUEST_WRAPPERS = frozenset({
+    "badrequest", "badrequesterror", "invalidrequest", "invalidrequesterror", "error",
+})
+
+
+def is_rate_limit_text(text: str) -> bool:
+    low = str(text or "").lower()
+    return any(marker in low for marker in RATE_LIMIT_TEXT_MARKERS) or bool(RATE_LIMIT_TEXT_PATTERN.search(low))
+
+
+def exception_status_code(exc: Exception) -> Optional[int]:
+    for attr in ("status_code", "status", "code"):
+        value = getattr(exc, attr, None)
+        if isinstance(value, int):
+            return value
+        if isinstance(value, str) and value.isdecimal():  # int() reads every decimal digit, no other
+            return int(value)
+    response = getattr(exc, "response", None)
+    value = getattr(response, "status_code", None)
+    if isinstance(value, int):
+        return value
+    capture = getattr(exc, "physical_attempt_capture", None)
+    value = getattr(capture, "provider_status_code", None)
+    return value if isinstance(value, int) else None
+
+
+def provider_code_kind(provider_code: str, non_retryable_markers: Mapping[str, Tuple[str, ...]]) -> str:
+    code = str(provider_code or "").strip().lower()
+    if not code:
+        return ""
+    for kind, markers in non_retryable_markers.items():
+        if code == kind:
+            return kind
+        for marker in markers:
+            normalized = str(marker).lower()
+            if code == normalized or (not normalized.isdigit() and normalized in code):
+                return kind
+    return ""
+
+
+def exception_provider_code(
+    values: list[str],
+    body_values: list[str],
+    size_family: bool,
+    *,
+    structured_overflow_codes: Any,
+    non_retryable_markers: Mapping[str, Tuple[str, ...]],
+) -> str:
+    """The failure's leading typed value: a size code inside the client family, a retryable code, else the first
+    named code the classifier types."""
+    def generic(value: str) -> bool:
+        return value == "400" or value.lower().replace("_", "").replace("-", "").replace(" ", "") in _GENERIC_BAD_REQUEST_WRAPPERS
+
+    for wanted in ((structured_overflow_codes,) if size_family else ()) + (RETRYABLE_PROVIDER_CODES,):
+        for value in values:
+            if value.lower() in wanted:
+                return value
+    for value in values:
+        if not value.isdigit() and not generic(value) and provider_code_kind(value, non_retryable_markers):
+            return value
+    if body_values and all(generic(value) for value in body_values):
+        return ""
+    return values[0] if values else ""
+

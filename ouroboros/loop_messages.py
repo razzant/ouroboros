@@ -5,7 +5,7 @@ Extracted from loop.py (v7 L-B split); loop.py re-exports every name."""
 
 from __future__ import annotations
 
-from ouroboros.context_budget import HOST_CONTEXT_KIND_KEY, HOST_TEXT_SHA_KEY, QUOTE_HANDLES_KIND, bound_host_row
+from ouroboros.context_budget import HOST_CONTEXT_KIND_KEY, HOST_TEXT_SHA_KEY, bound_host_row
 from ouroboros.context_view_facts import CONTEXT_FACTS_NAME, FRESH_FACTS_KEY, size_refusal
 from ouroboros.config import runtime_setting
 
@@ -28,7 +28,6 @@ from ouroboros.utils import sanitize_tool_result_for_log
 
 
 log = logging.getLogger("ouroboros.loop")
-_BINDING = (HOST_CONTEXT_KIND_KEY, HOST_TEXT_SHA_KEY)  # a host row's type and its text's binding
 
 # Closed set of typed source-acknowledgement refusals (never model prose).
 ACK_OWNER_INPUT_UNREAD = "owner_input_unread"
@@ -101,10 +100,10 @@ def _extract_plain_text_from_content(content: Any) -> str:
 
 
 def _append_or_merge_user_message(
-    messages: List[Dict[str, Any]], text: str, *, slot: Any = None, kind: str = "", bound: str = "",
+    messages: List[Dict[str, Any]], text: str, *, slot: Any = None, kind: str = "", bound: bool = False,
 ) -> None:
     """Append a user message, merging only when its tail is known unsent (``kind``: typed, never merged; ``bound``:
-    host state that merges as untyped text does and otherwise stands as its typed row, bound to its text)."""
+    that typed row is also bound to its text)."""
     _append_or_merge_user_content(messages, text, slot=slot, kind=kind, bound=bound)
 
 
@@ -124,7 +123,7 @@ def _evict_stale_image_blocks(messages, *, incoming=0, owner_mode="max"):
 
 def _append_or_merge_user_content(
     messages: List[Dict[str, Any]], content: Any, *, slot: Any = None, kind: str = "", stamp: Any = None,
-    bound: str = "",
+    bound: bool = False,
 ) -> None:
     """Append user content without flattening multipart blocks.
 
@@ -133,15 +132,13 @@ def _append_or_merge_user_content(
     proves the tail absent; an unknown or sent tail stays intact. ``kind`` types
     the row at delivery (``context_budget.OWNER_WORDS_KIND``): a typed row is its
     own row, and nothing merges into a typed tail, so provenance never has to be
-    recovered from text. ``stamp`` (else ``slot``) receives the eviction's origin. ``bound``: a host row whose
-    merge is decided as for untyped content; a row of its own is typed and bound to its text (``bound_host_row``),
-    and later text merges into it as into an untyped tail, which it then is again.
+    recovered from text. ``stamp`` (else ``slot``) receives the eviction's origin. ``bound``: that typed row is
+    also bound to its text (``bound_host_row``), so a reader can prove no words joined it.
     """
     from ouroboros.context_compaction import _capsule_metadata
 
     tail = messages[-1] if messages and not _capsule_metadata(messages[-1])[0] else {}  # a capsule is one block
-    plain = set(tail) <= {"role", "content"} or (  # the one bound kind that merges (``loop_round_limits``)
-        tail.get(HOST_CONTEXT_KIND_KEY) == QUOTE_HANDLES_KIND and set(tail) <= {"role", "content", *_BINDING})
+    plain = set(tail) <= {"role", "content"}
     from ouroboros.transcript_prefix import sanction_rewrite, unsent_in_previous_send
 
     if isinstance(content, list) and any(
@@ -151,7 +148,7 @@ def _append_or_merge_user_content(
             sanction_rewrite(stamp or slot, "image_eviction")
     if kind or not (messages and tail.get("role") == "user" and unsent_in_previous_send(slot, tail) and plain):
         # Typed words, unknown or sent content, any typed tail and a capsule stay intact (slot-less producers too).
-        messages.append(bound_host_row(bound, content) if bound and isinstance(content, str) else
+        messages.append(bound_host_row(kind, content) if bound and kind and isinstance(content, str) else
                         {"role": "user", **({HOST_CONTEXT_KIND_KEY: kind} if kind else {}), "content": content})
         return
     prior = messages[-1].get("content")
@@ -166,44 +163,8 @@ def _append_or_merge_user_content(
     from ouroboros.context_assembly_trace import move_contributions
 
     prior_row = messages[-1]
-    messages[-1] = {**{key: value for key, value in prior_row.items() if key not in _BINDING}, "content": merged}
+    messages[-1] = {**prior_row, "content": merged}
     move_contributions(slot, prior_row, messages[-1])
-
-
-def _append_reply_context(messages, target, owner_ctx, *, root=None, owner_row=None):
-    from ouroboros.chat_uploads import attachment_reply_context
-    from ouroboros.context_budget import REPLY_CITATION_KIND, REPLY_SOURCE_SHA_KEY, host_row_intact
-    from ouroboros.dialogue_provenance import excerpt_citation, program_reply_text
-
-    if program := program_reply_text(target, root=root, owner_row=owner_row, room=getattr(owner_ctx, "current_chat_id", None)):
-        messages.append(bound_host_row(REPLY_CITATION_KIND, program))
-    elif not (citation := excerpt_citation(target)):
-        if source := attachment_reply_context(target):
-            messages.append(bound_host_row(REPLY_CITATION_KIND, source))
-    else:
-        from ouroboros.owner_words import attachments_line
-
-        # The full source is a host row of its own, bound to its exact text (address, author, words and files). A later
-        # citation of the same source adds only its own selection while a row bound to that same text is still exactly as
-        # produced; with no such proof (a file known later, a read that now succeeds) the source is shown whole again.
-        source = bound_host_row(REPLY_CITATION_KIND, "\n".join(part for part in (
-            f"[Full source from {target.get('author') or 'author not recorded'} at {target['address']}]",
-            target["text"] or "(source unavailable)", attachments_line(target.get("attachments"))) if part))
-        if not any(row.get(HOST_CONTEXT_KIND_KEY) == REPLY_CITATION_KIND
-                   and row.get(HOST_TEXT_SHA_KEY) == source[HOST_TEXT_SHA_KEY] and host_row_intact(row) for row in messages):
-            messages.append(source)
-        _loop()._append_or_merge_user_message(messages, citation, slot=owner_ctx, kind=REPLY_CITATION_KIND)
-        messages[-1][REPLY_SOURCE_SHA_KEY] = source[HOST_TEXT_SHA_KEY]
-
-
-def _append_addressed_reply_context(messages, owner_ctx, drive_root, reference, *, owner_row=None):
-    """Cite the addressed row for direct input and program notes in the same room store."""
-    from ouroboros.owner_words import reply_target
-
-    root = getattr(owner_ctx, "budget_drive_root", None) or drive_root
-    target = (owner_row or {}).get("_owner_reply_target") or reply_target(root, reference)
-    _append_reply_context(messages, target, owner_ctx, root=root, owner_row=owner_row)
-    return target
 
 
 def _owner_marked_content(content: Any) -> Any:
@@ -370,8 +331,8 @@ def restore_acknowledged_task_mail(ctx, drive_root, messages, seen):
             seen.add(mid)  # suppress receipts' duplicate views; the durable ACK already exists
 
 
-def _initialize_owner_directives(ctx: Any, messages: List[Dict[str, Any]]) -> None:
-    """Capture the run's first user turn before system notices are added.
+def _initialize_owner_directives(ctx: Any, messages: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """Capture the run's first user turn before system notices are added; the opening Reply's target it read, if any.
 
     Drafted and continued work seed the retained owner corpus. Ordinary stamped first
     turns are ``initial_user`` (``run_origin``'s ``owner_ingress``). Unstamped turns
@@ -455,6 +416,7 @@ def _initialize_owner_directives(ctx: Any, messages: List[Dict[str, Any]]) -> No
         _loop()._record_owner_directive(ctx, source=PLACE_CONFIRMED, content=words, carried=True, **place_row_facts(
             event.get("conversation_id"), event.get("message"), source=event_reader(getattr(ctx, "task_id", ""))),
             msg_id=f"chat {focus.get('room_chat_id')} / {event.get('source_event_id') or ''}")
+    target = None
     for message in messages:
         if isinstance(message, dict) and str(message.get("role") or "") == "user":
             # The door's stamp names who started the run; a control's prompt is the host's words even then.
@@ -487,6 +449,7 @@ def _initialize_owner_directives(ctx: Any, messages: List[Dict[str, Any]]) -> No
                                             attachments=snapshot.get("attachments"), reply_to=target or None)
             break
     schedule_text()
+    return target
 
 
 def owner_source_sha256(ctx: Any) -> str:
@@ -1004,20 +967,20 @@ def _handle_text_response(
 CONTEXT_FACTS_HEADER = "[CONTEXT_FACTS]"
 
 
-def subagents_fact_line() -> str:
-    """The room's current delegation choice belongs only to the round's dynamic tail."""
+def subagents_fact_line(*, main_settings=None) -> str:
+    """Live room choice, or the detached Main meter's captured choice, in the dynamic tail."""
     from ouroboros import config
     from ouroboros.settings_integrity import actor_is_scheduled, live_subagents_mode, room_subagents_mode_applies
     from ouroboros.subagent_runtime import subagents_availability
 
-    if not room_subagents_mode_applies():
+    if main_settings is None and not room_subagents_mode_applies():
         return ""
     try:
-        settings = config.load_settings()
+        settings = config.load_settings() if main_settings is None else main_settings
         if subagents_availability(settings) != "available":
             return "Subagents: Off — off in Settings"
-        mode = live_subagents_mode(settings=settings)
-        if mode == "auto" and actor_is_scheduled():
+        mode = live_subagents_mode(settings=settings, task={"chat_id": 1} if main_settings is not None else None)
+        if mode == "auto" and main_settings is None and actor_is_scheduled():
             return "Subagents: Auto — scheduled work"
         return f"Subagents: {mode.title()} — set by my human for this chat"
     except Exception:
@@ -1067,13 +1030,17 @@ def _build_context_facts(ctx: Any, *, money: Optional[Dict[str, Any]] = None, me
         delta_state["round_limit"] = gloss
     notes = [note for note in (f"largest accepted input {int(accepted):,}" if accepted and accepted != anchor else "",
                                f"refused at ~{int(refused):,}" if refused else "") if note]
-    source = window_fact(getattr(ctx, "context_fit_plan", None), usage.get("_context_response_reserve_tokens")) if measured else ""
+    source = window_fact(getattr(ctx, "context_fit_plan", None), usage.get("_context_response_reserve_tokens"),
+                         record=getattr(ctx, "reference_window", None)) if measured else ""
     evidence = "; ".join(notes) or ("largest accepted input is the anchor" if accepted else ("unmeasured" if not measured else "none on this route"))
     for key, seg, shown in (("mode", mode_seg, None), ("model", model_seg, None),
             ("window", source or ("window unknown" if capacity is None else f"window {int(capacity):,}"), None),
             ("window_evidence", "; ".join(notes), f"window evidence: {evidence}")):
         delta_segment(parts, carried, delta_state, key, seg, shown=shown)
-    parts.extend(filter(None, [memory_facts(getattr(ctx, "context_fit_plan", None), ctx.active_context_mode, ctx.messages)]))
+    memory = memory_facts(getattr(ctx, "context_fit_plan", None), ctx.active_context_mode, ctx.messages,
+                          reference=getattr(ctx, "reference_memory_view", None))
+    if memory:
+        parts.append(memory)
     effective_target = target_input if target_input is not None else target
     capped = False
     if effective_target is not None:
@@ -1124,11 +1091,14 @@ def _build_context_facts(ctx: Any, *, money: Optional[Dict[str, Any]] = None, me
                 floor_suffix = f" (reply floor {floor:,})" if (not input_only and floor != int(reserve or 0)) else ""
                 parts.append(f"target room {-excess:,}{floor_suffix}")
                 delta_state["over_target_active"] = False
-    parts.append("largest by kind " + largest_parts_text(largest_parts(ctx, measured=measured)))
-    from ouroboros.context_compaction import _capsule_metadata
-    # The mind's own folds stay countable to it (17.10.2026: after 42 folds it told the owner it never folded).
-    delta_segment(parts, carried, delta_state, "own_notes",
-                  f"own notes in view {sum(1 for row in ctx.messages if (_capsule_metadata(row)[1] or {}).get('authorship') == 'actor')}")
+    from ouroboros.context_compaction import context_units
+    from ouroboros.tools.compact_context import view_count_facts
+
+    units = context_units(ctx.messages, scope="dialogue")  # one walk for both sizes and fold counts
+    parts.append("largest by kind " + largest_parts_text(largest_parts(ctx, measured=measured, raw_units=units)))
+    own_notes, foldable_turns = view_count_facts(ctx.messages, units)
+    delta_segment(parts, carried, delta_state, "own_notes", own_notes)
+    parts.append(foldable_turns)
     for cf in cache_facts(ctx, now):  # the previous landing and account, history changes, images (C2 S3)
         if cf.startswith("previous usable input cache "):
             delta_segment(parts, carried, delta_state, "prev_cache", cf)

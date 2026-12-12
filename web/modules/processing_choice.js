@@ -291,37 +291,9 @@ export async function confirmChatUltrafast({ model = '', source = '', explain = 
     }));
 }
 
-/**
- * What the newest call came to, beside what was chosen (the card's fact and its sheet); '' when nothing says, or when
- * it was sent and served as asked. `last` is the work's `processing.last` receipt (`_usage_response.processing_receipt`).
- * Three things read apart: a tier sent as another one (a native setting of the route, or the host's Standard
- * continuation: `sent as Standard`) or not sent at all (`sent with no tier`, never called Standard); a tier the
- * provider served otherwise (`served Fast`); and a named tier nothing echoed (`not confirmed`).
- */
-export function servedWords(last) {
-    if (!last || typeof last !== 'object' || !last.requested) return '';
-    const asked = last.requested;
-    const sent = last.submitted || '';
-    const served = TIERS.includes(last.observed) ? last.observed : '';
-    const how = sent && sent !== asked ? fmt('sent as {submitted}', { submitted: tierWord(sent) })
-        : !sent && TIERS.includes(asked) ? tr('processing.sent.none', 'sent with no tier') : '';
-    // Echoes of several tiers are mixed, a provider word no tier folds into is said as it came: neither is a tier.
-    const came = last.observed === 'mixed' ? tr('processing.served.mixed', 'served mixed tiers')
-        : served && served !== (sent || asked) ? fmt('served {tier}', { tier: tierWord(served) })
-            : !served && nativeWords(last).length ? fmt('provider said {words}', { words: nativeWords(last).join(', ') })
-                : !served && !how && tierNamed(asked) ? tr('processing.not_confirmed', 'not confirmed') : '';
-    return how || came ? [fmt('{tier} asked', { tier: tierWord(asked) }), how, came].filter(Boolean).join(' · ') : '';
-}
-
 // The providers' own words that fold into each tier (_usage_response.processing_receipt); any other is said as it is.
 const NATIVE_FOLD = Object.freeze({ default: 'standard', standard: 'standard', priority: 'fast', fast: 'fast',
     flex: 'economy', economy: 'economy', ultrafast: 'ultrafast' });
-/** The provider's own words of a call that fold into no tier (an opaque `auto` among them), as they came. */
-function nativeWords(last) {
-    const native = Array.isArray(last?.observedNative) ? last.observedNative.filter((word) => typeof word === 'string') : [];
-    return TIERS.includes(last?.observed) || last?.observed === 'mixed' ? [] : native.filter((word) => !NATIVE_FOLD[word]);
-}
-
 /** The receipt in full, for the sheet's state line: what was asked, sent and seen. A call nothing reported a tier
  *  for is said so, whether the provider answered without one or with none at all: neither is Standard. */
 export function receiptWords(last) {

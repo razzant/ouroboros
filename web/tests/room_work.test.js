@@ -6,7 +6,7 @@ import { createTimelineAnchors } from '../modules/chat_render_batch.js';
 import { markView } from '../modules/status_mark.js';
 import { desiredLiveCardPhase } from '../modules/task_phase_chip.js';
 import { emptyWorkState, reconcileWorkState, roomStatusView } from '../modules/work_status.js';
-import { installDom, restoreDom } from './chat_dom_fixture.js';
+import { installDom, nextFrame, restoreDom } from './chat_dom_fixture.js';
 import { createHostStart } from '../modules/host_starting_status.js';
 import { createStateSnapshotSequencer } from '../modules/state_snapshots.js';
 import { applyPayload, currentPayload, setMissTransport } from '../modules/i18n.js';
@@ -168,13 +168,13 @@ test('the mounted list holds its order while open, settles ended work and only n
         assert.deepEqual(ids(), ['t-run']);
         // A question arriving while open joins at the end: order holds under the reader.
         works = [running('t-run'), asking('t-ask', 'q-ask')];
-        shade.update();
+        shade.update(); nextFrame();
         assert.deepEqual(ids(), ['t-run', 't-ask']);
         // Each row's one mark: moving work in its word's ink, the owner's amber dot where the question waits.
         assert.deepEqual([markOf(list.children[0]), markOf(list.children[1])], [['moving', 'ink'], ['dot', 'owner']]);
         // Work that ends while open keeps its row, says so, and offers nothing.
         works = [asking('t-ask', 'q-ask')];
-        shade.update();
+        shade.update(); nextFrame();
         const ended = list.children[0];
         assert.equal(ended.dataset.settled, '1');
         assert.equal(ended.dataset.tone, 'ended');
@@ -195,7 +195,7 @@ test('the mounted list holds its order while open, settles ended work and only n
         // Reconcile ended-only Main membership before returning focus: a now-disabled
         // status trigger cannot be the keyboard owner's next place.
         works = [];
-        shade.update();
+        shade.update(); nextFrame();
         assert.equal(shade.isOpen(), true);
         trigger.click();
         assert.equal(shade.isOpen(), false);
@@ -584,7 +584,7 @@ test('a question row says its own words as long as its turn item makes the row, 
         assert.deepEqual(names(), ['Which output format?']);
         // A body that still lists the item but did not carry its row keeps the row the item came with.
         state = reconcileWorkState(state, read([item], []), 1);
-        shade.update();
+        shade.update(); nextFrame();
         assert.deepEqual(names(), ['Which output format?']);
         // The item gone, its words go with it: nothing holds a row for a question the turn no longer lists.
         state = reconcileWorkState(state, read([], []), 1);
@@ -592,7 +592,7 @@ test('a question row says its own words as long as its turn item makes the row, 
         // An item that never had its row says what the item itself says: an answer whose delivery is unknown is
         // not an unanswered question (a carried item across a read with a gap).
         state = reconcileWorkState(emptyWorkState(), read([{ ...item, quiz_id: 'sent', code: 'delivery_unknown' }, item], []), 1);
-        shade.update();
+        shade.update(); nextFrame();
         const words = Object.fromEntries(list.children.filter((el) => el.dataset.id?.startsWith('question:'))
             .map((el) => [el.dataset.id, el.querySelector('.rw-word').textContent]));
         assert.deepEqual(words, { 'question:t-ended:sent': 'Answer recorded · delivery unknown',
@@ -627,12 +627,12 @@ test('a pending send keeps its slot until its work is listed; the work takes the
         const card = node('div', 'chat-live-block', messages);
         records.set('turn-1', { root: card, groupId: 'turn-1', phase: 'working' });
         // The send's own row takes the slot until the work that answers it is listed.
-        work.update();
+        work.update(); nextFrame();
         const sendRow = list.children.find(el => el.dataset.id === 'pending:send-1');
         assert.ok(sendRow, 'the owner\'s own unconfirmed send has its row');
         works = [work_({ activity_id: 'turn-1', kind: 'direct_chat', chat_id: 1, client_message_id: 'send-1' })];
         pending.clear();
-        work.update();
+        work.update(); nextFrame();
         const existing = turns()[0];
         assert.equal(turns().length, 1, 'the send and its work converge to one tracked view');
         assert.equal(existing, sendRow, 'the work takes the send\'s own node and slot');
@@ -670,7 +670,7 @@ test('a work the server lists but cannot confirm keeps its Stop; a work kept fro
         assert.equal(more(), 1, 'the server offers Stop for work it lists, confirmed or not');
         // The next body is incomplete and omits it: the row stays unconfirmed, with nothing to press.
         state = reconcileWorkState(state, { supervisor_ready: true, ...projection(1, [], null, false) }, 1);
-        shade.update();
+        shade.update(); nextFrame();
         assert.equal(row().dataset.tone, 'unknown');
         assert.equal(more(), 0, 'a work no current body lists has no controls');
     } finally { shade?.destroy(); restoreDom(prior); }
@@ -707,15 +707,15 @@ test('a row names its card\'s coined name first, then its work\'s own name; a ho
         // The card's coined name is the newest: the server's work name may still lag behind it.
         assert.equal(name(), 'Compare the cited pages');
         record.suggestedName = '';
-        shade.update();
+        shade.update(); nextFrame();
         assert.equal(name(), 'Source comparison', 'without a coined name, the work\'s own name');
         assert.deepEqual([row().dataset.tone, more()], ['live', 1]);
         // A host that is not ready proves nothing current: the row stays, unknown and with nothing to press.
         ready = false;
-        shade.update();
+        shade.update(); nextFrame();
         assert.deepEqual([row().dataset.tone, more()], ['unknown', 0]);
         ready = true;
-        shade.update();
+        shade.update(); nextFrame();
         assert.deepEqual([row().dataset.tone, more()], ['live', 1]);
         // A task_named may arrive while the room still has neither a card name nor a named census row.
         setMissTransport(() => Promise.resolve(null));
@@ -723,27 +723,27 @@ test('a row names its card\'s coined name first, then its work\'s own name; a ho
         workName = '';
         // Before the first census name, the notification's own stamped words are still usable.
         pendingSuggestedNames.set('t-run', namedFacts(undefined, 'Own time', undefined, false, { own_time_title: true }));
-        shade.update();
+        shade.update(); nextFrame();
         assert.equal(name(), 'Своё время');
         workName = 'Own time';
         // Now the unnumbered notification cannot vouch for the origin of census work.name.
-        shade.update();
+        shade.update(); nextFrame();
         assert.equal(name(), 'Own time');
         runTitle = { text: 'Own time', task_attempt: 1, own_time_title: true };
-        shade.update();
+        shade.update(); nextFrame();
         assert.equal(name(), 'Своё время');
         workAttempt = 2;
-        shade.update();
+        shade.update(); nextFrame();
         assert.equal(name(), 'Own time', 'another attempt cannot lend its host provenance');
         runTitle = { text: 'Own time', task_attempt: 2 };  // identical, but authored
-        shade.update();
+        shade.update(); nextFrame();
         assert.equal(name(), 'Own time');
         workName = '';
         runTitle = undefined;
-        shade.update();
+        shade.update(); nextFrame();
         assert.equal(name(), 'Own time', 'an old early stamp cannot name a resumed attempt as a host title');
         pendingSuggestedNames.set('t-run', namedFacts(pendingSuggestedNames.get('t-run'), 'Own time'));
-        shade.update();
+        shade.update(); nextFrame();
         assert.equal(name(), 'Own time');
     } finally { applyPayload({ language: '', english: true, entries: {} }); shade?.destroy(); restoreDom(prior); }
 });
@@ -780,7 +780,7 @@ test('the one mark after the word is the room\'s shape, in the owner\'s hue whil
             badge.title = view.title || '';  // a failed start's cause (chat.js setStatus), the list's Details
             Object.assign(badge.dataset, { tone: view.tone, mark: view.mark, owner: view.owner ? '1' : '', amber: view.amber,
                 step: view.step || '' });
-            work.update();
+            work.update(); nextFrame();
             return [trigger.dataset.tone, mark.hidden ? 'hidden' : mark.dataset.shape, mark.dataset.hue,
                 waitNote.hidden ? '' : waitNote.textContent];
         };
@@ -788,7 +788,7 @@ test('the one mark after the word is the room\'s shape, in the owner\'s hue whil
         const question = { turn: [{ kind: 'question', task_id: 't-ask', quiz_id: 'q-1' }] };
         const action = { turn: [{ kind: 'action', task_id: 't-q' }] };
         // Before the producer's first answer (no tone on the badge) the control never claims Online.
-        work.update();
+        work.update(); nextFrame();
         assert.deepEqual([trigger.dataset.tone, mark.hidden], ['offline', true]);
         // The work's shape in the word's ink: it moves, holds still, stands paused, is unconfirmed.
         assert.deepEqual(paint(roomStatusView(inRoom('working'))), ['live', 'moving', 'ink', '']);
@@ -872,10 +872,10 @@ test('on a phone-width bar a preparing room drops its start step before its word
             badge.textContent = view.text;
             Object.assign(badge.dataset, { tone: view.tone, mark: view.mark, owner: view.owner ? '1' : '', amber: view.amber,
                 step: view.step || '' });
-            work.update();
+            work.update(); nextFrame();
             return [shown(), trigger.title];
         };
-        const resize = (width) => { space = width; resized([{ target: header }]); return [shown(), trigger.title]; };
+        const resize = (width) => { space = width; resized([{ target: header }]); nextFrame(); return [shown(), trigger.title]; };
         const whole = 'Preparing · Building context';
         const preparing = reconcileWorkState(emptyWorkState(),
             { supervisor_ready: true, ...structuredClone(SERVER_CASES.direct_preparing) }, 1);
@@ -931,7 +931,7 @@ test('a Project bar gives its one-line name the chip\'s word where the room cove
             ws: { isConnected: () => true }, reading: { cancel() {}, scroll() {} },
             works: () => workState(), liveCardRecords: new Map(), pendingSubmissions: new Map() });
         const fit = () => chip.dataset.fit || 'whole';
-        const named = (chars) => { length = chars; width += 1; resized([{ target: bar }]); return fit(); };
+        const named = (chars) => { length = chars; width += 1; resized([{ target: bar }]); nextFrame(); return fit(); };
         assert.equal(named(20), 'whole', 'a name that fits leaves the chip whole');
         assert.equal(named(36), 'mark', 'a name its one line would cut: the chip shows its brain alone');
         assert.equal(named(60), 'mark', 'still cut beside the brain: the name ends in an ellipsis, the chip stays small');
@@ -939,16 +939,16 @@ test('a Project bar gives its one-line name the chip\'s word where the room cove
         // A desk keeps the chip's word and lets the name end in an ellipsis; a layout switch fits again.
         length = 60;
         root.dataset.layout = 'docked';
-        relayout();
+        relayout(); nextFrame();
         assert.equal(fit(), 'whole', 'a desk keeps the chip\'s word beside a cut name');
         root.dataset.pointer = 'coarse';
-        relayout();
+        relayout(); nextFrame();
         assert.equal(fit(), 'mark', 'a finger\'s docked Project covers Main: the cut name takes the word');
         root.dataset.pointer = 'fine';
-        relayout();
+        relayout(); nextFrame();
         assert.equal(fit(), 'whole', 'a mouse again: the panel beside Main keeps the chip\'s word');
         root.dataset.layout = 'stack';
-        relayout();
+        relayout(); nextFrame();
         assert.equal(fit(), 'mark', 'back on a phone the cut name takes the word again');
     } finally { work?.destroy(); restoreDom(prior); }
 });
@@ -982,7 +982,7 @@ test('a Project\'s list opens on its whole name, also with no work, and says whe
         assert.deepEqual([note.textContent, note.hidden], ['Nothing running or queued.', false]);
         // With work listed the name still leads and the empty sentence goes.
         works = [running('t-run')];
-        work.update();
+        work.update(); nextFrame();
         assert.deepEqual(list.children.map((row) => row.dataset.id), ['t-run']);
         assert.equal(surface.querySelector('.rw-shade-body').children[0], head);
         assert.equal(note.hidden, true, 'nothing to say while work is listed');
@@ -990,7 +990,7 @@ test('a Project\'s list opens on its whole name, also with no work, and says whe
         assert.equal(work.isOpen(), false);
         assert.equal(trigger.disabled, false, 'the title stays a door once the work ends');
         works = [];
-        work.update();
+        work.update(); nextFrame();
         assert.equal(trigger.disabled, false);
     } finally { work?.destroy(); restoreDom(prior); }
 });
@@ -1012,10 +1012,10 @@ test('an open list says the socket is down, and that the server answers once the
         titleRow.click();
         assert.deepEqual([note.textContent, note.hidden], ['Reconnecting — showing the last known state.', false]);
         answers = true;
-        work.update();
+        work.update(); nextFrame();
         assert.equal(note.textContent, 'The server answers, but live updates cannot connect. Retrying automatically. If you use a proxy, check WebSocket forwarding and the server log.');
         connected = true;
-        work.update();
+        work.update(); nextFrame();
         assert.equal(note.textContent, 'Nothing running or queued.', 'an open socket ends it, whatever was observed');
     } finally { work?.destroy(); restoreDom(prior); }
 });
@@ -1039,7 +1039,7 @@ test('a room says Nothing running or queued only on a complete current read; oth
             Object.assign(badge.dataset, { tone: 'online', mark: 'none', owner: '', amber: '' });
             const host = createHostStart();
             let state = emptyWorkState(), work = null;
-            const apply = (data, time) => { state = reconcileWorkState(state, data, 1, true, time); host.read(data); work?.update(); };
+            const apply = (data, time) => { state = reconcileWorkState(state, data, 1, true, time); host.read(data); work?.update(); nextFrame(); };
             const source = createStateSnapshotSequencer(apply, () => Date.now(), (time) => apply(null, time));
             work = createRoomWork({ page, statusBadge: badge, messagesDiv: node('div', 'chat-messages', page), search: { open() {} },
                 ws: { isConnected: () => true }, reading: { cancel() {}, scroll() {} }, works: () => state,
@@ -1109,10 +1109,10 @@ test('Main with no work opens its list for that sentence, and closes it when the
             reading: { cancel() {}, scroll() {} }, works: () => workState(), liveCardRecords: new Map(),
             pendingSubmissions: new Map() });
         const trigger = titleRow.children.find((el) => el.classList.contains('rw-trigger'));
-        work.update();
+        work.update(); nextFrame();
         assert.equal(trigger.disabled, true, 'a plain reconnect in an empty Main has nothing to list');
         answers = true;
-        work.update();
+        work.update(); nextFrame();
         assert.equal(trigger.disabled, false);
         trigger.click();
         assert.equal(work.isOpen(), true);
@@ -1120,7 +1120,7 @@ test('Main with no work opens its list for that sentence, and closes it when the
         assert.deepEqual([note.textContent, note.hidden],
             ['The server answers, but live updates cannot connect. Retrying automatically. If you use a proxy, check WebSocket forwarding and the server log.', false]);
         connected = true;
-        work.update();
+        work.update(); nextFrame();
         assert.deepEqual([work.isOpen(), trigger.disabled], [false, true], 'the open socket ends the sentence and its list');
     } finally { work?.destroy(); restoreDom(prior); }
 });
@@ -1144,7 +1144,7 @@ test('a starting host opens even an empty Main\'s list, which says in words what
             reading: { cancel() {}, scroll() {} }, works: () => workState(), liveCardRecords: new Map(),
             pendingSubmissions: new Map() });
         const trigger = titleRow.children.find((el) => el.classList.contains('rw-trigger'));
-        work.update();
+        work.update(); nextFrame();
         assert.equal(trigger.disabled, false, 'the start is something to say, without a pointer over the title');
         trigger.click();
         assert.equal(work.isOpen(), true);
@@ -1152,18 +1152,18 @@ test('a starting host opens even an empty Main\'s list, which says in words what
         assert.deepEqual([note.textContent, note.hidden], ['Messages are saved and answered once the start finishes. '
             + 'Now: loading extensions, preparing task transport.', false]);
         latest = { ...latest, boot: { ...latest.boot, steps: [{ name: 'startup:worker_spawn', state: 'running' }] } };
-        work.update();
+        work.update(); nextFrame();
         assert.equal(note.textContent, 'Messages are saved and answered once the start finishes. Now: starting executors.',
             'the open list follows the start');
         connected = false;
-        work.update();
+        work.update(); nextFrame();
         assert.deepEqual([work.isOpen(), trigger.disabled], [false, true], 'a plain reconnect in an empty Main lists nothing, as before');
         connected = true;
-        work.update();
+        work.update(); nextFrame();
         assert.equal(trigger.disabled, false, 'the socket back, the start is said again');
         ready = true;
         latest = { supervisor_ready: true };
-        work.update();
+        work.update(); nextFrame();
         assert.deepEqual([work.isOpen(), trigger.disabled], [false, true], 'readiness ends the sentence and its list');
     } finally { work?.destroy(); restoreDom(prior); }
 });
@@ -1269,7 +1269,7 @@ test('a bar that folded its controls ends in ⋯; a narrow bar draws a waiting q
         const paint = (view) => {
             badge.textContent = view.text;
             Object.assign(badge.dataset, { tone: view.tone, mark: view.mark, owner: view.owner ? '1' : '', amber: view.amber });
-            work.update();
+            work.update(); nextFrame();
             return [mark.hidden ? '' : `${mark.dataset.shape} ${mark.dataset.hue}`, question.hidden ? '' : 'question'];
         };
         const inRoom = (activity, turn = []) => roomStatusView({ ...emptyWorkState(), room: room(activity, { turn }) });
@@ -1294,7 +1294,7 @@ test('a bar that folded its controls ends in ⋯; a narrow bar draws a waiting q
         const restart = document.createElement('button');
         restart.dataset.chatCommand = 'restart';
         header.querySelector('.rw-extras').appendChild(restart);
-        work.update();
+        work.update(); nextFrame();
         assert.deepEqual([caret.hidden, caret.dataset.more], [false, '1']);
         assert.ok(caret.innerHTML.includes('data-glyph="fluent"'), 'the shell\'s one ⋯ (page_icons.js SHELL_ICONS.more)');
         assert.deepEqual(cases(), [['', 'question'], ['', 'question'], ['', 'question'], ['moving owner', ''],
@@ -1344,7 +1344,7 @@ test('the ⋯ takes its caret\'s slot: switching to it and back, like a paint th
             const view = roomStatusView(state);
             badge.textContent = view.text;
             Object.assign(badge.dataset, { tone: view.tone, mark: view.mark, owner: view.owner ? '1' : '', amber: view.amber });
-            work.update();
+            work.update(); nextFrame();
             return measured;
         };
         const working = workState([], room('working'));
@@ -1355,12 +1355,12 @@ test('the ⋯ takes its caret\'s slot: switching to it and back, like a paint th
         const restart = document.createElement('button');
         restart.dataset.chatCommand = 'restart';
         header.querySelector('.rw-extras').appendChild(restart);
-        work.update();
+        work.update(); nextFrame();
         assert.equal(caret.dataset.more, '1');
         assert.equal(measured, fitted, 'the switch to ⋯ measures nothing');
         assert.equal(paint(working), fitted, 'nor does an unchanged paint after it');
         restart.remove();
-        work.update();
+        work.update(); nextFrame();
         assert.equal(Object.hasOwn(caret.dataset, 'more'), false);
         assert.equal(measured, fitted, 'nor the switch back to the caret');
         assert.ok(paint(workState([], room('idle'))) > fitted, 'a new word is measured again');
@@ -1718,7 +1718,7 @@ for (const asPanel of [false, true]) for (const [words, expected] of [
         assert.equal(list.children[0].querySelector('.rw-focus').textContent, 'Testing the export.');
         Object.assign(record, { finished: true, phase: words.causeHeld ? 'error' : 'done' });
         works = [];
-        shade.update();
+        shade.update(); nextFrame();
         assert.equal(list.children[0].dataset.settled, '1');
         assert.equal(list.children[0].querySelector('.rw-focus').textContent, expected);
         assert.equal(list.children[0].querySelector('.rw-focus').hidden, !expected);
@@ -1752,7 +1752,7 @@ test('a settled row of a work named by its closing sentence says the longer line
             Object.assign(record, { finished: true, phase: 'done', wakeSummary: cut, wakeLine: line });
             episodes.note(record, { suggested_name: name, wake_summary: cut, wake_line: line });
             works = [];
-            shade.update();
+            shade.update(); nextFrame();
             assert.equal(list.children[0].querySelector('.rw-name').textContent, shown);
             assert.equal(list.children[0].querySelector('.rw-focus').textContent, focus);
         } finally { shade?.destroy(); restoreDom(prior); }
@@ -1837,6 +1837,88 @@ test('Back to reading and bookmark serialization keep a straddling top card when
         assert.equal(live.textContent, 'Returned to where you were reading.');
         assert.equal(scrollTop, 2000);
     } finally { shade?.destroy(); restoreDom(prior); }
+});
+
+test('Back to a let-go card lands on its moved work\'s portal when the work facts tie them, else reads its page before a neighbour', async () => {
+    // The reader read a card (`saved`) and went to another work; that card's page was let go, a neighbouring message
+    // stays. The work went on in an attempt now in a Project (`r-last`), its portal shown here. Back lands on the portal,
+    // reading nothing, when the work facts tie it to the saved card (the census's work id, its first root: listed now, or
+    // kept by the portal once listed, as after that attempt ended), directly or through the Continue links this chat saw
+    // either way. Otherwise it reads the page left again first: drawn (200), the card itself; refused (409, the room's
+    // view changed), the neighbour.
+    const after = (id) => ({ 'r-next': 'r-last' })[id], before = (id) => ({ 'r-next': 'r-root' })[id];
+    // [saved, the census's work id of r-last (none: it ended, no snapshot lists it), the work id its portal kept, links, read, lands]
+    for (const [saved, workId, kept, episodes, read, lands] of [
+        ['r-root', 'r-root', '', undefined, 409, 'portal'], ['r-root', 'r-last', '', undefined, 409, 'neighbour'],
+        ['r-next', 'r-root', '', { predecessorOf: before }, 409, 'portal'], ['r-next', 'r-root', '', { successorOf: after }, 409, 'portal'],
+        ['r-next', 'r-root', '', undefined, 409, 'neighbour'], ['r-root', '', 'r-root', undefined, 409, 'portal'],
+        ['r-next', '', 'r-root', { predecessorOf: before }, 409, 'portal'], ['r-next', '', '', { successorOf: after }, 409, 'portal'],
+        ['r-next', '', 'r-root', undefined, 409, 'neighbour'], ['r-root', '', 'r-last', undefined, 409, 'neighbour'],
+        ['r-root', 'r-last', '', undefined, 200, 'card']]) {
+        const { prior, mount } = installDom(async () => ({ ok: true, json: async () => ({}) }));
+        let shade;
+        try {
+            const node = (cls, parent) => { const el = document.createElement('div'); el.className = cls; parent.appendChild(el); return el; };
+            const page = node('page', mount);
+            const header = node('chat-page-header', page);
+            const titleRow = node('app-page-title-row', node('app-page-title-block', header));
+            const badge = node('status-badge thinking', node('app-page-actions ui-chrome-group', header));
+            const messages = node('chat-messages', page);
+            messages.offsetHeight = 750;
+            messages.clientHeight = 750;
+            let scrollTop = 2000;
+            Object.defineProperty(messages, 'scrollTop', { get: () => scrollTop, set: (value) => { scrollTop = Math.max(0, Math.min(5250, value)); } });
+            messages.getBoundingClientRect = () => ({ top: 0, bottom: 750, left: 0, right: 600, width: 600, height: 750 });
+            messages.scrollHeight = 6000;
+            const placeRow = (el, y, height) => {
+                el.getBoundingClientRect = () => ({ top: y - scrollTop, bottom: y - scrollTop + height, left: 0, right: 600, width: 600, height });
+                el.getClientRects = () => [el.getBoundingClientRect()];
+                el.closest = (selector) => ((selector === '[data-history-id]' && el.dataset.historyId)
+                    || (selector === '.chat-live-card' && el.classList.contains('chat-live-card')) ? el : null);
+                return el;
+            };
+            const card = (id, y, height) => { const el = placeRow(node('chat-live-card', messages), y, height); el.dataset.taskId = id; return el; };
+            const savedCard = card(saved, 1700, 900);
+            const neighbour = placeRow(node('chat-bubble', messages), 2600, 80);
+            neighbour.dataset.historyId = 'chat:after';
+            const portal = card('r-last', 4300, 120);
+            portal.dataset.portal = '1';
+            const records = new Map([[saved, savedCard], ['r-far', card('r-far', 3800, 200)], ['r-last', portal]]
+                .map(([id, root]) => [id, { root, groupId: id }]));
+            if (kept) records.get('r-last').portalWork = kept;
+            const anchors = createTimelineAnchors({ messagesDiv: messages, liveCardRecords: records });
+            const revisits = [];
+            let letGo = false;
+            const revisit = async (cursor) => {
+                revisits.push(cursor);
+                if (read !== 200) return { status: 'error', error: { status: read } };
+                messages.insertBefore(savedCard, neighbour);  // the page read again draws the card left
+                records.set(saved, { root: savedCard, groupId: saved });
+                letGo = false;
+                return { status: 'applied' };
+            };
+            const reading = { stick: false, nearBottom: () => false, cancel() {}, scroll() {}, claim: () => () => true };
+            const listed = workId ? [work_({ activity_id: 'r-last', chat_id: 7, kind: 'managed_task', project_id: 'alpha' }, { work_id: workId })] : [];
+            shade = createRoomWork({
+                page, statusBadge: badge, messagesDiv: messages, ws: { isConnected: () => true }, reading, episodes,
+                historyPager: { pageOf: () => (letGo ? null : 'replay:left'), revisit },
+                captureVisibleTimelineAnchor: anchors.captureVisibleTimelineAnchor, restoreVisibleTimelineAnchor: anchors.restoreVisibleTimelineAnchor,
+                works: () => workState([running('r-far'), ...listed], room('working')),
+                liveCardRecords: records, pendingSubmissions: new Map(),
+            });
+            titleRow.children.find((el) => el.classList.contains('rw-trigger')).click();
+            header.children.find((el) => el.classList.contains('rw-shade-anchor')).children[0].querySelector('.rw-list').children[0]
+                .querySelector('.rw-main').click();
+            savedCard.remove();  // its page let go
+            records.delete(saved);
+            letGo = true;
+            page.children.find((el) => el.classList.contains('rw-back')).click();
+            await new Promise((resolve) => setTimeout(resolve, 0));
+            assert.deepEqual([page.children.find((el) => el.getAttribute('role') === 'status').textContent, scrollTop, revisits],
+                [lands === 'card' ? 'Returned to where you were reading.' : 'Returned to the nearest loaded place.',
+                    lands === 'portal' ? 4300 : 2000, lands === 'portal' ? [] : ['replay:left']], `${saved} ${workId} ${kept} ${read} ${lands}`);
+        } finally { shade?.destroy(); restoreDom(prior); }
+    }
 });
 
 test('Back to reading restores the +74 px neighbour message when a straddling temporary card above it disappears', async () => {
@@ -2071,11 +2153,11 @@ test('an open room menu withdraws actions whose target changed under the same la
         // Repaint with unchanged targets keeps the open portal mounted; repaint after Pause target changes under
         // the same labels withdraws it immediately, and flapping back cannot revive the withdrawn menu.
         portal = await openMenu();
-        shade.update();
+        shade.update(); nextFrame();
         assert.equal(menu(), portal, 'repaint with unchanged targets keeps the open menu mounted');
         assert.equal(more().getAttribute('aria-expanded'), 'true');
         works = [answeredWork('p-2', ['p-1', 'p-2'])];
-        shade.update();
+        shade.update(); nextFrame();
         assert.equal(menu(), null, 'repaint after Pause target change withdraws the stale portal');
         assert.equal(more().getAttribute('aria-expanded'), 'false');
         works = [answeredWork('p-1', ['p-1', 'p-2'])];
@@ -2085,7 +2167,7 @@ test('an open room menu withdraws actions whose target changed under the same la
 
         // Reopening after withdrawal binds the current target (p-2), and with unchanged state Pause acts on p-2.
         works = [answeredWork('p-2', ['p-1', 'p-2'])];
-        shade.update();
+        shade.update(); nextFrame();
         portal = await openMenu();
         press(portal.querySelector('[data-task-control="pause"]'));
         await settle();

@@ -12,6 +12,8 @@ from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import Any, Dict, Iterator, List, NamedTuple, Optional, Tuple
 
+from ouroboros.manual_pricing import StreamTiers, stream_tier, tier_reports
+
 _UNREAD_PAYLOAD = object()
 _RESPONSE_METADATA_LABEL_MAX_CHARS = 160
 
@@ -359,8 +361,11 @@ def response_finish_reason(usage: Any, msg: Any) -> Tuple[bool, Optional[str]]:
 
 _OUTPUT_TOKEN_DETAIL_FIELDS = {
     "completion_tokens_details": ("reasoning_tokens", "accepted_prediction_tokens", "rejected_prediction_tokens"),
-    "output_tokens_details": ("reasoning_tokens",),
+    # Messages states its thinking count here. It is that output (never a non-text unit), and a reported work counter
+    # all the same: a zero-text rejection that states one consumed something.
+    "output_tokens_details": ("reasoning_tokens", "thinking_tokens"),
 }
+_CACHE_TTL_BINS = {"ephemeral_5m_input_tokens": "5m", "ephemeral_1h_input_tokens": "1h"}  # Messages' cache-write bins
 
 
 def reported_reasoning_tokens(usage: Any) -> Optional[int]:
@@ -386,11 +391,11 @@ def output_exhaustion_facts(usage: Any, sent_max_tokens: Any) -> Dict[str, Optio
     return {"sent_allowance_tokens": sent if sent > 0 else None, "reasoning_tokens": reported_reasoning_tokens(usage)}
 
 
-def processing_receipt(provider: str, usage: Dict[str, Any], *, requested: str = "",
-                       submitted_native: str = "", reason: Optional[str] = None) -> Optional[Dict[str, Any]]:
-    """Keep native observations separate from captured intent on the shared receipt."""
-    import copy
-
+def processing_receipt(provider: str, usage: Dict[str, Any], *, requested: str = "", submitted_native: str = "",
+                       reason: Optional[str] = None, stated: Tuple[str, ...] = ()) -> Optional[Dict[str, Any]]:
+    """Keep native observations separate from captured intent. Merge a stream's extra tiers (``StreamTiers``) on a
+    copy: the reply retains its original wire field even when the receipt reports a conflict."""
+    usage = stream_tier(dict(usage), None, stated) if stated else usage
     if provider not in {"openai", "openrouter", "anthropic"} and isinstance(usage.get("processing"), dict):
         return copy.deepcopy(usage["processing"])
     if provider in {"openai", "openrouter"}:
@@ -401,22 +406,25 @@ def processing_receipt(provider: str, usage: Dict[str, Any], *, requested: str =
         modes = {"standard": "standard", "fast": "fast"}
     else:
         observed_native, modes = None, {}
+    # A failed or priced-pin stream's disagreeing tiers (``stream_tier``) are all observed and none is the mode served.
+    natives = list(tier_reports(usage))
     observed_native = observed_native if isinstance(observed_native, str) and observed_native else None
-    reported_tier = provider in {"openai", "openrouter"} and "service_tier" in usage
+    reported_tier = provider in {"openai", "openrouter"} and "service_tier" in usage or len(natives) > 1
     if not requested and not submitted_native and not observed_native and not reported_tier:
         return None
     submitted, observed = modes.get(submitted_native), modes.get(observed_native, "unknown")
+    observed, observed_native = ("mixed", None) if len(natives) > 1 else (observed, observed_native)
     if reason is None:
         if requested and not submitted_native:
             reason = "processing_not_submitted"
         elif requested and submitted and requested != submitted:
             reason = "submitted_mode_differs"
-        elif observed != "unknown" and submitted and submitted != observed:
+        elif observed not in ("unknown", "mixed") and submitted and submitted != observed:
             reason = "provider_mode_changed"
     return {"requested": requested or None, "submitted": submitted,
             "submittedNative": submitted_native or None, "observed": observed,
-            "observedNative": [observed_native] if observed_native else [], "reason": reason,
-            "source": "provider_response" if observed_native or reported_tier else "host_request"}
+            "observedNative": natives if len(natives) > 1 else [observed_native] if observed_native else [],
+            "reason": reason, "source": "provider_response" if observed_native or reported_tier else "host_request"}
 
 
 def _valid_count(value: Any) -> Optional[int]:
@@ -495,7 +503,7 @@ def cache_read_count(usage: Dict[str, Any]) -> Optional[int]:
 def cache_write_split(usage: Dict[str, Any]) -> Dict[str, Optional[int]]:
     """The reported lifetime bins. Keep explicit zeros and mark unreadable bins so they cannot look absent."""
     bins = usage.get("cache_creation")
-    names = {"ephemeral_5m_input_tokens": "5m", "ephemeral_1h_input_tokens": "1h"}
+    names = _CACHE_TTL_BINS
     if bins is None or bins == {}:
         bins = usage.get("cache_write_tokens_by_ttl")
         names = {"5m": "5m", "1h": "1h"}
@@ -579,7 +587,7 @@ _TOKEN_DETAIL_FIELDS = {
     "prompt_tokens_details": ("cached_tokens", "cache_write_tokens", "cache_creation_tokens", "cache_creation_input_tokens"),
     "input_tokens_details": ("cached_tokens", "cache_write_tokens", "cache_creation_tokens", "cache_creation_input_tokens"),
     **_OUTPUT_TOKEN_DETAIL_FIELDS,
-    "cache_creation": ("ephemeral_5m_input_tokens", "ephemeral_1h_input_tokens"),
+    "cache_creation": tuple(_CACHE_TTL_BINS),
 }
 
 
@@ -612,6 +620,7 @@ class ChatUsageReceipt:
     def __init__(self, attempt_id: str):
         self.attempt_id = attempt_id
         self.counts: dict | None = None
+        self.tiers = StreamTiers()  # Chat frame evidence for failed sends and a priced manual pin
 
     def observe(self, usage: Any) -> None:
         if isinstance(usage, dict):
@@ -694,8 +703,8 @@ _MEDIA_DETAIL_FIELDS = frozenset(_TOKEN_DETAIL_FIELDS) | {
 def nontext_counts(usage: Any, *, wire_only: bool = False) -> Iterator[Any]:
     """Read media units in native usage details, or anywhere in the settlement projection.
 
-    A named non-text modality with an absent count is itself evidence. On the wire an
-    extension or a provider-supplied copy of a host field is not a usage detail.
+    A named non-text modality with an absent count is itself evidence. On the wire an extension or a
+    provider-supplied copy of a host field is not a usage detail. Thinking inside an output's details is that output.
     """
     if isinstance(usage, Mapping):
         if "modality" in usage and str(usage["modality"]).upper() != "TEXT":
@@ -709,7 +718,8 @@ def nontext_counts(usage: Any, *, wire_only: bool = False) -> Iterator[Any]:
                 if value is not None:
                     yield value
             elif not wire_only or key in _MEDIA_DETAIL_FIELDS:
-                yield from nontext_counts(value, wire_only=wire_only)
+                inside = key in _OUTPUT_TOKEN_DETAIL_FIELDS and isinstance(value, Mapping)  # Messages' thinking count
+                yield from nontext_counts({**value, "thinking_tokens": None} if inside else value, wire_only=wire_only)
     elif isinstance(usage, (list, tuple)):
         for item in usage:
             yield from nontext_counts(item, wire_only=wire_only)
@@ -725,17 +735,10 @@ def _reported_usage_empty(raw: dict, reported: dict) -> bool:
             and all(type(count) in (int, float) and count == 0 for count in nontext_counts(raw, wire_only=True)))
 
 
-def _contradicts_free_rejection(usage: Dict[str, Any]) -> bool:
-    """A zero-text rejection that still reports half a price (a BYOK reply's gateway fee without the provider's
-    share, or that share alone), non-text usage or server-tool work (a ``server_tool_use`` count that is not zero:
-    a search the provider ran) consumed something its text counts do not show: never free."""
-    details, tools = usage.get("cost_details"), usage.get("server_tool_use")
-    worked = bool(tools) and (not isinstance(tools, dict)
-                              or any(count is not None and count != 0 for count in tools.values()))
-    # A copy of the host's normalized witness is not evidence of provider work.
-    return (usage.get("cost") is not None or worked
-            or any(type(count) not in (int, float) or count != 0 for count in nontext_counts(usage, wire_only=True))
-            or (isinstance(details, dict) and details.get("upstream_inference_cost") is not None))
+def provider_tool_work(usage: Mapping[str, Any]) -> bool:
+    """A ``server_tool_use`` count that is not zero: a search the provider ran and bills beside the tokens."""
+    tools = usage.get("server_tool_use")
+    return bool(tools) and (not isinstance(tools, dict) or any(count not in (None, 0) for count in tools.values()))
 
 
 def usage_from_response(response: Any, *, payload=_UNREAD_PAYLOAD, provider: str = "",
@@ -778,24 +781,20 @@ def usage_from_response(response: Any, *, payload=_UNREAD_PAYLOAD, provider: str
         "cached_tokens": cache_read,
         "cache_write_tokens": cache_write,
     }
-    normalized.pop("cache_write_tokens_invalid", None)
-    if invalid_write:
-        normalized["cache_write_tokens_invalid"] = True
     # Tariff validation needs the counts as reported, before normalization reads a malformed one as unknown.
     # Keep only token fields; never accept a provider-supplied witness under this internal key.
     reported = _reported_token_usage(usage)
     if witnessed_usage:
         normalized["_reported_token_usage"] = copy.deepcopy(reported)
-    # Candidate facts and validated engine reports come from their host owners,
-    # never arbitrary extensions inside a provider's token-usage block.
-    normalized.pop("effort", None)
-    normalized.pop("effort_resolution", None)
-    normalized.pop("response_provider", None)  # the response's own outer label below, never a nested claim
-    # Host-measured physical timings reach the ledger at settlement (``physical_timing_fields``), never from here.
-    normalized.pop("duration_ms", None)
-    normalized.pop("ttft_ms", None)
-    normalized.pop("processing", None)  # Native session receipts enter through model_operation_usage.
-    normalized.pop("provider_reported_cost_only", None)
+    # Candidate facts and validated engine reports come from their host owners, never arbitrary extensions inside a
+    # provider's token-usage block: the response's own outer label is set below, physical timings reach the ledger at
+    # settlement (``physical_timing_fields``), native session receipts enter through ``model_operation_usage`` and
+    # only ``stream_tier`` observes a send's disagreeing tiers.
+    for host_fact in ("effort", "effort_resolution", "response_provider", "duration_ms", "ttft_ms", "processing",
+                      "service_tier_reports", "provider_reported_cost_only", "cache_write_tokens_invalid"):
+        normalized.pop(host_fact, None)
+    if invalid_write:
+        normalized["cache_write_tokens_invalid"] = True
     # Messages reports capacity in usage and speed separately. Chat/Responses report tier on the envelope.
     if provider != "anthropic":
         normalized.pop("service_tier", None)
@@ -805,16 +804,17 @@ def usage_from_response(response: Any, *, payload=_UNREAD_PAYLOAD, provider: str
             normalized["response_provider"] = upstream
         if has_reported_service_tier(response, payload):
             normalized["service_tier"] = payload["service_tier"]
+        if (receipt := chat_usage_receipt(response)) and (stated := receipt.tiers.for_reply()):
+            stream_tier(normalized, None, stated)
     creation = usage.get("cache_creation")
     if isinstance(creation, dict):
-        split = {
+        ttl_bins = {
             tier: count
-            for tier, key in (("5m", "ephemeral_5m_input_tokens"),
-                              ("1h", "ephemeral_1h_input_tokens"))
+            for key, tier in _CACHE_TTL_BINS.items()
             if (count := _reported_token_count(creation, key)) is not None and count > 0
         }
-        if split:
-            normalized["cache_write_tokens_by_ttl"] = split
+        if ttl_bins:
+            normalized["cache_write_tokens_by_ttl"] = ttl_bins
     if opencode_go:
         cost, final = normalize_go_price(normalized)
         return normalized, cost, final
@@ -836,11 +836,16 @@ def usage_from_response(response: Any, *, payload=_UNREAD_PAYLOAD, provider: str
         not provider_reported_cost_only and provider_body_error(payload) is not None
         and prompt == 0
         and completion == 0
-        and _reported_usage_empty(usage, reported)
         and not invalid  # no amount was reported at all
         and not cache_usage_reported
+        # Also reads the reply's work counters, non-text units and price (``_reply_shows_work``): a nonzero or
+        # unreadable one, or a BYOK reply without its whole price, is never free.
         and not refusal_body_conflicts(payload)
-        and not _contradicts_free_rejection(usage)
+        # Left to read here: any server tool's work, and a provider share reported without the BYOK label.
+        # A copy of the host's normalized witness is not evidence of provider work.
+        and not provider_tool_work(usage)
+        and not (isinstance(usage.get("cost_details"), dict)
+                 and usage["cost_details"].get("upstream_inference_cost") is not None)
     ):
         normalized.update(prompt_tokens=0, completion_tokens=0, cached_tokens=0, cache_write_tokens=0)
         return normalized, 0.0, True
@@ -863,7 +868,7 @@ def usage_from_failure(payload: Any, stream_usage: Any, *, opencode_go: bool = F
             combined.pop("cost_basis")  # An envelope fallback or standalone total does not prove a BYOK sum.
     facts, cost, final = usage_from_response({**payload, "usage": combined}, opencode_go=opencode_go)
     if cost is not None or not has_frame:
-        return facts, cost, final
+        return stream_tier(facts, stream_usage), cost, final  # a bill keeps every tier its stream reported too
     # Only the stream's counters may support an estimate; the received frame's own qualifiers (its service tier,
     # processing and serving upstream) still name the tariff those counters were billed at.
     frame, _, _ = usage_from_response({**payload, "usage": stream_usage}, opencode_go=opencode_go)
@@ -878,9 +883,7 @@ def usage_from_failure(payload: Any, stream_usage: Any, *, opencode_go: bool = F
         frame.pop("cost_basis")
     if facts.get("cost_invalid"):
         frame["cost_invalid"] = True
-    if "service_tier" not in frame and isinstance(stream_usage.get("service_tier"), str):
-        frame["service_tier"] = stream_usage["service_tier"]
-    return frame, None, False
+    return stream_tier(frame, stream_usage), None, False
 
 
 def provider_failure_payload(exc: BaseException) -> Any:
@@ -1223,6 +1226,7 @@ def priced_failure_usage(error: BaseException, payload: Any, provider: str):
 
     stream = {"usage": getattr(error, "stream_usage", None)}
     prior = getattr(error, "stream_prior_usage", None)
+    stated = receipt.tiers.words() if (receipt := chat_usage_receipt(error)) else ()
     if prior is None and not is_processing_refusal(error):
         for body in (stream, payload):
             usage, cost, final = usage_from_response(body, payload=body, provider=provider, provider_reported_cost_only=True)
@@ -1233,7 +1237,7 @@ def priced_failure_usage(error: BaseException, payload: Any, provider: str):
             if final and cost is not None and not (
                     cost == 0 and check_zero and refusal_conflicts(
                         error, check_stream_framing=False, retained_payload=payload)):
-                return usage, cost
+                return stream_tier(usage, stream["usage"], stated), cost
         return None
 
     response = getattr(error, "response", None)
@@ -1284,6 +1288,7 @@ def priced_failure_usage(error: BaseException, payload: Any, provider: str):
         latest.pop("cache_write_tokens", None)  # A malformed reported total is not an absent report.
     usage.update(latest)
     usage.pop("cost_basis", None)  # Only the matching, complete wallet report supplies this basis.
+    stream_tier(usage, stream["usage"], stated)
     if basis:
         usage.update(cost=cost, cost_basis=basis)
     return usage, cost

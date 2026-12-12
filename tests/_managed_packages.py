@@ -168,17 +168,19 @@ def made_ready(monkeypatch):
 
 @pytest.fixture
 def launches(monkeypatch):
-    """Every process started meanwhile, as ``(argv, the PYTHONUSERBASE it was given)``; each still starts."""
-    started, popen = [], subprocess.Popen
+    """Every process started meanwhile, as ``(argv, the PYTHONUSERBASE it was given)``; each still starts.
 
-    class Recorded(popen):
-        def __init__(self, args, *rest, **kwargs):
-            env = os.environ if kwargs.get("env") is None else kwargs["env"]
-            started.append(([args] if isinstance(args, (str, bytes)) else [str(arg) for arg in args],
-                            env.get("PYTHONUSERBASE", "")))
-            super().__init__(args, *rest, **kwargs)
+    Recorded at ``Popen.__init__``, so ``subprocess.Popen`` stays the genuine class: a tracked start
+    (``shell_process.contained_popen``) still gets its containment and its measured end."""
+    started, init = [], subprocess.Popen.__init__
 
-    monkeypatch.setattr(subprocess, "Popen", Recorded)
+    def recorded(self, args, *rest, **kwargs):
+        env = os.environ if kwargs.get("env") is None else kwargs["env"]
+        started.append(([args] if isinstance(args, (str, bytes)) else [str(arg) for arg in args],
+                        env.get("PYTHONUSERBASE", "")))
+        init(self, args, *rest, **kwargs)
+
+    monkeypatch.setattr(subprocess.Popen, "__init__", recorded)
     return started
 
 

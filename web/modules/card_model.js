@@ -1,21 +1,25 @@
 /**
- * A work's model on its card (docs/DESIGN.md "A work's model on its card"): its own full-width row in the card's
- * foot (`data-live-model`), above the telemetry and actions band, said from the server's published fact
- * (CLIENT_CONTRACT §5: `works[].lead`, and `active_chat_activities[].lead` for a direct turn). Because the row is
- * separate from `data-live-meta`, a repaint of the telemetry line never touches the model fact, and an open popover
- * keeps its anchor. A card whose work publishes no such fact (a finished history card, a child, a portal) hides the
- * model row and keeps its single compact meta line.
+ * A work's model on its card (docs/DESIGN.md "A work's model on its card"): the first fact of the card's facts row, in
+ * its own slot (`data-live-model`) just before the telemetry line, said from the server's published fact
+ * (CLIENT_CONTRACT §5: `works[].lead`, and `active_chat_activities[].lead` for a direct turn). Because the slot is
+ * separate from `data-live-meta`, a repaint of the telemetry line never touches the model fact, and an open sheet
+ * keeps its anchor. A finished card or child names its known model in telemetry. A Main portal omits model details;
+ * its work's model is on the card in the Project room.
  *
- * Where the server offers the work's `model` control the fact is a `.btn.btn-sm.btn-default` button (`.btn-warn` on
- * fallback). It opens the Model sheet the composer's capsule opens (model_sheet.js): its Main row is the one way to
- * follow Main, and its facts say so; while the work runs on a fallback its exits stand above the list: Return, Wait
- * (when the turn's surface allows waits) and Keep; at its foot this work's processing tier, from its next call. Each
- * press is one `POST /api/tasks/{id}/model` (CLIENT_CONTRACT §5) whose answer says when it applies; a tier press is
- * its own act and moves nothing else. A refusal is said in the sheet in the owner's words, and one whose decision the
- * server saved (a 503) offers the same request again. Without the control the fact is plain text: a control is the
- * server's decision and is never guessed here. Inside a non-fallback fact stands the compact tier word when not
- * Standard (and the remote server glyph when on another computer); quiet text beside it names the basis, any pending
- * switch, and what the newest call was served as when that differs (`works[].processing`).
+ * Where the server offers the work's `model` control the fact is the shared quiet control, `.btn.btn-sm.btn-ghost`
+ * (`.btn-warn` on an unfinished fallback). It opens the Model sheet the composer's capsule opens (model_sheet.js): its
+ * Main row is the one way to follow Main, and its facts say so; while the work runs on a fallback its exits stand above
+ * the list: Return, Wait (when the turn's surface allows waits) and Keep; at its foot this work's processing tier, from
+ * its next call. Each press is one `POST /api/tasks/{id}/model` (CLIENT_CONTRACT §5) whose answer says when it
+ * applies; a tier press is its own act and moves nothing else. A refusal is said in the sheet in the owner's words,
+ * and one whose decision the server saved (a 503) offers the same request again. Without the control the fact is plain
+ * text: a control is the server's decision and is never guessed here. Inside a non-fallback fact stands the compact
+ * tier word when not Standard (and the remote server glyph when on another computer). Beside it the face says only
+ * what changes the reader's next step (DESIGN principle 7): a choice that is not inherited, what a fallback left and a
+ * pending switch. What the newest call was asked, sent and served as is a receipt, never the face's: it stays whole in
+ * the sheet's receipt line and Details' Processing row (`receiptWords`). The one receipt that reaches the face is a
+ * repeat on Standard the server proved, a short mark of its own in the facts row (standard_retry.js). The basis of an
+ * inherited model is the sheet's head, the fact's accessible name and Details' Agent row.
  */
 import { taskModel } from './api_client.js';
 import { renderLiveCardMeta } from './chat_activity.js';
@@ -27,9 +31,10 @@ import { isCoarsePointer, isStackLayout } from './layout.js';
 import { modelCatalog } from './model_catalog_store.js';
 import { closeModelSheet, openModelSheet } from './model_sheet.js';
 import { sourceMark } from './model_source_mark.js';
-import { receiptWords, resolvedTier, routeTiers, servedWords, tierNamed, tierWord } from './processing_choice.js';
+import { receiptWords, resolvedTier, routeTiers, tierNamed, tierWord } from './processing_choice.js';
 import { modelWaitReasonLabel, modelWaitRoleLabel } from './model_wait.js';
 import { controlIcon } from './page_icons.js';
+import { bindScrollFade } from './scroll_fade.js';
 import { modalNotice, showToast } from './toast.js';
 import { bindPopoverPosition } from './ui_interactions.js';
 import { cardFaceSourcePrefix, describeRoute, normalizeRoute, routeKey, routeSource, sameRoute, shortName, shortSourceLabel } from './chat_model_routes.js';
@@ -53,6 +58,10 @@ const BASIS_WORDS = Object.freeze({
     circle: ['model.basis.circle', 'its circle\'s model'],
     presence: ['model.basis.presence', 'started on Light'],
 });
+// The bases a card's face names: a model somebody chose for this work. An inherited one (Main, its room, place or
+// circle, a role it follows, Presence's Light) is the routine case, so its words stay in the sheet, the fact's
+// accessible name and Details.
+const FACE_BASES = new Set(['owner', 'owner_words', 'owner_press', 'mind']);
 // A fallback's cause is the failed call's code (lead_fact.fallback_cause). The codes whose condition the wait card
 // already names are said in its words (model_wait.js). No card waits for a server engine this computer may not send to
 // yet, so that condition has its own words here; any other code is shown as the server gave it.
@@ -137,7 +146,9 @@ export function basisWords(basis) {
  * viewer's clock ('' when it has none). Null for a fact that names no model.
  *   name     what the fact shows: the source and the model, or the amber line of a fallback; `parts` is the same
  *            line as the fact lays it out (what leads, the model, what trails), joined by its real separators
- *   why      the words after it: why this model, or what a fallback left; '' for a work that follows Main
+ *   why      why this model, or what a fallback left; '' for a work that follows Main (the sheet's head)
+ *   faceWhy  the part of `why` the card's face says: a choice (FACE_BASES) and what a fallback left, never an
+ *            inherited basis
  *   pending  the route the next step uses when it differs, with when the change lands
  */
 export function leadView(lead, { index = null, since = '', queued = false } = {}) {
@@ -188,6 +199,7 @@ export function leadView(lead, { index = null, since = '', queued = false } = {}
         said, basis, basisKey, fallback, primary, awaitingPrimary, leftMain, leftName, since, parts, cited,
         name: parts.filter(Boolean).join(' · '),
         why: fallback ? left : [basis === 'main' ? '' : basisWords(basisKey), left].filter(Boolean).join(' · '),
+        faceWhy: fallback ? left : [FACE_BASES.has(basisKey) ? basisWords(basisKey) : '', left].filter(Boolean).join(' · '),
         pending: hasPending
             ? fmt(queued ? '→ {model} when it starts' : '→ {model} at the next step', { model: qualifyShort(pendingSaid, pendingCollides, said) }) : '',
         cause: causeWords(lead.cause),
@@ -201,24 +213,24 @@ function buildFact(record, deps) {
     const doc = host.ownerDocument || globalThis.document;
     const part = nodeOf(doc, 'span', 'chat-live-meta-part card-model');
     part.dataset.cardModel = '';
-    const why = nodeOf(doc, 'span', 'chat-live-meta-text card-model-why');
-    why.dataset.i18nSkip = '';  // said through tr()/fmt() here: it may name a model
-    const whyWords = nodeOf(doc, 'span', 'card-model-words');
-    why.append(whyWords);
-    const pending = nodeOf(doc, 'span', 'chat-live-meta-text card-model-pending');
-    pending.dataset.i18nSkip = '';
-    const pendingWords = nodeOf(doc, 'span', 'card-model-words');
-    pending.append(pendingWords);
-    // Quiet tier/receipt text beside the pill: served-receipt words when non-fallback, plus tier on fallback.
-    const tier = nodeOf(doc, 'span', 'chat-live-meta-text card-model-tier');
-    tier.dataset.i18nSkip = '';
-    const tierWords = nodeOf(doc, 'span', 'card-model-words');
-    tier.append(tierWords);
+    const run = nodeOf(doc, 'span', 'card-model-run');
+    // The narrow card can place any of these words on a separate line; a gap separates them in either arrangement.
+    const piece = (name) => {
+        const made = nodeOf(doc, 'span', `chat-live-meta-text card-model-${name}`);
+        made.dataset.i18nSkip = '';
+        const words = nodeOf(doc, 'span', 'card-model-words');
+        made.append(words);
+        return [made, words];
+    };
+    const [tier, tierWords] = piece('tier');
+    const [why, whyWords] = piece('why');
+    const [pending, pendingWords] = piece('pending');
+    part.append(run, why, tier, pending);
     host.append(part);
     if (record.modelEl) record.modelEl.hidden = false;
-    const state = { host, ownsSlot: Boolean(record.modelEl), part, fact: null, mark: null, name: null, pillTier: null,
-        computer: null, why, whyWords, pending, pendingWords, tier, tierWords, doc, deps, view: null, markKey: null,
-        computerKey: '', pressable: null, pendingRetry: null };
+    const state = { host, ownsSlot: Boolean(record.modelEl), part, run, fact: null, mark: null, name: null,
+        pillTier: null, computer: null, why, whyWords, pending, pendingWords, tier, tierWords, doc, deps, view: null,
+        markKey: null, computerKey: '', pressable: null, pendingRetry: null };
     record.cardModel = state;
     return state;
 }
@@ -230,7 +242,7 @@ function shapeFact(record, state, pressable) {
     state.pressable = pressable;
     const { doc } = state;
     const fact = nodeOf(doc, pressable ? 'button' : 'span',
-        pressable ? 'card-model-fact btn btn-sm btn-default' : 'card-model-fact');
+        pressable ? 'card-model-fact btn btn-sm btn-ghost' : 'card-model-fact');
     if (pressable) {
         fact.setAttribute('type', 'button');
         fact.setAttribute('aria-haspopup', 'dialog');
@@ -243,8 +255,7 @@ function shapeFact(record, state, pressable) {
     }
     const mark = nodeOf(doc, 'span', 'card-model-mark');
     mark.setAttribute('aria-hidden', 'true');
-    // What leads (source when shown, or where a fallback came from), the model, what trails: three spans of one line,
-    // so the lead gives way before the model's name on a narrow card (style.css). Their separators are real text.
+    // Source, model and fallback time are separate spans: a source can give way without clipping a short model name.
     const name = nodeOf(doc, 'span', 'card-model-name');
     name.dataset.i18nSkip = '';
     name.append(nodeOf(doc, 'span', 'card-model-lead'), nodeOf(doc, 'span', 'card-model-id'), nodeOf(doc, 'span', 'card-model-tail'));
@@ -263,7 +274,7 @@ function shapeFact(record, state, pressable) {
     }
     state.fact?.remove();
     Object.assign(state, { fact, mark, name, pillTier, computer, markKey: null, computerKey: '' });
-    state.part.replaceChildren(fact, state.why, state.pending, state.tier);
+    state.run.replaceChildren(fact);
 }
 
 // A subscription's mark is drawn from the catalog's descriptor (model_source_mark.js), which only a read brings:
@@ -389,11 +400,11 @@ export function paintCardModel(record, view, deps = {}) {
         askCatalog(state.deps.store);
     }
     const [leads, id, tail] = state.name.children;
-    // A separator rides at the end of the span before it, so a wrapped line never starts with one or indents.
-    write(leads, said.parts[0] ? `${said.parts[0]}\u00a0· ` : '');
+    // The amber line wraps; ordinary source and model words are kept together.
+    write(leads, said.parts[0] ? `${said.parts[0]}${said.fallback ? ' ' : '\u00a0· '}` : '');
     leads.hidden = !said.parts[0];
-    write(id, `${said.parts[1]}${said.parts[2] ? '\u00a0· ' : ''}`);
-    write(tail, said.parts[2]);
+    write(id, said.parts[1]);
+    write(tail, said.parts[2] ? ` ${said.parts[2]}` : '');
     tail.hidden = !said.parts[2];
     const tier = workTier(state.view);
     const namedTier = tierNamed(tier) ? tierWord(tier) : '';
@@ -409,13 +420,14 @@ export function paintCardModel(record, view, deps = {}) {
             : '';
     }
     state.computer.hidden = !said.said.computer;
-    write(state.whyWords, said.why);
+    write(state.whyWords, said.faceWhy);
     write(state.pendingWords, said.pending);
-    state.why.hidden = !said.why;
+    state.why.hidden = !said.faceWhy;
     state.pending.hidden = !said.pending;
-    // Multi-word served-receipt notices (and fallback tier) stay outside the fixed single-line pill so the pill never clips.
-    const outsideTier = [said.fallback ? namedTier : '', servedWords(state.view.processing?.last)].filter(Boolean).join(' · ');
-    write(state.tierWords, outsideTier && (said.why || said.pending) ? `·\u00a0${outsideTier}` : outsideTier);
+    // A fallback's named tier follows what it left; a gap parts it from the other facts, so a wrap strands no separator.
+    // The newest call's receipt is Details' (below), never the face's.
+    const outsideTier = said.fallback ? namedTier : '';
+    write(state.tierWords, outsideTier);
     state.tier.hidden = !outsideTier;
     // Full model/source/basis provenance rides into the existing Agent model row in Details; receipt rides in Processing.
     const leadDetail = [
@@ -436,9 +448,9 @@ export function paintCardModel(record, view, deps = {}) {
     state.fact.classList.toggle('model-fallback', said.fallback);
     if (pressable) {
         state.fact.classList.toggle('btn-warn', said.fallback);
-        state.fact.classList.toggle('btn-default', !said.fallback);
+        state.fact.classList.toggle('btn-ghost', !said.fallback);
         // WCAG 2.5.3 Label in Name: begin with every visible word inside the pill in order, then full route, basis & role.
-        const visible = [said.name, inPillTier, where].filter(Boolean).join(' · ');
+        const visible = [said.fallback ? said.parts.filter(Boolean).join(' ') : said.name, inPillTier, where].filter(Boolean).join(' · ');
         const fullId = said.said.id && said.said.id !== said.said.short && !visible.includes(said.said.id) ? said.said.id : '';
         const extraSource = said.said.sourceLabel && said.parts[0] !== said.said.sourceLabel
             && !said.parts[1].startsWith(`${said.said.sourceLabel} · `) ? said.said.sourceLabel : '';
@@ -489,6 +501,9 @@ function adoptAnswer(record, state, before, { lead = null, processing = null } =
 
 /* --- the popover: this work's acts, then the capsule's list of models --- */
 
+// A full receipt with the longest tier name; it sizes the slot at this width and language, even before a reply.
+const RECEIPT_SIZER = () => receiptWords({ requested: 'ultrafast', submitted: '', observed: '', observedNative: ['auto'] });
+
 /** Opens the Model sheet of a card whose fact is pressable; null when the server offers no control for it. */
 export function openCardModel(record) {
     const state = record?.cardModel;
@@ -510,12 +525,17 @@ export function openCardModel(record) {
     const retry = nodeOf(doc, 'button', 'btn btn-sm btn-default card-model-retry', 'Retry');
     retry.setAttribute('type', 'button');
     refusal.append(refusalText, retry);
-    // What this work's newest call was served as, beside its tier (the whole receipt is in Details): above the field,
-    // its line held while a receipt may come, so one arriving with the sheet open never moves the list or the strip.
-    const served = nodeOf(doc, 'p', 'card-model-served');
+    // The hidden example sizes the slot; the actual receipt can scroll without moving the choices beneath it.
+    const servedBox = nodeOf(doc, 'div', 'card-model-servedbox');
+    const served = nodeOf(doc, 'div', 'card-model-served scroll-fade-y');
     served.dataset.i18nSkip = '';
-    served.hidden = true;
-    head.append(title, served, refusal, acts);
+    const servedSizer = nodeOf(doc, 'p', 'card-model-served-sizer');
+    servedSizer.dataset.i18nSkip = '';
+    servedSizer.setAttribute('aria-hidden', 'true');
+    servedBox.append(served, servedSizer);
+    head.append(title, servedBox, refusal, acts);
+    // The attribute overlay keeps this chrome label current when the interface language changes.
+    const disposeServedFade = bindScrollFade(served, { region: 'Call receipt' });
     let busy = false;
     let closed = false;
     let actsKey = null;
@@ -662,10 +682,8 @@ export function openCardModel(record) {
                 });
             }
         }
-        const last = servedWords(now.processing?.last);
-        write(served, last);
-        // Reserved (empty, one line high) while the work runs on a named tier: its receipt may arrive with the sheet open.
-        served.hidden = !last && !tierNamed(workTier(now));
+        write(served, receiptWords(now.processing?.last));
+        write(servedSizer, RECEIPT_SIZER());
         const mainName = now.main ? shortName(now.main) : '';
         // A fallback's exits (`wait` is omitted when the turn's surface cannot park on a wait card); any other work
         // is moved from the list alone (its Main row follows Main).
@@ -734,6 +752,7 @@ export function openCardModel(record) {
         unsubscribe();
         unwatchHead();
         releaseClampFade(title.querySelector('.card-model-pop-line'));
+        disposeServedFade();
         sheet?.close({ focus: false });
         if (openPopover === handle) openPopover = null;
         if (state.pressable) state.fact.setAttribute('aria-expanded', 'false');

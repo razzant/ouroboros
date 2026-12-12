@@ -64,7 +64,7 @@ def _heavy_map(world):
     """A resident Body Map that weighs what the whole Architecture book weighed in Max before 26.11.2026 (the stimulus
     moved from the book's bytes to the Map's): the runtime chapter's authored opening carries the old book text, so
     Max's whole Map is heavy while its parts and addresses stay short, and a frame the window lowers from Max shows
-    the parts (``memory_floor.lowered_maps``). Call it before the capture."""
+    the parts (``section_floor.lowered_maps``). Call it before the capture."""
     (world[0].repo_dir / "docs/architecture/runtime.md").write_bytes(
         ("# Runtime\n\nRuntime orientation. " + "Book text. " * 20_000
          + "\n\n## Full mechanism\n\nThe mechanism.\n").encode("utf-8"))

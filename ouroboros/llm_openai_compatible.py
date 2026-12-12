@@ -41,6 +41,7 @@ from ouroboros.llm_capability_policy import (
 from ouroboros.llm_routing import _resolve_or_provider, openrouter_chat_routing
 from ouroboros.openrouter_attribution import (
     apply_chat_compression_policy,
+    apply_pdf_engine_policy,
     disable_context_compression,
     is_public_openrouter_api,
     seal_openrouter_session_id,
@@ -61,7 +62,7 @@ from ouroboros._usage_response import (
     _RESPONSE_METADATA_LABEL_MAX_CHARS,  # noqa: F401 -- retained for the llm facade
     _bounded_response_metadata_label, _reported_token_count, cache_pricing_usage, cache_read_count, cache_write_total,
     malformed_token_counts, normalize_go_price, observed_processing_mode, preserve_round_finish, response_reported_price,
-    sdk_choice_has_finish_reason, text_token_counts,
+    chat_usage_receipt, sdk_choice_has_finish_reason, text_token_counts,
 )
 from ouroboros.event_usage import REPORTED_TOKENS_KEY, event_token_counts
 from ouroboros.llm_stream import LATER_OUTPUT_LIMIT_USAGE_KEY, AssembledResponse
@@ -475,6 +476,7 @@ class _OpenAICompatibleLaneMixin:
                 if isinstance(_eb, dict):
                     _eb["cache"] = {"no-cache": True}
             apply_chat_compression_policy(target.get("base_url"), kwargs)
+            apply_pdf_engine_policy(target.get("base_url"), kwargs)
             apply_processing_preference(target, kwargs)
             return kwargs
 
@@ -580,6 +582,7 @@ class _OpenAICompatibleLaneMixin:
         if routing:
             extra_body["provider"] = routing
         apply_chat_compression_policy(target.get("base_url"), kwargs)
+        apply_pdf_engine_policy(target.get("base_url"), kwargs)
         apply_processing_preference(target, kwargs)
         seal_openrouter_session_id(target, kwargs)
         if (allow_message_cache and cache_model.startswith("anthropic/")
@@ -638,7 +641,9 @@ class _OpenAICompatibleLaneMixin:
         usage.pop("service_tier", None)
         if "service_tier" in resp_dict:
             usage["service_tier"] = resp_dict["service_tier"]
-        attach_processing_receipt(target, usage)
+        # The reply keeps the wire's own tier field; its receipt reads the stream's tiers as its settled row does.
+        receipt = chat_usage_receipt(wire_completion)
+        attach_processing_receipt(target, usage, stated=receipt.tiers.for_reply() if receipt else ())
         usage.pop("stream_receipt", None)  # host-owned stream receipt, never a provider usage extension
         # Physical timings are ledger facts (settlement reads the attempt's own), never returned usage.
         usage.pop("duration_ms", None)
@@ -800,10 +805,10 @@ class _OpenAICompatibleLaneMixin:
         prompt_cache_ttl = _applied_payload_cache_ttl(terminal.physical_payload()) if terminal is not None else prompt_cache_ttl
         if prompt_cache_ttl and not usage.get("prompt_cache_ttl"):
             usage["prompt_cache_ttl"] = prompt_cache_ttl
-        if usage["provider"] == "deepseek" and usage.get("cost") is None and not usage.get("cost_invalid"):
+        if usage.get("cost") is None and not usage.get("cost_invalid"):
             from ouroboros._usage_settlement import settled_cost_facts
 
-            usage.update(settled_cost_facts(usage))  # its attempt row's pinned amount, never a fresh price
+            usage.update(settled_cost_facts(usage))  # its attempt row's pinned amount (DeepSeek, manual), never a fresh price
         counts = text_token_counts(usage)  # the ledger's reading: an unreported count stays None, never 0
         has_nontext_input = bool(target.get("received_has_nontext_input"))
         if (usage.get("cost") is None and not usage.get("cost_invalid") and not usage.get("provider_reported_cost_only")

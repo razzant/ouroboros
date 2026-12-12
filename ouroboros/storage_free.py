@@ -95,7 +95,8 @@ _KEPT_REASONS = {
                         "inputs_uncustodied", "unread_mailbox_uncustodied", "verification_receipts_uncustodied",
                         "raw_evidence_uncustodied", "service_logs_uncustodied", "artifact_source_missing",
                         "canonical_changed", "drive_occupant_changed", "canonical_not_settled", "post_work_open",
-                        "artifacts_not_terminal", "child_drive_mismatch", "adoption_deferred", "child_container_changed"),
+                        "artifacts_not_terminal", "child_drive_mismatch", "adoption_deferred", "child_container_changed",
+                        "owner_receipt_owed"),
     "in_use": ("task_live", "liveness_unknown", "owner_processes_live", "owner_not_terminal", "task_not_terminal", "parent_not_terminal",
                "not_proven_over", "custody_held", "owner_paused", "review_custody_active", "seat_checking", "operation_live", "review_environment_held", "copy_source_in_use",
                "task_not_proven_over", "tree_live", "tree_unsettled", "review_open", "custody_open", "continuable"),  # a work's closure
@@ -103,7 +104,7 @@ _KEPT_REASONS = {
     "unreadable_record": ("task_result_unreadable", "unread_mailbox_unreadable", "record_unreadable", "review_state_unreadable", "marker_unreadable",
                           "tree_unreadable", "tree_unresolved", "census_unknown", "custody_unreadable", "continuation_unverified",
                           "proposal_unreadable", "released_source_unproven", "copy_records_unreadable", "child_artifact_store_unreadable", "child_artifact_store_unsafe", "artifact_registration_unreadable"),
-    "capture_unproven": ("capture_unproven", "capture_incomplete"),
+    "capture_unproven": ("capture_unproven", "capture_incomplete", "unlistable_directory"),
     "retained_evidence": ("retained_process_environment", "undeclared_environment", "producer_retained", "release_unexplained"),
     "changed": ("changed", "nothing_unsaved", "nested_repository", "commits_unprotected", "payload_changed", "payload_missing",
                 "payload_shared", "payload_linked", "payload_not_regular", "payload_protected", "payload_unreadable",
@@ -185,7 +186,7 @@ class _Stopped(Exception):
 
 class _Candidate:
     __slots__ = ("group", "key", "path", "layout", "inside_wait", "bytes", "unreadable", "name", "task", "row",
-                 "owner", "kind", "ordinary", "reason", "cause", "eligible_after", "manual")
+                 "owner", "kind", "ordinary", "reason", "cause", "cause_path", "eligible_after", "manual")
 
     def __init__(self, group: str, key: str, path: pathlib.Path, layout: str, *, inside_wait: bool = False,
                  task: str = "", row: Optional[Dict[str, Any]] = None, owner: str = "") -> None:
@@ -203,6 +204,7 @@ class _Candidate:
         self.eligible_after: Optional[str] = None
         self.manual: Optional[Dict[str, Any]] = None  # ``discard_offer``'s answer, its largest paths and ``unsaved_count``,
         # when the owner may discard it by hand
+        self.cause_path: Optional[str] = None  # the folder inside it its cause names (one Git could not list)
 
 
 def _sorted_into(root: pathlib.Path, group: Dict[str, Any], verdict: str, candidate: "_Candidate", reason: str = "") -> None:
@@ -843,10 +845,13 @@ class FreeSpace:
                                                                      body_candidate.unique_work(row).get("ignored") or ()) else "")
                 elif over:
                     over = live(task_id) is False
-                    reason = plain_copy_verdict(row, root)["reason"] if over else ""
-                    reason = reason if reason == "capture_unproven" else ""
+                    verdict = plain_copy_verdict(row, root) if over else {}
+                    reason = "capture_unproven" if verdict.get("reason") == "capture_unproven" else ""
+                    item.cause_path = verdict.get("unlistable_directory")
                 reason = "owner_keep" if reason and owner_keep.is_kept(root, task_id) else reason  # the keep is what holds it now
                 _sorted_into(root, group, "in_use" if not over or reason else "offer", item, reason)
+                if reason == "capture_unproven" and item.cause_path:  # the folder Git could not list is what holds it
+                    item.cause = "unlistable_directory"
                 if reason == "capture_unproven":
                     offer = discard_offer(row, root, live, _resolve_root())  # held for the plan's life: the largest paths only
                     item.manual = None if offer["refusal"] else {**offer, "unsaved": offer["unsaved"][:UNSAVED_LISTED],

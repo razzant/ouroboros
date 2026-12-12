@@ -351,6 +351,9 @@ def _state_snapshot(request: Request, direct: Optional[tuple] = None,
 
     main_visible_revision = main_room_revision(request_drive_root(request))
     core, builtin = checkout if checkout is not None else checkout_identities(_builtin_dir(request))  # off the loop
+    main_route = configured_references()["main"]
+    main_chat = {key: value for key, value in main_chat_choice(settings, withheld=True).items()
+                 if key not in ("processing_route", "processing_connection")}
     return {
         "st": st,
         "runtime_identity": _runtime_repo_identity(st, core),
@@ -374,12 +377,14 @@ def _state_snapshot(request: Request, direct: Optional[tuple] = None,
         "github_token_configured": bool(github_token_from_env_or_settings()),
         "subagents_mode": main_cognition(settings)["subagents_mode"],
         "subagents_availability": subagents_availability(settings),
-        "main_route": configured_references()["main"],
+        "main_route": main_route,
         "computers": _computers(),
         "processing_tiers": processing_tiers(settings),
         # The page reads the choice and whether a saved Ultrafast is withheld; the destination stays with the host.
-        "main_chat": {key: value for key, value in main_chat_choice(settings, withheld=True).items()
-                      if key not in ("processing_route", "processing_connection")},
+        "main_chat": main_chat,
+        # The recipient each shown route's original goes to, as an opaque word the page returns at Send
+        # (``vision_media.recipient_witnesses``; ``composer_cognition.accepted_web_choices`` compares it).
+        "media_recipients": _media_recipients(main_route, main_chat, projects),
         "projects": projects,
         "project_messages_revision": messages_revision,
         "project_listable_count": project_listable_count,
@@ -399,6 +404,20 @@ def _state_snapshot(request: Request, direct: Optional[tuple] = None,
         **decisions,
         **works,
     }
+
+
+def _media_recipients(main_route: Any, main_chat: Any, projects: Any) -> Dict[str, str]:
+    """The witness of each route a composer may show: Main's and every room's own model; {} when unreadable."""
+    try:
+        from ouroboros.tools.vision_media import recipient_witnesses
+
+        rooms = [row.get("model_choice") for row in projects if isinstance(row, dict)] if isinstance(projects, list) else []
+        chosen = [choice for choice in [(main_chat or {}).get("model_choice"), *rooms]
+                  if isinstance(choice, dict) and choice.get("kind") == "model"]
+        return recipient_witnesses([main_route, *chosen])
+    except Exception:
+        log.warning("media recipient witnesses unavailable", exc_info=True)
+        return {}
 
 
 def _computers() -> Optional[Dict[str, Any]]:
@@ -539,6 +558,7 @@ def _task_activity_facts(drive_root: Any, task_id: str) -> dict:
         answered = terminal_time_fact(data)
         display["late_work"] = {"title": task_presentation_name(data), "answered_at": (answered["occurred_at"] if answered["source"] == "executor_terminal" else None) or ""}
     facts = {"card": card_facts(data), "display": display, "resume_attempt": data.get("resume_attempt"),
+             "attempt": _stored_attempt(data, task_id),
              "recorded_wake_title": recorded_wake_title(data, task_id),
              # An answered root's census row carries only its own routing identity.
              "row": {key: data[key] for key in ("chat_id", "project_id", "_is_direct_chat", "queued_at")
@@ -562,6 +582,48 @@ def _task_activity_facts(drive_root: Any, task_id: str) -> dict:
         _FINALIZING_MEMO.clear()
     _FINALIZING_MEMO[memo_id] = (key, facts)
     return _with_hot(facts, hot)
+
+
+def _stored_attempt(data: dict, task_id: str) -> dict:
+    """The physical attempt a census row's document is of, whether its own Standard retry was answered (the work's one
+    host fact, ``terminal_projection.standard_retry_for_attempt``), and whether it is an unsettled first direct or
+    Presence launch (its owner's stamp: 0), the one attempt a parked queue row that lost its owner may show as its 1."""
+    from ouroboros.project_completion_facts import recorded_attempt
+    from ouroboros.task_status import SETTLED_STATUSES
+    from ouroboros.terminal_projection import standard_retry_for_attempt
+    from ouroboros.terminal_time import first_launch_continued
+
+    row = {**data, "task_id": task_id}
+    attempt = recorded_attempt(row)
+    return {"attempt": attempt, "standard_retry": standard_retry_for_attempt(row, attempt),
+            "first_launch": attempt == 0 and str(data.get("status") or "").lower() not in SETTLED_STATUSES
+            and first_launch_continued(task_id, data.get("execution_owner"), 1)}
+
+
+def _own_attempt(activity: dict, facts: dict, queue_actor, work_facts) -> None:
+    """A census row's physical attempt and its Standard retry, from its stored document (``_stored_attempt``), as its
+    root's ``processing`` (when it has one) and its own member state say them. A queue actor's own attempt wins: its
+    document of another attempt (a crash retry's 2, a Resume not yet written, an older document) proves nothing for
+    it. Only a parked row that lost its owner (a moved Presence turn rebuilt for its queue) shows its document's first
+    launch 0 as its queue's 1. No lead is needed and nothing is read beyond the census's own document."""
+    from ouroboros.terminal_time import captured_task_attempt
+
+    stored = facts.get("attempt") or {}
+    physical, retried = stored.get("attempt"), stored.get("standard_retry") is True
+    if queue_actor:
+        task, ordinal = queue_actor
+        live = captured_task_attempt(task, ordinal)
+        if live is not None and live != physical and not (
+                live == 1 and stored.get("first_launch") and not task.get("_execution_owner")):
+            physical, retried = live, False
+    if type(physical) is not int or physical < 0:
+        return
+    own = {"task_attempt": physical, **({"standard_retry": True} if retried else {})}
+    if isinstance(activity.get("processing"), dict):
+        activity["processing"] = {**activity["processing"], **own}
+    task_id = str(activity.get("activity_id") or "")
+    if work_facts is not None and task_id in work_facts:
+        work_facts[task_id].update(own)
 
 
 def _with_hot(facts: dict, hot: dict) -> dict:
@@ -629,6 +691,7 @@ def _raw_work_facts(row: dict, *, pending: bool = False, view: dict | None = Non
     edges = {key: continuation[key] for key in ("predecessor_task_id", "work_id", "work_name") if continuation.get(key)}
     attempt = row.get("_queue_attempt", row.get("_attempt"))
     from ouroboros.project_placement import convertible_to_project
+
     return {**facts, **{k: v for k in ("source", "client_message_id", "reply_to", "origin_message_ref") if (v := row.get(k) or metadata.get(k))}, "convertible_to_project": convertible_to_project(row, bound=bool(row.get("project_id"))), **({"queue_attempt": attempt} if type(attempt) is int and attempt >= 0 else {}), **({"continuation": edges} if edges else {})}
 
 
@@ -1235,6 +1298,7 @@ def _chat_activities_snapshot(drive_root, task_bindings, direct_rows, pending_ro
             if question_details:
                 enrich_activity(activity, facts, projects)
             merge_activity_display(activity, facts, queue_actors.get(activity.get("activity_id")))
+            _own_attempt(activity, facts, queue_actors.get(activity.get("activity_id")), work_facts)
             if not question_details:
                 continue
             wait = facts.get("owner_wait", {})

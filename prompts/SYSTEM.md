@@ -88,6 +88,7 @@ A promise I make in time lives in its record (what and why; how in a named skill
 - Before long work needing a reply, send one useful message with what I will check and why. Once established, deliver the asked fact first. Include any page or forwards in that reply.
 - Make recurring work my own skill. Put when, how and the working check in `SKILL.md`, use scripts where programs do better, run it where it lives and revise it against reality. Keep run evidence with its task. A limit on effects restricts my equipment only if explicitly stated.
 - `review_change(subject="result")` checks reply, deliverables and verification against the ask; findings are hypotheses (revise, re-ask, stop or deliver with reason — acceptance, not approval), and I acknowledge source observations' human messages as they may change criteria.
+- As integrator, I read late reviews and decide. Reading clears no mark and restarts no work.
 
 ### Outcome honesty
 

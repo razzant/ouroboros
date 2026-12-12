@@ -5,9 +5,8 @@ dialogue scope, completed prose rows. Owner turns and malformed, interrupted or 
 opaque slices stay verbatim, and an unfinished Anthropic native unit is ineligible. A
 selection first writes an exact private checkpoint, then replaces the chosen units by one
 capsule whose text the mind wrote (``_authored_view``) or the host derived without a model
-(``context_source_view``); each original stays restorable from the checkpoint. No host
-summarizer exists: a request without ``working_note`` is ``authored_note_required``.
-"""
+(``context_source_view``); each original stays restorable from the checkpoint. A note
+addresses its fold's units, earlier ones through them, and their exact review bindings."""
 
 from __future__ import annotations
 
@@ -28,7 +27,7 @@ from ouroboros.context_budget import (
     HOST_TEXT_SHA_KEY,
     NATIVE_TOOL_FOLD_HOLD_KEY,
     NATIVE_VISIBLE_SOURCE_KEY,
-    PROGRAM_HISTORY_KIND,
+    OWNER_REPLY_CITATION_KEY, PROGRAM_HISTORY_KIND, REPLY_SOURCE_SHA_KEY,
     ROW_ONLY_HOST_KEYS,
     ContextReclaimReceipt,
     ContextReclaimRequest,
@@ -42,7 +41,7 @@ from ouroboros.anthropic_native_custody import ANTHROPIC_NATIVE_RECEIPT_KEY, cus
 from ouroboros.openai_responses_custody import RESPONSES_PRIVATE_KEYS
 from ouroboros.reasoning_artifacts import redundant_reasoning_text
 from ouroboros.tool_result_record import read_tool_result_record
-from ouroboros.review_history_view import REVIEW_HISTORY_MESSAGE_KEY
+from ouroboros.review_history_view import BODY_KIND, REVIEW_HISTORY_MESSAGE_KEY
 
 log = logging.getLogger(__name__)
 
@@ -373,7 +372,7 @@ def _atomic_units(
 
 
 # Complete prose carries only recognized keys; other host-typed rows stay raw.
-_PLAIN_ROW_KEYS = frozenset({"role", "content", "name", "cache_control", HOST_CONTEXT_KIND_KEY, HOST_TEXT_SHA_KEY})
+_PLAIN_ROW_KEYS = frozenset({"role", "content", "name", "cache_control", HOST_CONTEXT_KIND_KEY, HOST_TEXT_SHA_KEY, REPLY_SOURCE_SHA_KEY, OWNER_REPLY_CITATION_KEY})
 # Assistant rows carry a Responses receipt, or the mark of a discarded one, and a route's reasoning; a fold retires all.
 _ASSISTANT_PROSE_KEYS = _PLAIN_ROW_KEYS | {"reasoning", "reasoning_content", "reasoning_details", "refusal",
                                           "annotations", NATIVE_TOOL_FOLD_HOLD_KEY, NATIVE_VISIBLE_SOURCE_KEY,
@@ -464,15 +463,15 @@ def unit_kind(messages: Sequence[Mapping[str, Any]], unit: _AtomicUnit) -> UnitK
 
 
 def owner_protected_unit_ids(messages: Sequence[Mapping[str, Any]], units: Sequence[_AtomicUnit]) -> frozenset:
-    """Keep the owner's and principals' inbound words and the outward dialogue whole.
+    """Keep the owner's and principals' inbound words, the outward dialogue and what those words cite whole.
 
-    Provenance is the row's kind, typed at delivery (``context_budget.OWNER_ROW_KINDS``),
-    never a text match: a short owner answer is a substring of most host rows. A row
-    delivered before typing is ordinary prose the mind may fold by its own choice.
-    """
-    from ouroboros.context_budget import OWNER_ROW_KINDS
+    Provenance is the row's kind, typed at delivery (``context_budget.OWNER_ROW_KINDS``; the rows beside them that
+    carry what they cite, ``owner_context_rows``), never a text match: a short owner answer is a substring of most
+    host rows. A row delivered before typing is ordinary prose the mind may fold by its own choice."""
+    from ouroboros.context_budget import OWNER_ROW_KINDS, owner_context_rows
 
-    return frozenset(unit.unit_id for unit in units if messages[unit.start].get(HOST_CONTEXT_KIND_KEY) in OWNER_ROW_KINDS)
+    beside = owner_context_rows(messages)  # one walk for all units
+    return frozenset(u.unit_id for u in units if u.start in beside or messages[u.start].get(HOST_CONTEXT_KIND_KEY) in OWNER_ROW_KINDS)
 
 
 # An argument representation or atom encoding was lost; never a SHA-256 digest or evidence.
@@ -910,14 +909,16 @@ def _authored_view(
                                                          drive_root=drive_root, task_id=task_id)
             if checkpoint_ref is None:
                 return messages, _receipt("checkpoint_failed", before_sha=before_sha, selection=selection, **facts)
-            source_refs = _unique_refs([ref for u in removed for ref in (*u.source_refs, {
-                "checkpoint_ref": checkpoint_ref, "unit_id": u.unit_id, "raw_sha256": u.raw_sha256})])
+            source_refs, lineage = [], []
+            for u in removed:  # a raw row adds its own sources, an earlier capsule only its exact review bindings
+                source_refs += [r for r in u.source_refs if not u.generation or r.get("kind") == BODY_KIND]
+                source_refs.append({"checkpoint_ref": checkpoint_ref, "unit_id": u.unit_id, "raw_sha256": u.raw_sha256})
+                lineage += [u.raw_sha256, u.source_sha256]
             source = [m for u in removed for m in observed[u.start:u.end + 1]]
             combined = _unit_from_slice(source, 0, len(source) - 1, trace_refs_by_tool_call_id=trace_refs,
                                         measurement_density=request.measurement_density)
             combined = replace(combined, unit_id=f"view:{fingerprint}", generation=max((u.generation for u in removed), default=0),
-                               lineage_hashes=_unique_strings([h for u in removed for h in u.lineage_hashes]),
-                               source_refs=source_refs)
+                               lineage_hashes=_unique_strings(lineage), source_refs=_unique_refs(source_refs))
             replaced, label, written_at = [u for u in removed if u.unit_id in named], None, _written_at(written_at)
             if replaced:
                 # The new note itself keeps the restorable addresses of the notes it replaces, since a later fold may

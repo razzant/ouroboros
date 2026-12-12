@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any, Callable, Collection, Iterable, List, Literal, Tuple
 
 from ouroboros.contracts.chat_id_policy import HIDDEN_CHAT_ID, WEB_UI_CHAT_ID
-from ouroboros.host_notice import mind_text as notice_text, standalone_host_row
+from ouroboros.host_notice import mind_text as notice_text, project_notice_skill, project_notice_words, standalone_host_row
 
 # A recorded author who is not my human (#3873), written only by ``recorded_author``, the host's one constructor:
 # on the canonical row (``declared_author``) and on the turn that row starts (the task's top-level
@@ -96,13 +96,14 @@ def agent_note_heading(author: Mapping[str, Any], *, ts: str = "", address: str 
 
 
 def agent_note_text(row: Mapping[str, Any]) -> str:
-    """The literal body of an agent's note as program DATA, the one projection every reader shares
-    (history, Reply, context, the model). The canonical host row (``system_type='agent_note_received'``,
-    a valid ``declared_author``) keeps the body in ``agent_note_text``; its ``text`` is only the neutral
-    receipt fact old readers show. Fail-closed: a typed received note whose body is absent or not a string
-    reads ``''`` — never the receipt fact as the program's words. The pre-release author format (a valid
-    ``declared_author`` with the body in ``text``) falls back to ``text``. A row without a valid
-    ``declared_author`` is not a note: ``''``. The author is ``declared_author``/``row_author``, never here."""
+    """The literal body of a program's note as DATA, the one projection every reader shares (history, Reply, context,
+    the model, quotes); ``row_author`` names its author. A received note's host row
+    (``system_type='agent_note_received'``, a valid ``declared_author``) and a skill's signed Project notice keep it in
+    ``agent_note_text``, their ``text`` only the neutral receipt old readers show; a notice written before that field
+    has it after the exact receipt line in ``text`` (``project_notice_words``). Fail-closed: a missing or non-string
+    body reads ``''``, never the receipt. A valid pre-release declaration reads ``text``; any other row, ``''``."""
+    if project_notice_skill(row):
+        return project_notice_words(row)
     if not declared_author(row):
         return ""
     if row.get("system_type") == "agent_note_received":
@@ -565,8 +566,7 @@ def run_origin(record: Mapping[str, Any] | None) -> dict[str, Any]:
 def recorded_speaker_name(entry: Mapping[str, Any]) -> str:
     """The name a row records for its speaker: its sender label, username or author, else the actor its transport
     recorded (display name, username, platform id); ``""`` when it records none, never a default."""
-    transport = entry.get("transport") if isinstance(entry.get("transport"), Mapping) else {}
-    actor = transport.get("actor") if isinstance(transport.get("actor"), Mapping) else {}
+    actor = _mapping(_mapping(entry.get("transport")).get("actor"))
     return str(
         entry.get("sender_label")
         or entry.get("username")
@@ -589,6 +589,8 @@ def program_source(row: Any) -> str:
     """The source of a canonical program row; the late-letter stamp is not an author or a delivery grant."""
     if declared_author(row):
         return "late_result" if row.get("late_report_sha256") else "agent_note"
+    if isinstance(row, Mapping) and project_notice_skill(row):
+        return "agent_note"  # older Reply readers already keep this class out of owner words
     return "place_machine" if isinstance(row, Mapping) and place_machine_actor(row) else ""
 
 
@@ -608,8 +610,7 @@ def dialogue_speaker(entry: Mapping[str, Any]) -> str:
 def recorded_speaker(entry: Mapping[str, Any]) -> str:
     """Who a row records as its speaker: its actor's platform id, else a name it carries; ``""`` when it records
     none (a connector event without an actor: ``dialogue_speaker``'s "author not recorded")."""
-    transport = entry.get("transport") if isinstance(entry.get("transport"), Mapping) else {}
-    actor = transport.get("actor") if isinstance(transport.get("actor"), Mapping) else {}
+    actor = _mapping(_mapping(entry.get("transport")).get("actor"))
     return str(actor.get("platform_actor_id") or actor.get("id") or entry.get("sender_label") or entry.get("username")
                or entry.get("author") or actor.get("display_name") or actor.get("username") or "")
 
@@ -782,7 +783,7 @@ def dialogue_text(entry: Mapping[str, Any], *, model_reply: bool = False, reacti
 
     entry = card_answer_row(entry, root=root)
     delivery = attachment_ref_delivery_block(entry.get("attachments")) if entry.get("source") == "skill:telegram" else ""
-    if declared_author(entry):  # an agent's note: its literal body as program data, never the neutral receipt fact
+    if declared_author(entry) or project_notice_skill(entry):
         content = agent_note_text(entry)
     else:
         content = (place_body if place_body is not None else
@@ -880,7 +881,8 @@ def excerpt_citation(ref: Mapping[str, Any]) -> str:
 
 
 def program_reply_locator(ref: Mapping[str, Any]) -> str:
-    return f"[Reply to a program message at {ref['address']}; source retained by address]"
+    author = (_text(ref.get("author_label")) or "a program") if ref.get("project_notice") is True else "a program message"
+    return f"[Reply to {author} at {ref['address']}; source retained by address]"
 
 
 def program_reply_text(target: Mapping[str, Any], *, root: Any = None,
@@ -891,9 +893,9 @@ def program_reply_text(target: Mapping[str, Any], *, root: Any = None,
     if kind not in PROGRAM_REPLY_SOURCES or not address:
         return ""
     if kind != "late_result":
-        return excerpt_citation(target) or (
-            f"[Program message from {target['author']} at {address}; reply preview, not owner words]\n{target['snippet']}"
-            if target.get("author") and target.get("snippet") else program_reply_locator(target))
+        from ouroboros.chat_references import program_reply_preview
+
+        return program_reply_preview(target)
     accepted = _mapping(_mapping(owner_row).get("reply_to"))
     selection, missing = _mapping(accepted.get("excerpt")), program_reply_locator(target)
     if not (root is not None and type(room) is int and _mapping(owner_row).get("chat_id") == room
@@ -920,14 +922,15 @@ def program_reply_text(target: Mapping[str, Any], *, root: Any = None,
 
 
 def relation_text(entry: Mapping[str, Any], *, model: bool = False) -> str:
-    """Render replies and relayed inputs after the row, with their original location and reply target.
-    Forms show retained fields and card details separately from any words entered by the owner."""
+    """Show Reply targets and relayed inputs at their original addresses; keep form fields and card
+    frames separate from entered words."""
     from ouroboros.answer_facts import OWNER_CARD_INPUT, OWNER_PRESS, entry_unrecorded, shown_words, submitted_fields_line
 
     def reference(ref: Mapping[str, Any]) -> str:
         from ouroboros.chat_uploads import attachment_ref_delivery_block
 
-        if model and ref.get("program_source") in PROGRAM_REPLY_SOURCES and ref.get("address"):
+        if ref.get("address") and (ref.get("project_notice") is True
+                                   or model and ref.get("program_source") in PROGRAM_REPLY_SOURCES):
             return program_reply_locator(ref)
         failure = attachment_ref_delivery_block(ref.get("attachment_failures"))
         suffix = "\n" + failure if failure else ""
@@ -1052,8 +1055,8 @@ def row_author(row: Mapping[str, Any], *, pos: int | None = None, lineage_epoch:
                lineage_lookup: Any = None, owner_accounts: Mapping[str, Any] | None = None) -> dict[str, Any]:
     """Who wrote one canonical chat row, as ``{"kind", "label", ...}``, read from its fields alone.
 
-    ``kind`` is ``human`` (ordinary inbound rows and an owner's quiz answer), ``agent`` (a program's note or
-    an incoming Place actor with recorded machine origin), ``child`` (an
+    ``kind`` is ``human`` (ordinary inbound rows and an owner's quiz answer), ``agent`` (a program's note,
+    an incoming Place actor with recorded machine origin or a skill's host-signed Project notice), ``child`` (an
     outgoing row with a delegated child's lineage), ``helper`` (the retired Light
     retelling), ``host`` (every other ``system`` row), ``ouroboros``, ``place_fact``
     (a wordless typed reaction or confirmed reaction receipt, ``actor_kind`` naming who acted) or
@@ -1110,6 +1113,8 @@ def row_author(row: Mapping[str, Any], *, pos: int | None = None, lineage_epoch:
     if direction == "system":
         if row.get("summary_kind") == LEGACY_RETELLING_SUMMARY_KIND:
             return {"kind": "helper", "label": "Light (legacy retelling)"}
+        if skill := project_notice_skill(row):
+            return {"kind": AGENT_AUTHOR, "label": f"{program_speaker(skill)} (host-signed skill)", "via": "project_notice"}
         host: dict[str, Any] = {"kind": "host", "label": _with_transport("host", row)}
         host.update({key: _text(row.get(key)) for key in ("type", "summary_kind") if _text(row.get(key))})
         return host
@@ -1152,20 +1157,6 @@ def row_class(row: Mapping[str, Any], **lineage: Any) -> dict[str, Any]:
     spoken = ((author["kind"] in {"human", AGENT_AUTHOR, "ouroboros", "place_fact"} and row.get("type") not in _FACT_TYPES)
               or standalone_host_row(row, author))
     return {"lane": 1 if spoken else 2, "author": author}
-
-
-def _question_text(row: Mapping[str, Any], quiz: Mapping[str, Any]) -> str:
-    """A quiz card as text: question, each option's ``label`` and the recommendation."""
-    options = quiz.get("options") if isinstance(quiz.get("options"), list) else []
-    labels = [_text(option.get("label")) if isinstance(option, Mapping) else str(option) for option in options]
-    recommended = quiz.get("recommended_index")
-    if type(recommended) is not int:
-        recommended = next((index for index, option in enumerate(options)
-                            if isinstance(option, Mapping) and option.get("recommended") is True), None)
-    listed = " ".join(f"({index}) {label}" for index, label in enumerate(labels, start=1))
-    question = quiz.get("question") or row.get("text") or ""
-    return (f"[question {_text(quiz.get('quiz_id'))}] {question} — options: {listed}"
-            + (f"; recommended ({recommended + 1})" if type(recommended) is int else ""))
 
 
 def recorded_finality(final: Any, authority: Any, *, host_facts: bool) -> str:
@@ -1255,7 +1246,9 @@ def render_row_text(row: Mapping[str, Any], *, model_reply: bool = False, reacti
 
         return _quiz_text(dict(row)) + private_contact_text(row)
     if row.get("type") == "quiz" and isinstance(quiz, dict):
-        return _question_text(row, quiz) + private_contact_text(row)
+        from ouroboros.answer_facts import question_text  # D15->D09 is lazy-only
+
+        return question_text(row, quiz) + private_contact_text(row)
     if row.get("type") == "card" and isinstance(row.get("card"), Mapping):  # its id lets a later turn replace it
         return f"[card {_text(row['card'].get('card_id'))}] " + dialogue_text(row, model_reply=model_reply, root=root)
     return dialogue_text(row, model_reply=model_reply, reaction_excerpt=reaction_excerpt,
@@ -1263,12 +1256,18 @@ def render_row_text(row: Mapping[str, Any], *, model_reply: bool = False, reacti
 
 
 def quote_parts(row: Mapping[str, Any], root: Any = None) -> tuple[str, ...]:
-    """The words an exact quote may take from one chat row (``chronicle_quotes``, ``memory_mark``): its
-    accepted card words, plain text for inbound place rows, reactions and rows carrying sender-reported citations,
-    else ``render_row_text``.
-    Connector facts and delivery details shown beside those words are the host's labels, never the speaker's."""
-    from ouroboros.answer_facts import carried_form_reading, living_card_input, word_spans
-    if declared_author(row):  # a program's note: its literal body alone, even when it itself quoted another row
+    """The words an exact quote may take from one chat row as its speaker's (``row_author``), one source per field,
+    for ``chronicle_quotes`` (``tools.chronicle._quote_resolver``) and ``memory_mark`` (by address or by task).
+
+    A program's note or Project notice: its literal body (``agent_note_text``). My human's card input: only words
+    they typed (a form's fields, a quiz answer's comment); a press without words, a retired submission and a secret
+    request give ``()``: a pressed label is never the presser's words. A published quiz card: the asking task's
+    question and each label apart, ``()`` when host-written or unattributed (``answer_facts.question_parts``). A Reply, a
+    relay, an inbound Place row or a reaction: its own ``text``, not the words it references or relays. Otherwise
+    the ordinary rendering (``render_row_text``). Connector facts and delivery details around words are host labels."""
+    from ouroboros.answer_facts import carried_form_reading, living_card_input, question_parts, word_spans
+
+    if declared_author(row) or project_notice_skill(row):  # a program's literal body alone, even when it quotes another row
         return (agent_note_text(row),)
     if carried := _mapping(row.get("corpus_answer")):
         if (carried_form_reading(row).get("source") or carried.get("source")) in ("owner_press", "owner_card_input"):
@@ -1282,13 +1281,15 @@ def quote_parts(row: Mapping[str, Any], root: Any = None) -> tuple[str, ...]:
         quiz, _ = answered_card_source(row, row.get("_owner_source_root") or root)
         quiz = _mapping(quiz)
         return () if quiz.get("secret_request") else (str(quiz.get("comment") or ""),)
+    if row.get("type") == "quiz" and isinstance(row.get("quiz"), dict):
+        return question_parts(row, root) or ()
+    reply = _mapping(row.get("reply_to"))
     if row.get("source") == "skill:telegram":
         from ouroboros.chat_uploads import delivery_failures
 
-        if delivery_failures(row.get("attachments")) or _mapping(row.get("reply_to")).get("attachment_failures"):
+        if delivery_failures(row.get("attachments")) or reply.get("attachment_failures"):
             return () if row.get("text_placeholder") else (str(row.get("text") or ""),)
-    if (_mapping(row.get("reply_to")).get("excerpt")
-            or any(_mapping(quote.get("reply_to")).get("excerpt") for quote in relay_quotes(row))
+    if (reply or relay_quotes(row)
             or row.get("direction") == "in" and row_provenance(row) == "place"
             or reaction_fact(_mapping(row.get("transport")).get("message"))):
         return (str(row.get("text") or ""),)

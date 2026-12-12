@@ -1268,6 +1268,7 @@ def _run_drive_custody_pass(stop_event: Any = None) -> None:
     from ouroboros.headless import (DRIVE_SETTLEMENTS_PER_PASS, HEADLESS_TASKS_DIR, TASK_DRIVES_DIR,
                                     prune_headless_task_drives, prune_task_drives)
     from ouroboros.owner_mailbox import sweep_settled_owner_mailboxes
+    from supervisor.message_bus import try_get_bridge  # #5099: a receipt this sweep moves reaches open surfaces live
     from ouroboros.task_custody import forget_arrivals, sweep_custody_leftovers
     from supervisor.queue import task_settlement_interlock, task_settlement_liveness
 
@@ -1277,8 +1278,9 @@ def _run_drive_custody_pass(stop_event: Any = None) -> None:
     root = pathlib.Path(DATA_DIR)
     sweep_custody_leftovers(root)
     # Canonical mailboxes the loop thread's seam left because unread rows carry inputs to
-    # verify or copy: carried and unlinked here, off the loop thread.
-    mailboxes = sweep_settled_owner_mailboxes(root, stop=stop)
+    # verify or copy: carried and unlinked here, off the loop thread; this process serves the queue, so its live bus
+    # carries each receipt the sweep moves (a process without one passes none and stays durable only).
+    mailboxes = sweep_settled_owner_mailboxes(root, stop=stop, bridge=try_get_bridge())
     row = maintenance_jobs.job(root, "drive_settlement") or {}
     cursors = {key: str(value or "") for key, value in (row.get("cursor") or {}).items()}
     rests = {key: dict(value) for key, value in (row.get("rest") or {}).items() if isinstance(value, dict)}

@@ -5,9 +5,9 @@ choice, and that a role's binding is a reference, not a value frozen when the tu
 leaf answers both; it holds no model call and no checkpoint store of its own.
 
 Live view. ``ROUTE_SETTING_KEYS`` (the role model slots, the web search Source its Model belongs to,
-their local flags, accounts, windows, processing preferences, the OpenRouter routing preset and every
-provider credential key) are read from the settings document as it is NOW, never from the task's entry
-snapshot: a saved Main reaches work that follows Main on its next call, and a cleared or disabled key
+their local flags, accounts, windows, processing preferences, the OpenRouter routing preset, the owner's
+manual tariffs and every provider credential key) are read from the settings document as it is NOW, never from the
+task's entry snapshot: a saved Main reaches work that follows Main on its next call, and a cleared or disabled key
 stops every task's next send. The read has ``skill_settings()`` semantics (the full effective loader over
 ``skill_environ()``: an operator's own variable still stands in for a key the document leaves
 unset; this process tree's own mirrored values never do, so a key the owner cleared cannot come
@@ -90,6 +90,7 @@ ROUTE_SETTING_KEYS: frozenset = frozenset({
     *MODEL_ROLE_SETTINGS.values(), *(key for key in SETTINGS_DEFAULTS if key.startswith("USE_LOCAL_")),
     MODEL_ACCOUNTS_KEY, MODEL_CONTEXT_WINDOWS_KEY, MODEL_PROCESSING_PREFERENCES_KEY,
     "OUROBOROS_OR_PROVIDER", "OUROBOROS_WEBSEARCH_BACKEND", "OUROBOROS_ENGINE_CONNECTIONS", *ROUTE_CREDENTIAL_SETTING_KEYS,
+    "OUROBOROS_MANUAL_PRICING",  # the owner's tariff a call pins as it is built: a cleared table prices no next send
     # Where a new agent session runs: read as the document is now, so a choice reaches the next start (remote_placement).
     "OUROBOROS_SUBAGENT_COMPUTERS", "OUROBOROS_NEW_SESSIONS_COMPUTER", "OUROBOROS_ENGINE_TRUST",
     "OUROBOROS_MAIN_CHAT_MODEL", "OUROBOROS_ENGINE_SCOPES",  # remote recipients and consent for the next send
@@ -332,21 +333,21 @@ def witnessed_settings_snapshot() -> Optional[tuple]:
 
 
 @contextlib.contextmanager
-def live_route_scope():
-    """One reading of the live route view and its operator environment, held for every route read inside the scope.
+def live_route_scope(*, read_only_settings: Mapping | None = None):
+    """Keep a naming call's slot, target and dispatch witness on one reading (even if unreadable).
 
-    A naming call chooses its model, its lane and its connection together: the scope keeps the view and the
-    environment fallback that ``live_reader`` captured, so ``resolve_target`` and the dispatch-account witness read
-    the same configuration the slot was chosen from. An unreadable view (``None``) pins like any other, so a repair
-    landing mid-scope never swaps the configuration under the slot. The witness is the document stamp of that same
-    reading (``witnessed_settings_snapshot``), never a second stat taken after it, so the revision a dispatch account
-    names belongs to the document the key came from. A nested scope reuses the outer reading rather than taking a
-    second one. Outside the scope the live view is read as usual; a save that lands before the send is caught by the
-    dispatch seam's own connection check, never by sending a stale target."""
+    Nested live scopes reuse that reading, including its environment fallback and same-read document stamp;
+    dispatch still checks the connection. A read-only projection can instead bind its own effective settings,
+    replacing any outer view for its duration without a witnessed dispatch revision.
+    """
     from ouroboros.settings_integrity import SETTINGS_ENV_LOCK
 
     held = _PINNED_SNAPSHOT.get()
-    if held is not _UNPINNED:
+    if read_only_settings is not None:
+        effective = dict(read_only_settings)
+        environ = _project(effective)
+        view, snapshot = (effective, environ), None
+    elif held is not _UNPINNED:
         view, environ, snapshot = _PINNED_VIEW.get(), _PINNED_ENV.get(), held
     else:
         view, stamp = _route_view_reading()

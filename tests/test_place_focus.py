@@ -1198,7 +1198,8 @@ def test_a_handed_off_or_scheduled_roots_finish_follows_its_connectors_declarati
     for _ in range(2):
         assert prepare_focus_reply(held, "Hello") == (True, "")
     rows = [entry.row for entry in dialogue_store.iter_rows(root, "chat") if entry.row.get("held")]
-    assert [row["held_text"] for row in rows] == ["Hello"] and held._presence_completion["outcome"] == "silent"
+    assert [row["text"] for row in rows] == ["Reply held."] and held._presence_completion["outcome"] == "silent"
+    assert all("held_text" not in row for row in rows)
     assert checks == ([] if door else ["place_reply"]), "a held reply buys no check"
 
 
@@ -1262,7 +1263,7 @@ def test_a_place_reactivated_during_a_selection_keeps_its_read_and_never_turns_a
     assert place_reply.prepare_focus_reply(ctx, "Hello") == (True, "")
     assert p.get_place(root, place.place_id).state == "active", "the owner reactivated the place before the hold"
     held = [entry.row for entry in dialogue_store.iter_rows(root, "chat") if entry.row.get("held")]
-    assert [row["held_text"] for row in held] == ["Hello"] and held[0]["text"] == "Reply held: chat is Silent"
+    assert [row["text"] for row in held] == ["Reply held."] and "held_text" not in held[0]
     assert ctx._presence_completion["outcome"] == "silent" and checks == [], "a held draft buys no check"
     event = build_presence_result_event({**task, "metadata": task["metadata"]}, "Hello", ctx, terminal_origin="model_final")
     assert (event["outcome"], event["text"]) == (("silent", "") if door else ("message", "Hello"))
@@ -1769,3 +1770,18 @@ def test_a_place_focus_keeps_its_inherited_silence_when_its_human_writes(focus, 
                                          silent=usage.get("wake_silent") is True)
     assert steered, "my human wrote while the facts held the silent selection"
     assert usage.get("wake_silent") is True and result.get("outcome") == "silent", result
+
+
+@pytest.mark.parametrize("forced", [False, True], ids=["model_final", "failed_or_forced"])
+def test_a_failed_or_forced_finish_reaches_the_check_as_the_hosts(focus, monkeypatch, forced):
+    from ouroboros.presence_runner import build_presence_result_event
+
+    root = focus[0]
+    task = task_for(focus)
+    checks = []
+    monkeypatch.setattr("ouroboros.tool_access.canonical_data_root", lambda _ctx: root)
+    monkeypatch.setattr("ouroboros.safety.check_safety",
+                        lambda name, _args, **kw: checks.append((name, kw.get("host_final", False))) or (True, ""))
+    ctx = SimpleNamespace(task_metadata=task["metadata"], task_id=task["id"], drive_root=root)
+    build_presence_result_event(task, "Hello", ctx, terminal_origin="model_final", retain_scheduled_handoff=forced)
+    assert checks == [("place_reply", forced)]

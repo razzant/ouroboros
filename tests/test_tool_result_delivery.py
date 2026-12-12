@@ -16,7 +16,6 @@ import importlib
 import inspect
 import json
 import math
-import pathlib
 from types import SimpleNamespace
 
 import pytest
@@ -26,7 +25,6 @@ from ouroboros.context_budget import RECLAIM_LOW_WATER_DIVISOR
 from ouroboros.loop_tool_execution import (
     _truncate_tool_result,
     handle_tool_calls,
-    process_tool_results,
 )
 from ouroboros.tool_capabilities import (
     DEFAULT_TOOL_RESULT_LIMIT,
@@ -45,41 +43,11 @@ from ouroboros.tool_result_delivery import (
 )
 from ouroboros.tools.core import _read_file
 from ouroboros.tools.core_file_tools import _render_line_slice
-from ouroboros.tools.registry import ToolContext
 from ouroboros.tools.tool_result import ToolResult
-from tests._tool_result_delivery_shared import measured_fit
+from tests._tool_result_delivery_shared import deliver as _deliver, delivery_ctx as _ctx, measured_fit, result_row as _row
 
 
 # --- fixtures and helpers -------------------------------------------------
-
-def _ctx(tmp_path: pathlib.Path, task_id: str = "delivery-task") -> ToolContext:
-    repo = tmp_path / "repo"
-    repo.mkdir(exist_ok=True)
-    return ToolContext(repo_dir=repo, drive_root=tmp_path, task_id=task_id)
-
-
-def _row(call_id, tool, result, *, args=None, is_error=False, meta=None, typed=None):
-    row = {
-        "fn_name": tool,
-        "tool_call_id": call_id,
-        "result": result,
-        "is_error": is_error,
-        "tool_args": dict(args or {}),
-        "args_for_log": dict(args or {}),
-        "result_meta": dict(meta if meta is not None else {"status": "ok"}),
-    }
-    if typed is not None:
-        row["tool_result"] = typed
-    return row
-
-
-def _deliver(ctx, rows, fit, messages=None):
-    messages = list(messages or [])
-    trace = {"tool_calls": []}
-    process_tool_results(rows, messages, trace, lambda *_a, **_k: None,
-                         SimpleNamespace(_ctx=ctx), fit_candidate=fit, tool_schemas=[])
-    return messages, trace
-
 
 def _marker_json(content: str, marker: str):
     for line in content.split("\n"):

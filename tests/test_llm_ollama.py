@@ -873,3 +873,33 @@ def test_a_client_of_ones_own_server_opens_connections_a_send_can_cut(monkeypatc
     assert "transport" in llm_ollama._client_options(loopback, False, 5.0)
     assert "transport" not in llm_ollama._client_options(lan, False, 5.0)
     assert "transport" in llm_ollama._client_options(lan, True, 5.0)  # a forked worker's own no-proxy read
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_a_reply_states_the_amount_its_attempt_row_settled_from_the_owners_tariff(install_http, monkeypatch, tmp_path,
+                                                                                  asynchronous):
+    """The owner's tariff prices a native Ollama reply once, in its attempt's settlement; the reply shows that row's
+    amount, carried by the attempt's own capture, and reads the ledger no second time."""
+    import json
+
+    from ouroboros import config, llm_ollama, usage_accounting as ua, usage_store
+    from tests._usage_store_testing import attempt_rows_in_start_order
+
+    setting = config.runtime_setting
+    monkeypatch.setattr(config, "runtime_setting", lambda key, default="": json.dumps(
+        {"mock-model": {"input": 2.0, "cache_read": 0.5, "output": 10.0}})
+        if key == "OUROBOROS_MANUAL_PRICING" else setting(key, default))
+    result = llm_ollama._result
+
+    def shown(*args):
+        with monkeypatch.context() as reply:
+            reply.setattr(usage_store, "read", lambda *_a, **_k: pytest.fail("a reply never reads its row back"))
+            return result(*args)
+
+    monkeypatch.setattr(llm_ollama, "_result", shown)
+    install_http(OllamaHTTP())
+    with ua.usage_scope(ua.UsageScope(drive_root=tmp_path, task_id="manual", root_task_id="manual")):
+        _message, usage = chat(asynchronous=asynchronous)
+    [row] = attempt_rows_in_start_order(tmp_path)
+    assert usage["cost"] == row["cost_usd"] == pytest.approx((25 * 2.0 + 4 * 10.0) / 1e6)
+    assert (usage["price_source"], usage["cost_estimated"], row["cost_final"]) == ("manual", True, False)

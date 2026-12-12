@@ -89,6 +89,7 @@ from ouroboros.task_finalization import (
 from ouroboros.dialogue_provenance import is_presence_task, presence_provenance_fields  # noqa: F401 -- the pipeline module keeps its historical import surface for the synthesis leaf
 from ouroboros.presence_runner import PRESENCE_DELIVERY_KEYS, build_presence_result_event
 from ouroboros.task_finalization import PROJECT_ROOM_ADDRESS, presence_root_project_room
+from ouroboros.terminal_time import source_task_attempt
 
 LOCAL_FINAL_ADDRESS = "local"
 
@@ -320,10 +321,10 @@ def _run_post_task_processing_async(
                 log.warning("Post-task result publication remains owed for %s", stage_task_id, exc_info=True)
             _release_owner()  # The following owner-Pause census must see the phase's physical return.
             if not in_worker_process():
-                # Pooled completion still owes child files and accepted inputs.
-                # Its terminal owner cleans up after the first save attempt.
+                # Pooled completion still owes child files and accepted inputs; its terminal owner cleans up.
+                from supervisor.message_bus import try_get_bridge  # #5099: receipts moved here reach surfaces live
                 from supervisor.terminal_delivery import cleanup_settled_owner_mailbox
-                cleanup_settled_owner_mailbox(intent_root, stage_task_id, task_snapshot)
+                cleanup_settled_owner_mailbox(intent_root, stage_task_id, task_snapshot, bridge=try_get_bridge())
                 from supervisor.owner_pause_control import late_phase_settled
                 late_phase_settled(intent_root, stage_task_id)
 
@@ -970,7 +971,6 @@ def emit_task_results(
     # origin label (a wake-up's "consciousness"), so the chat row keeps both.
     _message_meta = {**subagent_message_meta(task, task_id=str(task.get("id") or "")), **initiator_meta(task)}
     from ouroboros.post_task_synthesis import task_tool_metrics
-    from ouroboros.terminal_time import source_task_attempt
     tool_metrics = task_tool_metrics(llm_trace)
     attempt = source_task_attempt(task)
     attempt_field = {"task_attempt": attempt} if attempt is not None else {}
@@ -986,7 +986,7 @@ def emit_task_results(
         # on a nearby progress row that may age out independently.
         send_event["progress_meta"] = dict(_message_meta)
     send_event = prepare_terminal_send_event(env.drive_root, task, text if legacy_schedule else published, usage, send_event,
-                                             presence=not (_ordinary or _room_owed), custody_audit=custody_audit)
+                                             presence=not (_ordinary or _room_owed), custody_audit=custody_audit, ctx=ctx)
     if notice:  # the host's words, never the model's: a System row with its own delivery identity
         from supervisor.terminal_delivery import project_terminal_result_event
 
@@ -1363,7 +1363,7 @@ def _store_task_result(env: Any, task: Dict[str, Any], text: str,
             root_phase_checkpoint.setdefault("post_task_synthesis", "pending_once")
         review_projection = _compact_review_projection(llm_trace, task, env.drive_root)
         model_execution = model_execution_projection(usage, reason_code=reason_code, trace=llm_trace, attempt=task.get("_attempt", 0),
-                                                     plan_record_at=(task.get("budget_drive_root") or env.drive_root, task.get("id")))
+                                                     plan_record_at=(task.get("budget_drive_root") or env.drive_root, task.get("id")), standard_attempt=source_task_attempt(task))
         write_task_result(
             env.drive_root,
             str(task.get("id") or ""),

@@ -426,7 +426,11 @@ def test_private_main_contact_is_not_a_local_row_and_keeps_its_custody_without_a
     frame = {"type": "send_message", "chat_id": 1, "text": "private", "task_id": turn["id"],
              "system_type": "main_notice", "progress_meta": {"presence_contact": {"task_id": turn["id"]}}}
     assert not local_room_frame(frame)
-    assert deliver_owner_event(ctx, frame) == "deferred" and ctx.pending_events == [frame]
+    assert deliver_owner_event(ctx, frame) == "deferred"
+    assert "answers_owner_rows" not in frame["progress_meta"]
+    assert ctx.pending_events == [
+        {**frame, "progress_meta": {**frame["progress_meta"], "answers_owner_rows": []}},
+    ]
     assert UNDELIVERED != "deferred" and ctx._owner_message_sent is True
 
 
@@ -472,7 +476,7 @@ def test_rejoined_private_main_contact_keeps_the_revision_it_answered(tmp_path, 
 
     monkeypatch.setattr("ouroboros.task_store.patch_document", fake_patch)
     monkeypatch.setattr("ouroboros.tool_access.canonical_data_root", lambda _ctx: tmp_path)
-    monkeypatch.setattr(owner_delivery, "stamp_lineage", lambda *_a: None)
+    monkeypatch.setattr(owner_delivery, "stamp_lineage", lambda *_a, **_kw: None)
     monkeypatch.setattr(owner_delivery, "lands_with_my_human", lambda *_a: True)
     ctx = types.SimpleNamespace(task_id="t", messages=[], pending_events=[], event_queue=queue.Queue(),
                                 drive_root=tmp_path, task_metadata={},

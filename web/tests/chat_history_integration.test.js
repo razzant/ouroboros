@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createChatInstance } from '../modules/chat.js';
-import { installDom, restoreDom, ElementStub, PREVIEW_SCOPE, toastMessages, walkCard } from './chat_dom_fixture.js';
+import { installDom, nextFrame, restoreDom, ElementStub, PREVIEW_SCOPE, toastMessages, walkCard } from './chat_dom_fixture.js';
 import { previewEntryKey, PREVIEW_FAMILY, PREVIEW_KEY, PREVIEW_RECORD } from '../modules/chat_preview.js';
 import { roomSocket } from '../modules/room_retire.js';
 
@@ -2691,6 +2691,7 @@ test('a repeated physical down returns again after passive focus scrolling witho
     assert.equal(atBottom(f), true);
     f.messages.scrollTop = 0; // focus/selection autoscroll: no wheel, swipe or navigation key
     for (const handler of f.messages.listeners.get('scroll')) handler({ target: f.messages });
+    nextFrame();  // that scroll is read on its frame: a move away from the newest message, never pulled back to it
     assert.equal(atBottom(f), false);
     pressLatest(); await drain();
     const returned = atBottom(f);
@@ -2707,18 +2708,22 @@ const REGISTRY_REFUSAL = { httpStatus: 503, body: { reason_code: 'history_source
 
 function archiveRoom(t, initial, { asPanel = false, older = null, archive = null, onReadingLatest } = {}) {
     let response = initial;
-    const calls = [], handlers = new Map();
+    const calls = [], sharedReads = [], handlers = new Map();
     const { prior, mount } = installDom(async (url, init = {}) => {
         const address = new URL(String(url), 'http://local');
         calls.push(address);
         let body = {};
         if (address.pathname === '/api/chat/history') body = await (address.searchParams.has('cursor') && older ? older() : response);
         if (address.pathname === '/api/chat/archive') body = await archive?.(init);
+        if (address.pathname === '/api/ui/preferences' && init.method === 'POST') sharedReads.push(...JSON.parse(init.body).shared_read);
         if (body?.httpStatus) return { ok: false, status: body.httpStatus, json: async () => body.body };
         return { ok: true, json: async () => address.pathname === '/api/chat/history'
             ? { profile_scope: PREVIEW_SCOPE, ...body } : body };
     });
     const doc = globalThis.document;
+    doc.querySelectorAll = selector => selector === '[aria-modal="true"]'
+        ? doc.body.querySelectorAll('*').filter(node => node.getAttribute('aria-modal') === 'true')
+        : doc.body.querySelectorAll(selector);
     const styleOf = globalThis.getComputedStyle;
     doc.defaultView = Object.assign(globalThis.window, { getComputedStyle: node => ({ ...styleOf(node), visibility: 'visible' }) });
     const priorSocket = globalThis.WebSocket;
@@ -2733,7 +2738,7 @@ function archiveRoom(t, initial, { asPanel = false, older = null, archive = null
     t.after(() => { instance.destroy(); restoreDom(prior); globalThis.WebSocket = priorSocket; });
     const edge = () => doc.byId.get('chat-messages').querySelector('.chat-load-older');
     const dispatch = async (node) => { for (const handler of node.listeners.get('click')) await handler({ target: node }); };
-    return { instance, calls, edge, dispatch,
+    return { instance, calls, sharedReads, messages: doc.byId.get('chat-messages'), edge, dispatch,
         respond: next => { response = next; },
         door: () => edge()?.querySelector('.chat-archive-door'),
         reader: () => doc.body.children.find(node => node.classList.contains('room-archive')),
@@ -2818,17 +2823,43 @@ for (const action of ['closeTransient', 'destroy']) {
 }
 
 test('a successful Main history response under the archive carries no read receipt until Main is shown again', async (t) => {
-    const f = archiveRoom(t, REGISTRY_REFUSAL, { archive: () => ({ state: 'available', room: 'main', rooms: [], messages: [] }) });
-    await f.instance.refreshHistory({ revision: 1 });
+    let arrivals = 0;
+    const f = archiveRoom(t, REGISTRY_REFUSAL, { archive: () => ({ state: 'available', room: 'main', rooms: [], messages: [] }),
+        onReadingLatest: () => { arrivals += 1; } });
+    const box = (top, bottom) => ({ top, bottom, height: bottom - top, left: 0, right: 100, width: 100 });
+    f.messages.getBoundingClientRect = () => box(0, 200);
+    document.byId.get('chat-input-area').getBoundingClientRect = () => box(160, 200);
+    const oldRect = ElementStub.prototype.getBoundingClientRect;
+    ElementStub.prototype.getBoundingClientRect = function () {
+        return this.dataset.historyId === 'chat:1' ? box(60, 80) : oldRect.call(this);
+    };
+    t.after(() => { ElementStub.prototype.getBoundingClientRect = oldRect; });
+    // The ordinary open read exposes the door when it handles the registry refusal.
+    const hydrationDeadline = Date.now() + 1000;
+    while (f.door()?.hidden !== false && Date.now() < hydrationDeadline) await drain(1);
+    assert.equal(f.door()?.hidden, false, 'initial hydration offers the archive');
+    const historyReads = () => f.calls.filter(url => url.pathname === '/api/chat/history').length;
+    const before = historyReads();
+    assert.equal(before, 1, 'only the initial Main read has fetched history');
     await f.dispatch(f.door());
     assert.equal(f.instance.archiveOpen(), true);
-    f.respond(page([row('chat:1', 'new standalone message')]));
+    await drain();
+    assert.equal(historyReads(), before, 'the archive alone does not request live history');
+    const address = `row:1@${TS}#0123456789ab`;
+    f.respond(page([row('chat:1', 'new standalone message', { row_address: address, room_revisions: { 1: 2, 2: 7 } })]));
     const covered = await f.instance.refreshHistory({ revision: 2 });
+    assert.equal(historyReads(), before + 1, 'an explicit refresh fetches live history');
     assert.equal(f.instance.hasPaintedHistory(), true, 'the live history did update underneath');
-    assert.equal(covered.painted, false, 'that hidden paint is not a reading receipt');
-    f.instance.closeTransient();
+    assert.equal(f.messages.querySelector('[data-history-id="chat:1"]')?.dataset.rowAddress, address);
+    assert.deepEqual([covered.painted, Boolean(covered.read), arrivals, f.sharedReads], [false, false, 0, []],
+        'neither the room nor the other copy gets read credit');
+    await f.dispatch(f.reader());  // clicking the backdrop takes the archive's own dismiss path
     assert.equal(f.instance.archiveOpen(), false);
-    assert.equal((await f.instance.refreshHistory({ revision: 2 })).painted, true);
+    await drain();
+    assert.deepEqual([arrivals, f.sharedReads], [1, [address]], 'dismissal reports the live row where it is now shown');
+    const shown = await f.instance.refreshHistory({ revision: 2 });
+    assert.deepEqual([shown.painted, shown.read], [true, true]);
+    assert.equal(historyReads(), before + 1, 'dismissal uses the history already fetched');
 });
 
 

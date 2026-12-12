@@ -650,3 +650,28 @@ def test_an_ordinary_main_reads_the_leave_after_the_accounting_wait(main_call, m
     assert saved == [other]
     assert server.posts and all(p.get("tools") for p in server.posts), [len(p.get("tools") or []) for p in server.posts]
     assert _ran_the_tool(gateway, out), out
+
+
+def test_a_lookahead_that_first_finds_native_ollama_prices_an_original_as_the_note_its_send_carries(
+        install_http, monkeypatch):  # noqa: F811
+    """A video original no earlier read mapped reaches the forced rail's lookahead, which is where this route is first
+    found to be native Ollama: the priced copy is the native request with the original as the note the send itself
+    makes (``omit_unmapped_originals``), and pricing sends nothing (Carbon, 2026-12-11)."""
+    from ouroboros.llm import LLMClient
+    from ouroboros.tools.vision_media import media_part
+    from tests._ollama import _compatible_target
+    from tests._vision_media_fixtures import MP4
+
+    server = install_http(_Ollama(["completion"]))
+    _compatible_target(monkeypatch, "http://127.0.0.1:11434/v1")
+
+    def priced(part):
+        return task_pacing.prospective_wrapup_attempt_request(
+            llm=LLMClient(), messages=[{"role": "user", "content": [{"type": "text", "text": "When does it start?"}, part]}],
+            model="openai-compatible::mock-model", reasoning_effort="high", tools=TOOLS, tools_optional=lambda: False)
+
+    with_original = priced(media_part(MP4, "video/mp4", "video", "clip.mp4"))
+    as_note = priced({"type": "text", "text": "[original omitted from this request: the native Ollama chat wire has no "
+                                              "form for it.]"})
+    assert with_original.candidate_raw_sha256 == as_note.candidate_raw_sha256
+    assert not server.posts, "pricing sends nothing"

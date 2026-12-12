@@ -47,8 +47,9 @@ _json_error = lambda message, status=500: JSONResponse({"ok": False, "error": me
 DEFAULT_HOST_SERVICE_HOST = "127.0.0.1"
 DEFAULT_HOST_SERVICE_PORT = 8767
 AUTH_TOKEN_FILENAME = "auth_token.json"
-# /identity advertises POST /notify for side-effect-free compatibility checks.
+# /identity advertises POST /notify and POST /project-notice for side-effect-free compatibility checks.
 NOTIFY_VERSION = 1
+PROJECT_NOTICE_VERSION = 1
 
 # Owner decision 2026-09-06: a burst must not silence a widget. WS relay alone
 # uses a 60-message token bucket refilling at 1/s; other lanes keep sliding windows.
@@ -315,16 +316,20 @@ class HostServiceContext:
                 return skill_dir.name, payload
         raise HostServiceAuthError("invalid skill token")
 
-    def _assert_active_token(self, skill_name: str, token_payload: Dict[str, Any]) -> None:
+    def _assert_active_token(self, skill_name: str, token_payload: Dict[str, Any]) -> Any:
         loaded = find_skill(self.data_dir, skill_name)
         refusal = admission_refusal(loaded)  # one answer with a service sign-in's start and return
         if refusal:
             raise HostServiceAuthError(_ADMISSION_WORDS[refusal].format(name=skill_name))
         if str(token_payload.get("content_hash") or "") != str(loaded.content_hash or ""):
             raise HostServiceAuthError(f"skill {skill_name!r} token is stale")
+        return loaded
 
-    def require_permission(self, skill_name: str, token_payload: Dict[str, Any], permission: str) -> None:
-        loaded = find_skill(self.data_dir, skill_name)
+    def require_permission(
+        self, skill_name: str, token_payload: Dict[str, Any], permission: str, loaded: Any = None,
+    ) -> None:
+        """``loaded``: the skill an admission check just read, so both answer for one content hash."""
+        loaded = loaded if loaded is not None else find_skill(self.data_dir, skill_name)
         if loaded is not None:
             status = grant_status_for_skill(self.data_dir, loaded)
             granted = set(status.get("granted_permissions") or [])
@@ -473,7 +478,8 @@ async def _api_identity(request: Request) -> JSONResponse:
                          "presence_attention_version": ATTENTION_VERSION,
                          "late_result_version": LATE_RESULT_VERSION,
                          "presence_place_binding_version": PLACE_BINDING_VERSION,
-                         "notify_version": NOTIFY_VERSION, "sign_in_version": SIGN_IN_VERSION,
+                         "notify_version": NOTIFY_VERSION, "project_notice_version": PROJECT_NOTICE_VERSION,
+                         "sign_in_version": SIGN_IN_VERSION,
                          "sign_in_handover_version": SIGN_IN_HANDOVER_VERSION,
                          "telegram_group_feed": TELEGRAM_GROUP_FEED_VERSION,
                          "telegram_group_poll_claim": TELEGRAM_GROUP_POLL_CLAIM_VERSION})
@@ -1503,6 +1509,7 @@ def create_host_service_app(
 ) -> Starlette:
     # host_notify imports this module's helpers; mounted here, imported lazily.
     from ouroboros.gateway.host_notify import _api_notify
+    from ouroboros.gateway.host_project_notice import api_project_notice
     from ouroboros.gateway.host_call import host_call_routes
     from ouroboros.gateway.host_sign_in import host_sign_in_routes
     from ouroboros.gateway.host_late_result import api_late_result
@@ -1529,6 +1536,7 @@ def create_host_service_app(
             Route("/late_result", api_late_result, methods=["POST"]),
             Route("/ui/ws-message", _api_ws_message, methods=["POST"]),
             Route("/notify", _api_notify, methods=["POST"]),
+            Route("/project-notice", api_project_notice, methods=["POST"]),
             WebSocketRoute("/events", _ws_events),
         ]
     )
@@ -1536,6 +1544,7 @@ def create_host_service_app(
     app.state.host_service_context = host_service_context(
         data_dir, bridge_getter=bridge_getter, tool_schemas_getter=tool_schemas_getter,
         ws_broadcaster_getter=ws_broadcaster_getter, presence_runner=presence_runner, managed_queue=managed_queue)
+    app.state.project_notice_writer = asyncio.Lock()  # per serving loop, separate from authentication capacity
     return app
 
 

@@ -499,13 +499,13 @@ def _red_body(tmp_path):
     return repo
 
 
-def test_a_red_suite_reaches_every_gate_seat_as_an_observation_and_the_tests_fact_stays_not_run(
+def test_a_red_suite_reaches_every_gate_seat_as_an_observation_and_the_tests_fact_records_it_failed(
         tmp_path, monkeypatch):
     """Cyber Pro continues past a red hermetic run to the panel. What the runner observed
     (a red lane on these bytes and its whole diagnosis, which names the decisive failing
     test past a preview-sized prefix) reaches every seat of the wave, packet, native and
-    session alike, inside the frozen exhibit; the proof status and the record's tests
-    fact stay NOT_RUN. The gate's scratch root its pytest printed reads ``<test scratch>``.
+    session alike, inside the frozen exhibit; the proof status stays NOT_RUN and the record's
+    tests fact says what this call's gate observed, a failed run (#5180), never a pass. The gate's scratch root its pytest printed reads ``<test scratch>``.
     The body's own suite exports no pass-owned pytest evidence, so the seats read the
     reading's gap beside the gate's cause, its counts unknown and no list of failed tests."""
     import ouroboros.review_substrate as substrate
@@ -530,7 +530,7 @@ def test_a_red_suite_reaches_every_gate_seat_as_an_observation_and_the_tests_fac
     record = review_ledger.load_record(ctx.drive_root, record_id)
     exhibit = record["preflight_execution"]
     assert (exhibit["status"], exhibit["reason"]) == ("not_run", "tests preflight did not pass")
-    assert record["tests"] == {"policy": "NOT_RUN", "result": "unknown"}
+    assert record["tests"] == {"policy": "run", "result": "failed", "reason": "tests_preflight_blocked"}
     [run] = exhibit["observed"]
     assert (run["outcome"], run["tier"], run["relation"], run["tested"]["head"]) == ("failed", "full", "same_bytes", head)
     public, printed, terminal = _public_diagnosis(run)

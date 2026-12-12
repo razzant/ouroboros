@@ -124,6 +124,8 @@ class LiveConversationTurn(RealtimeTurn):
     def run(self, ctx, messages, tools, *, task, initial_effort, incoming_messages=None, event_queue=None):
         from ouroboros.call_peers import close_hub, get_hub
         from ouroboros.extension_registry_state import extension_work_scope
+        from ouroboros.llm_observability import standard_retry_marker, work_attempt
+        from ouroboros.tool_access_paths import canonical_data_root
         from ouroboros.usage_accounting import BudgetExceeded
 
         hub = get_hub(self.spec.call_id)
@@ -193,6 +195,7 @@ class LiveConversationTurn(RealtimeTurn):
 
         reason, status, detail = "finished", "ok", ""
         failure = notice = None
+        marks = {}  # this call's own Standard retry, its built-in web_search's (``search``), kept in its ended usage
         try:
             presence = (task.get("metadata") or {}).get("presence") or {}
             admitted_presence = (self.spec.opened_by == "skill"
@@ -201,6 +204,8 @@ class LiveConversationTurn(RealtimeTurn):
                 raise RealtimeSetupError("owner_ingress", "call requires a canonical admitted owner turn")
             host = ConversationHost(self, ctx, messages, tools, task, initial_effort, hub)
             host.incoming, host.event_queue = incoming_messages, event_queue
+            ctx._standard_retry_mark = standard_retry_marker(marks, event_queue, ctx.task_id, work_attempt(ctx, ctx.task_id),
+                                                             drive_root=canonical_data_root(ctx))
             host.warm()  # catalog I/O finishes before the audio loop exists
             asyncio.run(owned())
         except BudgetExceeded:
@@ -243,6 +248,7 @@ class LiveConversationTurn(RealtimeTurn):
                     **({"failure": failure} if failure is not None else {})}))
         finally:
             close_admission()  # also covers setup failures before owned() starts
+            ctx._standard_retry_mark = None  # nothing after this call marks it
             try:
                 if host is not None:
                     host.executor.shutdown(wait=True)
@@ -262,7 +268,7 @@ class LiveConversationTurn(RealtimeTurn):
                     self.publish({"type": "conversation_finished", "chat_id": self.spec.chat_id,
                                   "call_id": self.spec.call_id, "task_id": ctx.task_id, "reason": reason})
         words, usage = call_ending(reason, status, detail, notice, opened=opened)
-        return words, {**usage, **({"failure": failure} if failure is not None else {})}, (
+        return words, {**usage, **marks, **({"failure": failure} if failure is not None else {})}, (
             host.trace if host is not None else {"reasoning_notes": [], "tool_calls": []})
 
 
@@ -888,11 +894,14 @@ class ConversationHost:
                     meta = {"source": "live_call", "call_id": spec.call_id, **({"version_of": version} if version else {})}
                     meta.update({"spoken": {"call_id": spec.call_id, "item_id": item_id, "played_ms": played_ms, "status":
                         "interrupted" if interrupted else "played" if completed else "generated"}} if spoken else {"item_id": item_id})
-                    # Spoken evidence stays on the canonical row (the generic chat writer's metadata projection drops it).
+                    # Spoken evidence stays on the canonical row (the generic chat writer's metadata projection drops it),
+                    # with the attempt whose session generated the spoken words (its host-stamped owner; else none).
+                    said = getattr(self.ctx, "authoring_attempt", None) if spoken else None
                     row = {"ts": utc_now_iso(), "direction": "out", "chat_id": spec.chat_id, "task_id": self.ctx.task_id,
                            "text": text if spoken else "Heard in the call: " + text, "format": "markdown" if spoken else "",
                            "role": "assistant" if spoken else "system", "type": "model_narration" if spoken else "call_heard",
-                           "system_type": "model_narration" if spoken else "call_heard", "narration": spoken, **meta}
+                           "system_type": "model_narration" if spoken else "call_heard", "narration": spoken, **meta,
+                           **({} if said is None else {"reply_attempt": said})}
                     stored = dialogue_store.append(self.ctx.drive_root, "chat", row, idempotent=True, feed=True)
                 row = stored.row
                 retained.update(seq=stored.seq, address=chat_chain.format_address(chat_chain.row_address(row)))

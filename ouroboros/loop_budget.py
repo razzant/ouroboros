@@ -694,9 +694,11 @@ def _handle_authority_unavailable(
     infrastructure interruption keeps the saved work, with no root fence, budget advice
     or paid wrap-up, and never promises that waiting fixes it.
     """
+    from ouroboros.pause_notices import authority_code, authority_interruption_notice
+
     billing = isinstance(exc, BillingAuthorityUnavailable)
     subject = "billing authority" if billing else "dispatch-fence authority"
-    code = f"billing_authority_{exc.kind}" if billing else "control_authority_unreadable"
+    code = f"billing_authority_{exc.kind}" if billing else authority_code(exc.cause)  # a Safety record's own
     if episode is not None:
         _end_episode_budget(episode, ctx.drive_logs, ctx.task_id,
                             limit_ctx.active_model if limit_ctx is not None else "", detail=code)
@@ -713,8 +715,6 @@ def _handle_authority_unavailable(
         fact["pause_save_failure"] = save_failure
     usage.update(execution_status="infra_failed", reason_code=code, billing_authority=fact)
     ctx.llm_trace["billing_authority"] = fact
-    from ouroboros.pause_notices import authority_interruption_notice
-
     notice = authority_interruption_notice(fact, subject=subject, code=code)
     usage["host_notice_row"] = notice
     message = notice["record"]
@@ -732,8 +732,8 @@ def _cleanup_loop_resources(
     ctx: _LoopExitContext,
 ) -> None:
     """Release attempt-scoped executors, services, and delegated runs."""
-    if ctx.trace_ctx is not None:
-        ctx.trace_ctx._execution_trace = ctx.previous_execution_trace
+    if ctx.trace_ctx is not None:  # its web_search's Standard retry sink (``run_llm_loop``) ends with the loop
+        ctx.trace_ctx._execution_trace, ctx.trace_ctx._standard_retry_mark = ctx.previous_execution_trace, None
     # Caller release has already transferred any physical tail before this
     # logical exit. Prune only joined observations; old-attempt tails stay owned.
     try:

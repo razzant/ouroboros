@@ -415,14 +415,15 @@ test('the resync is read for the first reason a pending run serves, however many
 });
 
 test('chat.js hands the armed flag to the scheduler', () => {
-    assert.match(chatSource, /historyResyncScheduler\.schedule\(liveCardBound\.isArmed\(\), \{ reason \}\);/);
+    assert.match(chatSource, /historyResyncScheduler\.schedule\(liveCardBound\.isArmed\(\), \{ reason, \.\.\.tags \}\);/);
 });
 
 test('chat.js wires the replay flag around the replay and keeps live callsites intact', () => {
     // scheduleHistorySync delegates to the scheduler, whose replay gate reads
     // _historyReplayActive; the flag wraps the whole replay dispatch (both the
     // rebuildAll batch and the routine branch) and drops in a finally.
-    assert.match(chatSource, /isReplayActive: \(\) => _historyReplayActive,/);
+    assert.match(chatSource, /const isReplayActive = \(\) => _historyReplayActive;/);
+    assert.match(chatSource, /createHistoryResyncScheduler\(\{\s*isReplayActive,/);
     const flagUp = chatSource.indexOf('_historyReplayActive = true;');
     assert.ok(flagUp !== -1);
     // (search from flagUp: the earlier `let … = false;` declaration also matches)
@@ -678,12 +679,13 @@ test('scaled drawer restoration uses scroll pixels and ignores subpixel rounding
 });
 
 // A small layout model: a child's top follows its parent's top, the parent's own
-// scrollTop when the parent scrolls, and its offset in the parent's content.
-function layoutNode({ classes = [], data = {}, y = 0, height = 0, scroll = null, parent = null, tag = '' } = {}) {
+// scrollTop when the parent scrolls, and its offset in the parent's content. `floors`: the box keeps its scroll in whole
+// pixels, a part of a pixel written floored (WebKit's).
+function layoutNode({ classes = [], data = {}, y = 0, height = 0, scroll = null, parent = null, tag = '', floors = false } = {}) {
     const node = { classNames: new Set(classes), attrs: { ...data }, y, height, children: [], parentElement: null, isConnected: true, tag };
     let top = 0;
     Object.defineProperty(node, 'scrollTop', { get: () => top,
-        set: value => { top = scroll === null ? 0 : Math.max(0, Math.min(scroll, value)); } });
+        set: value => { top = scroll === null ? 0 : Math.max(0, Math.min(scroll, floors ? Math.floor(value) : value)); } });
     Object.defineProperty(node, 'clientHeight', { get: () => node.height });
     Object.defineProperty(node, 'scrollHeight', { get: () => node.height + (scroll || 0) });
     node.dataset = new Proxy({}, { get: (_, key) => node.attrs[`data-${String(key).replace(/[A-Z]/g, c => `-${c.toLowerCase()}`)}`] });
@@ -716,10 +718,11 @@ function layoutNode({ classes = [], data = {}, y = 0, height = 0, scroll = null,
 
 // One Project card: a bounded timeline holding `before` lines and the read line,
 // whose fetched full output is itself bounded; one more line follows it.
-function readingCard(feed, { before = 1, bodyMax = 900, full = true, key = 'line-warm', rowHeight = 60, timelineMax = 2000 } = {}) {
+function readingCard(feed, { before = 1, bodyMax = 900, full = true, key = 'line-warm', rowHeight = 60, timelineMax = 2000,
+    floors = false } = {}) {
     const card = layoutNode({ classes: ['chat-live-card'], data: { 'data-task-id': 'reader' }, y: 0, height: 900, parent: feed });
     layoutNode({ data: { 'data-live-summary-button': '' }, y: 0, height: 40, parent: card });
-    const timeline = layoutNode({ data: { 'data-live-timeline': '' }, y: 40, height: 420, scroll: timelineMax, parent: card });
+    const timeline = layoutNode({ data: { 'data-live-timeline': '' }, y: 40, height: 420, scroll: timelineMax, parent: card, floors });
     const items = [];
     let y = 0;
     for (let index = 0; index < before; index += 1) {
@@ -790,6 +793,105 @@ test('a bookmark inside a bounded full output keeps its line, timeline offset an
         assert.equal(cold.timeline.scrollTop, Math.min(timelineMax, Math.max(0, rowHeight + 8 - saved.timelineOffset)));
         assert.equal(cold.line.getBoundingClientRect().top - feed.getBoundingClientRect().top, saved.offset);
         feed.children.length = 0;
+    }
+});
+
+// The room as drawn: scaled by `s` about a point `a` px above the feed's top (the phone drawer's room card at .96, a
+// handover's breath from .97), its pressed card (`press`) scaled about the card's own top; `single`: a box reported in
+// single precision, as an engine's geometry is; `flow`: where a node lies in the feed's flow with every scale undone, as
+// the reading owner measures it (chat_reading_position.js flowTop).
+function drawnRoom(feed, room) {
+    const layoutTop = node => node.parentElement
+        ? layoutTop(node.parentElement) - node.parentElement.scrollTop + node.y : node.y;
+    for (const node of [feed, ...feed.querySelectorAll('*')]) {
+        node.getBoundingClientRect = () => {
+            let top = layoutTop(node), bottom = top + node.height;
+            const card = room.press !== 1 ? node.closest('.chat-live-card') : null;
+            if (card) {
+                const origin = layoutTop(card);
+                top = origin + room.press * (top - origin); bottom = origin + room.press * (bottom - origin);
+            }
+            const at = room.single ? Math.fround : value => value;
+            return { top: at(room.a + room.s * top), bottom: at(room.a + room.s * bottom), height: at(room.s * (bottom - top)),
+                left: 0, right: at(600 * room.s), width: at(600 * room.s) };
+        };
+        node.getClientRects = () => [node.getBoundingClientRect()];
+    }
+    feed.offsetHeight = feed.height;
+    return node => layoutTop(node) - layoutTop(feed);
+}
+
+test('a line inside its timeline comes back at its place there whatever scale the room is drawn at, saved or restored', () => {
+    // The line's offset inside its timeline was once saved and put back as drawn, while the timeline
+    // scrolls in its own pixels. Saved under the phone drawer's .96 and restored at 1 it came back off by 4 % of that
+    // offset and still exact; restored under a handover's breath or a card still pressed it came back off too, and where
+    // lines arrived above it meanwhile a true place read as missed, the return told as approximate. Both ends measure
+    // where rows lie, as every other offset of the bookmark: by the reading owner's measure, else as drawn over the
+    // feed's own scale (a consumer without that measure; a press inside the feed is then its own approximation).
+    for (const measured of [false, true]) for (const [pressed, pressedBack] of measured ? [[1, 1], [0.985, 1], [1, 0.985]] : [[1, 1]])
+    for (const [saveAt, backAt] of [[1, 1], [0.96, 1], [1, 0.94], [0.96, 0.97], [0.97, 0.96]]) for (const before of [4, 7]) {
+        const name = JSON.stringify({ measured, pressed, pressedBack, saveAt, backAt, before });
+        const feed = layoutNode({ height: 800, scroll: 5000 });
+        const records = new Map(), room = { a: 30, s: saveAt, press: pressed };
+        let flow = null;
+        const anchors = createTimelineAnchors({ messagesDiv: feed, liveCardRecords: records,
+            flowTop: measured ? node => flow(node) : null });
+        const warm = readingCard(feed, { before: 4 });
+        records.set('reader', warm.record);
+        flow = drawnRoom(feed, room);
+        warm.timeline.scrollTop = 24; warm.body.scrollTop = 360; feed.scrollTop = 150;
+        const place = 4 * 68 - 24;  // where the line lies in its timeline, in the timeline's own pixels
+        const saved = anchors.serializeTimelineAnchor();
+        assert.equal(saved.lineHistoryId, 'progress:7', name);
+        assert.ok(Math.abs(flow(warm.line) - saved.offset) < 1e-9, `${name}: the feed offset, where rows lie`);
+        feed.children.length = 0;
+        // Back to the room, the card drawn anew: `before` lines above the read one (7: three arrived meanwhile), its
+        // timeline at its top.
+        const cold = readingCard(feed, { before, key: `line-cold-${before}` });
+        records.set('reader', cold.record);
+        feed.scrollTop = 0;
+        Object.assign(room, { s: backAt, press: pressedBack });
+        flow = drawnRoom(feed, room);
+        assert.equal(anchors.restoreVisibleTimelineAnchor(saved, { exact: true }), true, `${name}: exact`);
+        assert.ok(Math.abs(cold.timeline.scrollTop - (before * 68 - place)) < 1e-9,
+            `${name}: the timeline's own scroll ${cold.timeline.scrollTop}, wanted ${before * 68 - place}`);
+        assert.ok(Math.abs(flow(cold.line) - flow(cold.timeline) - place) < 1e-9, `${name}: the line where it was read there`);
+        assert.ok(Math.abs(flow(cold.line) - saved.offset) < 1e-9, `${name}: and in the feed`);
+        assert.equal(cold.body.scrollTop, 360, `${name}: its own output's scroll`);
+    }
+});
+
+test('a line inside its timeline comes back by whole pixels where the engine floors a scroll written: not a pixel off, nor a pixel\'s tremble as the room comes back', () => {
+    // In Playwright's WebKit, back from the phone drawer, the timeline's own scroll went 200 to 199 and the
+    // passage stood a pixel lower. An engine reports a box in single precision: the line's offset saved under a scale
+    // comes back a hair off its place there, and the timeline was written that hair; WebKit floors a part of a pixel
+    // written, so a hair short is a whole pixel (Chromium rounds it away). Whole pixels are written, as the feed's own
+    // place is (chat_reading_position.js settle).
+    for (const saveAt of [0.96, 0.97, 0.99]) for (const warmScroll of [24, 200]) for (const before of [4, 7]) {
+        const name = JSON.stringify({ saveAt, warmScroll, before });
+        const feed = layoutNode({ height: 800, scroll: 5000, floors: true });
+        const records = new Map(), room = { a: 56, s: saveAt, press: 1, single: true };
+        const anchors = createTimelineAnchors({ messagesDiv: feed, liveCardRecords: records });
+        const warm = readingCard(feed, { before: 4, floors: true });
+        records.set('reader', warm.record);
+        let flow = drawnRoom(feed, room);
+        warm.timeline.scrollTop = warmScroll; warm.body.scrollTop = 360; feed.scrollTop = 150;
+        const place = flow(warm.line) - flow(warm.timeline);
+        const saved = anchors.serializeTimelineAnchor();
+        feed.children.length = 0;
+        const cold = readingCard(feed, { before, key: `line-cold-${before}`, floors: true });
+        records.set('reader', cold.record);
+        feed.scrollTop = 0;
+        // The drawer closes: the room's scale eases back to 1, the place restored on each frame.
+        const seen = new Set();
+        for (let frame = 0; frame <= 12; frame += 1) {
+            room.s = saveAt + (1 - saveAt) * frame / 12;
+            flow = drawnRoom(feed, room);
+            anchors.restoreVisibleTimelineAnchor(saved, { exact: true });
+            seen.add(cold.timeline.scrollTop);
+        }
+        assert.deepEqual([...seen], [before * 68 - place], `${name}: the timeline written to its place once and left there`);
+        assert.equal(flow(cold.line) - flow(cold.timeline), place, `${name}: the line where it was read there`);
     }
 });
 

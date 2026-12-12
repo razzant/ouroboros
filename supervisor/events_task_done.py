@@ -36,6 +36,7 @@ from ouroboros.task_results import (
     resolve_task_lineage,
     write_task_result,
 )
+from ouroboros.unanswered_owner_mail import settle_unanswered_owner_words as settle_unanswered
 from ouroboros.utils import append_jsonl, truncate_for_log, utc_now_iso
 from supervisor.message_bus import notification_chat_route, row_chat_identity
 
@@ -705,14 +706,25 @@ def _finish_task_done_dispatch(
     except Exception as exc:
         log.warning("Failed to store task result in events: %s", exc)
     if task_id:
-        try:
-            from supervisor.terminal_delivery import cleanup_settled_owner_mailbox
+        _settle_unanswered_owner_mail(ctx, task_id, task)
 
-            # The loop thread copies and hashes nothing: a mailbox with unread inputs to carry
-            # waits for the off-loop mailbox sweep or the drive settlement.
-            cleanup_settled_owner_mailbox(ctx.DRIVE_ROOT, str(task_id), task, carry_inputs=False)
-        except Exception:
-            log.warning("Failed to cleanup terminal owner mailbox for %s", task_id, exc_info=True)
+
+def _settle_unanswered_owner_mail(ctx: Any, task_id: Any, task: Dict[str, Any]) -> None:
+    """Settle the ended turn's unanswered words, then its settled mailbox (the finish path's order). Both run where
+    the turn's own ``send_message`` answers were already dispatched — this IS the lane's FIFO settlement, so the
+    producer needs no liveness proof — but a send the lane put back for a busy room is still outstanding on the bus
+    until its retry's dispatch returns: that one receipt stays owed here and a later pass writes it."""
+    settle_unanswered(ctx.DRIVE_ROOT, str(task_id), bridge=getattr(ctx, "bridge", None), lane=True)  # #5099: FIFO
+    try:
+        from supervisor.terminal_delivery import cleanup_settled_owner_mailbox
+
+        # The loop thread copies and hashes nothing: a mailbox with unread inputs to carry
+        # waits for the off-loop mailbox sweep or the drive settlement. Its live bus reaches
+        # the receipts the settlement moves; the sweeps after it have none.
+        cleanup_settled_owner_mailbox(ctx.DRIVE_ROOT, str(task_id), task, carry_inputs=False,
+                                      bridge=getattr(ctx, "bridge", None), lane=True)
+    except Exception:
+        log.warning("Failed to cleanup terminal owner mailbox for %s", task_id, exc_info=True)
 
 
 def _resolve_lifecycle_fault(
@@ -860,8 +872,8 @@ def _resolve_lifecycle_fault(
         "status": status,
         "wake_silent": stored.get("wake_silent") is True, **report, **work_label(stored, task_row),
         **recorded_task_name(stored),
-        **{key: stored[key] for key in ("wake_summary", "fold_read", "read_spans", "schedule_name")
-           if stored.get(key) and not (report and key == "wake_summary")},
+        **{key: stored[key] for key in ("wake_summary", "wake_summary_own", "fold_read", "read_spans", "schedule_name")
+           if stored.get(key) and not (report and key.startswith("wake_summary"))},
         **({} if report else summary_name_word(stored)),
         "quiet_effective": quiet_finish(stored),
         "reason_code": str(stored.get("reason_code") or ""),
@@ -1135,8 +1147,8 @@ def _handle_task_done(evt: Dict[str, Any], ctx: Any) -> None:
         "status": str(final_task_result.get("status") or evt.get("status") or ""),
         "wake_silent": known_result.get("wake_silent") is True, **report, **work_label(known_result, task),
         **recorded_task_name(known_result),
-        **{key: known_result[key] for key in ("wake_summary", "fold_read", "read_spans", "schedule_name")
-           if known_result.get(key) and not (report and key == "wake_summary")},
+        **{key: known_result[key] for key in ("wake_summary", "wake_summary_own", "fold_read", "read_spans", "schedule_name")
+           if known_result.get(key) and not (report and key.startswith("wake_summary"))},
         **({} if report else summary_name_word(known_result)),
         "quiet_effective": quiet_finish(known_result),
         # The direct-turn fact rides the rebuilt terminal so the chat block keys
@@ -1169,7 +1181,7 @@ def _handle_task_done(evt: Dict[str, Any], ctx: Any) -> None:
         task_done_event["review_status"] = review_status
     if review_projection := _events()._task_done_review_projection(final_task_result, evt):
         task_done_event["review_projection"] = review_projection
-    model_execution = final_task_result.get("model_execution")
+    model_execution = final_task_result.get("model_execution")  # its Standard retry too (``keep_standard_retry``)
     if isinstance(model_execution, dict):
         task_done_event["model_execution"] = model_execution
     try:

@@ -33,6 +33,15 @@ const RELEASE_MS = 260;  // the lift's way back (style.css), after which the row
 const MOVE_TOLERANCE_PX = 10;
 const ROW = '.chat-bubble, .chat-live-card[data-task-id], .chat-live-line, [data-work-reply-row]';
 const BARE_LINE = '.chat-live-line:not([data-work-reply-row])';  // a timeline line the host gave no row address
+// A member drawn on a root's map (task_map.js), or a group of them, is no row: no gesture there is about the root's
+// card, a press only picks; nor is a coordinator's Team door, which lists that member's team. The root's own token, its
+// own team's door and the map's empty place stay that card's. A map belongs to the root its container is for: an
+// earlier Continue episode's map rides in its successor's card (task_episodes.js) and is none of that card's rows.
+const MAP_PICK = '.task-map-els > :not([data-kind="root"]), .task-map-door:not([data-kind="root"])';
+const mapOtherThan = (node, row) => {
+    const owner = node.closest('.task-map')?.parentElement?.dataset.subagentsFor;
+    return Boolean(owner) && owner !== row.dataset.taskId;
+};
 const NATIVE = 'a[href], input, textarea, select, [contenteditable="true"], video, audio';
 
 const shown = (node) => Boolean(node?.isConnected && !node.hidden && !node.disabled);
@@ -42,11 +51,14 @@ const shown = (node) => Boolean(node?.isConnected && !node.hidden && !node.disab
  * record, `readControls(record)` its current offer (the same facts as its Stop… menu and Resume button),
  * `afterAction()` the re-read once an action settled, `actions` the message-action registry (the page's own when
  * omitted), `addressRow(row)` the read that may name a row its address (chat_decision.addressRow: a promise of
- * whether the row still holds what was read, or null when there is nothing to read). Returns `{ open, destroy }`.
+ * whether the row still holds what was read, or null when there is nothing to read), `flowTop(node)` where a node
+ * lies in the feed's view, untransformed (the reading owner's measure; without it a scroll ends a waiting press).
+ * Returns `{ open, destroy }`.
  */
 export function createChatRowMenu({ feed, replies, cardOf, readControls, afterAction = () => {},
-    actions = getMessageActions(), addressRow = () => null }) {
+    actions = getMessageActions(), addressRow = () => null, flowTop = null }) {
     const doc = feed.ownerDocument;
+    const win = doc.defaultView || globalThis.window;
     let current = null;  // { menu, binding, row }
     let press = null;  // a touch that may become (or became) a long press
     const tail = createGestureTail(doc, { mousedown: true });  // the lift must not take focus or activate an item
@@ -59,7 +71,7 @@ export function createChatRowMenu({ feed, replies, cardOf, readControls, afterAc
 
     const rowOf = (node) => {
         const row = node?.closest?.(ROW);
-        return row && feed.contains(row) ? row : null;
+        return row && feed.contains(row) && !node.closest(MAP_PICK) && !mapOtherThan(node, row) ? row : null;
     };
 
     const recordOf = (row) => row.matches('.chat-live-card') ? cardOf(row.dataset.taskId || '') : null;
@@ -270,6 +282,7 @@ export function createChatRowMenu({ feed, replies, cardOf, readControls, afterAc
         if (!press) return;
         clearTimeout(press.timer);
         clearTimeout(press.holdTimer);
+        if (press.frame) win.cancelAnimationFrame?.(press.frame);
         if (pressOf(press.subject) === 'hold') setPress(press.subject, '');
         press = null;
         for (const [type, handler] of pointerListeners) doc.removeEventListener(type, handler, true);
@@ -282,11 +295,13 @@ export function createChatRowMenu({ feed, replies, cardOf, readControls, afterAc
         if (event.pointerType !== 'touch' || !event.isPrimary) return;
         if (!row || event.target.closest(NATIVE) || selectedIn(row) || (row.dataset.selectText && event.target.closest('.message, [data-reply-caption]'))) return;
         const { clientX: x, clientY: y } = event;
-        const touch = { id: event.pointerId, x, y, row, subject: subjectOf(row), fired: false };
+        const touch = { id: event.pointerId, x, y, row, subject: subjectOf(row), fired: false, frame: 0,
+            place: event.target, top: flowTop?.(event.target) };
         touch.holdTimer = setTimeout(() => {
             if (press === touch && itemsFor(row).length) setPress(touch.subject, 'hold');
         }, HOLD_MS);
         touch.timer = setTimeout(() => {
+            if (touch.frame && moved(touch)) { cancelPress(); return; }  // a scroll whose frame has not come yet
             touch.fired = open(row, { point: { x, y }, lift: true });
             if (!touch.fired && pressOf(touch.subject) === 'hold') setPress(touch.subject, '');
         }, LONG_PRESS_MS);
@@ -307,16 +322,27 @@ export function createChatRowMenu({ feed, replies, cardOf, readControls, afterAc
         cancelPress();
     }
 
+    // Where the pressed place lies now, against where the finger found it: growth above it that the reading owner took
+    // back (written or drawn) leaves it under the finger, the sinking row's scale aside.
+    const moved = (touch) => !touch.place.isConnected || !(Math.abs(flowTop(touch.place) - touch.top) <= MOVE_TOLERANCE_PX);
+
     function onScroll() {
-        // A waiting hold no longer points at the same place. Reflow under a lifted row still owes its release guard.
-        if (!press?.fired) cancelPress();
+        const touch = press;
+        // Reflow under a lifted row still owes its release guard.
+        if (!touch || touch.fired) return;
+        if (!flowTop) { cancelPress(); return; }
+        // Read on the scroll's frame, once, never in the event itself (a layout read there would lay the page out again
+        // at each scroll event).
+        touch.frame ||= win?.requestAnimationFrame?.(() => {
+            touch.frame = 0;
+            if (press === touch && !touch.fired && moved(touch)) cancelPress();
+        }) || 0;
     }
 
     const pointerListeners = [['pointermove', onPointerMove], ['pointerup', onPointerEnd], ['pointercancel', onPointerEnd]];
     const listeners = [['contextmenu', onContextMenu], ['keydown', onKeydown], ['pointerdown', onPointerDown],
         ['scroll', onScroll]];
     for (const [type, handler] of listeners) feed.addEventListener(type, handler);
-    const win = doc.defaultView || globalThis.window;
     const disposeSwipe = createRowSwipe({ feed, rowOf, icon: SHELL_ICONS.reply, replyRef, reply: (ref) => replies.start(ref), win, doc,
         isStack: () => isStackLayout(), isCoarse: () => Boolean(win?.matchMedia?.('(pointer: coarse)')?.matches),
         onLayout: (sync) => onLayoutChange(() => sync(), { w: win }) });

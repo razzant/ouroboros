@@ -3,10 +3,10 @@
 // folders, Deliverables, the installed program), its date and the growth since the count before it.
 // `POST /api/storage/measure` starts one complete count in a server child; `GET /api/storage` is its passive
 // projection, polled only while counting, listing or freeing (including trash deletion, not an entry the
-// maintenance child reported stuck), or more slowly while a place's line says running, AND this tab is on screen.
+// maintenance child reported stuck) or once after an answer a count's admission crossed, AND this tab is on screen.
 // The bar is drawn only for a finished count (the
 // owner's choice «Полоса и группы», 2026-10-05): five group shares that sum to the headline; a count replaces the saved
-// one only once its places finish, so the bar and the list stay while a new count runs. Each group
+// one only once its places finish, so the bar and the list stay while a new count runs (its places under them). Each group
 // folds under its head, its places, sizes and removers one press away. Unknown is never zero: a place that could
 // not be listed has no size. The first card holds the flow of Free temporary space (storage_free.js): a pure
 // preview, the ordinary pool read whole by its real ids, one Remove, progress and the result in place. Finished
@@ -21,7 +21,7 @@ import { showToast } from './toast.js';
 import { escapeHtmlAttr, escapeHtmlText } from './utils.js';
 import { DOTS, durationLabel, formatBytes, isSize, largestPartsHtml, number, plural, signedBytes as signed, whenLabel } from './storage_format.js';
 import { DELETED_ROWS, deletedProjectsHtml } from './storage_deleted.js';
-import { removerLine, removersRunning } from './storage_removers.js';
+import { removerLine } from './storage_removers.js';
 import { mountTabSettings, setDashboardAnswerText } from './dashboard.js';
 import { livePageShown, mountLivePage, watchLivePage } from './live_pages.js';
 import { EMPTY_LIST, MANUAL_ROWS, OUTDATES_PLAN, acceptPage, attemptSentences, confirmCopy, doorOffered, excludedCount, lostNotice, manualConfirmCopy, manualFacts, manualKnown, manualOf, notStarted, payloadConfirmCopy, payloadFacts, payloadOf, resultSentences, savedGroups, trayHtml, trayState } from './storage_free.js';
@@ -29,7 +29,6 @@ import { EMPTY_LIST, MANUAL_ROWS, OUTDATES_PLAN, acceptPage, attemptSentences, c
 export { durationLabel, formatBytes, whenLabel };
 
 const POLL_MS = 1000;
-const WATCH_MS = 5000;  // a pass another process runs is only watched: its line's own look, and then its end
 const POOL_PAGE = 500;  // the contract's largest page: the pool is read whole before anything can be sent
 const LIST_PAGE = 100;
 const MANUAL_PAGE = 50;  // a copy's entry lists its fifty largest unsaved paths: smaller pages than the other lists
@@ -151,9 +150,14 @@ function countedWords(iso, now) {
     return fmt('Counted {date} — {age}', { date: at.toLocaleDateString('en-GB', { day: 'numeric', month: 'short' }), age: plural(days, '{n} day ago', '{count} days ago') });
 }
 
-/** The hero's meta lines under the footprint: the count's age, then what it grew by since the one before. */
+// A count's figures where the platform reports no allocated blocks (server `basis` 'logical'): said once in that
+// count's own block (the saved count, a running one, an unfinished one), never for 'allocated' or a basis not stated.
+const sizesOf = (counted) => (counted?.basis === 'logical' ? fmt('File sizes, not the space they take on disk.') : '');
+const metaLine = (words) => (words ? `<p class="storage-meta" data-i18n-fmt="storage.measured">${text(words)}</p>` : '');
+
+/** The hero's meta lines under the footprint: what its figures are, its age, what it grew by since the count before. */
 function countLines(count, now) {
-    const lines = [countedWords(count.finished_at, now)];
+    const lines = [sizesOf(count), countedWords(count.finished_at, now)];
     if (isSize(count.growth_bytes) && count.growth_since) {
         const when = whenLabel(count.growth_since, now);
         lines.push(count.growth_bytes === 0 ? fmt('No change since {when}', { when })
@@ -172,27 +176,59 @@ function countFactsHtml(count) {
     return facts.filter(Boolean).map((fact) => `<p class="storage-meta" data-i18n-fmt="storage.facts">${text(fact)}</p>`).join('');
 }
 
+const FIRST_LOOK = 'first_look';  // a count's first look at each place on its own (storage.GLANCE_PHASE)
+const OUTSIDE = 'deleted_projects';  // folders outside every place (storage.OUTSIDE_PHASE): its places are saved by then
+
+const placeFacts = (counting) => ({
+    place: words({ id: counting.place }).label ? fmt(words({ id: counting.place }).label) : '',
+    current: counting.current,
+    size: formatBytes(counting.bytes || 0),
+    done: Math.min(Number(counting.places_done || 0) + 1, Number(counting.places_total || 0)),
+    total: number(counting.places_total),
+});
+
 function progressHtml(counting) {
-    const sentence = counting.place === 'deleted_projects' ? fmt('Measuring folders of deleted projects outside these places · {current} · {size} so far. You can leave this tab.', {
+    const sentence = counting.place === OUTSIDE ? fmt('Measuring folders of deleted projects outside these places · {current} · {size} so far. You can leave this tab.', {
         current: counting.current || '',
         size: formatBytes(counting.bytes || 0),
-    }) : fmt('Measuring {place} · {current} · {size} so far · {done} of {total} places. You can leave this tab.', {
-        place: words({ id: counting.place }).label ? fmt(words({ id: counting.place }).label) : '',
-        current: counting.current || '',
-        size: formatBytes(counting.bytes || 0),
-        done: Math.min(Number(counting.places_done || 0) + 1, Number(counting.places_total || 0)),
-        total: number(counting.places_total),
-    });
+    }) : counting.place === FIRST_LOOK ? fmt('First look at {place}. You can leave this tab.', { place: fmt(words({ id: counting.current }).label) })
+        : !counting.place ? fmt('Measuring. You can leave this tab.')
+        : counting.current ? fmt('Measuring {place} · {current} · {size} so far · {done} of {total} places. You can leave this tab.', placeFacts(counting))
+        : fmt('Measuring {place} · {size} so far · {done} of {total} places. You can leave this tab.', placeFacts(counting));
     return `<p class="storage-progress" data-i18n-fmt="storage.progress">${DOTS}<span>${text(sentence)}</span></p>`;
 }
 
-/** The places already finished in a first count, under the progress line; nothing is summed into a headline. */
-function firstCountHtml(counting) {
-    const done = (Array.isArray(counting.done) ? counting.done : []).filter((row) => isSize(row?.bytes) && PLACE_WORDS[row.name]);
-    if (!done.length) return '';
-    return `<ul class="storage-first-count">${done.map((row) => `<li><span>${text(fmt(PLACE_WORDS[row.name].label))}</span>
-        <span data-i18n-fmt="storage.size">${text(formatBytes(row.bytes))}</span></li>`).join('')}</ul>`;
+/** What a running or an unfinished count has measured, one row per place in the order it first answered: its first
+ *  look (that folder on its own; `partial`: what its turn read before it ended) until the count reaches the place and
+ *  puts its share in that row. Never summed into a headline, never beside the saved count's figures; a place without a
+ *  size has no row. */
+function measuredRows(counted) {
+    const rows = new Map();  // a later row of the same place keeps the first one's position
+    for (const key of ['glance', 'done']) {
+        for (const row of Array.isArray(counted?.[key]) ? counted[key] : []) {
+            if (isSize(row?.bytes) && PLACE_WORDS[row.name]) rows.set(row.name, { ...row, firstLook: key === 'glance' });
+        }
+    }
+    return [...rows.values()];
 }
+
+function measuredHtml(counted, lead = '') {
+    const rows = measuredRows(counted);
+    if (!rows.length) return '';
+    const label = (row) => [fmt(PLACE_WORDS[row.name].label), row.firstLook ? fmt('first look') : '',
+        row.firstLook && row.partial === true ? fmt('not finished') : '',
+        row.unreadable > 0 ? fmt('some items could not be read') : ''].filter(Boolean).join(' · ');
+    const note = metaLine(rows.some((row) => row.firstLook) ? fmt(
+        'First look: each folder on its own, so a file two folders share counts in both and these sizes do not add up.') : '');
+    // The server's `kept: false`: the disk refused these rows, so only this server shows them until a write takes.
+    const lost = metaLine(counted.kept === false ? fmt('These sizes could not be saved on disk, so a restart loses them.') : '');
+    return `${lead}<ul class="storage-measured" data-storage-measured>${rows.map((row) => `<li data-place="${attr(row.name)}"${row.firstLook ? ' data-first-look' : ''}>
+        <span data-i18n-fmt="storage.measured">${text(label(row))}</span><span data-i18n-fmt="storage.size">${text(formatBytes(row.bytes))}</span></li>`).join('')}</ul>${note}${lost}`;
+}
+
+/** An unfinished count that followed the saved one (Stop, a failure, a restart): its own start, apart from the saved count. */
+const attemptLead = (attempt, now) => `<p class="storage-meta" data-i18n-fmt="storage.measured">${text(
+    fmt('Measured by the count started {when} before it stopped:', { when: whenLabel(attempt.started_at, now) }))}</p>`;
 
 function statusSentence(error, count, now) {
     const when = count ? whenLabel(count.finished_at, now) : '';
@@ -215,7 +251,7 @@ export function announceSentence(response, { readFailed = false, now = new Date(
         const { count, counting, error } = response;
         if (counting) parts.push(fmt('Measuring. You can leave this tab.'));
         else if (error) parts.push(statusSentence(error, count, now));
-        else if (count) parts.push(fmt('Ouroboros uses {size}.', { size: formatBytes(count.bytes) }));
+        else if (count) parts.push(fmt('Ouroboros uses {size}.', { size: formatBytes(count.bytes) }), sizesOf(count));
         else parts.push(fmt('Not counted yet.'));
         const free = freeOf(response);
         const state = trayState(free, tray?.dismissed);
@@ -250,18 +286,20 @@ function summaryMetaHtml(response, { readFailed, now }) {
         ${readFailed ? '<p class="ui-status storage-status" data-tone="warn">Storage status could not be read. Showing the last answer.</p>' : ''}`;
 }
 
-/** The second card's head: how the saved count stands, or why there is none yet. */
+/** Under the saved count's bar: a running count's progress and what it has measured, how the last one ended, an
+ *  unfinished count's measured places, or why there is no count yet. */
 function countStatusHtml(response, now) {
     if (!response) return '';
-    const { count, counting, error } = response;
+    const { count, counting, error, attempt } = response;
     const lines = [];
-    if (counting) {
-        lines.push(progressHtml(counting));
-        if (!count) lines.push(firstCountHtml(counting));
-    } else if (error) {
-        lines.push(statusHtml(error, count, now));
-    } else if (!count) {
-        lines.push('<div class="storage-meta">Measuring reads file sizes only and changes nothing. It can take a while on a large data folder.</div>');
+    if (counting) {  // past its places they stand in the saved count above: then only the progress is new
+        const saved = counting.place === OUTSIDE || count?.started_at === counting.started_at;
+        lines.push(progressHtml(counting), ...(saved ? [] : [measuredHtml(counting), metaLine(sizesOf(counting))]));
+    } else {
+        if (error) lines.push(statusHtml(error, count, now));
+        else if (!count) lines.push('<div class="storage-meta">Measuring reads file sizes only and changes nothing. It can take a while on a large data folder.</div>');
+        const measured = attempt ? measuredHtml(attempt, attemptLead(attempt, now)) : '';
+        if (measured) lines.push(measured, metaLine(sizesOf(attempt)));
     }
     return lines.join('');
 }
@@ -374,7 +412,7 @@ export function initStorage({ state, mount, onTabAnswer = null } = {}) {
                 </div>
             </div>
             <details class="ui-disclosure storage-count-details" data-storage-details hidden><summary>Details</summary><div data-storage-facts></div></details>
-            <div data-storage-status></div><div data-storage-bar></div>
+            <div data-storage-bar></div><div data-storage-status></div>
         </section>
         <section class="storage-panel storage-cleanup ui-card" aria-label="Cleanup">
             <h3 class="storage-card-title">Cleanup</h3>
@@ -425,6 +463,7 @@ export function initStorage({ state, mount, onTabAnswer = null } = {}) {
     const total = page.querySelector('.storage-total');
     const painted = new Map();
     let response = null;
+    let crossed = false;  // the last answer was read across a count's admission: it held no count's state
     let readFailed = false;
     let pending = false;  // any POST out: a second one is dropped until it answers
     let measuring = false;  // the measure POST out: the one that reads "Measuring…" before the server does
@@ -513,18 +552,24 @@ export function initStorage({ state, mount, onTabAnswer = null } = {}) {
         abortLists();
     }
 
-    const working = () => Boolean(response?.counting) || ['listing', 'running'].includes(freeOf(response).state)
+    const working = () => crossed || Boolean(response?.counting) || ['listing', 'running'].includes(freeOf(response).state)
         || freeOf(response).run?.deleting > 0 || ui.confirming;
 
     function schedule() {
         stopPolling();
         if (disposed || !onScreen()) return;
         if (working()) timer = setTimeout(refresh, POLL_MS);
-        else if (removersRunning(response?.removers)) timer = setTimeout(refresh, WATCH_MS);
     }
 
-    /** A read that names the count it holds gets no `count`: the held one stays. */
+    /** A read that names the count it holds gets no `count`: the held one stays. One read across a count's admission
+     *  (`crossed`) holds no count's state: what is shown stays, and the next ordinary poll reads again. */
     function apply(next) {
+        crossed = next.crossed === true;
+        if (crossed) {
+            paint();
+            schedule();
+            return;
+        }
         response = { ...next, count: 'count' in next ? next.count : (response?.count ?? null) };
         readFailed = false;
         // A read answered; it cannot say a lost request will never land, so the plan stays unsendable (syncPlan).

@@ -654,12 +654,32 @@ def pytest_configure(config):
     if not getattr(config.option, "ci_evidence_dir", None) and evidence and _PYTEST_ROOT is not None:
         config.option.ci_evidence_dir = os.environ.get("OUROBOROS_PRECOMMIT_SESSION_DIR") or str(
             pathlib.Path(evidence) / ("pytest-" + _PYTEST_ROOT.name))
-    selected = getattr(config.option, "ci_evidence_dir", None)
-    if selected and _SAFE_TEMP_ROOT and pathlib.Path(selected).resolve().is_relative_to(pathlib.Path(_SAFE_TEMP_ROOT).resolve()):
-        _environment["retain_tree"](_SAFE_TEMP_ROOT, f"explicit diagnostics remain inside scratch: {selected}")
+    _hold_selected_reports(config)
     if _PYTEST_ROOT is not None:
         config.inicfg["cache_dir"] = str(_PYTEST_ROOT / "pytest-cache")
     _guard_test_tree_deletion(config)
+
+
+def _hold_selected_reports(config, root=_SAFE_TEMP_ROOT) -> None:
+    """Each explicit report keeps only what holds it, never the whole run (#5072), in the run's ROOT and in the
+    outer test's folder a nested session shares it through. Only a controller holds: it writes the JUnit, and its
+    xdist workers write their sidecars into its own results directory (``tests/ci_evidence.py``)."""
+    if not root or hasattr(config, "workerinput"):
+        return
+    from ouroboros.test_environment import retain_selected_output
+
+    active = _test_folders.shared_active_folder(root)
+    for selected in (getattr(config.option, "ci_evidence_dir", None), _junit_path(config.option)):
+        if selected:
+            retain_selected_output(root, selected, active=active)
+
+
+def _junit_path(option) -> str | None:
+    """Where the JUnit writer puts the file ``--junitxml`` names: ``_pytest.junitxml`` expands environment
+    variables and ``~`` before its first write, then makes the filename absolute. The raw spelling can name
+    another place (a folder literally called ``$TMPDIR``)."""
+    spelled = getattr(option, "xmlpath", None)
+    return os.path.abspath(os.path.expanduser(os.path.expandvars(spelled))) if spelled else None
 
 
 def _guard_test_tree_deletion(config) -> None:
@@ -823,6 +843,7 @@ def pytest_runtest_protocol(item, nextitem):
     It also notes that the session's last item ran (`pytest_runtestloop`).
     """
     loops = []
+    enclosing = _test_folders.custody.folder, _test_folders.custody.owner
     try:
         loops.append(asyncio.new_event_loop())
         loops.append(asyncio.new_event_loop())
@@ -846,6 +867,21 @@ def pytest_runtest_protocol(item, nextitem):
         asyncio.set_event_loop(None)
         if _PHASE_EVENT_LOOPS in item.stash:
             del item.stash[_PHASE_EVENT_LOOPS]
+        # The item ended: nothing of it is active any more (what an enclosing item had, if one ran a
+        # session in this process).
+        _test_folders.custody.folder, _test_folders.custody.owner = enclosing
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_fixture_setup(fixturedef, request):  # noqa: ARG001
+    """Publish the active test folder as soon as ``tmp_path`` exists, until the item ends, so a nested pytest that a
+    fixture's SETUP or a finalizer starts under the shared owner can hold a report in it
+    (``_test_folders.shared_active_folder``), not only one the call phase starts (#5072)."""
+    outcome = yield
+    if fixturedef.argname == "tmp_path" and outcome.excinfo is None:
+        value = outcome.get_result()
+        _test_folders.custody.folder = str(value) if value is not None else ""
+        _test_folders.custody.owner = _SAFE_TEMP_ROOT
 
 
 @pytest.hookimpl(hookwrapper=True)

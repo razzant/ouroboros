@@ -57,8 +57,8 @@ def quote_refusal(quotes: Any, resolver: Optional[QuoteResolver]) -> Optional[Tu
     """``(reason, detail)`` for the first quote that is not the words of the row at its address
     (``quote_in``) spoken by the named class, or None when every quote is.
 
-    ``resolver(address)`` returns ``(the row's quotable words, author kind)`` or ``None``: its rendered text,
-    a typed reaction carrier's own text only (``dialogue_provenance.quote_words``).
+    ``resolver(address)`` returns ``(sources, author kind)`` or ``None``: the row's own words as its speaker's
+    (``dialogue_provenance.quote_parts``), one source per field, ``()`` when it holds none (a press, a host's card).
     """
     if not quotes:
         return None

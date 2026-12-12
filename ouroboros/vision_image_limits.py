@@ -18,7 +18,8 @@ registers its canonical preparation around the waitable send, so a wait/switch r
 pixels and caption memo/refusal identity for the actual route. A caption or VLM
 candidate whose known limits cannot carry the image is passed over with that reason;
 one block's preparation failure stays that block's caption failure or note. No tiling
-is added; a provider may still resize internally.
+is added; a provider may still resize internally. ``own_lane_without_media`` names our own
+lanes that cannot carry a video, audio or PDF original: a limit of our adapters, not a model's.
 """
 from __future__ import annotations
 
@@ -137,8 +138,9 @@ def sent_caption_identity(usage: Any, model: str, key: str, note: str) -> tuple[
     return model, f"{digests[0]}|{model}|v1" if len(digests) == 1 else "", str(receipt.get("note") or "")
 
 
-def query_image_messages(prompt: str, images: list[dict]) -> list[dict]:
-    """Preserve the original input across a VLM wait that selects a new route."""
+def query_image_messages(prompt: str, images: list[dict], media: Any = ()) -> list[dict]:
+    """Preserve the original input across a VLM wait that selects a new route; ``media`` parts
+    (``tools/vision_media``: a video, audio or PDF original) follow the images unchanged."""
     from ouroboros.vision_routing import query_image_url
 
     content = [{"type": "text", "text": prompt}]
@@ -151,7 +153,21 @@ def query_image_messages(prompt: str, images: list[dict]) -> list[dict]:
         if image.get("_original_image_url"):
             block["_original_image_url"] = image["_original_image_url"]
         content.append(block)
+    content.extend(dict(part) for part in media or ())
     return [{"role": "user", "content": content}]
+
+
+# Our own lanes whose wire flattens, drops or does not map a video, audio or document part: the limit is
+# ours, not evidence about a model. An OpenAI-compatible Chat route carries the part as given.
+_OWN_LANES_WITHOUT_MEDIA = {"local": "local llama.cpp", "gigachat": "GigaChat",
+                            "anthropic": "Anthropic Messages", "claudexor": "Claudexor"}
+
+
+def own_lane_without_media(model: str, use_local: Any = None) -> str:
+    """Our own lane that cannot carry a media part, named; "" when the route's wire carries it."""
+    from ouroboros.provider_models import provider_for_model
+
+    return _OWN_LANES_WITHOUT_MEDIA.get(provider_for_model(model, use_local=use_local), "")
 
 
 def prepare_caption_image(block: dict, ctx: Any, llm: Any, usage: dict) -> tuple[str, str, str, str, str]:

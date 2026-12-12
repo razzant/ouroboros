@@ -596,7 +596,8 @@ def _plays(page, video):
 @pytest.mark.parametrize("engine", ["chromium", "webkit"])
 def test_main_plays_on_behind_pages_and_a_hidden_window_while_a_replaced_room_pauses(direct_server_with_data, engine):
     """Suspension stops drawing and reading, not what the owner listens to (Opus review, 6 Nov): Main's clip plays on
-    behind Settings and in a hidden window, whose reader also stays open; another page closes that reader. A Project
+    behind Settings; a hidden window suspends nothing, so it plays on there and its reader stays open; another page
+    closes that reader. A Project
     room another place replaces pauses its own clip, as when such rooms were destroyed."""
     from playwright.sync_api import expect, sync_playwright
     from tests.test_chat_attachments_browser import _png
@@ -683,8 +684,8 @@ def _hidden_then_shown(page, counts):
 @pytest.mark.parametrize("engine", ["chromium", "webkit"])
 def test_a_hidden_page_reads_no_state_and_a_page_shown_again_reads_it_once(direct_server_with_data, engine):
     """The page reads its state only while it is shown (app.js): hidden past its 20 s read, Settings and the Dashboard
-    ask nothing, and shown again each reads once (Settings' own home read joins that one). Main shown again reads only
-    through its room's return (its socket `open`), nothing beside it. Each place gets a fresh page whose clock is
+    ask nothing, and shown again each reads once (Settings' own home read joins that one). Main, which a hidden window
+    leaves live, reads once too: its quiet history reconcile reads no state. Each place gets a fresh page whose clock is
     installed before the page's own timers start, so its one 21 s jump stays under ws.js's 45 s silence watchdog."""
     from playwright.sync_api import sync_playwright
 

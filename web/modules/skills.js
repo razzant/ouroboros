@@ -25,7 +25,7 @@ import {
     connectSkillTools, openCompareDialog, openOfficialExplanation, openPublishDestinationDialog, openSkipReviewDialog, openUpdateDialog,
     updateWithoutReview,
 } from './skill_dialogs.js';
-import { manifestUnread, nameMatch, opensDetail, plural, popularityText, repoLabel, routeExternalLink, skillNames, skillOfferChanged, skillTitle, versionText } from './skill_presentation.js';
+import { grantItemLabel, manifestUnread, nameMatch, opensDetail, plural, popularityText, repoLabel, routeExternalLink, skillNames, skillOfferChanged, skillTitle, versionText } from './skill_presentation.js';
 import { runSkillPublishFlow } from './skill_publish_flow.js';
 import { installedTime } from './ui_helpers.js';
 import { readConnectedServers } from './mcp_settings.js';
@@ -892,7 +892,7 @@ export function initSkills(ctx = {}) {
         if (!revision) throw new Error('Skill revision is unavailable. Refresh and retry.');
         const ok = await openConfirmDialog({
             title: `Grant access to ${name}`,
-            body: `Let ${name} use these keys and permissions?\n\n${cleanItems.join('\n')}\n\nOnly grant access to skills you trust.`,
+            body: `Let ${name} use these keys and permissions?\n\n${cleanItems.map(grantItemLabel).join('\n')}\n\nOnly grant access to skills you trust.`,
             confirmLabel: 'Grant access',
         });
         if (!ok) throw Object.assign(new Error('Skill grant cancelled.'), { cancelled: true });

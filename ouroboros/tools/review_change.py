@@ -58,6 +58,7 @@ from ouroboros.tools.review_change_custody import (
     arm_rejoin, install_paid_stamp, pending_round_attempt, settle_attempt,
 )
 from ouroboros.tools.review_helpers import checklist_fingerprint
+from ouroboros.tools.git_plumbing import COMMIT_REVIEW_CALL_FIELDS
 from ouroboros.tools.review_subject import (
     ReviewSubjectSpec, checkout_token, freeze_subject, is_gate_subject, isolated_checkout, reuse_or_none,
     review_retry_key, review_reuse_key, review_round_sha,
@@ -501,25 +502,15 @@ def _prepare_wave(ctx: ToolContext, request: ReviewChangeRequest, frozen: Any, p
                  frames=dict(frames or {}))
 
 
-# The shared task context's review state; the wave runs with this call's
-# identities and a fresh history, and every field is restored afterwards.
-_CTX_FIELDS = (
-    "last_push_succeeded", "_review_advisory", "_last_triad_models", "_last_coupling_result",
-    "_last_triad_raw_results", "_last_review_critical_findings", "_last_review_block_reason",
-    "_last_review_advisory_findings", "_last_review_verdict", "_last_scope_raw_result",
-    "_last_review_structured", "_review_degraded_reasons", "_current_review_tool_name",
-    "_current_review_retry_key", "_current_review_record_id", "_review_reconcile_only",
-    "_review_frozen_rows", "_review_custody_lost", "_current_review_attempt_number",
-    "_author_commit_source", "_author_commit_scope", "_author_commit_decision", "_author_commit_record", "_commit_review_status",
-    "_current_review_rebuttal_sha256", "_current_review_contract_fingerprint", "_review_history",
-    "_review_iteration_count", "_coupling_review_history", "_coupling_review_history_rounds",
-    "_triad_withheld_seat_records",
-    "_review_paid_stamp", "_review_reserved_roster", "_review_reserved_operations",
-    "_review_pending_invocation_checkpoint", "_last_review_slot_executions", "_pending_review_attempt",
-    "_commit_preflight", "_commit_review_panel",
-    "_review_dispute_history", "_review_dispute_input", "_preflight_execution", "_review_since",
-    "_commit_review_frames",
+# The task context's review state and the commit call's staging (#5180: a wave inside commit_reviewed keeps that
+# record): the wave runs with this call's identities and a fresh history, and every field is restored afterwards.
+_WAVE_ONLY_FIELDS = (
+    "_last_coupling_result", "_last_review_verdict", "_current_review_rebuttal_sha256", "_current_review_contract_fingerprint",
+    "_review_history", "_review_iteration_count", "_coupling_review_history", "_coupling_review_history_rounds",
+    "_triad_withheld_seat_records", "_review_paid_stamp", "_review_reserved_roster", "_review_reserved_operations",
+    "_review_pending_invocation_checkpoint", "_review_dispute_history", "_own_staging_tail",
 )
+_CTX_FIELDS = _WAVE_ONLY_FIELDS + COMMIT_REVIEW_CALL_FIELDS
 
 
 @contextlib.contextmanager
@@ -553,12 +544,18 @@ def _wave_context(ctx: ToolContext, wave: _Wave) -> Iterator[None]:
                 stack.enter_context(review_pause.receptive_author(review_pause.rejoin_binding(ctx, wave.record_id)))
             yield
     finally:
+        left = getattr(ctx, "_review_detached_operations", None)  # the seats this wave's author left
         for name, value in saved.items():
             if value is missing:
                 with contextlib.suppress(AttributeError):
                     delattr(ctx, name)
             else:
                 setattr(ctx, name, value)
+        if left:  # keep the outer list's identity and the inner wave's keyed rows
+            if isinstance(outer := getattr(ctx, "_review_detached_operations", None), list):
+                outer.extend(row for row in left if row not in outer)
+            else:
+                ctx._review_detached_operations = left
 
 
 def _dispatch(ctx: ToolContext, wave: _Wave) -> Dict[str, Any]:
@@ -1366,6 +1363,7 @@ def _handle_new_review_change(
     from ouroboros.review_continuation import ContinuationRefused
 
     ctx._left_review_wait = None  # a new review act is the author's explicit next choice
+    ctx._review_detached_operations = []
     if str(subject or "").strip() == SKILL or str(surface or "").strip() == SKILL:
         return argument_refusal(ctx, "TOOL_ARG_ERROR (review_change)",
                                 ["subject=skill is skill_review's own: call skill_review(skill=...) for a skill payload"],
@@ -1375,7 +1373,7 @@ def _handle_new_review_change(
         exhibit = execution_exhibit(ctx)
         # The tool's interactive author may leave the wave on an addressed message (the
         # operator script's synchronous entry binds nothing).
-        from ouroboros.review_waiting import select_helpers
+        from ouroboros.review_waiting import left_wake_message, select_helpers
         state = select_helpers(ctx, wake_on)
         if str(subject or "").strip() == "system" and any((wake_on or {}).values()):
             raise ValueError("wake_on requires retained review custody; subject=system uses a synchronous report wait")
@@ -1394,9 +1392,8 @@ def _handle_new_review_change(
     except ValueError as exc:
         return argument_refusal(ctx, "TOOL_ARG_ERROR (review_change)", [str(exc)], effect="No reviewer was dispatched.")
     result.pop("usage", None)
-    if (getattr(ctx, "_left_review_wait", None) or {}).get("surface") in {"change", RESULT, SKILL}:
-        event = ("A selected outcome or wake time was ready" if any(row.get("reason") in {"helper_result", "review_result", "wake_at"} for row in
-                 getattr(ctx, "_review_detached_operations", []) or []) else "An addressed message reached you")
+    left = getattr(ctx, "_left_review_wait", None) or {}
+    if left.get("surface") in {"change", RESULT, SKILL} and (event := left_wake_message(ctx, left.get("retry_key"))):
         result["message"] = (event + " while the reviewers ran: this call returned and their paid work continues "
                              "separately; " + left_wave_terms() + " " + str(result.get("message") or ""))
     text = json.dumps(result, ensure_ascii=False, indent=2, default=str)

@@ -128,3 +128,77 @@ def settings_install(tmp_path, monkeypatch):
     m._MIGRATIONS_SEEN.clear()
     yield path
     m._MIGRATIONS_SEEN.clear()
+
+
+# --- Supervisor return and re-issue helpers shared by the safety suites ---
+
+UNMADE = "A new reading after your human's later message or card answer could not be made ("
+OUTAGES = (  # a new reading that cannot be made: its routing, the checker's failure, the cause it is named by
+    ((False, False, "no Safety model is set"), "", "no Safety model is set"),
+    ((True, True, None), "connection refused", "the local Safety runtime is unreachable: RuntimeError"),
+    ((False, False, None), "provider_failed: down", "its check failed: RuntimeError: provider_failed: down"))
+
+
+def owner_rows(monkeypatch):
+    """The terminal outbox as the Supervisor's row reaches it, and Main as the owner's route."""
+    from supervisor import schedule_notes, terminal_delivery
+    rows = []
+    monkeypatch.setattr(terminal_delivery, "enqueue_terminal_delivery_outcome",
+                        lambda root, event, **kw: rows.append(event) or "queued")
+    monkeypatch.setattr(schedule_notes, "owner_chat_id", lambda root: 7)
+    return rows
+
+
+def flag_then_reissue(h, name, args, *replies):
+    h.replies.extend(replies)
+    assert h.module.check_safety(name, args, ctx=h.ctx)[0] is False
+    h.later()
+    return h.module.check_safety(name, args, ctx=h.ctx)
+
+
+def landing(label, provider, account, conversation, thread="", *, place_id="p"):
+    """One place a call's words land in, ``(row, line)``: ``row(routes)`` is ``place_guard.call_place_facts``'s row
+    for it (the route encoded as its conversation key, typed when asked; an account-level place, ``conversation``
+    blank, encodes none) and ``line`` the one my human's card names it by (``safety_records.card_audiences``: its typed
+    route and place as canonical JSON, no label), spelled here apart from the code that composes it."""
+    from ouroboros.presence_bindings import conversation_key
+
+    keys = [conversation_key(provider, account, conversation, thread)] if conversation else []
+    route = {"provider": provider, "account_id": account, "conversation_id": conversation, "thread_id": thread}
+
+    def row(routes=False):
+        return {"place_id": place_id, "place_label": label, "account_id": account, "conversation_key": "".join(keys),
+                "conversation_keys": list(keys), **({"conversation_id": conversation} if conversation else {}),
+                **({"routes": [route]} if routes else {})}
+    return row, ('Audience: {"account_id": "%s", "conversation_id": "%s", "place_id": "%s", "provider": "%s", '
+                 '"thread_id": "%s"}' % (account, conversation, place_id, provider, thread))
+
+
+def group_line(effect, conversation, account="", thread="", connector="connector"):
+    """The card line for one group address (``safety_records.card_group``: its effect, then its conversation, account,
+    thread and connector as canonical JSON; ``connector`` is the fixtures' published tool's), spelled here apart from
+    the code that composes it, for plain ASCII values."""
+    parts = (("account_id", account), ("connector", connector), ("conversation_id", conversation),
+             ("thread_id", thread))
+    return f"{effect}: {{" + ", ".join(f'"{key}": "{value}"' for key, value in parts if value) + "}"
+
+
+WHOLE_LINE = " (each whole, on a line of its own outside the words, and no other addressee)"  # a hold's card destinations
+
+
+def catalog(**overrides):
+    return {"enabled": True, "items": [{"subagent_id": "second", "recommended_use": "Check flags",
+            "route": {"kind": "api_model", "target_id": "claudexor::source=model", "credential_profile_id": "account"},
+            "effort": "high", "delivery": "packet", "rechecks_flags": True, **overrides}]}
+
+
+NOTE = "row:4@2031-03-04T09:15:00.250000+00:00#5a7c9e1b3d2f"  # the calendar note my human answered
+AUTHOR = "Ouroboros (task 9c4b2a10)"
+APPROVED = ("Календарь музея: лекция «Северные гравюры» переносится на четверг, 12 марта, 18:30, "
+            "восточный зал; вход по билетам дня.")
+
+
+def approved_note(h, text=APPROVED, *, later=()):
+    """My human's answer to a drafted calendar note as the host keeps it: their words and the note they answered."""
+    h.ctx._owner_directives = [{"source": "owner_mailbox", "mail_kind": "owner_text", "content": "да, публикуй",
+                                "msg_id": "msg-7", "reply_to": {"address": NOTE, "author": AUTHOR, "text": text}}, *later]

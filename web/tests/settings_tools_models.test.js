@@ -1202,8 +1202,206 @@ test('the fallbacks keep their per-role entries through an order change, a remov
     assert.equal(roleBody(VALUES, entryOf('fallback', { value: 'x/new' }), 3, shown).OUROBOROS_MODEL_FALLBACKS.split(', ').length, 4, 'one past the end is a new fallback');
 });
 
+const meterUrl = '/api/settings?main_memory_budget=1';
+const meterTokens = (page) => page.server.document()._meta.tokens;
+test('the local Main memory meter states that writes go on past the limit beside its count', async (t) => {
+    const page = await open(t, 'models', { values: { USE_LOCAL_MAIN: true } });
+    const fact = { status: 'measured', used_tokens: 1342, available_tokens: 19000,
+        excess_tokens: 0, low_headroom: false, installation_tokens: 25, work_reserve_tokens: 15000,
+        reply_reserve_tokens: 8192, write_limited: false };
+    page.routes.set(meterUrl, async () => response({ ...fact, settings_tokens: meterTokens(page) }));
+    page.window.dispatchEvent({ type: 'ouro:settings-page-shown', detail: { path: 'models' } });
+    await settle();
+    const meter = page.container.querySelector('[data-main-memory]');
+    assert.equal(meter.hidden, false);
+    assert.match(meter.children[0].textContent, /Main memory: .*1.342.*19.000.*writes unrestricted/u);
+    assert.match(meter.children[1].textContent, /reference web request.*compact Main Nano layout.*before chat history or an assignment.*lists of projects and work.*task’s budget/u);
+    assert.match(meter.children[1].textContent, /installation adds 25 tokens.*does not stop memory writes at this limit: they go on past it.*Presence/u);
+    for (const [available, excess, tooSmall] of [[100, 1242, false], [-37, 1342, true]]) {
+        Object.assign(fact, { available_tokens: available, excess_tokens: excess, too_small: tooSmall });
+        page.window.dispatchEvent({ type: 'ouro:settings-page-shown', detail: { path: 'models' } });
+        await settle();
+        assert.match(meter.children[0].textContent, tooSmall
+            ? /0 tokens.*1.342 tokens over budget.*increase the context window.*writes unrestricted/u
+            : /100 tokens.*1.242 tokens over budget.*writes unrestricted/u);
+        if (tooSmall) assert.match(meter.children[1].textContent, /exceed the window by 37 tokens before memory/u);
+    }
+    assert.equal(page.server.posts.length, 0);
+});
+
+test('the Models meter names a busy model, an unfit model and an unknown window each by its own cause', async (t) => {
+    const page = await open(t, 'models', { values: { USE_LOCAL_MAIN: true } });
+    const meter = page.container.querySelector('[data-main-memory]');
+    for (const [reason, cause] of [['count_busy', /local model is busy with a reply/u], ['no_weights', /cannot chat/u],
+        ['selected_model_not_loaded', /^The chat model for Main is not loaded\.$/u],
+        ['unknown_window', /serving context window is unknown/u]]) {
+        page.routes.set(meterUrl, async () => response({ status: 'unavailable', reason }));
+        page.window.dispatchEvent({ type: 'ouro:settings-page-shown', detail: { path: 'models' } });
+        await settle();
+        assert.match(meter.children[1].textContent, cause);
+        assert.equal(meter.children[0].textContent, 'Main memory: measurement unavailable');
+    }
+});
+
+test('the Models meter says a running capture by its cause and asks for no second one', async (t) => {
+    const page = await open(t, 'models', { values: { USE_LOCAL_MAIN: true } });
+    let calls = 0;
+    page.routes.set(meterUrl, async () => { calls += 1; return response({ status: 'unavailable', reason: 'measurement_running' }); });
+    const meter = page.container.querySelector('[data-main-memory]');
+    page.window.dispatchEvent({ type: 'ouro:settings-page-shown', detail: { path: 'models' } });
+    await settle();
+    assert.equal(calls, 1);
+    assert.equal(meter.children[0].textContent, 'Main memory: measurement unavailable');
+    assert.match(meter.children[1].textContent, /earlier measurement is still finishing. Reopen Models/u);
+    // A save while that capture ran finds it still running: said as its own cause, never as a busy model.
+    page.window.dispatchEvent({ type: 'ouro:settings-updated', detail: { source: 'settings-row' } });
+    await settle();
+    assert.equal(calls, 2);
+    assert.doesNotMatch(meter.children[1].textContent, /busy with a reply/u);
+});
+
+test('the Models meter hides when Main stops being the built-in local model, and never shows a figure it cannot bind', async (t) => {
+    const page = await open(t, 'models', { values: { USE_LOCAL_MAIN: true } });
+    const meter = page.container.querySelector('[data-main-memory]');
+    let calls = 0;
+    page.routes.set(meterUrl, async () => { calls += 1; return response({ status: 'measured', used_tokens: 5, available_tokens: 9, excess_tokens: 0,
+        low_headroom: false, settings_tokens: calls === 1 ? meterTokens(page) : { OUROBOROS_MODEL: 'another' } }); });
+    page.window.dispatchEvent({ type: 'ouro:settings-page-shown', detail: { path: 'models' } });
+    await settle();
+    assert.match(meter.children[0].textContent, /5.*9 tokens/u);
+    // Another device saved Main as a remote model: the page reads that and the row leaves.
+    page.server.values.USE_LOCAL_MAIN = false;
+    page.server.tokens.USE_LOCAL_MAIN = 1;
+    page.window.dispatchEvent({ type: 'ouro:settings-page-shown', detail: { path: 'models' } });
+    await settle();
+    assert.equal(meter.hidden, true);
+    assert.equal(calls, 1, 'a remote Main is not measured');
+    page.server.values.USE_LOCAL_MAIN = true;
+    page.server.tokens.USE_LOCAL_MAIN = 2;
+    page.window.dispatchEvent({ type: 'ouro:settings-page-shown', detail: { path: 'models' } });
+    await settle();
+    assert.equal(meter.hidden, false);
+    assert.doesNotMatch(meter.children[0].textContent, /9 tokens/u, 'a figure of other settings is not painted');
+});
+
+test('the Models meter reads only while Models is on screen, once per settings shown and never for another revision', async (t) => {
+    let top = 'models/role/main';
+    const page = await open(t, 'models', { values: { USE_LOCAL_MAIN: true }, onScreen: (path) => top === path });
+    const meter = page.container.querySelector('[data-main-memory]');
+    assert.equal(page.calls.some((url) => url === meterUrl), false, 'a covered Models page reads nothing');
+    top = 'models';
+    const gate = deferred();
+    let calls = 0;
+    page.routes.set(meterUrl, async () => { calls += 1; await (calls === 1 ? gate.promise : Promise.resolve());
+        return response({ status: 'unavailable', reason: 'count_busy' }); });
+    page.window.dispatchEvent({ type: 'ouro:settings-page-shown', detail: { path: 'models' } });
+    await settle();
+    assert.equal(calls, 1);
+    // Seen again while the same settings are still being measured: no second capture is asked for.
+    page.window.dispatchEvent({ type: 'ouro:settings-page-shown', detail: { path: 'models' } });
+    page.window.dispatchEvent({ type: 'ouro:settings-updated', detail: { source: 'settings-row' } });
+    await settle();
+    assert.equal(calls, 1);
+    gate.resolve();
+    await settle();
+    assert.match(meter.children[1].textContent, /busy with a reply/u);
+    // Another device saved Main meanwhile: the figure belongs to settings the page does not show.
+    page.server.tokens.USE_LOCAL_MAIN = 2;
+    page.routes.set(meterUrl, async () => { calls += 1; return response({ status: 'unavailable', reason: 'count_busy',
+        settings_tokens: { USE_LOCAL_MAIN: 'USE_LOCAL_MAIN@1' } }); });
+    const reads = page.server.reads;
+    top = 'models';
+    page.window.dispatchEvent({ type: 'ouro:settings-page-shown', detail: { path: 'models' } });
+    await settle();
+    assert.equal(calls, 3, 'a stale capture is not painted and is asked about once more after the fresh read');
+    assert.ok(page.server.reads > reads, 'the page reads the settings again');
+    assert.match(meter.children[1].textContent, /settings changed while Models was reading/u);
+    assert.equal(meter.children[0].textContent, 'Main memory: measurement unavailable');
+});
+
+test('the Models meter retires its reading on a missing, failed, superseded or covered settings view', async (t) => {
+    const meta = {};
+    let top = 'models/role/main';
+    const page = await open(t, 'models', { values: { USE_LOCAL_MAIN: true }, meta, onScreen: (path) => top === path });
+    const meter = page.container.querySelector('[data-main-memory]');
+    const line = () => meter.children[0].textContent;
+    const show = () => page.window.dispatchEvent({ type: 'ouro:settings-page-shown', detail: { path: top } });
+    const requests = [];
+    page.routes.set(meterUrl, async (_url, { signal }) => {
+        const hold = deferred(), settings_tokens = meterTokens(page);
+        requests.push({ hold, signal });
+        const used_tokens = await hold.promise;  // this fake transport resolves even after abort
+        return response({ status: 'measured', used_tokens, available_tokens: 100, excess_tokens: 0,
+            installation_tokens: 1, work_reserve_tokens: 15, reply_reserve_tokens: 8, settings_tokens });
+    });
+    const answer = async (request, count) => { requests[request].hold.resolve(count); await settle(); };
+    top = 'models'; show(); await settle(); await answer(0, 51);
+    assert.match(line(), /51 of 100/u);
+
+    const ordinary = page.routes.get('/api/settings');
+    page.routes.set('/api/settings', async () => {
+        const settings = page.server.document(); delete settings._meta.tokens;
+        return response(settings);
+    });
+    show(); await settle();
+    assert.match(line(), /measurement unavailable/u, 'old number cannot survive a read with no revision');
+    assert.equal(requests.length, 1, 'no count can be bound to that read');
+
+    page.routes.set('/api/settings', ordinary);
+    show(); await settle();
+    page.routes.set('/api/settings', async () => response({}, 503));
+    show(); await settle();
+    assert.equal(requests[1].signal.aborted, true);
+    await answer(1, 52);
+    assert.match(meter.children[1].textContent, /settings could not be read/u);
+
+    page.routes.set('/api/settings', ordinary);
+    show(); await settle();
+    page.server.tokens.USE_LOCAL_MAIN = 1;
+    show(); await settle();
+    assert.equal(requests[2].signal.aborted, true);
+    await answer(3, 53); await answer(2, 52);
+    assert.match(line(), /53 of 100/u, 'late A cannot repaint the measured B');
+
+    show(); await settle();
+    top = 'models/role/main'; show(); await settle();
+    assert.equal(requests[4].signal.aborted, true);
+    await answer(4, 54);
+    assert.equal(meter.hidden, true);
+    assert.doesNotMatch(line(), /54 of 100/u);
+    assert.equal(requests.length, 5);
+});
+
+test('an in-flight mismatch is shared with later Models events and rereads settings only once', async (t) => {
+    let onScreen = false;
+    const page = await open(t, 'models', { values: { USE_LOCAL_MAIN: true }, onScreen: () => onScreen });
+    const requests = [];
+    page.routes.set(meterUrl, async () => {
+        const hold = deferred(); requests.push(hold); await hold.promise;
+        return response({ status: 'unavailable', reason: 'settings_changed', settings_tokens: meterTokens(page) });
+    });
+    const show = () => page.window.dispatchEvent({ type: 'ouro:settings-page-shown', detail: { path: 'models' } });
+    const reads = page.server.reads;
+    onScreen = true; show(); show(); await settle();
+    assert.equal(requests.length, 1);
+    show(); await settle();
+    const afterEvents = page.server.reads;
+    assert.ok(afterEvents > reads);
+    requests[0].resolve(); await settle();
+    assert.equal(requests.length, 2);
+    assert.equal(page.server.reads, afterEvents + 1, 'the current ticket must get the shared mismatch');
+    show(); await settle();  // repeats during the corrective read do not renew the retry allowance
+    const beforeLast = page.server.reads;
+    requests[1].resolve(); await settle();
+    assert.equal(requests.length, 2);
+    assert.equal(page.server.reads, beforeLast);
+    assert.match(page.container.querySelector('[data-main-memory]').children[1].textContent, /settings changed while Models was reading/u);
+});
+
 test('the Models list shows each role\'s route in the picture\'s order, and the Context door posts nothing', async (t) => {
     const page = await open(t, 'models');
+    assert.equal(page.container.querySelector('[data-main-memory]').hidden, true);
+    assert.equal(page.calls.some((url) => url.includes('main_memory_budget')), false);
     assert.deepEqual(page.container.querySelectorAll('[data-entry-id]').map((node) => node.dataset.entryId),
         ['main', 'fallback/1', 'fallback/2', 'fallback/3', 'light', 'vision', 'consciousness', 'safety', 'websearch']);
     // The role's name is the card's title above its one row: the model, then the source (79fac1cf4, model_roles.js).

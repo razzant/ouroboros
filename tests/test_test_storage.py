@@ -233,6 +233,62 @@ def test_retention_keeps_only_its_own_folder_and_never_unknown_siblings_or_links
             assert retire_synthetic_retention(marked, "unconfirmed child")
 
 
+
+@pytest.mark.parametrize("case", ["plain", "kept", "linked", "unreadable", "linked root"])
+def test_empty_defaults_go_only_through_unlinked_folders_of_the_run(tmp_path, monkeypatch, case):
+    """#5072: the final removal of the launcher's empty defaults reads every folder from the run's root down to each
+    one (``_linked``: a symlink or a Windows junction); one reached through a link, or whose metadata cannot be read,
+    is not this run's to touch. The link and the refusal are simulated by metadata alone: no link is made, and a spy
+    records each removal instead of making it."""
+    from ouroboros import safe_test_supervisor, test_environment
+    from ouroboros.test_environment import RETENTION_MARKER, isolated_environment
+    from tests._shared import retire_synthetic_retention
+
+    run = tmp_path / "run"
+    run.mkdir()
+    run = run.resolve()  # the root release_scratch's own defaults are spelled under
+    isolated_environment(run, REPO, source={})  # the launcher's empty defaults, as a finished run leaves them
+    away = {"linked": run / "cache", "unreadable": run / "cache", "linked root": run}.get(case)
+    real_linked, removed = test_environment._linked, []
+
+    def linked(path):
+        if Path(path) == away:
+            if case == "unreadable":
+                raise PermissionError("metadata refused")
+            return True
+        return real_linked(path)
+
+    monkeypatch.setattr(safe_test_supervisor, "_linked", linked)
+    walked = []
+    if case == "linked root":  # spies: a root that is not its own folder is neither walked nor released
+        for name in ("retained_folders", "release_except_retained", "isolated_environment"):
+            monkeypatch.setattr(safe_test_supervisor, name, lambda *args, _name=name, **kwargs: walked.append(_name))
+    if case == "kept":
+        assert retain_tree(run / "home", "a test's own report")
+    real_rmdir = os.rmdir
+    monkeypatch.setattr(os, "rmdir", lambda path: removed.append(Path(path)) or (
+        real_rmdir(path) if away is None else None))
+    try:
+        result = safe_test_supervisor.release_scratch(run)
+    finally:
+        monkeypatch.setattr(os, "rmdir", real_rmdir)
+        if case == "kept":  # this marker models a test's report; no process of this test reads it
+            kept = (run / "home" / RETENTION_MARKER).is_file()
+            assert retire_synthetic_retention(run / "home", "a test's own report")
+    if case == "plain":
+        assert result["retained"] == [] and not run.exists()
+        assert {run / "home", run / "cache" / "uv", run} <= set(removed) and removed[-1] == run
+    elif case == "kept":
+        assert kept and result["retained"] == [str(run)] and (run / "home").is_dir()
+    elif case == "linked root":
+        assert removed == [] and walked == [] and "kept" not in result
+        assert result == {"released": [], "retained": [str(run)], "reason": safe_test_supervisor._ROOT_UNCONFIRMED}
+    else:
+        assert {run / "home", run} <= set(removed), "the rest of the run's empty defaults still go"
+        assert not [path for path in removed if path == away or away in path.parents], removed
+        assert (run / "cache" / "uv").is_dir() and result["retained"] == [str(run)]
+
+
 def _repo(root, source):
     root.mkdir()
     (root / "tests").mkdir()
@@ -259,7 +315,8 @@ def test_git_remove_timeout_preserves_completed_gate_and_raw_evidence(tmp_path, 
     remove = ["git", "worktree", "remove", "--force", str(root / "repo")]
     real_run = subprocess.run
     timeout = subprocess.TimeoutExpired(remove, 30)
-    reason = f"scratch release failed: {timeout}"
+    # The exact removal keeps its own words; a timeout is never read as success and is not asked for again.
+    reason = f"git worktree removal failed: TimeoutExpired: {timeout}"
 
     def timeout_on_remove(command, *args, **kwargs):
         if command == remove and kwargs.get("cwd") == str(repo) and kwargs.get("timeout") is not None:

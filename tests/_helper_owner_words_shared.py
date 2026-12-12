@@ -1,8 +1,9 @@
 """Shared fixtures of the owner-words flows: a root holding my human's words, one real schedule of an API helper,
-one mailbox drain, and the count of whole bodies a model input shows."""
+the child's run that schedule starts, one mailbox drain, and the count of whole bodies a model input shows."""
 from __future__ import annotations
 
 import json
+import pathlib
 import queue
 
 import pytest
@@ -68,6 +69,16 @@ def _schedule(ctx, objective="Collect the Q3 figures", subagent_id="api-builder"
     return event, stored, payload
 
 
+def _child(tmp_path, payload):
+    """The child's run as its worker builds it: metadata from the payload, corpus from its first user turn."""
+    ctx = ToolContext(repo_dir=tmp_path, drive_root=pathlib.Path(payload["drive_root"]),
+                      budget_drive_root=str(tmp_path), current_task_type="task")
+    ctx.task_id, ctx.task_depth, ctx.event_queue = payload["id"], payload["depth"], queue.Queue()
+    ctx.task_metadata, ctx.task_contract = dict(payload["metadata"]), payload["task_contract"]
+    _initialize_owner_directives(ctx, [{"role": "user", "content": payload["text"]}])
+    return ctx
+
+
 def _drain(ctx, messages=None):
     """One mailbox drain of ``ctx`` as its loop runs it; ``(messages, controls)``."""
     messages = [] if messages is None else messages
@@ -121,3 +132,19 @@ def root_context(tmp_path, settings, monkeypatch):
 def schedule(ctx, **extra):
     return _schedule_task(ctx, subagent_id="session-builder", objective="Inspect the assigned files",
                           expected_output="Findings", memory_mode="empty", **extra)
+
+
+def _supervisor(drive):
+    """A supervisor with a real scheduling event handler and an inert worker queue."""
+    from types import SimpleNamespace
+    from ouroboros.utils import append_jsonl
+
+    sent, pending = [], []
+    return SimpleNamespace(
+        DRIVE_ROOT=drive, PENDING=pending, RUNNING={}, WORKERS={0: SimpleNamespace(busy_task_id=None)}, sent=sent,
+        load_state=lambda: {"owner_chat_id": 7}, save_state=lambda _state: None,
+        enqueue_task=lambda task: pending.append(task) or task,
+        persist_queue_snapshot=lambda **_kw: None, sort_pending=lambda: None,
+        append_jsonl=append_jsonl, bridge=SimpleNamespace(push_log=lambda _row: None),
+        send_with_budget=lambda chat_id, text, **kw: sent.append((chat_id, text, kw)),
+    )

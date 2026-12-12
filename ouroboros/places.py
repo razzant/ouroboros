@@ -485,7 +485,7 @@ def target_place(places: list[Place], *, targets: Mapping[str, list[str]],
     threads = set(targets.get(thread or "thread_id", []))
     accounts = set(targets.get("account_id", []))
     values |= accounts
-    if not values:
+    if not values and not any(conversations):
         return None, False
     def matches(account, room, topic):
         return ((not accounts or account in {"", "*"} or account in accounts)

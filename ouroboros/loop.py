@@ -22,7 +22,7 @@ from ouroboros.outcomes import REASON_DELIVERY_CONTROL_DEGRADED, REASON_OWNER_RE
 from ouroboros.observability import new_execution_id  # noqa: F401 -- the loop module keeps its historical import surface for the L-B leaves
 from ouroboros.observability import task_timing_scope, timed_phase
 from ouroboros.context_timing import measured_sections, section_spans
-from ouroboros.llm_observability import round_starts, round_window
+from ouroboros.llm_observability import round_starts, round_window, standard_retry_marker, work_attempt
 from ouroboros.tool_policy import CAPABILITY_OMISSION_HEADER, format_capability_omissions, initial_tool_schemas, list_non_core_tools  # noqa: F401 -- the loop module keeps its historical import surface for the L-B leaves
 from ouroboros.tools.registry import ToolRegistry
 from ouroboros.llm_claudexor import ModelTurnState
@@ -30,6 +30,7 @@ from ouroboros.model_wait import ModelWaitInterrupted, pause_control_kind
 from ouroboros.loop_completion_schema import append_ordinary_tool_reply, drain_before_completion, refused_door_end, resolve_completion_selection
 from ouroboros._usage_wait import receiver_abandonable
 from ouroboros.held_note_relay import revalidate_restored
+from ouroboros.reply_source import append_opening_reply
 from ouroboros import loop_output_exhaustion as output_recovery, working_checkpoint
 from ouroboros.context import build_user_content  # noqa: F401 -- the loop module keeps its historical import surface for the L-B leaves
 from ouroboros.context_compaction import compact_tool_history_llm, context_reclaim_transcript_sha256  # noqa: F401 -- the loop module keeps its historical import surface for the L-B leaves
@@ -59,11 +60,13 @@ from ouroboros.loop_tool_execution import (
     reclaim_trace_refs,  # noqa: F401 -- the loop module keeps its historical import surface for the L-B leaves
 )
 from ouroboros.loop_llm_call import TIMEOUT_REPEAT_KEY, RESTORED_UNKNOWN_ROUND_KEY, call_llm_with_retry, emit_llm_usage_event, forced_response_is_incomplete, forced_response_parts, provider_no_call_source  # noqa: F401 -- the loop module keeps its historical import surface for the L-B leaves
-from ouroboros.loop_llm_call import TRANSPORT_WAIT_REDIAL_KEY  # noqa: F401
+from ouroboros.loop_llm_call import TRANSPORT_WAIT_REDIAL_KEY, timeout_repeat_blocked  # noqa: F401
 from ouroboros.failure_classification import avoid_profiles_scoped, stamp_transport_wait_redial_flags
 from ouroboros.transport_custody import legacy_resume_held, legacy_transport_round, prepare_legacy_round, round_provider_outcome_unknown
 from ouroboros.primary_route_observation import ROUND_REFUSALS_KEY, round_failure_words, terminal_display_cause
 from ouroboros.preflight_receipts import canonical_data_root
+from ouroboros.context_renewal import notes_as_input
+from ouroboros.openai_chat_dispatch import CUSTOM_RECEIPTS_USAGE_KEY
 from ouroboros.transcript_prefix import count_history_change, observe_send as _observe_transcript_send
 from ouroboros.transcript_prefix import retire_main_reasoning as _retire_main_reasoning  # noqa: F401 -- shared send boundary
 from ouroboros.delegate_hold import (
@@ -685,7 +688,9 @@ def _record_transcript_prefix(ctx, messages, round_idx, accumulated_usage,
     """
     from ouroboros.memory_reading import note_view
     from ouroboros.tools.compact_context import record_context_view
+    from ouroboros.tools.vision_media import settle_media_seen
 
+    settle_media_seen(accumulated_usage, ctx, messages)  # what this answer read of each original, before observing it
     # Before the view replaces it: a restored slot's baseline is its context observation.
     fact = _observe_transcript_send(ctx, messages, round_idx=round_idx, tools=tool_schemas, usage=accumulated_usage)
     record_context_view(ctx, messages, tool_schemas, physical_capture=getattr(ctx, "_usable_main_capture", None),
@@ -728,7 +733,7 @@ def _reset_turn_state(ctx: Any) -> None:
     ctx._result_review_request_asked = []
     ctx._owner_reply_revision = ctx._answered_reply_rows = None  # no reply of an earlier turn answers this turn's rows
     ctx._delivery_candidate, ctx._delivery_candidate_revision, ctx._delivery_control_required = None, 0, False
-    ctx._selected_answer_context = ctx._recovered_tool_draft = None
+    ctx._selected_answer_context = ctx._recovered_tool_draft = ctx._delivery_author = None  # its writer too
     ctx._delivery_evidence_revision, ctx._delivery_evidence_fingerprint = 0, ""
     ctx.model_turn_state, ctx._authoring_handover, ctx._pending_handover_reason = ModelTurnState(), None, None
     ctx.route_wait_on_primary, ctx.active_role_override, ctx._switch_role, ctx._route_facts_pending = False, None, None, ""
@@ -784,6 +789,8 @@ def _resume_continuation(tools: Any, carriers: tuple, messages: list, trace: dic
         if carried is not None:
             carried.reentered(tools._ctx, messages)
         revalidate_restored(tools._ctx, messages)  # before any send: held-note source rows no accepted request carried
+        if saved or saved_pause or saved_working:  # a transcript saved before its opening's Reply source rode in it
+            append_opening_reply(messages, tools._ctx)
         from ouroboros.subagent_bootstrap import append_startup_receipt
         append_startup_receipt(tools._ctx, messages, getattr(tools._ctx, "_configured_startup_wake", ""), seen)
         from ouroboros.headless import reopen_capture_at_entry  # entered: an earlier capture becomes history
@@ -846,7 +853,7 @@ def run_llm_loop(
     """Run the tool loop."""
     ctx = tools._ctx
     _reset_turn_state(ctx)
-    _initialize_owner_directives(ctx, messages)
+    append_opening_reply(messages, ctx, _initialize_owner_directives(ctx, messages))  # beside the opening words
     (active_model, active_effort, active_use_local, _preferred_context_mode, active_context_mode,
      context_fit_plan) = _initial_round_route(ctx, llm, initial_effort)
     llm_trace: Dict[str, Any] = {"reasoning_notes": [], "tool_calls": []}
@@ -862,7 +869,8 @@ def run_llm_loop(
     saved = load_owner_wait(ctx)
     saved_pause = load_budget_pause(ctx) if not saved else {}
     saved_working = _load_working_recovery(ctx, messages) if not (saved or saved_pause) else {}
-    if not saved and not saved_pause and not saved_working:
+    continuation = saved or saved_pause or saved_working
+    if not continuation:
         accumulated_usage["initial_model_request"] = {"model": active_model, "use_local": active_use_local}
         _emit_physical_mode(event_queue, task_id, drive_logs, context_fit_plan, active_context_mode)
         _note_low_start(ctx, context_fit_plan, active_context_mode, task_id or str(getattr(ctx, "task_id", "") or ""),
@@ -871,7 +879,6 @@ def run_llm_loop(
     if cost_ceiling.root_cap_usd is not None:
         # Resumed/late-started members see tree spend before their first pacing surface.
         _loop_tree_accounting(refresh=True, max_age_sec=0.0)
-    continuation = saved or saved_pause or saved_working
     tool_schemas = continuation["tool_schemas"] if continuation else initial_tool_schemas(tools, context_mode=active_context_mode)
     tool_schemas, _enabled_extra_tools = _setup_dynamic_tools(tools, tool_schemas, messages, context_mode=active_context_mode, gateway=True)
     retry_mail_root = drive_root if task_type == "task" and task_id and task_id == getattr(ctx, "task_id", None) else None
@@ -883,13 +890,16 @@ def run_llm_loop(
     MAX_ROUNDS = _resolve_loop_max_rounds(ctx)
     round_idx, free_redial, transport_wait = 0, False, None
     limit_ctx: Optional[_RoundLimitContext] = None
-    ctx._execution_trace = llm_trace
+    ctx._execution_trace, ctx._standard_retry_mark = llm_trace, standard_retry_marker(
+        accumulated_usage, event_queue, task_id, work_attempt(ctx, task_id), drive_root=canonical_data_root(ctx))
     try:
         (active_model, active_effort, active_use_local, active_context_mode, round_idx, context_fit_plan, cost_ceiling,
          pending_tool_budget, pending_no_tool_budget, free_redial) = _resume_continuation(
             tools, (saved, saved_pause, saved_working), messages, llm_trace, accumulated_usage, _owner_msg_seen,
             (active_model, active_effort, active_use_local, active_context_mode, round_idx, context_fit_plan),
             cost_ceiling, budget_remaining_usd, retry_mail_root=retry_mail_root)
+        if continuation:  # its saved attempt's Standard retry, which a new attempt never takes
+            ctx._standard_retry_mark.resume()
         pending_candidate = resume_delivery_candidate(tools, saved_working or saved_pause, tool_schemas)
         restored = saved_working  # retired once the first round read what its owed diagram repair left (settle_repair)
         candidate_tail = ((continuation.get("resume_point") or continuation.get("working") or {}).get("budget_tail")
@@ -975,7 +985,6 @@ def run_llm_loop(
                 return refused
             model_call = None  # this round's call, once it starts: a yield before it keeps the loop's own state
             try:
-                from ouroboros.loop_llm_call import timeout_repeat_blocked
                 if timeout_repeat_blocked(accumulated_usage) or legacy_resume_held(accumulated_usage, task_id, round_idx):
                     return _timeout_repeat_handover(limit_ctx, transport_wait, llm_trace)
                 if (transport_wait is not None and transport_wait.wait_cause == "provider_outcome_unknown"
@@ -997,7 +1006,6 @@ def run_llm_loop(
                             emit_progress=emit_progress, tool_schemas=tool_schemas))
                     tools._ctx.messages = messages
                     limit_ctx.messages = messages  # WA2: provider-death finalize must salvage the COMPACTED transcript
-                    from ouroboros.context_renewal import notes_as_input
                     notes_as_input(limit_ctx)  # a note a work saved before notes returned as host rows: after the fold
 
                     prepare_acceptance_observation(ctx, llm_trace, incoming_messages, messages)
@@ -1079,8 +1087,6 @@ def run_llm_loop(
 
             _record_transcript_prefix(tools._ctx, messages, round_idx, accumulated_usage, event_queue, task_id, drive_logs,
                                       tool_schemas, answer=msg)
-            from ouroboros.openai_chat_dispatch import CUSTOM_RECEIPTS_USAGE_KEY
-
             tools._ctx._request_wire_custom_receipts = accumulated_usage.pop(CUSTOM_RECEIPTS_USAGE_KEY, ())
             msg, tool_calls = output_recovery.admit_calls(tools._ctx, msg, drive_logs)  # its raw record stays as received
             content = msg.get("content")
@@ -1108,7 +1114,6 @@ def run_llm_loop(
                                                transport_wait))  # a control its optional repair met: the batch unstarted
             round_starts(ctx)  # the next round's preparation starts at this batch's end
             working_checkpoint.save_or_log(limit_ctx, "post_batch")  # BEFORE any owner-wait park
-            from ouroboros.loop_delivery import finish_completed_stop
             stopped = finish_completed_stop(tools, limit_ctx, emit_progress, budget_remaining_usd, cost_ceiling)
             if stopped is not None:
                 return stopped
@@ -1236,6 +1241,7 @@ from ouroboros.loop_budget import (  # noqa: E402, F401 -- intentional public re
 )
 from ouroboros.loop_delivery import (  # noqa: E402, F401 -- intentional public re-exports
     resume_delivery_candidate,
+    finish_completed_stop,
     DeliveryCandidate,
     _swarm_handoff_attempt,
     _compute_subagent_handoff,

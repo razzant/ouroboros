@@ -784,6 +784,19 @@ export function encodeRouteChoice(row) {
     return subscription ? `subscription:${source}` : `${API_CHOICE_PREFIX}${provider}`;
 }
 
+/** Convert a stored model source to a chooser value, without changing its stored spelling. */
+export function sourceChoice(source) {
+    const raw = String(source || '');
+    if (!raw || raw === 'inherit' || raw.startsWith('subscription:') || raw.startsWith('remote:')) return raw;
+    return `${API_CHOICE_PREFIX}${raw}`;
+}
+
+export function sourceFromChoice(choice) {
+    const raw = String(choice || '');
+    return raw.startsWith(API_CHOICE_PREFIX)
+        ? raw.slice(API_CHOICE_PREFIX.length) || DEFAULT_API_PROVIDER : raw;
+}
+
 export function decodeRouteChoice(value, { apiKind = ROUTE_KIND_API_MODEL } = {}) {
     const raw = String(value || '');
     if (raw.startsWith('remote:')) {

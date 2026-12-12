@@ -194,7 +194,7 @@ class ProviderCatalog:
     label: str  # the engine as the owner sees it, e.g. "Gemini · Google"
     models: tuple[CatalogModel, ...]
     credential_settings: tuple[str, ...]  # setting names whose grant opens a call, e.g. ("GEMINI_API_KEY",)
-    privacy: str = ""  # one sentence: where the audio goes
+    privacy: str = ""  # one sentence: where the call's audio, the frames it takes and its context go
 
     def __post_init__(self):
         _text("catalog label", self.label)

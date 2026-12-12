@@ -95,6 +95,10 @@ export function renderRoutingAnnotation(bubble, annotation, chatId = 1) {
     }
     const status = String(annotation.status || '');
     const target = annotation.target || (Array.isArray(annotation.target_task_ids) ? annotation.target_task_ids[0] : '') || '';
+    const action = String(annotation.action || '');
+    if (note?.dataset.annotationStatus === 'unanswered' && note.dataset.annotationAction === 'mailbox_delivery'
+        && action === 'mailbox_delivery' && target && note.dataset.annotationTask === target
+        && ['delivered', 'read', 'unconfirmed'].includes(status)) return false; // an older ack for this same bubble and intake
     const destinationKey = `${annotation.project_id || ''}|${annotation.project_chat_id || ''}|${target}`;
     const changed = !note || note.dataset.annotationText !== text
         || note.dataset.destinationKey !== destinationKey
@@ -110,20 +114,26 @@ export function renderRoutingAnnotation(bubble, annotation, chatId = 1) {
     if (!changed) return false;
     bubble.querySelector('.msg-routing-actions')?.remove();
     // The words went to another room: a named room chat, else (an annotation without one) any Project seen from Main.
-    // The work reading them (`read`) keeps the same destination: the receipt only grows stronger.
+    // The work reading them (`read`) keeps the same destination: the receipt only grows stronger. A follow-up that
+    // found no answer (`unanswered`) keeps it too: the words still went there, and losing the room would hide where
+    // the unanswered question lives — the cause sentence says what happened, the reference still says where.
     const room = Number(annotation.project_chat_id) || 0;
     const destination = annotation.project_id && (room > 0 ? room !== Number(chatId) : Number(chatId) === 1)
-        && ['scheduled', 'delivered', 'read'].includes(status);
+        && ['scheduled', 'delivered', 'read', 'unanswered'].includes(status);
     note.dataset.annotationText = text;
-    note.dataset.annotationAction = String(annotation.action || '');
+    note.dataset.annotationAction = action;
+    note.dataset.annotationTask = String(target);
     note.dataset.destinationKey = destinationKey;
     if (note.dataset.annotationStatus !== status) note.dataset.annotationStatus = status;
     if (bubble.dataset.chatAnnotationStatus !== status) bubble.dataset.chatAnnotationStatus = status;
     note.classList.toggle('has-reference', Boolean(destination));
     if (destination) {
         // The receipt names the room by the Project reference, on the receipt's own line: what happened to the owner's
-        // words, then where (never the internal act name, never a second padded row).
-        note.replaceChildren(Object.assign(document.createElement('span'), { textContent: routingLeadText(annotation) }),
+        // words, then where (never the internal act name, never a second padded row). A refused-style cause keeps its
+        // own sentence as the lead — for an unanswered follow-up that sentence is the fact the reader needs.
+        const cause = String(annotation.cause || '').trim();
+        note.replaceChildren(Object.assign(document.createElement('span'),
+                { textContent: cause ? text : routingLeadText(annotation) }),
             projectReference({ id: annotation.project_id, chat_id: room || undefined, name: annotation.project_name },
                 { taskId: target }));
     } else {

@@ -17,7 +17,8 @@ const STAGE_GLYPH = fluentIcon('arrow-sync', 16, 'filled');
 const RESTART_GLYPH = fluentIcon('arrow-clockwise', 16, 'regular');
 const UNRESOLVED_GLYPH = fluentIcon('alert', 16, 'filled');
 import { bindUpdateRefreshEvents } from '../modules/update_status.js';
-import { checkFailure, updateVerdict } from '../modules/updates.js';
+import { updateVerdict } from '../modules/updates.js';
+import { checkFailure } from '../modules/update_letter_view.js';
 import { apiClient } from '../modules/api_client.js';
 
 const VERSION = 'v7.11.1-alpha.0';

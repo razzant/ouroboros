@@ -1,26 +1,19 @@
-"""Nanny input into a delegated run's LIVE session: the answer to its question,
-and a live message into its running turn.
+"""Nanny input into a delegated run: question answers and live messages.
 
-Extracted from ``ouroboros/tools/delegate.py`` when that module crossed its size
-gate — the same split as ``delegate_output`` / ``delegate_progress`` /
-``delegate_containment``, and one coherent concern: the engine parks a run on an
-AskUserQuestion-style interaction (full question text/options on the run detail;
-a row carrying ``timeout_at`` benign-declines at the engine timeout, a null one
-waits until answered), and the nanny — the task that owns the
-run — is the party that answers (owner decision 7=A, poltergeist phase B).
-``_delegate_message`` is the same concern one step earlier: a message placed
-into the run's live turn through the engine's capability-declared channel
-(``liveInput`` on the route's catalog row), typed end to end and never guessed.
-``tools.delegate`` re-exports these names, so every existing reference (and the
-tests) still finds them there, and ``_REPORTED_INTERACTIONS`` stays one object.
+Split from ``tools.delegate`` at its size gate, alongside ``delegate_output``,
+``delegate_progress`` and ``delegate_containment``. That facade still re-exports
+the interactions, including the single ``_REPORTED_INTERACTIONS`` memo.
 
-A row's ``delivery`` decides what the engine's ``delivered`` means. ``blocking``
-held the run, and the answer resumes it. ``async`` held nothing: the run never
-stopped, the answer is only handed to the agent's next user message, so it
-confirms no ``source_response``. A call reads the row only where the answer
-depends on it (``reply_to``, a verified source); the ordinary answer reads none
-just for a sentence, so its receipt names both meanings and claims neither, and
-an unread or unknown kind confirms no source.
+The nanny (run owner) answers (owner decision 7=A, poltergeist phase B). Run
+detail holds the full question and options; a set ``timeout_at`` benign-declines
+at the engine deadline, while null waits for an answer. A live message uses the
+route's declared ``liveInput``; the channel and outcome are typed, never guessed.
+
+The row's ``delivery`` defines ``delivered``: a ``blocking`` answer resumes the
+run; an ``async`` answer is handed to its next user message without a pause or
+source confirmation. Only ``reply_to`` or a verified-source answer needs the row.
+For an ordinary answer the receipt names both meanings and claims neither;
+unknown or unread delivery never confirms a ``source_response``.
 """
 
 from __future__ import annotations
@@ -775,6 +768,7 @@ def _delegate_answer(
         return arg_error
     from ouroboros.execution_domain import is_peer_ref
     from ouroboros.peer_letters import answer_refusal
+    from ouroboros.safety_records import safety_code
 
     peer_run = is_peer_ref(entry.engine_ref)
     try:
@@ -793,8 +787,9 @@ def _delegate_answer(
 
     # A letter's answer: its exact words, read once within this call's time and before its bytes are pinned or sent.
     # A refusal here is this side's alone: the receiver was not read, so it says nothing of the question there.
-    if refused := answer_refusal(ctx, entry, iid, wire):
-        return _fail("delegate_answer", "answer_words_refused", refused, run_id=rid)
+    if refused := answer_refusal(ctx, entry, iid, wire):  # a Safety refusal keeps its typed code (``safety_code``)
+        return _fail("delegate_answer", "answer_words_refused", refused, run_id=rid,
+                     **({"host_code": code} if (code := safety_code(refused)) else {}))
     try:  # the engine the run was started on (``execution_domain``), never the current default
         gateway = run_gateway(entry, ClaudexorGateway, timeout_sec=poll_bound(min(_left(), _ANSWER_HANDSHAKE_MAX_SEC)))
         gateway.handshake(timeout_sec=poll_bound(min(_left(), _ANSWER_HANDSHAKE_MAX_SEC)))
@@ -1372,70 +1367,27 @@ def _post_live_message(gateway: Any, rid: str, record: Dict[str, Any], left: Cal
                     detail=f"{type(exc).__name__}: {exc}"), None
 
 
-def _start_gave(started: Tuple[set, list], seen: Dict[int, Tuple[set, Dict[str, Any]]], i: int, root: Any,
-                row: Tuple[Any, ...]) -> Optional[Dict[str, Any]]:
-    """``None`` when ``started`` (``_owed``) holds all that row ``i``'s frame would give now: its ``frame_version``
-    under the row's own identity (a physical row's digest, else its by-value identity: a later delivery of the same
-    source event is another row with its own stamp), of the chat row its quote holds read as a START prints one, once
-    per row in a pass, an answered card closed by what its answer's frame gives beyond it (``with_card_facts``: where it
-    returns, when, what its asker did). No START gives a row that cannot be read so, nor one whose frame alone
-    (``_quote_body``) says what it answers: the preview of a message a START names by address only, an answer whose card
-    that START does not print. Their frames are placed: the quote each is made of, its words
-    naming the body that START showed whole of the same recorded event in the exact bytes (``started_words``; a rebuilt
-    row's event is the one its corpus row copies) beside the frame's own handle, time, carriage, files and reply."""
-    from ouroboros.delegated_owner_projection import frame_version, started_words, with_card_facts
-    from ouroboros.owner_quiz import answer_card_facts
-    from ouroboros.owner_relay import origin_files
-    from ouroboros.owner_words import _chat_words, answered_card_source
-
-    (frames, bodies), (identities, address, quote, went) = started, row[:4]
-    if (frames or bodies) and i not in seen:
-        try:
-            held = quote["owner_row"]
-            source_root = held.get("_owner_source_root") or root
-            words, *target = _chat_words(held, key=address, carrier=f"went to {went}" if went else "", source="owner_mailbox",
-                                         root=source_root, attachments=origin_files(held, root))
-            closed, (block, asker) = with_card_facts(target, root), answered_card_source(held, source_root)
-            adds = closed != target or not answer_card_facts(block, str(asker or ""))  # else the frame alone says it
-            target = closed
-            named_by = [one for one in identities if isinstance(one, tuple) and one[0] in ("row_sha256", "governing_word")]
-            reply = {} if words.get("reply_beside") else held.get("_owner_reply_target") or held.get("reply_to") or {}
-            named = adds and (not reply or bool(target) and bool(target[0]["text"] or not (reply.get("text") or reply.get("snippet"))))
-            rebuilt = held.get("_owner_corpus_rebuilt") is True  # no recorded chat row: its digest is no event
-            seen[i] = ({frame_version(words, *target[:1], identity=one) for one in named_by} if named else set(),
-                       {**{key: value for key, value in words.items() if not (rebuilt and key == "row_sha256")},
-                        **(held.get("_owner_corpus_copy") or {})})
-        except Exception:  # noqa: BLE001
-            log.warning("owner words frame for %s not matched to its START; it is placed", address, exc_info=True)
-            seen[i] = (set(), {})
-    versions, words = seen.get(i, (set(), {}))
-    if frames and not frames.isdisjoint(versions):
-        return None
-    text = started_words(words, bodies) if words else ""  # the session holds them: the frame gives what is new
-    return {**quote, "owner_row": {**quote["owner_row"], "text": text}} if text else quote
-
-
-def _owed(root: Any, run_id: str, frames: list, versions: Dict[int, Tuple[set, Dict[str, Any]]],
+def _owed(root: Any, run_id: str, frames: list, versions: dict,
           rows: List[Tuple[Any, ...]]) -> List[Tuple[str, Dict[str, Any], str]]:
     """``(address, quote, went)`` per row ``run_id`` is owed a frame of now: what its own START does not attest its host
-    blocks gave (``run_start_evidence``, ``_start_gave``; a START that cannot be read, or one from before the fact,
+    blocks gave (``run_start_evidence``, ``delegate_message_store.start_remainder``; a START that cannot be read, or one from before the fact,
     attests nothing), until a frame of ``frames`` ended it; then only what that frame could not read (``completing``)."""
     from ouroboros.delegate_continuation import run_start_evidence
-    from ouroboros.delegate_message_store import PLACEMENT_ENDED, completing
+    from ouroboros.delegate_message_store import PLACEMENT_ENDED, completing, start_remainder
 
     started = (run_start_evidence(root, run_id) or (set(), set(), []))[1:3]
     last, owed = {str(row["frame"]["owner_words"].get("address") or ""): row for row in frames}, []
     for i, (_identities, address, quote, went, _before, quiet) in enumerate(rows):
         prior = last.get(address)
         ended = prior and (prior.get("outcome") in PLACEMENT_ENDED or prior["frame"]["owner_words"].get("completes"))
-        framed = None if quiet else completing(prior, quote, root) if ended else _start_gave(started, versions, i, root, rows[i])
+        framed = None if quiet else completing(prior, quote, root) if ended else start_remainder(started, versions, i, root, rows[i])
         if framed is not None:
             owed.append((address, framed, went))
     return owed
 
 
 def _place_into_run(ctx: Any, run: Any, owed: List[Tuple[str, Dict[str, Any], str]], *, host: bool = False,
-                    replays: Any = ()) -> List[Tuple[str, Dict[str, Any], str, Dict[str, Any]]]:
+                    replays: Any = (), root: Any = None) -> List[Tuple[str, Dict[str, Any], str, Dict[str, Any]]]:
     """One session of my human's frames into ``run`` under the message deadline, one handshake: the pending frame
     rows a caller already chose (``replays``: the body's, ``delegate_message_store.replay_frames``), then the owed
     rows ``(address, quote, went)``, each framed as the starter's and chosen with any other placer's frames in one
@@ -1446,7 +1398,8 @@ def _place_into_run(ctx: Any, run: Any, owed: List[Tuple[str, Dict[str, Any], st
     records ``unsupported`` with no POST. An engine that cannot be discovered or reached, or a read that fails,
     sends nothing; the host's frames then wait ``prepared`` for the body, which replays them with no read. A letter
     to a linked Ouroboros takes no live words (``peer_letters.takes_no_live_input``): every row and replay ends
-    ``unsupported`` here, with no engine reached, and stays with the starter.
+    ``unsupported`` here, with no engine reached, and stays with the starter. ``root``: the tree's reader the owed rows
+    came from (``_owed``'s); a frame shows from it the source of a row naming no root of its own (``placement_text``).
     ``(address, verdict, prior outcome, frame row)`` per frame sent."""
     from ouroboros.delegate_message_store import PLACEMENT_REPLAYS, place_frame, placement_text
     from ouroboros.delegate_progress import poll_bound
@@ -1461,7 +1414,7 @@ def _place_into_run(ctx: Any, run: Any, owed: List[Tuple[str, Dict[str, Any], st
     def waits(why: str) -> list:
         log.warning("owner words placement into run %s waits: %s", run.run_id, why, exc_info=True)
         for address, quote, went in owed if host else ():
-            place_frame(ctx, run, *placement_text(quote, address, went), host=True)  # ahead of the engine's answer
+            place_frame(ctx, run, *placement_text(quote, address, went, root), host=True)  # ahead of the engine
         return sent
     try:  # a missing or unreadable daemon descriptor is the engine's absence this pass, never the task's end
         gateway = None if unheard else run_gateway(  # the run's own engine (``execution_domain``)
@@ -1499,7 +1452,7 @@ def _place_into_run(ctx: Any, run: Any, owed: List[Tuple[str, Dict[str, Any], st
             send(str(row["frame"]["owner_words"].get("address") or ""), row, str(row.get("outcome") or ""))
         for address, quote, went in owed:
             try:  # the frame is the write-ahead record: no frame, no POST
-                record, prior = place_frame(ctx, run, *placement_text(quote, address, went), host=host)
+                record, prior = place_frame(ctx, run, *placement_text(quote, address, went, root), host=host)
             except Exception:  # noqa: BLE001
                 log.warning("owner words frame for %s into run %s unwritten", address, run.run_id, exc_info=True)
                 continue
@@ -1522,7 +1475,7 @@ def place_rows_into_runs(ctx: ToolContext) -> List[str]:
     review-owned run) hears each row of the rows this run carries down (``owner_relay._rows_to_carry``) whose
     content the run's own START row does not attest (``start_owner_evidence``: the version the START's own host blocks
     printed; never its prose) and whose last frame has not ended it (``_place_into_run``); words that START showed whole
-    are named there, not repeated (``_start_gave``).
+    are named there, not repeated (``delegate_message_store.start_remainder``).
     A row carried only as passive context (``owner_mailbox.member_carriage``: a row its source room answered while
     this work could not) takes no frame here: a session reads its words in its work order or with its next continuation.
     ``delivered``, ``accepted``, ``rejected`` and ``unsupported`` end a row for that run (``unsupported``: no live
@@ -1549,7 +1502,7 @@ def place_rows_into_runs(ctx: ToolContext) -> List[str]:
         log.warning("owner words placement census unavailable this round", exc_info=True)
         return lines
     for run, untold, owed in owed_by_run.values():
-        sent = _place_into_run(ctx, run, owed) if owed else []
+        sent = _place_into_run(ctx, run, owed, root=root) if owed else []
         lines += [_fact_line(row["frame"]["owner_words"]["address"], run.run_id, row["outcome"], row.get("reason"))
                   for row in untold] + [_fact_line(address, run.run_id, verdict["outcome"], verdict.get("reason"))
                                         for address, verdict, prior, _row in sent if verdict["outcome"] != prior]
@@ -1587,12 +1540,12 @@ def _place_runs_at_receipt(root: Any, runs: List[Any], rows: List[Tuple[Any, ...
     from ouroboros.delegate_feed import owe_placement
     from ouroboros.delegate_message_store import placed_words, starter
 
-    versions: Dict[int, Tuple[set, Dict[str, Any]]] = {}
+    versions: dict = {}
     for run in runs:
         try:
             ctx = starter(root, run)
             if owed := _owed(root, run.run_id, placed_words(ctx, run.run_id), versions, rows):
-                _place_into_run(ctx, run, owed, host=True)
+                _place_into_run(ctx, run, owed, host=True, root=root)
             owe_placement(root)
         except Exception:  # noqa: BLE001 — a host thread: what it could not place waits for the next pass
             log.warning("owner words placement into run %s failed at receipt", run.run_id, exc_info=True)

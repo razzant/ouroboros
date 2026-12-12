@@ -72,7 +72,11 @@ function start(t, { channel = 'qa', first = null, settings = true } = {}) {
     const dashboard = initDashboard({ state, ws });
     const panel = dashboard.page.querySelector('#dashboard-panel-updates');
     initUpdates({ state, ws, mount: panel, onTabAnswer: (answer) => dashboard.setTabAnswer('updates', answer) });
-    const header = initUpdateStatus({ ws, onStatus: dashboard.noteUpdateStatus });
+    let headerRead;
+    const header = initUpdateStatus({ ws, onStatus(status, options) {
+        headerRead = { status, ...options };
+        dashboard.noteUpdateStatus(status, options);
+    } });
     t.after(() => {
         const previous = { window: globalThis.window, document: globalThis.document };
         Object.assign(globalThis, { window, document });
@@ -87,7 +91,7 @@ function start(t, { channel = 'qa', first = null, settings = true } = {}) {
     dashboard.page.getBoundingClientRect = () => ({ width: wide ? 1280 : 320 });
     dashboard.page.querySelector('.dashboard-panels').getClientRects = paneBox;
     panel.getClientRects = () => (panel.hidden ? [] : paneBox());
-    const app = { ...env, ws, asked, dashboard, header, panel, primary,
+    const app = { ...env, ws, asked, dashboard, header, panel, primary, headerRead: () => headerRead,
         row: () => tab.querySelector('[data-dashboard-answer]').textContent,
         summary: () => panel.querySelector('#updates-summary').textContent,
         action: () => (primary.hidden ? '' : `${primary.dataset.action}${primary.disabled ? ' (held)' : ''}`),
@@ -146,6 +150,41 @@ test('the harness wires the three readers as app.js does, and a progress notice 
     assert.deepEqual([app.summary(), app.pill()], ['Could not refresh update status.', ''], 'the first asked is the page\'s');
     await app.answer(row, offer('qa'));
     assert.deepEqual([app.summary(), app.pill()], ['Update available: 7.13.3 → 7.14.0', 'Update']);
+});
+
+test('official releases: a successful check that read the list replaces it, and an unread or failed read keeps it', async (t) => {
+    const app = start(t);
+    const releases = app.panel.querySelector('#updates-official-tags');
+    // The page keeps a shown list by its element count, which the fixture's node lacks.
+    Object.defineProperty(releases, 'childElementCount', { get: () => releases.children.length });
+    // The gateway sends `official_tags` only with a successful check that read the list.
+    const { official_tags: _none, ...cached } = offer('qa');
+    const checked = (facts = {}) => ({ ...cached, check_ok: true, ...facts });
+    const failed = { ...cached, check_ok: false, available: false, warnings: ['fetch_error:timed out'] };
+    await app.boot(cached);
+    const seen = [app.tags()];
+    const check = async (body, code) => {
+        app.routes.set('/api/update/check', response(body, code));
+        await app.press(app.panel.querySelector('#btn-update-check'));
+        while (app.asked.length) await app.answer(app.asked.shift(), cached); // a failed check's passive reread
+        seen.push(app.tags());
+    };
+    await check(failed);
+    await check(checked({ official_tags: [] }));
+    await check(failed);
+    await check(checked({ official_tags: [{ tag: 'v7.14.0', sha: 'f'.repeat(40) }] }));
+    await check(failed);
+    await check(checked());
+    await check({ error: 'Bad gateway' }, 502);
+    const { page, row } = await app.cue();
+    await app.answer(page, cached);
+    await app.answer(row, cached);
+    await check(checked({ official_tags: [] }));
+    assert.equal(app.posts('/api/update/check'), 8, 'every press sent its check');
+    const unread = 'Run a check to load official releases.';
+    const empty = 'No official releases found.';
+    assert.deepEqual(seen.map((text) => (text.includes('v7.14.0') ? 'v7.14.0' : text)),
+        [unread, unread, empty, empty, 'v7.14.0', 'v7.14.0', 'v7.14.0', 'v7.14.0', empty]);
 });
 
 // ---- (1) One installation attempt read by two readers ----------------------------------------------------------------
@@ -1025,16 +1064,20 @@ test('a status the server could not read that names another channel keeps nothin
         [UNREAD, '', false, false, 'describe', true, true]);
 });
 
-test('an explicit Check refused with the same git failure (check_ok false) is that check\'s failure, not an unread status: the menu and the closed row keep the offer', async (t) => {
+test('an explicit Check refused with the same git failure (check_ok false) is that check\'s failure, not an unread status: the menu and the closed row keep the offer, and the page reads it back under that failure', async (t) => {
     const app = start(t);
     const writing = { letter: { state: 'none', text: '', request: { task_id: 'writer-1', mode: 'latest', key: {}, status: 'running', saved: false } } };
     await app.boot(offer('qa', writing));
     app.routes.set('/api/update/check', response(gitFailed('qa', { ...writing, check_ok: false })));
-    await app.press(app.panel.querySelector('#updates-letter-action'));
-    const seen = { open: reading(app) };
+    await app.press(app.panel.querySelector('#btn-update-check'));
+    const seen = { open: reading(app).map((said) => String(said).replace(/good check was [^.]+/, 'good check was <age>')) };
+    await app.answer(app.asked.shift(), offer('qa', writing)); // the one read the failed Check asks by itself
+    seen.back = [app.pill(), app.summary(), /The last check did not finish\. Showing the last successful check\./.test(hintSaid(app)),
+        app.panel.querySelector('#btn-update-check').hidden, app.posts('/api/update/check'), app.asked.length];
     app.close();
     seen.closed = app.row();
-    assert.deepEqual(seen, { open: ['Update', ...FAILED.slice(0, 2), 'Try again when the network is available.', 'check', true, true], closed: OFFERED[1] });
+    assert.deepEqual(seen, { open: ['Update', ...FAILED.slice(0, 2), 'The last check did not finish. The last good check was <age>.', 'check (held)', 'true', 'true'],
+        back: ['Update', OFFERED[0], true, false, 1, 0], closed: OFFERED[1] });
 });
 
 // Another window chose Stable, whose first offer is another version than QA's.
@@ -1102,8 +1145,9 @@ test('the page\'s Check failed over a known offer, then one notice whose status 
     const app = start(t);
     await app.boot(offer('qa', WRITING));
     app.routes.set('/api/update/check', response({ ...status('qa', WRITING), check_ok: false, warnings: ['fetch_error:could not resolve host'] }));
-    await app.press(app.panel.querySelector('#updates-letter-action'));
+    await app.press(app.panel.querySelector('#btn-update-check'));
     const seen = { failed: facing(app) };
+    await app.answer(app.asked.shift(), gitFailed('qa', WRITING)); // the Check's own reading back of the offer
     const asks = await app.cue();
     await app.answer(asks.page, gitFailed('qa', WRITING));
     await app.answer(asks.row, gitFailed('qa', WRITING));
@@ -1115,8 +1159,8 @@ test('the page\'s Check failed over a known offer, then one notice whose status 
     // A failed check ends no standing offer (update_status.js readProvesOffer/mergeRead): the page and the closed row
     // say the failure itself, while the version row's capsule keeps pointing at the verified offer that still stands —
     // the unread passive read cannot erase it either (the facts of a check stay together).
-    assert.deepEqual(seen, { failed: [FAILED[0], 'check', 'Update', FAILED[1]],
-        unread: ['Update', ...UNREFRESHED, 'Last confirmed <age>: 7.13.3 → 7.14.0 · The last check failed: fetch_error:could not resolve host', 'check', true, true],
+    assert.deepEqual(seen, { failed: [FAILED[0], 'check (held)', 'Update', FAILED[1]],
+        unread: ['Update', ...UNREFRESHED, 'Last confirmed <age>: 7.13.3 → 7.14.0 · The last check did not finish.', 'check', true, true],
         closed: FAILED[1], whole: ['Update', OFFERED[1]] });
 });
 
@@ -1124,14 +1168,15 @@ test('a Check the server answered as unmanaged (its official remote could not be
     const app = start(t);
     await app.boot(offer('qa', WRITING));
     app.routes.set('/api/update/check', response({ ...status('qa', WRITING), managed: false, check_ok: false, warnings: ['remote_config_error:could not set the official remote'] }));
-    await app.press(app.panel.querySelector('#updates-letter-action'));
+    await app.press(app.panel.querySelector('#btn-update-check'));
     const seen = { refused: facing(app) };
+    await app.answer(app.asked.shift(), { error: 'starting' }, 503); // the Check's own reading back of the offer
     const asks = await app.cue();
     await app.answer(asks.page, { error: 'starting' }, 503);
     await app.answer(asks.row, { error: 'starting' }, 503);
     seen.failed = reading(app);
     assert.deepEqual(seen, { refused: ['Managed updates are unavailable for this checkout.', '', '', 'Managed updates unavailable'],
-        failed: ['', ...UNREFRESHED, 'Last confirmed <age>: 7.13.3 → 7.14.0 · The last check failed: remote_config_error:could not set the official remote', 'check', true, true] });
+        failed: ['', ...UNREFRESHED, 'Last confirmed <age>: 7.13.3 → 7.14.0 · The last check could not run: the update source is not set up in this checkout.', 'check', true, true] });
 });
 
 // ---- (10) The attempt's own record orders the installation and a check's stamp only its channel; the page's own restart is the capsule's too ----
@@ -1507,5 +1552,291 @@ for (const [what, rowRead, stale] of [
         if (stale) assert.deepEqual(afterCheck, afterRow, 'the earlier-asked check of the HEAD before says nothing');
         else assert.equal(afterCheck[0], 'Update', 'the same revision\'s check speaks');
         assert.deepEqual([gets() - before, app.asked.length, app.posts('/api/update/check')], [1, 0, 1]);
+    });
+}
+
+// ---- (13) A manual Check whose answer never came, and one whose answer could not be read ----------------------------
+
+// Neither a lost answer nor an unreadable one proves that the check ran, that it did not, or that it finished. Each
+// press says only that gap, the last successful check stays on the page with its retry, and the raw reason is the
+// card's Details. `page` is the browser's own failed request (no answer at all); `unreadable` is an OK answer whose
+// body was cut before it said anything (api_client's requireBody).
+for (const [what, answer, cause, raw] of [
+    ['no answer at all', new TypeError('Failed to fetch'),
+        'got no answer from Ouroboros; whether it ran is unknown', "Couldn't reach Ouroboros."],
+    ['an answer that could not be read',
+        { ok: true, status: 200, json: async () => { throw new SyntaxError('Unexpected end of JSON input'); } },
+        'got an answer that could not be read; whether it ran is unknown',
+        'the response to the update check could not be read'],
+]) {
+    test(`a manual Check with ${what} says only that and keeps the last successful check`, async (t) => {
+        const app = start(t);
+        const known = offer('qa', { checked_at: '2026-12-06T12:00:00Z' });
+        await app.boot(known);
+        app.routes.set('/api/update/check', answer);
+        await app.press(app.panel.querySelector('#btn-update-check'));
+        await app.answer(app.asked.shift(), known); // the offer the failed Check reads back by itself
+        const hint = hintSaid(app);
+        assert.equal(hint.endsWith(`The last check ${cause}. Showing the last successful check.`), true, hint);
+        assert.doesNotMatch(hint, /could not start|did not finish|could not run/, 'neither a start, an absence of one nor a completion');
+        assert.deepEqual([app.action(), app.summary(), app.asked.length],
+            ['update', 'Update available: 7.13.3 → 7.14.0', 0], 'the offer of the last good check stands, with its check beside it');
+        assert.equal(app.panel.querySelector('#btn-update-check').disabled, false, 'the retry is right there');
+        assert.deepEqual(app.toasts(), [`The update check ${cause}.`]);
+        // The raw reason is the card's Details' (the stub keeps the escaped apostrophe a real DOM decodes).
+        const facts = app.panel.querySelector('#updates-facts').textContent.replace(/&#39;/g, "'");
+        assert.equal(facts.includes('Last check failed') && facts.includes(raw), true, facts);
+    });
+}
+
+// ---- A check Git answered and nothing saved: the one who pressed hears it, whatever is read around the press ----------
+
+const C_SHA = { a: 'a'.repeat(40), b: 'b'.repeat(40), c: 'c'.repeat(40) };
+const savedB = () => offer('qa', { latest_sha: C_SHA.b, latest_short_sha: 'bbbbbbbb' });
+const foundC = (facts = {}) => offer('qa', { latest_version: '7.15.0', latest_sha: C_SHA.c, latest_short_sha: 'cccccccc', check_ok: true,
+    checked_at: '2026-12-11T09:00:00Z', ...facts });
+const unsaved = (facts = {}) => ({ check_saved: false, warnings: ['This update check could not be saved. Other windows may show an older result.'], ...facts });
+const FOUND_C = 'This check found update 7.15.0 (cccccccc) but could not save it. The last saved check stays shown.';
+const range = (target) => ({ base_sha: C_SHA.a, target_sha: target });
+/** Press, hold the answer, and run one progress notice (the readers get the older saved B) before or after it. */
+async function aroundPress(t, { url, press, notice, body, code = 200, seen = current('qa') }) {
+    const app = start(t);
+    await app.boot(seen);
+    let reply;
+    app.routes.set(url, () => new Promise((resolve) => { reply = resolve; }));
+    const pressed = press(app);
+    await settle();
+    const drain = async () => { while (app.asked.length) await app.answer(app.asked.shift(), savedB()); };
+    const notify = async () => { app.ws.emit('update_progress_changed'); await settle(); await drain(); };
+    if (notice === 'before') await notify();
+    await app.answer(reply, body, code);
+    await drain();
+    await pressed;
+    await settle();
+    if (notice === 'after') await notify();
+    return app;
+}
+
+// The page offers Check again beside a known update; the version row is a check only where it holds none.
+const CHECKS = [['the page\'s Check', (app) => app.press(app.panel.querySelector('#btn-update-check')), savedB()],
+    ['the version row', (app) => app.checkVersion(), current('qa')]];
+// The arrival toast announces whatever offer a reading brings; the cases below are about the press's own words.
+const pressWords = (app) => app.toasts().filter((words) => !words.startsWith('An update to Ouroboros is available'));
+for (const [who, press, seen] of CHECKS) {
+    for (const notice of ['before', 'after']) {
+        for (const [what, body, words] of [
+            ['found an update and could not save it', foundC(unsaved()), [FOUND_C]],
+            ['found nothing newer and could not save that', current('qa', unsaved({ check_ok: true, checked_at: '2026-12-11T09:00:00Z' })),
+                ['This check found no newer update but could not save it. The last saved check stays shown.']],
+            ['found an update and saved it', foundC(), []],
+        ]) {
+            test(`${who} ${what}, a notice ${notice} the answer: ${words.length ? 'one notice from its own answer' : 'no notice'}`, async (t) => {
+                const app = await aroundPress(t, { url: '/api/update/check', press, seen, notice, body });
+                assert.deepEqual([pressWords(app), app.posts('/api/update/check'), app.posts('/api/update/description')], [words, 1, 0]);
+            });
+        }
+    }
+}
+
+const REFUSAL = 'The description record is missing or changed; nothing was requested. Check and describe again.';
+const described = (reply, check = unsaved()) => ({ ...reply, checked_key: range(C_SHA.c), update: foundC(check) });
+for (const notice of ['before', 'after']) {
+    for (const [what, body, code, words] of [
+        ['requested a writer', described({ status: 'queued', task_id: 'writer-c', key: range(C_SHA.c) }), 200,
+            [`${FOUND_C} A description of aaaaaaaa → cccccccc was requested (task writer-c).`]],
+        ['met an earlier update\'s writer', described({ status: 'writing', task_id: 'writer-b', key: range(C_SHA.b) }), 200,
+            [`${FOUND_C} Task writer-b was already asked to describe aaaaaaaa → bbbbbbbb; no new task was requested.`]],
+        ['reused a saved description', described({ status: 'current', key: range(C_SHA.c) }), 200,
+            [`${FOUND_C} A saved description already covers aaaaaaaa → cccccccc; no task was requested.`]],
+        ['was refused with no record to hold the request', { error: REFUSAL, reason: 'request_not_recorded', check_saved: false,
+            available: true, latest_version: '7.15.0', latest_short_sha: 'cccccccc' }, 503,
+        [`${FOUND_C} Could not request a description: ${REFUSAL}`]],
+        ['received no admission answer after the check', { error: 'Admission did not answer', check_saved: false,
+            available: true, latest_version: '7.15.0', latest_short_sha: 'cccccccc' }, 500,
+        [`${FOUND_C} This press received no confirmation (Admission did not answer); whether it requested a description is unknown.`]],
+        ['requested a writer after a saved check', described({ status: 'queued', task_id: 'writer-c', key: range(C_SHA.c) }, {}), 200, []],
+    ]) {
+        test(`Check and describe ${what}, a notice ${notice} the answer`, async (t) => {
+            const app = await aroundPress(t, { url: '/api/update/description', press: (each) => each.press(), notice, body, code });
+            assert.deepEqual([pressWords(app), app.posts('/api/update/description'), app.posts('/api/update/check')], [words, 1, 0]);
+        });
+    }
+}
+
+
+// An unsaved check is its press's result, never the readers' status: the saved one (here B, 7.14.0) stays the offer, and
+// the writer its record names stays followed. Before, the unsaved C outranked every later read of B by its newer stamp.
+const BASE = { current_sha: C_SHA.a, running_sha: C_SHA.a };
+const heldB = (facts = {}) => ({ ...savedB(), ...BASE, ...facts });
+const WRITER_C = { letter: { state: 'none', text: '', request: { task_id: 'writer-c', mode: 'latest', key: range(C_SHA.c), status: 'running', saved: false } } };
+const drainWith = async (app, body) => { while (app.asked.length) await app.answer(app.asked.shift(), body); };
+for (const order of ['the page\'s Check before it', 'the version row\'s Check during it', 'a notice after it']) {
+    test(`Check and describe queues writer-c over saved B with an unsaved check of C (${order}): B stays offered and writer-c followed`, async (t) => {
+        const app = start(t);
+        await app.boot(current('qa', BASE));
+        const checkC = () => app.routes.set('/api/update/check', response({ ...foundC(unsaved()), ...BASE }));
+        if (order.startsWith('the page')) {
+            checkC();
+            await app.press(app.panel.querySelector('#btn-update-check'));
+            await drainWith(app, heldB());
+        }
+        let reply;
+        app.routes.set('/api/update/description', () => new Promise((resolve) => { reply = resolve; }));
+        const pressed = app.press();
+        await settle();
+        if (order.startsWith('the version row')) { checkC(); await app.checkVersion(); await drainWith(app, heldB()); }
+        const queued = described({ status: 'queued', task_id: 'writer-c', key: range(C_SHA.c) });
+        await app.answer(reply, { ...queued, update: { ...queued.update, ...BASE } });
+        await drainWith(app, heldB(WRITER_C));
+        await pressed;
+        await settle();
+        if (order.startsWith('a notice')) { app.ws.emit('update_progress_changed'); await settle(); await drainWith(app, heldB(WRITER_C)); }
+        const shown = app.shown();
+        app.ws.emit('log', { data: { type: 'task_done', task_id: 'writer-c' } });
+        await settle();
+        const followed = app.asked.length > 0;
+        await drainWith(app, heldB());
+        assert.deepEqual([/writing the description of aaaaaaaa → cccccccc \(task writer-c\)/.test(shown), followed,
+            /7\.14\.0/.test(app.summary()), /7\.15\.0/.test(shown + app.pill() + app.row()), app.posts('/api/update/description')],
+        [true, true, true, false, 1]);
+    });
+}
+
+// Before any check was saved, a version-row press whose answer Git found C but nothing could save, with the passive "not
+// checked yet" read answered first (another Dashboard tab open): the press's toast is its own, the row and the page keep
+// saying "not checked" — neither the unsaved check_ok nor its warnings (which replace "requires a check") speak for the channel.
+for (const notice of ['before', 'after']) {
+    test(`the version row's unsaved check of C over an unchecked channel, a notice ${notice} the answer: still "Not checked", one toast`, async (t) => {
+        const app = start(t);
+        await app.boot(unchecked('qa'));
+        app.close();
+        let reply;
+        app.routes.set('/api/update/check', () => new Promise((resolve) => { reply = resolve; }));
+        const pressed = app.checkVersion();
+        await settle();
+        const notify = async () => { app.ws.emit('update_progress_changed'); await settle(); await drainWith(app, unchecked('qa')); };
+        if (notice === 'before') await notify();
+        await app.answer(reply, foundC(unsaved()));
+        // Nothing re-reads after a version-row press: the row must be right at once, not only after a later read.
+        const atOnce = app.row();
+        await pressed;
+        await settle();
+        if (notice === 'after') await notify();
+        assert.deepEqual([pressWords(app), app.posts('/api/update/check'), atOnce, app.row(), app.summary()],
+            [[FOUND_C], 1, 'Not checked', 'Not checked', 'Official update status has not been checked yet.']);
+    });
+}
+
+// Check again answers for the channel another window chose meanwhile, whether or not the page has already learned it.
+test('the page\'s Check again answered unsaved for another window\'s channel: no toast of that channel, one POST, the chosen channel\'s saved offer', async (t) => {
+    const app = start(t);
+    await app.boot(savedB());
+    let reply;
+    app.routes.set('/api/update/check', () => new Promise((resolve) => { reply = resolve; }));
+    const pressed = app.press(app.panel.querySelector('#btn-update-check'));
+    await settle();
+    app.elsewhere('stable');
+    await app.answer(reply, foundC(unsaved({ update_channel: 'stable' })));
+    await drainWith(app, STABLE_FIRST);
+    await pressed;
+    await settle();
+    assert.deepEqual([pressWords(app), app.posts('/api/update/check'), app.summary(), /7\.15\.0/.test(app.shown() + app.row())],
+        [[], 1, NEW_OFFER[0], false]);
+});
+
+for (const [kind, body] of [
+    ['unsaved', foundC(unsaved({ update_channel: 'stable' }))],
+    ['failed', gitFailed('stable', { check_ok: false, warnings: ['status_error:FOREIGN_CHECK_FAILURE'] })],
+]) {
+    test(`the page's Check again answered ${kind} for Stable after the version row learned Stable: keep its saved offer, no result of the QA press`, async (t) => {
+        const app = start(t);
+        await app.boot(savedB());
+        let reply;
+        app.routes.set('/api/update/check', () => new Promise((resolve) => { reply = resolve; }));
+        const pressed = app.press(app.panel.querySelector('#btn-update-check'));
+        await settle();
+        app.elsewhere('stable');
+        app.ws.emit('update_progress_changed');
+        await settle();
+        assert.equal(app.asked.length, 1, 'only the version row can read while Check again is still pending');
+        await app.answer(app.asked.shift(), STABLE_FIRST);
+        assert.deepEqual([app.pill(), menu(app)], ['Update', NEW_OFFER[2]], 'the row already took the new channel');
+        await app.answer(reply, body);
+        assert.deepEqual([pressWords(app), app.asked.length], [[], 1], 'the stale check says nothing; the page reads once');
+        await app.answer(app.asked.shift(), STABLE_FIRST);
+        await pressed;
+        assert.deepEqual([pressWords(app), app.posts('/api/update/check'), app.summary(), /7\.15\.0|FOREIGN_CHECK_FAILURE/.test(app.shown() + app.row())],
+            [[], 1, NEW_OFFER[0], false]);
+    });
+}
+
+for (const [order, code] of [['passive read succeeds', 200], ['passive read fails', 500],
+    ['a later request answered first', 500], ['the passive read reports an earlier stage', 200]]) {
+    test(`an unsaved check of another HEAD during a socket gap preserves the attempt (${order})`, async (t) => {
+        const app = start(t);
+        const saved = current('qa', BASE);
+        await app.boot(saved);
+        app.close();
+        const newHead = { current_sha: C_SHA.b, current_version: '7.14.0', running_sha: C_SHA.a,
+            update_progress: { operation_id: 'op-new', active: true, stage: 'applying', current_generation: true, tx_attempt_id: 'tx-new',
+                started_at: '2026-12-11T08:40:00Z', stage_started_at: '2026-12-11T08:41:00Z' },
+            update_tx: { active: true, phase: 'applying', attempt_id: 'tx-new' } };
+        let reply;
+        app.routes.set('/api/update/check', () => new Promise((resolve) => { reply = resolve; }));
+        await app.checkVersion();
+        const later = order === 'a later request answered first';
+        if (later) await app.answer(await app.askRow(), saved);
+        const ticket = app.headerRead().ticket;
+        await app.answer(reply, foundC(unsaved(newHead)));
+        const { status, ticket: appliedTicket } = app.headerRead();
+        if (later) assert.equal(appliedTicket, ticket, 'a later-issued whole read stays the ticket floor');
+        assert.deepEqual(status, { ...saved, update_progress: newHead.update_progress, update_tx: newHead.update_tx },
+            'only the attempt and its transaction escape the unsaved check');
+        assert.deepEqual([pressWords(app), app.asked.length, app.pill(), app.row()],
+            [[FOUND_C], 1, 'Updating…', 'Applying the update…']);
+
+        const earlier = { ...newHead, update_progress: { ...newHead.update_progress, stage: 'preparing', stage_started_at: newHead.update_progress.started_at } };
+        await app.answer(app.asked.shift(), code === 500 ? { error: 'Status unavailable' }
+            : current('qa', order.startsWith('the passive') ? earlier : newHead), code);
+        assert.deepEqual([pressWords(app), app.posts('/api/update/check'), app.posts('/api/update/description'), app.pill(), app.row(), app.asked.length],
+            [[FOUND_C], 1, 0, 'Updating…', 'Applying the update…', 0]);
+        assert.equal(app.headerRead().status.current_sha, order === 'passive read succeeds' ? C_SHA.b : C_SHA.a);
+    });
+}
+
+// A press whose unsaved answer arrives after a newer saved reading (another window's check of D, or an update that
+// changed the installed revision): the readers keep that reading; the toast still says what this press found.
+const savedD = () => offer('qa', { latest_version: '7.16.0', latest_sha: 'd'.repeat(40), latest_short_sha: 'dddddddd', checked_at: '2026-12-11T08:00:00Z' });
+const installedC = () => current('qa', { current_version: '7.15.0', current_sha: C_SHA.c, checked_at: '2026-12-11T08:00:00Z' });
+for (const [who, press, seen] of CHECKS) {
+    for (const [newer, read, words] of [['a newer saved check', savedD(), /7\.16\.0/], ['another installed revision', installedC(), /7\.15\.0/]]) {
+        test(`${who} answers unsaved C after ${newer} was read: the readers keep it, the toast names this check's finding`, async (t) => {
+            const app = start(t);
+            await app.boot(seen);
+            let reply;
+            app.routes.set('/api/update/check', () => new Promise((resolve) => { reply = resolve; }));
+            const pressed = press(app);
+            await settle();
+            app.ws.emit('update_progress_changed');
+            await settle();
+            await drainWith(app, read);
+            await app.answer(reply, foundC(unsaved()));
+            await drainWith(app, read);
+            await pressed;
+            await settle();
+            const offered = /7\.15\.0 \(|→ 7\.15\.0|Update to 7\.15\.0/.test(app.summary() + app.pill() + app.row());
+            assert.deepEqual([pressWords(app), words.test(app.summary()), offered], [[FOUND_C], true, false]);
+        });
+    }
+}
+
+// A refusal after an unsaved check names the channel that check read: of a channel this page no longer holds (another
+// window chose it) it says nothing here, like a 200 naming another channel; of the page's own channel it is said.
+for (const [channel, words] of [['stable', []], ['qa', [`${FOUND_C} Could not request a description: ${REFUSAL}`]]]) {
+    test(`Check and describe refused after an unsaved check of the ${channel} channel, the page holding qa`, async (t) => {
+        const app = await aroundPress(t, { url: '/api/update/description', press: (each) => each.press(), notice: 'after', code: 503,
+            body: { error: REFUSAL, reason: 'request_not_recorded', check_saved: false, update_channel: channel,
+                available: true, latest_version: '7.15.0', latest_short_sha: 'cccccccc' } });
+        assert.deepEqual([pressWords(app), app.posts('/api/update/description')], [words, 1]);
     });
 }

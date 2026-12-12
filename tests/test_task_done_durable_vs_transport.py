@@ -18,49 +18,7 @@ from types import SimpleNamespace
 
 import pytest
 
-
-def _mk_ctx(tmp_path, sent, pushed, deliver=None):
-    class Bridge:
-        @staticmethod
-        def push_log(data):
-            # snapshot the dict AT PUSH TIME (later mutation would not count)
-            pushed.append(json.loads(json.dumps(data)))
-
-    class Ctx:
-        DRIVE_ROOT = tmp_path
-        RUNNING = {}
-        WORKERS = {}
-        PENDING = []
-        bridge = Bridge()
-
-        @staticmethod
-        def persist_queue_snapshot(reason=""):
-            pass
-
-        @staticmethod
-        def send_with_budget(chat_id, text, **kw):
-            sent.append((chat_id, text, json.loads(json.dumps(kw.get("progress_meta") or {}))))
-            if deliver is not None:
-                deliver(chat_id, text, **kw)
-
-        @staticmethod
-        def load_state():
-            return {}
-
-        @staticmethod
-        def save_state(st):
-            pass
-
-        @staticmethod
-        def append_jsonl(path, data):
-            from ouroboros.utils import append_jsonl
-            append_jsonl(path, data)
-
-        @staticmethod
-        def sort_pending():
-            pass
-
-    return Ctx()
+from tests._task_done_host import task_done_host as _mk_ctx  # the shared host; older importers keep this name
 
 
 def _seed(tmp_path, task_id, chat_id, delegation_role="subagent", *, status="completed", **extra):

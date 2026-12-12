@@ -185,6 +185,69 @@ def test_deep_producer_checkpoint_chain_has_no_graph_recursion(tmp_path):
         assert len(artifacts.read_actor_source_bytes(parent, task, ref)) == ref["size"]
 
 
+def test_an_authored_fold_chain_promotes_from_its_newest_note_and_a_lost_first_checkpoint_stays_owed(tmp_path):
+    """#5320: a note names only its own fold, so earlier folds are reached through the checkpoints. A fold's call
+    record keeps its pre-fold messages, which can name the previous note's checkpoint, not the one that fold creates:
+    a second route back. Without those records the newest note's refs alone promote every checkpoint and every read's
+    source, and the first read restores from the parent. With them kept, the first checkpoint lost in the child is
+    named unavailable and the records stay pending: incomplete, never a silent complete."""
+    from dataclasses import replace
+
+    from ouroboros.tool_result_record import TOOL_RESULT_RECORD_KEY, make_tool_result_record
+    from tests._source_store_helpers import delete_source
+    from tests._working_notes import _authored, _fold, _large_unit, _lineage
+
+    def chain(name):
+        parent = tmp_path / name
+        parent.mkdir()
+        child = headless.prepare_task_drive(parent, "compaction", "empty")
+        view, receipts, sources = [], [], []
+        for index in range(4):
+            read = _large_unit(f"read-{index}")
+            sources.append(artifacts.store_actor_source_bytes(child, "compaction", category="tool_results",
+                source_id=f"read-{index}", data=read[-1]["content"].encode("utf-8"), extension="txt"))
+            read[-1][TOOL_RESULT_RECORD_KEY] = make_tool_result_record({"tool_call_id": f"read-{index}",
+                "invocation_id": "fixture-invocation", "trace_ref": sources[-1]}, read[-1]["content"])
+            view = [*view, *read]
+            named = tuple(unit.unit_id for unit in cc.context_units(view, scope="dialogue") if unit.generation)
+            view, receipt = _fold(view, replace(_authored(view, note=f"Account {index}."),
+                                                replace_note_ids=named), child)
+            assert receipt.status == "applied" and len(view) == 1
+            receipts.append(receipt)
+        body = {"review_evidence": {"source_refs": view[0]["content"][0]["_context_capsule"]["source_refs"]}}
+        return parent, child, view, receipts, sources, body
+
+    parent, child, view, receipts, sources, body = chain("whole")
+    assert receipts[0].checkpoint_ref not in body["review_evidence"]["source_refs"]
+    calls = child / "observability" / "calls" / "compaction"
+    assert len(list(calls.glob("*.json"))) >= len(receipts)  # the records' pre-fold views are a second route back ...
+    shutil.rmtree(calls)  # ... and without them only the notes' own addresses lead to the earlier folds
+    _, state = observability.promote_child_task_refs(parent, child, "compaction", body)
+    assert state["status"] == "complete" and not state["unavailable_refs"] and not state["pending_refs"], state
+    remove_store_tree(child)
+
+    def read(ref):
+        return artifacts.read_actor_source_bytes(parent, "compaction", ref)
+
+    notes = _lineage(view[0]["content"][0]["_context_capsule"], read)
+    assert [note["generation"] for note in notes] == [4, 3, 2, 1]
+    assert all(read(source) for source in sources) and all(read(receipt.checkpoint_ref) for receipt in receipts)
+    earliest = next(ref for ref in notes[-1]["source_refs"] if "unit_id" in ref)
+    restored, again = _fold(view, replace(_authored(view, note=""), keep_unit_ids=None,
+                                          restore_unit_refs=(earliest,)), parent)
+    assert again.status == "applied" and "-result-tail-read-0" in restored[-1]["content"][0]["text"]
+
+    parent, child, view, receipts, _sources, body = chain("lost")
+    first = receipts[0].checkpoint_ref
+    assert delete_source(child, "compaction", first["path"])
+    _, state = observability.promote_child_task_refs(parent, child, "compaction", body)
+    # The lost checkpoint is the one unavailable source; the kept call records reach it too and stay pending.
+    assert state["status"] == "incomplete" and [fact["path"] for fact in state["unavailable_refs"]] == [first["path"]]
+    assert [fact["reason"] for fact in state["pending_refs"]] == ["call_inventory_unavailable"], state
+    assert all(artifacts.read_actor_source_bytes(parent, "compaction", receipt.checkpoint_ref)
+               for receipt in receipts[1:])
+
+
 def test_payload_memory_does_not_grow_with_retained_history(tmp_path):
     import gc
     import tracemalloc
@@ -298,8 +361,9 @@ def test_a_child_checkpoint_held_only_in_its_pack_is_copied_without_a_second_dec
     """The link before a copy compares the child's own loose file: a checkpoint the child holds only as a pack
     member, or beside a damaged loose name, has no inode to share, so its verified bytes are copied without
     decoding the member again and nothing damaged is linked into the parent."""
-    from ouroboros import evidence_packer, source_retention
+    from ouroboros import source_retention
     from ouroboros import evidence_packs as packs
+    from tests import _legacy_packs as legacy
     from tests._packed_read_probe import count_packed_reads, release_pack_readers
 
     parent, task = tmp_path / "canonical", "packed-child"
@@ -309,7 +373,7 @@ def test_a_child_checkpoint_held_only_in_its_pack_is_copied_without_a_second_dec
     originals = {ref["path"]: artifacts.read_actor_source_bytes(child, task, ref) for ref in refs}
     body = {"review_evidence": {"source_refs": [refs[-1]]}}
     write_task_result(child, task, "completed", result="saved answer", artifact_status="ready", **body)
-    assert evidence_packer.run_pass(child)["packed"] == 1  # the child's own root holds its checkpoints packed
+    assert legacy.pack_settled(child)["packed"] == 1  # the child's own root holds its checkpoints packed
     damaged = artifacts.task_artifact_dir_path(child, task) / refs[0]["path"]
     assert not damaged.exists()
     damaged.parent.mkdir(parents=True, exist_ok=True)
@@ -365,8 +429,9 @@ def test_legacy_loose_and_container_child_checkpoints_promote_into_parent_contai
 
 
 def test_historical_manifest_keeps_exact_bytes_without_a_second_packed_read(tmp_path, monkeypatch):
-    from ouroboros import evidence_packer, source_retention
+    from ouroboros import source_retention
     from ouroboros import evidence_packs as packs
+    from tests import _legacy_packs as legacy
     from tests._packed_read_probe import count_packed_reads, release_pack_readers
 
     parent, task = tmp_path / "canonical", "packed-manifest"
@@ -380,7 +445,7 @@ def test_historical_manifest_keeps_exact_bytes_without_a_second_packed_read(tmp_
     observability.update_call_manifest_metadata(child, task_id=task, call_id="original",
                                                metadata={"previous_version": version})
     write_task_result(child, task, "completed", result="answer", artifact_status="ready")
-    assert evidence_packer.run_pass(child)["packed"] == 1
+    assert legacy.pack_settled(child)["packed"] == 1
     assert not Path(version["path"]).exists()
     member = next((packs.pack_name(sidecar["task_id"], sidecar["generation"]), item["offset"])
                   for _path, sidecar in packs.list_sidecars(child) for item in sidecar["members"]

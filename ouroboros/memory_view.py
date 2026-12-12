@@ -55,7 +55,7 @@ from ouroboros.memory_view_account import (account_entries, account_lines, accou
                                          page_quote_lines, story_quote_rows as story_quote_rows, told_here, told_map)
 from ouroboros.memory_view_legacy import INDENT, TRANSFER_LABEL, indented as _indented, retelling_status, retold_lines
 from ouroboros.memory_view_marks import _capture_marks, _late_reviews_text, _marks_text, _portable_ref, source_reader
-from ouroboros.memory_view_parts import RoomLines, mapping as _mapping, placed_pages, rendered as _rendered
+from ouroboros.memory_view_parts import RoomLines, join_room_parts, mapping as _mapping, placed_pages, rendered as _rendered
 from ouroboros.context_timing import counted, timed_section
 from ouroboros.utils import append_jsonl, sha256_text, utc_now_iso
 
@@ -72,7 +72,7 @@ LEGACY_FILE = "memory/dialogue_blocks.json"
 TYPED_HOST_FACTS: Mapping[str, str] = MappingProxyType({
     "acceptance_late_settlement": "late review evidence", "presence_delivery": "delivery",
     "cancel_receipt": "cancel receipt", "custody_notice": "custody notice", "terminal_incident": "terminal incident"})
-_TERMINAL = frozenset({"terminal_root_projection", "terminal_result_projection"})
+TERMINAL_SUMMARY_KINDS = frozenset({"terminal_root_projection", "terminal_result_projection"})
 # The host's facts row; a ``task_summary`` without a kind is the old writer's model prose, never a status.
 _HOST_FACTS, _KINDLESS = frozenset({"host_task_facts"}), frozenset({"", None})
 # The delegated child's role text, carried verbatim, then its draft right: it publishes only drafts in its own name.
@@ -351,10 +351,10 @@ def _owner_words_block(task: Mapping[str, Any], drive_root: Any = None, marks: A
                            rendered=rendered)
 
 
-def _activation(store: ChronicleStore) -> Dict[str, Any]:
+def _activation(store: ChronicleStore, *, activate: bool = True) -> Dict[str, Any]:
     """``{"state": "active"}`` after the one legacy import, else the import's kind and reason."""
     try:
-        receipt = store.ensure_activated()
+        receipt = store.ensure_activated() if activate else store.activation()
     except Exception as exc:  # the store's own refusal to open its journal; the view must still render
         log.warning("memory view: the chronicle cannot be activated", exc_info=True)
         return {"state": "journal_unreadable", "reason": f"{type(exc).__name__}: {exc}"}
@@ -670,7 +670,7 @@ def _task_line(root_id: str, group: List[Tuple[Entry, Dict[str, Any]]], texts: M
 
     # The terminal projection, else a Project's completion row pinned to Main (the host writes it
     # without a kind), else the host's facts row; a helper's retelling is never a status.
-    chosen = (summary(_TERMINAL, root_id) or summary(_KINDLESS, root_id, "project_completion_summary")
+    chosen = (summary(TERMINAL_SUMMARY_KINDS, root_id) or summary(_KINDLESS, root_id, "project_completion_summary")
               or summary(_HOST_FACTS, root_id))
     if chosen is not None:
         status = _indented(render_row_text(texts.get(chosen[0]["row_sha256"]) or chosen[1])).lstrip()
@@ -744,13 +744,13 @@ def _lanes(root: pathlib.Path, entries: List[Entry], lineage: Mapping[str, Any],
                 not task and cls["author"].get("kind") == "host"):
             needed.append(entry)
     from ouroboros.host_notice import coalesce_room_host_items
+    from ouroboros.unanswered_owner_mail import annotate_unanswered_words
 
     texts = _row_texts(root, needed)
     notes = _working_notes(root, list(groups))
-    lane1 = coalesce_room_host_items(
+    lane1 = annotate_unanswered_words(root, coalesce_room_host_items(
         [(entry[0]["row_sha256"], _spoken(entry, cls["author"], texts, root)) for entry, cls in classed if cls["lane"] == 1],
-        texts,
-    )
+        texts))
     lane2 = []
     for pos, task, loose in order:
         rows = groups[task] if task else [loose]
@@ -874,8 +874,10 @@ def _capture_room(store: ChronicleStore, root: pathlib.Path, spec: ViewSpec, lab
         facts["lane1"], facts["lane2"] = _lanes(root, entries, lineage, summaries)
     if sealed and project:  # never Main: my human's project rows that left the open conversation, whole and dated
         from ouroboros.owner_words import project_words
+        from ouroboros.unanswered_owner_mail import annotate_unanswered_project_words
 
-        facts["project_words"] = project_words(root, int(room), open_rows=[*facts["lane1"], *facts["origins"]], indent=INDENT)
+        facts["project_words"] = annotate_unanswered_project_words(root, project_words(
+            root, int(room), open_rows=[*facts["lane1"], *facts["origins"]], indent=INDENT))
     return facts
 
 
@@ -913,7 +915,7 @@ def _capture_live(store: ChronicleStore, root: pathlib.Path, spec: ViewSpec, lab
     warm_lineage(lineage, ((meta, pos) for entries in by_room.values() for _address, meta, pos in entries))
     warm_lineage(lineage, ((meta, pos) for entries in quiet.values() for _address, meta, pos in entries))
     from ouroboros.memory_view_work import bind, gists
-    summaries = gists(by_room, chat_chain.format_address, quiet, sealed)
+    summaries, proofs = gists(by_room, chat_chain.format_address, quiet, sealed)
     room = (_capture_room(store, root, spec, label, by_room.get(spec.room_id, []), notes, lineage, story, gaps, summaries=summaries)
             if spec.room_id is not None else None)
     marks = store.active_marks(None) if spec.marks != "none" or integrating else None
@@ -930,7 +932,7 @@ def _capture_live(store: ChronicleStore, root: pathlib.Path, spec: ViewSpec, lab
             log.warning("memory view: project census unavailable (%s)", registry)
     groups = (conversations.capture(store, root, spec, label, by_room, notes, lineage, quiet=quiet, sealed=sealed,
                                     gaps=gaps, projects=projects or [], summaries=summaries) if spec.other_conversations else [])
-    bind(room, groups, summaries)
+    bind(room, groups, summaries, proofs)
     if integrating:
         from ouroboros.memory_waiting import measure
 
@@ -939,7 +941,7 @@ def _capture_live(store: ChronicleStore, root: pathlib.Path, spec: ViewSpec, lab
 
 
 def capture_memory_view(drive_root: Any, task: Mapping[str, Any], spec: ViewSpec, *,
-                        rendered: Optional[list] = None) -> MemoryViewSnapshot:
+                        rendered: Optional[list] = None, activate: bool = True) -> MemoryViewSnapshot:
     """The facts of one request's view, read once; the chronicle is activated exactly once here. Until the import
     completes (another importer holds the legacy lock, the import was refused, the journal cannot be opened) the snapshot
     holds only the reason and room id: no story, lanes or other conversations, no chain read; the owner-words block still
@@ -952,7 +954,7 @@ def capture_memory_view(drive_root: Any, task: Mapping[str, Any], spec: ViewSpec
         return _owner_words_block(task, root, marks=marks, sources=word_sources,
                                   rendered=rendered) if spec.owner_words else ""
 
-    status = _activation(ChronicleStore(root))
+    status = _activation(ChronicleStore(root), activate=activate)
     label = room_labeler(root)
     bare = {"room_id": spec.room_id, "label": label(spec.room_id)} if spec.room_id is not None else None
     if status["state"] != "active":
@@ -967,28 +969,19 @@ def capture_memory_view(drive_root: Any, task: Mapping[str, Any], spec: ViewSpec
         with capture(root, tail=tail) as derived:
             frontier, sequence = legacy_frontier(store), store.newest_sequence()  # the marks below read this state
             story, story_status, refusals = capture_story(store, root, label) if spec.story else ([], {}, [])
-            room, groups, marks, waiting, acting, registry = _capture_live(store, root, spec, label, story)
+            if activate:
+                room, groups, marks, waiting, acting, registry = _capture_live(store, root, spec, label, story)
+            else:  # standing-memory measurement keeps Main's mark selection but reads no open dialogue
+                room, groups, waiting, acting, registry = None, [], {}, None, ""
+                marks = _capture_marks(store, spec, label)
         owner_words = words(acting)
         if room:
-            from ouroboros.owner_words import task_governing_words
+            from ouroboros.memory_forms import mark_reply_protection
 
             if room.get("origin_gaps") and word_sources.get("gaps"):
                 # Only fold gaps the host already rendered, never similar text inside an owner's message.
                 room["origin_gaps"] = [g for g in room["origin_gaps"] if f"[Host fact: {g}]" not in word_sources["gaps"]]
-
-            # Governing words bind by identity: their ref, or (without one) the row's own exact text.
-            governing, _absence = task_governing_words(task)
-            ids = {g.get("ref") or sha256_text(g.get("text") or "") for g in governing if g.get("ref") or g.get("text")}
-            last_reply = max((item["pos"] for item in room["lane1"] if item["kind"] == "ouroboros" and item.get("via") != "own_account"), default=-1)
-            targets = {item.get("reply_to") for item in room["lane1"]
-                       if item.get("owner_side") and item["pos"] > last_reply}
-            for item in room["lane1"]:
-                item["protected_reply"] = item["kind"] == "ouroboros" and (
-                    item["pos"] == last_reply or item["address"] in targets)
-                item["immune"] = item.get("owner_side", False) and (
-                    item["pos"] > last_reply or bool({item.get("ref"), item.get("text_sha256")} & ids))
-                # Open rows have no page coverage. A reply alone is not proof of carried commitments.
-                item["carried"] = False
+            mark_reply_protection(room["lane1"], task)  # what stays whole, by identity
     except Exception as exc:  # a journal that turns unreadable mid-capture still leaves a view with its reason
         log.warning("memory view: the chronicle could not be read", exc_info=True)
         return MemoryViewSnapshot(spec=spec, store_status={"state": "journal_unreadable",
@@ -1494,7 +1487,7 @@ def render_room(snapshot: MemoryViewSnapshot, level: FloorLevel = FULL_VIEW, *, 
     counted("view_renders", key=("room", id(snapshot), level.addressed, floor_note))
     draw = (lambda key, make: observe(key, make())) if observe is not None else lambda _key, make: make()
     texts = _room_parts(snapshot, dict(level.addressed), draw, part=part, pages=(found := {} if pages is not None else None))
-    return placed_pages(pages, found, texts, "\n\n".join(part for part in (*texts, floor_note if snapshot.active else "") if part))
+    return placed_pages(pages, found, texts, join_room_parts(texts, floor_note if snapshot.active else ""))
 
 
 def room_chars(snapshot: MemoryViewSnapshot, level: FloorLevel = FULL_VIEW, *, floor_note: str = "") -> int:

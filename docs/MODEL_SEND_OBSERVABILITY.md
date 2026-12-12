@@ -14,7 +14,7 @@ From a **separate matching source checkout** without an adoption pointer, run `p
 
 If the selected body exceeds the 16 MiB default, or its sealed record (manifest) 2 MiB, the reader reports that size (the body also its redacted reference, the path relative to DATA) without printing a partial body. `--attempt ID --max-bytes N` only raises bounds: the request's to N, the record's too above 2 MiB. `over_limit` names the one N that admits both; `manifest_over_limit` can name only the record's size, so that run opens the record and learns the request's, and a request larger than the record then names its own N. Integrity verification still comes before output. A recorded candidate can have been released without dispatch. The reader never replaces a missing selection with a subsequent attempt and never reads the raw blob. A file trace names the captured `prompts/SYSTEM.md` SHA-256 when the leading system message still carries its exact normalized text. When the same prepared text carries the captured `BIBLE.md` at its governance boundary, its digest and location are recorded too. Witnesses travel beside physical context and are not ledger fields: only the manifest keeps validated `file_trace` rows. New rows give character ranges in the prepared text before redaction; older rows need not give a range. Unsupported layouts (including native top-level `system`), unmatched content and missing witnesses leave a gap; an unopened seal reports `not_read`. Digests describe the files at capture, not today's files. There are no offsets in the redacted JSON and no provider input receipt.
 
-An attempt without a ledger-bound capture reference reports `not_linked` (trace `not_read`), even if failed preparation left a manifest on disk; a usage-reported row (a live conversation's), `receipt_only` (trace `not_recorded`). Inspection declines an export-marked usage store without completing its handoff. SQLite may use its ordinary sidecars and locks. A packed body is read from its task's own pack first; the shared evidence index is only read, never rebuilt (the packing pass rebuilds it). A read that must consult it and finds it missing or damaged leaves `observability/packs/.index.sqlite.damaged` for that pass, and a place that cannot be learned now is `evidence_unavailable`, never a loss. None of this changes the recorded request or accounting rows. Diagnostics and the redacted body may still contain private text or paths.
+An attempt without a ledger-bound capture reference reports `not_linked` (trace `not_read`), even if failed preparation left a manifest on disk; a usage-reported row (a live conversation's), `receipt_only` (trace `not_recorded`). Inspection declines an export-marked usage store without completing its handoff. SQLite may use its ordinary sidecars and locks. A packed body is read from its task's own pack first; the shared evidence index is only read, never rebuilt (the maintenance job `evidence_index` rebuilds it). A read that must consult it and finds it missing or damaged leaves `observability/packs/.index.sqlite.damaged` for that job, and a place that cannot be learned now is `evidence_unavailable`, never a loss. None of this changes the recorded request or accounting rows. Diagnostics and the redacted body may still contain private text or paths.
 
 The optional bundled **Beautiful Context** skill (off by default; enable in Extensions → Browse) opens a locally selected report in an isolated widget frame on Widgets, not from a server archive route. On a supported Windows WebView2 shell, Dashboard › Logs also offers **Open recent requests**: a separate offline window finds attempts in the bounded recent Main or Project dialogue and usage indexes, then reads the selected sealed copy. The opener gets only status. There is no background indexer, raw-body selector, HTTP route or file export on that path. To open a report in a browser, generate one with the retained reader in a separate source checkout containing it, from a private local shell:
 
@@ -171,7 +171,10 @@ book-file identities. A carrier digest binds a block to one supported placement;
 changed or ambiguous carriers keep their selected groups but no physical range.
 A send laid out for explicit cache marks records the sent blocks holding each
 canonical one (`system_parts`); a block is looked for only there, and one sent in
-two parts gets two ranges (`prepared_text`, `continued_text`).
+two parts gets two ranges (`prepared_text`, `continued_text`). A send that keeps
+each stable block as a leading system item and cuts resident memory at its
+declared head gets the same two ranges in two neighbouring items, bound by the
+block's digest.
 On a local route only the send's insertion fact in the sealed manifest
 (`local_notice`) attests the host's notice: a block whose head ends the system
 item and whose rest sits inside the notice gets the same two ranges, and the
@@ -404,7 +407,7 @@ text only until a work has it narrowed for its window. On Anthropic routes the b
 as those two texts. A whole story keeps the mark at its end; a narrowed one goes after the
 changing context's common opening, and the mark other works can use ends the head on a
 work's first request and that opening on later ones
-(`llm_messages._cache_declared_system_context`; ARCHITECTURE §6.1 "Prompt caching"). The
+(`llm_messages._cache_declared_system_context`; ARCHITECTURE §6.6 "Prompt caching"). The
 order and the cuts are the transport's: the canonical messages, and with them the
 comparison below, do not see them; `sent` records them. Before
 a Main candidate is dispatched, the host compares it with
@@ -506,7 +509,8 @@ A consciousness wake reads the 24-hour view once and carries its cache writes as
 fact row of its message (`consciousness_view.cache_writes_text`): the calls that wrote,
 their tokens, the writes' share of recorded cost and every class in this view's order,
 without its detail. Dollars appear where the install holds a price list for the call's
-route (`pricing.display_tariffs`); any other call is counted as unsplit, and a route
+route (`pricing.display_tariffs`, or the `OUROBOROS_MANUAL_PRICING` tariff the call pinned,
+`manual_pricing.py`); any other call is counted as unsplit, and a route
 that reports no write count leaves no row. It is a fact for the mind's own judgment;
 nothing decides by it.
 The tariff is read without a fetch: what the process holds, else the install's

@@ -24,6 +24,7 @@ from ouroboros.chat_annotations import HistoryPageReceipts, owner_row_receipt as
 from ouroboros.chat_uploads import attachment_views
 from ouroboros.contracts.chat_id_policy import WEB_UI_CHAT_ID, is_a2a_chat_id
 from ouroboros.dialogue_provenance import agent_note_text, declared_author
+from ouroboros.host_notice import project_notice_display
 from ouroboros.project_registry_recovery import recovery_notice
 from ouroboros.room_archive import registry_reservations
 from ouroboros.gateway._helpers import coerce_int
@@ -42,7 +43,7 @@ from ouroboros.host_notice import phrase, view as _notice_view
 from ouroboros.gateway.completion_gist import short_gist
 from ouroboros.post_task_checkpoint import post_task_synthesis_is_open
 from ouroboros.project_completion_facts import (
-    PageRooms, apply_current_ending, attach_current_outcomes, copied_answer_row, copy_task_summary_metadata as _copy_task_summary_metadata,
+    PageRooms, answer_ending, apply_current_ending, attach_current_outcomes, copied_answer_row, copy_task_summary_metadata as _copy_task_summary_metadata,
     matches_history_attempt, matches_result_attempt, recorded_attempt, recorded_task_name, remember_terminal, restate_copied_endings,
     same_attempt_ending,
 )
@@ -558,7 +559,7 @@ def _annotate_terminal_task_truth(
                 historical = (historical_terminals or {}).get(task_id)
                 if historical and matches_history_attempt(message, historical.get("task_attempt")):
                     message["historical_terminal"] = dict(historical)
-            truth = terminal_truth_by_task.get(task_id, {})
+            truth = answer_ending(message, terminal_truth_by_task.get(task_id, {}))  # the row as saved, not backfilled
             same_attempt = matches_history_attempt(message, recorded_attempt(cache.get(task_id, {})))
             if same_attempt and message.get("system_type") == "task_model_wait":
                 if task_id in terminal_status_by_task:
@@ -775,7 +776,7 @@ def _collect_chat_rows(
             if role is None:
                 continue
             rec = {
-                "text": str(entry.get("text", "")),
+                "text": project_notice_display(entry) or str(entry.get("text", "")),
                 "role": role,
                 "ts": str(entry.get("ts", "")),
                 "is_progress": False,
@@ -845,6 +846,7 @@ def _collect_chat_rows(
             elif entry.get("type") == "quiz" and isinstance(entry.get("quiz"), dict):
                 from ouroboros.chat_uploads import answer_files, public_quiz_block
                 quiz = saved(public_quiz_block(entry["quiz"]))  # as published: whatever delivery it then owed, only its block says now
+                quiz.pop("state_verified", None)  # only this read can attest a current block
                 _qtid = str(entry.get("task_id") or "")
                 if _qtid:
                     _qid = str(quiz.get("quiz_id") or "")
@@ -853,6 +855,9 @@ def _collect_chat_rows(
                         from ouroboros.owner_quiz import CLOSURE_FIELDS, SECRET_FIELDS, question_delivery_now
                         quiz.update(question_delivery_now(_live))
                         quiz["state"] = str(_live.get("state") or quiz.get("state") or "open")
+                        block = _quiz_source(_qtid)["quizzes"].get(_qid)
+                        if isinstance(block, dict) and block.get("state") == quiz["state"]:
+                            quiz["state_verified"] = True
                         for key in ("answered_index", "comment", "wait_ended_at", *CLOSURE_FIELDS, "materials", *SECRET_FIELDS):
                             if key in _live:
                                 quiz[key] = _live[key]

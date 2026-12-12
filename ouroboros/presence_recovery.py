@@ -20,6 +20,8 @@ from typing import Any, Mapping
 WORK_OUTPUT_VERSION = 1  # Canonical output_ref, producer task_id and independent child_work_ref.
 CUSTODY_TERMINAL, CUSTODY_QUEUED, CUSTODY_UNKNOWN = "terminal", "queued", "unknown"
 CUSTODY_HOLDS = frozenset({CUSTODY_QUEUED, CUSTODY_UNKNOWN})
+CALL_START_FAILED = "call_start_failed"
+CALL_START_FAILED_DETAIL = "The call could not start."
 
 
 def queue_kept(row: Mapping[str, Any]) -> bool:
@@ -176,6 +178,72 @@ def custody_refusal(stored: Mapping[str, Any], task_id: str, custody: str) -> An
     return error
 
 
+def call_start_failure(stored: Mapping[str, Any]) -> dict[str, str]:
+    """A known call preparation failure is neither unknown delivery nor authored silence."""
+    if stored.get("status") == "failed" and stored.get("reason_code") == CALL_START_FAILED:
+        metadata = stored.get("metadata")
+        request = metadata.get("execution_transport") if isinstance(metadata, Mapping) and metadata.get("presence") else None
+        if (isinstance(request, Mapping) and request.get("kind") == "live_conversation"
+                and isinstance(call_id := request.get("call_id"), str) and call_id):
+            return {"code": CALL_START_FAILED, "detail": CALL_START_FAILED_DETAIL, "call_id": call_id}
+    return {}
+
+
+def record_call_start_failure(drive_root: Path, task_id: str, identity: str, failure) -> tuple[str, bool | None]:
+    """Settle the exact start under the same intent -> result order as Stop."""
+    from ouroboros.cancel_intents import (CancelIntentProjectionCorrupt, STOP_POLICY_IMMEDIATE,
+        cancellation_projection_lock, read_active_intents, stop_policy)
+    from ouroboros.store import StoreBusy, acquisition_budget
+    from ouroboros.task_finalization import TERMINAL_ORIGIN_HOST_NOTICE
+    from ouroboros.task_results import STATUS_CANCELLED, STATUS_FAILED, STATUS_RUNNING, write_task_result
+    from supervisor.cancel_publication import _intent_outcome_fields
+
+    def same_call(current):
+        metadata = current.get("metadata") or {}
+        return (metadata.get("presence_event_identity") == identity
+                and (metadata.get("execution_transport") or {}).get("call_id") == failure.call_id)
+
+    intent = None
+    stop_seen = True if failure.stop_observed else None
+
+    def publish(write, root, *args, wait, **kwargs):
+        # Mail preparation and terminal projection stay outside this lock. Like the
+        # archive-result writer, do not wait for SQLite while holding Stop's lock.
+        nonlocal intent, stop_seen
+        with cancellation_projection_lock(root, wait=False), acquisition_budget(0):
+            intents, unseen = read_active_intents(root)
+            if unseen is None or task_id in unseen:
+                raise CancelIntentProjectionCorrupt(f"the cancel intent of {task_id} is unreadable")
+            intent = intents.get(task_id)
+            stop_seen = failure.stop_observed or bool(intent and stop_policy(intent) == STOP_POLICY_IMMEDIATE)
+            return write(root, *args, **kwargs)
+
+    def project(current, patch):
+        if (current.get("status") == STATUS_RUNNING and not current.get("presence_recovery_recorded")
+                and not (current.get("metadata") or {}).get("presence_unknown_outcome") and same_call(current)):
+            if stop_seen:
+                if intent and stop_policy(intent) == STOP_POLICY_IMMEDIATE:
+                    return {**patch, **_intent_outcome_fields(intent), "status": STATUS_CANCELLED,
+                            "reason_code": "cancelled", "result": "The call was stopped before it started."}
+                return None  # the witnessed control went away; don't invent its origin or record a failure
+            if failure.owner_code:
+                return {**patch, "result": f"{CALL_START_FAILED_DETAIL} {failure.owner_detail}",
+                        "failure": {"kind": "runtime", "reason_code": failure.owner_code}}
+            return patch
+        return None
+
+    try:
+        stored = write_task_result(drive_root, task_id, STATUS_FAILED, strict_existing_dict=True, _field_projector=project,
+                                   _publication=publish, _terminal_observed=True, _terminal_observed_at=failure.observed_at,
+                                   reason_code=CALL_START_FAILED, result=CALL_START_FAILED_DETAIL,
+                                   terminal_origin=TERMINAL_ORIGIN_HOST_NOTICE)
+    except (StoreBusy, TimeoutError, CancelIntentProjectionCorrupt):
+        return "unconfirmed", stop_seen
+    if same_call(stored) and (stored.get("status") == STATUS_CANCELLED or call_start_failure(stored)):
+        return stored["status"], stop_seen
+    return "", stop_seen
+
+
 def retained_turn_facts(stored: Mapping[str, Any], task_id: str) -> dict[str, Any]:
     """Facts for an already-classified retained turn, never an authored answer.
 
@@ -195,6 +263,11 @@ def retained_turn_facts(stored: Mapping[str, Any], task_id: str) -> dict[str, An
         "conversation_key": str(event.get("conversation_key") or ""),
         "delivery_reporting_version": int(presence.get("delivery_reporting_version") == 1),
     }
+    if not isinstance(metadata.get("presence_unknown_outcome"), Mapping) and not stored.get("status_reconciled_from"):
+        if failure := call_start_failure(stored):
+            from ouroboros.terminal_time import terminal_time_fact
+
+            facts.update(failure, occurred_at=terminal_time_fact(dict(stored))["occurred_at"])
     continuation = stored.get("presence_continuation")
     continuation = continuation if isinstance(continuation, Mapping) else {}
     initial = continuation.get("initial") if isinstance(continuation.get("initial"), Mapping) else {}
@@ -229,6 +302,8 @@ def record_unresolved_turn(drive_root: Path, task_id: str) -> bool:
     presence = metadata.get("presence")
     if not isinstance(presence, Mapping) or not stored.get("status") or not _terminal_refusal(stored):
         return False  # a canonical answer needs no retained observation
+    if call_start_failure(stored):
+        return False  # canonical terminal projection owns this observation, including after a crash
     summary_id = f"presence-retained:{task_id}"
     receipt = stored.get("presence_recovery_recorded")
     if isinstance(receipt, Mapping) and receipt.get("summary_id") == summary_id:

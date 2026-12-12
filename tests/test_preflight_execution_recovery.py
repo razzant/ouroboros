@@ -155,8 +155,11 @@ def test_nonrefused_gate_keeps_real_test_and_skip_exhibits(tmp_path, monkeypatch
         assert exhibit.pop("author_request", None) == {"skip_tests": outcome == "managed_unbound", "extra_tests": [],
                                                        "full_tests": False, "test_reason": ""}
         assert exhibit == {"status": "not_run", "reason": reason}
-        assert tests == {"policy": "NOT_RUN", "result": "unknown", **(
-            {"reason": "tests_proof_not_for_this_candidate"} if outcome.endswith("unbound") else {})}
+        if outcome == "failed":
+            assert tests == {"policy": "run", "result": "failed", "reason": "tests_preflight_blocked"}
+        else:
+            assert tests == {"policy": "NOT_RUN", "result": "unknown", **(
+                {"reason": "tests_proof_not_for_this_candidate"} if outcome.endswith("unbound") else {})}
         section = receipts.execution_section(ctx._preflight_execution)
         if outcome != "failed":  # nothing ran red: the compatible NOT_RUN line stays the whole fact
             assert not observed and section.splitlines()[1] == (

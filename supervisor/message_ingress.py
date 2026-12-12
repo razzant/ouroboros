@@ -229,6 +229,8 @@ def _chat_record(
     drive_root=None,
     require_write: bool = False,
     room_echo: bool = False,
+    reply_attempt: Optional[int] = None,  # the attempt that wrote an outgoing row's words, as its producer stamped it
+    task_attempt: Optional[int] = None,  # the attempt whose answer an outgoing row is, as its producer stamped the frame
 ) -> Tuple[Any, Optional[dict]]:
     """``(root, the chat row as every reader expects it)``; ``(None, None)`` without a data root."""
     from supervisor import message_bus
@@ -261,7 +263,6 @@ def _chat_record(
             record["message_accepted_at"] = utc_now_iso()
         if direction == "in" and not author:  # a program's note does not express the owner's Swarm request
             from ouroboros.settings_integrity import effective_subagents_mode
-
             sent = meta.get("reply_to") if source == "skill:telegram" else None
             room = sent.get("telegram_room_chat_id") if isinstance(sent, dict) else None  # the turn's room, not this chat
             try:
@@ -277,9 +278,7 @@ def _chat_record(
             if room_echo:
                 record["kind"] = "room_echo"
         if direction == "in" and client_message_id and require_write:  # a named acceptance: which process took it
-            from ouroboros.process_custody import current_custody_session_id
-
-            record["ingress_process"] = current_custody_session_id()  # message_ingress.accepted_here
+            record["ingress_process"] = _process()  # message_ingress.accepted_here
         # Media rows (e.g. delivered documents) carry a variable ``type`` plus
         # lightweight metadata so /api/chat/history can rebuild the bubble on
         # reload WITHOUT persisting base64. ``type`` is set from a variable (not a
@@ -296,8 +295,7 @@ def _chat_record(
         if direction != "in" and not client_message_id and meta.get("row_client_message_id"):
             record["client_message_id"] = str(meta["row_client_message_id"])  # an outgoing row saved under its own name
         if meta.get("role") == "system":
-            record["role"] = "system"
-            record["system_type"] = str(meta.get("system_type") or "")
+            record.update(role="system", system_type=str(meta.get("system_type") or ""))
         if notice := host_notice.stored(meta):  # a host notice's step and details (DESIGN principle 7)
             record["notice"] = notice
         if isinstance(meta.get("host_fact"), dict) and meta["host_fact"].get("kind") == "call_open":
@@ -317,10 +315,17 @@ def _chat_record(
                 record["sender_label"] += f" · Letter {letter_id}"
         if isinstance(meta.get("execution_transport"), dict):
             record["execution_transport"] = dict(meta["execution_transport"])
-        if direction == "in" and isinstance(meta.get("new_work"), dict):
-            record["new_work"] = dict(meta["new_work"])  # what this acceptance assigned (``new_work_choice``)
+        if direction == "in":  # the acceptance's choices, not the dispatcher’s current settings
+            for key in ("new_work", "_attachment_route"):
+                if isinstance(meta.get(key), dict):
+                    record[key] = dict(meta[key])
         if direction == "out" and meta.get("logical_room_chat_id") == 1:
             record["logical_room_chat_id"] = 1
+        if direction == "out" and record_type != "relay_entry" and record.get("role") != "system":  # host words: neither
+            if type(reply_attempt) is int and reply_attempt >= 0:
+                record["reply_attempt"] = reply_attempt  # a first attempt's is 0 (``ToolContext.authoring_attempt``)
+            if type(task_attempt) is int and task_attempt >= 0:  # its own ending's attempt (``recorded_attempt``)
+                record["task_attempt"] = task_attempt
         if direction == "out" and task_id and record_type != "relay_entry" and "reply_to" not in meta:
             from ouroboros.chat_references import origin_reply
             meta["reply_to"] = origin_reply(root, task_id, meta, chat_id=chat_id, display_row={**meta, **record, "quiz": quiz})
@@ -333,6 +338,8 @@ def _chat_record(
                 record[key] = stored_reply(meta[key]) if key == "reply_to" else dict(meta[key])  # no captured source
         if meta.get("reply_to_relay"):
             record["reply_to_relay"] = str(meta["reply_to_relay"])
+        if direction == "out" and isinstance(meta.get("answers_owner_rows"), list):
+            record["answers_owner_rows"] = [str(address) for address in meta["answers_owner_rows"]]
         if direction == "out" and isinstance(meta.get("about_work_task_id"), str) and meta["about_work_task_id"]:
             record["about_work_task_id"] = meta["about_work_task_id"]
         if isinstance(meta.get("presence_contact"), dict):
@@ -434,7 +441,8 @@ def reopen_for_owner_message(drive_root, row: dict) -> None:
 
 
 def log_chat(direction: str, chat_id: int, user_id: int, text: str, *, feed: bool = False,
-             require_write: bool = False, ensure_record_boundary: bool = False, **fields: Any) -> Optional[dict]:
+             require_write: bool = False, ensure_record_boundary: bool = False,
+             on_stored: Optional[Callable[[dialogue_store.Receipt], None]] = None, **fields: Any) -> Optional[dict]:
     """Store one chat row (``dialogue_store.append``): the stored row, or None on a best-effort
     failure; ``require_write`` raises instead. ``feed`` moves the room's revision in the same
     transaction (a standalone message the owner has not read). A named inbound row is a named
@@ -458,6 +466,8 @@ def log_chat(direction: str, chat_id: int, user_id: int, text: str, *, feed: boo
     record_notice_receipt(root, record)  # idempotent: a duplicate also repairs a receipt its first write lost
     if not receipt.duplicate:
         reopen_for_owner_message(root, receipt.row)
+    if on_stored:
+        on_stored(receipt)
     return receipt.row
 
 
@@ -507,39 +517,7 @@ class ClientMessageIdConflict(ValueError):
     """A submission id already belongs to different accepted input."""
 
 
-class ModelChoiceChanged(ValueError):
-    """A message sent as new work named a saved model choice that is no longer the room's: refused before
-    anything was saved or handed over. ``reason_code`` is the typed fact a page acts on."""
-
-    reason_code = "model_choice_changed"
-
-
-def new_work_choice(root, chat_id: int, text: str, reply: Any, token: Any) -> Optional[Dict[str, Any]]:
-    """What a web message sent as new work starts on: the room's saved model and tier as this first acceptance reads
-    them, kept on the accepted row so every later reader takes the same answer. The frame only names the choice its
-    owner's pick was answered with (``composer_cognition.model_choice_token``): one that is no longer saved raises
-    ``ModelChoiceChanged``. ``None`` for a frame that asks for none, a slash command, and a Reply addressed to a
-    work (it reaches that work): none of them spends the choice."""
-    if not isinstance(token, str) or not token or text.startswith("/") or (isinstance(reply, dict) and "work_task_id" in reply):
-        return None
-    from ouroboros.composer_cognition import saved_choice
-    from ouroboros.project_admission import reserved_project_for_chat
-
-    try:
-        # A room's row is read once, by the strict routing read; a chat that is neither Main nor a room has no choice.
-        project = reserved_project_for_chat(root, chat_id) if chat_id != 1 else None
-        if project is not None and not project:
-            raise ValueError(f"Chat {chat_id!r} is not a room")
-        saved = saved_choice(root, str(project["id"]) if project else "", project=project)
-    except Exception as exc:
-        raise ModelChoiceChanged("The model for new work here could not be confirmed, so nothing was sent. "
-                                 "Check the model, then send again.") from exc
-    if saved["choice_token"] != token:
-        raise ModelChoiceChanged("The model for new work here was changed elsewhere before this message was saved. "
-                                 "Nothing was sent: check the model, then send again.")
-    # An Ultrafast confirmed for one destination is assigned with it, so the work asks it of that one alone.
-    return {"model_choice": saved["model_choice"], "processing_choice": saved["processing_choice"],
-            **{key: saved[key] for key in ("model_choice_copied", "processing_route", "processing_connection") if key in saved}}
+from ouroboros.composer_cognition import ModelChoiceChanged, new_work_choice, accepted_web_choices  # noqa: E402,F401
 
 
 def rejoin_or_refuse(root, row: dict, source: str, logged: str, refs: Any, reply: Optional[dict] = None,
@@ -875,14 +853,15 @@ def handle_web_message(
         return
     import uuid
 
-    from ouroboros.process_custody import current_custody_session_id
     from ouroboros.owner_relay import owner_row_source
 
     ts = utc_now_iso()
     message_id = client_message_id or f"web-{uuid.uuid4().hex}"
     metadata = dict(task_metadata or {})
     new_work_token = metadata.pop("new_work_token", None)
+    shown_recipient = metadata.pop("attachment_recipient_shown", None)  # compared at acceptance, never stored
     metadata.pop("new_work", None)  # host-only: the accepted row's own answer below, never a caller's
+    metadata.pop("_attachment_route", None)
     host_fact = metadata.get("host_fact") or {}  # host call admission; browser ingress constructs its own metadata
     call_open = isinstance(host_fact, dict) and host_fact.get("kind") == "call_open"
     project_id = str(project_id or "").strip()
@@ -906,9 +885,13 @@ def handle_web_message(
         fresh = False
         if row is None:
             # Before anything is claimed or saved: a choice that changed refuses the whole message.
-            new_work = new_work_choice(bus.DATA_DIR, thread_id, clean_text, reply, new_work_token)
+            new_work, attachment_route = accepted_web_choices(
+                bus.DATA_DIR, thread_id, clean_text, reply, new_work_token, stored_refs(metadata.get("chat_attachments")),
+                shown=shown_recipient)
             if new_work:
                 metadata["new_work"] = new_work  # the obligation replays this same answer
+            if attachment_route:
+                metadata["_attachment_route"] = attachment_route
             attachments = claim_refs(metadata.get("chat_attachments"), bus.DATA_DIR)  # DELETE refuses them now
             message = dict(
                 chat_id=thread_id, user_id=1, source="web",
@@ -926,6 +909,7 @@ def handle_web_message(
                 client_surface=(metadata.get("client_surface") if isinstance(metadata.get("client_surface"), dict) else None),
                 message_meta={"attachments": attachments, "text_placeholder": placeholder, "reply_to": reply,
                               "execution_transport": metadata.get("execution_transport"), "new_work": new_work,
+                              "_attachment_route": attachment_route,
                               **({"role": "system", "system_type": "call_open", "host_fact": dict(host_fact)}
                                  if call_open else {})},
                 dispatch=obligation(name, clean_text, message))
@@ -942,7 +926,7 @@ def handle_web_message(
             ts, attachments = str(row.get("ts") or ts), row.get("attachments")
             log_text, placeholder = str(row.get("text") or log_text), row.get("text_placeholder") is True
             handed, reply = dialogue_store.claim_dispatch_with_reply(bus.DATA_DIR, thread_id, message_id,
-                                                                    process=current_custody_session_id())
+                                                                    process=_process())
             if handed:
                 claim_refs(metadata.get("chat_attachments"), bus.DATA_DIR)  # the copies it stages are kept
         if handed:
@@ -950,6 +934,8 @@ def handle_web_message(
                 metadata["reply_reference"] = delivery_reply(row["reply_to"], reply)
             if isinstance(row.get("new_work"), dict):  # likewise what the first acceptance assigned, whatever a repeat names
                 metadata["new_work"] = dict(row["new_work"])
+            if isinstance(row.get("_attachment_route"), dict):
+                metadata["_attachment_route"] = dict(row["_attachment_route"])
             ref, _ = owner_row_source(row)
             message = dict(
                 chat_id=thread_id, user_id=1, source="web",

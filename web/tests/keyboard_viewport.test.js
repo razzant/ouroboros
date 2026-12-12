@@ -180,12 +180,49 @@ test('room height follows visualViewport across events, two animation frames, on
             w.vv.height = 844; // silent restore after the settle timer
             const before = w.reads();
             w.doc.emit(signal);
+            // A scroll is read on its frame, never inside its event (a layout there can drop WebKit's scroll anchoring).
+            if (signal === 'scroll') { assert.equal(read(w).vvh, 500, 'not inside the scroll event'); w.frame(); }
             assert.equal(read(w).vvh, 844, signal);
             assert.equal(postBlurReads(w.doc), 0, `${signal} disarms the one-shot listener`);
             const afterFirst = w.reads();
             w.doc.emit(signal);
             assert.equal(w.reads(), afterFirst, 'subsequent touches do not re-read on their own');
             assert.ok(afterFirst > before);
+            release.dispose();
+        } finally { w.restore(); }
+    }
+});
+
+// A scroll is no touch: the feed scrolls itself, and the owner's drag toward older messages is what put the keyboard away
+// (chat.js), its momentum still scrolling while the keyboard closes.
+test('a post-blur scroll ends the watch at a settled height and keeps a keyboard-short one a close in flight until a touch', () => {
+    for (const settled of [true, false]) {
+        const w = world();
+        try {
+            const release = bindKeyboardViewport({ shownRoom: () => null });
+            w.focus(true);
+            w.vv.height = 500;
+            w.run(300);
+            w.focus(false);
+            w.run(300);
+            assert.equal(postBlurReads(w.doc), 3);
+            w.vv.height = settled ? 844 : 430;
+            w.vv.emit('resize');
+            w.run(1200); // past the quick refocus: only the watch still holds a short viewport as a close in flight
+            assert.equal(read(w).vvh, settled ? 844 : 430);
+            const css = read(w).css;
+            w.doc.emit('scroll');
+            w.frame();
+            assert.deepEqual({ css: read(w).css, watch: postBlurReads(w.doc) }, { css, watch: settled ? 0 : 3 },
+                settled ? 'the settled height ends the watch' : 'a short viewport stays a close in flight');
+            if (!settled) {
+                w.doc.emit('scroll');
+                w.frame();
+                assert.equal(postBlurReads(w.doc), 3);
+                w.doc.emit('touchstart');
+                assert.deepEqual({ vvh: read(w).vvh, open: read(w).open, watch: postBlurReads(w.doc) },
+                    { vvh: 844, open: false, watch: 0 }, 'a touch ends the close and the stale height takes the layout one');
+            }
             release.dispose();
         } finally { w.restore(); }
     }
@@ -230,54 +267,46 @@ test('document scroll resets to 0 on stack viewport events while leaving pinch z
     } finally { w.restore(); }
 });
 
-// The pinch path closes the keyboard without resizing the room; WebKit's native anchoring would move the passage
-// again (tests/test_phone_keyboard_recovery_browser.py, pinch). Only that close holds the shown feed's anchoring.
-for (const inline of ['', 'auto']) test(`a keyboard closed under a pinch holds the feed's native anchoring for two frames${inline ? ', then gives back its inline value' : ''}`, () => {
+// The pinch path closes the keyboard without resizing the room: one room change (the composer remeasured, then the room
+// reflowed with the keyboard closed), whose place the reading owner keeps (tests/test_phone_keyboard_recovery_browser.py,
+// pinch). The feed has no engine anchoring to hold (style.css): its style, an inline value too, is left as it is.
+for (const inline of ['', 'auto']) test(`a keyboard closed under a pinch is one room change that leaves the feed's style as it is${inline ? ', an inline value too' : ''}`, () => {
     const w = world();
     try {
         const props = new Map(inline ? [['overflow-anchor', [inline, 'important']]] : []);
+        const written = [];
         const style = {
             getPropertyValue: (name) => props.get(name)?.[0] || '',
             getPropertyPriority: (name) => props.get(name)?.[1] || '',
-            setProperty: (name, value, priority = '') => props.set(name, [value, priority]),
-            removeProperty: (name) => props.delete(name),
+            setProperty: (name, value, priority = '') => { written.push(name); props.set(name, [value, priority]); },
+            removeProperty: (name) => { written.push(name); props.delete(name); },
         };
         const anchoring = () => props.get('overflow-anchor') || null;
-        const atReflow = [];
+        const steps = [];
         const page = { querySelector: (selector) => (selector === '#chat-messages, .chat-messages' ? { style } : null),
             hasAttribute: () => false, toggleAttribute() {} };
-        const room = { page, composer: { remeasureInput: (fn) => fn() },
-            reflowViewport() { atReflow.push([read(w).open, anchoring()]); } };
+        const room = { page, composer: { remeasureInput: (fn) => { steps.push(['remeasure', read(w).open]); fn(); } },
+            reflowViewport() { steps.push(['reflow', read(w).open]); } };
         const release = bindKeyboardViewport({ shownRoom: () => room });
         const before = anchoring();
 
-        // An ordinary close resizes the room: the engine's anchoring is left as it is.
-        w.focus(true);
-        w.vv.height = 508;
-        w.vv.emit('resize');
-        w.focus(false);
-        w.vv.height = 844;
-        w.run(300);
-        assert.equal(read(w).open, false);
-        assert.deepEqual(atReflow.map(([, held]) => held), atReflow.map(() => before), 'no hold without a pinch');
-
-        // Under a pinch the room keeps its height and the hold spans the relayout.
-        atReflow.length = 0;
+        // Under a pinch the room keeps its height: the blur's close is the room's one change.
         w.focus(true);
         w.vv.height = 508;
         w.vv.emit('resize');
         assert.equal(read(w).open, true);
         w.vv.width = 195;
         w.vv.emit('resize');
+        steps.length = 0;
         w.focus(false);
         w.frame();
         assert.equal(read(w).open, false, 'the blur closes the keyboard while pinched');
-        assert.deepEqual(atReflow.at(-1), [false, ['none', '']], 'the close relayouts with native anchoring held');
-        w.frame();
-        assert.deepEqual(anchoring(), ['none', ''], 'still held one frame later');
-        w.frame();
-        assert.deepEqual(anchoring(), before, 'given back as it was after two frames');
+        assert.deepEqual(steps.slice(-2), [['remeasure', true], ['reflow', false]],
+            'the composer remeasured around the close, then the room reflowed with it closed');
+        w.frame(); w.frame();
+        assert.deepEqual({ written, anchoring: anchoring() }, { written: [], anchoring: before }, 'the feed\'s style is untouched');
         release.dispose();
+        assert.deepEqual({ written, anchoring: anchoring() }, { written: [], anchoring: before }, 'and so at disposal');
     } finally { w.restore(); }
 });
 

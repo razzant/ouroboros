@@ -105,7 +105,9 @@ def test_ended_call_names_its_close_even_when_the_peer_misses_the_final_state(mo
 
             monkeypatch.setattr(hub, "next_outgoing", close_after_empty_read)
         await asyncio.wait_for(serve_peer(socket, hub, role=cp.PEER_OWNER), 5)
-        assert not any(m.get("state") == cp.STATE_CLOSED for m in socket.sent)
+        # A peer still before hello is not sent the call's state; one already attached is sent it first.
+        final = [m for m in socket.sent if m.get("state") == cp.STATE_CLOSED]
+        assert bool(final) is (timing == "after_empty_read") and socket.sent[-len(final):] == final
         assert socket.closed[0] == {"code": 1000, "reason": "call_closed"}
 
     asyncio.run(scenario())
@@ -449,8 +451,67 @@ def test_shared_socket_parser_refuses_only_peer_role_escalation(claimed_role):
     else:
         assert isinstance(hub.next_event(0), cp.PeerJoined)
         assert isinstance(hub.next_event(0), cp.PeerLeft)
-        assert socket.closed == [{"code": 1000}]
+        assert socket.closed == [{"code": 1000, "reason": ""}]  # the door's default close, reason empty
     assert not hub.peers() and not hub.ended_by_owner
+    hub.close("fixture_cleanup")
+
+
+def test_a_sender_that_times_out_while_the_input_queue_stays_full_still_closes_the_peer():
+    """The sender can end while this door's microphone frame waits on a full call input. Nothing else woke that
+    retry, so an ordinary stalled peer kept its socket past the send deadline until the call itself ended."""
+    from ouroboros.call_peers import CallPeerError
+
+    pcm = b"\x01\x00" * 480  # one 20 ms frame at 24 kHz
+    frames = [cp.encode_frame(cp.AudioFrame(cp.FRAME_AUDIO_IN, 0, seq, 24000, 0, pcm)) for seq in (0, 1, 2)]
+
+    class StalledSocket(PeerSocket):
+        """Its first send waits on the test, then answers as a socket past its send deadline."""
+
+        def __init__(self):
+            super().__init__(hello())
+            for frame in frames:
+                self.incoming.put_nowait({"type": "websocket.receive", "bytes": frame})
+            self.stalled = asyncio.Event()
+
+        async def send_text(self, text):
+            await self.stalled.wait()
+            raise asyncio.TimeoutError
+
+    async def scenario():
+        # One queued frame fills the call's input: the next one is retained by the door and refused.
+        hub = LiveCallHub(cp.CallSpec("synthetic-stalled-peer", 1, "synthetic", "synthetic"), audio_queue_frames=1)
+        read, accepted, refused, leave = hub.receive_audio, [], [], hub.leave
+
+        def counted(peer_id, frame):
+            try:
+                accepted.append(read(peer_id, frame))  # the hub's own bound, unaltered
+            except CallPeerError as exc:
+                refused.append(exc.code)
+                raise
+
+        def left(peer_id, reason):
+            with pytest.raises(CallPeerError, match="input_backpressure"):  # still full when the peer leaves
+                hub.receive_audio(peer_id, cp.decode_frame(frames[2]))
+            leave(peer_id, reason)
+
+        hub.receive_audio, hub.leave = counted, left
+        socket = StalledSocket()
+        door = asyncio.create_task(serve_peer(socket, hub, role=cp.PEER_OWNER))
+        deadline = asyncio.get_running_loop().time() + 5
+        while len(refused) < 2 and asyncio.get_running_loop().time() < deadline:  # held, then retried once
+            await asyncio.sleep(.005)
+        assert accepted == [True]
+        socket.stalled.set()
+        await asyncio.wait_for(door, 5)
+        assert len(refused) >= 2 and set(refused) == {"input_backpressure"}, "never taken while it waited"
+        return socket, hub, len(refused)
+
+    socket, hub, retries = asyncio.run(scenario())
+    assert not socket.sent, "the stalled send delivered nothing"
+    assert socket.closed == [{"code": 1008, "reason": "peer_send_timeout"}], "closed once, by the sender's end"
+    events = [hub.next_event(0), hub.next_event(0)]
+    assert isinstance(events[0], cp.PeerJoined) and isinstance(events[1], cp.PeerLeft)
+    assert events[1].reason == "disconnected" and not hub.peers()
     hub.close("fixture_cleanup")
 
 

@@ -425,7 +425,10 @@ def _measured_frame(
     digests = [hashlib.sha256(text.encode("utf-8")).hexdigest() for text in texts]
     names = [str(row.get("fn_name") or row.get("tool") or "") for row in rows]
     facts = [typed_result_facts(row) for row in rows]
-    requests = [requested_call_view(name, row.get("tool_args")) for name, row in zip(names, rows)]
+    # A Safety return arrives whole, as a chosen form: its copy of my human's sources is what the mind compares the
+    # call with before any repeat (``safety_records.returned_sources``); only the physical window can cut it.
+    requests = [(None, None) if fact.get("code") == "SAFETY_RETURNED" else requested_call_view(name, row.get("tool_args"))
+                for name, row, fact in zip(names, rows, facts)]
 
     whole = measure(full)
     boundary, reserve, eighth = frame_bounds(whole)

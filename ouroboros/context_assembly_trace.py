@@ -303,12 +303,21 @@ def _layout_carriers(candidate, row, notice=None, spans=None, parts=None):
         current = messages[index]
         if not all(isinstance(m, dict) and m.get('role') in role for m in messages[:index]):
             continue
-        if isinstance(current, dict) and current.get('role') in role:
+        # An item-end send cuts resident memory at its declared head (``llm_messages._item_blocks``): a block lies in
+        # its own item, or its head there and its rest in the next one, nothing between them, and C's notice then
+        # stands one item later. Each carrier is still bound by its witness's digest.
+        lead = int(isinstance(current, dict) and current.get('role') in role)  # this place is still a leading item
+        if lead:
+            later = messages[index + 1] if index + 1 < len(messages) else None
             for path, text in _text_block(current.get('content'), 0, f'$.{key}[{index}].content'):
                 yield path, text, 0, len(text), None
+                for more, rest in _text_block(later.get('content'), 0, f'$.{key}[{index + 1}].content') if (
+                        isinstance(later, dict) and later.get('role') in role) else ():
+                    if rest:  # an empty item holds no rest: the block is whole in its own
+                        yield path, text, 0, len(text), (more, rest, 0, len(rest), '')
         if row['changing']:
-            for pos, notice_role, prefix in ((index, 'user', HOST_CONTEXT_NOTICE_BEFORE_TASK),
-                                             (index + 1, 'developer', HOST_CONTEXT_NOTICE_AFTER_TASK)):
+            for pos, notice_role, prefix in ((index + lead, 'user', HOST_CONTEXT_NOTICE_BEFORE_TASK),
+                                             (index + lead + 1, 'developer', HOST_CONTEXT_NOTICE_AFTER_TASK)):
                 if pos >= len(messages) or not isinstance(notice := messages[pos], dict) or notice.get('role') != notice_role:
                     continue
                 marker = '[SYSTEM NOTICE]\n' + prefix + '\n\n'

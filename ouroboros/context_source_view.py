@@ -18,7 +18,7 @@ from typing import Any, Callable, Dict, List, Literal, Mapping, Optional, Sequen
 from ouroboros import context_compaction as compaction
 from ouroboros.context_budget import (HOST_CONTEXT_KIND_KEY, NATIVE_TOOL_FOLD_HOLD_KEY, ContextReclaimRequest,
                                       ContextReclaimReceipt, _AtomicUnit, _Selection, bound_host_row, host_row_intact)
-from ouroboros.tool_result_record import logical_tool_result_text, read_tool_result_record
+from ouroboros.tool_result_record import TOOL_RESULT_RECORD_KEY, logical_tool_result_text, read_tool_result_record
 
 log = logging.getLogger(__name__)
 # The one record of superseded host state retired at a departure; a later record supersedes it.
@@ -224,12 +224,13 @@ def retire_host_rows_after_fold(messages: list, receipt: dict, *, observed_messa
 
 def _saved_compact_arguments(pending, rows, messages):
     """Recognize only a unique queued invocation after the same observed source."""
+    from ouroboros.context_renewal import _image_attachment
+    from ouroboros.tools.compact_context import _REQUESTED
+
     # Match the prefix exactly as the pending fold will: a reseal can move its cache marker.
     if compaction._view_source_messages(messages[:len(rows)]) != compaction._view_source_messages(rows):
         return None
     tail = messages[len(rows):]
-    queued = ("Working view requested. The next complete tool boundary preserves exact sources and checks "
-              "the full candidate before applying it; the resulting receipt reports actual changes.")
     matches = []
     for index, row in enumerate(tail):
         if row.get("role") != "assistant":
@@ -248,15 +249,16 @@ def _saved_compact_arguments(pending, rows, messages):
                 continue
             if args.get("keep_unit_ids") and list(pending.get("keep_unit_ids") or ()) != args["keep_unit_ids"]:
                 continue
-            # Match within this tool batch: a later reuse of the id is not this call's acknowledgment.
+            # Match within this tool batch, its attached image included; a later reuse of the id answers another call.
             replies = []
             for pos in range(index + 1, len(tail)):
                 result = tail[pos]
-                if result.get("role") != "tool":
+                if result.get("role") != "tool" and not _image_attachment(result):
                     break
                 if result.get("tool_call_id") == ident:
                     replies.append(result)
-            if len(replies) == 1 and logical_tool_result_text(replies[0].get("content")) == queued:
+            # A Max ask or its refusal follows the same first sentence (``_REQUESTED`` with its suffixes).
+            if len(replies) == 1 and str(logical_tool_result_text(replies[0].get("content")) or "").startswith(_REQUESTED):
                 outcome = read_tool_result_record(replies[0])
                 # A legacy receipt may have no typed facts; a recorded failure still is not an acknowledgement.
                 if outcome["state"] != "not_started" and outcome["facts"]["is_error"] is not True:
@@ -265,14 +267,11 @@ def _saved_compact_arguments(pending, rows, messages):
 
 
 def _legacy_fold_requirements(pending, keep, messages):
-    """Require complete delivery if the old keep list could also name a tail fold.
-
-    The old producer discarded the selector after building the keep list. A
-    prefix plus standing rows cannot by itself distinguish a tail fold from an
-    equivalent keep choice. Enforce their common outcome when the origin is
-    lost: a fully shown selection still applies, a partial tail cannot apply.
+    """An old keep list may hide a tail fold: a prefix plus standing rows also describes an ordinary keep choice.
+    Without the call, only a fully shown tail may apply. A saved count above the turns left to fold is refused even
+    if the producer saved ``required_exposed_unit_ids``. Count from its keep list, since standing rows rules changed.
     """
-    from ouroboros.tools.compact_context import _standing_unit_ids, standing_rows
+    from ouroboros.tools.compact_context import _standing_unit_ids, fold_count_refusal, standing_rows
 
     rows = (pending.get("observed") or {}).get("messages")
     if not isinstance(rows, list) or not str(pending.get("working_note") or "").strip():
@@ -282,6 +281,9 @@ def _legacy_fold_requirements(pending, keep, messages):
     tools = [unit for unit in units if unit.unit_id not in kept and compaction.unit_kind(rows, unit) == "tool"]
     if not tools:
         return ()
+    args = _saved_compact_arguments(pending, rows, messages)
+    if args is not None and type(asked := args.get("fold_last_n")) is int and asked > len(tools):
+        return fold_count_refusal(rows, tools, asked, (pending.get("observed") or {}).get("exposed_units"))
     named_at = {unit.start for unit in units if unit.unit_id in named}
     standing = {index: owner for index, owner in standing_rows(rows).items() if owner not in named_at}
     stand = _standing_unit_ids(units, standing, named)
@@ -289,7 +291,6 @@ def _legacy_fold_requirements(pending, keep, messages):
     expected = (*prefix, *(unit_id for unit_id in stand if unit_id not in prefix))
     if tuple(keep) != expected:
         return ()
-    args = _saved_compact_arguments(pending, rows, messages)
     if args is not None and args.get("fold_last_n") is None:
         explicit = args.get("keep_unit_ids")
         if explicit is None or (explicit or stand) == list(keep):
@@ -482,8 +483,15 @@ def restore_context_exposure(ctx, messages, *, source_task_id=None):
         basis, exposed, carriers = proofs[key] or ("unavailable", (), [])
         view.update(exposure_version=PHYSICAL_EXPOSURE_VERSION, exposure_basis=basis, exposed_units=list(exposed), physical_carriers=carriers,
                     physical_source_status="observed_projection" if proofs[key] else "unavailable")
-    if "required_exposed_unit_ids" not in pending and isinstance(keep := pending.get("keep_unit_ids"), (list, tuple)):
-        pending["required_exposed_unit_ids"] = _legacy_fold_requirements(pending, keep, messages)
+    # Every saved keep list is checked: an earlier version saved required_exposed_unit_ids for a clamped count too.
+    if isinstance(keep := pending.get("keep_unit_ids"), (list, tuple)):
+        required = _legacy_fold_requirements(pending, keep, messages)
+        if isinstance(required, str):  # refused as today's tool refuses it: its receipt says why nothing left
+            from ouroboros.tools.compact_context import receipt_row
+            ctx._pending_compaction = None
+            messages.append(receipt_row({"status": "selection_failed", "reason": required}))
+        else:  # IDs a request saved stay as proven; only a keep list saved without them gains them
+            pending.setdefault("required_exposed_unit_ids", required)
 
 
 def _exposed_units(messages: list, units: Sequence[_AtomicUnit], observation: Mapping[str, Any]) -> set[str]:
@@ -572,11 +580,13 @@ def _unit_facts(messages: Sequence[Mapping[str, Any]], unit: _AtomicUnit, *, err
 
 def _holds_chosen_read(messages, start, end, *, usable_input=None, density=1.0) -> bool:
     """Whether the exchange from its call row ``start`` to ``end`` holds an explicitly chosen body that fits known
-    usable input alone (any size when it is unknown). Only its tool rows are results, read in place: a row the batch
-    attached between the call and them (an image a viewing call appended) changes nothing."""
+    usable input alone (any size when it is unknown). An unanswered Safety return (no later assistant reply) is chosen
+    too: its copy of my human's sources is what the mind compares a repeat with (``tool_result_delivery._measured_frame``).
+    Only its tool rows are results, read in place: a row the batch attached between the call and them (an image a viewing
+    call appended) changes nothing."""
     from ouroboros.tool_capabilities import requested_call_view
 
-    rows = messages[start:end + 1]
+    rows, answered = messages[start:end + 1], None  # whether the mind replied after it: read once, for a return only
     results = {str(row.get("tool_call_id") or ""): row for row in rows if row.get("role") == "tool"}
     for call in rows[0].get("tool_calls") or ():
         if not (isinstance(call, Mapping) and isinstance(call.get("function"), Mapping)):
@@ -586,9 +596,18 @@ def _holds_chosen_read(messages, start, end, *, usable_input=None, density=1.0) 
         except (ValueError, TypeError, RecursionError):  # nesting past the decoder's depth chose no read
             continue
         row = results.get(str(call.get("id") or ""))
-        if (row is None or requested_call_view(str(call.get("function", {}).get("name") or ""), arguments) is None
-                or read_tool_result_record(row)["state"] == "not_started"):  # only a chosen read's result is hashed
-            continue
+        mark = row.get(TOOL_RESULT_RECORD_KEY) if row is not None else None  # a return's own code, verified below
+        returned = isinstance(mark, Mapping) and isinstance(mark.get("facts"), Mapping) and (
+            mark["facts"].get("code") == "SAFETY_RETURNED")
+        if returned and answered is None:  # forward to the mind's next reply, never a copy of the rows after it
+            answered = any(later.get("role") == "assistant" and not (
+                later.get(HOST_CONTEXT_KIND_KEY) == "owner_dialogue" and host_row_intact(later))
+                for later in map(messages.__getitem__, range(end + 1, len(messages))))
+        returned = returned and not answered
+        chosen = row is not None and requested_call_view(str(call["function"].get("name") or ""), arguments) is not None
+        if not (chosen or returned) or (record := read_tool_result_record(row))["state"] == "not_started" or not (
+                chosen or record["facts"].get("code") == "SAFETY_RETURNED"):
+            continue  # only a chosen read's result, or an unanswered Safety return's by its mark, is hashed
         cost = compaction._context_tokens_for_messages([row], density) - compaction._context_tokens_for_messages(
             [{**row, "content": ""}], density)
         if usable_input is None or cost <= usable_input:

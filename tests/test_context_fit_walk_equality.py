@@ -426,7 +426,9 @@ def test_a_transient_publication_failure_reads_alike_with_and_without_the_memo(t
     from ouroboros import artifacts, task_source_store as tss
 
     core = _core(tmp_path / "input", connections=240_000)
-    retain, write, put_src = mf.retain_section, artifacts.write_bytes_atomic, tss.put_source
+    from ouroboros import section_floor
+
+    retain, write, put_src = section_floor.retain_section, artifacts.write_bytes_atomic, tss.put_source
     stores = iter(range(100))
 
     def faulted(fit):
@@ -453,7 +455,7 @@ def test_a_transient_publication_failure_reads_alike_with_and_without_the_memo(t
             return receipt
 
         with pytest.MonkeyPatch.context() as patch:
-            patch.setattr(mf, "retain_section", publish)
+            patch.setattr(section_floor, "retain_section", publish)
             patch.setattr(artifacts, "write_bytes_atomic", failing)
             patch.setattr(tss, "put_source", failing_put)
             result = fit()

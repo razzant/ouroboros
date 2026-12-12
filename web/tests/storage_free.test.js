@@ -288,6 +288,15 @@ test('each item keeps its own outcome and reason, in the server’s order; a los
     assert.doesNotMatch(lost, /Each item \(/);
 });
 
+test('a copy held by a folder Git could not list names that folder', () => {
+    const excluded = { ...EMPTY_LIST(), total: 1, complete: true, want: 100, items: [
+        entry('x', { reason: 'capture_unproven', cause: 'unlistable_directory', cause_path: 'outputs/inbox', bytes: null,
+            bytes_complete: false, kind: 'working_copy' }),
+    ] };
+    const html = trayHtml(free('ready', { groups: [...both(), ...saved()] }), { ...read(), excluded });
+    assert.match(html, /Worktree · Git could not list a folder inside it: outputs\/inbox/);
+});
+
 test('what the pool leaves out is named by reason, item by item, and the saved groups are read-only until asked for', () => {
     const excluded = { ...EMPTY_LIST(), total: 3, complete: true, want: 100, items: [
         entry('x', { reason: 'capture_unproven', bytes: null, bytes_complete: false, kind: 'working_copy' }),
@@ -398,7 +407,8 @@ const CONTRACT_CAUSES = ['child_result_unadopted', 'adoption_deferred', 'child_r
     'generation_closed', 'in_use', 'run_open', 'seat_open', 'seat_busy', 'custody_unreadable', 'capture_failed', 'removal_failed',
     'younger_than_retention', 'source_recovery_pending', 'closed_set_unrecorded', 'prior_workers_unconfirmed',
     'closed_set_changed', 'child_container_changed', 'child_artifact_store_unsafe', 'child_artifact_store_unreadable',
-    'artifact_registration_unreadable'];
+    'owner_receipt_owed',
+    'artifact_registration_unreadable', 'unlistable_directory'];
 
 test('every exact cause reads its own words from the one map, the same in the Free tray and on the Storage line', () => {
     const escape = (said) => said.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');

@@ -431,8 +431,8 @@ class RelayWriteUnconfirmed(OSError):
 
 
 def write_relay(root, task_id: str, *, relay_id: str, note: str, quotes: list, chat_id: int,
-                teller_task_id: str, canonical_root=None, sender_origin=None, client_surface=None,
-                summary: str = "", host_carried=None, work_reply=False, admit=None) -> tuple[dict, bool]:
+                teller_task_id: str, canonical_root=None, sender_origin=None, client_surface=None, summary: str = "",
+                host_carried=None, work_reply=False, admit=None, attachment_route=None) -> tuple[dict, bool]:
     """Mail lock: dedupe then append; caller bumps generation only on a new quote. ``host_carried`` (a dict naming
     where the row went, ``went_to``: "" for a row addressed to the receiver) marks a row the host carries to a
     member of its tree (``carry_to_members``): held and shown there, in no corpus, with no receipt and no return."""
@@ -455,8 +455,8 @@ def write_relay(root, task_id: str, *, relay_id: str, note: str, quotes: list, c
         entry["sender_origin"] = copy.deepcopy(sender_origin)
     if isinstance(host_carried, dict):
         entry["host_carried"] = dict(host_carried)
-    if work_reply:
-        entry["work_reply"] = True
+    if work_reply:  # ``attachment_route``: its fresh original's recipient (``vision_media.addressed_media_route``)
+        entry.update(work_reply=True, **({"_attachment_route": dict(attachment_route)} if attachment_route else {}))
     with task_mail_lock(root, task_id) as locked:
         if not locked:
             raise OSError("relay mailbox lock unavailable")
@@ -514,13 +514,12 @@ def reply_source_available(row: dict):
 
 def with_reply_source(row: dict, root=None, *, again: bool = False, whole: bool = False) -> dict:
     """``row`` with the whole source of what it replies to (words and files) beside its reference, under the typed fact
-    of that read (``SOURCE_AVAILABLE``): a passage's; for a live frame (``whole``) also the message an ordinary Reply
-    answers, unless its reference holds that body by value. A reference with the fact stays (one placement reads once;
-    ``again``: an unavailable one is read anew); any other is read now (``owner_words.reply_target``), never judged
-    by the text it holds. An unavailable source keeps its reference, passage and preview and claims no words. A row
-    replying to nothing, or to a locator alone (a work card's, a late result's), is as it was. An ordinary Reply its
-    acceptance could not read (``unresolved``) is read anew only ``again`` and only at an exact row address: once read,
-    it stands as any read one, under the author that read names where it kept none."""
+    of that read (``SOURCE_AVAILABLE``): a passage's source, or a live frame's (``whole``) ordinary Reply without a
+    body by value. A reference with the fact stays (``again`` rereads an unavailable one); other candidates are read
+    via ``owner_words.reply_target``, never judged by their text. An unavailable source keeps its reference, passage
+    and preview, claiming no words. No Reply or a locator alone (work card, late result) is unchanged. An ordinary
+    Reply marked ``unresolved`` is reread only ``again`` and at an exact row address. A recovered ``unresolved`` or
+    whole-message frame takes the reader's author label if the reference kept none."""
     from ouroboros.chat_references import exact_row_address, has_source
     from ouroboros.dialogue_provenance import excerpt_citation
     from ouroboros.owner_words import reply_target
@@ -540,19 +539,22 @@ def with_reply_source(row: dict, root=None, *, again: bool = False, whole: bool 
         return row
     held = {key: value for key, value in reply.items() if key not in ("text", "attachments", SOURCE_AVAILABLE)}
     if available:
-        if held.pop("unresolved", None) and not (held.get("author") or held.get("author_label")) and target.get("author"):
-            held["author"] = target["author"]
+        if ((held.pop("unresolved", None) or whole and not reply.get("excerpt"))
+                and not (held.get("author") or held.get("author_label")) and (author := target.get("author"))):
+            held["author"] = author
         held.update(text=str(target.get("text") or ""), **({"attachments": target["attachments"]}
                                                            if target.get("attachments") else {}))
     return {**row, "_owner_reply_target": {**held, SOURCE_AVAILABLE: available}}
 
 
-def _quote_body(row: dict, line: str, living: dict | None = None, root=None, *, once: bool = False) -> str:
+def _quote_body(row: dict, line: str, living: dict | None = None, root=None, *, once: bool = False,
+                cited: bool | str = False) -> str:
     """The quoted row under its line: its words whole (a press without words: the host's record of the act) and the
     fields a form was submitted with, by name; then the message it replies to, the card it answers and the files it
     carries, each as a host frame beside my human's words. ``once`` (a helper's live frame): where the words above are
     exactly the answer's comment, the card's frame names them by the host's pointer (``owner_quiz.ANSWER_WORDS_ABOVE``)
-    instead of repeating them, keeping the question, the act, the route, the times, the files and the assumption."""
+    instead of repeating them, keeping the question, the act, the route, the times, the files and the assumption.
+    ``cited``: the replied row's words stand in a source row above (``reply_source``), or a text bounds them here."""
     from ouroboros.answer_facts import (card_input, card_reference_view, press_record, row_words,
                                         submitted_fields_line, unrecorded_entry_input)
     from ouroboros.dialogue_provenance import excerpt_citation
@@ -578,9 +580,11 @@ def _quote_body(row: dict, line: str, living: dict | None = None, root=None, *, 
         body += "\n" + fields
     reply = row.get("_owner_reply_target") or row.get("reply_to")
     if isinstance(reply, dict) and reply:
-        reply = with_reply_source(row, root).get("_owner_reply_target") or reply  # a passage's whole source beside it
-        body += ("\n[Host reference: the message these owner words reply to; context, not the owner's words]\n"
-                 + json.dumps({key: value for key, value in reply.items() if key != "excerpt"}, ensure_ascii=False))
+        reply = reply if cited else with_reply_source(row, root).get("_owner_reply_target") or reply  # a passage's source
+        shown = {key: value for key, value in reply.items() if key != "excerpt" and not (cited and key == "text")}
+        body += ("\n[Host reference: the message these owner words reply to; context, not the owner's words"
+                 + ("; its words stand in its Reply source row above]\n" if cited is True else "]\n")
+                 + json.dumps(shown, ensure_ascii=False) + (f"\n{cited}" if isinstance(cited, str) and cited else ""))
         if citation := excerpt_citation(reply):
             body += "\n" + citation
     if card and card.get("text") and not row.get("late_answer"):
@@ -655,7 +659,7 @@ def inject_relay(ctx, entry: dict, messages: list) -> list:
     own voice. My human's direct Reply to this work (``work_reply``) is owed here, held with that fact; the tree hears it
     as any row that reached this work (``owner_mailbox.member_carriage``). A ``host_carried`` entry takes the carried
     mode (``inject_carried``). Returns the addresses of carried rows shown under ``reached this work``; ``[]`` otherwise."""
-    from ouroboros import loop
+    from ouroboros import loop, reply_source
     from ouroboros.answer_facts import card_reference_view, mark_press_arrival, row_source
     from ouroboros.owner_words import OWNER_PRESS, answered_card_reply, answered_card_source, owner_place_accounts, reply_target
     from ouroboros.safety_evidence import verified_chat_mail_kind
@@ -710,10 +714,11 @@ def inject_relay(ctx, entry: dict, messages: list) -> list:
                                              "row_sha256": owner_row_identity(row)["row_sha256"],
                                              "relay_source_root": str(source_root) if source_root and str(source_root) != str(root) else ""},
                                      reply_to=replied)
+        cited = reply_source.append_reply_source(messages, ctx, replied, source_root, owner=True, quoted=row)
         line = carried_quote_line(quote, address=address, input_source=source)
-        content = quote_content(ctx, entry, row, _quote_body(row, line, living, source_root))
+        content = quote_content(ctx, entry, row, _quote_body(row, line, living, source_root, cited=cited is not None))
         loop._append_or_merge_user_message(messages, content, slot=ctx, kind=OWNER_WORDS_KIND)
-        owner_held_state.stamp_input(ctx, messages[-1], row, addressed=addressed)
+        owner_held_state.stamp_input(ctx, messages[-1], row, addressed=addressed, source=cited)
         if source == OWNER_PRESS:
             mark_press_arrival(ctx, messages[-1])
         delivered.add(index)
@@ -824,20 +829,6 @@ def words_unseen_in(ctx: Any, text: Any) -> list[dict[str, Any]]:
     return [row for row in rows if not (seen and held(row))]
 
 
-def _inherited_unread(field: dict, address: str, row: dict, *, earlier_ref: str = "") -> dict:
-    """A later source can complete a birth-time citation, only for that same owner row and selection."""
-    from ouroboros.chat_references import has_source
-    from ouroboros.owner_words import _carrier_ref, _same_selection
-
-    inherited = field.get(_carrier_ref(row, canonical=address)) or field.get(earlier_ref) or {}
-    citation = inherited.get("reply_citation") or {}
-    target = row.get("_owner_reply_target")
-    if (has_source(target) and citation.get("reply_view") == "unread" and citation.get("excerpt")
-            and inherited.get("text") == owner_text(row) and _same_selection(citation, target)):
-        return inherited
-    return {}
-
-
 def inject_carried(ctx, entry: dict, messages: list) -> list:
     """The carried mode: each row is held by its address with the carriage fact beside it (persisted for a
     Continue) and shown once under the carried line, typed as my human's words; it enters no corpus, owes no
@@ -848,7 +839,7 @@ def inject_carried(ctx, entry: dict, messages: list) -> list:
     it is sent, so the quote is delivered as a row of the transcript, which no rebuilding of the view replaces (a
     repeat beside the view's own copy is the cheaper error than a loss). Files are staged either way (by saved
     hash, idempotent). Returns the addresses shown under ``reached this work``."""
-    from ouroboros import context_input_selection, loop
+    from ouroboros import context_input_selection, loop, reply_source
     from ouroboros.answer_facts import card_input, mark_press_arrival, row_source
     from ouroboros.owner_mailbox import passive_facts, passive_mail
     from ouroboros.owner_words import OWNER_PRESS, _chat_ref, task_governing_words
@@ -915,15 +906,18 @@ def inject_carried(ctx, entry: dict, messages: list) -> list:
             refs = {address, _chat_ref(row) if row.get("client_message_id") else "", earlier_ref}
             sources = [stamps[ref] for ref in refs - {""} if ref in stamps]
             seen, from_context = bool(sources), any(part.startswith("room_message") for part in sources)
+        cited = (addressed_here and (not seen or from_context)  # the row its Reply answers, before its words or fact
+                 and reply_source.append_carried_reply(messages, ctx, row, entry))
         if not seen:
             source_root = row.get("_owner_source_root") or entry.get("relay_canonical_root") or getattr(ctx, "drive_root", None)
             living = card_input(row, source_root)
             kind = living.get("source") or row_source(row, "")
             line = carried_quote_line(quote, address=address, fact=fact_of, input_source=kind)
-            body = _quote_body(row, line, living, source_root, once=helper)
+            read, bounded = (row, True) if cited else reply_source.carried_passage(ctx, row, source_root)
+            body = _quote_body(read, line, living, source_root, once=helper, cited=bounded)
             loop._append_or_merge_user_message(messages, body if passive_mail(entry) else quote_content(ctx, entry, row, body),
                                                slot=ctx, kind=OWNER_WORDS_KIND)
-            owner_held_state.stamp_input(ctx, messages[-1], row, addressed=addressed_here)
+            owner_held_state.stamp_input(ctx, messages[-1], row, addressed=addressed_here, source=cited)
             if kind == OWNER_PRESS:
                 mark_press_arrival(ctx, messages[-1])
         elif ctx is not None and not passive_mail(entry) and row_attachments(row, row.get("_owner_source_root") or entry.get("relay_canonical_root")):
@@ -934,7 +928,7 @@ def inject_carried(ctx, entry: dict, messages: list) -> list:
             location = "context" if in_transcript else "starting words"
             loop._append_or_merge_user_message(
                 messages, f"[Host fact: the row {address} in your {location} was addressed to this work]", slot=ctx)
-            owner_held_state.stamp_input(ctx, messages[-1], row, addressed=True)
+            owner_held_state.stamp_input(ctx, messages[-1], row, addressed=True, source=cited)
         if addressed_here:
             addressed.append(address)
     if ctx is not None:
@@ -1061,12 +1055,12 @@ def quote_content(ctx, entry, row, body):
     if ctx is None or not row_attachments(row, row.get("_owner_source_root") or entry.get("relay_canonical_root")):
         return body  # a card answer row's files are its recorded winner's (``row_attachments``)
     from ouroboros.artifacts import attachment_manifest_projection
-    from ouroboros.context import build_incoming_user_content
     from ouroboros.gateway.tasks import _render_attachment_lines
+    from ouroboros.tools.vision_media import quoted_content
     manifest = stage_quoted(ctx, entry, row)
     body += "\n[Host attachment delivery]\n" + _render_attachment_lines(
         attachment_manifest_projection(ctx.drive_root, ctx.task_id, manifest))
-    return build_incoming_user_content({"text": body, "attachment_manifest": manifest}, ctx.drive_root, ctx.task_id)
+    return quoted_content(entry, {"text": body, "attachment_manifest": manifest}, ctx.drive_root, ctx.task_id)
 
 
 def select_return(ctx, relay_id: str) -> tuple[dict, str]:
@@ -1245,13 +1239,19 @@ def _field_rows(rows: list) -> dict:
 
 
 def _inherited_selection(field: dict, address: str, row: dict, *, earlier_ref: str = "") -> dict:
-    """Complete the citation of an exact physical row, or use the existing legacy citation lookup."""
-    from ouroboros.owner_words import _carrier_ref
+    """The birth-time citation a later source can complete, only for that same owner row and selection: an exact
+    physical row's by its digest, else the legacy lookup by the reference its carrier printed, then the earlier one."""
+    from ouroboros.chat_references import has_source
+    from ouroboros.owner_words import _carrier_ref, _same_selection
 
-    inherited = field.get(("row_sha256", owner_row_identity(row)["row_sha256"]))
-    if inherited is not None:
-        field = {_carrier_ref(row, canonical=address): inherited}
-    return _inherited_unread(field, address, row, earlier_ref=earlier_ref)
+    inherited = (field.get(("row_sha256", owner_row_identity(row)["row_sha256"]))  # a field's rows are never empty
+                 or field.get(_carrier_ref(row, canonical=address)) or field.get(earlier_ref) or {})
+    citation = inherited.get("reply_citation") or {}
+    target = row.get("_owner_reply_target")
+    if (has_source(target) and citation.get("reply_view") == "unread" and citation.get("excerpt")
+            and inherited.get("text") == owner_text(row) and _same_selection(citation, target)):
+        return inherited
+    return {}
 
 
 def _pristine_form(ctx, row: dict, targets: dict | None = None) -> tuple:
@@ -1307,18 +1307,14 @@ def _pristine_form(ctx, row: dict, targets: dict | None = None) -> tuple:
 
 
 def _rows_to_carry(ctx, root) -> list:
-    """``(identities, address, quote, went_to, earlier ref, passive fact)`` per row of my human's this run carries down:
-    the tree's rows and those it holds as context (``owner_words``), never a reply target (another author's words ride
-    in its row's quote) nor another work's context it only watches. ``went_to`` and the passive fact: its carriage
-    (``owner_mailbox.member_carriage``); quote: built from the chat row held (carriage stripped), else its recorded form;
-    identities: a physical row's digest, else its address and printed references (now and before its room rode with it).
-    A later delivery that copies another row's source event (``COPY_EVENT``) is a row of its own: the event names no
-    delivery here; its recorded form keeps that event beside it (``_owner_corpus_copy``), for a frame naming the words
-    the session's START showed (``delegated_owner_projection.started_words``)."""
-    from ouroboros.delegated_owner_projection import copy_facts
+    """``(identities, address, quote, went_to, earlier ref, passive fact)`` of tree and held context rows, excluding
+    targets alone and another work's passive context. Carriage comes from ``member_carriage``; quotes use the held
+    row without carriage or its recorded form. Identities are physical digests, else current and earlier addresses/refs.
+    Copy events name shared words (``started_words``); rebuilt whole-Reply proofs stay outside the raw owner row."""
+    from ouroboros.delegated_owner_projection import AUTHORED_SOURCE, copy_facts
     from ouroboros.owner_mailbox import member_carriage
-    from ouroboros.owner_words import (REPLY_TARGET, _carrier_ref, _deduped, _earlier_refs,
-                                      _held_words, _reply_bodies, _tree_words)
+    from ouroboros.owner_words import (REPLY_TARGET, _carrier_ref, _deduped, _earlier_refs, _held_words, _reply_bodies,
+                                      _reply_body_key, _tree_words)
 
     held = held_owner_messages(ctx)
     by_ref, by_hash, passive = {}, {}, set()
@@ -1363,7 +1359,11 @@ def _rows_to_carry(ctx, root) -> list:
         identities = {identity}
         if identity[0] != "row_sha256":
             identities.update({_words_identity(row), address, before, promoted} - {""})
-        carried.append((identities, address, owner_quote(root, pristine, address=address), went, before, quiet))
+        quote = owner_quote(root, pristine, address=address)
+        if pristine.get("_owner_corpus_rebuilt") and (target := pristine.get("_owner_reply_target")):
+            if proof := targets.get(_reply_body_key(target["address"]), {}).get(AUTHORED_SOURCE):
+                quote[AUTHORED_SOURCE] = proof
+        carried.append((identities, address, quote, went, before, quiet))
     return carried
 
 

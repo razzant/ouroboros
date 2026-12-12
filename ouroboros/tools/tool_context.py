@@ -119,6 +119,8 @@ class ToolContext:
 
     # Borrowed loop trace; restored when the owning loop exits.
     _execution_trace: Optional[Dict[str, Any]] = field(default=None, repr=False)
+    # The running loop's "Retried on Standard" sink (``run_llm_loop``; its exit drops it), read by built-in web_search.
+    _standard_retry_mark: Optional[Any] = field(default=None, repr=False)
 
     # Structured task constraints, e.g. skill repair payload confinement.
     task_constraint: Optional[TaskConstraint] = None
@@ -152,6 +154,14 @@ class ToolContext:
 
         return owner_dm_condition(self)
 
+    @property
+    def authoring_attempt(self) -> int | None:
+        """The physical attempt of this task that runs these tools, by its host-stamped owner, else ``None``: the
+        author a producer stamps on words it composes now (``owner_delivery.stamp_lineage``), never a carrier's."""
+        from ouroboros.terminal_time import execution_owner_attempt
+
+        owner = self.task_metadata.get("_execution_owner") if isinstance(self.task_metadata, dict) else None
+        return execution_owner_attempt(self.task_id, owner)
 
     def active_repo_dir(self) -> pathlib.Path:
         if self.is_workspace_mode():

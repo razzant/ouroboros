@@ -24,13 +24,11 @@ _LARGE_CONTEXT_SECTION_CHARS = LARGE_CONTEXT_SECTION_CHARS
 
 
 def revision_line(noun: str, shown: str, revision: str) -> str:
-    """The line after a resident text naming its revision, so a write needs no read for its token: ``revision`` is the
-    sha256 of the bytes the text shown was decoded from (one capture), never of a second read."""
+    """Name the shown bytes' SHA-256, never a second read, so an exact write needs no read for its token."""
     return ("" if shown.endswith("\n") else "\n") + f"\nRevision of this {noun}: {revision}.\n"
 
 
-# An unauthored common orientation is a VISIBLE GAP, never silence. Static text: this
-# section is cached with the semi-stable block, so it carries no timestamp.
+# An unauthored orientation is a visible gap. No timestamp in this cacheable section.
 _SHARED_UNDERSTANDING_GAP = (
     "## Shared understanding\n\nNot authored yet. "
     "knowledge_write(topic='overview', scope='global', mode='overwrite', content=...) creates it; "
@@ -38,25 +36,25 @@ _SHARED_UNDERSTANDING_GAP = (
 )
 
 
-def _shared_understanding(address):
+def _shared_understanding(address, *, read_only=False):
     from ouroboros.knowledge import OVERVIEW_TOPIC, overview_residency, read_knowledge_note
 
     try:
         overview = read_knowledge_note(address)
+        if read_only and (overview.parse_error or overview.archive_error):
+            raise ValueError("The overview is malformed")
         overview_text = overview.source.text_at(overview.source.body_span) if overview.source else overview.text
         if overview_text.strip():
             reader = f"knowledge_read(topic='{OVERVIEW_TOPIC}', scope='global')"
             heading = f"## Shared understanding\n\n{overview_residency(overview)}\nSource: {reader}.\n\n"
-            # Its revision rides after the body, so a write needs no read for its token. The revision covers
-            # the whole note, its summary too: a summary-only edit moves this last line and no byte before it.
             revision = revision_line("overview", overview_text, overview.revision)
-            # The whole authored orientation rides whole in every request: the window never
-            # shortens the overview (TIER0_ALWAYS_FULL); its headings are no substitute for it.
             return HostSection("shared_understanding", heading + overview_text + revision, reader=reader), overview
         return _SHARED_UNDERSTANDING_GAP, overview  # present but empty is still unauthored
     except FileNotFoundError:
         return _SHARED_UNDERSTANDING_GAP, None
     except (OSError, UnicodeDecodeError) as exc:
+        if read_only:
+            raise
         return (f"Shared understanding source unavailable: knowledge_read(topic='{OVERVIEW_TOPIC}', scope='global'). "
                 f"{type(exc).__name__}.", None)
 
@@ -80,7 +78,8 @@ def build_knowledge_sections(
     if saved := captured.get("companions", {}).get("shared_understanding"):
         section, overview = HostSection(**saved), None
     else:
-        section, overview = _shared_understanding(global_address)
+        section, overview = (_shared_understanding(global_address, read_only=True) if (global_capture or {}).get("read_only")
+                             else _shared_understanding(global_address))
     held_rows = {row["topic"]: row for entry in captured.get("entries", ()) if (row := entry.get("index_row"))}
     sections = [section]
     sections.extend(knowledge_navigation_sections(global_address.canonical_root, pid, overview=overview,
@@ -124,7 +123,8 @@ def _navigation_views(address, overview, *, whole: bool, global_capture: Optiona
                                      inventory=rows if address.scope == "global" else None)
     held_notes.pin_publication(address, global_capture)
     rows = inventory_knowledge(address, navigation=True, known_note=overview, bodies=global_capture.get("bodies"),
-                               body_claims=global_capture.get("names", ()))
+                               body_claims=global_capture.get("names", ()),
+                               **({"strict": True} if global_capture.get("read_only") else {}))
     if held_rows:
         # Keep the referenced rows alongside the current addresses, in shelf order.
         current = {row["topic"]: row for row in rows}
@@ -140,11 +140,7 @@ def _navigation_views(address, overview, *, whole: bool, global_capture: Optiona
 def knowledge_navigation_sections(root: Any, project_id: str = "", *, overview: Any = None,
                                   warn_large: bool = False, global_capture: Optional[dict] = None,
                                   held_rows: Optional[dict] = None) -> List[str]:
-    """One knowledge navigation rendering for integrating contexts and first delegations.
-
-    Captured full/outline forms retain the same source addresses and canonical root.
-    ``overview`` is the global note its caller already read, if any.
-    """
+    """Full and outline navigation share the same sources, including the overview the caller already read."""
     from ouroboros.knowledge import OVERVIEW_TOPIC, resolve_knowledge_address
 
     pid = str(project_id or "").strip()
@@ -158,17 +154,17 @@ def knowledge_navigation_sections(root: Any, project_id: str = "", *, overview: 
         knowledge_indexes.append((project_address,
                                   f"## Project knowledge ({pid})", "project knowledge index"))
     for address, header, label in knowledge_indexes:
-        # Every shelf and overview branch projects the current source state, even
-        # when a previous writer could not publish its generated index.
+        # Read source state even if a generated index was not published.
         reader = f"knowledge_list(scope={address.scope!r})"
         try:
             text, outline = _navigation_views(address, overview, whole=True, global_capture=global_capture, held_rows=held_rows)
         except (OSError, UnicodeDecodeError) as exc:
+            if (global_capture or {}).get("read_only"):
+                raise
             text = outline = f"Knowledge navigation unavailable: {type(exc).__name__}; {reader}."
         if warn_large and len(text) > _LARGE_CONTEXT_SECTION_CHARS:
             log.warning("context: %s is large (%d chars)", label, len(text))
-        # The durable index's operative view is its outline: every active note by address and
-        # title, people's summaries kept (``knowledge.render_knowledge_outline``).
+        # The outline keeps every active address/title and people's summaries.
         sections.append(HostSection("knowledge_index" if address is global_address else "project_knowledge_index",
                                     f"{header}\n\n{text}", f"{header}\n\n{outline}", reader=reader))
     return sections
@@ -198,7 +194,7 @@ def helper_navigation_sections(root: Any, project_id: str = "", *, global_captur
 
 
 @timed_section("registry")
-def _build_registry_section(env: Any) -> str:
+def _build_registry_section(env: Any, *, read_only=False) -> str:
     """The hand-written source registry, whole in every mode (owner 2.11.2026).
 
     Only the physical window may choose its outline (``context_layout.TIER0_WHOLE_OR_OUTLINE``):
@@ -211,12 +207,16 @@ def _build_registry_section(env: Any) -> str:
     from ouroboros.markdown_source import MarkdownSourceError, parse_markdown_source
 
     reg_path = env.drive_path("memory/registry.md")
-    if not reg_path.exists():
+    if not read_only and not reg_path.exists():
         return ""
     heading = "## Memory Registry (what I know / don't know)\n\n"
     try:
         text = reg_path.read_bytes().decode("utf-8")
     except (OSError, UnicodeDecodeError) as exc:
+        if read_only:
+            if isinstance(exc, FileNotFoundError):
+                return ""
+            raise
         return f"{heading}Source unreadable here ({type(exc).__name__}): memory/registry.md."
     if not text.strip():
         return ""
@@ -226,12 +226,9 @@ def _build_registry_section(env: Any) -> str:
     try:
         headings = parse_markdown_source(full.encode("utf-8"), "memory/registry.md").headings
     except MarkdownSourceError:
-        # An unavailable grammar supplies no complete outline; keep the source whole.
         log.warning("context: registry navigation unavailable; retaining whole text", exc_info=True)
         return HostSection("registry", full, reader="read_file(root='runtime_data', path='memory/registry.md')")
-    # The parser's spans are bytes on LF lines; read_file numbers the capture by str.splitlines of its
-    # universal-newline text, the same breaks as splitlines of these exact bytes (CR, CRLF, VT, FF, FS,
-    # GS, RS, NEL, U+2028/9 too). The end byte of each such line places every span in the reader's lines.
+    # Map parser byte spans to read_file's universal-newline splitlines (including non-LF breaks).
     ends = list(accumulate(len(row.encode("utf-8")) for row in full.splitlines(keepends=True)))
     line = lambda byte: bisect_right(ends, byte) + 1  # noqa: E731 — the reader's line holding this byte
     outline = "\n".join(f"{'  ' * max(0, item.level - 2)}- {item.title} — lines {line(item.section.start_byte)}-"

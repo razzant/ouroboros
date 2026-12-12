@@ -12,6 +12,8 @@
  * status_mark.js draws the two together.
  */
 import { paintCardModel } from './card_model.js';
+import { adoptCardAttempt, selectCardAttempt } from './settled_card.js';
+import { syncStandardRetry } from './standard_retry.js';
 import { fmt, tr, tx } from './i18n.js';
 import { isTerminalTaskDetail, taskPresentation, taskTerminalPhase } from './log_events.js';
 import { startingStatus } from './host_starting_status.js';
@@ -585,6 +587,30 @@ export function applyCardWorkViews(records, state) {
         const silent = state?.memberStates && !state.memberReadFailed && !state.memberStates.has(id);
         if (child && (record.finished || (silent && record.livePhaseAt >= state.memberReadAt))) continue;
         const work = child ? null : state?.episodes?.get(id);
+        // A repeat on Standard its own live fact proves (standard_retry.js): a root's `processing` and its own member state (a
+        // paused or leadless root has only that), a child's member state, each only its card's own (no root says its
+        // children's). A member state gives a root no model control. The mark stands in the facts row whether or not a model is published,
+        // and a body of the same attempt that omits it does not take it away; a body naming a newer attempt without it retires
+        // it. The fact names its physical attempt (`task_attempt`, 0 included); the body's `queue_attempt` is the queue's (a first
+        // direct turn is queue 1, executor 0) and never numbers it. A live card that knows its attempt and is shown a strictly
+        // newer one (its start frame was missed) moves to it first, as that start would: an older attempt's word then cannot
+        // stand on it again. A live card that missed its start as well is told its attempt by the first body that names one
+        // (settled_card.js adoptCardAttempt — the body's own number, never a guess, and nothing that attempt already put on
+        // the card is reset), so the previous attempt's delayed ending or mark cannot stand on it either. A finished card
+        // waits for the start that reopens it (settled_card.js acceptLiveFrame) and is told no attempt by a body.
+        const processing = child ? null : work?.processing || state?.processings?.get(id) || null;
+        const own = state?.memberStates?.get(id);
+        let repaint = false;
+        for (const live of child ? [own] : [processing, own]) {
+            let moved = !record.finished && record.cardAttempt == null && adoptCardAttempt(record, live?.task_attempt);
+            if (!moved && !record.finished && record.cardAttempt != null && Number.isSafeInteger(live?.task_attempt)
+                    && live.task_attempt > record.cardAttempt) {
+                selectCardAttempt(record, live.task_attempt);
+                moved = true;
+            }
+            repaint = syncStandardRetry(record, live) || moved || repaint;
+        }
+        if (repaint) record.paintMeta?.();
         const lead = child || record.finished ? null : work?.lead || state?.leads?.get(id) || null;
         // An unconfirmed work offers nothing (cardControls): its fact stays, as plain text. So does the fact of a work
         // an incomplete body did not list again: only a complete body proves it gone; a finished root withdraws it.
@@ -592,7 +618,7 @@ export function applyCardWorkViews(records, state) {
             const model = work && work.confirmed !== false ? workModelControl(work) : { target: '', canWait: true };
             paintCardModel(record, { lead, target: model.target, canWait: model.canWait,
                 main: state.main, queued: work?.activity === 'queued', since: clock(lead.since),
-                processing: work?.processing || state?.processings?.get(id) || null, tiers: state.tiers || null });
+                processing, tiers: state.tiers || null });
         } else if (record.cardModel && !state?.complete && !record.finished) paintCardModel(record, { ...record.cardModel.view, target: '' });
         else if (!child) paintCardModel(record, null);
         let subject = work?.episode?.live ? work : null;

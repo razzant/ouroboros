@@ -1270,7 +1270,7 @@ class UpdateStatusResponse(TypedDict, total=False):
     running_sha: Required[str]
     current_version: str
     latest_version: str
-    official_tags: List[Dict[str, Any]]  # check only: {tag, sha, source}
+    official_tags: List[Dict[str, Any]]  # observed on a successful check: {tag, sha, source}; absent if unread
     update_tx: Required[UpdateTransactionState]
     update_progress: Required[UpdateProgress]
     letter: Optional[UpdateLetter]
@@ -1299,6 +1299,7 @@ class UpdateStatusResponse(TypedDict, total=False):
     dirty_preview: List[str]
     warnings: List[str]
     check_ok: Optional[bool]
+    check_saved: bool  # only false: this fetching check's Git result stands, but it was not saved
     available: bool
     safe_to_apply: bool
     checked_at: str

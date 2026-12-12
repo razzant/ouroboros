@@ -125,7 +125,7 @@ export function reconcilePortalNotes(feed, scope = feed) {
  * is the card's own action row.
  */
 export function createWorkPortals({ isMain, chatId = MAIN_CHAT_ID, feed, records, card, onDomWrite, isConnected = () => true, onConverted = () => {},
-    append, remember = () => {}, actionsOf, predecessorOf = () => undefined }) {
+    append, remember = () => {}, actionsOf, predecessorOf = () => undefined, holdsReadingEpisode = () => false }) {
     const census = new Map();
     let censusComplete = false;
     let projectedEpisodes = null;
@@ -293,6 +293,9 @@ export function createWorkPortals({ isMain, chatId = MAIN_CHAT_ID, feed, records
     function present(record) {
         if (!isPortal(record)) return false;
         const { room, row, work: projected, attempt } = presentSources(record);
+        // The work this portal stands for, as a listed snapshot proved it (an episode's work never changes): Back still
+        // ties it to that work's let-go cards once the episode ended and left the snapshot (room_work.js goBack).
+        if (projected?.work_id) record.portalWork = String(projected.work_id);
         const moved = room !== null && record.portalRoom != null && record.portalRoom !== room;
         if (moved) record.controlEpisode = {};
         if (room !== null) record.portalRoom = room;
@@ -519,11 +522,39 @@ export function createWorkPortals({ isMain, chatId = MAIN_CHAT_ID, feed, records
      *  the successor is durably admitted, whatever the predecessor's own record still says, so it is the episode edge
      *  itself (`card.admit`, task_episodes.js). Then the one predecessor it names, if this chat draws it, reads its record
      *  once, for its facts and Continue control, however soon the successor ends. Nothing else is asked. */
-    function continued(event = {}) {
-        const record = records.get(key(event.predecessor_task_id));
-        if (!record?.root?.isConnected || record.isSubagent) return;
-        onDomWrite(() => card.admit?.(record.groupId, key(event.task_id)));
-        ask(record, [key(event.task_id)]);
+    const drawnRoot = (id) => {
+        const record = records.get(id);
+        return record?.root?.isConnected && !record.isSubagent ? record : null;
+    };
+    function continueAnchor(id) {
+        const visited = new Set();
+        for (; id && !visited.has(id); id = predecessorOf(id)) {
+            const record = drawnRoot(id);
+            if (record) return record;
+            visited.add(id);
+        }
+        return null;
+    }
+    // A mounted root or the room's Back bookmark vouches for an edge. During a hold, earlier kept edges and
+    // binding rows also count: the room will process those first when shown.
+    function continueEdge(event, seen) {
+        const before = key(event.predecessor_task_id), next = key(event.task_id);
+        if (event._historical || !before || !next || before === next) return null;
+        const anchor = continueAnchor(before);
+        return anchor || seen?.continues?.has(before) || holdsReadingEpisode(before) ? { before, next, anchor } : null;
+    }
+    function keepsContinue(event, seen) {
+        const edge = continueEdge(event, seen);
+        if (!edge) return false;
+        (seen.continues ||= new Set()).add(edge.next);
+        return true;
+    }
+    function continued(event) {
+        const edge = continueEdge(event);
+        if (!edge) return;
+        const { before, next, anchor } = edge;
+        onDomWrite(() => card.admit?.(before, next, anchor));
+        if (anchor) ask(drawnRoot(before), [next]);
     }
 
     // A Continue made anywhere else (another chat or tab, the mind) is written on the predecessor's own record. A work
@@ -764,8 +795,9 @@ export function createWorkPortals({ isMain, chatId = MAIN_CHAT_ID, feed, records
      * row in Main only says where the work went: Main shows that work's own card (its portal), never a second entry
      * beside it; a room has no such row. A completion row is the author's folded final and also settles the portal.
      */
+    const bindsPortal = msg => isMain && ['project_started', 'project_handoff'].includes(msg.system_type) && msg.task_id && msg.project_id;
     function row(msg, text, opts) {
-        if (isMain && ['project_started', 'project_handoff'].includes(msg.system_type) && msg.task_id && msg.project_id) {
+        if (bindsPortal(msg)) {
             if (opts?.historyId) remember(`history:${opts.historyId}`);
             return bindRow(msg);
         }
@@ -774,6 +806,7 @@ export function createWorkPortals({ isMain, chatId = MAIN_CHAT_ID, feed, records
         return added;
     }
 
-    return { activity, workOf, acceptsDetail, observeDetail, summary, bind, bindRow, continued, follow, observedRoomAttempt, present, refresh, reflectRecoveredOutcome,
+    return { activity, workOf, acceptsDetail, observeDetail, summary, bind, bindRow, continued, keepsContinue, follow, observedRoomAttempt, present, refresh, reflectRecoveredOutcome,
+        rememberHeldBinding: (msg, seen) => { if (bindsPortal(msg)) (seen.continues ||= new Set()).add(key(msg.task_id)); },
         relabel, retire, row, settle, sync, syncConvert, turnIntoProject };
 }

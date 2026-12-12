@@ -134,6 +134,10 @@ CALL_SITE_ALIASES = {
     # work domain's own folder outside the data root. The service's own cache is the
     # other branch (:697), which the scan spells as `state/skills/*/dependency_cache`.
     ("ouroboros/marketplace/isolated_deps.py", "dependency_cache"): (),
+    # _carried_file (tools/git_plumbing.py) spells `ctx.task_drive_root() / "carried_staging" /
+    # f"{digest}.json"`; ToolContext.task_drive_root returns `drive_root / "task_drives" / <task>`,
+    # a call whose name matches the `drive_root` marker but whose return the scan cannot expand.
+    ("ouroboros/tools/git_plumbing.py", "carried_staging/*.json"): ("task_drives/*/carried_staging/*.json",),
 }
 
 # The same human promise for a parameter whose NAME is the audited root, read
@@ -951,6 +955,9 @@ def test_every_scanned_path_has_an_inventory_row():
 # resolves the name only at runtime. Asserted by equality below, so an entry that acquires a
 # scanned writer (or a row that quietly loses one) surfaces.
 STALE_ROW_EXEMPTIONS = frozenset({
+    # The promotion run's slice cursor: the row states no writer in this tree (the run attempts every member and
+    # resumes through its job row's observations); the file an earlier body left is read by nothing.
+    "state/child_ref_promotion_cursor.json",
     # PERSISTENCE.md documents this plane as an orphan of a removed feature:
     # "none in this tree ... nothing reads or recreates it". Confirmed by grep —
     # the string `project_source_locks` appears in no .py file.
@@ -1184,9 +1191,11 @@ def test_resolved_observability_root_matches_real_writer_outputs(tmp_path):
     call = observability.persist_call(root, task_id="inventory", call_id="call",
                                       call_type="llm_response", payload={"answer": "retained"})
     manifest = observability.read_call_manifest_ref(root, call["manifest_ref"], task_id="inventory")
-    assert observability.read_blob_ref(root, manifest["full_payload_ref"]) == {"answer": "retained"}
+    assert observability.container_blob_bytes(root, manifest["full_payload_ref"]) == b'{"answer": "retained"}'
     paths = scan_data_paths()
-    for ref in (call["manifest_ref"], manifest["full_payload_ref"]):
+    container = root / "observability" / "call_containers" / "inventory.sqlite"
+    assert container.is_file()
+    for ref in (call["manifest_ref"], manifest["full_payload_ref"], {"path": str(container.resolve())}):
         relative = pathlib.Path(ref["path"]).relative_to(root.resolve()).as_posix()
         assert relative.startswith("observability/")
         assert any(fnmatch.fnmatchcase(relative, path) for path in paths)

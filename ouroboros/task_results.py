@@ -512,6 +512,7 @@ def write_task_result(
     create_only: bool = False,
     _publication: Any = None,
     _terminal_observed: bool = False,
+    _terminal_observed_at: Optional[str] = None,
     _cancel_observed: bool = False,
     _terminal_time_source: Optional[Dict[str, Any]] = None,
     **fields: Any,
@@ -645,6 +646,9 @@ def write_task_result(
         if projected_fields["unread_mailbox"] is None:
             projected_fields.pop("unread_mailbox")
         projected_fields = preserve_terminal_attempt(existing, projected_fields)
+        from ouroboros.terminal_projection import keep_standard_retry  # the work's Standard retry: one host fact
+
+        projected_fields = keep_standard_retry(existing, projected_fields, status=projected_status, task_id=task_id)
         if "read_spans" not in projected_fields and (not existing or task_attempt_witness(existing) != task_attempt_witness(
                 {**existing, **projected_fields}) or transition.get("terminal") and "read_spans" not in existing):
             # A work under the reading rule starts, and each new attempt restarts, with an empty stamp: one that never
@@ -663,7 +667,7 @@ def write_task_result(
             title = wake_cause_title(metadata)
             own_clock = wake_cause(metadata) == WAKE_CAUSE_OWN_CLOCK
             if title or existing.get("wake_summary"):
-                projected_fields.update(wake_summary=None, fold_read=None)
+                projected_fields.update(wake_summary=None, fold_read=None, wake_summary_own=None)
                 if not (own_clock and (renamed or existing.get("title"))):
                     projected_fields["suggested_name"] = title or existing.get("title") or None
                     # Only a fresh host default has new proof; a same-name legacy row has none.
@@ -680,8 +684,12 @@ def write_task_result(
         now = utc_now_iso()
         # The clock belongs to whoever performs this transition: the executor ending its attempt, or
         # (``_cancel_observed``) the supervisor performing a live cancellation. No field can claim either.
+        # An earlier observation describes the submitted outcome, not a different winner selected under the lock.
+        observed_at = now if _terminal_observed or _cancel_observed else None
+        if _terminal_observed and _terminal_observed_at and projected_status == status:
+            observed_at = _terminal_observed_at
         projected_fields.update(terminal_time_patch(existing, projected_fields, status=projected_status,
-            task_id=task_id, observed_at=now if (_terminal_observed or _cancel_observed) else None,
+            task_id=task_id, observed_at=observed_at,
             replica=_terminal_time_source, source="executor_terminal" if _terminal_observed else SUPERVISOR_CANCEL))
         transition["admitted"] = (existing_status in {"", STATUS_REQUESTED}
                                   and projected_status in {STATUS_SCHEDULED, STATUS_RUNNING})

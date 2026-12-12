@@ -46,6 +46,7 @@ QUOTE_HANDLES_KIND = "owner_quote_handles"  # the turn's held quote handles (``l
 # before this binding, or changed since (an old merge), stays whole for the mind to fold.
 HOST_TEXT_SHA_KEY = "_host_text_sha256"
 REPLY_SOURCE_SHA_KEY = "_reply_source_sha256"  # A selection depends on this exact full-source host row.
+OWNER_REPLY_CITATION_KEY = "_owner_reply_citation"  # True on a REPLY_CITATION_KIND row belonging to an owner's Reply.
 OWNER_INPUT_STAMP_KEY = "_held_owner_input"  # My human's rendered input: its full source row and addressed standing.
 START_BOUND_KEY = "_completes_start"  # A return's row completes this start (``start_lease.KeptStart``).
 # Left on an assistant row whose native receipt a route change discarded. True: its replay was unconsumed, so the
@@ -55,7 +56,7 @@ NATIVE_VISIBLE_SOURCE_KEY = "_native_visible_source"
 FACTS_DELTA_KEY = "_facts_delta_state"  # Structured static-facts baseline bound to an intact context-facts row (5A).
 # Provenance of the outer row only: every send copy, estimate and compact view drops these there, never inside native
 # payloads, schemas or tool arguments, where same-named fields stay opaque.
-ROW_ONLY_HOST_KEYS = frozenset({REPLY_SOURCE_SHA_KEY, OWNER_INPUT_STAMP_KEY, START_BOUND_KEY,
+ROW_ONLY_HOST_KEYS = frozenset({REPLY_SOURCE_SHA_KEY, OWNER_REPLY_CITATION_KEY, OWNER_INPUT_STAMP_KEY, START_BOUND_KEY,
                                 NATIVE_TOOL_FOLD_HOLD_KEY, NATIVE_VISIBLE_SOURCE_KEY, FACTS_DELTA_KEY})
 
 
@@ -77,6 +78,52 @@ def host_row_intact(row: Any) -> bool:
     content = row.get("content") if isinstance(row, dict) else None
     return (isinstance(content, str) and not row.get("tool_calls")
             and row.get(HOST_TEXT_SHA_KEY) == hashlib.sha256(content.encode("utf-8")).hexdigest())
+
+
+def append_reply_citation(messages: list, text: str, *, owner: bool = False, also: str = "") -> Dict[str, Any]:
+    """Append a ``REPLY_CITATION_KIND`` host row bound to ``text`` and marked whose Reply it serves
+    (``OWNER_REPLY_CITATION_KEY``: True for my human's, False for an agent note's), unless a row of that kind bound to
+    the same text (or to ``also``, the same words under another heading) is still in ``messages`` exactly as produced
+    (marked my human's too when ``owner``); the row that holds the text either way (its binding names it)."""
+    row = bound_host_row(REPLY_CITATION_KIND, text, extra={OWNER_REPLY_CITATION_KEY: owner})
+    bound = {row[HOST_TEXT_SHA_KEY], also and bound_host_row(REPLY_CITATION_KIND, also)[HOST_TEXT_SHA_KEY]}
+    for old in messages:
+        if (old.get(HOST_CONTEXT_KIND_KEY) == REPLY_CITATION_KIND
+                and old.get(HOST_TEXT_SHA_KEY) in bound and host_row_intact(old)):
+            if owner:
+                old[OWNER_REPLY_CITATION_KEY] = True
+            return old
+    messages.append(row)
+    return row
+
+
+# The host's rows that carry what my human's words select or hold, beside those words: a Reply's cited row, passage
+# or source and the held quote handles. While the words stand they stand too (``owner_context_rows``).
+OWNER_CONTEXT_KINDS = frozenset({REPLY_CITATION_KIND, QUOTE_HANDLES_KIND})
+
+
+def owner_context_rows(messages: Any) -> set:
+    """Positions of the ``OWNER_CONTEXT_KINDS`` rows that belong to my human's words, by typed host key (never
+    position or text): any ``REPLY_CITATION_KIND`` row stamped ``OWNER_REPLY_CITATION_KEY`` True (intact when
+    text-bound; ``reply_source`` marks every row of my human's Replies, False an agent note's) or unstamped and naming a
+    source (``REPLY_SOURCE_SHA_KEY``: a selection an earlier version saved, whose author it did not record), the intact
+    source such a row names and the newest intact quote-handles row, the current map. ``context_compaction``'s
+    ``owner_protected_unit_ids`` keeps these whole as it keeps the words: a fold must never take the row those words
+    name and leave the words alone."""
+    rows = [row if isinstance(row, dict) else {} for row in messages or ()]
+    owned, sources, handles = set(), set(), None
+    for i, row in enumerate(rows):
+        kind = row.get(HOST_CONTEXT_KIND_KEY)
+        if kind == QUOTE_HANDLES_KIND and host_row_intact(row):
+            handles = i
+        if (kind == REPLY_CITATION_KIND and row.get(OWNER_REPLY_CITATION_KEY, REPLY_SOURCE_SHA_KEY in row) is True
+                and (HOST_TEXT_SHA_KEY not in row or host_row_intact(row))):
+            owned.add(i)
+            if sha := row.get(REPLY_SOURCE_SHA_KEY):
+                sources.add(sha)
+    owned.update(i for i, row in enumerate(rows) if row.get(HOST_CONTEXT_KIND_KEY) == REPLY_CITATION_KIND
+                 and row.get(HOST_TEXT_SHA_KEY) in sources and host_row_intact(row))
+    return owned | ({handles} if handles is not None else set())
 
 
 def over_target_cue(*, input_only: bool, compact_callable: bool, window_capped: bool = False) -> str:
@@ -125,7 +172,8 @@ def with_gloss(carried: Optional[Dict[str, str]], delta_state: Optional[Dict[str
 _FACTS_SEG_PREFIXES = (
     "round ", "mode ", "model ", "window evidence: ", "window ", "memory: ", "memory ", "Max room ",
     "my other conversations ", "target ", "target room ", "input ", "reply reservation ", "predicted free ",
-    "free unknown", "over target ", "largest by kind ", "own notes ", "previous usable input cache ", "cache ",
+    "free unknown", "over target ", "largest by kind ", "own notes ", "foldable tool turns ",
+    "previous usable input cache ", "cache ",
     "last response ", "history changes ", "images in view ", "before this round's size pass", "own ", "cumulative ",
     "shared wallet: ", "shared wallet ", "hard tree cap ", "in-task cost ceiling ",
     "task tree spend ", "whole-work group spend ", "quota ", "Main room ", "cached catalog tariff ",
@@ -238,6 +286,19 @@ OWNER_LOW_TARGET_TOKENS = 250_000
 # the window, Q3=A slack W/8 on approximate counts).
 OWNER_NANO_TARGET_TOKENS = 85_000
 NANO_MIN_HEADROOM_TOKENS = 8_192
+
+# The rooms an owned local Nano start holds before an optional reference excerpt may stay whole
+# (BIBLE P1: a starting mind keeps room to remember and to work): memory up to NANO_MEMORY_RESERVE_TOKENS and work
+# K(W). The memory and the work already inside the priced request count toward these rooms once; short of a room, the
+# window holds the difference (``memory_floor.optional_excerpt_fits``).
+NANO_MEMORY_RESERVE_TOKENS = 20_000
+NANO_WORK_RESERVE_MIN_TOKENS = 15_000
+
+
+def nano_work_reserve_tokens(window_tokens: Optional[int]) -> int:
+    """K(W): the work a Nano window holds forward, three quarters of its two eighths and never under the minimum."""
+    window = int(window_tokens or 0)
+    return max(NANO_WORK_RESERVE_MIN_TOKENS, -(-3 * window // 16)) if window > 0 else 0
 
 # Main's reply has two numbers (#4392). MAIN_REPLY_RESERVE_TOKENS is what Low and Max keep free for the reply when they
 # size the input (the owner's full Low reserve of 2026-10-03) and the most a Main reply asks for without proof of more.

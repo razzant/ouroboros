@@ -226,6 +226,207 @@ def test_a_session_childs_selection_crosses_admission_snapshot_and_bootstrap_to_
     assert request["input_files"] == receipt["startup"]["input_files"]
 
 
+@pytest.mark.parametrize("shape, readable", [("pre_update", True), ("pre_update", False),
+                                             ("words_only_view", False), ("current", False),
+                                             ("issued_named", True), ("issued_legacy", True)])
+def test_a_saved_whole_reply_has_the_right_author_in_the_first_engine_request(
+        chain, monkeypatch, shape, readable):  # noqa: F811
+    from ouroboros import chat_chain, dialogue_store, reply_source, subagent_runtime
+    from ouroboros.chat_references import reply_target
+    from ouroboros.delegate_pending import request_body
+    from ouroboros.delegated_owner_projection import AUTHORED_SOURCE
+    from ouroboros.loop_messages import _record_owner_directive
+    from ouroboros.owner_words import FIELD, REPLY_TARGET, task_governing_words
+    from ouroboros.subagent_work_order import compile_external_work_order, work_order_source_projection
+    from ouroboros.tools import delegate
+
+    rt, parent, engine, sid = chain
+    issued = shape.startswith("issued_")
+    words, approval, preview = "Draft: sample the western orchard.", "Yes, use this draft.", "Unverified preview"
+    source = dialogue_store.append(rt.drive, "chat", {"chat_id": 7, "direction": "out", "text": words,
+        "ts": "2026-11-01T00:00:00Z", "task_id": "lead", "delegation_role": "subagent"}).row
+    address = chat_chain.format_address(chat_chain.row_address(source))
+    target = reply_target(rt.drive, {"address": address}, with_source=True)
+    assert target["author"] == "child lead" and target["text"] == words
+    target[AUTHORED_SOURCE].pop("author")  # the pre-update producer bound the words only
+    target["author"] = preview
+    _record_owner_directive(parent, source="owner_mailbox", content=approval,
+                            msg_id="old-approval", reply_to=target)
+    with monkeypatch.context() as patch:
+        if shape == "pre_update" or issued:
+            patch.setattr(reply_source, "capture_work_order_reply_views", lambda *_args: {})
+        elif shape == "words_only_view":
+            patch.setattr(reply_source, "capture_work_order_reply_views", lambda *_args: {
+                reply_source.WORK_ORDER_REPLY_VIEWS: {address: {"text": words, "author": preview,
+                    AUTHORED_SOURCE: target[AUTHORED_SOURCE], "source_available": True}}})
+        _, event = _schedule(chain, sid, access="readonly")
+    _admit(rt, event)
+    payload = _restore(rt)
+    raw, = [row for row in task_governing_words(payload)[0] if row["source"] == REPLY_TARGET]
+    assert raw["text"] == words and raw["author"] == preview and "author" not in raw[AUTHORED_SOURCE]
+    assert payload["metadata"][FIELD]
+    saved = compile_external_work_order(payload)
+    assert (preview in saved) == (shape != "current")
+    resolve = chat_chain.resolve_row
+
+    def read(root, at, **kwargs):
+        if at == address and not readable:
+            return None, {"status": "row_missing"}
+        return resolve(root, at, **kwargs)
+
+    # This suite's generic transport fixture sets its own actor; here the scheduled actor must bind the order.
+    monkeypatch.setattr(delegate, "prepare_delegate_start_actor", subagent_runtime.prepare_delegate_start_actor)
+    monkeypatch.setattr(chat_chain, "resolve_row", read)
+    frozen = json.dumps(payload, sort_keys=True)
+    with monkeypatch.context() as patch:
+        if issued:  # the old sender issued exactly the canonical order, then lost its reply
+            patch.setattr(reply_source, "refresh_compiled_reply_rows", lambda _ctx, rows, _views, **_kw: rows)
+            patch.setattr(reply_source, "session_reply_rows", lambda rows, *_args, **_kw: rows)
+            if shape == "issued_legacy":
+                engine.store_identity = ""  # the older identity-less engine admits a keyed replay
+            engine.faults.append(("run", "lose"))
+        _child, wake = _session_first_start(chain, monkeypatch, payload)
+    assert wake, list(custody._iter_rows(custody.event_log_path(rt.drive)))
+    expected_wake = "configured_session_startup_fault" if issued else "configured_session_started"
+    assert json.loads(wake)["status"] == expected_wake, wake
+    (_, invocation, body), = engine.of("run")
+    sent = body["prompt"] + "\n" + body["instructions"]
+    author = "child lead" if readable or shape == "current" else "author not recorded"
+    author = preview if issued else author
+    stamp = f"[{author}: the message my human replied to, not my human's words · {address}]"
+    assert f"{stamp}\n{words}" in body["prompt"] and (preview in sent) == issued, sent
+    assert sent.count(words) == sent.count(approval) == 1
+    assert (body["prompt"] == saved) == (shape == "current" or issued)
+    observed = custody.invocation_record(rt.drive, invocation)
+    assert observed["work_order_fingerprint"] == hashlib.sha256(saved.encode()).hexdigest()
+    archive, reason = work_order_source_projection(payload, 0, len(saved), identity_drive=rt.drive)
+    assert not reason and archive["text"] == saved and json.dumps(payload, sort_keys=True) == frozen
+    # Even when a reply was emitted with a different reading, reopening bootstrap can't repeat it.
+    child, restored = _session_first_start(chain, monkeypatch, payload)
+    restored_start = json.loads(restored)["startup"]
+    assert restored_start["physical_start"] == "not_repeated"
+    assert len(engine.of("run")) == 1
+    if issued:
+        from ouroboros.subagent_runtime import delegate_start_entry
+
+        assert restored_start["retry_of"] == invocation
+        retry = json.loads(delegate_start_entry(child, retry_of=invocation).text)
+        if shape == "issued_legacy":
+            assert retry["status"] == "started" and retry["idempotent_recovery"] is True, retry
+            assert engine.of("run") == [("run", invocation, body)] * 2 and len(engine.runs) == 1
+        else:
+            assert retry["reason"] == "invocation_store_unproven", retry
+            pending = custody.invocation_record(rt.drive, invocation)
+            assert pending["state"] == "pending" and len(engine.of("run")) == 1
+            assert request_body(rt.drive, pending) == request_body(rt.drive, observed)
+
+
+@pytest.mark.parametrize("case, reverse", [
+    ("saved_words", False), ("saved_words", True), ("resolved", False),
+    ("unproved", False), ("conflict", False), ("conflict", True),
+    ("unavailable_view", False), ("word_only_view", False), ("proved_author", False),
+])
+def test_a_first_engine_request_selects_proved_reply_words_across_saved_carriers(
+        chain, monkeypatch, case, reverse):  # noqa: F811
+    from ouroboros import chat_chain, dialogue_store, owner_words, reply_source, subagent_runtime
+    from ouroboros.chat_references import resolve_reply
+    from ouroboros.delegated_owner_projection import AUTHORED_SOURCE
+    from ouroboros.projects_registry import bind_task_to_project, create_project
+    from ouroboros.subagent_work_order import compile_external_work_order, work_order_source_projection
+    from ouroboros.tools import delegate
+
+    rt, parent, engine, sid = chain
+    parent.project_id = "orchard"
+    room = int(create_project(rt.drive, parent.project_id, name="Orchard")["chat_id"])
+    bind_task_to_project(rt.drive, parent.task_id, parent.project_id, room, origin={"absent": "system"})
+    parent.current_chat_id = room
+    words, approval = "Draft: sample the western orchard.\nWrite down each tree.", "Yes, follow this draft."
+    draft = dialogue_store.append(rt.drive, "chat", {"chat_id": room, "direction": "out", "text": words,
+        "ts": "2026-11-01T00:00:00Z", "task_id": "lead", "delegation_role": "subagent"}).row
+    address = chat_chain.format_address(chat_chain.row_address(draft))
+    owner = dialogue_store.append(rt.drive, "chat", {"chat_id": room, "direction": "in", "source": "web",
+        "text": approval, "ts": "2026-11-01T01:00:00Z", "client_message_id": "approve-draft",
+        "reply_to": resolve_reply(rt.drive, address)}).row
+    parent._held_owner_messages = {chat_chain.format_address(chat_chain.row_address(owner)): owner}
+
+    # Reproduce the old scheduler: the tree carries the held row's address without a store read;
+    # the Project room reader in the same scheduling action records the exact words with a word-only proof.
+    reply_target = owner_words.reply_target
+
+    def legacy_read(*args, **kwargs):
+        result = reply_target(*args, **kwargs)
+        if proof := result.get(AUTHORED_SOURCE):
+            proof.pop("author", None)
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(owner_words, "reply_target", legacy_read)
+        patch.setattr(reply_source, "capture_work_order_reply_views", lambda *_args: {})
+        _, event = _schedule(chain, sid, access="readonly")
+    _admit(rt, event)
+    payload = _restore(rt)
+    meta = payload["metadata"]
+    target, = [row for row in meta[owner_words.FIELD] if row["source"] == owner_words.REPLY_TARGET]
+    room_target, = [row for row in meta[owner_words.ROOM_FIELD] if row["source"] == owner_words.REPLY_TARGET]
+    assert target["ref"] == room_target["ref"] == address
+    assert target["text"] == "" and AUTHORED_SOURCE not in target
+    assert room_target["text"] == words and room_target[AUTHORED_SOURCE] == {
+        "chars": len(words), "row_sha256": chat_chain.row_address(draft)["row_sha256"],
+        "sha256": hashlib.sha256(words.encode()).hexdigest(),
+    }
+    if case == "unproved":
+        room_target[AUTHORED_SOURCE]["sha256"] = "0" * 64
+    if case == "conflict":
+        other = "Different historical words."
+        target.update(text=other, authored_source={**room_target[AUTHORED_SOURCE], "chars": len(other),
+                                                  "sha256": hashlib.sha256(other.encode()).hexdigest()})
+    if reverse:  # change precedence without changing the carrier's authority or the address
+        first, second = ({key: row[key] for key in ("text", "author", AUTHORED_SOURCE) if key in row}
+                         for row in (target, room_target))
+        for row, sibling in ((target, second), (room_target, first)):
+            row.pop(AUTHORED_SOURCE, None)
+            row.update(sibling)
+    if case == "unavailable_view":
+        meta[reply_source.WORK_ORDER_REPLY_VIEWS] = {address: {"text": "", "source_available": False,
+                                                              "author": "author not recorded"}}
+    if case == "word_only_view":
+        meta[reply_source.WORK_ORDER_REPLY_VIEWS] = {address: {"text": words, "source_available": True,
+            "author": "Unproved caption", AUTHORED_SOURCE: room_target.pop(AUTHORED_SOURCE)}}
+    if case == "proved_author":
+        room_target[AUTHORED_SOURCE]["author"] = "child lead"
+
+    saved = compile_external_work_order(payload)
+    if case == "saved_words":
+        assert (words in saved) is reverse  # the historical renderer still uses the first carrier verbatim
+    saved_payload = json.dumps(payload, sort_keys=True)
+    resolve = chat_chain.resolve_row
+
+    def read(root, at, **kwargs):
+        if at == address and case != "resolved":
+            return None, {"status": "row_missing"}
+        return resolve(root, at, **kwargs)
+
+    monkeypatch.setattr(delegate, "prepare_delegate_start_actor", subagent_runtime.prepare_delegate_start_actor)
+    monkeypatch.setattr(chat_chain, "resolve_row", read)
+    _, wake = _session_first_start(chain, monkeypatch, payload)
+    assert json.loads(wake)["status"] == "configured_session_started", wake
+    (_, invocation, request), = engine.of("run")
+    author = "child lead" if case in ("resolved", "proved_author") else "author not recorded"
+    body = owner_words.UNREAD_TARGET if case in ("unproved", "conflict") else words
+    assert f"[{author}: the message my human replied to, not my human's words · {address}]\n{body}" in request["prompt"]
+    sent = request["prompt"] + "\n" + request["instructions"]
+    assert sent.count(words) == int(body == words) and "Different historical words." not in sent
+    assert sent.count(approval) == 1 and sent.count(owner_words.UNREAD_TARGET) == int(body == owner_words.UNREAD_TARGET)
+    assert "Unproved caption" not in sent
+    observed = custody.invocation_record(rt.drive, invocation)
+    assert any(frame.startswith("reply:") for frame in observed["start_owner_evidence"]["frames"]) is (case == "resolved")
+    assert observed["work_order_fingerprint"] == hashlib.sha256(saved.encode()).hexdigest()
+    archive, reason = work_order_source_projection(payload, 0, len(saved), identity_drive=rt.drive)
+    assert not reason and archive["text"] == saved and json.dumps(payload, sort_keys=True) == saved_payload
+    _, restored = _session_first_start(chain, monkeypatch, payload)
+    assert json.loads(restored)["startup"]["physical_start"] == "not_repeated" and len(engine.of("run")) == 1
+
+
 def test_a_session_workspace_root_preserves_explicit_resource_and_leaf_scope(chain, monkeypatch):  # noqa: F811
     rt, parent, engine, sid = chain
     parent.task_metadata["resource_intent"] = {"kind": "explicit_none"}

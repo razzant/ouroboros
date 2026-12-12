@@ -719,13 +719,20 @@ function watchTaskControlMenu(anchor, menu) {
         if (event.type === 'scroll' && event.target?.nodeType === 1 && !event.target.contains(anchor)) return;
         // A late card fact can grow the feed while its reading-place keeper compensates the scroll. The menu
         // is still anchored at the same point; a deferred feed scroll from before opening is harmless too.
-        // The document itself keeps its page-level dismissal contract.
-        if (event.type === 'scroll' && event.target?.nodeType === 1 && anchor.isConnected) {
-            const now = anchor.getBoundingClientRect();
-            if (['top', 'right', 'bottom', 'left'].every(edge => Math.abs(now[edge] - openedAt[edge]) < 0.5)) return;
+        // That is measured on the scroll's frame, once: laid out inside a scroller's scroll event, the page can lose
+        // WebKit's scroll anchoring for that scroller. The document keeps its page-level dismissal.
+        if (event.type === 'scroll' && event.target?.nodeType === 1) {
+            moveFrame ||= requestAnimationFrame(() => {
+                moveFrame = 0;
+                const now = anchor.isConnected && anchor.getBoundingClientRect();
+                if (now && ['top', 'right', 'bottom', 'left'].every(edge => Math.abs(now[edge] - openedAt[edge]) < 0.5)) return;
+                if (isCurrentMenu()) closeTaskControlMenu();
+            });
+            return;
         }
         if (isCurrentMenu()) closeTaskControlMenu();
     };
+    let moveFrame = 0;
     document.addEventListener('scroll', closeForViewportChange, true);
     window.addEventListener('resize', closeForViewportChange);
 
@@ -739,6 +746,7 @@ function watchTaskControlMenu(anchor, menu) {
     observer.observe(anchor);
 
     return () => {
+        if (moveFrame && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(moveFrame);
         observer.takeRecords();
         observer.disconnect();
         document.removeEventListener('scroll', closeForViewportChange, true);

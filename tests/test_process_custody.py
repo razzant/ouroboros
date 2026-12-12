@@ -212,6 +212,8 @@ _PROCESS_KINDS = {
     "ouroboros/extension_process_runner.py::_child_process": "tracked command",
     "ouroboros/marketplace/isolated_deps.py::_run": "tracked command",
     "ouroboros/mermaid_check.py::run": "tracked command",  # one waited Node check, in the turn that sends the text
+    # The gate's one `git worktree add`: published through tracked_start, killed at its bound, retire_tracked measures it.
+    "ouroboros/preflight_runner.py::_add_hermetic_worktree": "tracked command",
     "ouroboros/remote_engines.py::run_tracked": "tracked command",  # one waited SSH step on the tunnel's session
     "ouroboros/remote_engines.py::_open_tunnel": "remote SSH master",
     "ouroboros/tools/shell_process.py::_tracked_subprocess_run": "tracked command",
@@ -224,7 +226,6 @@ _PROCESS_KINDS = {
     "supervisor/git_ops_reset.py::sync_runtime_dependencies": "tracked command",
     "supervisor/update_merge.py::_run_update_smoke": "tracked command",
     "ouroboros/delegate_named_evidence.py::scan_git_objects_batch": "waited helper",
-    "ouroboros/artifact_storage.py::_FirstClones._ask": "capture clone helper",
     "ouroboros/tools/github.py::_capture_stdout": "waited helper",
     "ouroboros/tools/vcs_read.py::_capture_read_git": "waited helper",
     "ouroboros/workspace_patch_capture.py::_append_git_output": "waited helper",
@@ -372,8 +373,6 @@ _STOPPERS = {
     "waited helper": ("waited: its call waits for it and kills it on a timeout or a failure",),
     "fast-import writer": ("waited: its staging context ends it on finish or error, with no timeout; a dead caller's "
                            "pipe ends it",),
-    "capture clone helper": ("waited: its capture's context kills and reaps it at the end, on a failure or past its "
-                             "answer bound; a dead caller's pipe ends it",),
     "contained run": ("lifeline: a gate or test run's container; its guardian ends members whose owner is gone",),
     "server generation": {
         "quit": ("launcher close: stop_agent",),

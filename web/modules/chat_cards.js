@@ -171,11 +171,12 @@ export function createChatCards({ frameNode, decorate = () => {}, composer = () 
         scrolling = false;
         if (pendingNear.size) flushNear();
     };
+    // Only noted here: the place is read on the frame (restTick), once however many scroll events the engine sends it,
+    // and no layout is read inside a scroll event (a read there would lay the page out again at each of them).
     const noteScroll = () => {
         if (destroyed || typeof requestAnimationFrame !== 'function') return;
         scrolling = true;
         restFrames = 0;
-        if (scrollRoot) lastScrollTop = scrollRoot.scrollTop || 0;
         if (!restRaf) restRaf = requestAnimationFrame(restTick);
     };
     const unbindScrollRoot = () => {

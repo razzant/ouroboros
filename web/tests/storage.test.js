@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import {
     announceSentence,
@@ -53,7 +54,8 @@ const free = { state: 'idle', plan: null, started_at: null, finished_at: null, d
 const response = (overrides = {}) => ({ count: null, counting: null, error: null, volume, retention_days: 7, free, ...overrides });
 const counting = (overrides = {}) => ({
     started_at: '2026-10-17T16:05:10Z', place: 'engine', current: 'projects', places_done: 1, places_total: 12,
-    bytes: 182 * GB, files: 1_200_000, done: [{ name: 'model_calls', bytes: 156 * GB, files: 9 }], ...overrides,
+    bytes: 182 * GB, files: 1_200_000, done: [{ name: 'model_calls', bytes: 156 * GB, files: 9, unreadable: 0 }], glance: [],
+    basis: 'allocated', ...overrides,
 });
 const NOW = new Date('2026-10-17T18:00:00');
 const AVOIDED = /At least|Excluded|System data|Junk|Clean\b|Prune|%/;
@@ -221,14 +223,151 @@ test('a running count shows its progress sentence, Stop and the measure action b
     // The work that runs now is the shared moving mark in the line's ink (web/modules/status_mark.js).
     assert.match(first.status, /<p class="storage-progress"[^>]*><span class="status-mark" aria-hidden="true" data-shape="moving" data-hue="ink"><i><\/i><i><\/i><i><\/i><\/span><span>Measuring/);
     assert.doesNotMatch(first.status, /chat-live-typing/);
-    assert.match(first.status, /storage-first-count[\s\S]*Model call records[\s\S]*156 GB/);
+    assert.match(first.status, /storage-measured[\s\S]*Model call records<\/span><span[^>]*>156 GB/);
     assert.deepEqual(first.measure, { label: 'Measuring…', busy: true });
     assert.equal(first.stop, true);
     const recount = renderStorage(response({ count: count(), counting: counting() }), { now: NOW });
     assert.match(recount.summary, /400 GB/);
-    assert.match(recount.status, /Measuring Agent engine/);
-    assert.doesNotMatch(recount.status, /storage-first-count/);
+    assert.match(recount.status, /Measuring Agent engine[\s\S]*storage-measured[\s\S]*Model call records[\s\S]*156 GB/,
+        'a repeat count lists its places too, under the saved count');
+    assert.doesNotMatch(recount.status, /400 GB|since/, 'the saved total and its growth stay out of the new slice');
     assert.deepEqual(renderStorage(response(), { pending: true }).measure, { label: 'Measuring…', busy: true });
+});
+
+test('a first look lists each folder on its own as it answers, marked and never summed; the count takes its row', () => {
+    const look = counting({ place: 'first_look', current: 'archives', places_done: 0, bytes: 0, files: 0, done: [],
+        glance: [{ name: 'task_results', bytes: 0.83 * GB, files: 4, unreadable: 0 },
+            { name: 'app_state', bytes: 2.1 * GB, files: 9, unreadable: 3 }, { name: 'later_place', bytes: 1, files: 1, unreadable: 0 }] });
+    const first = renderStorage(response({ counting: look }), { now: NOW });
+    assert.match(first.status, /First look at Archives\. You can leave this tab\./);
+    assert.doesNotMatch(first.status, /so far|of 12 places/, 'nothing is counted while the look runs');
+    assert.match(first.status, /data-place="task_results" data-first-look>\s*<span[^>]*>Task results and files · first look<\/span><span[^>]*>830 MB/);
+    assert.match(first.status, /App state · first look · some items could not be read<\/span><span[^>]*>2\.1 GB/);
+    assert.doesNotMatch(first.status, /later_place/, 'a place this page cannot name is left out');
+    assert.match(first.status, /First look: each folder on its own, so a file two folders share counts in both and these sizes do not add up\./);
+    const counted = counting({ place: 'archives', current: '', places_done: 3, bytes: 1.5 * GB, glance: look.glance,
+        done: [{ name: 'model_calls', bytes: 1.2 * GB, files: 9, unreadable: 0 }, { name: 'task_results', bytes: 0.3 * GB, files: 4, unreadable: 0 }] });
+    const order = [...renderStorage(response({ count: count(), counting: counted }), { now: NOW }).status.matchAll(/data-place="(\w+)"( data-first-look)?/g)]
+        .map(([, name, marked]) => `${name}${marked ? '*' : ''}`);
+    assert.deepEqual(order, ['task_results', 'app_state*', 'model_calls'], 'a counted place takes its first-look row in place');
+    assert.match(renderStorage(response({ counting: counted }), { now: NOW }).status, /task_results">\s*<span[^>]*>Task results and files<\/span><span[^>]*>300 MB/);
+    const plain = renderStorage(response({ counting: counting() }), { now: NOW }).status;
+    assert.doesNotMatch(plain, /first look|do not add up/, 'counted places alone carry no first-look words');
+    assert.match(renderStorage(response({ counting: counting({ place: '', current: '' }) }), { now: NOW }).status,
+        /<span>Measuring\. You can leave this tab\.<\/span>/, 'before the child names a place');
+    assert.match(renderStorage(response({ counting: counted }), { now: NOW }).status,
+        /<span>Measuring Archives · 1\.5 GB so far · 4 of 12 places\. You can leave this tab\.<\/span>/, 'as a place starts');
+});
+
+test('a look its turn ended shows what it read as not finished, in a plain size, until the count takes its row', () => {
+    const cut = { name: 'archives', bytes: 16 * GB, files: 3, unreadable: 0, partial: true };
+    const look = counting({ place: 'first_look', current: 'engine', places_done: 0, bytes: 0, files: 0, done: [],
+        glance: [cut, { name: 'app_state', bytes: 2.1 * GB, files: 9, unreadable: 3, partial: true }] });
+    const view = renderStorage(response({ counting: look }), { now: NOW });
+    assert.match(view.status, /data-place="archives" data-first-look>\s*<span[^>]*>Archives · first look · not finished<\/span><span[^>]*>16 GB<\/span>/);
+    assert.match(view.status, /App state · first look · not finished · some items could not be read<\/span><span[^>]*>2\.1 GB</);
+    assert.doesNotMatch(view.status, AVOIDED, 'a floor is said in words, never as a bound or a sign');
+    const counted = renderStorage(response({ counting: counting({ glance: [cut], done: [{ name: 'archives', bytes: 17 * GB, files: 4, unreadable: 0 }] }) }), { now: NOW });
+    assert.match(counted.status, /data-place="archives">\s*<span[^>]*>Archives<\/span><span[^>]*>17 GB/);
+    assert.doesNotMatch(counted.status, /not finished/, 'the count reads the place whole');
+    const attempt = { started_at: local('2026-10-17T16:05:10'), basis: 'allocated', glance: [cut], done: [] };
+    const stopped = renderStorage(response({ count: count(), attempt, error: { at: 'x', message: 'Stopped before it finished.', stopped: true } }), { now: NOW });
+    assert.match(stopped.status, /before it stopped:[\s\S]*Archives · first look · not finished<\/span><span[^>]*>16 GB/);
+});
+
+test('past its places a count adds only its progress: the saved count above holds them, its file sizes said once', () => {
+    const SIZES = /File sizes, not the space they take on disk\./g;
+    for (const basis of ['allocated', 'logical']) {
+        const outside = counting({ place: 'deleted_projects', current: 'Old project', places_done: 12, bytes: 3 * GB, basis,
+            glance: [{ name: 'archives', bytes: 16 * GB, files: 3, unreadable: 0 }] });
+        const view = renderStorage(response({ count: count({ basis }), counting: outside }), { now: NOW });
+        assert.match(view.status, /^<p class="storage-progress"[\s\S]*?<span>Measuring folders of deleted projects outside these places · Old project · 3\.0 GB so far\. You can leave this tab\.<\/span><\/p>$/,
+            `${basis}: the progress line alone`);
+        assert.doesNotMatch(view.status, /storage-measured|first look|Model call records/, `${basis}: the saved places are not listed again`);
+        const said = (view.summaryMeta + view.status + view.bar + view.places).match(SIZES) || [];
+        assert.equal(said.length, basis === 'logical' ? 1 : 0, `${basis}: said by the hero alone`);
+    }
+    // Its places saved under its own start while its child has not exited: the count above is this one.
+    const saving = counting({ place: '', current: '', places_done: 12, glance: [{ name: 'archives', bytes: 16 * GB, files: 3, unreadable: 0 }] });
+    const view = renderStorage(response({ count: count({ started_at: saving.started_at }), counting: saving }), { now: NOW });
+    assert.match(view.status, /^<p class="storage-progress"[\s\S]*?<span>Measuring\. You can leave this tab\.<\/span><\/p>$/);
+    assert.match(renderStorage(response({ count: count(), counting: saving }), { now: NOW }).status, /storage-measured[\s\S]*Model call records/,
+        'beside the count it followed, its rows stay');
+});
+
+test('a measured row wraps its long name, never its size', () => {
+    const css = readFileSync(new URL('../style.css', import.meta.url), 'utf8');
+    const rule = css.match(/\.storage-measured > li > :last-child \{([^}]*)\}/);
+    assert.ok(rule, 'the size, the last of a measured row\'s two spans, keeps its own rule');
+    assert.match(rule[1], /flex-shrink: 0;/);
+    assert.match(rule[1], /white-space: nowrap;/);
+    const { status } = renderStorage(response({ counting: counting() }), { now: NOW });
+    assert.match(status, /<li data-place="model_calls">\s*<span[^>]*>Model call records<\/span><span data-i18n-fmt="storage\.size">156 GB<\/span><\/li>/,
+        'the size is that last span');
+});
+
+test('an unfinished count that followed the saved one shows what it measured under its own start, apart from the saved count', () => {
+    const attempt = { started_at: local('2026-10-17T16:05:10'), basis: 'allocated',
+        glance: [{ name: 'archives', bytes: 16 * GB, files: 3, unreadable: 0 }], done: [{ name: 'model_calls', bytes: 157 * GB, files: 9, unreadable: 0 }] };
+    const stopped = renderStorage(response({ count: count(), attempt, error: { at: 'x', message: 'Stopped before it finished.', stopped: true } }), { now: NOW });
+    assert.match(stopped.summary, /400 GB/);
+    assert.match(stopped.status, /Stopped before it finished\. Showing the count from today at 15:40\.[\s\S]*Measured by the count started today at 16:05 before it stopped:[\s\S]*Archives · first look<\/span><span[^>]*>16 GB[\s\S]*Model call records<\/span><span[^>]*>157 GB/);
+    const restarted = renderStorage(response({ attempt }), { now: NOW });  // after a restart the server holds no error
+    assert.match(restarted.status, /Measuring reads file sizes only[\s\S]*Measured by the count started today at 16:05 before it stopped:/);
+    assert.equal(restarted.measure.label, 'Measure sizes');
+    assert.match(restarted.summary, /Not measured yet/, 'an unfinished count is never a total');
+    assert.doesNotMatch(renderStorage(response({ count: count(), counting: counting(), attempt }), { now: NOW }).status, /before it stopped/);
+});
+
+test('rows the disk refused say beside them, live or stopped, that a restart loses them; kept rows say nothing', () => {
+    const LOST = /These sizes could not be saved on disk, so a restart loses them\./;
+    const attempt = { started_at: local('2026-10-17T16:05:10'), basis: 'allocated', glance: [], done: [{ name: 'model_calls', bytes: 157 * GB, files: 9, unreadable: 0 }] };
+    const stopped = { at: 'x', message: 'Stopped before it finished.', stopped: true };
+    const live = renderStorage(response({ count: count(), counting: counting({ kept: false }) }), { now: NOW }).status;
+    assert.match(live, /Model call records<\/span><span[^>]*>156 GB<\/span><\/li><\/ul><p class="storage-meta"[^>]*>These sizes could not be saved/);
+    assert.match(renderStorage(response({ count: count(), attempt: { ...attempt, kept: false }, error: stopped }), { now: NOW }).status,
+        /before it stopped:[\s\S]*157 GB<\/span><\/li><\/ul><p class="storage-meta"[^>]*>These sizes could not be saved on disk, so a restart loses them\./);
+    assert.doesNotMatch(renderStorage(response({ count: count(), counting: counting() }), { now: NOW }).status, LOST);
+    assert.doesNotMatch(renderStorage(response({ count: count(), attempt, error: stopped }), { now: NOW }).status, LOST);
+    assert.doesNotMatch(renderStorage(response({ counting: counting({ kept: false, done: [] }) }), { now: NOW }).status, LOST,
+        'no rows, nothing to lose');
+});
+
+test('file sizes are said only for a logical basis, in the block whose figures they are; a stated allocated or no basis says nothing new', () => {
+    const SIZES = /File sizes, not the space they take on disk\./g;
+    const said = (html) => (html.match(SIZES) || []).length;
+    const stoppedError = { at: 'x', message: 'Stopped before it finished.', stopped: true };
+    const attempt = { started_at: local('2026-10-17T16:05:10'), basis: 'logical', done: [],
+        glance: [{ name: 'archives', bytes: 16 * GB, files: 3, unreadable: 2 }] };
+    const first = renderStorage(response({ count: count({ basis: 'logical', unreadable: 2 }) }), { now: NOW });
+    assert.equal(first.value, '400 GB', 'the figure stays the count\'s total, nothing minted into it');
+    assert.match(first.summaryMeta, /^<p class="dashboard-hero-meta"[^>]*>File sizes, not the space they take on disk\.<\/p>/);
+    assert.match(first.facts, /2 items could not be read\./, 'a floor stays a floor');
+    assert.equal(first.announce, 'Ouroboros uses 400 GB. File sizes, not the space they take on disk.');
+    assert.equal(said(first.status + first.bar + first.places), 0, 'said once, by the hero');
+    const fresh = renderStorage(response({ count: count(), counting: counting({ basis: 'logical' }) }), { now: NOW });
+    assert.equal(said(fresh.summaryMeta), 0, 'the saved allocated count keeps its own words');
+    assert.match(fresh.status, /182 GB so far[\s\S]*Model call records<\/span><span[^>]*>156 GB[\s\S]*File sizes, not the space/);
+    assert.equal(said(fresh.status), 1);
+    const back = renderStorage(response({ count: count({ basis: 'logical' }), counting: counting() }), { now: NOW });
+    assert.equal(said(back.summaryMeta), 1);
+    assert.equal(said(back.status), 0, 'an allocated count running beside it says nothing new');
+    const stopped = renderStorage(response({ count: count(), attempt, error: stoppedError }), { now: NOW });
+    assert.match(stopped.status, /before it stopped:[\s\S]*Archives · first look · some items could not be read<\/span><span[^>]*>16 GB[\s\S]*File sizes, not the space/);
+    assert.equal(said(stopped.summaryMeta + stopped.announce), 0);
+    for (const view of [renderStorage(response({ counting: counting({ basis: 'logical' }) }), { now: NOW }),
+        renderStorage(response({ attempt }), { now: NOW })]) {  // no full total: nothing stands as one
+        assert.equal(view.value, 'Not measured yet');
+        assert.equal(said(view.summaryMeta), 0);
+        assert.equal(said(view.status), 1);
+    }
+    assert.equal(said(renderStorage(null, { readFailed: true }).summary), 0);
+    const unstated = ({ basis, ...rest }) => rest;
+    for (const shown of [{ count: count(), counting: counting() }, { count: count(), attempt: { ...attempt, basis: 'allocated' }, error: stoppedError }]) {
+        const missing = Object.fromEntries(Object.entries(shown).map(([key, value]) => [key, key === 'error' ? value : unstated(value)]));
+        assert.deepEqual(renderStorage(response(missing), { now: NOW }), renderStorage(response(shown), { now: NOW }), 'a missing basis is never logical');
+        assert.equal(said(Object.values(renderStorage(response(shown), { now: NOW })).join('')), 0);
+    }
 });
 
 test('a stopped or failed count never replaces the saved one and says so; a first failure reads "Could not be counted"', () => {
@@ -287,6 +426,7 @@ test('titles and accessible names are fixed chrome: no size or name is minted pe
     const large = attributes(renderStorage(response({ count: count({ bytes: 9e12, places: count().places.map((row) => ({ ...row, bytes: row.bytes === null ? null : row.bytes * 23 })) }) }), { now: NOW }));
     assert.deepEqual(small, ['aria-label=Share of each group; sizes are listed below', 'aria-label=Groups of the bar']);
     assert.deepEqual(large, small);
+    assert.deepEqual(attributes(renderStorage(response({ count: count({ basis: 'logical' }), counting: counting({ basis: 'logical' }) }), { now: NOW })), small);
     for (const entry of small) assert.doesNotMatch(entry, /\d/, entry);
 });
 
@@ -318,30 +458,12 @@ test('each place says who removes it and how its last pass or change ended, unkn
         'Compression: 3 files compressed', 'an unreported saving is left out, never zero');
     assert.equal(removerLine([{ id: 'record_compression', state: 'pending', at, compressed: 1204, saved_bytes: 2.1e9 }], NOW),
         'Compression: 1,204 files compressed, 2.1 GB saved, in progress', 'an unfinished pass is said as such');
-    assert.equal(removerLine([{ id: 'evidence_packing', state: 'never', at: null }], NOW), 'Evidence packing: not run yet');
-    const seen = '2026-10-17T15:41:00Z';
-    assert.equal(removerLine([{ id: 'evidence_packing', state: 'running', at, observed_at: seen, last_error: { class: 'OSError', at } }], NOW),
-        `Evidence packing: running, seen ${whenLabel(seen, NOW)}`,
-        'when its process was looked at, never the row\'s last write; an earlier error does not speak over it');
-    assert.equal(removerLine([{ id: 'evidence_packing', state: 'unconfirmed', at, observed_at: seen, last_error: { class: 'OSError', at } }], NOW),
-        `Evidence packing: could not tell if it is running, looked ${whenLabel(seen, NOW)}`, 'unknown is neither running nor ended');
-    assert.equal(removerLine([{ id: 'evidence_packing', state: 'pending', at }], NOW), 'Evidence packing: waiting to continue');
-    assert.equal(removerLine([{ id: 'evidence_packing', state: 'pending', at, waiting: 3 }], NOW),
-        'Evidence packing: waiting to continue, 3 left');
-    assert.equal(removerLine([{ id: 'evidence_packing', state: 'pending', at, waiting: 3, index_retry: 'space' }], NOW),
-        'Evidence packing: waiting for disk space, 3 left');
-    assert.equal(removerLine([{ id: 'evidence_packing', state: 'pending', at, waiting: 0, index_retry: 'lock' }], NOW),
-        'Evidence packing: waiting for the archive index');
-    assert.equal(removerLine([{ id: 'evidence_packing', state: 'done', at, waiting: 0 }], NOW), 'Evidence packing: done');
-    assert.equal(removerLine([{ id: 'evidence_packing', state: 'done', at, waiting: 2 }], NOW),
-        'Evidence packing: pass finished, 2 still pending', 'a finished pass stands; its owed work waits');
-    assert.equal(removerLine([{ id: 'evidence_packing', state: 'pending', at, waiting: 2, last_error: { class: 'OSError', at } }], NOW),
-        `Evidence packing: stopped by an error (OSError, ${whenLabel(at, NOW)})`,
-        'a stopped pass keeps its error ahead of the waiting words');
-    assert.equal(removerLine([{ id: 'evidence_packing', state: 'done', at, waiting: 0, last_error: { class: 'OSError', at } }], NOW),
-        `Evidence packing: stopped by an error (OSError, ${whenLabel(at, NOW)})`, 'an error is never said as done');
-    assert.equal(removerLine([{ id: 'evidence_packing', state: 'unavailable', at: null }], NOW),
-        'Evidence packing: unknown, its record could not be read');
+    // A job's shared words: an error is what its line says, never done; an unreadable record is unknown, never zero.
+    assert.equal(removerLine([{ id: 'runtime_retirement', state: 'never', at: null }], NOW), 'Retirement: not run yet');
+    assert.equal(removerLine([{ id: 'runtime_retirement', state: 'done', at, last_error: { class: 'OSError', at } }], NOW),
+        `Retirement: stopped by an error (OSError, ${whenLabel(at, NOW)})`, 'an error is never said as done');
+    assert.equal(removerLine([{ id: 'runtime_retirement', state: 'unavailable', at: null }], NOW),
+        'Retirement: unknown, its record could not be read');
     // Another job keeps its own rule: a throw leaves its state, and the error is what its line says.
     assert.equal(removerLine([{ id: 'record_compression', state: 'running', at, last_error: { class: 'OSError', at } }], NOW),
         `Compression: stopped by an error (OSError, ${whenLabel(at, NOW)})`);

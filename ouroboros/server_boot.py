@@ -386,38 +386,61 @@ async def serve_host_service(root: pathlib.Path, boot: Any) -> None:
 
 async def serve_peer_door(root: pathlib.Path, boot: Any, *, supervisor_ready_event: Any = None,
                           repo_dir: Any = None) -> None:
-    """Start the dedicated peer letters door on the ASGI loop (POSIX only; failure logs and leaves main server up)."""
+    """Start the dedicated peer letters door on the ASGI loop, and arm its TLS door (failure logs and leaves main
+    server up)."""
+    from ouroboros.peer_door import arm_tls_door
     from ouroboros.peer_door import serve_peer_door as _serve_peer_door
 
     await _serve_peer_door(root, boot, supervisor_ready_event=supervisor_ready_event, repo_dir=repo_dir)
+    await arm_tls_door(root, boot, supervisor_ready_event=supervisor_ready_event, repo_dir=repo_dir)
 
 
 async def stop_embedded_services(boot: Any) -> None:
     """Shut down SSH channel holders, embedded ASGI listeners (Host Service and peer letters door) and sockets."""
     from contextlib import suppress
 
-    with suppress(Exception):
-        from ouroboros.peer_ssh_manager import stop_all_for_shutdown
+    from ouroboros import peer_door
 
-        await asyncio.to_thread(stop_all_for_shutdown, 3.0)
+    boot.peer_door_stopping = True  # the door's own done-callback must not stop SSH a second time
+    alive, stopped = None, False  # a raising or interrupted stop confirms nothing
+    try:
+        with suppress(Exception):
+            from ouroboros.peer_ssh_manager import stop_all_for_shutdown
 
-    for prefix in ("peer_door", "host_service"):
-        server = getattr(boot, f"{prefix}_server", None)
-        task = getattr(boot, f"{prefix}_task", None)
-        listener = getattr(boot, f"{prefix}_listener", None)
-        if server is not None:
-            with suppress(Exception):
-                server.should_exit = True
-        if task is not None:
+            alive = await asyncio.to_thread(stop_all_for_shutdown, 3.0)
+        try:
+            await _stop_embedded_server(boot, "peer_door")
+            stopped = True
+        except Exception as exc:  # noqa: BLE001 - the Host Service and the rest of shutdown still stop
+            # Text only: a record that kept the traceback would keep the stopped door's session alive with it.
+            log.warning("the peer letters door failed while stopping: %s", f"{type(exc).__name__}: {exc}")
+    finally:  # a Windows door (a loopback TCP port) is settled however the wait ended: held while ssh.exe may live
+        try:
+            await peer_door.stop_tls_door(boot, alive)  # its socket leaves the door folder before the plain one
+        finally:
+            listener = getattr(boot, "peer_door_listener", None)
+            if listener is not None and (stopped or peer_door.IS_WINDOWS):
+                with suppress(Exception):
+                    peer_door.settle_door_listener(listener, alive)
+    await _stop_embedded_server(boot, "host_service")
+    if (listener := getattr(boot, "host_service_listener", None)) is not None:
+        with suppress(Exception):
+            listener.close()
+
+
+async def _stop_embedded_server(boot: Any, prefix: str) -> None:
+    from contextlib import suppress
+
+    if (server := getattr(boot, f"{prefix}_server", None)) is not None:
+        with suppress(Exception):
+            server.should_exit = True
+    if (task := getattr(boot, f"{prefix}_task", None)) is not None:
+        with suppress(asyncio.CancelledError, asyncio.TimeoutError):
+            await asyncio.wait_for(task, timeout=5)
+        if not task.done():
+            task.cancel()
             with suppress(asyncio.CancelledError, asyncio.TimeoutError):
-                await asyncio.wait_for(task, timeout=5)
-            if not task.done():
-                task.cancel()
-                with suppress(asyncio.CancelledError, asyncio.TimeoutError):
-                    await asyncio.wait_for(task, timeout=2)
-        if listener is not None:
-            with suppress(Exception):
-                listener.close()
+                await asyncio.wait_for(task, timeout=2)
 
 
 def stop_extension_loop(timeout: float = 5.0) -> None:

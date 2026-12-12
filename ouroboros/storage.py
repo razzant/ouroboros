@@ -12,11 +12,20 @@ before that never touches it. ``StorageCount`` is the server's owner: it spawns 
 the maintenance-job seam, streams its lines, loads the saved file and re-reads it when its identity
 changes, and never walks on a server thread. ``gateway.storage`` mounts the routes.
 
+Before the places, the child takes a first look (``GLANCE_PHASE``): each place walked on its own for one short turn,
+a linked file counted in every place that holds it, nothing shared with the count, so its results are what they were
+without it; a place whose turn ends first gives what it read as a floor (``partial``), none when it read nothing, and
+a place whose folder another place holds gets no size, never zero. The server keeps a running count's look and
+finished places (``StorageCounter``; for the next server, ``ATTEMPT_FILE``, a file no walk counts) until its places
+stand in the saved count; one that ends first leaves them beside the saved count it followed, never summed or resumed.
+
 The same count sizes the folders deleted Projects left behind (``storage_deleted``): one inside a
 place as the place's walk passes through it, one outside every place afterwards, each saved as it
 ends, so Stop keeps the finished places and what it did not reach reads ``not_measured``.
 
-The walk reads directory entries and ``lstat`` sizes only, never file contents. Depth-first, it
+The walk reads directory entries and ``lstat`` sizes, and no file contents except each task container's
+(``source_handles/sources.sqlite``) source table, one read-only open per container: the count's write
+amplification, the bytes the kept sources amount to against the bytes the container files take. Depth-first, it
 keeps open only the folders on its current path; a link or junction is never counted and never
 followed (directory-relative no-follow opens where the platform has them, a by-path recheck just
 before each listing elsewhere); a vanished entry is empty; an unreadable entry adds one to
@@ -25,10 +34,10 @@ headline. Bytes are allocated (``st_blocks``) where the platform reports them, l
 (``basis`` says which; both are recorded); a multiply linked file counts once by its
 ``(device, inode)`` identity, which Windows listings lack, so there every linked file is asked
 by path (the honest total is the point; the cost is time inside a low-priority child). Every
-root's identity is collected first and a walk skips a folder that is another place's root, so
-the places sum to the headline whatever the roots nest like. Pacing is physical: one
-millisecond of sleep per 512 ``stat`` calls. A descriptor limit a very deep tree exhausts makes
-that subtree unreadable, counted as such; the walk goes on.
+root's path and identity are collected first and a walk skips a folder that is another place's root by either, even
+one created while the count runs, so the places sum to the headline whatever the roots nest like. Pacing is physical:
+one millisecond of sleep per 512 ``stat`` calls. A descriptor limit a very deep tree exhausts makes that subtree
+unreadable, counted as such; the walk goes on.
 
 ``--size-paths`` sizes only the directories named on stdin with the same walker (the free-space
 preview's sizing, ``storage_free``): one JSON string per line in, one JSON line per path out, so
@@ -45,12 +54,14 @@ import logging
 import os
 import pathlib
 import shutil
+import sqlite3
 import stat
 import sys
 import threading
 import time
 from typing import Any, Callable, Dict, List, Literal, Optional, Set, Tuple
 
+from ouroboros.task_source_store import SOURCE_CONTAINER_NAME, list_sources
 from ouroboros.utils import atomic_write_json, read_json_dict, utc_now_iso
 
 try:  # Python 3.11+
@@ -91,7 +102,11 @@ _NAMED_PARTS: Dict[str, Tuple[str, ...]] = {"engine": ("projects", "profiles")}
 _PACE_EVERY = 512  # stat calls between one-millisecond sleeps: pacing one disk, not judgment
 _PROGRESS_SEC = 0.25
 OUTSIDE_PHASE = "deleted_projects"  # a running count's ``place`` while it walks folders no place holds
-_LINE_BYTES = 65536
+GLANCE_PHASE = "first_look"  # a running count's ``place`` while it looks at each place on its own (``current``)
+ATTEMPT_FILE = pathlib.Path("state") / "storage_attempt.json"  # the server's alone (``StorageCounter``); never counted
+# The first look's one turn per place, in seconds: small places answer within it, a large one shows what it read by
+# then and costs the count only this, never a second walk of what the count reads; judgment, not a measured threshold.
+_GLANCE_TURN = 0.5
 
 # Directory-relative opening that never follows a link; without it the walk falls back to a
 # by-path check just before each listing.
@@ -160,11 +175,24 @@ class StorageCount(TypedDict):
     growth_since: NotRequired[str]
     growth_flag: NotRequired[Literal["unreadable"]]
     deleted_projects: NotRequired["StorageDeletedProjects"]  # absent on a count saved before it existed: not counted, never none
+    write_amplification: NotRequired[Optional["StorageWriteAmplification"]]  # None: no container was measured
+
+
+class StorageMeasured(TypedDict):
+    """A place a running or unfinished count has measured: ``bytes`` in the count's ``basis``, a floor when ``partial``
+    or ``unreadable`` is above zero. A place whose roots could not be listed at all has no row: unknown, never zero."""
+
+    name: str  # the place id
+    bytes: int
+    files: int
+    unreadable: int
+    partial: NotRequired[Literal[True]]  # a first look its turn ended: what it read by then
 
 
 class StorageCounting(TypedDict):
-    """A running count: where it is; ``done`` lists only finished places with a known size. In
-    ``OUTSIDE_PHASE`` ``current`` names the Project; ``bytes`` and ``files`` count those folders alone."""
+    """A running count: where it is (no ``place`` before the look, between it and the places, and after them); ``done``
+    lists only finished places with a known size. In ``OUTSIDE_PHASE`` ``current`` names the Project; ``bytes`` and
+    ``files`` count those folders alone. In ``GLANCE_PHASE`` ``current`` is the place looked at, nothing counted yet."""
 
     started_at: str
     place: str
@@ -173,17 +201,35 @@ class StorageCounting(TypedDict):
     places_total: int
     bytes: int
     files: int
-    done: List[StoragePart]  # `name` is the place id
+    done: List[StorageMeasured]
+    # The first look, in the order places finished it: each place on its own, so a file linked from another place counts
+    # in both and a row is not that place's share of the count, which gives each linked file to its first place. Rows
+    # do not add up to anything; never a ``done`` row. A place the count then cannot read at all loses its row.
+    glance: List[StorageMeasured]
+    basis: NotRequired[Literal["allocated", "logical"]]  # what row bytes count; from the child's first line
+    kept: NotRequired[Literal[False]]  # the disk refused its rows (``ATTEMPT_FILE``): a restart loses them
+
+
+class StorageAttempt(TypedDict):
+    """The first look and finished places of a count that ended before its places were saved (Stop, a failure, a
+    restart), as ``StorageCounting`` had them, while the saved count is the one it followed. Never a total."""
+
+    started_at: str  # the count's start, as its owner admitted it and the saved count would record it
+    basis: Literal["allocated", "logical"]
+    glance: List[StorageMeasured]
+    done: List[StorageMeasured]
+    kept: NotRequired[Literal[False]]  # as ``StorageCounting``'s: only on the server that holds the rows
 
 
 class StorageWriteAmplification(TypedDict):
-    """What context checkpoint writes cost on disk since ``state/storage_write_amp.json`` began
-    (``task_source_store.record_write_amp``): logical bytes written, bytes newly stored, their ratio."""
+    """A stock the count measured, not a running total of writes: the bytes the kept (not retired) sources of the
+    task containers it read amount to, the bytes those container files take on disk, their ratio, and how many
+    containers were read. A container the count could not read is left out and counted as unreadable."""
 
     logical_bytes: int
     stored_bytes: int
     ratio: float  # stored / logical
-    writes: int
+    containers: int
 
 
 class StorageError(TypedDict):
@@ -200,11 +246,13 @@ class StorageResponse(TypedDict):
     count: NotRequired[Optional[StorageCount]]
     counting: Optional[StorageCounting]
     error: Optional[StorageError]  # the last count's end; the saved count stays.
+    attempt: Optional[StorageAttempt]  # None while a count runs (``counting`` says it) or none followed the saved one
     volume: StorageVolume  # fresh at this read.
     retention_days: int
     free: "StorageFree"
     removers: Dict[str, List["StorageRemover"]]  # place id -> its removers, read on every answer (``storage_removers``)
-    write_amplification: NotRequired[Optional[StorageWriteAmplification]]  # None: nothing recorded or unreadable
+    write_amplification: NotRequired[Optional[StorageWriteAmplification]]  # None: no count measured it
+    crossed: NotRequired[Literal[True]]  # a count was admitted while this was read: no count's state here, read again
     started: NotRequired[bool]
     reason: NotRequired[str]  # why a free run did not start: preview_outdated | busy | unknown_group | unknown_item | not_offered | nothing_selected | selection_conflict | loss_not_accepted.
 
@@ -287,20 +335,36 @@ def _open_root(base: str, parts: Tuple[str, ...]) -> Tuple[str, Optional[int]]:
     return "open", fd
 
 
-class _Walk:
-    """What one count shares across its places: linked-file identities, the pacing counter and
-    the progress clock. ``skip`` maps the identities of folders other places own to those places;
-    ``marks`` holds the registered folders to attribute bytes to, and ``place`` is whose walk this is."""
+class _Spent(Exception):
+    """A first-look walk reached its ``until``. Not an ``OSError``, so the walk stops at once, closing what it holds,
+    instead of counting an unreadable entry; ``_walk_roots`` then answers what it read, with ``_Walk.spent`` set."""
 
-    def __init__(self, skip: Optional[Dict[Tuple[int, int], str]] = None, *, seen: Optional[Set[Tuple[int, int]]] = None,
+
+class _Walk:
+    """What one count shares across its places: linked-file identities, the pacing counter and the progress clock.
+    ``skip`` maps the identities of the places' root folders to their places and ``reserved`` their configured paths,
+    so a folder created at one while the count runs is that place's too; a walk passes over every one not ``place``'s,
+    whose walk this is, and over ``own``, the file the server rewrites while the count runs (``ATTEMPT_FILE``), and
+    its atomic write's copies. ``marks`` holds the registered folders to attribute bytes to; ``sources``, when given,
+    sums the task containers the walk passes (``_count_container``); ``until``, when given, is the clock reading from
+    which the walk stops before its next root or entry (the first look's turn), setting ``spent``."""
+
+    def __init__(self, skip: Optional[Dict[Tuple[int, int], str]] = None, reserved: Optional[Dict[str, str]] = None,
+                 own: str = "", *, seen: Optional[Set[Tuple[int, int]]] = None, until: Optional[float] = None,
                  marks: Optional[Dict[Tuple[int, int], FolderMark]] = None, place: Optional[str] = None,
-                 progress: Optional[Callable[[str, int, int], None]] = None,
+                 progress: Optional[Callable[[str, int, int], None]] = None, sources: Optional[List[int]] = None,
                  clock: Callable[[], float] = time.monotonic, sleep: Callable[[float], None] = time.sleep) -> None:
         self.skip = skip or {}
+        self.reserved = reserved or {}
+        self.own = own
+        self.copies = (os.path.join(os.path.dirname(own), f".{os.path.basename(own)}.tmp."),) if own else ()
         self.marks = marks or {}
         self.place = place
+        self.sources = sources
         self.seen: Set[Tuple[int, int]] = set() if seen is None else seen
         self.stats = 0
+        self.until = until
+        self.spent = False
         self._progress = progress
         self._clock, self._sleep = clock, sleep
         self._reported = clock()
@@ -309,6 +373,9 @@ class _Walk:
         self.stats += 1
         if self.stats % _PACE_EVERY == 0:
             self._sleep(0.001)
+        if self.until is not None and self._clock() >= self.until:
+            self.spent = True
+            raise _Spent
 
     def tick(self, current: str, counted: int, files: int) -> None:
         if self._progress is not None and self._clock() - self._reported >= _PROGRESS_SEC:
@@ -368,6 +435,7 @@ def _walk_roots(roots: List[Tuple[str, Tuple[str, ...]]], walk: _Walk, named: Tu
 
     try:
         for base, rel in roots:
+            walk.paced()  # a root's open is paced too, and a turn ends between roots: an empty one costs only its open
             status, fd = _open_root(base, rel)
             if status == "absent":
                 continue
@@ -391,8 +459,8 @@ def _walk_roots(roots: List[Tuple[str, Tuple[str, ...]]], walk: _Walk, named: Tu
                     continue
                 child = os.path.join(directory, entry.name)
                 try:
+                    walk.paced()  # before the stat, so a refused one, too, ends a turn spent
                     info = _listing_stat(entry, directory_fd)
-                    walk.paced()
                     if _is_reparse(info):
                         continue  # a link is never counted and its target never walked
                     if stat.S_ISDIR(info.st_mode):
@@ -402,9 +470,10 @@ def _walk_roots(roots: List[Tuple[str, Tuple[str, ...]]], walk: _Walk, named: Tu
                                 unread(marks)  # it changed into a link or a file while counting
                                 continue
                         identity = (info.st_dev, info.st_ino)
-                        if identity in walk.skip:  # another place's root: counted there
+                        holder = walk.skip.get(identity) or walk.reserved.get(os.path.normcase(child))
+                        if holder not in (None, walk.place):  # another place's root: counted there
                             for mark, _part in marks:
-                                mark.holds.add(walk.skip[identity])
+                                mark.holds.add(holder)
                             continue
                         name = part if level else (f"{root_name}/{entry.name}" if root_name else entry.name)
                         below = marks_below(marks, entry.name, walk.marks.get(identity), walk.place)
@@ -412,8 +481,8 @@ def _walk_roots(roots: List[Tuple[str, Tuple[str, ...]]], walk: _Walk, named: Tu
                                     if directory_fd is not None else None)
                         enter(child, child_fd, level + 1, name, below)
                         continue
-                    if not stat.S_ISREG(info.st_mode):
-                        continue
+                    if not stat.S_ISREG(info.st_mode) or child == walk.own or child.startswith(walk.copies):
+                        continue  # what the count's owner writes while it runs is never part of what it measures
                     if info.st_nlink != 1 and not info.st_ino:
                         # Windows listings carry no link count or inode: ask the file itself.
                         info = _path_stat(child)
@@ -432,11 +501,16 @@ def _walk_roots(roots: List[Tuple[str, Tuple[str, ...]]], walk: _Walk, named: Tu
                     account(part if level else (f"{root_name}/(files)" if root_name else "(files)"), size)
                     for mark, mark_part in marks:
                         mark.add(mark_part or "(files)", size)
+                    if (walk.sources is not None and entry.name == SOURCE_CONTAINER_NAME
+                            and os.path.basename(directory) == "source_handles"):
+                        _count_container(walk.sources, child, info.st_size)
                 except FileNotFoundError:
                     continue  # removed while counting: it holds nothing now
                 except OSError:
                     unread(marks)  # includes a folder swapped for a link before it opened
                 walk.tick(part, counted, files)
+    except _Spent:
+        pass  # the first look's turn is over: what it read stands, ``walk.spent`` says it is a floor
     finally:
         while frames:
             leave()
@@ -494,54 +568,81 @@ def _volume(path: Any) -> StorageVolume:
 
 def measure(data_root: Any, *, places: Optional[List[Dict[str, Any]]] = None, io_priority: str = "unchanged",
             progress: Optional[Callable[[Dict[str, Any]], None]] = None, keep: Callable[[StorageCount], None] = lambda _record: None,
+            started_at: Optional[str] = None,
             clock: Callable[[], float] = time.monotonic, sleep: Callable[[float], None] = time.sleep) -> StorageCount:
-    """One complete count of every place, then of the deleted Projects' folders no place holds (module
-    docstring); the record ``save_count`` keeps. PROGRESS, when given, receives a ``StorageCounting``-shaped
-    dict at most every 250 ms; KEEP the record as it stands once the places are done and after each outside folder."""
+    """The first look, then one complete count of every place, then of the deleted Projects' folders no place holds
+    (module docstring); the record ``save_count`` keeps. PROGRESS, when given, receives a ``StorageCounting``-shaped
+    dict as each place is entered, in the look too, at most every 250 ms within one and once all are done; KEEP the
+    record as it stands once the places are done and after each outside folder; STARTED_AT is the count's start as its
+    owner admitted it (now, when not given)."""
     root = os.path.realpath(os.fspath(data_root))
     if not os.path.isdir(root):
         raise StorageUnavailable("The data folder could not be found.")
     table = places if places is not None else place_roots(root)
-    began, started_at = clock(), utc_now_iso()
+    own = os.path.join(root, *ATTEMPT_FILE.parts)  # the server's file of this count (``_Walk``): never counted
+    began, started_at = clock(), started_at or utc_now_iso()
     try:
         volume_device = os.stat(root).st_dev
         basis: Literal["allocated", "logical"] = "allocated" if _allocated(os.stat(root)) is not None else "logical"
     except OSError:
         volume_device, basis = None, "logical"
-    # Every root's identity first: a walk skips a folder another place owns, and a root an earlier
-    # place already claims (two places resolving to one folder) is walked once, by that place.
+    # Every root's path and identity first: a walk skips a folder another place owns, and a root an earlier place
+    # already names or holds (two places resolving to one folder) is walked once, by that place.
     claimed: Dict[Tuple[int, int], str] = {}
-    resolved: List[Tuple[Dict[str, Any], List[Tuple[str, Tuple[str, ...]]], Set[Tuple[int, int]]]] = []
+    reserved: Dict[str, str] = {}  # every root's path, present or not
+    resolved: List[Tuple[Dict[str, Any], List[Tuple[str, Tuple[str, ...]]]]] = []
+    aliased: Set[str] = set()  # places a root of which is another place's folder: no first look of their own
     for row in table:
-        own: Set[Tuple[int, int]] = set()
         roots: List[Tuple[str, Tuple[str, ...]]] = []
         for base, parts in row["roots"]:
-            identity = _identity(os.path.join(base, *parts))
-            if identity is not None and identity in claimed:
+            path = os.path.join(base, *parts)
+            identity = _identity(path)
+            holder = reserved.get(os.path.normcase(path)) or (claimed.get(identity) if identity is not None else None)
+            if holder is not None:  # named or held already: walked once, by the place that came first
+                if holder != row["id"]:
+                    aliased.add(row["id"])
                 continue
+            reserved[os.path.normcase(path)] = row["id"]
             if identity is not None:
                 claimed[identity] = row["id"]
-                own.add(identity)
             roots.append((base, parts))
-        resolved.append((row, roots, own))
-    deleted_state, no_folder, folders = read_folders(root, volume_device)
-    marks = {mark.identity: mark for mark in folders if mark.identity is not None}
-    done: List[StoragePart] = []
+        resolved.append((row, roots))
+    done: List[StorageMeasured] = []
+    glance: List[StorageMeasured] = []
     totals = [0, 0]  # bytes and files of the finished places
 
     def report(place_id: str, base: List[int], named: str = "") -> Callable[[str, int, int], None]:
         def send(current: str, counted: int, files: int) -> None:
             if progress is not None:
                 progress({"started_at": started_at, "place": place_id, "current": named or current,
-                          "places_done": len(results), "places_total": len(table),
-                          "bytes": base[0] + counted, "files": base[1] + files, "done": list(done)})
+                          "places_done": len(results), "places_total": len(table), "bytes": base[0] + counted,
+                          "files": base[1] + files, "done": list(done), "glance": list(glance), "basis": basis})
         return send
 
     results: List[StoragePlace] = []
+    # The first look (module docstring): the count's nesting, but its own linked-file set, no marks and no containers.
+    for row, roots in resolved:
+        if row["id"] in aliased or row.get("undecided"):  # one another place holds, or none chosen: unknown, never zero
+            continue
+        report(GLANCE_PHASE, [0, 0], row["id"])("", 0, 0)  # named before its first listing
+        look = _Walk(claimed, reserved, own, place=row["id"], until=clock() + _GLANCE_TURN, clock=clock, sleep=sleep)
+        alone = _walk_roots(roots, look)
+        if alone["bytes"] is not None and (alone["files"] or not look.spent):  # a turn that read nothing: no size
+            glance.append({"name": row["id"], "bytes": alone["bytes"], "files": alone["files"],
+                           "unreadable": alone["unreadable"], **({"partial": True} if look.spent else {})})
+    # After the look, which uses no marks, and its rows, the last place's too: the registry stats every registered
+    # folder once, so a mount that hangs on `stat` delays the places, not the look; walk order (``outside_order``,
+    # below) cannot spare the count that.
+    report("", [0, 0])("", 0, 0)
+    deleted_state, no_folder, folders = read_folders(root, volume_device)
+    marks = {mark.identity: mark for mark in folders if mark.identity is not None}
     seen: Set[Tuple[int, int]] = set()  # linked files count once across the whole count
-    for row, roots, own in resolved:
-        walk = _Walk({identity: place for identity, place in claimed.items() if identity not in own},
-                     seen=seen, marks=marks, place=row["id"], progress=report(row["id"], totals), clock=clock, sleep=sleep)
+    sources = [0, 0, 0]  # the task containers the places hold: kept source bytes, container file bytes, containers
+    for row, roots in resolved:
+        send = report(row["id"], totals)
+        send("", 0, 0)  # named before its first listing, with the places finished so far
+        walk = _Walk(claimed, reserved, own, seen=seen, marks=marks, place=row["id"], progress=send, sources=sources,
+                     clock=clock, sleep=sleep)
         counted = _walk_roots(roots, walk, _NAMED_PARTS.get(row["id"], ()))
         same_volume = all(_same_device(os.path.join(base, *parts), volume_device) for base, parts in roots)
         place: StoragePlace = {"id": row["id"], "group": row["group"],
@@ -551,9 +652,13 @@ def measure(data_root: Any, *, places: Optional[List[Dict[str, Any]]] = None, io
             place.update(present=True, bytes=None, unreadable=place["unreadable"] + 1, undecided=row["undecided"])
         results.append(place)
         if place["bytes"] is not None:
-            done.append({"name": row["id"], "bytes": place["bytes"], "files": place["files"]})
+            done.append({"name": row["id"], "bytes": place["bytes"], "files": place["files"],
+                         "unreadable": place["unreadable"]})
+        else:  # unknown to the count, as the saved count will say: an earlier look is no size of it now
+            glance[:] = [looked for looked in glance if looked["name"] != row["id"]]
         totals[0] += counted["bytes"] or 0
         totals[1] += counted["files"]
+    report("", totals)("", 0, 0)  # every place's row, the last's too, before a save the disk may refuse
 
     def record() -> StorageCount:
         return {
@@ -569,10 +674,11 @@ def measure(data_root: Any, *, places: Optional[List[Dict[str, Any]]] = None, io
             "volume": _volume(root),
             "places": results,
             "deleted_projects": saved_folders(deleted_state, no_folder, folders),
+            "write_amplification": ({"logical_bytes": sources[0], "stored_bytes": sources[1],
+                                     "ratio": round(sources[1] / sources[0], 4), "containers": sources[2]}
+                                    if sources[0] > 0 else None),
         }
 
-    # Walk order only (``outside_order``); it cannot spare the count a disk that hangs on `stat`: read_folders stats every
-    # registered folder once, before the first place.
     outside = outside_order([mark for mark in folders if mark.state == "not_measured" and not mark.reached])
     if outside:
         keep(record())  # the places stand whatever an outside folder does next
@@ -581,7 +687,8 @@ def measure(data_root: Any, *, places: Optional[List[Dict[str, Any]]] = None, io
         if not mark.reached:
             send = report(OUTSIDE_PHASE, so_far, mark.projects[0]["name"])
             send("", 0, 0)  # said before its first listing: a disk that hangs there is named on screen
-            walked = _walk_roots([(mark.path, ())], _Walk(claimed, seen=seen, marks=marks, progress=send, clock=clock, sleep=sleep))
+            walked = _walk_roots([(mark.path, ())], _Walk(claimed, reserved, seen=seen, marks=marks, progress=send,
+                                                            clock=clock, sleep=sleep))
             so_far[0] += walked["bytes"] or 0
             so_far[1] += walked["files"]
             mark.reached = True
@@ -650,8 +757,8 @@ def _is_summary(value: Any) -> bool:
 
 
 def _summary(latest: Dict[str, Any]) -> Dict[str, Any]:
-    return {"finished_at": latest["finished_at"], "bytes": latest["bytes"], "files": latest["files"],
-            "unreadable": latest["unreadable"],
+    return {"finished_at": latest["finished_at"], "basis": latest.get("basis"), "bytes": latest["bytes"],
+            "files": latest["files"], "unreadable": latest["unreadable"],
             "places": [{"id": place["id"], "bytes": place.get("bytes"), "unreadable": place.get("unreadable", 0)}
                        for place in latest["places"]]}
 
@@ -668,15 +775,43 @@ def save_count(data_root: Any, latest: StorageCount) -> None:
     })
 
 
+def _sizes(rows: Any) -> List[StorageMeasured]:
+    """The ``StorageMeasured`` rows in ROWS; a row that is not a size is left out."""
+    facts = ("bytes", "files", "unreadable")
+    return [{"name": row["name"], **{fact: row[fact] for fact in facts},  # type: ignore[misc]
+             **({"partial": True} if row.get("partial") is True else {})}
+            for row in (rows if isinstance(rows, list) else [])
+            if isinstance(row, dict) and isinstance(row.get("name"), str)
+            and all(type(row.get(fact)) is int and row[fact] >= 0 for fact in facts)]
+
+
+def _attempt(source: Dict[str, Any]) -> Optional[StorageAttempt]:
+    """SOURCE's rows under its start and basis, a running count's or a kept file's; None without a row."""
+    if not isinstance(source.get("started_at"), str) or source.get("basis") not in ("allocated", "logical"):
+        return None
+    attempt: StorageAttempt = {"started_at": source["started_at"], "basis": source["basis"],
+                               "glance": _sizes(source.get("glance")), "done": _sizes(source.get("done"))}
+    return attempt if attempt["glance"] or attempt["done"] else None
+
+
+def load_attempt(data_root: Any, latest: Optional[Dict[str, Any]]) -> Optional[StorageAttempt]:
+    """The rows a server kept for an unfinished count (``ATTEMPT_FILE``) while LATEST, the saved count, is the one it
+    followed (``after``: its ``started_at``, null for none; an identity, never a clock order); else None."""
+    raw = read_json_dict(pathlib.Path(data_root) / ATTEMPT_FILE) or {}
+    followed = "after" in raw and raw["after"] == (latest.get("started_at") if latest else None)
+    return _attempt(raw) if followed and raw.get("_schema_version") == SCHEMA_VERSION else None
+
+
 def _growth(now: Any, then: Any) -> Optional[int]:
     return now - then if isinstance(now, int) and isinstance(then, int) else None
 
 
 def with_growth(latest: Dict[str, Any], previous: Optional[Dict[str, Any]]) -> StorageCount:
-    """LATEST with ``growth_bytes``/``growth_since`` against PREVIOUS on the total and on each
-    place both counts hold, flagged when either count had unreadable items there."""
+    """LATEST with ``growth_bytes``/``growth_since`` against PREVIOUS on the total and on each place both counts hold,
+    flagged when either had unreadable items there; none unless both name one ``basis`` (an old summary names none)."""
     count = {**latest, "places": [dict(place) for place in latest["places"]]}
-    if not previous or not isinstance(previous.get("finished_at"), str):
+    if (not previous or not isinstance(previous.get("finished_at"), str)
+            or not previous.get("basis") or previous["basis"] != latest.get("basis")):
         return count  # type: ignore[return-value]
     count["growth_bytes"] = _growth(latest.get("bytes"), previous.get("bytes"))
     count["growth_since"] = previous["finished_at"]
@@ -695,25 +830,35 @@ def with_growth(latest: Dict[str, Any], previous: Optional[Dict[str, Any]]) -> S
 
 # ---- the server half ------------------------------------------------------------------------
 
-def _write_amplification(data_root: Any) -> Optional[StorageWriteAmplification]:
-    """The recorded checkpoint write amplification, one small file read and no walk; ``None`` when nothing
-    was recorded or the record cannot be read as numbers (an unknown is never reported as zero)."""
-    from ouroboros.task_source_store import read_write_amp
-
+def write_amplification(count: Optional[Dict[str, Any]]) -> Optional[StorageWriteAmplification]:
+    """The write amplification a saved COUNT measured, no walk and no container read; ``None`` when there is no
+    count, it measured no container, or its figure cannot be read as numbers (an unknown is never zero)."""
     try:
-        recorded = read_write_amp(data_root)
-        if recorded is None or recorded["logical_bytes"] <= 0:
+        measured = (count or {}).get("write_amplification")
+        if not isinstance(measured, dict) or int(measured["logical_bytes"]) <= 0:
             return None
-        logical, stored = int(recorded["logical_bytes"]), int(recorded["stored_bytes"])
+        logical, stored = int(measured["logical_bytes"]), int(measured["stored_bytes"])
         return {"logical_bytes": logical, "stored_bytes": stored, "ratio": round(stored / logical, 4),
-                "writes": int(recorded["writes"])}
-    except (OSError, TypeError, ValueError, KeyError):
+                "containers": int(measured["containers"])}
+    except (TypeError, ValueError, KeyError):
         return None
 
 
+def _count_container(sources: List[int], path: str, stored: int) -> None:
+    """Add the task container at PATH (STORED bytes on disk) to the count's SOURCES: the sizes of its kept sources,
+    read in one read-only open. A container that cannot be read raises ``OSError``: the walk counts it unreadable."""
+    try:
+        rows = list_sources(None, os.path.basename(os.path.dirname(os.path.dirname(path))), container_path=path)
+    except (sqlite3.Error, ValueError) as exc:
+        raise OSError(f"task container unreadable: {exc}") from exc
+    sources[0] += sum(int(row["size"]) for row in rows)
+    sources[1] += stored
+    sources[2] += 1
+
+
 class StorageCounter:
-    """The server's count owner (module docstring): one child at a time, progress streamed from
-    its stdout, the saved file read when its identity changes, Stop and the exit census."""
+    """The server's count owner (module docstring): one child at a time, progress streamed from its stdout, the saved
+    file read when its identity changes, an unfinished count's rows (``_run``), Stop and the exit census."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
@@ -723,40 +868,57 @@ class StorageCounter:
         self._thread: Optional[threading.Thread] = None
         self._counting: Optional[StorageCounting] = None
         self._error: Optional[StorageError] = None
-        self._saved_key: Any = None
-        self._saved: Optional[Dict[str, Any]] = None
+        self._attempt: Optional[StorageAttempt] = None
+        self._counted_here = False  # True from its first count: ``_attempt`` answers, not the last server's file
+        self._refused = False  # the disk refused the rows this server shows (``_run``): they answer ``kept: false``
+        self._saved: Tuple[Any, Optional[Dict[str, Any]]] = (None, None)  # the file's identity and what it held
 
     def saved(self, data_root: Any) -> Optional[Dict[str, Any]]:
-        """The saved file, re-read only when its path or identity changed (one ``stat``)."""
+        """The saved file, re-read only when its path or identity changed (one ``stat``). No lock: neither Stop nor a
+        count's end waits for a slow disk, and the pair is replaced whole, so a reader sees one file's."""
         path = pathlib.Path(data_root) / MEASUREMENT_FILE
         try:
             info = path.stat()
             key = (str(path), info.st_mtime_ns, info.st_size)
         except OSError:
             key = (str(path), None, None)
-        with self._lock:
-            if key != self._saved_key:
-                self._saved_key, self._saved = key, (load_saved(data_root) if key[1] is not None else None)
-            return self._saved
+        known, saved = self._saved
+        if key != known:
+            saved = load_saved(data_root) if key[1] is not None else None
+            self._saved = (key, saved)
+        return saved
 
     def projection(self, data_root: Any, *, count_token: Optional[str] = None,
                    free: Optional[Any] = None) -> StorageResponse:
-        """Passive: the saved count with growth, the running count, the last error, fresh free space,
-        the free-space tray (``free``: a ``storage_free.FreeSpace``, the module's own by default) and
-        each place's removers; ``count_token`` equal to the latest ``finished_at`` omits the unchanged count."""
+        """Passive: the saved count with growth, the running count, the last error, an unfinished count's rows, fresh
+        free space, the free-space tray (``free``: a ``storage_free.FreeSpace``, the module's own by default) and each
+        place's removers; ``count_token`` equal to the latest ``finished_at`` omits the unchanged count. The state comes
+        before the saved file, which a count it shows ended has written: no answer pairs that end with an older one. A
+        count admitted while it reads replaces that state and owns the rows' file: the answer then carries no count's
+        state and says ``crossed``, so a page keeps what it shows and reads again."""
         from ouroboros import storage_free, storage_removers
 
-        saved = self.saved(data_root)
-        latest = with_growth(saved["latest"], saved["previous"]) if saved else None
         with self._lock:
             counting = dict(self._counting) if self._counting else None
             error = dict(self._error) if self._error else None
+            attempt: Optional[Dict[str, Any]] = dict(self._attempt) if self._attempt else None
+            counted_here, refused, admitted = self._counted_here, self._refused, self._thread
+        saved = self.saved(data_root)
+        latest = with_growth(saved["latest"], saved["previous"]) if saved else None
+        if not counted_here:  # no count here yet: what the last server kept
+            attempt = load_attempt(data_root, saved["latest"] if saved else None)  # type: ignore[assignment]
+        shown = counting or attempt
+        if refused and shown:
+            shown["kept"] = False
         response: StorageResponse = {  # type: ignore[typeddict-item]
-            "counting": counting, "error": error, "volume": _volume(data_root),
+            "counting": counting, "error": error, "volume": _volume(data_root), "attempt": attempt,
             "retention_days": _retention_days(), "free": (free or storage_free.free).projection(data_root),
             "removers": storage_removers.place_removers(data_root, recent=True),  # 1 s polls share one engine read
-            "write_amplification": _write_amplification(data_root),
+            "write_amplification": write_amplification(saved["latest"] if saved else None),
         }
+        with self._lock:  # after the last read, a slow one too: each admission is its own thread (``start``)
+            if self._thread is not admitted:
+                response.update({"counting": None, "error": None, "attempt": None, "crossed": True})
         if not (latest and count_token and count_token == latest["finished_at"]):
             response["count"] = latest
         return response
@@ -771,17 +933,19 @@ class StorageCounter:
             self._cancel = False
             self._error = None
             self._counting = {"started_at": utc_now_iso(), "place": "", "current": "", "places_done": 0,
-                              "places_total": len(PLACES), "bytes": 0, "files": 0, "done": []}
+                              "places_total": len(PLACES), "bytes": 0, "files": 0, "done": [], "glance": []}
             try:
                 self._thread.start()
             except RuntimeError:
                 self._counting, self._thread = None, None
                 self._error = {"at": utc_now_iso(), "message": "The count could not be started.", "stopped": False}
                 return False
+            self._attempt, self._counted_here, self._refused = None, True, False  # its rows replace any kept before
         return True
 
     def cancel(self) -> bool:
-        """Kill the running child; False when nothing runs. The saved count stays."""
+        """Signal the running child to die at once, reading no disk; False when nothing runs. The count ends when the
+        child exits, which a call blocked on a hung disk delays until the system returns it; the saved count stays."""
         with self._lock:
             if self._thread is None or not self._thread.is_alive():
                 return False
@@ -791,7 +955,7 @@ class StorageCounter:
         return True
 
     def stop(self) -> None:
-        self._stopped.set()  # never under the lock a page read holds across the saved file: Panic must not wait
+        self._stopped.set()  # without the lock: Panic waits for no other holder of it
         self._signal(self._process)  # the run thread publishes its child, then rechecks Stop
 
     def live_children(self) -> list:
@@ -814,6 +978,32 @@ class StorageCounter:
         final: Dict[str, Any] = {}
         exit_code: Optional[int] = None
         failure = ""
+        started_at = (self._counting or {}).get("started_at") or utc_now_iso()  # set before this thread ran (``start``)
+        saved = self.saved(data_root)
+        after = saved["latest"]["started_at"] if saved else None  # the saved count this one follows
+        held: List[Any] = [()]  # what ATTEMPT_FILE holds of this count: not known yet
+
+        def keep(attempt: Optional[StorageAttempt]) -> None:
+            """ATTEMPT on disk for the next server (``load_attempt``), or no file, whenever the file holds other rows: a
+            refused write removes the older rows if the disk lets it (else a restart shows the last rows it took) and
+            is tried again with each line and at the end; until one takes, the rows shown here say ``kept: false``."""
+            try:
+                if attempt is not None and attempt != held[0]:
+                    atomic_write_json(data_root / ATTEMPT_FILE, {"_schema_version": SCHEMA_VERSION, **attempt,
+                                                                 "after": after})
+                elif attempt is None and held[0] is not None:
+                    (data_root / ATTEMPT_FILE).unlink(missing_ok=True)
+                held[0] = attempt
+            except OSError:
+                if not self._refused:  # logged once, not on every line refused again
+                    log.warning("Storage: an unfinished count's sizes could not be kept on disk", exc_info=True)
+                with contextlib.suppress(OSError):
+                    (data_root / ATTEMPT_FILE).unlink(missing_ok=True)
+                    held[0] = None
+            with self._lock:
+                self._refused = attempt is not None and attempt != held[0]
+
+        keep(None)  # the last unfinished count's rows end as this one starts
 
         def on_line(raw: bytes) -> None:
             try:
@@ -824,15 +1014,18 @@ class StorageCounter:
                 return
             if line.get("event") == "progress":
                 with self._lock:
-                    if self._counting is not None:
-                        self._counting = {**self._counting, **{key: line[key] for key in StorageCounting.__annotations__
-                                                               if key in line and key != "started_at"}}
+                    if self._counting is None:
+                        return
+                    self._counting = {**self._counting, **{key: line[key] for key in StorageCounting.__annotations__
+                                                           if key in line and key not in ("started_at", "kept")}}
+                    attempt = _attempt(self._counting)  # type: ignore[arg-type]
+                keep(attempt)  # on disk as the rows change: a server that stops or dies meanwhile leaves them
             elif "status" in line:
                 final.update(line)
 
         try:
             if not self._stopped.is_set():  # admitted as Stop landed: spawn nothing after it
-                process = spawn_maintenance_job(data_root, repo_dir, PURPOSE)
+                process = spawn_maintenance_job(data_root, repo_dir, PURPOSE, args=("--started-at", started_at))
                 self._process = process  # no lock: Stop and Cancel set their flag, then read this; the check below reads theirs
                 if self._cancel or self._stopped.is_set():
                     self._signal(process)
@@ -851,8 +1044,12 @@ class StorageCounter:
             message = str(final.get("message") or "") if final.get("status") == "failed" else ""
             phase, error = "failed", {"at": utc_now_iso(), "stopped": False,
                                       "message": message or "The count ended without a result."}
-        with self._lock:
-            self._counting, self._error = None, error
+        saved = self.saved(data_root)
+        settled = final.get("status") == "finished" or bool(saved and saved["latest"]["started_at"] == started_at)
+        with self._lock:  # its rows stay here whether or not the disk took them, until a count replaces them
+            attempt = None if settled else _attempt(self._counting or {})  # type: ignore[arg-type]
+            self._counting, self._error, self._attempt = None, error, attempt
+        keep(attempt)  # once its places stand in the saved count, nothing of it stays beside them
         self._record(data_root, phase, exit_code, time.monotonic() - started, final, failure)
 
     @staticmethod
@@ -961,6 +1158,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--custody-session", default="")
     parser.add_argument("--size-paths", action="store_true",
                         help="size only the directories named one per line on stdin; save nothing")
+    parser.add_argument("--started-at", default="", help="the count's start as its owner admitted it")
     args = parser.parse_args(argv)
     root = pathlib.Path(args.data_root).resolve()
     os.environ["OUROBOROS_DATA_DIR"] = str(root)
@@ -985,7 +1183,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             except OSError as exc:
                 raise StorageUnavailable(f"The count could not be saved: {type(exc).__name__}.") from exc
 
-        latest = measure(root, io_priority=io_priority, keep=keep, progress=lambda facts: _emit({"event": "progress", **facts}))
+        latest = measure(root, io_priority=io_priority, keep=keep, started_at=args.started_at or None,
+                         progress=lambda facts: _emit({"event": "progress", **facts}))
         keep(latest)
         _emit({"status": "finished", "finished_at": latest["finished_at"], "bytes": latest["bytes"],
                "files": latest["files"], "unreadable": latest["unreadable"],
@@ -1000,14 +1199,18 @@ def main(argv: Optional[List[str]] = None) -> int:
 
 
 __all__ = [
+    "ATTEMPT_FILE",
     "ENGINE_DIR",
+    "GLANCE_PHASE",
     "GROUPS",
     "MEASUREMENT_FILE",
     "PLACES",
+    "StorageAttempt",
     "StorageCount",
     "StorageCounter",
     "StorageCounting",
     "StorageError",
+    "StorageMeasured",
     "StoragePart",
     "StoragePlace",
     "StorageResponse",
@@ -1015,6 +1218,7 @@ __all__ = [
     "StorageUnavailable",
     "StorageVolume",
     "count",
+    "load_attempt",
     "load_saved",
     "measure",
     "place_roots",

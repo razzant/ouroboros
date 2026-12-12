@@ -71,7 +71,7 @@ def test_first_count_progress_does_not_call_an_undecided_folder_zero(tmp_path):
                     clock=lambda: float(next(ticks)))
     assert _row(count, "project_folders")["bytes"] is None
     assert progress and any(row["places_done"] == 1 for row in progress)
-    assert all(part["name"] != "project_folders" for row in progress for part in row["done"])
+    assert all(part["name"] != "project_folders" for row in progress for part in row["done"] + row["glance"])
 
 
 @pytest.fixture(params=["openat", "by-path"])
@@ -254,27 +254,34 @@ def test_a_root_that_cannot_be_listed_is_unknown_never_zero(tmp_path, walk):
 
 
 def test_a_folder_vanishing_mid_walk_counts_as_empty(tmp_path, monkeypatch, walk):
+    """The folder goes between the count's own ``stat`` of it and its listing: the first look, which walks the same
+    code earlier, ends before its first entry, so the count's walk meets the removal."""
+    monkeypatch.setattr(storage, "_GLANCE_TURN", 0.0)
     data = tmp_path / "data"
     victim = data / "task_results" / "victim"
     _write(victim / "gone.bin", 40)
     _write(data / "task_results" / "own.bin", 3)
-    real = storage._listing_stat
+    real, entered, vanished = storage._listing_stat, [], []
 
     def vanish_after_stat(entry, directory_fd):
         info = real(entry, directory_fd)
         if entry.name == "victim" and victim.exists():
+            vanished.append(entered[-1]["place"])  # the walk that met it
             (victim / "gone.bin").unlink()
             victim.rmdir()
         return info
 
     monkeypatch.setattr(storage, "_listing_stat", vanish_after_stat)
-    row = _row(_count(data), "task_results")
+    row = _row(measure(data, places=_table(data), progress=entered.append, sleep=lambda _s: None), "task_results")
+    assert vanished == ["task_results"], "removed during the count's own walk"
     assert (row["logical_bytes"], row["files"], row["unreadable"]) == (3, 1, 0)
 
 
 def _swap_mid_walk(tmp_path, monkeypatch, listing=lambda info: info):
     """Count ``task_results`` while its folder ``victim`` turns into a link to an outside folder just
-    after the walk read its listing entry; LISTING shapes what that entry reports."""
+    after the walk read its listing entry; LISTING shapes what that entry reports. The first look, which walks the
+    same code earlier, ends before its first ``stat``, so the swap meets the count's own walk."""
+    monkeypatch.setattr(storage, "_GLANCE_TURN", 0.0)
     data, outside = tmp_path / "data", tmp_path / "outside"
     _write(outside / "secret.bin", 100)
     victim = data / "task_results" / "victim"
@@ -335,7 +342,7 @@ def test_first_count_saves_latest_only_then_previous_with_growth(tmp_path):
     save_count(data, second)
     saved = load_saved(data)
     assert saved["previous"]["finished_at"] == first["finished_at"]
-    assert set(saved["previous"]) == {"finished_at", "bytes", "files", "unreadable", "places"}
+    assert set(saved["previous"]) == {"finished_at", "basis", "bytes", "files", "unreadable", "places"}
     count = with_growth(saved["latest"], saved["previous"])
     assert count["growth_since"] == first["finished_at"]
     assert count["growth_bytes"] == second["bytes"] - first["bytes"]
@@ -348,6 +355,31 @@ def test_first_count_saves_latest_only_then_previous_with_growth(tmp_path):
     third = _count(data)
     save_count(data, third)
     assert load_saved(data)["previous"]["finished_at"] == second["finished_at"], "only the last two counts are kept"
+
+
+def test_growth_is_said_only_between_counts_of_one_basis(tmp_path):
+    """Blocks on disk and file sizes are two measures of one tree: across a change of ``basis`` there is no growth, on
+    the total or on a place, for the page and the mind alike; a summary an older body saved names no basis, so it is
+    of none known and an unchanged file never grows or shrinks by its blocks."""
+    from ouroboros.context_runtime_facts import storage_fact
+
+    data = tmp_path / "data"
+    _write(data / "observability" / "a.bin", 1)
+    first = _count(data)
+    save_count(data, first)
+    save_count(data, {**_count(data), "basis": "logical" if first["basis"] == "allocated" else "allocated"})
+    saved = load_saved(data)
+    assert saved["previous"]["basis"] == first["basis"]
+    switched = with_growth(saved["latest"], saved["previous"])
+    assert "growth_bytes" not in switched and not any("growth_bytes" in place for place in switched["places"])
+    assert with_growth({**saved["latest"], "basis": first["basis"]}, saved["previous"])["growth_since"] == first["finished_at"]
+    unnamed = {key: value for key, value in saved["previous"].items() if key != "basis"}
+    for basis in ("allocated", "logical"):
+        assert "growth_bytes" not in with_growth({**saved["latest"], "basis": basis}, unnamed)
+    path = data / storage.MEASUREMENT_FILE
+    path.write_text(json.dumps({**json.loads(path.read_text(encoding="utf-8")), "previous": unnamed}), encoding="utf-8")
+    fact = storage_fact(data)
+    assert fact["counted_at"] == saved["latest"]["finished_at"] and fact["previous_at"] is fact["growth_bytes"] is None
 
 
 def test_a_count_that_raises_or_cannot_write_leaves_the_file_byte_identical(tmp_path, monkeypatch):
@@ -385,22 +417,39 @@ def test_a_corrupt_or_foreign_file_is_no_count_yet(tmp_path, content):
     assert projection["count"] is None and projection["error"] is None and projection["counting"] is None
 
 
-def test_the_projection_carries_recorded_checkpoint_write_amplification_and_none_when_unknown(tmp_path):
-    """Passive: one small file read. Nothing recorded, or a record that is not numbers, is None, never zero."""
-    from ouroboros import artifacts
-    from ouroboros.task_source_store import WRITE_AMP_RELPATH
+def test_the_projection_carries_the_counted_container_write_amplification_and_none_before_a_count(tmp_path):
+    """The owner's count reads every task container it walks past: the bytes its kept (not retired) sources amount to
+    against the bytes the container file takes. GET answers the saved figure, and the mind's storage fact reads the
+    same one; before a count it is None, never zero, and no checkpoint write records anything. A container the count
+    cannot read is left out and counted as an unreadable item."""
+    from ouroboros import artifacts, context_runtime_facts
+    from ouroboros import task_source_store as tss
 
     data = tmp_path / "data"
     (data / "state").mkdir(parents=True)
-    assert StorageCounter().projection(data)["write_amplification"] is None
     payload = b'{"checkpoint":1,"messages":["' + b"m" * 4096 + b'"]}'
-    artifacts.store_actor_source_bytes(data, "task-amp", category="context_checkpoints", source_id="ordinary-memory",
-                                       data=payload, extension="json")
-    amp = StorageCounter().projection(data)["write_amplification"]
-    assert amp["logical_bytes"] == len(payload) and amp["writes"] == 1 and amp["stored_bytes"] > 0
-    assert amp["ratio"] == round(amp["stored_bytes"] / amp["logical_bytes"], 4) > 0
-    (data / WRITE_AMP_RELPATH).write_text('{"writes": 1, "logical_bytes": "many", "stored_bytes": 1}', encoding="utf-8")
+    tasks = ("task-amp-a", "task-amp-b")
+    for task in tasks:
+        artifacts.store_actor_source_bytes(data, task, category="context_checkpoints", source_id="ordinary-memory",
+                                           data=payload, extension="json")
+    retired = "source_handles/context_checkpoints/retired.json"
+    tss.put_source(data, tasks[0], retired, b'{"old":' + b"1" * 2048 + b"}", category="context_checkpoints",
+                   source_id="old")
+    assert tss.retire_source(data, tasks[0], retired, reason="test")
     assert StorageCounter().projection(data)["write_amplification"] is None
+    assert not (data / "state" / "storage_write_amp.json").exists()
+    damaged = tss.container_path_for_task(data, "task-amp-damaged")
+    damaged.parent.mkdir(parents=True)
+    damaged.write_bytes(b"not a database at all" * 64)
+
+    save_count(data, _count(data))
+    amp = StorageCounter().projection(data)["write_amplification"]
+    stored = sum(tss.container_path_for_task(data, task).stat().st_size for task in tasks)
+    logical = len(payload) * len(tasks)
+    assert amp == {"logical_bytes": logical, "stored_bytes": stored, "ratio": round(stored / logical, 4), "containers": 2}
+    assert load_saved(data)["latest"]["unreadable"] == 1  # the damaged container, left out of the figure
+    assert context_runtime_facts.storage_fact(data)["write_amplification"] == amp
+    assert not (data / "state" / "storage_write_amp.json").exists()
 
 
 @pytest.mark.parametrize("previous", [{}, 7, {"finished_at": "2026-10-16T15:10:05Z", "bytes": 1, "files": 1, "unreadable": 0, "places": [{"id": 3}]}])
@@ -505,7 +554,7 @@ def test_get_projection_is_passive_and_fresh_free_space_is_read_each_time(tmp_pa
     for projection in projections:
         assert projection == {"counting": None, "error": None, "volume": projection["volume"], "retention_days": projection["retention_days"],
                               "count": None, "free": projection["free"], "removers": projection["removers"],
-                              "write_amplification": None}
+                              "write_amplification": None, "attempt": None}
         assert projection["removers"]["app_state"][0] == {"id": "runtime_retirement", "state": "never", "at": None}
         assert projection["free"]["state"] == "idle"
         assert isinstance(projection["volume"]["free_bytes"], int) and isinstance(projection["retention_days"], int)
@@ -695,10 +744,10 @@ def test_stop_reaches_a_child_spawned_moments_before(tmp_path, monkeypatch, pres
     assert counter.projection(data)["error"]["stopped"] is True
 
 
-def test_stop_never_waits_for_a_page_read_holding_the_lock(tmp_path, monkeypatch):
+def test_stop_never_waits_for_a_page_read_of_a_slow_disk(tmp_path, monkeypatch):
     """Panic calls Stop on its own thread before any worker or engine request (``execute_panic_stop``). A page read
-    holding the lock across the saved file (a slow disk) from the moment the spawn returns delays neither the child's
-    publication, nor Stop, nor the kill, and the count settles as stopped once the read lets go."""
+    stalled on the saved file (a slow disk) once the child runs holds no lock: Cancel and Stop return at once, the
+    child is signalled before the read lets go, and the count settles as stopped."""
     import ouroboros.startup_historical_audit as audit
 
     data = tmp_path / "data"
@@ -709,7 +758,7 @@ def test_stop_never_waits_for_a_page_read_holding_the_lock(tmp_path, monkeypatch
     counter = StorageCounter()
     reading, release = threading.Event(), threading.Event()
     real_load, fake_spawn = storage.load_saved, audit.spawn_maintenance_job
-    pool = concurrent.futures.ThreadPoolExecutor(max_workers=2)
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=3)
     reads = []
 
     def slow_disk(root):
@@ -719,11 +768,13 @@ def test_stop_never_waits_for_a_page_read_holding_the_lock(tmp_path, monkeypatch
 
     def spawn_then_a_page_read_stalls(*args, **kwargs):
         child = fake_spawn(*args, **kwargs)  # the child exists from here on
-        reads.append(pool.submit(counter.projection, data))  # a new file identity: the read holds the lock across it
+        monkeypatch.setattr(storage, "load_saved", slow_disk)
+        saved_file = data / storage.MEASUREMENT_FILE
+        os.utime(saved_file, ns=(saved_file.stat().st_atime_ns, saved_file.stat().st_mtime_ns + 10**9))
+        reads.append(pool.submit(counter.projection, data))  # a new file identity: the page reads it again
         assert reading.wait(10)
         return child
 
-    monkeypatch.setattr(storage, "load_saved", slow_disk)
     monkeypatch.setattr(audit, "spawn_maintenance_job", spawn_then_a_page_read_stalls)
     try:
         assert counter.start(data, tmp_path) is True
@@ -731,20 +782,50 @@ def test_stop_never_waits_for_a_page_read_holding_the_lock(tmp_path, monkeypatch
         while time.monotonic() < deadline and not (spawned and counter._process is spawned[0][3]):
             time.sleep(0.01)  # the run thread publishes the child right after the spawn returns, with no lock
         child = spawned[0][3]
-        assert counter._process is child and counter._lock.locked(), "published while the read holds the lock"
-        pool.submit(counter.stop).result(timeout=5)  # blocked direction: Stop returns while the read holds the lock
-        assert child._killed.is_set() and counter._lock.locked(), "the child is signalled before the read lets go"
+        assert reading.is_set() and not counter._lock.locked(), "the stalled read holds no lock"
+        assert pool.submit(counter.cancel).result(timeout=5) is True and child._killed.is_set()
+        pool.submit(counter.stop).result(timeout=5)  # Panic's Stop returns while the read is stalled too
+        assert not reads[0].done(), "both returned before the read let go"
     finally:
         release.set()
         hold.set()
         pool.shutdown(wait=True)
     assert reads[0].result()["count"] is not None, "the read itself completes"
     _join(counter)
-    projection = counter.projection(data)  # still-working direction: the stop settles exactly as an ordinary one
+    projection = counter.projection(data)  # the stop settles exactly as an ordinary one
     assert projection["counting"] is None and projection["error"]["stopped"] is True
     rows = (data / "logs" / "supervisor.jsonl").read_text(encoding="utf-8").splitlines()
     assert [json.loads(line)["phase"] for line in rows] == ["stopped"]
     assert counter.start(data, tmp_path) is False, "after Stop nothing starts"
+
+
+def test_a_slow_disk_can_hold_the_start_never_stop(tmp_path, monkeypatch):
+    """The run thread reads the saved count it follows before it spawns: a stalled read holds the start, while Stop
+    returns at once and, once the read lets go, nothing is spawned and the count ends as stopped."""
+    data = tmp_path / "data"
+    _write(data / "observability" / "a.bin", 10)
+    save_count(data, _count(data))
+    spawned = _fake_spawn(monkeypatch, [])
+    counter = StorageCounter()
+    reading, release = threading.Event(), threading.Event()
+    real_load = storage.load_saved
+
+    def slow_disk(root):
+        reading.set()
+        assert release.wait(30)
+        return real_load(root)
+
+    monkeypatch.setattr(storage, "load_saved", slow_disk)
+    try:
+        assert counter.start(data, tmp_path) is True
+        assert reading.wait(10) and not counter._lock.locked()
+        started = time.monotonic()
+        counter.stop()
+        assert time.monotonic() - started < 1.0 and not spawned
+    finally:
+        release.set()
+    _join(counter)
+    assert not spawned and counter.projection(data)["error"]["stopped"] is True
 
 
 def test_a_count_still_being_admitted_is_in_the_census_and_spawns_nothing_after_stop(tmp_path, monkeypatch):
@@ -826,16 +907,19 @@ def test_the_count_child_streams_progress_writes_the_file_and_reports_its_priori
            "OUROBOROS_SETTINGS_PATH": str(tmp_path / "settings.json"), "PYTHONPATH": str(REPO),
            "OUROBOROS_SUBAGENT_WORKTREE_ROOT": str(tmp_path / "wt"), "OUROBOROS_SUBAGENT_PROJECTS_ROOT": str(tmp_path / "projects"),
            "OUROBOROS_DELIVERABLES_ROOT": str(tmp_path / "deliverables")}
-    run = subprocess.run([sys.executable, "-m", "ouroboros.storage", "--data-root", str(data)],
+    admitted = "2026-12-11T10:00:00.000001+00:00"  # the start its owner admitted (``StorageCounter.start``)
+    run = subprocess.run([sys.executable, "-m", "ouroboros.storage", "--data-root", str(data), "--started-at", admitted],
                          capture_output=True, text=True, env=env, cwd=str(REPO), timeout=120)
     assert run.returncode == 0, run.stderr[-2000:]
     lines = [json.loads(line) for line in run.stdout.splitlines() if line.strip()]
     assert lines and lines[-1]["status"] == "finished"
     final = lines[-1]
-    assert all(line.get("event") == "progress" for line in lines[:-1])
+    assert all(line.get("event") == "progress" and line["started_at"] == admitted for line in lines[:-1])
+    assert any(line["glance"] for line in lines[:-1]) and not (data / storage.ATTEMPT_FILE).exists()
     assert final["io_priority"] and isinstance(final["io_priority"], str)
     saved = load_saved(data)
     assert saved is not None and saved["latest"]["finished_at"] == final["finished_at"]
+    assert saved["latest"]["started_at"] == admitted, "one start, live and saved"
     assert saved["latest"]["io_priority"] == final["io_priority"]
     assert saved["latest"]["bytes"] == final["bytes"] >= 30
     assert {place["id"] for place in saved["latest"]["places"]} == {place_id for place_id, _group, _spec in storage.PLACES}
@@ -953,8 +1037,9 @@ def test_mounted_storage_routes_read_passively_until_the_owner_measures(tmp_path
             assert response.status_code == 200 and response.headers["cache-control"] == "no-store"
             body = response.json()
             assert body["count"] is None and body["counting"] is None and body["error"] is None
-            assert set(body) == {"count", "counting", "error", "volume", "retention_days", "free", "removers",
-                                 "write_amplification"}
+            assert body["attempt"] is None
+            assert set(body) == {"count", "counting", "error", "attempt", "volume", "retention_days", "free",
+                                 "removers", "write_amplification"}
             assert body["free"]["state"] == "idle"
         assert listings == [], "a GET must not walk the data folder"
 
@@ -988,9 +1073,9 @@ def test_mounted_storage_routes_read_passively_until_the_owner_measures(tmp_path
     ("/api/storage/free/cancel", None, "free", "cancel", {}),
 ])
 def test_a_storage_press_waits_for_its_owner_off_the_event_loop(tmp_path, monkeypatch, path, body, owner_name, method, extra):
-    """A press of Count, Stop or a Free tray button waits for its owner in the threadpool: while a page read holds
-    the count's lock across the saved file (a slow disk) or a request holds Free's, the server's event loop goes on
-    serving other requests (a browser Panic arrives through it), and the press then answers as it does unheld."""
+    """A press of Count, Stop or a Free tray button waits for its owner in the threadpool: while the saved file's read
+    is slow (a slow disk), which the press's own answer reads too, or a request holds Free's lock, the server's event
+    loop goes on serving other requests (a browser Panic arrives through it), and the press then answers as unheld."""
     from starlette.applications import Starlette
     from starlette.responses import PlainTextResponse
     from starlette.routing import Route
@@ -1027,7 +1112,7 @@ def test_a_storage_press_waits_for_its_owner_off_the_event_loop(tmp_path, monkey
     def answered(response):
         assert response.status_code == 202
         answer = response.json()
-        assert set(answer) == {"count", "counting", "error", "volume", "retention_days", "free", "removers",
+        assert set(answer) == {"count", "counting", "error", "attempt", "volume", "retention_days", "free", "removers",
                                "write_amplification", *extra}
         assert {key: answer[key] for key in extra} == extra
 
@@ -1048,7 +1133,7 @@ def test_a_storage_press_waits_for_its_owner_off_the_event_loop(tmp_path, monkey
             assert holding.wait(10)
             press = pool.submit(client.post, path, json=body)
             assert reached.wait(10)
-            # blocked direction: the loop serves another request while the press waits for the held lock
+            # blocked direction: the loop serves another request while the press waits for the held disk or lock
             assert pool.submit(client.get, "/alive").result(timeout=5).text == "alive"
             assert not press.done()
         finally:
@@ -1130,8 +1215,9 @@ def test_storage_envelopes_stay_domain_owned_and_out_of_the_browser_js():
 
     names = [name for name in contracts.__all__ if name.startswith("Storage")]
     deleted = ["StorageActiveProject", "StorageDeletedFolder", "StorageDeletedProject", "StorageDeletedProjects", "StorageFolderPart"]
-    assert names == ["StorageCount", "StorageCounting", "StorageError", "StoragePart", "StoragePlace", "StorageResponse",
-                     "StorageRest", "StorageVolume", "StorageRemover", *deleted, "StorageFree", "StorageFreeEntry",
+    assert names == ["StorageAttempt", "StorageCount", "StorageCounting", "StorageError", "StorageMeasured",
+                     "StoragePart", "StoragePlace", "StorageResponse", "StorageRest", "StorageVolume", "StorageRemover",
+                     *deleted, "StorageFree", "StorageFreeEntry",
                      "StorageFreeGroup", "StorageFreeItem", "StorageFreeItemsResponse", "StorageFreeKept", "StorageFreePool",
                      "StorageFreeRequest", "StorageFreeRun"]
     for name in names:
@@ -1147,7 +1233,8 @@ def test_a_real_count_has_exactly_the_contract_fields(tmp_path):
     _write(data / "observability" / "a.bin", 1)
     record = _count(data)
     required = {key for key, kind in storage.StorageCount.__annotations__.items() if "NotRequired" not in str(kind)}
-    assert set(record) == required | {"deleted_projects"}, "optional only on a count saved before it existed"
+    assert set(record) == required | {"deleted_projects", "write_amplification"}, \
+        "optional only on a count saved before it existed"
     place_required = {key for key, kind in storage.StoragePlace.__annotations__.items() if "NotRequired" not in str(kind)}
     assert all(set(row) == place_required for row in record["places"])
     assert all(set(part) == set(storage.StoragePart.__annotations__) for row in record["places"] for part in row["parts"])

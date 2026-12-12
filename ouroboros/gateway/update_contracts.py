@@ -40,7 +40,7 @@ class UpdatePreflightRequest(TypedDict, total=False):
 class UpdatePreflightResponse(TypedDict):
     merge_plan: UpdateMergePlan
     effects: NotRequired[Dict[str, Any]]  # target-bound engine transition, active_work and interpreter facts
-    letter: NotRequired[Optional[Dict[str, Any]]]  # prose of exactly these pins; absent or null means unknown
+    letter: NotRequired[Optional[Dict[str, Any]]]  # exact prose, state:none if unwritten; absent/null is unknown
     qualification: NotRequired[Optional[Dict[str, Any]]]  # declared/observed checks of exactly these pins
 
 
@@ -86,11 +86,14 @@ class UpdateApplyErrorResponse(TypedDict):
 
 
 class UpdateDescriptionRequest(TypedDict):
-    """The owner's Write/Rewrite of one exact range, or Check and describe (``latest``, no range: the
-    server checks first and asks for the range that check finds)."""
-    mode: Literal["write", "rewrite", "latest"]
-    base_sha: NotRequired[str]  # write/rewrite only
-    target_sha: NotRequired[str]  # write/rewrite only
+    """The owner's Write/Rewrite of one exact range; Check and describe (``latest``, no range: the server checks
+    first and asks for the range that check finds); or Describe this update (``offer``: the update the page shows,
+    all four nonempty string key fields, distinct full SHAs, asked without fetching while still the last checked offer)."""
+    mode: Literal["write", "rewrite", "latest", "offer"]
+    base_sha: NotRequired[str]  # write/rewrite/offer only
+    target_sha: NotRequired[str]  # write/rewrite/offer only
+    update_channel: NotRequired[str]  # offer only
+    target_ref: NotRequired[str]  # offer only
 
 
 class UpdateDescriptionResponse(TypedDict):
@@ -103,7 +106,8 @@ class UpdateDescriptionResponse(TypedDict):
 class UpdateDescriptionLatestResponse(TypedDict):
     """``latest``: ``queued`` admitted one task (``task_id``, ``key``); ``writing`` found a requested task that can
     still save (``task_id`` and its own ``key``, which may be older than ``checked_key``); ``current`` found a saved
-    text of exactly ``checked_key``; ``no_update`` found none on offer; ``check_failed`` did not complete."""
+    text of exactly ``checked_key``; ``no_update`` found none on offer; ``check_failed`` did not complete. ``offer``
+    answers the first three for the offer it named, and ``update`` is then a passive read."""
     status: Literal["queued", "writing", "current", "no_update", "check_failed"]
     update: Dict[str, Any]  # that check's UpdateStatusResponse; a request it admitted shows in the next status read
     checked_key: Optional[Dict[str, Any]]  # the range this check found on offer
@@ -114,14 +118,21 @@ class UpdateDescriptionLatestResponse(TypedDict):
 
 class UpdateDescriptionErrorResponse(TypedDict):
     """400 malformed; 409 a request still running (``task_id``, ``task_status``), a range nobody
-    offered (``legal_ranges``) or, for ``latest``, an update whose exact range is unknown
-    (``reason: range_unavailable``); 503 record busy (``reason: record_busy``) or the task not
+    offered (``legal_ranges``), for ``latest`` an update whose exact range is unknown
+    (``reason: range_unavailable``) or, for ``offer``, an offer that is no longer the last check's
+    (``reason: offer_changed``); 503 an unconfirmed offer (``offer_unavailable``), a busy record (``record_busy``), or the task not
     admitted (``reason``), each establishing that nothing new was admitted, except
     ``task_status_unknown`` (``task_id``, ``task_status: unknown``): a second writer refused while the
     earlier one's status is unread, or, with ``admission_outcome: unconfirmed``, this press's own writer,
     recorded in ``letter.request`` but not confirmed accepted; neither is replayed. Any other failure (a
     500, a gateway's answer, none at all) leaves the outcome unknown."""
     error: str
+    # Only when the refused ``latest`` press's own check was not saved: that fact, and what the check found.
+    check_saved: NotRequired[bool]
+    update_channel: NotRequired[str]  # the channel that check read
+    available: NotRequired[bool]
+    latest_version: NotRequired[str]
+    latest_short_sha: NotRequired[str]
     task_id: NotRequired[str]
     task_status: NotRequired[str]
     admission_outcome: NotRequired[str]  # ``unconfirmed`` only: this press's own writer, its acceptance unknown

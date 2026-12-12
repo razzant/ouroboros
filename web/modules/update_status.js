@@ -17,7 +17,7 @@ import { SHELL_ICONS, fluentIcon } from './page_icons.js';
 import { errorWords } from './ui_primitives.js';
 import { fmt } from './i18n.js';
 import { durationLabel, formatBytes } from './storage_format.js';
-import { createUpdateAnnouncement } from './update_announcement.js';
+import { createUpdateAnnouncement, sayUnsavedCheck } from './update_announcement.js';
 
 // Fail-soft wrapper around the api_client update helpers (the pill must never throw the app).
 async function safe(fn) {
@@ -184,34 +184,37 @@ const plural = (count, word) => `${count} ${word}${count === 1 ? '' : 's'}`;
 const NOT_READ = 'Not read for this range: whether its commits landed over a review FAIL or no verdict is unknown.';
 
 /**
- * What a range brings over a review FAIL or no verdict, from its qualification: this install's own commits it
- * recorded so (`landed_over_review`, written when the check collected the range) and the first-parent merges whose
- * receipt observed it; a commit that is both counts once, as a commit. `line` is the one host sentence above the
- * description and `detail` the same with its items named, for Details; both say how many receipts were not read
- * (a range checked before every first-parent receipt was read) and are '' when the facts name nothing: absent is
- * unknown, never "clean".
- * @returns {{line: string, detail: string, names: string[], landed: object[]}}
+ * A range's review history, from its qualification, said once. `line` counts what it brings over a review FAIL or no
+ * verdict: this install's own commits recorded so (`landed_over_review`, written when the check collected the range)
+ * and the first-parent merges whose receipt observed it; a commit that is both counts once, as a commit. `made` and
+ * `merges` name those items, one Details row each; `notes` say what was not read (older receipts behind the body bound;
+ * this install's own rows, for a range checked before they were collected). Both surfaces keep it in Details only, the
+ * description first (DESIGN "What's new"). All empty when nothing is named or unread: absent is unknown, never "clean".
+ * @returns {{line: string, made: Array<{label: string, value: string}>, merges: Array<{label: string, value: string}>, notes: string[]}}
  */
 export function updateOverReview(facts) {
     const listed = Array.isArray(facts?.commits) ? facts.commits : [];
     const landed = Array.isArray(facts?.landed_over_review) ? facts.landed_over_review.filter((row) => row?.sha) : [];
     const own = new Set(landed.map((row) => row.sha));
-    const merges = listed.filter((commit) => !own.has(commit.sha) && OVER_REVIEW.has(commit.receipt?.review?.observed));
+    const merged = listed.filter((commit) => !own.has(commit.sha) && OVER_REVIEW.has(commit.receipt?.review?.observed));
     const unread = listed.filter((commit) => !commit.receipt && commit.body_read === false).length;
-    const parts = [...(merges.length ? [plural(merges.length, 'merge')] : []),
+    const parts = [...(merged.length ? [plural(merged.length, 'merge')] : []),
         ...(landed.length ? [`${plural(landed.length, 'commit')} Ouroboros made on this computer`] : [])];
-    const names = [...landed.map((row) => `${String(row.sha).slice(0, 8)} (made on this computer; ${row.outcome})`),
-        ...merges.map((commit) => `${String(commit.sha).slice(0, 8)} (merge; ${
-            commit.receipt.review.observed === 'FAIL' ? 'review FAIL' : 'no review verdict recorded'})`)];
-    const said = (items) => [items.length ? `Went in over a review FAIL or no verdict: ${items.join(', ')}.` : '',
-        unread ? `The review receipts of ${plural(unread, 'older commit')} were not read.` : ''].filter(Boolean);
-    const blind = facts && !Array.isArray(facts.landed_over_review) ? [`Made on this computer: ${NOT_READ}`] : [];
-    return { line: said(parts).join(' '), detail: [...said(names), ...blind].join(' '), names, landed };
+    // The short SHA names the row; the subject leads its value.
+    const item = (row, what) => ({ label: String(row.sha).slice(0, 8), value: `${row.subject ? `${row.subject}\n` : ''}${what}` });
+    return {
+        line: parts.length ? `Went in over a review FAIL or no verdict: ${parts.join(', ')}.` : '',
+        made: landed.map((row) => item(row, `Ouroboros made it on this computer; ${row.outcome}${/[.!?]"?$/.test(row.outcome) ? '' : '.'}`)),
+        merges: merged.map((commit) => item(commit, commit.receipt.review.observed === 'FAIL'
+            ? 'Merged over a review FAIL.' : 'Merged with no review verdict recorded.')),
+        notes: [unread ? `The review receipts of ${plural(unread, 'older commit')} were not read.` : '',
+            facts && !Array.isArray(facts.landed_over_review) ? `Made on this computer: ${NOT_READ}` : ''].filter(Boolean),
+    };
 }
 
 /**
- * The exact range's evidence as the confirmation's detail rows: this install's own commits recorded over a review
- * outcome (or that they were not read), every first-parent commit's receipt
+ * The exact range's evidence as the confirmation's detail rows: its review history counted once (updateOverReview),
+ * this install's own commits recorded over a review outcome (or that they were not read), every first-parent commit's receipt
  * (declarations stay labelled as such; each observed verdict keeps its own record state and request-time
  * relation), the post-merge read and each observed run. Missing, unread and non-green stay distinct;
  * nothing here becomes a verdict.
@@ -225,8 +228,10 @@ export function preflightEvidenceRows(preflight) {
     if (!facts || facts.base_sha !== plan.base_sha || facts.target_sha !== plan.target_sha) {
         return [range, { label: 'Checks', value: 'Qualification for this range is unknown.' }];
     }
-    const rows = [range, ...updateOverReview(facts).landed.map((row) => ({ label: String(row.sha).slice(0, 8),
-        value: `${row.subject ? `${row.subject}\n` : ''}Ouroboros made it on this computer; ${row.outcome}${/[.!?]"?$/.test(row.outcome) ? '' : '.'}` }))];
+    // The range's review history once: its count, then this install's own commits by name; each counted merge is named
+    // by its own receipt row below, and the rows for its commits and for this install's say what was not read.
+    const history = updateOverReview(facts);
+    const rows = [range, ...(history.line ? [{ label: 'Review history', value: history.line }] : []), ...history.made];
     if (!Array.isArray(facts.landed_over_review)) {
         rows.push({ label: 'Made on this computer', value: NOT_READ });
     }
@@ -1208,31 +1213,26 @@ export function initUpdateStatus({ showPage, openDashboardTab, ws, readStatus = 
         note.append(words);
     }
 
-    // A press runs the one check and nothing else (never a description, a preflight, an apply or a restart); a press
-    // while its own selection's check is in flight starts nothing (api_client coalesces the same selection, and this
-    // control waits for the check it started), nor does one while the version is plain text. The press names the
-    // selection it believes current, so a coalesced answer is never another selection's.
     function applyCheckAnswer(status, error, ticket) {
         if (!status) return;  // the request never reached Ouroboros: every fact the row holds still stands
         // This answer owns the row's check axis: a passive read that began before it never paints over it.
         checkAnswered += 1;
-        // Of another installed revision than the row holds (sameHead) the answer speaks only if asked after that reading,
-        // and then it is the reading an earlier-asked one of the HEAD before meets (heldStatusOutranks): it says nothing.
         const otherHead = !sameHead(latest, status);
-        if (otherHead && !(ticket > latestTicket)) return false;
-        // The attempt and its transaction travel together, and an answer that cannot show itself newer than the
-        // attempt the row read leaves both standing: a reply delayed in transit must not erase a stage, a reviewed
-        // resolution or a needed restart that a later read already read.
+        const unsaved = status.check_saved === false;
+        // A new HEAD needs a newer, saved check. Its independently sampled attempt can still be newer.
+        if (otherHead && !unsaved && ticket <= latestTicket) return false;
         const newer = newerAttempt(status.update_progress, latest?.update_progress);
-        if (newer || otherHead) latestTicket = ticket;
+        if (newer || (otherHead && !unsaved)) latestTicket = Math.max(latestTicket, ticket);
         const carried = {};
         for (const key of ATTEMPT_FACTS) {
             const value = newer ? status[key] : latest?.[key];
             if (value !== undefined) carried[key] = value;
         }
-        // Only a completed check of the row's channel establishes its check facts, and only where the row does not
-        // already hold a strictly newer check (another surface's, read here meanwhile): the newer observation speaks
-        // for the channel, whatever order the answers arrive in.
+        if (unsaved) {  // take only the newer attempt pair; a different HEAD still needs a passive read
+            latest = { ...latest, ...carried };
+            return !otherHead;
+        }
+        // Only a completed check can establish the channel's facts, and a newer check stamp outranks it.
         if (!error && status.check_ok === true && typeof status.available === 'boolean'
             && !newerStamp(latest?.checked_at, status.checked_at)) {
             const held = latest || {};
@@ -1249,7 +1249,7 @@ export function initUpdateStatus({ showPage, openDashboardTab, ws, readStatus = 
         // observation like any other, reconciled on the stamp axis after the kept facts: a delayed failed POST never
         // reverts the checkout a later passive read sampled, and a sample the answer minted newer still wins.
         const answer = { ...status };
-        for (const key of CHECK_FACTS) delete answer[key];
+        for (const key of [...CHECK_FACTS, 'check_saved']) delete answer[key];
         const keep = {};
         if (sameHead(latest, status)) for (const key of CHECK_FACTS) if (key in (latest || {})) keep[key] = latest[key];
         latest = { ...answer, ...keep, ...checkoutObservations(status), ...carried };
@@ -1271,8 +1271,7 @@ export function initUpdateStatus({ showPage, openDashboardTab, ws, readStatus = 
     async function press() {
         if (channelUnknown || checker.hidden || !updatesOffered(latest)) return;
         const epoch = channelEpoch;
-        // One check in flight per selection: the row's current one. A press whose selection the row has already left
-        // (an accepted save moved it on) no longer holds this row busy, so the selection it holds now is pressable.
+        // A press sends only Check. The one in flight holds its own selection, not a newly saved one.
         if (busyEpoch === epoch) return;
         const selection = String(latest?.update_channel || '');
         busyEpoch = epoch;
@@ -1290,25 +1289,21 @@ export function initUpdateStatus({ showPage, openDashboardTab, ws, readStatus = 
         }
         if (busyEpoch === epoch) busyEpoch = null;
         if (disposed) return;
-        // The row's channel moved on while this press was in flight (an accepted save, and its own read naming the new
-        // selection): this answer speaks of the selection the row has left, so it writes no outcome and clears no
-        // busy state — the newer press's own answer owns both, and the save's read already observed the new state.
+        // The accepted save already owns its read; this old press changes neither words nor the new press's busy state.
         if (epoch !== channelEpoch) return;
         const lastGood = String(latest?.checked_at || '');
-        // The answer belongs to the selection its press named, on the epoch that named it: while the row still
-        // holds both, it is this row's answer; once the row's channel has moved (the setting changed elsewhere and
-        // a read showed it, or the row learned another one), the reply speaks of a channel the row has left, and it
-        // contributes neither facts nor words — a stale rejection no less than a stale response: its own result is
-        // not attributed to the channel the row holds now. A resolved POST that itself names another channel says
-        // the check ran after a parallel change the row has not read: it is discarded the same way, and one passive
-        // re-read — never a second POST — observes the state that change left behind.
-        const answeredChannel = status && typeof status === 'object' ? String(status.update_channel || '') : '';
+        // Discard both facts and words for a channel the row has left or the press did not name.
+        const answeredChannel = String(status?.update_channel || '');
         const foreign = Boolean(selection) && Boolean(answeredChannel) && answeredChannel !== selection;
-        const holdsSelection = epoch === channelEpoch && String(latest?.update_channel || '') === selection;
+        const holdsSelection = String(latest?.update_channel || '') === selection;
         const ours = holdsSelection && !foreign;
         const took = ours && applyCheckAnswer(status, error, ticket) !== false;
-        if (took && !error && status.check_ok === true) shareStatusRead(latest, ticket, 'row');
-        outcome = took ? checkOutcome(status, error) : null;
+        // A check the server could not save is said once as this press's own finding (of the row's channel, even if a
+        // reading taken meanwhile holds the row), and is never the row's status, outcome or other surfaces' news.
+        const unsaved = ours && status?.check_saved === false;
+        if (took && !error && status.check_ok === true && !unsaved) shareStatusRead(latest, ticket, 'row');
+        if (unsaved) sayUnsavedCheck(status);
+        outcome = took && !unsaved ? checkOutcome(status, error) : null;
         if (outcome) {
             outcome.channel = String(status?.update_channel || selection || '');
             if (outcome.kind === 'failed' && !outcome.lastGood) outcome.lastGood = lastGood;
@@ -1323,7 +1318,8 @@ export function initUpdateStatus({ showPage, openDashboardTab, ws, readStatus = 
                 }, upToDateMs);
             }
         }
-        if (foreign && holdsSelection) refresh();
+        // A foreign reply or an unsaved reply from another HEAD is not a status read. Read again without a second POST.
+        if ((foreign && holdsSelection) || (unsaved && !took)) refresh();
         renderPill();
     }
 

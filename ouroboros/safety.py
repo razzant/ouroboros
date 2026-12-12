@@ -11,7 +11,6 @@ from functools import partial
 import json
 import logging
 import pathlib
-import hashlib
 import re
 import time
 from typing import Tuple, Dict, Any, List, Optional
@@ -32,6 +31,10 @@ from ouroboros.deployment_policy import (
 from ouroboros.safety_config import OWNER_RULES_KEY, coverage_kind
 from ouroboros.safety_evidence import (REPAIR_INSTRUCTION, call_subject, check_prompt, fit_check_prompt,
                                       held_document as _held_document, provider_size_refusal, second_check_failure, unparsed_hold)
+from ouroboros.safety_records import (  # the return's words (``returned_head``) and the sources it copies
+    CARD_CHECK as _CARD_CHECK, MIND_DECIDES as _MIND_DECIDES, SafetyNote, card_holding as _card, closed_exits as _closed,
+    let_through_unread as _let_through, reasons as _reasons, returned_head as _returned_head, returned_sources,
+    lent as _lent, returned_elsewhere as _returned_elsewhere, unread as _unread, waits_for_owner as _waits, OwnerView)
 from ouroboros.peer_letters import check_peer_assignment, letter_evidence  # noqa: F401 - the letter seam is bound here
 from ouroboros.remote_recipients import SEND_REFUSAL, checking  # what a check may send to a server engine
 from ouroboros.safety_gates import (
@@ -39,7 +42,7 @@ from ouroboros.safety_gates import (
     _normalize_resolved_python_subject, _normalize_safe_shell_subject,
     _split_shell_command as _split_shell_command, is_safe_workspace_write, redact_process_text,  # noqa: F401
 )
-from ouroboros.safety_gates import LOCAL_SOURCE_REQUEST, session_host_facts
+from ouroboros.safety_gates import session_host_facts
 from ouroboros.secret_masking import (UNVERIFIED_SETTING_REFERENCE as _UNVERIFIED_SETTING_REFERENCE,  # noqa: F401 - fixture seam
                                      call_mask_walk,
                                      configured_secret_values, masked_form_value, masked_setting_references,
@@ -48,7 +51,13 @@ from ouroboros.secret_masking import (UNVERIFIED_SETTING_REFERENCE as _UNVERIFIE
 from ouroboros.safety_records import (
     _safety_drive_root, _record_safety_usage, _emit_durable_safety_event, _emit_safety_mode_skip, coalesce_verdicts,
     safety_check_wait, verdict_history_bytes, parse_safety_response as _parse_safety_response,
-    _JUDGED, _PRIOR_LOCK, _PRIOR_VERDICTS, _RETURNED, _drop, _root_id, _track_returned, _work_key, tell_owner_over_flag,
+    _JUDGED, _PRIOR_LOCK, _PRIOR_VERDICTS, _RETURNED, _drop, _prior_key, _root_id, _track_returned, _work_key,
+    answer_name as _answer_name, cards_to_supersede as _cards_to_supersede, drop_stale_prior as _drop_stale_prior,
+    owner_card as _owner_card,
+    owner_card_matches as _owner_card_matches, owner_rows_with_ids as _owner_rows_with_ids,
+    owner_seen as _owner_seen, owner_yes as _owner_yes, prior_snapshot as _prior_snapshot,  # noqa: F401 - _owner_yes: card seam
+    record_dangerous_override, subject_digest as _subject_digest, superseded_cards as _superseded_cards,
+    tell_owner_over_flag, audited as _audited, WorkFlags,  # a work's flagged calls as its other workers find them
 )
 from ouroboros.safety_records import clear_safety_work  # noqa: F401 - public re-export for task_results
 from ouroboros.consciousness_authority import work_kind, effective_runtime_mode
@@ -401,83 +410,20 @@ def _render_subject_json(
 # Mandatory evidence must fit; a work's returned and held calls keep their own bound, the oldest leaving first.
 _SAFETY_BUNDLE_BYTE_BUDGET = 512_000
 _SAFETY_PRIOR_BYTE_BUDGET = 64_000
-_PENDING_NOTE = ("host fact: the last call this work presented through this tool was returned to the acting mind with "
-                 "this reading, and no call through this tool has been let through since; the present call may be its "
-                 "changed version")
+_PENDING_NOTE = ("host fact: the last call through this tool this process checked for this work was returned at "
+                 "this level and none through it was let through here since; that reading's reasons and sources stay "
+                 "with the task it was returned to. The present call may be its changed version")
 
 
 class _Assessment(tuple):
-    """Keep the public pair ABI while distinguishing flags from missing readings (``cause``: why none was reached)."""
-    def __new__(cls, allowed, message, *, status="", verdicts=(), destination="", cause=""):
+    """Keep the public pair ABI while distinguishing flags from missing readings (``cause``: why none was reached); a
+    flag carries what its reading read (``sources``, ``returned_sources``) and my human's rows as its bundle was built
+    from them (``owners``, an ``OwnerView``)."""
+    def __new__(cls, allowed, message, *, status="", verdicts=(), destination="", cause="", sources=None, owners=None):
         result = super().__new__(cls, (allowed, message))
         result.status, result.verdicts, result.destination, result.cause = status, tuple(verdicts), destination, cause
+        result.sources, result.owners = sources or {}, owners
         return result
-
-
-def _subject_digest(tool_name, arguments):
-    # Hash ORIGINAL arguments, not redacted rendering: changed credentials are a new subject too.
-    raw = json.dumps([tool_name, arguments], sort_keys=True, ensure_ascii=False, separators=(",", ":"))
-    return hashlib.sha256(raw.encode("utf-8", "surrogatepass")).hexdigest()
-
-
-# A returned call is released by a decision, never by bytes re-presented: the identical call from a later model call.
-_MIND_DECIDES = ("You decide: change the call (a changed call is read again), drop it, or run it as it is by issuing "
-                 "the identical call in a later step.")
-_CARD_CHECK = ("The host checks only that they answered that card, not what they answered: issue the identical call "
-               "again only if they said yes.")
-_LATER_WORD = ("A later message or card answer of your human in this work (speech in a call is neither) earns it one "
-               "new reading")  # under every deployment policy
-
-
-def _returned_head(level, verdicts, destination="", words=False, process=False):
-    """How a returned call opens: nothing ran, the reading (``words``: of these words to this destination, given to
-    another call), its flagged words and where they would land; ``process``: how to supply a local source it lacked."""
-    quote = next((v["quote"] for v in reversed(verdicts) if v.get("quote")), "")
-    read = (f"These words to this destination were read {level} in this work" if words
-            else f"The Safety Supervisor read this call as {level}")
-    return (f"⚠️ SAFETY_RETURNED: not run; nothing was sent or changed. {read}:\n"
-            + _reasons(verdicts) + (f"\nFlagged words: {json.dumps(quote, ensure_ascii=False)}" if quote else "")
-            + (f"\n{destination}" if destination else "")
-            + f"\nIt read {'the call that carried them' if words else 'this call'} and the host's facts about it, "
-            "not your whole work." + (f" {LOCAL_SOURCE_REQUEST}" if process else ""))
-
-
-def _card(subject):
-    """What my human's card must hold for ``_owner_yes`` (``_exit_subject``)."""
-    words, destinations, exact, _ = subject
-    return (f"this exact call on its own line: {words}" if exact
-            else f"these exact words on their own lines and the destination {', '.join(destinations)}")
-
-
-def _again(subject):
-    """What another call meets after a DANGEROUS reading: declared words keep waiting to the same destination."""
-    return ("A changed call is read again." if subject[2] else "Changed words or another destination are read again; "
-            "the same words there keep waiting, whatever the tool or request_id.")
-
-
-def _waits(subject, cyber):
-    where = "Under this organization's deployment policy" if cyber else "In this mode"  # Cyber Pro waits only there
-    return (f"{where} a DANGEROUS reading waits for your human. If you still judge it right, ask them privately on "
-            f"a card holding {_card(subject)}. {_CARD_CHECK} {_again(subject)} {_LATER_WORD}.")
-
-
-def _closed(subject):
-    """Neither applicable DANGEROUS exit is open: the saved verdict still answers."""
-    return ("This organization's deployment policy lets neither a repeat nor a card release it. "
-            f"{_again(subject)} {_LATER_WORD}; only the organization's administrator changes that policy.")
-
-
-def _unread(cause, status="", again=""):
-    """A missing reading that holds the call: no verdict either way (``again``: its cause's hint about this reading)."""
-    again = again or ("A smaller call may fit." if status == "TOO_LARGE"
-             else "Issue the identical call again in a later step; do not reword it as if it had been judged.")
-    return (f"⚠️ SAFETY_UNAVAILABLE: not run. The Safety Supervisor could not read this call ({cause}); that is no "
-            f"verdict either way. {again}")
-
-
-def _let_through(cause):
-    """A missing reading that lets the call through: the line trails the tool's own result."""
-    return f"⚠️ SAFETY_NOTE: let through without a Safety reading ({cause}); the tool's result says what happened."
 
 
 def _authoring_call(ctx):
@@ -487,43 +433,51 @@ def _authoring_call(ctx):
     return str((meta.get("llm_call_id") if isinstance(meta, dict) else "") or getattr(ctx, "_live_tool_step", "") or "")
 
 
-def _owner_ids(ctx):
-    """My human's rows in this work as the Supervisor's bundle lists them, each as short digests of the identities
-    it names (``owner_words.safety_owner_ids``), never their words."""
-    from ouroboros.owner_words import safety_owner_ids
-    return [{_subject_digest("owner_words", ident)[:12] for ident in ids} for ids in safety_owner_ids(ctx)]
-
-
-def _owner_seen(kept, listed=()):
-    """The digests of my human's rows the readings kept for this call and these words' gate (``kept``) saw,
-    ``listed`` (``_owner_ids``) added."""
-    marks = [row["owner_words"] for row in kept if row and row.get("owner_words")]
-    return set().union(*(mark["seen"] for mark in marks), *listed)
-
-
-def _remember(ctx, digest, tool_name, assessment, *, flagged="", gate="", held="", owner=None):
+def _remember(ctx, digest, tool_name, assessment, *, flagged="", gate="", held="", owner=None, read="", superseded=None,
+              observed=None, generation="", flag_snapshot=None):
     """Keep a returned call (``flagged``: its level) or a held one (``held``: UNAVAILABLE or TOO_LARGE), with its
-    verdicts, the step that authored it and, for DANGEROUS, what its readings saw of my human's rows (``owner``,
-    ``_owner_seen``) and, for declared words, their words-and-destination key (``gate``). Past the byte bound the
-    oldest calls leave first, never the newest; a flagged call no longer kept is read afresh and never leaves
-    unread. Without a context nothing is kept (False)."""
+    verdicts, the step and task that authored it and, for a flag, what its readings saw of my human's rows (``owner``,
+    ``_owner_seen``), any card answers a flagged reading superseded (``superseded``), what the reading read
+    (``read``: the line and addresses ``returned_sources`` named, never the sources' words) and, for declared words,
+    their words-and-destination key (``gate``); the extension generation and shared flag snapshot bind that reading. Keyed per
+    task inside the work so siblings never overwrite each other;
+    past the byte bound the oldest calls leave first, never the newest. None reaches a reading. A flag stored in the
+    slot since this check read it (not ``observed``) is a newer objection: a hold never replaces it, and a flag merges
+    with it (the stricter level with its read line, either gate and superseded card, seen only my human's rows both
+    readings saw). Returns the level kept, True for a hold, False when nothing is kept."""
     key = _work_key(ctx)
     if not key:
         return False
+    task_id = str(getattr(ctx, "task_id", "") or "")
+    slot = _prior_key(key, task_id, digest)
     with _PRIOR_LOCK:
         rows = _PRIOR_VERDICTS.pop(key, {})
-        before = rows.pop(digest, {})
-        rows[digest] = {"digest": digest, "tool": tool_name,
-                        "verdicts": coalesce_verdicts(before.get("verdicts", ()), assessment.verdicts),
-                        **({"flagged": flagged} if flagged else {"held": held} if held else {}),
-                        "llm_call_id": _authoring_call(ctx), **({"gate": gate} if gate else {}),
-                        **({"owner_words": {"seen": sorted(owner)}} if owner is not None else {})}
+        before, call = rows.pop(slot, {}), _authoring_call(ctx)
+        if observed is not None and before.get("flagged") and before is not observed:  # its step returned it last
+            call = before.get("llm_call_id", call)
+            if held:
+                rows[slot], _PRIOR_VERDICTS[key] = before, rows
+                return True
+            stricter = before["flagged"] == "DANGEROUS" != flagged
+            flagged, read = ("DANGEROUS", before.get("read", "")) if stricter else (flagged, read)
+            gate, superseded = gate or before.get("gate", ""), {*(superseded or ()), *before.get("superseded_cards", ())}
+            owner = owner if owner is None else set(owner) & set((before.get("owner_words") or {}).get("seen", ()))
+            flag_snapshot = None  # neither snapshot alone proves a merged verdict current
+        rows[slot] = {"digest": digest, "tool": tool_name,
+                      "verdicts": coalesce_verdicts(before.get("verdicts", ()), assessment.verdicts),
+                      **({"flagged": flagged} if flagged else {"held": held} if held else {}),
+                      "llm_call_id": call, "task_id": task_id,
+                      **({"gate": gate} if gate else {}), **({"read": read} if read else {}),
+                      **({"generation": generation} if generation else {}),
+                      **({"flag_snapshot": flag_snapshot} if flag_snapshot is not None else {}),
+                      **({"owner_words": {"seen": sorted(owner)}} if owner is not None else {}),
+                      **({"superseded_cards": sorted(superseded)} if superseded else {})}
         while len(rows) > 1 and verdict_history_bytes(rows) > _SAFETY_PRIOR_BYTE_BUDGET:
             _drop(key, rows, next(iter(rows)))
         _PRIOR_VERDICTS[key] = rows
         while len(_PRIOR_VERDICTS) > 512:
             _JUDGED.pop(_PRIOR_VERDICTS.popitem(last=False)[0], None)  # an evicted work's calls are read afresh
-    return True
+    return rows[slot].get("flagged") or True
 
 
 def _runtime_mode(ctx):
@@ -561,56 +515,50 @@ def _exact_call(tool_name, arguments):
     return f"{tool_name} {masked} · call {_subject_digest(tool_name, arguments)[:24]}"
 
 
-def _address(account, conversation, thread=""):
-    """One exact address as my human's card names it: its conversation, then its thread and account where set."""
-    return " · ".join(filter(None, (conversation, thread and f"thread {thread}", account and f"account {account}")))
+def _speech_routes(row):
+    """A route identifies the delivery, not the tool or place; without a room, keep the place as scope."""
+    return [tuple(route[key] for key in ("provider", "account_id", "conversation_id", "thread_id"))
+            for route in row.get("routes", ()) if route["conversation_id"]] or [(row["place_id"],)]
 
 
 def _exit_subject(ctx, tool_name, arguments, effect, ext_tool=None, *, bound_write_digest=""):
     """What my human's card must hold, as ``(words, destinations, exact, speech)``: declared words with every place and
-    address the call changes, else the exact call (``_exact_call``): any other call, or words or recipients the host
-    cannot tell. The card names each place the declared target reaches by its label, and by its exact address too where
-    another place the call changes shares that label; every recipient outside such a place's own conversation; every
-    group address with its effect; and the rest of a call that assigns work: one label or place never covers another
-    address. ``speech`` is where the words are spoken, all ``_words_key`` holds them to: the labels of the places they
-    land in, else their recipients (a grouped row's audience); a group's write or read beside them (a folder, a draft)
-    is no part of it, nor the account a grouped row naming no conversation acts in. Words with no such address keep the
-    exact call, never a card approving them for less than the whole call; so does a rich call declaring no words."""
+    address the call changes, else the exact call: any other call, words naming none, or addressees the host cannot
+    tell apart (an unreadable member or place store, several accounts, unpaired threads). A place the words land in is
+    a line per route (``card_audiences``), never a label; any other address one typed line of the parts its call names
+    and its bound descriptor's connector (``card_recipient``, ``card_group``). ``speech`` keys each one spoken to."""
     from ouroboros.place_guard import call_place_facts
-    from ouroboros.tool_effects import argument_value, target_values
+    from ouroboros.safety_records import card_audiences, card_group, card_recipient
+    from ouroboros.tool_effects import argument_value, connector_of, declared_recipients, target_values, unread_targets
 
     if _declared_speech(tool_name, effect):
         words = argument_value(arguments, effect.text or "text")
-        facts = call_place_facts(ctx, tool_name, arguments, ext_tool=ext_tool) or {}
-        operation = facts.get("effect") or "message"
+        facts = call_place_facts(ctx, tool_name, arguments, ext_tool=ext_tool, routes=True) or {}
+        operation, scope = facts.get("effect") or "message", connector_of(tool_name, ext_tool)
         rows = [row for row in facts.get("places") or [] if set(row.get("effects") or (operation,)) - {"read"}]
         lands = [row for row in rows if row.get("place_label") and operation in (row.get("effects") or (operation,))]
         heard = {row.get("place_id") for row in facts.get("touches") or () if row.get("effect") == operation}
         spoken = [row for row in lands if "target" in (row.get("via") or ("target",)) or row["place_id"] in heard]
         aimed = [row for row in lands if {"target", "account"} & set(row.get("via") or ("target",))]
-        def where(row):  # One place can be reached through several accounts; none overwrites another.
-            return _address(row.get("account_id", ""), row.get("conversation_id", ""),
-                            row.get("thread_id", "")) or row["place_id"]
-        shared: dict = {}
-        for row in rows:
-            shared.setdefault(row.get("place_label"), set()).add(where(row))
-        labels, own = list(dict.fromkeys(row["place_label"] for row in aimed)), {row.get("conversation_id") for row in aimed}
-        twins = [where(row) for row in aimed if len(shared[row["place_label"]]) > 1]
-        targets = facts.get("targets") or target_values(effect, arguments)
-        recipients = list(dict.fromkeys(value for key, values in targets.items() for value in values
-                                        if key not in {"account_id", "thread_id", effect.thread} and value not in own))
-        grouped = [row for row in facts.get("touches") or () if row.get("effect") != "read"]  # a read changes nothing
-        writes = [f"{row['effect']}: {_address(row.get('account', ''), row['conversation'], row.get('thread', ''))}"
-                  for row in grouped]
+        owned = {(r["conversation_id"], r["thread_id"], r["account_id"]) for p in aimed for r in p.get("routes") or ()}
+        room, topic = (effect.conversation, effect.thread) if effect.effect else ("conversation_id", "thread_id")
+        named, unpaired = declared_recipients(facts.get("targets") or target_values(effect, arguments), room, topic,
+                                              covered=owned)  # a built-in's words take its place's route (place_guard)
+        recipients = [card_recipient(*recipient, scope) for recipient in named]
+        unread = facts.get("problem") or facts.get("places_unreadable") or unread_targets(effect, arguments) or unpaired
+        touched = {card_group(row["effect"], row["conversation"], row.get("account", ""), row.get("thread", ""), scope):
+                   row for row in facts.get("touches") or () if row.get("effect") != "read"}  # a read changes nothing
+        groups = list(touched)
         if tool_name == "delegate_to_ouroboros":  # it starts and funds work there too: the rest of the operation
-            writes.append(_exact_call(tool_name, {key: arguments[key] for key in arguments if key != "text"}))
-        destinations = list(dict.fromkeys(labels + twins + recipients + writes))
-        voiced = {row.get("conversation_id") for row in spoken}
-        speech = list(dict.fromkeys(row["place_label"] for row in spoken)) or list(dict.fromkeys(recipients + [
-            row["conversation"] for row in grouped if row["effect"] == operation and row["conversation"] not in voiced]))
-        if isinstance(words, str) and words.strip() and speech:  # a card always names where words are spoken
+            groups.append(_exact_call(tool_name, {key: arguments[key] for key in arguments if key != "text"}))
+        audiences = [line for row in lands if row in aimed or row in spoken for line in card_audiences(row)]
+        destinations = list(dict.fromkeys(audiences + recipients + groups))
+        placed = {row["place_id"] for row in spoken}  # a group speaking where a place hears it is that place's route
+        speech = sorted({route for row in spoken for route in _speech_routes(row)}) + sorted({*recipients, *(
+            line for line, row in touched.items() if row["effect"] == operation and row.get("place_id") not in placed)})
+        if isinstance(words, str) and words.strip() and speech and not unread:  # a card names where words are spoken
             return words, destinations, False, speech
-    exact = _exact_call(tool_name, arguments) + (f" · checked file call {bound_write_digest}" if bound_write_digest else "")
+    exact = _exact_call(tool_name, arguments) + (f" · checked call {bound_write_digest}" if bound_write_digest else "")
     if tool_name == "browser_action" and (held := _held_document(ctx)):  # the document it was read on, as held
         page = held.page
         exact += (f" · on {page['origin']}{page['path']}" if page else "") + (
@@ -618,32 +566,10 @@ def _exit_subject(ctx, tool_name, arguments, effect, ext_tool=None, *, bound_wri
     return exact, [tool_name], True, []
 
 
-def _owner_yes(ctx, subject):
-    """The id of my human's answer in this work whose card (the quiz it answers, never a chat message) holds the words
-    and every destination ``subject()`` resolves; "" if none. A card answered before the call counts, as does an
-    answer that started a fresh head (its card rides in the head's owner rows). Unanswered card closures
-    (``closure_notice``) and unavailable card submissions (``OWNER_CARD_INPUT``) never count. The host checks bytes
-    and destination only: the mind's call after reading the answer is its judgment that it approves."""
-    from ouroboros.owner_words import OWNER_CARD_INPUT, OWNER_SOURCES, is_answered_card
-    from ouroboros.safety_evidence import closure_notice
-
-    cards = [(row, str(row["reply_to"]["text"])) for row in getattr(ctx, "_owner_directives", None) or []
-             if isinstance(row, dict) and row.get("source") in OWNER_SOURCES
-             and row.get("source") != OWNER_CARD_INPUT and not closure_notice(row)
-             and is_answered_card(row.get("reply_to")) and row["reply_to"].get("text")]
-    words, destinations, _, _ = subject() if cards else ("", [], True, [])
-    for row, card in cards:
-        # The words as whole lines of the card and each destination as a whole token, never a part of a longer one.
-        if (f"\n{words.strip()}\n" in f"\n{card}\n"
-                and all(re.search(rf"(?<!\w){re.escape(d)}(?!\w)", card) for d in destinations)):
-            return str(row.get("quiz_id") or row.get("msg_id") or row["reply_to"].get("address") or "an answer")
-    return ""
-
-
 def _words_key(subject):
-    """Declared words and their place (else recipients) apart from the tool and other arguments, so a wait for my human
-    is never re-rolled through another door or request_id; "" when the host cannot tell them."""
-    return "" if subject[2] else _subject_digest("words", [subject[0], sorted(subject[3] or subject[1])])
+    """Declared words and every addressee (``speech``: places' routes, then each other address by its typed line) apart
+    from tool and arguments, so a wait for my human never re-rolls via another door or request_id; "" if exact."""
+    return "" if subject[2] else _subject_digest("words", [subject[0], subject[3] or sorted(subject[1])])
 
 
 def _build_check_prompt(tool_name, arguments, messages=None, *, args_json=None, ctx=None, resolved_binding=None,
@@ -685,13 +611,14 @@ def _build_check_prompt(tool_name, arguments, messages=None, *, args_json=None, 
         occasion = said
     elif kind == "owner":
         occasion = "owner door"
-    directives = getattr(ctx, "_owner_directives", None)
-    rows, target = checked_call_evidence(ctx, messages, resolved_binding, tool_name=tool_name)
+    owners = OwnerView(ctx) if ctx is not None else None  # my human's rows as this bundle reads them, one snapshot
+    directives = getattr(owners, "_owner_directives", None)
+    rows, target = checked_call_evidence(ctx if owners is None else owners, messages, resolved_binding, tool_name=tool_name)
     sources = [with_author(focus_event_source(row, metadata, notes), metadata) for row in rows]  # diet, then author
     # Whose credential an MCP call acts with (e.g. a server signed in as my human); connectors carry it per place.
     sends_as = {"sends_as": mcp} if tool_name.startswith("mcp_") and (mcp := mcp_sends_as(tool_name)) else {}
     with _PRIOR_LOCK:
-        pending = dict(_RETURNED.get(_work_key(ctx), {}).get(tool_name) or {})
+        pending = (_RETURNED.get(_work_key(ctx), {}).get(tool_name) or {}).get("status", "")
     secrets_snap = configured_secret_values() if configured_secrets is None else configured_secrets
     host_session = session_host_facts(ctx, tool_name)
     browser_page = held.page if tool_name == "browser_action" and (held := _held_document(ctx)) else {}
@@ -706,7 +633,7 @@ def _build_check_prompt(tool_name, arguments, messages=None, *, args_json=None, 
         "subject": {"tool": tool_name, "physical_target": target, "place": place, **sends_as,
                     **({"browser_page": browser_page} if browser_page else {}),
                     **({"host_session_facts": host_session} if host_session else {}),
-                    **({"returned_and_pending": {"note": _PENDING_NOTE, **pending}} if pending else {})},
+                    **({"returned_and_pending": {"note": _PENDING_NOTE, "status": pending}} if pending else {})},
         # The acting mind's context reads the same key through the same snapshot (``owner_rules_section``);
         # a deployment's rules keep their own author, the policy file (``organization_rules_section``).
         "standing_delegation": {"owner_rules": runtime_setting(OWNER_RULES_KEY, ""), "place_notes": notes,
@@ -716,7 +643,7 @@ def _build_check_prompt(tool_name, arguments, messages=None, *, args_json=None, 
     render_args = partial(_render_subject_json, tool_name=tool_name, configured_secrets=secrets_snap)
     capture = (_runtime_mode(ctx), bundle, tool_name, arguments, args_json, render_args)  # re-rendered, never re-read, if over
     if isinstance(evidence, dict):
-        evidence.update(place=place, notes=notes, capture=capture, render=render)
+        evidence.update(place=place, notes=notes, capture=capture, render=render, owners=owners)
     return check_prompt(render, capture)
 
 
@@ -927,12 +854,11 @@ def _rate_limited_outcome(
             "Safety local-fallback rate-limited for %s; proceeding with warning: %s",
             tool_name, error,
         )
-        _emit_durable_safety_event(ctx, {
-            "type": "safety_check_rate_limited", "tool": tool_name,
-            "action": "fail_open_local_fallback", "error": error, **first.get("facts", {}),
-        })
         cause = f"{before}the local fallback Safety Supervisor was rate-limited: {error}"
-        return _Assessment(True, _let_through(cause), status="UNAVAILABLE", cause=cause)
+        opened = _Assessment(True, _let_through(cause), status="UNAVAILABLE", cause=cause)
+        opened.audit = {"type": "safety_check_rate_limited", "tool": tool_name,  # said once it is let through
+                        "action": "fail_open_local_fallback", "error": error, **first.get("facts", {})}
+        return opened
     return _safety_unavailable_blocked(ctx, tool_name, error, attempts=attempts, before=before, first=first,
                                        retry_after_skipped=retry_after_skipped, exhausted_retry=exhausted_retry)
 
@@ -1354,24 +1280,34 @@ def _run_llm_check(
         _emit_durable_safety_event(ctx, {"type": "safety_second_check_failed", "tool": tool_name, "error": failure})
         if verdicts[-1].get("owner"):  # its mark stays on record, but no final reading confirmed it for my human's row
             verdicts[-1] = {**verdicts[-1], "owner_unconfirmed": True}
-    status = result["status"]
-    return _Assessment(status == "SAFE", "", status=status, verdicts=verdicts,
-                       destination="" if status == "SAFE" else "\n".join(_destination_lines(evidence)))
+    status, sources, destination = result["status"], None, ""
+    if status != "SAFE":  # what a flag's return names, copies and shows: the masked bundle its prompt rendered
+        shown = None
+        try:
+            shown = _redact_secrets_in_arguments(evidence["capture"][1], configured_secrets=secrets_snap)
+            sources = returned_sources(shown, ctx=ctx)
+        except Exception:  # a fault never moves the verdict
+            log.warning("The Safety return could not name the sources its reading read", exc_info=True)
+        destination = "\n".join(_destination_lines(shown, evidence.get("place")))
+    return _Assessment(status == "SAFE", "", status=status, verdicts=verdicts, sources=sources,
+                       owners=None if status == "SAFE" else evidence.get("owners"), destination=destination)
 
 
-def _reasons(verdicts):
-    """Each stage's level and reason, one per line, as the mind and the room's record read them."""
-    return "\n".join(f"{v['stage']}: {v['status']} — {v.get('reason', '')}" for v in verdicts)
-
-
-def _destination_lines(evidence):
-    """The flagged call's destinations as the bundle resolved them: each label with my human's notes and circle words."""
+def _destination_lines(shown, raw_place=None):
+    """The flagged call's destinations as its reading read them in ``shown``, the masked bundle: each label with my
+    human's notes and circle words. ``raw_place`` only tells that a destination exists which could not be shown."""
     from ouroboros.place_guard import destination_line
 
-    place = evidence.get("place") or {}
-    rows = {row["place_id"]: row for row in [*(place.get("places") or []), place] if row.get("place_id")}
-    return [destination_line(row.get("place_label") or pid, [note for note in evidence.get("notes") or ()
-                                                            if note["place_id"] == pid]) for pid, row in rows.items()]
+    def rows(place):
+        place = place if isinstance(place, dict) else {}
+        rows = [*(place.get("places") or []), place]
+        return {row["place_id"]: row for row in rows if isinstance(row, dict) and row.get("place_id")}
+    try:
+        notes = shown["standing_delegation"]["place_notes"] or ()
+        return [destination_line(row.get("place_label") or pid, [n for n in notes if n.get("place_id") == pid])
+                for pid, row in rows(shown["subject"]["place"]).items()]
+    except Exception:  # never the raw label or notes: the gap is named
+        return ["[DESTINATION] not shown: the host could not mask its facts"] if rows(raw_place) else []
 
 
 def check_safety(
@@ -1383,9 +1319,11 @@ def check_safety(
     resolved_binding: Optional[Any] = None,
     declared_policy: str = "",
     ext_tool: Optional[Any] = None,
+    host_final: bool = False,
 ) -> Tuple[bool, str]:
-    """Return ``(allowed, warning_or_error)`` for one tool call (``_assess_call``); the reading a returned call came
-    back with stays beside its tool until a call through that tool is let through (``_track_returned``)."""
+    """Return ``(allowed, warning_or_error)`` for one tool call (``_assess_call``; ``host_final``: the host's forced or
+    failed finalization re-presents the mind's words); the reading a returned call came back with stays beside its tool
+    until a call through that tool is let through (``_track_returned``)."""
     tool_name = str(tool_name or "").strip()
     if tool_name == "delegate_to_ouroboros" and not isinstance(resolved_binding, dict):  # no prepared letter resolved
         return True, ""  # raw arguments are not its effect: its sender asks ``check_peer_assignment`` before a send
@@ -1393,32 +1331,31 @@ def check_safety(
     with page_reading_scope(ctx, tool_name):  # the dispatch's own cell; a direct check binds no later script
         bind_read_script(ctx, clear=True)
         result = _assess_call(tool_name, arguments or {}, messages, ctx, python_resolution, resolved_binding,
-                              declared_policy, ext_tool)
+                              declared_policy, ext_tool, host_final)
     _track_returned(ctx, tool_name, result)
     return result
 
 
-def _assess_call(tool_name, arguments, messages, ctx, python_resolution, resolved_binding, declared_policy, ext_tool):
-    """One call's assessment.
+def _assess_call(tool_name, arguments, messages, ctx, python_resolution, resolved_binding, declared_policy, ext_tool,
+                 host_final=False):
+    """Assess one call before effects; see ARCHITECTURE §6.1, Safety Supervisor outcomes.
 
-    ``declared_policy`` is a first-party ``ToolEntry``'s own declaration; a
-    ``TOOL_POLICY`` entry outranks it and an invalid value is ``DEFAULT_POLICY``.
-    Words are a host fact from declarations alone (``_declared_speech``). A flagged call, SUSPICIOUS or DANGEROUS and
-    whatever its tool, returns once before any effect with the reasons, the verdict's ``quote`` and the destination's
-    notes (the final stage's verdict, a second check included). The identical call (request_id included) from a later
-    model call is let through unread for SUSPICIOUS in every mode and for DANGEROUS in Cyber Pro, the mode read at
-    that issue; elsewhere DANGEROUS waits for my human, declared words keyed on words and destination so a new
-    request_id or another tool buys no fresh reading; a later message of my human in this work earns one: a row of
-    theirs no reading of the call or gate saw (``_owner_seen``).
-    A SAFE one leaves the call as one never flagged; one not made says why, and the next issue tries again.
-    My human's answer whose card holds the exact words as whole lines and the destination (any other call: the exact
-    call) lets it through, one given before the issue included (``_owner_yes``): the host checks that the card was
-    answered, never what the answer says. The step that received a return never releases it; an unknown step is a
-    later one. A hold on words, or on an MCP call, binds in every mode and names the same card. Deployment exits
-    separately govern the mind's DANGEROUS repeat, my human's card after DANGEROUS and a card without a reading; a
-    closed exit buys no second roll of a kept verdict, and a flagged call no longer kept is read afresh, never unread.
-    ``ext_tool`` is the extension descriptor being dispatched: its effect and the brief's place facts are the
-    publication it was read with (``tool_effects.bound_declaration``)."""
+    TOOL_POLICY outranks a first-party ToolEntry's declared_policy; invalid declarations use DEFAULT_POLICY.
+    Only declarations identify speech. The dispatch's ext_tool binds the effect and the brief's place facts to
+    that publication (tool_effects.bound_declaration).
+
+    A flag returns the final verdict (including a second check), quote, destination notes, reading description
+    and bounded owner sources. Before release, an owner row not seen by a reading of the call or gate earns a new
+    reading. SAFE clears the flag subject to newer objections; an unavailable reading says why and leaves it standing.
+
+    The mind's own identical later call (including request_id, same task and extension generation) consumes its
+    return once, never in host_final. A consumed, replaced or evicted flag needs a fresh reading for another repeat.
+    SUSPICIOUS can repeat in any mode; DANGEROUS can repeat only in Cyber Pro where the deployment allows it.
+    That repeat notifies the owner. Otherwise DANGEROUS binds declared words and destination across tools and request IDs.
+    The host checks that a card holding the exact call or whole words and destination
+    was answered, not what it says. An earlier answer can qualify and is not itself a later message. The same known
+    step never releases a return. Unread holds on words or MCP bind in every mode. The deployment can close each
+    exit independently (dangerous repeat, dangerous card, unread card); that alone buys no new reading."""
     declared = declared_policy if isinstance(declared_policy, str) else ""
     policy = TOOL_POLICY.get(tool_name) or (declared if declared in POLICY_VALUES else DEFAULT_POLICY)
 
@@ -1477,21 +1414,19 @@ def _assess_call(tool_name, arguments, messages, ctx, python_resolution, resolve
     if refusal:
         return False, refusal
     bound_subject = call_subject(tool_name, arguments, resolved_binding, snapshot.identity if snapshot else None)
-    digest = _subject_digest(tool_name, bound_subject)
-    with _PRIOR_LOCK:
-        key = _work_key(ctx)
-        rows = _PRIOR_VERDICTS.get(key, {})
-        prior, gates = rows.get(digest, {}), {row["gate"]: row for row in rows.values() if row.get("gate")}
-        dropped = set(_JUDGED.get(key, ()))
-        if key in _PRIOR_VERDICTS:
-            _PRIOR_VERDICTS.move_to_end(key)
+    at = [[str(getattr(b, key, "")) for key in ("profile", "skill_name", "root", "target_path")] for b in (  # where
+        resolved_binding if isinstance(resolved_binding, tuple) else (resolved_binding,)) if hasattr(b, "target_path")]
+    digest = _subject_digest(tool_name, [bound_subject, {"at": at}] if at else bound_subject)  # and as whom it acts
+    generation = str(ext_tool.get("extension_generation") or "") if isinstance(ext_tool, dict) else ""
+    task_id, key = str(getattr(ctx, "task_id", "") or ""), _work_key(ctx)
+    slot, prior, other_flags, gates, dropped = _prior_snapshot(key, task_id, digest)
     call, flag, resolved = _authoring_call(ctx), prior.get("flagged", ""), []
     # Unmanaged keeps upstream behavior; an explicit list never silently gains the new human exit.
     repeat, release = safety_exit_open(REPEAT_AFTER_DANGEROUS), safety_exit_open(RELEASE_UNJUDGED)
     release_dangerous = safety_exit_open(RELEASE_AFTER_DANGEROUS)
 
     def subject():  # what my human's card must hold, resolved at most once per check (``_exit_subject``)
-        write_digest = digest if tool_name in WRITE_CONDITIONAL_TOOLS and bound_subject is not arguments else ""
+        write_digest = digest if tool_name in WRITE_CONDITIONAL_TOOLS and bound_subject is not arguments or at else ""
         resolved or resolved.append(_exit_subject(ctx, tool_name, arguments, effect, ext_tool,
                                                   bound_write_digest=write_digest))
         return resolved[0]
@@ -1502,48 +1437,93 @@ def _assess_call(tool_name, arguments, messages, ctx, python_resolution, resolve
                                          **({"flagged_in": prior.get("llm_call_id", "")} if flag else {}), **facts})
         return True, text
 
-    def released(quiz):  # my human's answered card holds this exact call, or these exact words and destination
-        held = {"hold": prior["held"]} if prior.get("held") else {}
+    def released(row):  # my human's answered card holds this exact call, or these exact words and destination
+        quiz, held = _answer_name(row), {"hold": prior["held"]} if prior.get("held") else {}
         return let_through("safety_sent_despite_check" if level else "safety_sent_without_assessment",
                            f"⚠️ SAFETY_NOTE: let through on your human's answer ({quiz}), without "
                            f"{'a new' if level else 'a'} reading. The host checked that they answered a card holding "
                            f"this exact {'call' if subject()[2] else 'text and destination'}, not what they answered.",
-                           quiz_id=quiz, **held)
+                           quiz_id=quiz, released_by="owner_card", **({"level": level} if level else {}), **held)
+
+    def claimed():  # the repeat consumes the exact row it was judged on; one gone or replaced meanwhile reads afresh
+        with _PRIOR_LOCK:
+            rows = _PRIOR_VERDICTS.get(key, {})
+            if not prior or rows.get(slot) is not prior:
+                return False
+            _drop(key, rows, slot)
+            return True
+
+    def overridden(unmade=""):  # the mind's identical repeat, once: its next one is read afresh, still judged
+        tell_owner_over_flag(ctx, tool_name, arguments, subject, basis_row.get("verdicts") or basis, level)
+        if level == "DANGEROUS":
+            record_dangerous_override(ctx)
+        return let_through("safety_sent_despite_check", SafetyNote(
+            "⚠️ SAFETY_NOTE: let through on your later identical call, without a new reading; the tool's result says "
+            f"what happened. The Supervisor had read it as {level}: {_reasons(basis)}{unmade}",
+            overridden=level == "DANGEROUS"), detail="let through despite the check by a later model call",
+            level=level, released_by="model_repeat")
 
     def close(waits):  # who releases a returned call, read at its issue: the mind, else my human's card
         return (_waits(subject(), cyber) if release_dangerous else _closed(subject())) if waits else _MIND_DECIDES
     # The mind releases SUSPICIOUS, and DANGEROUS in Cyber Pro. ``gated``: these declared words to this destination
-    # were read DANGEROUS in this work, through whatever tool or request_id.
-    gated = gates.get(_words_key(subject())) if gates and speech else None
-    level = "DANGEROUS" if gated else flag  # the words' gate outranks an older exact-call flag
-    basis = (gated or prior).get("verdicts") or []  # the reading a release overrides
-    judged = bool(basis) or digest in dropped or bool(speech and dropped and _words_key(subject()) in dropped)
+    # were read DANGEROUS in this work, through whatever tool or request_id. Outside Cyber Pro's repeat exit, a
+    # DANGEROUS reading on the exact call also binds the whole work (root and helpers wait together on one reading).
+    other_danger = next((r for r in reversed(other_flags) if r.get("flagged") == "DANGEROUS"), None)
+    other = other_danger or (other_flags[-1] if other_flags else None)
+    gate_rows = gates.get(_words_key(subject()), []) if gates and speech else []
+    gated = next((r for r in reversed(gate_rows) if r.get("task_id", "") == task_id),
+                 gate_rows[-1]) if gate_rows else None
+    work_danger = None if (cyber and repeat) else (gated or (prior if flag == "DANGEROUS" else None) or other_danger)
+    level = "DANGEROUS" if (gated or work_danger) else flag  # the words' gate or work-wide DANGEROUS outranks
+    basis_row = work_danger or gated or prior  # the reading a release overrides
+    basis = _lent(basis_row, task_id, level)  # as this task may see it; my human's own row reads it whole
+    local = bool(basis) or bool(other) or digest in dropped or bool(speech and dropped and _words_key(subject()) in dropped)
     waits = level == "DANGEROUS" and not (cyber and repeat)
-    same_step = bool(call) and call in {row.get("llm_call_id") for row in (prior, gated) if row}
+    same_step = bool(call) and call in {row.get("llm_call_id") for row in (prior, *gate_rows)
+                                        if row and row.get("task_id", "") == task_id}
 
-    def waiting(unmade=""):  # the kept reading answers; for other words' gate, as theirs
-        head = _returned_head(level, basis, words=bool(gated) and gated["digest"] != digest,
-                              process=tool_name in PROCESS_LEDGER_TOOLS)
-        return _Assessment(False, f"{head} {close(waits)}{unmade}", status=level, verdicts=basis)
+    def waiting(unmade="", source=None):  # the kept reading answers: this task's with what it read, another's as a fact
+        kept_row = source or work_danger or gated or prior
+        kept_level, words = kept_row.get("flagged") or level, bool(gated) and gated["digest"] != digest
+        kept_waits, kept_basis = kept_level == "DANGEROUS" and not (cyber and repeat), _lent(kept_row, task_id, level)
+        mine = kept_row.get("task_id", task_id) == task_id  # another task's reasons, quote and sources stay with it
+        read, _, refs = kept_row.get("read", "").partition("\n") if mine else ("", "", "")
+        head = _returned_head(kept_level, kept_basis or basis, read=read, words=words, process=tool_name in
+                              PROCESS_LEDGER_TOOLS) if mine else _returned_elsewhere(kept_level, words)
+        return _Assessment(False, f"{head} {close(kept_waits)}{unmade}" + (f"\n{refs}" if refs else ""),
+                           status=kept_level, verdicts=kept_basis or basis)
     if flag and same_step:  # the returned decision re-presented, not a later one
         return _Assessment(False, "⚠️ SAFETY_RETURNED: not run. This exact call was returned earlier in this same "
                            f"step; decide in a later step. {close(waits)}", status=level, verdicts=basis)
-    if waits and release_dangerous and not same_step and (quiz := _owner_yes(ctx, subject)):
-        return released(quiz)
-    listed = _owner_ids(ctx) if waits and not same_step else None  # my human's rows as this context lists them
-    seen = _owner_seen((gated, prior))  # a later message of theirs earns one new reading
-    reread = bool(listed) and any(not ids & seen for ids in listed)
-    if waits and not reread:
+    # A later message of my human's earns one new reading before any release; then their answered card releases it; then
+    # the mind's identical repeat, for its own task only (another task's is read afresh when the mind may release).
+    kept_rows = (*gate_rows, *other_flags, prior)
+    superseded = _superseded_cards(kept_rows)
+    owner_pairs = _owner_rows_with_ids(ctx) if (waits or flag or other or gated) and not same_step else None
+    cards = (_owner_card_matches(ctx, subject, rows=owner_pairs, exclude=superseded)
+             if waits and release_dangerous and not same_step else [])
+    prior_seen = _owner_seen(kept_rows)
+    card = next((row for row, ids in reversed(cards) if not (ids & prior_seen)), cards[-1][0] if cards else None)
+    card_ids = set().union(*(ids for _, ids in cards)) if cards else set()
+    listed = [ids for _, ids in owner_pairs] if owner_pairs is not None else None
+    seen = prior_seen | card_ids  # the releasing answers are no later words
+    reread = any(not ids & seen for ids in listed or ())
+    mine = bool(flag) and not waits
+    shared = WorkFlags(ctx, digest, (lambda: _words_key(subject())) if speech else None)  # adds a reading or a wait
+    judged = local or shared.judged
+    renew = not reread and bool(card or mine) and (
+        shared.change(basis_row) or (mine and basis_row is not prior and shared.change(prior)))
+    if card and not reread and not renew:
+        return released(card)
+    if waits and not reread and not renew:
         return waiting()
-    if flag and not waits:  # an owner-marked reading also tells my human, in the Supervisor's own row
-        tell_owner_over_flag(ctx, tool_name, arguments, subject, basis, level)
-        return let_through("safety_sent_despite_check", "⚠️ SAFETY_NOTE: let through on your later identical call, "
-                           "without a new reading; the tool's result says what happened. The Supervisor had read it "
-                           f"as {level}: {_reasons(basis)}",
-                           detail="let through despite the check by a later model call")
+    if mine and not reread and host_final:  # never the mind's repeat: its forced or failed finalization re-presents it
+        return waiting(" The host's finalization re-presented this call; only your own later identical call repeats it.")
+    if mine and not (reread or renew) and prior.get("generation", "") == generation and claimed():  # else read
+        return overridden()
     # Words or an MCP call no reading judged leave on my human's card where this deployment leaves that release open.
-    if (speech or is_mcp) and release and not judged and not same_step and (quiz := _owner_yes(ctx, subject)):
-        return released(quiz)
+    if (speech or is_mcp) and release and not judged and not same_step and (found := _owner_card(ctx, subject)):
+        return released(found)
 
     try:
         assessment = _run_llm_check(tool_name, arguments, messages, ctx, resolved_binding, ext_tool)
@@ -1553,41 +1533,60 @@ def _assess_call(tool_name, arguments, messages, ctx, python_resolution, resolve
         (propagate_model_control if cyber else propagate_model_error)(exc)
         assessment = _hold(ctx, tool_name, sanitize_tool_result_for_log(f"{type(exc).__name__}: {exc}"))
     verdicts, status = getattr(assessment, "verdicts", ()), getattr(assessment, "status", "")
-    if reread and not verdicts:  # no new reading was reached: the kept one still answers, and says why
-        return waiting(f" A new reading after your human's later message or card answer could not be made "
-                       f"({getattr(assessment, 'cause', '')}); the next issue tries again.")
-    if reread:  # the new reading replaces what answered: this call's row and these words' gate
-        with _PRIOR_LOCK:
-            rows = _PRIOR_VERDICTS.get(key, {})
-            for stale in [d for d, row in rows.items() if d == digest or (gated and row.get("gate") == gated["gate"])]:
-                _drop(key, rows, stale, judged=status != "SAFE")  # SAFE: as a call never flagged
+    held_flag = work_danger or gated or (prior if flag else None) or other
+    if not verdicts and (reread or held_flag):  # never clear or fail-open over a stored flag
+        why = (" after your human's later message or card answer" if reread else
+               " after this work's record of it changed" if renew == "changed" else "")
+        gap = " This work's Safety record could not be verified." if renew == "unverified" else ""
+        return waiting(f"{gap} A new reading{why} could not be made ({getattr(assessment, 'cause', '')}); "
+                       "the next issue tries again.", source=held_flag)
     if verdicts:
+        # Every flagged call returns once before any effect, naming what its reading read and copying my human's
+        # sources it read (``returned_sources``); only the read line and addresses are kept for a later return, which
+        # never repeats the copy. Its next issue reads the exits as they then stand. What the reading saw of my human's
+        # rows is its own bundle's (``OwnerView``), never the rows now; every flagged DANGEROUS reading, the first
+        # included, retires the matching card answers it read that a later or undatable row of theirs may withdraw.
+        flagged, danger = status in ("SUSPICIOUS", "DANGEROUS"), status == "DANGEROUS"
+        src, owners = getattr(assessment, "sources", None) or {}, getattr(assessment, "owners", None)
+        read_pairs = (_owner_rows_with_ids(owners) if owners is not None else owner_pairs or []) if flagged and key else []
+        words = _words_key(subject()) if danger or (status == "SAFE" and speech and dropped) else ""
+        stale = superseded | (_cards_to_supersede(ctx, subject, rows=read_pairs, prior_seen=prior_seen)
+                              if flagged and (reread or danger) else set())
         _emit_durable_safety_event(ctx, {"type": "safety_verdict", "tool": tool_name,
-                                       "subject_digest": digest, "verdicts": verdicts})
-        if status not in ("SUSPICIOUS", "DANGEROUS"):
+                                       "subject_digest": digest, "verdicts": verdicts})  # audited, even where it parks
+        flag_snapshot = shared.settle(status, gate=words if danger else "", replace=reread, final=host_final)
+        with _PRIOR_LOCK:  # one commit against the rows this check read: an objection stored meanwhile stays, merged
+            if reread or status == "SAFE":  # only an obtained reading replaces stored rows or gates
+                _drop_stale_prior(key, slot, gated, digest=digest, reread=reread, status=status,
+                                  observed=(prior, *other_flags, *gate_rows), words=words if status == "SAFE" else "")
+            kept = _remember(ctx, digest, tool_name, assessment, flagged=status, gate=words if danger else "",
+                             owner=_owner_seen(kept_rows, [ids for _, ids in read_pairs]) if key else None,
+                             read="\n".join(filter(None, (src.get("read"), src.get("refs")))), superseded=stale,
+                             observed=prior, generation=generation, flag_snapshot=flag_snapshot) if flagged else ""
+        if not flagged:
             return assessment
-        # Every flagged call returns once before any effect; its next issue reads the exits as they then stand.
-        danger = status == "DANGEROUS"
-        kept = _remember(ctx, digest, tool_name, assessment, flagged=status,
-                         gate=_words_key(subject()) if danger else "",
-                         owner=_owner_seen((gated, prior), _owner_ids(ctx) if listed is None else listed)
-                         if danger and key else None)
-        tail = f" {close(danger and not (cyber and repeat))}" if kept else ""  # nothing kept, no exit
-        head = _returned_head(status, verdicts, assessment.destination, process=tool_name in PROCESS_LEDGER_TOOLS)
-        return _Assessment(False, head + tail, status=status, verdicts=verdicts)
+        tail = f" {close(kept == 'DANGEROUS' and not (cyber and repeat))}" if kept else ""  # nothing kept, no exit
+        head = _returned_head(status, verdicts, assessment.destination, read=src.get("read", ""),
+                              process=tool_name in PROCESS_LEDGER_TOOLS)
+        copy = f"\n\n{src['copy']}" if src.get("copy") else ""
+        return _Assessment(False, head + tail + shared.unshared + copy, status=status, verdicts=verdicts)
+    judged = (shared := shared.again()).judged or local  # read anew: what a long request left decides, never before
     allowed, message = assessment
-    if allowed:  # no reading, let through (``_let_through``)
-        return assessment
+    if judged and (allowed or not local):  # flagged in this work, here and no longer kept (``_JUDGED``) or by another
+        assessment = shared.held(assessment, local, partial(_hold, ctx, tool_name))  # worker: never let through unread
+        allowed, message = assessment
+    if allowed:  # no reading, let through (``_let_through``); a fail-open's own record is said only now
+        return _audited(ctx, assessment, _emit_durable_safety_event)
     cause = getattr(assessment, "cause", "") or message
     # A call no reading judged leaves on my human's card for its exact form (a pre-approved github_write).
-    if release and not judged and not same_step and (quiz := _owner_yes(ctx, subject)):
-        return released(quiz)
+    if release and not judged and not same_step and (found := _owner_card(ctx, subject)):
+        return released(found)
     if speech or is_mcp:  # a hold on words or on an MCP call binds in every mode
-        held = _remember(ctx, digest, tool_name, assessment, held=status or "UNAVAILABLE")
+        held = _remember(ctx, digest, tool_name, assessment, held=status or "UNAVAILABLE", observed=prior)
         card = (f"\nOr ask your human privately on a card holding {_card(subject())}: their answer lets the identical "
                 f"call through unread. {_CARD_CHECK}") if held and release and not judged else ""
         return _Assessment(False, message + card, status=status, cause=cause)
-    if cyber:  # a built-in tool's hold is advice in Cyber Pro
+    if cyber and not judged:  # Cyber Pro: a built-in hold is advice, never for a call judged in this work
         _emit_durable_safety_event(ctx, {"type": "safety_advisory", "tool": tool_name,
             "assessment_allowed": False, "assessment": message, "runtime_mode": _runtime_mode(ctx), "execution_allowed": True})
         return True, _let_through(cause)

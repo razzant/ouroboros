@@ -69,6 +69,7 @@ class ChatHistoryQuiz(TypedDict, total=False):
     stake: str
     assumption: str
     state: str
+    state_verified: bool  # true only when this read found this state in the task's current quiz block
     wait_for_answer: bool
     wait_ended_at: str
     presence_contact: PresenceContact
@@ -317,6 +318,9 @@ class ChatHistoryMessage(HostNoticeField, AgentNoteFields, CompletionLineFields,
     task_phase: str
     task_attempt: int
     task_outcome: Union[str, Dict[str, Any]]  # a legacy status or the recorded ending
+    # The model its reply came from, as its ending recorded it; ``standard_retry`` (strict true): that attempt's
+    # provider answered the host's Standard resend. The owner's own history only (``lead_fact.owner_only_execution``).
+    model_execution: Dict[str, Any]
     historical_terminal: HistoricalTerminal
     current_outcome: Dict[str, Any]  # separately scoped by its own task_attempt and terminal_time when known
     terminal_time: Dict[str, Any]

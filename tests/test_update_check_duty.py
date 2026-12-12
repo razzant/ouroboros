@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import os
 import inspect
 import json
 import logging
@@ -395,6 +394,47 @@ def test_changed_probe_writes_cache_and_notifies_without_letter_description_or_m
     assert passive["latest_version"] == ("1.0.1" if channel == "stable" else "1.0.0")
 
 
+def test_probe_only_announces_then_an_offline_press_binds_the_last_manual_range(monkeypatch, managed):
+    from ouroboros.gateway import control
+
+    admitted = []
+    monkeypatch.setattr(control, "_admit_description_task", lambda _id, _text, meta: admitted.append(meta) or "")
+    b = managed.push_branch("ouroboros", "build B", VERSION="1.0.1\n")
+    b_key = {"base_sha": managed.base, "target_sha": b, "update_channel": "development",
+             "target_ref": "managed/ouroboros"}
+
+    def press():
+        async def body():
+            return {"mode": "offer", **b_key}
+
+        with monkeypatch.context() as offline:
+            offline.setattr(git_ops._update_source, "_git_network_bounded", _no("the press must not fetch"))
+            return asyncio.run(control.api_update_description(SimpleNamespace(json=body)))
+
+    assert _run() == ""
+    passive = control._managed_update_payload(fetch=False, include_tags=False)
+    assert (passive["latest_sha"], passive["latest_version"], passive["letter"]) == (b, "1.0.1", None)
+    refused = press()
+    assert (refused.status_code, json.loads(refused.body)["reason"]) == (503, "offer_unavailable")
+    assert not admitted
+
+    checked = control._checked_payload()
+    assert checked["letter"]["material"]["key"] == b_key
+    assert _run() == ""  # Another observation of B changes the check stamp, not the pins.
+    response = press()
+    assert response.status_code == 200 and json.loads(response.body)["key"] == b_key
+    assert [meta["update_description"]["key"] for meta in admitted] == [b_key]
+
+    c = managed.push_branch("ouroboros", "build C", VERSION="1.0.2\n")
+    letter_before = ul.record_path(managed.data).read_bytes()
+    assert _run() == ""
+    response = press()
+    assert (response.status_code, json.loads(response.body)["reason"]) == (409, "offer_changed")
+    assert len(admitted) == 1 and ul.record_path(managed.data).read_bytes() == letter_before
+    assert managed.probe_refs()["refs/heads/ouroboros"] == c
+    assert managed.all_refs()["refs/remotes/managed/ouroboros"] == b
+
+
 def test_unchanged_probe_refreshes_checked_at_and_notifies_once_more(monkeypatch, managed):
     """The same tip on a later probe: one fetch, only ``checked_at`` moves in the cache and one more
     ``update_progress_changed`` asks a connected page to read again (it may still show a failed manual
@@ -483,11 +523,10 @@ def test_probe_drops_when_manual_check_started_meanwhile_even_if_state_write_fai
     assert "managed_update_cache" not in supervisor_state.load_state()
 
     real_fetch_probe = git_ops._update_source.git_fetch_probe_bounded
-    real_update_state_for = supervisor_state.update_state_for
 
     def probe_fetch_then_overlapping_manual_check(*args, **kwargs):
         res = real_fetch_probe(*args, **kwargs)
-        # Newer commit C arrives; manual check starts and confirms C, writing letter, while its state.json write fails.
+        # Newer commit C arrives; a manual check starts and confirms C while its state.json write fails.
         managed.push_branch("ouroboros", "build C", **{"app.py": "A = 3\n"})
         with monkeypatch.context() as mp:
             mp.setattr(
@@ -496,7 +535,8 @@ def test_probe_drops_when_manual_check_started_meanwhile_even_if_state_write_fai
             )
             manual = control._checked_payload()
         assert manual["check_ok"] is True
-        assert manual["latest_sha"] != sha_b
+        assert manual["latest_sha"] != sha_b and manual["letter"] is None
+        assert any("check could not be saved" in w for w in manual["warnings"])
         return res
 
     monkeypatch.setattr(git_ops._update_source, "git_fetch_probe_bounded", probe_fetch_then_overlapping_manual_check)
@@ -505,7 +545,89 @@ def test_probe_drops_when_manual_check_started_meanwhile_even_if_state_write_fai
     assert _run() == "press"
     assert len(managed.notified) == notify_before + 1, "only the manual check notified; the dropped probe did not"
     assert "managed_update_cache" not in supervisor_state.load_state(), "probe must not write B after manual check started"
-    assert ul.read_record(managed.data) is not None, "manual check still wrote its update letter"
+    # The manual check knew C, but without its own cache receipt it publishes no range facts or material
+    # (CLIENT_CONTRACT §15): a later offer press must not treat an unrecorded check as the last one.
+    assert ul.read_record(managed.data) is None and not ul.material_path(managed.data).exists()
+
+
+def test_unsaved_manual_check_says_so_and_keeps_the_saved_receipt_of_the_last_check(monkeypatch, managed):
+    """A manual check of C whose state.json write fails keeps C's facts in its answer and says it was not saved;
+    the description record and the cache stay the last saved check's (B), so no range of C is offered as described
+    and B's range is not presented as C's (CLIENT_CONTRACT §15)."""
+    import supervisor.state as supervisor_state
+    from ouroboros.gateway import control
+
+    sha_b = managed.push_branch("ouroboros", "build B", **{"app.py": "A = 2\n"})
+    saved = control._checked_payload()
+    assert saved["check_ok"] is True and saved["latest_sha"] == sha_b
+    warning = "This update check could not be saved. Other windows may show an older result."
+    assert warning not in saved["warnings"] and "check_saved" not in saved
+    before = ul.read_record(managed.data)
+    assert before["checked_key"]["target_sha"] == sha_b and before["material"]["key"]["target_sha"] == sha_b
+
+    sha_c = managed.push_branch("ouroboros", "build C", **{"app.py": "A = 3\n"})
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            supervisor_state, "update_state_for",
+            lambda *a, **k: (_ for _ in ()).throw(supervisor_state.StateUnavailable("lock_timeout", "update")),
+        )
+        unsaved = control._checked_payload()
+    assert (unsaved["check_ok"], unsaved["latest_sha"], unsaved["available"]) == (True, sha_c, True)
+    assert unsaved["check_saved"] is False
+    assert warning in unsaved["warnings"]
+    # Nothing of C was recorded: the letter still names B's range, which the panel does not offer for C.
+    assert unsaved["letter"]["checked_key"]["target_sha"] == sha_b
+    assert ul.read_record(managed.data) == before
+    assert supervisor_state.load_state()["managed_update_cache"]["latest_sha"] == sha_b
+
+
+@pytest.mark.parametrize("scenario", ["first-press", "older-record", "admission-unknown"])
+def test_check_and_describe_after_an_unsaved_check_says_so_and_what_became_of_the_request(
+        monkeypatch, managed, scenario):
+    """With no description record nothing is requested, and the refusal still says the check was not saved and what it
+    found. Over a record of an earlier B the one writer is for C, the update this press found (CLIENT_CONTRACT §15)."""
+    import supervisor.state as supervisor_state
+    from ouroboros.gateway import control
+
+    admitted = []
+
+    def admit(_id, _text, meta):
+        admitted.append(meta)
+        if scenario == "admission-unknown":
+            raise OSError("Admission did not answer")
+        return ""
+
+    monkeypatch.setattr(control, "_admit_description_task", admit)
+
+    async def body():
+        return {"mode": "latest"}
+
+    if scenario != "first-press":
+        managed.push_branch("ouroboros", "build B", VERSION="1.0.1\n")
+        assert control._checked_payload()["check_ok"] is True
+    sha_c = managed.push_branch("ouroboros", "build C", VERSION="1.0.2\n")
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            supervisor_state, "update_state_for",
+            lambda *a, **k: (_ for _ in ()).throw(supervisor_state.StateUnavailable("lock_timeout", "update")),
+        )
+        response = asyncio.run(control.api_update_description(SimpleNamespace(json=body)))
+    reply = json.loads(response.body)
+    if scenario == "admission-unknown":
+        assert (response.status_code, reply["check_saved"], reply["available"]) == (500, False, True)
+        assert reply["update_channel"] == "development"  # the channel that check read, so a page holding another ignores it
+        assert reply["latest_short_sha"] and sha_c.startswith(reply["latest_short_sha"])
+        assert "reason" not in reply and len(admitted) == 1  # no confirmed refusal, no repeat
+    elif scenario == "older-record":
+        assert (response.status_code, reply["status"], reply["key"]["target_sha"]) == (200, "queued", sha_c)
+        assert reply["update"]["check_saved"] is False and reply["task_id"]
+        assert [meta["update_description"]["key"]["target_sha"] for meta in admitted] == [sha_c]
+    else:
+        assert (response.status_code, reply["reason"]) == (503, "request_not_recorded")
+        assert (reply["check_saved"], reply["available"], reply["latest_version"]) == (False, True, "1.0.2")
+        assert reply["update_channel"] == "development"
+        assert sha_c.startswith(reply["latest_short_sha"]) and reply["latest_short_sha"]
+        assert admitted == [] and ul.read_record(managed.data) is None
 
 
 def test_probe_drops_when_channel_switched_just_before_publication(monkeypatch, managed):
@@ -581,6 +703,49 @@ def test_probe_yields_when_owner_is_busy_both_before_fetch_and_at_publish(monkey
 # ---------------------------------------------------------------------------
 # 4. Stable target validation (Astra 3), failed fetch INFO log (S3), uninitialized state (S5)
 # ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("packed", [False, True], ids=["loose", "packed"])
+def test_manual_check_replaces_a_legacy_nested_release_name(monkeypatch, tmp_path, packed):
+    from ouroboros.gateway import control
+    from supervisor.update_source import MANAGED_TAG_NAMESPACE as index
+
+    env = _build_managed_repo(monkeypatch, tmp_path, channel="stable")
+    _git(env.local, "remote", "set-url", "managed", env.official.as_uri())
+    _git(env.official, "tag", "v1.0.1/rc", env.base)
+    _git(env.official, "tag", "v1.9.0/notes", env.base)
+    _git(env.local, "fetch", "--no-tags", "--refmap=", "managed", f"+refs/tags/v*:{index}/v*")
+    _git(env.local, "tag", "v1.0.1/notes", env.base)
+    if packed:
+        _git(env.local, "pack-refs", "--all")
+    _git(env.official, "tag", "-d", "v1.0.1/rc")
+    release = env.push_stable("v1.0.1", "release 1.0.1", VERSION="1.0.1")
+
+    result = control._checked_payload()
+    assert result["latest_sha"] == release, result.get("warnings")
+    assert result["target_ref"] == f"{index}/v1.0.1"
+    assert result["checked_at"]
+    actual = env.all_refs()
+    assert f"{index}/v1.0.1/rc" not in actual
+    assert actual[f"{index}/v1.9.0/notes"] == actual["refs/tags/v1.0.1/notes"] == env.base
+
+
+def test_manual_check_keeps_the_advertised_spelling_of_a_renamed_prerelease(managed):
+    from ouroboros.gateway import control
+    from supervisor.update_source import MANAGED_TAG_NAMESPACE as index
+
+    old, new = "v1.0.1-rc.1", "v1.0.1-RC.1"
+    _git(managed.local, "remote", "set-url", "managed", managed.official.as_uri())
+    _git(managed.local, "update-ref", f"{index}/{old}", managed.base)
+    _git(managed.local, "tag", old, managed.base)
+    target = managed.push_branch("ouroboros", "new spelling", tag=new, VERSION="1.0.1-rc.1")
+
+    result = control._checked_payload()
+    assert result["latest_sha"] == target, result.get("warnings")
+    assert result["check_ok"] is True
+    actual = managed.all_refs()
+    assert f"{index}/{old}" not in actual and actual[f"{index}/{new}"] == target
+    assert actual[f"refs/tags/{old}"] == managed.base and f"refs/tags/{new}" not in actual
+
 
 def test_stable_v101_stays_offered_after_unpublished_v102_probe_fetch(monkeypatch, tmp_path):
     """Astra 3: Stable v1.0.1 is published, then a later probe fetches v1.0.2 into probe refs
@@ -835,8 +1000,6 @@ def test_passive_read_never_fetches_and_a_missing_probe_store_leaves_its_facts_u
     assert passive["available"] is True and passive["latest_sha"] == target
 
     # (2) the store disappears (a cleanup, a different data root): no borrowed objects, no stale verdict.
-    import shutil
-
     aside = managed.data / "state" / "gone.git"
     git_ops._update_source.probe_git_dir().rename(aside)
     try:

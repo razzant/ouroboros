@@ -114,7 +114,7 @@ const OUTCOMES = {
     // pool's "not verified saved".
     kept: (item) => (item.availability === 'manual_discard' && item.reason === 'capture_unproven'
         ? fmt('Kept: its work could not be saved first, so nothing was removed.')
-        : fmt('Kept: {reason}.', { reason: reasonWords(item.reason, item.cause) })),
+        : fmt('Kept: {reason}.', { reason: reasonWords(item.reason, item.cause, item.cause_path) })),
     not_started: () => fmt('Not started: left as it was.'),
     deleting: () => fmt('Moved aside; still being deleted.'),
     removed: () => fmt('Removed.'),
@@ -165,6 +165,7 @@ export const CAUSES = {
     artifacts_not_terminal: 'the task’s files are still being saved', child_drive_mismatch: 'the task record names another folder',
     artifact_source_mismatch: 'a saved artifact differs from its source', not_own_drive: 'the folder is not its task’s own',
     child_container_changed: 'the child’s saved sources changed during cleanup',
+    owner_receipt_owed: 'the receipt of words the turn left unanswered is still owed',
     child_artifact_store_unsafe: 'the child’s saved files are reached through a link', child_artifact_store_unreadable: 'the child’s saved files could not be read',
     artifact_registration_unreadable: 'the record of a saved file could not be read',
     admission_rollback_evidence: 'the folder holds evidence of a start', record_busy: 'the record is busy',
@@ -186,10 +187,13 @@ export const CAUSES = {
     closed_set_unrecorded: 'closed log files waiting for the next app restart (no earlier run of the app saw them closed)',
     prior_workers_unconfirmed: 'closed log files waiting for the next app restart (the previous run’s background processes are not confirmed stopped)',
     closed_set_changed: 'closed log files waiting for the next app restart (their log’s archive changed since the last run saw it)',
+    unlistable_directory: 'Git could not list a folder inside it',
 };
 /** A code's words from the one map, `''` when it has none. */
 const causeWords = (code) => CAUSES[code] || KEPT_REASONS[code] || '';
-const reasonWords = (reason, cause = '') => cause ? fmt(causeWords(cause) || '{reason} ({cause})', { reason: fmt(KEPT_REASONS[reason] || KEPT_REASONS.other), cause }) : fmt(KEPT_REASONS[reason] || KEPT_REASONS.other);
+/** `path`: the folder inside the item its cause names (an item's `cause_path`), said after the cause's words. */
+const reasonWords = (reason, cause = '', path = '') => (cause ? fmt(causeWords(cause) || '{reason} ({cause})', { reason: fmt(KEPT_REASONS[reason] || KEPT_REASONS.other), cause }) : fmt(KEPT_REASONS[reason] || KEPT_REASONS.other))
+    + (path ? `: ${path}` : '');
 
 /** A retirer pass's holds in one phrase, in the one map's words: "holding 3 since …: 2 the task has a live owner,
  *  1 you asked to keep it"; a class without words is shown by its name. */
@@ -375,7 +379,7 @@ function excludedRow(item) {
     return `<li class="storage-free-group" data-free-excluded="${attr(item.reason || 'other')}"${item.availability ? ` data-availability="${attr(item.availability)}"` : ''}>
         <span class="storage-free-label" data-i18n-authored>${text(item.name)}</span>
         ${isSize(item.bytes) ? sizeCell(item) : ''}
-        <p class="storage-free-why" data-i18n-fmt="storage.free.item">${text(`${fmt(kindOf(item).label)} · ${reasonWords(item.reason, item.cause)}${item.availability === 'manual_discard' ? ` · ${fmt('can be discarded by hand')}` : ''}`)}</p>
+        <p class="storage-free-why" data-i18n-fmt="storage.free.item">${text(`${fmt(kindOf(item).label)} · ${reasonWords(item.reason, item.cause, item.cause_path)}${item.availability === 'manual_discard' ? ` · ${fmt('can be discarded by hand')}` : ''}`)}</p>
         <p class="storage-free-why storage-free-path" data-i18n-authored>${text(item.path)}</p>
     </li>`;
 }

@@ -225,10 +225,9 @@ def inventory(root: pathlib.Path, task_id: str, row: Dict[str, Any]) -> Tuple[Li
         unknown.append("saved_states")
     from ouroboros.artifacts import iter_artifact_tree
     from ouroboros.payload_release_state import store_of
-    from ouroboros.task_source_store import SOURCE_CONTAINER_FILES, SOURCE_CONTAINER_NAME
+    from ouroboros.task_source_store import SOURCE_CONTAINER_NAME, is_reserved_container_rel_path
 
     canonical = store_of(root, task_id)
-    sidecars = {f.casefold() for f in SOURCE_CONTAINER_FILES if f != SOURCE_CONTAINER_NAME}
     try:
         try:
             canonical.lstat()
@@ -239,7 +238,8 @@ def inventory(root: pathlib.Path, task_id: str, row: Dict[str, Any]) -> Tuple[Li
                 raise OSError("canonical artifact store reached through a link")
             handles = canonical / "source_handles"  # a saved state is named by its folder, never per file
             for path in iter_artifact_tree(canonical):
-                if path.parent == handles and path.name.casefold() in sidecars:
+                if (path.parent == handles and path.name.casefold() != SOURCE_CONTAINER_NAME
+                        and is_reserved_container_rel_path(path.relative_to(canonical))):  # its journal, lock, siblings
                     continue
                 if path.is_file() and not path.is_symlink():  # one that arrived after the first walk names its folder
                     saved = path.parent.parent == handles and worked_copy(path.parent.name, path.name)

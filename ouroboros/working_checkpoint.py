@@ -353,7 +353,7 @@ def defer_packed_parts():
 
 
 def expand_working(root: Any, wrapper: Dict[str, Any], task_id: Optional[str] = None) -> Dict[str, Any]:
-    """Expand a ``working_shared_v1`` file from CAS; ``task_id`` is only a lookup hint.
+    """Expand a ``working_shared_v1`` file from CAS; ``task_id`` (else the task its state names) is a lookup hint.
 
     ``SharedValueMissing`` keeps the original-prompt or terminal path. ``EvidenceUnavailable``
     propagates so recovery keeps the exact locator. Neither yields a partial continuation.
@@ -363,6 +363,9 @@ def expand_working(root: Any, wrapper: Dict[str, Any], task_id: Optional[str] = 
 
     from ouroboros.evidence_packs import SidecarCorrupt, blob_bytes
     from ouroboros.shared_values import SharedValueMissing, expand
+
+    state = wrapper.get("state")
+    task_id = task_id or (state.get("task_id") if isinstance(state, dict) else None)  # its parts' call container
 
     def part(digest: str) -> Any:
         try:
@@ -375,7 +378,7 @@ def expand_working(root: Any, wrapper: Dict[str, Any], task_id: Optional[str] = 
         except (gzip.BadGzipFile, EOFError, zlib.error) as exc:
             raise ValueError(f"damaged working checkpoint part {digest}") from exc
 
-    return expand(wrapper.get("state"), part)
+    return expand(state, part)
 
 
 def read_working(root: Any, task_id: str, attempt: int, *, expected_sha256: str = "",
@@ -870,7 +873,8 @@ def resume_from_working(tools: Any, state: Dict[str, Any], messages: list, trace
     """Restore a frozen working checkpoint; ``(model, effort, local, mode, round, plan, tool_tail)``.
 
     Same ID: the whole continuation (usage, delivery candidate, review and
-    owner-source state) continues. A NEW execution ID (an idle retry) restores the
+    owner-source state) continues; a new attempt's usage drops only the Last call (``lead_fact.PROCESSING_LAST_KEY``)
+    its predecessor's provider answered. A NEW execution ID (an idle retry) restores the
     transcript, route and cumulative execution clock: its own accounting starts
     here (spend stays on the ledger's tree), and it borrows no review or delivery authority
     from the attempt it continues. Nothing is re-executed; runs are disclosed.
@@ -891,8 +895,12 @@ def resume_from_working(tools: Any, state: Dict[str, Any], messages: list, trace
         "acceptance": {}}, messages, trace, usage, seen, context_source_task_id=source_task)
     # A new ID inherits an armed Resume fence, never a grant. A timeout repeat keeps its remaining allowance, caption memo and failure owners, not old spend.
     saved = state.get("usage") or {}
-    if not same_id and legacy_resume_send(saved, state["round_idx"]) is not None:
-        usage.update({key: saved[key] for key in (LEGACY_RESUME_SEND_KEY, RESTORED_UNKNOWN_ROUND_KEY) if key in saved})
+    if not same_id:
+        from ouroboros.tools.vision_media import restore_media_seen
+
+        restore_media_seen(usage, saved)
+        if legacy_resume_send(saved, state["round_idx"]) is not None:
+            usage.update({key: saved[key] for key in (LEGACY_RESUME_SEND_KEY, RESTORED_UNKNOWN_ROUND_KEY) if key in saved})
     from ouroboros.loop_llm_call import TIMEOUT_REPEAT_KEY
     if record := saved.get(TIMEOUT_REPEAT_KEY):
         usage[TIMEOUT_REPEAT_KEY] = {**record, "recovered": True, **({} if same_id else {
@@ -926,6 +934,10 @@ def resume_from_working(tools: Any, state: Dict[str, Any], messages: list, trace
     # Every restore re-reads this start's authority, including a formerly
     # unreadable root. A saved number alone is never monetary authority.
     ctx._cost_ceiling = restore_cost_ceiling(ctx, state.get("cost_ceiling"))
+    if saved.get("_task_attempt") != getattr(ctx, "task_attempt", None):  # a crash retry, a restart: a NEW attempt
+        from ouroboros.lead_fact import PROCESSING_LAST_KEY
+
+        usage.pop(PROCESSING_LAST_KEY, None)  # its ending names only a Last call its own provider answered
     usage["_task_attempt"] = getattr(ctx, "task_attempt", None)
     ctx.working_recovery = None
     plan, mode = rebind_restored_route(tools, state, messages)

@@ -719,7 +719,7 @@ def _stamps(tool_ctx):
     return tuple(getattr(tool_ctx, name) for name in (transcript_prefix.SCOPED_SANCTION_ATTR, transcript_prefix.ORIGINS_ATTR))
 
 
-# Claudexor on the engine build this host ships (6.6.4), a profile pinned or Auto: an answer's own continuation binds the
+# Claudexor on the engine build this host ships (6.6.5), a profile pinned or Auto: an answer's own continuation binds the
 # next request to the account and model that produced it, and the engine refuses a dispatch elsewhere before it starts
 # (``invalid_continuation``). Fictitious accounts: A answered (the wider window), B is the one the engine may choose
 # instead (a smaller one).
@@ -915,7 +915,7 @@ def test_voluntary_max_preserves_both_limits_with_the_same_recipient(monkeypatch
 
 
 # The engine build whose contract a ``codex.responses.v1`` row's binding was read at (``llm_substitution._BOUND_FORMS``).
-BOUND_ENGINE = ("6.6.4", "ebd7b77fe14946363a13786070c5209d7274d7a5")
+BOUND_ENGINE = ("6.6.5", "a30d70ac4fa66f610988179533877a8495ec6d46")
 
 
 def test_a_row_binds_on_the_shipped_build_its_contract_was_read_at_and_on_no_other(monkeypatch):
@@ -932,7 +932,7 @@ def test_a_row_binds_on_the_shipped_build_its_contract_was_read_at_and_on_no_oth
         "``replay`` and model.ts), then move BOUND_ENGINE; an Auto Max rests on it (llm_substitution._BOUND_FORMS).")
     version, sha = BOUND_ENGINE
     assert binds_continuations(BOUND_ENGINE) is True
-    for engine in (("6.6.5", sha), ("6.6.3", sha), (version, "b" * 40), (version, sha[:12]), (version, ""), ("", sha),
+    for engine in (("6.6.6", sha), ("6.6.4", sha), (version, "b" * 40), (version, sha[:12]), (version, ""), ("", sha),
                    ("", ""), None):
         assert binds_continuations(engine) is False
 
@@ -1014,11 +1014,13 @@ def auto_max(native_setup, monkeypatch, tmp_path):
     pytest.param(False, "not-started", id="low-not-started"),
     pytest.param(False, "settled", id="low-settled"),
     pytest.param(False, "tier-refused", id="low-tier-refused-no-third-operation"),
+    pytest.param(False, "unknown", id="low-unknown-after-create"),
     pytest.param(True, "paused", id="early-low-paused"),
     pytest.param(True, "released", id="early-low-released"),
     pytest.param(True, "not-started", id="early-low-not-started"),
     pytest.param(True, "settled", id="early-low-settled"),
     pytest.param(True, "tier-refused", id="early-low-tier-refused"),
+    pytest.param(True, "unknown", id="early-low-unknown-after-create"),
 ])
 def test_a_reprepared_max_rebound_keeps_only_the_last_dispatched_view(auto_max, native_setup, monkeypatch, caplog,
                                                                      early, end):
@@ -1026,7 +1028,10 @@ def test_a_reprepared_max_rebound_keeps_only_the_last_dispatched_view(auto_max, 
     takes Max and fails the final sizing check. Both replacement paths only adopt Low when its own attempt goes.
     The Low's request states the signed reasoning it no longer carries; that retirement is logged, counted, written
     to Logs and shown on the task row once, only where that attempt went (received, refused or not), never where a
-    pause, a local refusal or the operation's own proof that it never started brings the Max back."""
+    pause, a local refusal or the operation's own proof that it never started brings the Max back. Only the engine's
+    answer on that Standard Low (``response_received``, a refusal too) marks the work attempt "Retried on Standard":
+    once, in its queue, its usage and its ended card; never the refused Economy, the unsent Standard Max or a Low
+    whose created operation ends unknown."""
     from contextlib import nullcontext
 
     from ouroboros import llm_claudexor, loop_llm_call, loop_messages, loop_model_call, loop_routes, model_slots, model_wait
@@ -1035,7 +1040,8 @@ def test_a_reprepared_max_rebound_keeps_only_the_last_dispatched_view(auto_max, 
     from ouroboros.task_results import write_task_result
     from ouroboros.transcript_prefix import reasoning_retirement_fact
 
-    f, low_sent = auto_max, end in {"settled", "tier-refused"}
+    f, answered = auto_max, end in {"settled", "tier-refused"}  # the engine's answer on the Standard Low
+    low_sent = answered or end == "unknown"  # it went: created, and no proof it never started
     low_admitted = low_sent or end == "not-started"  # the Low's candidate passed its checks and its operation began
     caplog.set_level("WARNING", logger="ouroboros.transcript_prefix")
     root, gateway, client = native_setup
@@ -1056,6 +1062,8 @@ def test_a_reprepared_max_rebound_keeps_only_the_last_dispatched_view(auto_max, 
     gateway.dispatch = ["response_received"] * len(gateway.results)
     if end == "not-started":  # the same refusal, but its operation proves the Low never started: a release, not a send
         gateway.dispatch[1] = "not_started"
+    if end == "unknown":  # the Low's operation was created, then the engine cannot say whether its provider answered
+        gateway.results[1], gateway.dispatch[1] = native.result(outcome="unknown"), "unknown"
     first, high = f.ctx.unsent_max, f.ctx.context_fit_plan
     low, slot = first.low, f.tool_ctx
     high.model_route = low.model_route = native.ROUTE
@@ -1064,10 +1072,11 @@ def test_a_reprepared_max_rebound_keeps_only_the_last_dispatched_view(auto_max, 
     # A cold continuation's last request: a different system row, so the early Low's own one unbinds later signatures.
     slot._last_context_observation = {"messages": [{"role": "system", "content": "An earlier system row."}],
                                       "tool_schemas": []}
-    progress, told = [], []
+    progress, told, bus = [], [], queue.Queue()
+    f.ctx.accumulated_usage["_task_attempt"] = 2  # the work attempt its own Standard retry would mark
     ctx = loop_model_call._RoundModelCallContext(
         client, f.ctx.messages, f.ctx.tools, high, native.MODEL, [], "medium", 1, root / "logs",
-        "task-one", 1, None, f.ctx.accumulated_usage, "task", False, "max", root, model_role="main", unsent_max=first,
+        "task-one", 1, bus, f.ctx.accumulated_usage, "task", False, "max", root, model_role="main", unsent_max=first,
         emit_progress=lambda text, *_args, **row: progress.append((text, row)))
     notes = [bound_host_row(CONTEXT_FACTS_NAME, text) for text in (
         "[CONTEXT_FACTS] round 1 | mode max | Economy", "[CONTEXT_FACTS] round 1 | mode max | Standard",
@@ -1156,7 +1165,7 @@ def test_a_reprepared_max_rebound_keeps_only_the_last_dispatched_view(auto_max, 
     assert [(recipient, refused) for recipient, _, _, refused in f.checked] == checked
     assert len(gateway.creates) == len(gateway.uploads) == 1 + low_admitted
     assert f.states() == ["settled"] + ([] if early else ["released"]) + (
-        [] if end == "paused" else ["settled" if low_sent else "released"])
+        [] if end == "paused" else ["unresolved" if end == "unknown" else "settled" if low_sent else "released"])
     assert gateway.uploads[0][0]["options"]["processingPreference"] == "economy"
     assert len(set(gateway.creates)) == len(gateway.creates)
     assert notes[0] in ctx.messages and notes[1] not in ctx.messages
@@ -1195,6 +1204,18 @@ def test_a_reprepared_max_rebound_keeps_only_the_last_dispatched_view(auto_max, 
                 sum(row.get("card_row_id") == "task-one:reasoning_retired" for _, row in progress),
                 sum("Earlier reasoning not replayed" in record.getMessage() for record in caplog.records))
     assert reported == (int(low_sent),) * 5  # counters, Logs event, task row and log line: once, if it went
+    # "Retried on Standard": the engine answered the Standard Low (a refusal too), and nothing else marks attempt 2.
+    from ouroboros.lead_fact import STANDARD_RETRY_KEY
+    from ouroboros.observability import call_manifest_path
+    from ouroboros.task_finalization import model_execution_projection
+
+    frames = [frame for frame in list(bus.queue) if frame.get("type") == "processing_standard_retry"]
+    assert frames == [{"type": "processing_standard_retry", "task_id": "task-one", "task_attempt": 2}] * answered
+    assert usage.get(STANDARD_RETRY_KEY) == (2 if answered else None)
+    records = [json.loads(call_manifest_path(root, "task-one", f"{key}_model_request").read_text(encoding="utf-8"))
+               for _payload, key in gateway.uploads]
+    assert [record.get("standard_retry") for record in records] == [None] + [2] * low_admitted
+    assert (model_execution_projection(usage) or {}).get("standard_retry") is (True if answered else None)
 
 
 @pytest.mark.parametrize("case", ["bound_build", "another_version", "another_build", "recovery_only",
@@ -1209,7 +1230,7 @@ def test_an_auto_max_goes_only_to_an_engine_proven_to_bind_its_row(auto_max, cas
     from ouroboros import loop_routes
 
     f, (version, sha) = auto_max, BOUND_ENGINE
-    engine = {"another_version": ("6.6.5", sha), "another_build": (version, "b" * 40)}.get(case, BOUND_ENGINE)
+    engine = {"another_version": ("6.6.6", sha), "another_build": (version, "b" * 40)}.get(case, BOUND_ENGINE)
     _handshaken(f.gateway, f.descriptor, engine,
                 serving={"recovery_only": "recovery_only", "never_handshaken": ""}.get(case, "normal"))
     if case == "replaced_descriptor":
@@ -1367,7 +1388,7 @@ def test_a_max_whose_create_may_stand_is_rejoined_only_on_the_build_it_was_check
         replacement.accepted_operations = f.gateway.accepted_operations  # one store: a repeated key is one operation
         f.descriptor.write_text(f"generation {'2' * (len(reopened) + 2)}", encoding="utf-8")
         reopened.append(_handshaken(replacement, f.descriptor, BOUND_ENGINE if case == "same_build" else (
-            "6.6.5", "b" * 40), serving="recovery_only" if case == "same_build" and not reopened else "normal"))
+            "6.6.6", "b" * 40), serving="recovery_only" if case == "same_build" and not reopened else "normal"))
         return replacement
 
     monkeypatch.setattr(transport, "read_owned_gateway", reopen)
