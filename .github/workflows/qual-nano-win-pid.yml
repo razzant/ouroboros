@@ -1,0 +1,207 @@
+name: Qualify Nano calibration process identity
+
+on:
+  push:
+    branches: ['qa/nano-win-pid-9ada6f6e']
+
+permissions:
+  contents: read
+
+env:
+  BASE_SHA: '738f8714cc1c5a8106c1a704aa9ccb2bd5a28eb2'
+  PRODUCT_SHA: 'b56144aed43e281e627627d4db572c619a1d1cf2'
+  TREE_SHA: '9ada6f6ee05044fc986242fbb67f3d943c0deff6'
+  CALIBRATION: tests/test_local_index_form.py::test_calibration_survives_a_server_process_restart_only_for_same_load
+
+jobs:
+  qualify:
+    name: Nano launch (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: windows-latest, interpreter: setup-python}
+          - {os: ubuntu-latest, interpreter: shipped}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify the test-only commit, product tree and comparison base
+        run: |
+          for pin in "$BASE_SHA" "$PRODUCT_SHA" "$TREE_SHA"; do
+            [[ "$pin" =~ ^[0-9a-f]{40}$ ]]
+          done
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-list --parents -n 1 HEAD)" = "$GITHUB_SHA $PRODUCT_SHA"
+          test "$(git rev-list --parents -n 1 "$PRODUCT_SHA")" = "$PRODUCT_SHA $BASE_SHA"
+          test "$(git rev-parse "${PRODUCT_SHA}^{tree}")" = "$TREE_SHA"
+          test "$(git diff --no-renames --name-status "$PRODUCT_SHA" HEAD)" = \
+            $'A\t.github/workflows/qual-nano-win-pid.yml'
+          git diff --exit-code "$BASE_SHA" "$PRODUCT_SHA" -- \
+            pyproject.toml uv.lock requirements-runtime.lock .github/actions/setup-python-env
+          git switch --detach "$PRODUCT_SHA"
+          printf 'base=%s product=%s tree=%s\n' "$BASE_SHA" "$PRODUCT_SHA" "$TREE_SHA"
+
+      - name: Use the Windows work disk for test temp
+        if: runner.os == 'Windows'
+        run: |
+          printf 'TEMP=%s\nTMP=%s\n' "$RUNNER_TEMP" "$RUNNER_TEMP" >> "$GITHUB_ENV"
+
+      - name: Set up the locked post-merge venv without an editable checkout
+        id: python
+        uses: ./.github/actions/setup-python-env
+        with:
+          interpreter: ${{ matrix.interpreter }}
+          install-project: 'false'
+
+      - name: Compare Windows launcher PIDs and replay calibration before and after
+        if: runner.os == 'Windows'
+        run: |
+          py="$PWD/.venv/Scripts/python.exe"
+          evidence="$(cygpath -u "$RUNNER_TEMP")/nano-win-pid"
+          mkdir -p "$evidence"
+
+          run_owned() {
+            local phase="$1" rc=0
+            shift
+            echo "QUAL_START $phase sha=$(git rev-parse HEAD)"
+            "$py" -I -S scripts/safe_test.py --timeout 120 \
+              --evidence-dir "$evidence/$phase" -- "$py" "$@" \
+              > "$evidence/$phase.log" 2>&1 || rc=$?
+            cat "$evidence/$phase.log"
+            "$py" -c '
+          import json, pathlib, sys
+          result, = pathlib.Path(sys.argv[1]).glob("*/result.json")
+          row = json.loads(result.read_text(encoding="utf-8"))
+          keys = ("execution", "returncode", "containment_error", "launch_error", "evidence_error", "stopped")
+          print("QUAL_RESULT", json.dumps({k: row.get(k) for k in keys}))
+          assert row["execution"] == "executed" and row["returncode"] == int(sys.argv[2])
+          assert not any(row.get(k) for k in keys[2:]), row
+          ' "$evidence/$phase" "$rc" || return 125
+            return "$rc"
+          }
+
+          git switch --detach "$BASE_SHA"
+          test "$(git rev-parse HEAD)" = "$BASE_SHA"
+          probe_rc=0
+          run_owned pid -c "$(cat <<'PY'
+          import json, os, pathlib, subprocess, sys
+          from ouroboros.platform_layer import direct_python_command
+
+          def observe(label, argv, extra_env):
+              proc = subprocess.Popen(argv, env={**os.environ, **extra_env},
+                                      stdout=subprocess.PIPE, text=True)
+              out, _ = proc.communicate(timeout=10)
+              assert proc.returncode == 0, proc.returncode
+              pid, prefix = json.loads(out)
+              print(f"{label}: Popen.pid={proc.pid} os.getpid()={pid} sys.prefix={prefix}", flush=True)
+              return proc.pid == pid, pathlib.Path(prefix).resolve()
+
+          print(f"Python {sys.version.split()[0]}: {sys.executable}; base={sys._base_executable}; prefix={sys.prefix}")
+          cmd = [sys.executable, "-c", "import json, os, sys; print(json.dumps([os.getpid(), sys.prefix]))"]
+          ordinary = observe("ordinary", cmd, {})
+          direct = observe("direct", *direct_python_command(cmd))
+          venv = (pathlib.Path.cwd() / ".venv").resolve()
+          assert sys.version_info[:3] == (3, 10, 11), "The original Windows job used CPython 3.10.11"
+          assert ordinary == (False, venv) and direct == (True, venv), (ordinary, direct)
+          PY
+          )" || probe_rc=$?
+          test "$probe_rc" -ne 125
+
+          probe_py="$(cat <<'TRACE'
+          import sys, pytest
+          from unittest.mock import patch
+
+          class Observer:
+              @pytest.hookimpl(hookwrapper=True)
+              def pytest_runtest_call(self, item):
+                  import requests
+                  from ouroboros import local_model_server as server
+                  request, count = requests.Session.request, server.request_text_counts
+                  def observed(session, method, url, **kwargs):
+                      result = request(session, method, url, **kwargs)
+                      if url.endswith((server.MEASURE_CHAT_PATH, server.COUNT_TEXT_PATH)):
+                          body = result.json()
+                          print('HTTP_OBS', method, result.status_code, 'reply_pid', body.get('process_id'), flush=True)
+                      return result
+                  def counted(manager, *args, **kwargs):
+                      expected = manager.serving_context_evidence(bind_endpoint=True).get('process_id')
+                      result = count(manager, *args, **kwargs)
+                      print('COUNT_OBS', 'expected_pid', expected, 'reply_pid', result.get('process_id'),
+                            'reason', result.get('reason'), 'exact', result.get('input_is_exact'), flush=True)
+                      return result
+                  with patch.object(requests.Session, 'request', observed), patch.object(server, 'request_text_counts', counted):
+                      yield
+
+          raise SystemExit(pytest.main(sys.argv[1:], plugins=[Observer()]))
+          TRACE
+          )"
+          base_rc=0
+          run_owned baseline -c "$probe_py" -o addopts= -q -s --tb=short "$CALIBRATION" || base_rc=$?
+          test "$base_rc" -ne 125
+
+          git switch --detach "$PRODUCT_SHA"
+          test "$(git rev-parse 'HEAD^{tree}')" = "$TREE_SHA"
+          product_rc=0
+          run_owned product -c "$probe_py" -o addopts= -q -s --tb=short -rA "$CALIBRATION" || product_rc=$?
+          printf 'PID probe=%s; baseline=%s; product=%s\n' "$probe_rc" "$base_rc" "$product_rc"
+
+          test "$product_rc" -eq 0
+          grep -F "PASSED $CALIBRATION" "$evidence/product.log"
+          test "$(grep -c 'HTTP_OBS POST ' "$evidence/product.log")" -eq 3
+          test "$probe_rc" -eq 0
+          grep -F 'reason measurement_route_changed' "$evidence/baseline.log"
+          test "$base_rc" -eq 1
+          grep -F "FAILED $CALIBRATION" "$evidence/baseline.log"
+          grep -E 'assert \(?None == 70_?800' "$evidence/baseline.log"
+
+      - name: Check launch settings and CPU fallback on the product
+        if: ${{ !cancelled() && steps.python.outcome == 'success' }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$PRODUCT_SHA"
+          py="$PWD/.venv/bin/python"
+          suite=()
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            py="$PWD/.venv/Scripts/python.exe"
+          else
+            suite+=("$CALIBRATION")
+          fi
+          file=tests/test_local_server_launch.py
+          "$py" -I -S scripts/safe_test.py --timeout 120 -- \
+            "$py" -m pytest -o addopts= -q -rA \
+            "$file::test_the_managed_launch_adds_the_logits_default_and_keeps_every_explicit_choice" \
+            "$file::test_an_auto_start_whose_gpu_start_ends_starts_once_on_the_processor_and_says_why" \
+            "$file::test_an_owners_number_or_a_panic_never_starts_it_again_on_the_processor" \
+            "${suite[@]}"
+
+      - name: Check the product diff, static diagnostics and 11 size tests against the real base
+        if: ${{ !cancelled() && runner.os == 'Linux' && steps.python.outcome == 'success' }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$PRODUCT_SHA"
+          git diff --stat "$BASE_SHA" "$PRODUCT_SHA"
+          git diff --check "$BASE_SHA" "$PRODUCT_SHA"
+          python -m ruff check --select F ouroboros/local_model.py tests/test_local_index_form.py
+          python scripts/check_domains.py
+          python scripts/regenerate_inventories.py --check
+          python scripts/regenerate_size_ratchet.py --check
+          # Run the explicit-base comparison, not the release-push policy.
+          env -u GITHUB_EVENT_NAME -u GITHUB_REF \
+            OURO_SIZE_RATCHET_BASE_REF="$BASE_SHA" OURO_BOOK_GROWTH_MODE=block \
+            python -m pytest -o addopts= -m size_ratchet -q -rA \
+              tests/test_smoke.py tests/test_repo_health_smoke.py tests/test_reference_book_budgets.py \
+              | tee "$RUNNER_TEMP/nano-pid-size.log"
+          grep -Eq '(^|[[:space:]])11 passed([[:space:],=]|$)' "$RUNNER_TEMP/nano-pid-size.log"
+
+      - name: Verify the two-part review brief on the product
+        if: ${{ !cancelled() && runner.os == 'Linux' && steps.python.outcome == 'success' }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$PRODUCT_SHA"
+          python -I -S scripts/safe_test.py --timeout 480 -- python -m pytest -o addopts= -q -ra tests/test_two_part_brief.py
