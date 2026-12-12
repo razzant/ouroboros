@@ -556,9 +556,6 @@ def prepare_commit_collection(ctx, reference, *, commit_message="", mutations=()
     ctx._collect_commit_source = attempt
     ctx._review_resume_pending = True
     ctx._pending_review_attempt = attempt
-    ctx._current_review_attempt_number = attempt.attempt
-    ctx._current_review_record_id = record["record_id"]
-    ctx._left_review_wait = copy.deepcopy(record.get("waiting") or {})
     return attempt
 
 
@@ -864,7 +861,7 @@ def disclose_subject_delta(ctx, pre_fingerprint):
 
 def subject_moves(repo, targets) -> bool:
     """Whether staging TARGETS would change the index: one differs from its working file, or the release sync
-    would write. Asked before the lock (``collected_open_peer``) and again under it, before staging."""
+    would write. Asked at collection and again before staging, under the Git lock."""
     from ouroboros.commit_admission import _version_sync_due
     from ouroboros.tools.git_plumbing import _status_rows, _top
     from ouroboros.tools.release_sync import sync_release_metadata
@@ -875,47 +872,45 @@ def subject_moves(repo, targets) -> bool:
 
 
 def moved_peer_refusal(attribution, staged):
-    """Under the lock, a pre-lock peer whose subject moved lends no retained composition (``_selection_changed``): a
+    """Under the lock, a peer whose subject moved lends no retained composition (``_selection_changed``): a
     call relying on it, an uncertain staged path it did not name, is refused before any sync or staging, its index
     as the open wave left it; ``None`` lets any other call stage as a new subject under the ordinary rules."""
     selection = (attribution or {}).get("selection") or {}
     unnamed = sorted((set((attribution or {}).get("uncertain") or []) & set(staged))
                      - set(selection.get("explicit_uncertain") or []))
     return {"status": "blocked", "block_reason": "review_binding", "message": (
-        "⚠️ REVIEW_SELECTION_CHANGED_BLOCKED: a selected file changed after this call matched its retained open "
-        f"review, and this call did not explicitly select its uncertain paths: {', '.join(unnamed)}. Nothing was "
+        "⚠️ REVIEW_SELECTION_CHANGED_BLOCKED: staging would change the subject of the retained open review, "
+        f"and this call did not explicitly select its uncertain paths: {', '.join(unnamed)}. Nothing was "
         "synced, staged or dispatched and no commit was created; the index stays as that review left it and the "
         "files remain. Name the paths you intend to review.")} if unnamed else None
 
 
 def collected_open_peer(ctx, commit_message, goal, scope, review_rebuttal, paths):
-    """The open frozen attempt this call collects exactly, known before any effect: the index already
-    holds its subject under this intent (``commit_gate.exact_open_peer``) and staging changes nothing
-    (each path to stage, the retained ones when omitted, equals its working file; the release sync
-    writes nothing). Only that collection keeps a retained composition; a distinct intent, or newer
-    bytes under the same intent, is a new subject under the ordinary selection rules."""
+    """Under the Git lock, return (exact peer, moved subject). Only an unchanged staged subject lends
+    its retained composition. New working bytes of a matching staged peer take the ordinary selection
+    rules, and may not silently carry its unnamed uncertain paths (``moved_peer_refusal``)."""
     from ouroboros.tools import git as git_mod
     from ouroboros.tools.commit_gate import exact_open_peer
 
     if not getattr(ctx, "_review_open_peers", None):
-        return None
+        return None, False
     repo = pathlib.Path(ctx.repo_dir)
     try:
         fingerprint = git_mod._fingerprint_staged_diff(repo).get("fingerprint", "")
         peer = exact_open_peer(ctx, commit_message, goal=goal, scope=scope, review_rebuttal=review_rebuttal,
                                fingerprint=fingerprint) if fingerprint else None
         if peer is None:
-            return None
+            return None, False
         targets = ([git_mod.safe_relpath(path) for path in paths if str(path).strip()] if paths is not None
                    else sorted(git_mod._staged_index(repo)))
         moved = subject_moves(repo, targets)
     except Exception:
-        return None
-    return None if moved else peer
+        return None, False
+    return (None, True) if moved else (peer, False)
 
 
 def _selection_changed(ctx, retry_key):
-    """A pre-lock peer only permits its exact final subject; restaging cannot lend that permission to a new wave."""
+    """A collected peer only permits its exact final subject; restaging cannot lend that permission to a new wave."""
     peer = getattr(ctx, "_review_collected_peer", None)
     selection = getattr(ctx, "_commit_attribution", None) or {}
     unnamed = sorted(set(selection.get("uncertain") or []) - set(selection.get("explicit_uncertain") or []))
@@ -982,6 +977,16 @@ def recorded_round_choice(ctx, retry_key):
     return attempt if _attempt_has_active_review_custody(attempt) else None
 
 
+def commit_collection_binding_refusal(ctx, fingerprint) -> str:
+    """A reference may lend its attempt only to its exact index, checked under the Git lock."""
+    source = ctx._collect_commit_source
+    if fingerprint == source.pre_review_fingerprint:
+        return ""
+    return ("REVIEW_BINDING_BLOCKED: current staged bytes differ from the paid reference or cannot be verified, so "
+            "this paid gate cannot resume. Call again with the same review_reference to read the original wave back "
+            "read-only, or use continue_seats for its stopped seats on the frozen subject. Nothing was staged or committed.")
+
+
 def bind_commit_collection(ctx, fingerprint, retry_key):
     unnamed = _selection_changed(ctx, retry_key)
     if unnamed:
@@ -996,12 +1001,8 @@ def bind_commit_collection(ctx, fingerprint, retry_key):
     source = getattr(ctx, "_collect_commit_source", None)
     if source is None:
         return None, retry_key
-    if fingerprint != source.pre_review_fingerprint:
-        return {"status": "blocked", "message": (
-            "REVIEW_BINDING_BLOCKED: current staged bytes differ from the paid reference, so this paid gate cannot "
-            "resume. Call again with the same review_reference: it reads the original wave back read-only, and with "
-            "continue_seats continues its stopped seats over their frozen subject; nothing was staged or committed."),
-                "block_reason": "review_binding"}, retry_key
+    if refusal := commit_collection_binding_refusal(ctx, fingerprint):
+        return {"status": "blocked", "message": refusal, "block_reason": "review_binding"}, retry_key
     from ouroboros.review_ledger import ledger_root, load_record
 
     try:  # the exact subject is bound: only now may a chosen stopped seat continue (tests still run before Git)
@@ -1010,10 +1011,12 @@ def bind_commit_collection(ctx, fingerprint, retry_key):
             getattr(ctx, "_collect_commit_continue_seats", None))
     except ValueError as exc:  # a typed refusal (or a recorded choice nothing sent yet), or an unreadable record
         return _continuation_block(exc), retry_key
-    ctx._collect_commit_source = ctx._pending_review_attempt = source = attempt
-    ctx._current_review_retry_key = source.review_retry_key
-    ctx._current_review_rebuttal_sha256 = source.rebuttal_sha256
-    return None, source.review_retry_key
+    ctx._collect_commit_source = ctx._pending_review_attempt = attempt
+    ctx._current_review_attempt_number, ctx._current_review_record_id = attempt.attempt, attempt.review_record_id
+    ctx._left_review_wait = copy.deepcopy(record.get("waiting") or {})
+    ctx._current_review_retry_key = attempt.review_retry_key
+    ctx._current_review_rebuttal_sha256 = attempt.rebuttal_sha256
+    return None, attempt.review_retry_key
 
 
 def publish_commit_delivery(ctx, text):

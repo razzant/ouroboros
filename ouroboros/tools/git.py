@@ -49,6 +49,7 @@ from ouroboros.tools.commit_gate import (
     record_bound_commit_success, prepare_author_commit_request, exact_open_peer,
     name_review_record,
     check_review_cycles_ceiling,
+    undispatched_retry_refusal,
     classify_review_block,  # noqa: F401
     commit_review_contract_fingerprint,
     compute_rebuttal_sha256,
@@ -107,9 +108,14 @@ def _free_cycle_gate(
     retry_key = _commit_review_retry_key(ctx, commit_message, goal=goal, scope=scope, review_rebuttal=review_rebuttal,
                                          binding_fingerprint=fp)
     ctx._current_review_retry_key = retry_key
+    from ouroboros.review_state_model import attempt_sent_nothing
     from ouroboros.tools.review_collection import bind_commit_collection, recorded_round_choice
     peer = recorded_round_choice(ctx, retry_key) or exact_open_peer(
-        ctx, commit_message, goal=goal, scope=scope, review_rebuttal=review_rebuttal, fingerprint=fp)
+        ctx, commit_message, goal=goal, scope=scope, review_rebuttal=review_rebuttal, fingerprint=fp,
+        fresh_retry_key=retry_key if pending is None else "")
+    unsent_peer = peer if peer is not None and attempt_sent_nothing(peer) else None
+    if unsent_peer is not None:  # an attempt that sent nothing holds no wave to rejoin or collect
+        peer = None  # the row itself is never touched here; the age rule closes it
     if peer is not None:  # this call repeats its exact open attempt (or its round's recorded choice): rejoin it
         ctx._review_resume_pending, ctx._pending_review_attempt, pending = True, peer, peer
         ctx._current_review_attempt_number = int(peer.attempt or 0)
@@ -146,6 +152,8 @@ def _free_cycle_gate(
         return None
     if getattr(ctx, "_unstaged_edits_held", False):
         return None  # #5180: the cycle refuses or only collects; its ceiling is not read and no exhaustion or free replay is recorded
+    if unsent_peer is not None and (refusal := undispatched_retry_refusal(ctx, unsent_peer)):
+        return {"status": "blocked", "block_reason": "overlap_guard", "message": refusal}
     ceiling = check_review_cycles_ceiling(ctx, root_task_id=root_task_id)
     if ceiling is None:
         return None
@@ -1139,7 +1147,7 @@ def _repo_commit_push(ctx: ToolContext, commit_message: str,
     ctx._review_since = str(since_review or "").strip()  # read when the wave prepares its history
     ctx._left_review_wait = None  # a new commit act is the author's explicit next choice
     continuation, collecting_reference = review_reference is not None or author_disposition is not None, review_reference is not None and author_disposition is None
-    from ouroboros.tools.review_collection import collect_commit_reference, collected_open_peer
+    from ouroboros.tools.review_collection import collect_commit_reference, collected_open_peer, commit_collection_binding_refusal
     if collecting_reference or continue_seats is not None:
         source = collect_commit_reference(ctx, review_reference, commit_message=commit_message, continue_seats=continue_seats,
             mutations=(review_rebuttal, goal, scope, reviewers, reason, preflight_reviewer, ctx._review_since, author_disposition,
@@ -1151,69 +1159,18 @@ def _repo_commit_push(ctx: ToolContext, commit_message: str,
     from supervisor.update_merge import managed_assisted_tx_for
     _managed_tx, _managed_block = managed_assisted_tx_for(getattr(ctx, "task_id", ""), getattr(ctx, "task_metadata", None))
     managed_resume = bool(_managed_tx and _managed_tx.get("postcommit_resume"))
-    overlap_err, collecting = None, collecting_reference
     # An empty message is refused below as an argument error before any state read; a continuation takes its review's.
-    if ((commit_message.strip() or (continuation and not collecting_reference)) and str(root or "system_repo") == "system_repo"
-            and not (preflight_reviewer and (skip_advisory_pre_review or continuation))):
+    stages = ((commit_message.strip() or (continuation and not collecting_reference))
+              and str(root or "system_repo") == "system_repo"
+              and not (preflight_reviewer and (skip_advisory_pre_review or continuation)))
+    if stages:
         error = None if collecting_reference else prepare_author_commit_request(  # a managed merge keeps its whole index
             ctx, review_reference, author_disposition, review_rebuttal, paths_omitted=paths is None and not _managed_tx)
         if error:
             return error
         commit_message = commit_message if commit_message.strip() else str(getattr(ctx._author_commit_source, "commit_message", "") or "")
-        if not managed_resume and not collecting_reference:
-            overlap_err = _check_overlapping_review_attempt(ctx)
-            collecting = bool(getattr(ctx, "_review_resume_pending", False))
-            ctx._review_collected_peer = collected_open_peer(ctx, commit_message, goal, scope, review_rebuttal, paths)
-    panel, refusal = _commit_request_refusals(  # before any staging, review or record
-        ctx, root=root, preflight_reviewer=preflight_reviewer, skipped=skip_advisory_pre_review,
-        continuation=continuation, reviewers=reviewers, reason=reason,
-        goal=goal or commit_message, scope=scope, review_rebuttal=review_rebuttal, collecting=collecting, wake_on=wake_on)
-    if refusal:
-        return _publish_tool_result(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR", text=refusal))
     _commit_start = time.time()
-    if not commit_message.strip():
-        return _publish_tool_result(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR", text=("⚠️ ERROR: commit_message must be non-empty." + (" Its review's attempt left the recent review history and the ledger record it was read back from keeps no commit message, so name one." if continuation and getattr(ctx, "_author_commit_source", None) is not None and not ctx._author_commit_source.commit_message else ""))))
-    ctx._current_review_commit_message = commit_message
-    if _managed_block:
-        _record_commit_attempt(ctx, commit_message, "blocked",
-                               block_reason="managed_update_in_progress", block_details=_managed_block,
-                               duration_sec=0.0, phase="preflight")
-        return _managed_block
-    if managed_resume:
-        return _resume_managed_commit(ctx, _managed_tx, _commit_start)
-    attribution_binding, attribution_error = None, ""
-    if _managed_tx:
-        paths = None  # a managed merge always stages the WHOLE resolved tree (ignore paths)
-    else:  # an author continuation's omitted paths are the paths its reference reviewed (``review_collection.author_scope``)
-        paths, _attribution, attribution_error, attribution_binding = _task_attributed_commit_paths(
-            ctx, (getattr(ctx, "_author_commit_scope", None) or {}).get("selected", paths))
-    for block_reason, error in (("mutation_attribution", attribution_error), ("overlap_guard", overlap_err)):
-        if error:
-            _record_commit_attempt(
-                ctx,
-                commit_message,
-                "blocked",
-                block_reason=block_reason,
-                block_details=error,
-                duration_sec=0.0,
-                phase="preflight",
-            )
-            if block_reason == "overlap_guard":
-                return _publish_tool_result(ctx, ToolResult(
-                    status="blocked", code="LEGACY_BLOCKED", text=error))
-            return error
-    if not (getattr(ctx, "_review_resume_pending", False) or getattr(ctx, "_review_open_peers", None)):
-        _record_commit_attempt(ctx, commit_message, "reviewing")  # open peers: identity decides after staging
-    try:
-        lock = _acquire_git_lock(ctx)
-    except (TimeoutError, Exception) as e:
-        if not bool(getattr(ctx, "_review_resume_pending", False)):
-            _record_commit_attempt(ctx, commit_message, "failed",
-                                   block_reason="infra_failure",
-                                   block_details=f"Git lock: {e}",
-                                   duration_sec=time.time() - _commit_start)
-        return f"⚠️ GIT_ERROR (lock): {e}"
-    test_warning_ref = [""]
+    lock, overlap_err, collecting = None, None, collecting_reference
     _fail = lambda msg: msg if bool(getattr(ctx, "_review_resume_pending", False)) else (
         _record_commit_attempt(ctx, commit_message, "failed",
             block_reason="infra_failure", block_details=msg,
@@ -1221,6 +1178,54 @@ def _repo_commit_push(ctx: ToolContext, commit_message: str,
             triad_raw_results=getattr(ctx, "_last_triad_raw_results", []),
             scope_raw_result=getattr(ctx, "_last_scope_raw_result", {})), msg)[1]
     try:
+        if stages and commit_message.strip() and not (managed_resume or _managed_block):
+            try:
+                lock = _acquire_git_lock(ctx)
+            except Exception as e:
+                # No review admission took place. The call's refusal must not replace its previous review.
+                return _publish_git_error(ctx, f"⚠️ GIT_ERROR (lock): {e}")
+            if collecting_reference:
+                fingerprint = _fingerprint_staged_diff(pathlib.Path(ctx.repo_dir)).get("fingerprint", "")
+                if error := commit_collection_binding_refusal(ctx, fingerprint):
+                    return _publish_tool_result(ctx, ToolResult(status="blocked", code="LEGACY_BLOCKED", text=error))
+            else:
+                # A previous gate can reserve or send while this caller waits for the index.
+                overlap_err = _check_overlapping_review_attempt(ctx)
+                collecting = bool(getattr(ctx, "_review_resume_pending", False))
+                ctx._review_collected_peer, ctx._review_moved_peer = collected_open_peer(
+                    ctx, commit_message, goal, scope, review_rebuttal, paths)
+        panel, refusal = _commit_request_refusals(  # historical custody selects the panel before any staging
+            ctx, root=root, preflight_reviewer=preflight_reviewer, skipped=skip_advisory_pre_review,
+            continuation=continuation, reviewers=reviewers, reason=reason, goal=goal or commit_message,
+            scope=scope, review_rebuttal=review_rebuttal, collecting=collecting, wake_on=wake_on)
+        if refusal:
+            return _publish_tool_result(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR", text=refusal))
+        if not commit_message.strip():
+            return _publish_tool_result(ctx, ToolResult(status="error", code="TOOL_ARG_ERROR", text=("⚠️ ERROR: commit_message must be non-empty." + (" Its review's attempt left the recent review history and the ledger record it was read back from keeps no commit message, so name one." if continuation and getattr(ctx, "_author_commit_source", None) is not None and not ctx._author_commit_source.commit_message else ""))))
+        ctx._current_review_commit_message = commit_message
+        if _managed_block:
+            if not collecting_reference:
+                _record_commit_attempt(ctx, commit_message, "blocked", block_reason="managed_update_in_progress",
+                                       block_details=_managed_block, duration_sec=0.0, phase="preflight")
+            return _managed_block
+        if managed_resume:
+            return _resume_managed_commit(ctx, _managed_tx, _commit_start)
+        attribution_binding, attribution_error = None, ""
+        if _managed_tx:
+            paths = None  # a managed merge stages the whole resolved tree
+        else:
+            paths, _attribution, attribution_error, attribution_binding = _task_attributed_commit_paths(
+                ctx, (getattr(ctx, "_author_commit_scope", None) or {}).get("selected", paths))
+        if error := attribution_error or overlap_err:
+            if not (collecting or ctx._review_collected_peer or ctx._review_moved_peer):
+                _record_commit_attempt(ctx, commit_message, "blocked", block_reason=(
+                    "mutation_attribution" if attribution_error else "overlap_guard"),
+                    block_details=error, duration_sec=0.0, phase="preflight")
+            return error if attribution_error else _publish_tool_result(ctx, ToolResult(
+                status="blocked", code="LEGACY_BLOCKED", text=error))
+        if not (collecting or getattr(ctx, "_review_open_peers", None)):
+            _record_commit_attempt(ctx, commit_message, "reviewing")  # open peers: identity decides after staging
+        test_warning_ref = [""]
         came_from_detached_checkout = False
         if not bool(getattr(ctx, "_review_resume_pending", False)):
             came_from_detached_checkout, preparation_error = _prepare_review_commit_worktree(ctx, _managed_tx)
@@ -1404,9 +1409,9 @@ def _repo_commit_push(ctx: ToolContext, commit_message: str,
             note_override_landing(ctx, commit_sha)  # landed over a review FAIL or no verdict?
             ctx._coupling_review_history = {}  # the subject's coupling rounds end with its commit (the attempt rows keep them)
     finally:  # this call's own staging: kept beside its still-open wave, otherwise undone; what was not, reported
-        pending = getattr(ctx, "_staged_selection", None) is not None
-        left = _settle_own_staging(ctx, retain=bool(_managed_tx) or _review_custody_pending(ctx) or bool(getattr(ctx, "_review_resume_pending", False)))
-        ctx._staging_left = left if pending else getattr(ctx, "_staging_left", "")
+        if getattr(ctx, "_staged_selection", None) is not None:
+            ctx._staging_left = _settle_own_staging(ctx, retain=bool(_managed_tx) or _review_custody_pending(ctx)
+                                                  or bool(getattr(ctx, "_review_resume_pending", False)))
         _release_git_lock(lock)
     if _managed_tx:
         return _finish_managed_commit(

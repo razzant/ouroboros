@@ -508,7 +508,7 @@ _WAVE_ONLY_FIELDS = (
     "_last_coupling_result", "_last_review_verdict", "_current_review_rebuttal_sha256", "_current_review_contract_fingerprint",
     "_review_history", "_review_iteration_count", "_coupling_review_history", "_coupling_review_history_rounds",
     "_triad_withheld_seat_records", "_review_paid_stamp", "_review_reserved_roster", "_review_reserved_operations",
-    "_review_pending_invocation_checkpoint", "_pending_review_attempt", "_review_dispute_history", "_own_staging_tail",
+    "_review_pending_invocation_checkpoint", "_review_dispute_history", "_own_staging_tail",
 )
 _CTX_FIELDS = _WAVE_ONLY_FIELDS + COMMIT_REVIEW_CALL_FIELDS
 

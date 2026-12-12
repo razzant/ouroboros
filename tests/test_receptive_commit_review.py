@@ -113,7 +113,7 @@ def author(tmp_path, monkeypatch):
     (repo / "VERSION").write_text("1.0.0\n", encoding="utf-8")
     _git(repo, "add", "change.py", "VERSION")
     _git(repo, "commit", "-m", "base")
-    (repo / "change.py").write_bytes(b"value = 2\n")  # the executable-entry handback checks this exact blob ID
+    (repo / "change.py").write_text("value = 2\n", encoding="utf-8")
     write_task_result(data, TASK, "running", chat_id=7)
     ctx = ToolContext(repo_dir=repo, drive_root=data, task_id=TASK, emit_progress_fn=lambda *a, **k: None)
     ctx.task_attempt, ctx.current_task_type, ctx._loop_mailbox_seen_ids = 1, "task", set()
@@ -576,6 +576,7 @@ def test_a_restarted_worker_returns_a_left_flagged_wave_s_staging_once(author, m
     a = author
     (a.repo / "notes.md").write_text("new doc\n", encoding="utf-8")
     _git(a.repo, "add", "--", "notes.md")
+    (a.repo / "change.py").write_bytes(b"value = 2\n")  # pin the executable entry's blob ID across platforms
     _git(a.repo, "add", "--chmod=+x", "--", "change.py")  # the hand-staged executable ``value = 2``
     (a.repo / "change.py").write_text("value = 3\n", encoding="utf-8")
     hand = _git(a.repo, "ls-files", "-s")
@@ -974,8 +975,8 @@ def test_a_new_subject_beside_an_open_frozen_wave_keeps_its_own_selection(author
         assert second["attempt"] != first_attempt and len(a.reviewer.rounds) > len(rounds), outcome["second"]
         assert "selected with uncertain attribution: pyproject.toml" in outcome["second"]
     else:
-        assert "GIT_INDEX_OUTSIDE_SELECTION_BLOCKED" in outcome["second"], outcome["second"]
-        assert "pyproject.toml (attribution uncertain, not in paths)" in outcome["second"]
+        expected = ("REVIEW_SELECTION_CHANGED_BLOCKED" if same_intent else "GIT_INDEX_OUTSIDE_SELECTION_BLOCKED")
+        assert expected in outcome["second"] and "pyproject.toml" in outcome["second"], outcome["second"]
         assert a.reviewer.rounds == rounds and _git(a.repo, "ls-files", "-s", "-z") == entries
     assert _git(a.repo, "rev-parse", "HEAD") == head and not a.pushes
 
@@ -1884,16 +1885,17 @@ def _open_uncertain_wave(a, out, *, feedback=False):
 def test_collection_exception_belongs_to_final_subject_after_lock_wait(author, monkeypatch, paths):
     a, out = author, {}
     reference = _open_uncertain_wave(a, out)
-    real_acquire, arrived, observed = a.git._acquire_git_lock, threading.Event(), []
+    real_acquire, arrived = a.git._acquire_git_lock, threading.Event()
     held = real_acquire(a.ctx)
 
     def acquire(ctx, *args, **kwargs):
-        observed.append(getattr(ctx._review_collected_peer, "attempt", None))
         arrived.set()
         return real_acquire(ctx, *args, **kwargs)
 
     monkeypatch.setattr(a.git, "_acquire_git_lock", acquire)
     rounds = list(a.reviewer.rounds)
+    entries = _git(a.repo, "ls-files", "-s", "-z")
+    [original] = load_state(a.data).attempts
 
     def run():
         with _parent(a):
@@ -1902,20 +1904,108 @@ def test_collection_exception_belongs_to_final_subject_after_lock_wait(author, m
     second = _produce(a, run)
     try:
         assert arrived.wait(60)
-        (a.repo / "change.py").write_text("value = 3\n")
+        (a.repo / "change.py").write_text("value = 3\n", encoding="utf-8")
     finally:
         a.git._release_git_lock(held)
     _join(second)
-    assert observed == [reference["attempt"]]
     if paths and "maybe.txt" in paths:
         current = json.loads(out["second"].split("\n", 1)[1])["review_reference"]
         assert current["attempt"] != reference["attempt"] and len(a.reviewer.rounds) > len(rounds)
     else:
         assert "REVIEW_SELECTION_CHANGED_BLOCKED" in out["second"], out["second"]
-        assert a.reviewer.rounds == rounds
-        assert "maybe.txt" in _git(a.repo, "diff", "--cached", "--name-only")
-    original = next(row for row in load_state(a.data).attempts if row.attempt == reference["attempt"])
-    assert (original.status, original.phase) == ("reviewing", "late_wait")
+        assert "maybe.txt" in out["second"] and a.reviewer.rounds == rounds
+        assert _git(a.repo, "ls-files", "-s", "-z") == entries
+        assert load_state(a.data).attempts == [original]
+    assert next(row for row in load_state(a.data).attempts if row.attempt == reference["attempt"]) == original
+
+
+@pytest.mark.parametrize("refusal", ["changed_index", "cleared_index", "commit_timeout", "review_only_timeout"])
+def test_two_git_calls_do_not_displace_the_paid_review_on_a_refusal(author, monkeypatch, refusal):
+    """Two real handlers contend for the same Git lock after a paid handback with feedback. The waiter changes
+    nothing about its old wave when a Git user stages another path or commits the index, or when the lock times out."""
+    import copy
+
+    from ouroboros.review_ledger import load_record
+    from ouroboros.task_continuation import load_review_continuation
+    from ouroboros.tools.commit_gate import resolve_commit_review_reference
+    from ouroboros.tools.preflight_review import _handle_review_status
+
+    a, out = author, {}
+    reference = _open_uncertain_wave(a, out, feedback=True)
+    before = load_state(a.data).attempts
+    old = resolve_commit_review_reference(a.ctx, reference)
+    record = load_record(a.data, old.review_record_id)
+    continuation = load_review_continuation(a.data, TASK)
+    status_reference = json.loads(_handle_review_status(a.ctx))["review_reference"]
+    assert old.paid and old.late_result_pending and status_reference["attempt"] == old.attempt
+    assert continuation.attempt == old.attempt and continuation.review_record_id == old.review_record_id
+    rounds = list(a.reviewer.rounds)
+    drift = refusal in {"changed_index", "cleared_index"}
+    holder, held, queued, release = copy.copy(a.ctx), threading.Event(), threading.Event(), threading.Event()
+    holder.task_id = "another-git-author"
+    acquire = a.git._acquire_git_lock
+
+    def ordered_lock(ctx):
+        if ctx is holder:
+            lock = acquire(ctx)
+            held.set()
+            if not release.wait(60):
+                a.git._release_git_lock(lock)
+                pytest.fail("test did not release the holder")
+            return lock
+        queued.set()
+        return acquire(ctx, timeout_sec=60 if drift else 1)
+
+    def retry():
+        with _parent(a):
+            if drift:
+                out["retry"] = a.git._commit_reviewed(a.ctx, review_reference=reference)
+            elif refusal == "review_only_timeout":
+                out["retry"] = a.git._run_non_committing_review_cycle(a.ctx, "Change value")["message"]
+            else:
+                out["retry"] = a.git._commit_reviewed(a.ctx, "Change value")
+
+    monkeypatch.setattr(a.git, "_acquire_git_lock", ordered_lock)
+    first = _produce(a, lambda: out.update(holder=a.git._commit_reviewed(
+        holder, "Another change", reviewers=["no-such-reviewer"])))  # absent selector refuses without creating a wave
+    try:
+        assert held.wait(60)
+        second = _produce(a, retry)
+        assert queued.wait(60) and first.is_alive()
+        if refusal == "cleared_index":
+            _git(a.repo, "commit", "-qm", "The other Git step consumed the staged changes")
+            assert not _git(a.repo, "diff", "--cached", "--name-only")
+        elif drift:
+            (a.repo / "unrelated.txt").write_text("another staged path\n", encoding="utf-8")
+            _git(a.repo, "add", "unrelated.txt")
+        entries, head = _git(a.repo, "ls-files", "-s", "-z"), _git(a.repo, "rev-parse", "HEAD")
+        if drift:
+            release.set()
+        _join(second)
+        after = load_state(a.data).attempts
+        selected = json.loads(_handle_review_status(a.ctx))
+        retained = load_record(a.data, old.review_record_id)
+        print(f"{refusal}: sends {len(rounds)} -> {len(a.reviewer.rounds)}; "
+              f"attempts {[(row.attempt, row.status, row.phase, row.paid) for row in after]}; "
+              f"default_reference={bool(selected.get('review_reference'))}; ledger_unchanged={retained == record}")
+        assert ("REVIEW_BINDING_BLOCKED" if drift else "GIT_ERROR (lock)") in out["retry"], out["retry"]
+        assert a.reviewer.rounds == rounds and _git(a.repo, "ls-files", "-s", "-z") == entries
+        assert _git(a.repo, "rev-parse", "HEAD") == head and not a.pushes
+        assert after == before and retained == record
+        assert selected["review_reference"] == status_reference
+        assert load_review_continuation(a.data, TASK) == continuation
+        assert resolve_commit_review_reference(a.ctx, reference) == old
+    finally:
+        release.set()
+    _join(first)
+    assert "TOOL_ARG_ERROR" in out["holder"], out["holder"]
+    a.reviewer.release()
+    until(lambda: load_record(a.data, old.review_record_id)["state"] == "settled")
+    with _parent(a):
+        read = a.git._commit_reviewed(a.ctx, review_reference=reference)
+    print(f"{refusal}: original reference read at {len(a.reviewer.rounds)} total sends (both original seats)")
+    assert old.review_record_id in read and "review_reference" in read, read
+    assert sorted(a.reviewer.rounds) == ["m1", "m2"] and _git(a.repo, "rev-parse", "HEAD") == head
 
 
 @pytest.mark.parametrize("mode", ["pro", "cyber_pro"])
