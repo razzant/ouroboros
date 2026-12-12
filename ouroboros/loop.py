@@ -1071,9 +1071,11 @@ def run_llm_loop(
                 emit_progress=emit_progress, incoming_messages=incoming_messages, owner_msg_seen=_owner_msg_seen):
                 free_redial = True
                 continue
+            from ouroboros.context_anchor import CONTEXT_REFUSAL_ROUND_KEY
             from ouroboros.context_renewal import renew_after_refusal
             if msg is None and (renew_after_refusal(limit_ctx, tools) or (free_redial := model_call is not None and project_start_input(model_call, last=True))):  # owner Q1=A: the same task in a fresh view
                 context_fit_plan = ctx.context_fit_plan  # or, last and redialled in this same round, an unread start's exact pointer: the view walked for it (a renewal keeps its plan)
+                free_redial = free_redial or CONTEXT_REFUSAL_ROUND_KEY not in accumulated_usage  # a renewal spent the latch on an unread Nano start's cut: this very round
                 continue
             if msg is None:
                 # Exact actor routes skip generic substitution and fail as infrastructure.

@@ -42,6 +42,7 @@ import logging
 import math
 from collections import Counter
 from collections.abc import Mapping
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any, Dict, List, NamedTuple, Optional, Sequence, Tuple
 
@@ -52,6 +53,13 @@ RENEWAL_RECORD_NAME = "ouroboros_view_renewal"
 #: handbook), the seed, and the cut's trials. A request it does not count is judged by the next round's own estimate,
 #: and that round's count before it sends decides.
 RENEWAL_COUNTS = 12
+#: On a work's usage: ``[execution_id, its usable answers]`` when a renewal last published a direct cut that spent no
+#: unit of my work (``renew_after_refusal``); until the next usable answer, a direct cut spends one, or my human's
+#: earlier words where nothing else comes inside (``_prepare_window_cut``).
+HOST_CUT_KEY = "_context_renewal_host_cut"
+#: ``[execution_id, its usable answers, window]`` when a renewal last sent a view whole into a wider window a witness
+#: showed; until the next usable answer only a wider one sends it whole again.
+WHOLE_KEY = "_context_renewal_whole"
 log = logging.getLogger(__name__)
 
 
@@ -275,6 +283,42 @@ class _Admission(NamedTuple):
     counted: bool  # ``size`` is that server's exact count
     window: Optional[int]  # the window it is judged in
     own: bool  # the next round's own verdict, not this round's frame
+    inferred: bool = False  # refused, and only by a size a numberless refusal left (``_inferred_alone``)
+
+
+def _inferred_alone(record: Any, refusal: Dict[str, Any]) -> bool:
+    """Whether ``refusal`` (``llm_attempt.main_context_fit_refusal``'s facts of a view) rests on nothing but the size of
+    a request refused without a number (``context_window.record_refusal``'s ``anchored_estimate``: its input, or its
+    input and raised reply): the limits and reply floor that stand without it (``context_window.window_authority``)
+    would take this very size and reply. A limit of that number that still stands, declared or served, makes it a
+    known one, and one that binds too, tied or exceeded, refuses by itself."""
+    beside = getattr(record, "unguessed", None)
+    if beside is None:
+        return False
+    limits, floor = beside
+    room = replace(record, input=limits.get("input"), total=limits.get("total"), floor=floor).input_room(
+        refusal["response_reserve_tokens"], under_way=True)
+    size = refusal["input_tokens"] if "input_tokens" in refusal else refusal["estimated_input_tokens"]
+    return room is None or size <= room
+
+
+def _own_unsent_refusal(usage: Any, round_idx: Any, plan: Any, own: Dict[str, Any]) -> Dict[str, Any]:
+    """The round's own size refusal of the plan's route where that route's is not the latest one (``own`` is empty). A
+    configured route the fallback walk asked after it refuses in its place; the round's own is the one the walk kept
+    whole at its entry (``FALLBACK_PRESEND_SIZE_KEY``'s ``size``, as ``refusal_frame_facts`` reads it). It is returned
+    only where that later refusal was a built-in server's exact count too, taken before sending: a request a route
+    sent and its provider refused leaves no such basis. Of the other route's refusal only that basis is read, never
+    its size: nothing here prices this route's view by it."""
+    from ouroboros.context_view_facts import FALLBACK_PRESEND_SIZE_KEY, size_refusal
+
+    if own or plan is None:
+        return own
+    walked = usage.get(FALLBACK_PRESEND_SIZE_KEY)
+    size = walked.get("size") if isinstance(walked, dict) else None
+    if (isinstance(size, dict) and size.get("round") == round_idx and size.get("route_fp") == plan.route_fp
+            and (size_refusal(usage, round_idx) or {}).get("basis") == "exact_local_count"):
+        return size
+    return {}
 
 
 def _next_round_admission(trial: Any, rows: Any, *, schemas: Any, shape: Dict[str, Any], clock: int, held: int,
@@ -315,13 +359,14 @@ def _next_round_admission(trial: Any, rows: Any, *, schemas: Any, shape: Dict[st
     physical = _physical_context_for_fit(fit, plan)
     if not (window or physical.capacity_total_tokens):
         return _Admission(math.ceil(estimated * (physical.measurement_density or 1.0)), None, False, None, True)
-    fits = main_context_fit_refusal(AttemptRequest(
+    refusal = main_context_fit_refusal(AttemptRequest(
         plan.model, plan.provider, physical_context=physical, candidate_measurement_kind="canonical_json_v1",
         max_completion_tokens=max(int(measured.reply_allowance_tokens or 0), held),
         prompt_tokens_bounded_estimate=estimated, prompt_tokens_exact=tokens or None,
-        context_window_tokens_exact=window or None)) is None
-    return _Admission(tokens or math.ceil(estimated * (physical.measurement_density or 1.0)), fits, bool(tokens),
-                      window or physical.capacity_total_tokens, True)
+        context_window_tokens_exact=window or None))
+    inferred = bool(refusal) and not window and _inferred_alone(getattr(physical, "window_record", None), refusal)
+    return _Admission(tokens or math.ceil(estimated * (physical.measurement_density or 1.0)), refusal is None,
+                      bool(tokens), window or physical.capacity_total_tokens, True, inferred)
 
 
 def renew_after_refusal(limit_ctx: Any, tools: Any) -> bool:
@@ -336,13 +381,14 @@ def renew_after_refusal(limit_ctx: Any, tools: Any) -> bool:
     (this round's refusal, the seed's) prices no smaller view, whose densest rows may be the ones that left. A seed it
     admits goes uncut; one it refuses is cut to the least prefix it admits (``_prepare_window_cut``), and one no cut
     makes admissible ends this round with its named refusal. A view an input this route took since outgrew (in a
-    window wider than the one that refused it, ``outgrown``) goes again whole. Where nothing renews, the view this
-    round refused is cut where that admission or this round's own price refuses it. Where that round cannot be
-    prepared here, a view is judged in this round's own frame, the price its fit measured with (of the request its
-    send carries, its clock line too, an image the Off mode sends as a marker at the marker: ``priced_as_sent``) and
-    the reserve it kept, and ends the round only where it overflows even at the least price that round may read (its
-    anchor, else the route's lowest witness density); otherwise it goes to that round's own check. A seed is strictly
-    smaller than the view by its unpriced estimate, which no anchor clamps to 0; this round's prices size a cut.
+    window wider than the one that refused it, ``outgrown``) goes again whole, once into each such window between two
+    usable answers (``WHOLE_KEY``). Where nothing renews, the view this round refused is cut where that admission or
+    this round's own price refuses it. Where that round cannot be prepared here, a view is judged in this round's own
+    frame, the price its fit measured with (of the request its send carries, its clock line too, an image the Off mode
+    sends as a marker at the marker: ``priced_as_sent``) and the reserve it kept, and ends the round only where it
+    overflows even at the least price that round may read (its anchor, else the route's lowest witness density);
+    otherwise it goes to that round's own check. A seed is strictly smaller than the view by its unpriced estimate,
+    which no anchor clamps to 0; this round's prices size a cut.
 
     A required handbook is kept, never paid for: where that admission takes the view without it, the refusal is the
     handbook's (``REQUIRED_BOOK_UNFIT_KEY``: a known window) unless the window it reads is wider than the one that
@@ -444,9 +490,20 @@ def renew_after_refusal(limit_ctx: Any, tools: Any) -> bool:
                 else by[0].measure_prepared(raw))
         return size - (0 if with_book or ordinary_lead is not None else book)
 
+    def standing(cell=[]):  # this route's window record as it stands now
+        if not cell:
+            from ouroboros.context_window import resolve_window
+            bound = getattr(plan, "window_witness_bound", True)
+            cell.append(plan and resolve_window(plan, reserve, bound=bound, publish=False))
+        return cell[0]
+
+    def guessed_alone(size, reply):  # this round's own price refused only by a numberless refusal's size
+        return _inferred_alone(standing(), {"estimated_input_tokens": size, "response_reserve_tokens": reply})
+
     def frame(rows, with_book):  # where the next round cannot be prepared here: this round's own price and reserve
         size = carried(rows, with_book)
-        return _Admission(size, None if capacity is None else size + reserve <= capacity, False, capacity, False)
+        fits = None if capacity is None else size + reserve <= capacity
+        return _Admission(size, fits, False, capacity, False, fits is False and guessed_alone(size, reserve))
 
     def admission(rows, with_book=False) -> _Admission:
         key = (with_book, hashlib.sha256(json.dumps(rows, ensure_ascii=False, sort_keys=True, default=str).encode()
@@ -462,13 +519,9 @@ def renew_after_refusal(limit_ctx: Any, tools: Any) -> bool:
         return bool(view.window and refused_window and view.window > refused_window
                     and (not refusal.get("local_window") or view.window == answered[0]))
 
-    def taken(cell=[]):  # the largest input this route has taken (another task's accepted request, never this
-        # one's own unanswered try)
-        if not cell:
-            from ouroboros.context_window import resolve_window
-            bound = getattr(plan, "window_witness_bound", True)
-            cell.append(plan and resolve_window(plan, reserve, bound=bound, publish=False).accepted or 0)
-        return cell[0]
+    def taken():  # the largest input this route has taken (another task's accepted request, never this one's own
+        # unanswered try)
+        return getattr(standing(), "accepted", 0) or 0
 
     def outgrown(view):  # ...and that route has since taken an input at least this large: that refusal says nothing
         return wider(view) and taken() >= view.size  # of this view
@@ -478,7 +531,10 @@ def renew_after_refusal(limit_ctx: Any, tools: Any) -> bool:
         view = admission(rows)
         if view.counted or view.fits is not True or capacity is None or outgrown(view):
             return view
-        return view._replace(fits=carried(rows) + refused_reply <= refused_window)
+        size = carried(rows)  # an exact local window is no guess
+        fits = size + refused_reply <= refused_window
+        return view._replace(fits=fits, inferred=not (fits or refusal.get("local_window"))
+                             and guessed_alone(size, refused_reply))
 
     def overflows_at_least(rows):  # this round's frame: the next round refuses ``rows`` even at the least price it
         # may read, its anchor, else the route's lowest witness density (estimator windows: the estimate itself)
@@ -490,6 +546,14 @@ def renew_after_refusal(limit_ctx: Any, tools: Any) -> bool:
         if lowest is None:  # no witness can be read: nothing bounds that round's price
             return False
         return carried(rows, by=(next_anchor, lowest)) + reserve > capacity
+    answers = [usage.get("execution_id"), usage.get("rounds", 0)]
+
+    def goes_whole(view):  # once into each wider window a witness shows between two usable answers of this execution
+        held = usage.get(WHOLE_KEY)
+        if isinstance(held, list) and held[:2] == answers and view.window <= held[2]:
+            return False
+        usage[WHOLE_KEY] = [*answers, view.window]
+        return True
     # A required handbook is kept, never paid for: only what a view without it could not hold renews or cuts,
     # and an excess nothing measures is not guessed onto my memory. A known window that holds that view is the
     # task's typed incompatibility (``context_capacity``); an unknown one proves none.
@@ -499,8 +563,8 @@ def renew_after_refusal(limit_ctx: Any, tools: Any) -> bool:
         if view.fits is None or (view.fits and not (booked and booked.fits)):
             usage[REQUIRED_BOOK_UNFIT_KEY] = view.fits is not None
             return _cannot_help(limit_ctx, plan, schemas=schemas)
-    if taken() and (whole := admission(messages, with_book=bool(book))).fits and outgrown(whole):  # the next round
-        return True  # sends this very view whole where it was outgrown: nothing leaves, a refusal there is the window's
+    if taken() and (whole := admission(messages, with_book=bool(book))).fits and outgrown(whole) and goes_whole(whole):
+        return True  # the next round sends this very view whole where it was outgrown: nothing leaves
     from ouroboros.review_history_view import materialize_change_parts
     # Whole-checkout review rows hand over to their parts here, so the seed keeps the parts and they leave; when
     # nothing renews, the cut works on what stands (never parts beside the rows they replace).
@@ -510,24 +574,41 @@ def renew_after_refusal(limit_ctx: Any, tools: Any) -> bool:
         messages, observation=getattr(tools._ctx, "_last_context_observation", None), measure=unpriced,
         usable_input=usable, density=density, hand_over=lambda rows: materialize_change_parts(tools._ctx, rows))
     kept, verdict = [(checkpoint, (record or {}).get("source"))], []  # the cut's own verdict of the whole view
+    # One direct cut of host rows, early words or addresses alone may buy a round between two usable answers of this
+    # execution; until the next one, a direct cut spends my work (``HOST_CUT_KEY``).
+    host_cut, redial, paid = False, False, []
     if not record or admission(seed).fits is False:  # a view nothing renews is judged only where a cut could shrink it
-        from ouroboros.context_input_selection import helper_owner_rows_in_system
+        from ouroboros.context_input_selection import _send_pointer_start, helper_owner_rows_in_system, unconsumed_input
 
+        accounts, words = current_accounts(tools._ctx, seed), helper_owner_rows_in_system(tools._ctx, seed)
+        spent = usage.get(HOST_CUT_KEY) == answers
         view, cut, raw = _prepare_window_cut(
-            current_accounts(tools._ctx, seed), measure=ordinary_measure, usable=usable, density=density,
+            accounts, measure=ordinary_measure, usable=usable, density=density,
             readers=actor_readers(tools._ctx), fine=ordinary_fine, admission=admission,
             judge=None if record else lambda rows: verdict.append(refused_view(rows)) or verdict[-1],
-            standing=helper_owner_rows_in_system(tools._ctx, seed))
+            standing=words, spent=spent, paid=paid)
         if cut:
+            host_cut = not record and paid == [False]
+            # The first such cut of an unread owner-Nano start the serving instance refused before sending goes out in
+            # this very round (``loop.run_llm_loop``), nothing sent or generated, even uncounted where a slot was busy:
+            # its send's own count judges it; refused there, the round still has its pointer (``project_start_input``).
+            # A second local route's refusal before sending, after this route's, keeps it (``_own_unsent_refusal``).
+            projection = getattr(plan, "projection", None) if mode else None
+            redial = (host_cut and not spent and _own_unsent_refusal(
+                usage, limit_ctx.round_idx, plan, refusal).get("basis") == "exact_local_count"
+                      and unconsumed_input(messages, plan, usage, tools._ctx) is not None and _send_pointer_start(
+                          plan, getattr(projection and projection(mode), "memory_facts", None), True))
             seed, record = view, {**(record or {}), "physical_cut": cut}
             kept.append((raw, cut["source"]))
         elif record and (admission(seed).own or overflows_at_least(seed)):  # refused, and no cut it admits: the next
             return _cannot_help(limit_ctx, plan, schemas=schemas)  # round would refuse it before sending
     if not record and verdict and verdict[-1].counted and verdict[-1].fits and wider(verdict[-1]) and (
-            not book or (booked and booked.counted)):  # a smaller view was possible, yet the server that refused this
-        return True  # view counted it whole in a strictly wider window it answered here: it goes whole
+            not book or (booked and booked.counted)) and goes_whole(verdict[-1]):  # a smaller view was possible, yet
+        return True  # the server that refused it counted it whole in a strictly wider window it answered here
     if not record or unpriced(seed) >= unpriced(messages) or not _kept_exactly(root, limit_ctx.task_id, *kept):
         return _cannot_help(limit_ctx, plan, schemas=schemas)  # the checkpoints are written for a seed that goes out
+    if host_cut:
+        usage[HOST_CUT_KEY] = answers
     publish_reclaimed_transcript(SimpleNamespace(messages=messages, task_id=limit_ctx.task_id, tools=tools), seed,
                                  by="renewal")
     from ouroboros.loop import _emit_checkpoint_event
@@ -535,6 +616,8 @@ def renew_after_refusal(limit_ctx: Any, tools: Any) -> bool:
     _emit_checkpoint_event(limit_ctx.event_queue, limit_ctx.task_id, limit_ctx.drive_logs, {
         "checkpoint_kind": "context_view_renewed", "round": limit_ctx.round_idx, "owner_visible": True,
         "rows_before": before, "rows_after": len(seed), **record})
+    if redial:  # the latch goes: that redial is sealed as an admitted view is (``seal_refused_retry``), and only its
+        usage.pop(CONTEXT_REFUSAL_ROUND_KEY)  # own refusal renews again; the refusal stays its round's (``size_refusal``)
     return True
 
 
@@ -626,12 +709,12 @@ def _cut_tier(messages, group, superseded, listed=()):
     from ouroboros.review_history_view import REVIEW_HISTORY_MESSAGE_KEY
 
     rows = [messages[i] for i in group]
+    if all(i in superseded for i in group):  # an older list of quote handles too (``_cut_units``)
+        return 0
     kinds = {row.get(HOST_CONTEXT_KIND_KEY) for row in rows}
     # The held quote handles are how running work gets my human's words quoted (``tell_task``): shown once per change.
     if kinds & (OWNER_ROW_KINDS | {REPLY_CITATION_KIND, RETURN_FACTS_KIND, QUOTE_HANDLES_KIND}):
         return 5
-    if all(i in superseded for i in group):
-        return 0
     if group[0] in listed:
         return 3
     head = rows[0]
@@ -858,8 +941,9 @@ def _cut_units(messages, *, usable_input=None, density=1.0, standing=()):
 
     Protected: the core and assignment, the mind's and a predecessor's notes, chosen reads with their whole exchange
     (when they fit known usable input alone) and restored reads, current review decisions and feedback, current host
-    state its producer would send again unchanged (the roster chain, skill snapshots, mark changes and a return's row no
-    later row states anew: cutting them frees nothing; an earlier facts row or clock pays, each request samples its own),
+    state its producer would send again unchanged (the roster chain, skill snapshots, mark changes, the newest list of
+    held quote handles and a return's row no later row states anew: cutting them frees nothing; an earlier facts row,
+    clock or list pays, each request samples its own facts and clock),
     earlier cut records (folded into the new one), the newest owner turn with the citation and return context beside
     it, the newest exchange (the span holding the mind's last reply or tool result, or the batch the host's bound
     record of an outward message closed) and every row after that act, a batch nobody answered yet even when the owner
@@ -869,10 +953,11 @@ def _cut_units(messages, *, usable_input=None, density=1.0, standing=()):
     position: hours of later tool traffic leave before the owner's earlier words do. The standing review part of a
     record whose change the task accounts name concluded (``review_resident_rows.concluded_parts``), outside any
     exchange, is a unit of its own that never leaves: spent, it is shown as its decision list; the third value maps
-    each such unit to its record and how it ended."""
+    each such unit to its record and how it ended. The fourth holds the units of my work (tiers 2 to 4: exchanges,
+    disputes, such lists, my prose), which no later round writes again and which are no human's words."""
     from ouroboros.anthropic_native_custody import native_tool_unit_active
     from ouroboros.context_budget import (HOST_TEXT_SHA_KEY, OWNER_INPUT_STAMP_KEY, OWNER_WORDS_KIND, REPLY_CITATION_KIND,
-                                         REPLY_SOURCE_SHA_KEY, RETURN_FACTS_KIND, host_row_intact)
+                                         QUOTE_HANDLES_KIND, REPLY_SOURCE_SHA_KEY, RETURN_FACTS_KIND, host_row_intact)
     from ouroboros.context_source_view import _obsolete_host_rows, chosen_read_rows
     from ouroboros.main_context_authority import LATE_ANSWER_NOTES_NAME, PREDECESSOR_NOTES_NAME
     from ouroboros.held_note_relay import HEAD_CHANGES_KIND
@@ -927,13 +1012,17 @@ def _cut_units(messages, *, usable_input=None, density=1.0, standing=()):
         exchange = range(since if newest is None or since > newest or unanswered else acts[-1] + 1, len(messages))
     else:
         exchange = range(len(messages) - 1 if newest is None else newest + 1, len(messages))
-    superseded = _obsolete_host_rows(messages)
+    # The round-top drain shows the held quote handles again wherever its newest list is gone
+    # (``loop_round_limits._show_held_quote_handles``), and no request needs an older list.
+    handles = [i for i, row in enumerate(messages)
+               if row.get(HOST_CONTEXT_KIND_KEY) == QUOTE_HANDLES_KIND and host_row_intact(row)]
+    superseded = _obsolete_host_rows(messages) | set(handles[:-1])
     restated = _restated_host_kinds() | {HEAD_CHANGES_KIND, MARK_CHANGES_KIND, RETURN_CHANGES_NAME}
     protected = {i for i, row in enumerate(messages) if i <= first or i in turn or i in exchange or row.get('role') == 'system'
         or _is_note(row) or _restored_address(row)
         or row.get(HOST_CONTEXT_KIND_KEY) in {PREDECESSOR_NOTES_NAME, LATE_ANSWER_NOTES_NAME}
         or i in feedback or (row.get(REVIEW_CONTEXT_INDEX_KEY) and i not in obsolete and i not in listed)
-        or row.get(HOST_CONTEXT_KIND_KEY) == 'context_physical_cut'
+        or row.get(HOST_CONTEXT_KIND_KEY) == 'context_physical_cut' or i in handles[-1:]
         or (row.get(HOST_CONTEXT_KIND_KEY) in restated and host_row_intact(row) and i not in superseded)}
     protected.update(i for start, end in spans.items() if native_tool_unit_active(messages, start, end)
                      for i in range(start, end + 1))
@@ -968,7 +1057,9 @@ def _cut_units(messages, *, usable_input=None, density=1.0, standing=()):
         if not protected.intersection(group):
             groups.append((_cut_tier(messages, group, superseded, listed), group))
         i = group[-1] + 1
-    return [group for _tier, group in sorted(groups)], prior, {i: ended for i, ended in listed.items() if i not in protected}
+    return ([group for _tier, group in sorted(groups)], prior,
+            {i: ended for i, ended in listed.items() if i not in protected},
+            {group for tier, group in groups if 2 <= tier <= 4})
 
 
 def _position_runs(positions):
@@ -1043,7 +1134,7 @@ def physical_window_cut(messages, *, drive_root, task_id, measure, usable, densi
 
 
 def _prepare_window_cut(messages, *, measure, usable, density=1.0, readers=None, fine=None, admission=None,
-                        judge=None, standing=()):
+                        judge=None, standing=(), spent=False, paid=None):
     """Pure selection ``(rows, record, raw)``: cut whole units in ``_cut_units`` order under physical pressure, never
     protected judgment; ``raw`` is the exact input the record's address names, for the caller to keep
     (``_kept_exactly``; ``(messages, None, None)`` where nothing goes). A concluded record's
@@ -1078,12 +1169,25 @@ def _prepare_window_cut(messages, *, measure, usable, density=1.0, readers=None,
     density band; an image leaving changes a batch's floor), so each prefix is judged in order and the first it
     admits goes. The record names the view at ``measure`` and the cut at that admission, each the built-in server's
     count where one was taken (``counted`` names those).
+
+    A direct cut (``judge``) of a view that only an inferred size refuses (``_Admission.inferred``) asks the provider
+    again on a guess, so the set it spends must hold a unit of my work (``_cut_units``' fourth value); so must every set
+    judged after one that came inside every known limit and only such a size refused. The next round may write new
+    host facts and quote handles, though not every old row returns, so host rows alone need free no lasting room; my
+    human's words alone buy no guess either. Order, price and shrink stay as above: beside such a unit every earlier
+    row leaves, those words last. ``spent``: a direct cut without such a unit already went since this execution's
+    last usable answer (``HOST_CUT_KEY``), so a set without one goes only where no guess refuses it and it frees my
+    human's own earlier words (a typed row of ``OWNER_ROW_KINDS`` as the loop delivered it, which binds no text hash, or a
+    bound one still intact; exact in the checkpoint), and never once a set
+    holding neither came inside: their words never leave to buy a round. ``paid``, where given, takes whether the cut
+    it publishes spent such a unit.
     """
     from ouroboros.artifacts import actor_source_reference
+    from ouroboros.context_budget import HOST_TEXT_SHA_KEY, host_row_intact
     from ouroboros.review_resident_rows import REVIEW_HISTORY_MESSAGE_KEY, _decision_ref, decision_list_row
     if admission is None and (before := measure(messages)) <= usable:
         return messages, None, None
-    groups, prior, listable = _cut_units(messages, usable_input=usable, density=density, standing=standing)
+    groups, prior, listable, work = _cut_units(messages, usable_input=usable, density=density, standing=standing)
     if not groups:
         return messages, None, None
     raw = json.dumps(messages, ensure_ascii=False, sort_keys=True, default=str).encode('utf-8')
@@ -1137,8 +1241,19 @@ def _prepare_window_cut(messages, *, measure, usable, density=1.0, readers=None,
         if size(cut_rows(groups)[0]) >= whole or (view := (judge or admission)(messages)).fits is not False:
             return messages, None, None
         before = view.size if view.counted else measure(messages)
+    guessed = admission is not None and judge is not None and view.inferred
+    owed = admission is not None and judge is not None and spent
+    words = {group for group in groups if any(messages[i].get(HOST_CONTEXT_KIND_KEY) in OWNER_ROW_KINDS  # the loop delivers their
+                                              # words unbound; a bound copy is theirs only while intact
+                                              and (HOST_TEXT_SHA_KEY not in messages[i] or host_row_intact(messages[i]))
+                                              for i in group)}
+    spared = False  # a set holding neither came inside: my human's words never leave to buy a round
 
     def candidate(chosen):  # ``(rows, positions, listed, size, admitted)``
+        nonlocal guessed, spared
+        bare = work.isdisjoint(chosen)
+        if bare and (guessed or spared):  # buys no round, whatever it would save
+            return messages, [], [], math.inf, False
         rows, positions, listed = cut_rows(chosen)
         if admission is None:
             tokens = measure(rows)
@@ -1146,6 +1261,10 @@ def _prepare_window_cut(messages, *, measure, usable, density=1.0, readers=None,
         if size(rows) >= whole:  # no smaller than the view: no cut, never judged
             return rows, positions, listed, math.inf, False
         verdict = admission(rows)
+        guessed = guessed or (judge is not None and verdict.inferred)  # what is spent from here pays the guess
+        if bare and owed and words.isdisjoint(chosen):
+            spared = verdict.fits is True
+            return rows, positions, listed, verdict.size, False
         return rows, positions, listed, verdict.size, verdict.fits is True
     from ouroboros.context_images import image_positions
     image_rows = {i for i, _ in image_positions(messages)}
@@ -1192,6 +1311,8 @@ def _prepare_window_cut(messages, *, measure, usable, density=1.0, readers=None,
     if found is None:
         return messages, None, None
     rows, positions, listed, after, _admitted = found[1]
+    if paid is not None:
+        paid.append(any({*positions, *listed}.issuperset(group) for group in work))
     record = {'source': source, 'positions': positions, **({'listed_positions': listed} if listed else {}),
               'previous_cuts': sorted(prior), 'before_tokens': before, 'after_tokens': after}
     if admission is not None:
