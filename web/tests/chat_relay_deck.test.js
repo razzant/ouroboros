@@ -649,6 +649,14 @@ test('Main stacks clean completed background work cards beside relay notes as "{
         f.decks.schedule();
         return card;
     };
+    // In Main the group heading replaces `Show less` inside the first card.
+    const headOf = (member) => {
+        for (let at = member; at; at = at.previousElementSibling) {
+            const head = at.querySelector?.(':scope > .chat-deck-head');
+            if (head) return head;
+        }
+        return null;
+    };
     try {
         // Real SPA always prepends a visible .chat-load-older pager when older history exists!
         const pager = el('div', { className: 'chat-load-older' }, el('button', { text: 'Load more history' }));
@@ -667,6 +675,27 @@ test('Main stacks clean completed background work cards beside relay notes as "{
         assert.equal(f.act(c2).getAttribute('aria-label'), 'Show at least 3 updates');
         assert.equal(f.mark(c2)?.textContent, 'Your words in 1 earlier note', 'blue mark surfaces on closed .chat-live-card front');
 
+        f.act(c2).click();
+        const edgeHead = headOf(c2);
+        assert.equal(edgeHead.querySelector('.chat-deck-head-count').textContent, '3+ updates');
+        edgeHead.focus();
+        const olderRow = f.note('older page joins this group', { summary: 'First note' });
+        f.feed.insertBefore(olderRow, r1);
+        // Model browsers that reset activeElement on a focus-bearing DOM move.
+        const prepend = olderRow.prepend.bind(olderRow);
+        olderRow.prepend = (...nodes) => {
+            if (nodes.includes(edgeHead)) globalThis.document.activeElement = globalThis.document.body;
+            prepend(...nodes);
+        };
+        await settle();
+        assert.equal(edgeHead.parentElement, olderRow);
+        assert.equal(globalThis.document.activeElement, edgeHead);
+        assert.equal(edgeHead.querySelector('.chat-deck-head-count').textContent, '4+ updates');
+        olderRow.remove();
+        f.decks.schedule();
+        await settle();
+        edgeHead.click();
+
         // Putting an anchor message above removes the top-edge + marker.
         const anchor = el('div', { className: 'chat-bubble user', text: 'Hello' });
         f.feed.insertBefore(anchor, r1);
@@ -680,14 +709,18 @@ test('Main stacks clean completed background work cards beside relay notes as "{
         assert.equal(f.decks.surface(nested), nested);
         assert.equal(c1.dataset.deck, 'open');
         assert.equal(c1.dataset.deckTucked, undefined);
-        assert.equal(f.act(r1).textContent, 'Show less');
+        assert.equal(f.act(r1).hidden, true, 'no Show less in Main: the group\'s head folds it');
+        assert.equal(headOf(c2)?.querySelector('.chat-deck-head-count')?.textContent, '3 updates');
+        assert.equal(headOf(c2).getAttribute('aria-expanded'), 'true');
+        assert.equal(headOf(c2).parentElement, r1, 'the head lies in the group\'s first card, not as a row of the feed');
+        assert.ok(![...f.feed.children].some((row) => row.classList.contains('chat-deck-head')));
 
         // Doors vs. Containers: clicking an open card body does not toggle the deck.
         c2.emit('click', { target: c2.querySelector('.chat-live-title') });
         assert.equal(c2.dataset.deck, 'open');
 
-        // Folding via Show less works; reader protection holds on BOTH a singleton AND a closed stack's visible front card!
-        f.act(r1).click();
+        // Folding via the group's head works; reader protection holds on BOTH a singleton AND a closed stack's visible front card!
+        headOf(r1).click();
         assert.equal(c2.dataset.deck, 'closed');
         c2.dataset.expanded = '1';
         const c3 = bgCard('bg-3', 'New arrival while front card Details are open');
@@ -695,8 +728,8 @@ test('Main stacks clean completed background work cards beside relay notes as "{
         assert.equal(c2.dataset.deck, 'open', 'busy front card in closed stack must not be tucked when a new card arrives');
         assert.equal(c2.dataset.deckTucked, undefined);
         assert.equal(c3.dataset.deck, 'open');
-        // Explicit Show less still closes cleanly.
-        f.act(r1).click();
+        // The head still folds it cleanly.
+        headOf(r1).click();
         assert.equal(c3.dataset.deck, 'closed');
         assert.equal(c2.dataset.deckTucked, '1');
 
@@ -707,7 +740,7 @@ test('Main stacks clean completed background work cards beside relay notes as "{
         assert.equal(c3.dataset.deck, 'open');
         assert.equal(c4.dataset.deck, 'open');
         delete c3.dataset.rowMenuOpen;
-        f.act(r1).click();
+        headOf(r1).click();
 
         // Singleton with open Details joining a second card opens immediately.
         f.row('break');
@@ -738,7 +771,7 @@ test('Main stacks clean completed background work cards beside relay notes as "{
         assert.equal(frontNote.dataset.deckTucked, undefined);
         assert.equal(join1.dataset.deck, 'open');
         // Explicit Show less closes cleanly.
-        f.act(bgMix).click();
+        headOf(bgMix).click();
         assert.equal(join1.dataset.deck, 'closed');
 
         // 2. Open row menu on exposed relay front -> arriving bg card opens deck instead of tucking it.
@@ -753,7 +786,7 @@ test('Main stacks clean completed background work cards beside relay notes as "{
         assert.equal(menuNote.dataset.deck, 'open');
         assert.equal(menuNote.dataset.deckTucked, undefined);
         delete menuNote.dataset.rowMenuOpen;
-        f.act(f.feed.querySelector('[data-task-id="bg-mix-2"]')).click();
+        headOf(f.feed.querySelector('[data-task-id="bg-mix-2"]')).click();
 
         // 3. Keyboard focus on exposed relay front's More button -> arriving bg card opens deck instead of tucking it.
         f.row('break4');
@@ -805,6 +838,51 @@ test('Main stacks clean completed background work cards beside relay notes as "{
     } finally { f.close(); }
 });
 
+test('a card that leaves Main\'s open group loses its joined spacing; the head stays with the rest, and leaves with the last of them', async () => {
+    const f = fixture({ chatId: 1 });
+    const { el } = f.env;
+    const bgCard = (id) => {
+        const card = el('div', { className: 'chat-live-card', dataset: { taskId: id, finished: '1', bgFoldable: '1', expanded: '0' } },
+            el('div', { className: 'chat-live-summary-button' }, el('div', { className: 'chat-live-summary' },
+                el('span', { className: 'chat-live-title', text: id }))),
+            el('div', { className: 'chat-live-foot' }, el('div', { className: 'chat-live-foot-end' })));
+        f.feed.append(card);
+        f.decks.schedule();
+        return card;
+    };
+    const head = () => f.feed.querySelector('.chat-deck-head');
+    try {
+        f.row('Hello');
+        const r1 = f.note('first', { summary: 'First' });
+        const c1 = bgCard('bg-1');
+        const c2 = bgCard('bg-2');
+        await settle();
+        f.act(c2).click();
+        await settle();
+        const shared = head();
+        assert.equal(shared.parentElement, r1);
+        assert.equal(c2.dataset.deckJoin, 'last');
+
+        // The last card now asks for attention: it leaves the group, which keeps its head and closes ranks.
+        c2.dataset.bgFoldable = 'false';
+        f.decks.schedule();
+        await settle();
+        assert.equal(c2.dataset.deckJoin, undefined, 'no joined spacing before a card that left the group');
+        assert.equal(c2.__deckHead, null);
+        assert.equal(head(), shared, 'the same head serves the group that remains');
+        assert.equal(shared.querySelector('.chat-deck-head-count').textContent, '2 updates');
+        assert.equal(c1.dataset.deckJoin, 'last');
+
+        // Every member taken out of the feed at once: the head goes with them, not kept for a group that is gone.
+        for (const row of [r1, c1, c2]) row.remove();
+        f.decks.schedule();
+        await settle();
+        assert.equal(r1.querySelector('.chat-deck-head'), null);
+    } finally {
+        f.close();
+    }
+});
+
 test('pure relay stack at top edge with older history stays "{n} notes" without a plus sign', async () => {
     const f = fixture({ chatId: 1, hasOlderHistory: () => true });
     try {
@@ -848,5 +926,451 @@ test('hidden Continue predecessor card with data-bg-foldable is transparent and 
         await settle();
         assert.equal(visibleTwo.dataset.deck, 'closed');
         assert.equal(f.act(visibleTwo).textContent, '2 updates');
+    } finally { f.close(); }
+});
+
+// A plain primary press as a browser delivers it: the pointer goes down (capture first), then the click arrives.
+const pressOn = (target) => {
+    const path = [];
+    for (let node = target; node; node = node.parent) path.push(node);
+    target.emit('pointerdown', { button: 0, isPrimary: true, pointerId: 1, clientX: 4, clientY: 4 });
+    target.emit('click', { button: 0, detail: 1, clientX: 4, clientY: 4, composedPath: () => path });
+};
+
+test('in Main a quote\'s or a row link\'s jump folds no group until the next plain press; only a drawn disclosure or capsule strip holds one', async () => {
+    const f = fixture({ chatId: 1 });
+    const { el, doc } = f.env;
+    try {
+        f.row('Hello');
+        f.note('first', { summary: 'First' });
+        const front = f.note('second', { summary: 'Second' });
+        const after = el('div', { className: 'chat-bubble user' },
+            el('div', { className: 'chat-quote', dataset: { mode: 'reply' } }, el('button', { className: 'chat-quote-main', text: 'Reply to First' })),
+            el('div', { className: 'chat-quote', dataset: { mode: 'reply' } }, el('div', { className: 'chat-quote-excerpt-body' },
+                el('button', { className: 'chat-quote-main' }), el('span', { className: 'chat-quote-text', text: 'quoted words' }))),
+            el('a', { dataset: { rowLink: 'row:1@x#0123456789ab' }, text: 'that note' }),
+            el('span', { className: 'message', text: 'plain words' }));
+        f.feed.append(after);
+        await settle();
+        f.act(front).click();
+        await settle();
+        assert.equal(front.dataset.deck, 'open');
+        for (const jump of [after.querySelector('.chat-quote-main'), after.querySelector('.chat-quote-text'), after.querySelector('a')]) {
+            pressOn(jump);
+            await settle();
+            assert.equal(front.dataset.deck, 'open', `${jump.className || 'row link'}: the jump lands its row and leaves the group open`);
+        }
+        // An open disclosure or capsule strip that is not drawn owns nothing: the next plain press folds the group.
+        const toggle = el('button', { className: 'chat-live-summary-side' });
+        toggle.setAttribute('aria-expanded', 'true');
+        toggle.hidden = true;
+        front.append(toggle);
+        const strip = el('div', { className: 'chat-capsule', dataset: { open: 'true' } });
+        strip.hidden = true;
+        doc.body.append(strip);
+        pressOn(after.querySelector('.message'));
+        await settle();
+        assert.equal(front.dataset.deck, 'closed', 'the next plain press folds the group');
+        for (const owner of [toggle, strip]) {
+            f.act(front).click();
+            await settle();
+            owner.hidden = false;
+            pressOn(after.querySelector('.message'));
+            await settle();
+            assert.equal(front.dataset.deck, 'open', `a drawn ${owner === strip ? 'capsule strip' : 'open disclosure'} keeps the group open`);
+            owner.hidden = true;
+            pressOn(after.querySelector('.message'));
+            await settle();
+            assert.equal(front.dataset.deck, 'closed');
+        }
+    } finally {
+        f.close();
+    }
+});
+
+test('two open Main groups that join keep the head the keyboard is on', async () => {
+    const f = fixture({ chatId: 1 });
+    const { doc } = f.env;
+    const heads = () => [...f.feed.querySelectorAll('.chat-deck-head')];
+    try {
+        f.row('Hello');
+        const a1 = f.note('a1', { summary: 'A1' });
+        const a2 = f.note('a2', { summary: 'A2' });
+        const between = f.row('between');
+        f.note('b1', { summary: 'B1' });
+        const b2 = f.note('b2', { summary: 'B2' });
+        await settle();
+        f.act(a2).click();
+        f.act(b2).click();
+        await settle();
+        assert.equal(heads().length, 2);
+        const second = heads()[1];
+        second.focus();
+        // A browser drops the focus of a node it moves or removes.
+        const prepend = a1.prepend.bind(a1);
+        a1.prepend = (...nodes) => { if (nodes.includes(doc.activeElement)) doc.activeElement = doc.body; prepend(...nodes); };
+        for (const head of heads()) {
+            const remove = head.remove.bind(head);
+            head.remove = () => { if (doc.activeElement === head) doc.activeElement = doc.body; remove(); };
+        }
+        between.remove();
+        f.decks.schedule();
+        await settle();
+        assert.deepEqual(heads(), [second], 'the joined group keeps the head the keyboard was on');
+        assert.equal(second.parentElement, a1);
+        assert.equal(doc.activeElement, second);
+        assert.equal(second.querySelector('.chat-deck-head-count').textContent, '4 notes');
+    } finally {
+        f.close();
+    }
+});
+
+test('Escape folds a Main group the reader left where it lies; one holding the keyboard folds and brings its stack into view', async () => {
+    const calls = [];
+    const f = fixture({ chatId: 1, clearance: () => 60, place: (node) => calls.push(node) });
+    const { doc } = f.env;
+    const escape = () => doc.emit('keydown', { key: 'Escape' });
+    try {
+        f.feed.getBoundingClientRect = () => ({ top: 100, bottom: 700, height: 600 });
+        f.row('Hello');
+        f.note('first', { summary: 'First' });
+        const front = f.note('second', { summary: 'Second' });
+        await settle();
+        f.act(front).click();
+        await settle();
+        // Every card of the group lies above the part of the room the reader sees, and the keyboard is elsewhere.
+        escape();
+        assert.equal(front.dataset.deck, 'closed');
+        assert.deepEqual(calls, [], 'the view stays where the reader is');
+        f.act(front).click();
+        await settle();
+        f.feed.querySelector('.chat-deck-head').focus();
+        escape();
+        assert.equal(front.dataset.deck, 'closed');
+        assert.deepEqual(calls, [front], 'the keyboard\'s group folds and its stack is placed in view');
+        assert.equal(doc.activeElement, f.act(front));
+    } finally {
+        f.close();
+    }
+});
+
+test('a press owns one gesture in Main: a group the click opens folds the other open group in its own write', async () => {
+    const writes = [];
+    const f = fixture({ chatId: 1, onDomWrite: (write, options) => { writes.push(options?.keep || null); return write(); } });
+    try {
+        f.row('Hello');
+        f.note('a1', { summary: 'A1' });
+        const a2 = f.note('a2', { summary: 'A2' });
+        f.row('between');
+        f.note('b1', { summary: 'B1' });
+        const b2 = f.note('b2', { summary: 'B2' });
+        await settle();
+        f.act(a2).click();
+        await settle();
+        assert.equal(a2.dataset.deck, 'open');
+        writes.length = 0;
+        // The capsule of the closed stack, pressed while the first group stays open (out of sight or not).
+        pressOn(f.act(b2));
+        assert.equal(b2.dataset.deck, 'open', 'the pressed stack opens');
+        assert.equal(a2.dataset.deck, 'closed', 'the other group folds in the same gesture, before the click is done');
+        assert.equal(writes.length, 1, 'one viewport write for both');
+        await settle();
+        assert.equal(writes.length, 1, 'no second fold arrives after the click to end the opening gesture');
+        assert.equal(b2.dataset.deck, 'open');
+    } finally {
+        f.close();
+    }
+});
+
+test('a fold after a click keeps the row the click\'s own navigation landed, and a plain press keeps the row pressed', async () => {
+    const writes = [];
+    let generation = 0;
+    const f = fixture({ chatId: 1, reading: () => ({ generation, stick: false }),
+        onDomWrite: (write, options) => { writes.push(options?.keep || null); return write(); } });
+    const { el, doc } = f.env;
+    try {
+        f.feed.rect = { top: 0, bottom: 800, left: 0, width: 600, height: 800 };
+        f.note('first', { summary: 'First' });
+        const left = f.note('second', { summary: 'Second' });
+        const later = f.note('third', { summary: 'Third' });
+        const front = f.note('fourth', { summary: 'Fourth' });
+        const plain = f.row('plain words');
+        const question = el('div', { className: 'chat-bubble assistant', text: 'Keep this output?' });
+        question.rect = { top: 84, bottom: 200, left: 0, width: 600, height: 116 };
+        front.rect = { top: 400, bottom: 520, left: 0, width: 600, height: 120 };
+        plain.rect = { top: 534, bottom: 580, left: 0, width: 600, height: 46 };
+        // The waiting pill lies outside the feed; its landing claims the reading place and focuses the question.
+        const pill = el('button', { className: 'chat-question-nav' });
+        doc.body.append(pill);
+        pill.addEventListener('click', () => {
+            f.feed.insertBefore(question, later);
+            f.decks.schedule();
+            generation += 1;
+            question.focus();
+        });
+        await settle();
+        f.act(front).click();
+        await settle();
+        writes.length = 0;
+        pressOn(pill);
+        await settle();
+        assert.deepEqual([left.dataset.deck, front.dataset.deck], ['closed', 'closed'], 'both parts of the open group fold');
+        assert.deepEqual(writes, [null, question], 'after reconciling the split, one fold holds the question where the pill landed it');
+        assert.equal(doc.activeElement, question, 'the question keeps the keyboard');
+        f.act(front).click();
+        await settle();
+        writes.length = 0;
+        pressOn(plain);
+        await settle();
+        assert.equal(front.dataset.deck, 'closed');
+        assert.deepEqual(writes, [plain], 'without a navigation the pressed row holds its place');
+    } finally {
+        f.close();
+    }
+});
+
+test('a group a dated row splits into cards on their own hands the keyboard from its head to the card the head lay in', async () => {
+    const f = fixture({ chatId: 1 });
+    const { el, doc } = f.env;
+    try {
+        f.row('Hello');
+        const first = f.note('first', { summary: 'First' });
+        const second = f.note('second', { summary: 'Second' });
+        await settle();
+        f.act(second).click();
+        await settle();
+        const head = f.feed.querySelector('.chat-deck-head');
+        head.focus();
+        // A browser drops the focus of a node it removes.
+        const remove = head.remove.bind(head);
+        head.remove = () => { if (doc.activeElement === head) doc.activeElement = doc.body; remove(); };
+        f.feed.insertBefore(el('div', { className: 'chat-bubble assistant', text: 'Keep this output?' }), second);
+        f.decks.schedule();
+        await settle();
+        assert.equal(f.feed.querySelector('.chat-deck-head'), null, 'cards on their own have no head');
+        assert.equal(doc.activeElement, f.more(first), 'the keyboard stays with the card its head lay in, on its reading control');
+    } finally { f.close(); }
+});
+
+test('Escape leaves a Main group open while a full note in it is drawn, and folds it once the note is closed', async () => {
+    const f = fixture({ chatId: 1 });
+    const { doc } = f.env;
+    const escape = () => doc.emit('keydown', { key: 'Escape' });
+    try {
+        f.row('Hello');
+        const first = f.note('first', { summary: 'First' });
+        const second = f.note('second', { summary: 'Second' });
+        await settle();
+        f.act(second).click();
+        await settle();
+        f.more(first).click();
+        f.more(first).focus();
+        const key = escape();
+        assert.equal(second.dataset.deck, 'open', 'the note opened in full keeps its group open');
+        assert.equal(first.dataset.raw, '1', 'and stays as written, never tucked behind the reader\'s back');
+        assert.notEqual(key.defaultPrevented, true, 'the key is left to what else owns it');
+        assert.equal(doc.activeElement, f.more(first));
+        f.more(first).click();
+        escape();
+        assert.equal(second.dataset.deck, 'closed', 'with the note closed, Escape folds the group');
+    } finally { f.close(); }
+});
+
+test('a press that takes Main off the screen folds its open groups without searching hidden history or moving focus', async () => {
+    const calls = [];
+    let generation = 0, awayReads = 0;
+    const f = fixture({ chatId: 1, reading: () => ({ generation }), place: (node) => calls.push(node) });
+    const { el, doc } = f.env;
+    try {
+        const page = el('div', { className: 'page' });
+        doc.body.append(page);
+        page.append(f.feed);
+        f.feed.getBoundingClientRect = () => page.hidden ? { top: 0, bottom: 0, height: 0 } : f.feed.rect;
+        for (let i = 0; i < 40; i++) {
+            const row = f.row(`History ${i}`);
+            row.getBoundingClientRect = () => {
+                if (page.hidden) awayReads += 1;
+                return page.hidden ? { top: 0, bottom: 0, height: 0 } : row.rect;
+            };
+        }
+        f.note('first', { summary: 'First' });
+        const front = f.note('second', { summary: 'Second' });
+        f.row('A reply between groups');
+        f.note('third', { summary: 'Third' });
+        const other = f.note('fourth', { summary: 'Fourth' });
+        const settings = el('div', { className: 'page' }, el('h1', { text: 'Settings' }));
+        settings.hidden = true;
+        const nav = el('button', { className: 'nav-item', text: 'Settings' });
+        doc.body.append(settings, nav);
+        nav.addEventListener('click', () => { generation += 1; page.hidden = true; settings.hidden = false; settings.children[0].focus(); });
+        await settle();
+        f.act(front).click();
+        f.act(other).click(); // the keyboard's click has no preceding pointer press outside the first group
+        await settle();
+        assert.deepEqual([front.dataset.deck, other.dataset.deck], ['open', 'open']);
+        calls.length = 0;
+        pressOn(nav);
+        await settle();
+        assert.deepEqual([front.dataset.deck, other.dataset.deck], ['closed', 'closed'], 'both groups fold while Main is away');
+        assert.equal(f.feed.querySelector('.chat-deck-head'), null);
+        assert.equal(doc.activeElement, settings.children[0], 'the focus stays where the page shown put it');
+        assert.deepEqual(calls, [], 'nothing is placed in a room away');
+        assert.equal(awayReads, 0, 'no anchor search through hidden history');
+    } finally { f.close(); }
+});
+
+test('the row a press holds still is found by halving the feed\'s rows, never by reading every row above the view', async () => {
+    const writes = [];
+    const f = fixture({ chatId: 1, onDomWrite: (write, options) => { writes.push(options?.keep || null); return write(); } });
+    try {
+        f.feed.rect = { top: 0, bottom: 800, left: 0, width: 600, height: 800 };
+        const at = (node, top, height = 46) => { node.rect = { top, bottom: top + height, left: 0, width: 600, height }; return node; };
+        const far = Array.from({ length: 150 }, (_, i) => at(f.row(`older ${i}`), -12000 + i * 60));
+        const first = at(f.row('the first row in sight'), 90);
+        at(f.note('a1', { summary: 'A1' }), 150, 50);
+        const a2 = at(f.note('a2', { summary: 'A2' }), 210, 50);
+        at(f.row('between'), 270);
+        at(f.note('b1', { summary: 'B1' }), 330, 50);
+        const b2 = at(f.note('b2', { summary: 'B2' }), 330, 50);
+        await settle();
+        f.act(a2).click();
+        await settle();
+        let reads = 0;
+        for (const row of far) { const rect = row.rect; row.getBoundingClientRect = () => { reads += 1; return rect; }; }
+        writes.length = 0;
+        pressOn(f.act(b2));
+        assert.equal(b2.dataset.deck, 'open');
+        assert.equal(a2.dataset.deck, 'closed', 'the press folds the other group in its own write');
+        assert.deepEqual(writes, [first], 'the first row in sight that stays drawn holds still');
+        assert.ok(reads <= 16, `the rows far above the view were read ${reads} times`);
+    } finally { f.close(); }
+});
+
+// The motion engine as the module meets it: the sheet curve's durations, and rows whose animations pause, play and
+// cancel as a browser's do.
+function motionDouble({ doc, el }) {
+    const win = doc.defaultView;
+    const computed = win.getComputedStyle;
+    win.getComputedStyle = (node) => ({ ...computed(node || {}),
+        getPropertyValue: (token) => ({ '--motion-open': '340ms', '--motion-close': '280ms' })[token] || '' });
+    const played = [];
+    function animate() {
+        let fail = () => {};
+        const finished = new Promise((_resolve, reject) => { fail = reject; });
+        finished.catch(() => {});
+        const animation = { effect: { target: this }, playState: 'running', finished,
+            pause() { if (animation.playState === 'running') animation.playState = 'paused'; },
+            play() { if (animation.playState === 'paused') animation.playState = 'running'; },
+            cancel() { if (animation.playState !== 'idle') { animation.playState = 'idle'; fail(new Error('cancelled')); } } };
+        played.push(animation);
+        return animation;
+    }
+    return { played, moving: (node) => Object.assign(node, { animate, cloneNode: () => el('div') }),
+        running: () => played.filter((animation) => animation.playState === 'running') };
+}
+
+test('a press on Main\'s gliding feed holds the gesture where it is drawn until the press ends, and never leaves it held', async () => {
+    const f = fixture({ chatId: 1 });
+    const { doc } = f.env;
+    const { played, moving, running } = motionDouble(f.env);
+    try {
+        f.feed.rect = { top: 0, bottom: 800, left: 0, width: 600, height: 800 };
+        const plain = moving(f.row('plain words'));
+        moving(f.note('first', { summary: 'First' }));
+        const front = moving(f.note('second', { summary: 'Second' }));
+        await settle();
+        f.act(front).click();
+        await settle();
+        const opening = running();
+        assert.ok(opening.length > 0, 'the group opens on a glide');
+        const press = (type, extra = {}) => plain.emit(type, { button: 0, isPrimary: true, pointerId: 1, clientX: 4, clientY: 4, ...extra });
+        const click = () => plain.emit('click', { button: 0, detail: 1, clientX: 4, clientY: 4, composedPath: () => [plain, f.feed, doc.body] });
+        // A press that becomes a scroll or a drag, or that no click ends, lets the glide go on from where it was held.
+        press('pointerdown');
+        assert.ok(opening.every((a) => a.playState === 'paused'), 'held where it is drawn');
+        press('pointercancel');
+        assert.ok(opening.every((a) => a.playState === 'running'), 'a cancelled press lets go');
+        press('pointerdown');
+        press('pointermove', { clientX: 40 });
+        assert.ok(opening.every((a) => a.playState === 'running'), 'a drag lets go');
+        press('pointerdown');
+        press('pointerup');
+        await settle();
+        assert.ok(opening.every((a) => a.playState === 'running'), 'a press no click ends lets go');
+        // A button that went up where the page did not hear it: the window lost the focus, or the pointer came back
+        // with no button held; a button still held within the press's reach keeps holding.
+        press('pointerdown');
+        doc.defaultView.emit('blur');
+        assert.ok(opening.every((a) => a.playState === 'running'), 'a window that lost the focus lets go');
+        press('pointerdown');
+        press('pointermove', { clientX: 6, buttons: 1 });
+        assert.ok(opening.every((a) => a.playState === 'paused'), 'a button held within reach keeps holding');
+        press('pointermove', { clientX: 5, buttons: 0 });
+        assert.ok(opening.every((a) => a.playState === 'running'), 'the pointer back with no button held lets go');
+        // A plain press folds the group from where it was held; the fold's own glide takes over, nothing stays held.
+        press('pointerdown');
+        press('pointerup');
+        click();
+        await settle();
+        assert.equal(front.dataset.deck, 'closed');
+        assert.ok(opening.every((a) => a.playState === 'idle'), 'the fold took over the opening glide');
+        assert.ok(played.every((a) => a.playState !== 'paused'), 'nothing stays held');
+        // A press while the fold glides and nothing is open: held under the press, then the glide goes on.
+        const folding = running();
+        assert.ok(folding.length > 0, 'the group folds on a glide');
+        press('pointerdown');
+        assert.ok(folding.every((a) => a.playState === 'paused'));
+        press('pointerup');
+        click();
+        await settle();
+        assert.ok(folding.every((a) => a.playState === 'running'), 'the glide goes on once the click has landed');
+    } finally { f.close(); }
+});
+
+test('the row a press holds still is the first drawn in sight while a gesture\'s cards are still coming out at the band\'s edge', async () => {
+    const writes = [];
+    let reveal = null;
+    const f = fixture({ chatId: 1, onDomWrite: (write, options) => {
+        writes.push(options?.keep || null);
+        const result = write();
+        reveal?.();
+        reveal = null;
+        return result;
+    } });
+    const { moving } = motionDouble(f.env);
+    const at = (node, top, height = 46) => { node.rect = { top, bottom: top + height, left: 0, width: 600, height }; return node; };
+    const unlaid = (node) => { node.rect = { top: 0, bottom: 0, left: 0, width: 0, height: 0 }; return node; };
+    try {
+        f.feed.rect = { top: 0, bottom: 800, left: 0, width: 600, height: 800 };
+        const far = Array.from({ length: 120 }, (_, i) => at(f.row(`older ${i}`), -9000 + i * 60));
+        at(f.row('above the band'), 10, 26);
+        const x1 = moving(f.note('x1', { summary: 'X1' })), x2 = moving(f.note('x2', { summary: 'X2' }));
+        const x3 = moving(f.note('x3', { summary: 'X3' }));
+        at(f.row('after'), 300);
+        const y1 = moving(f.note('y1', { summary: 'Y1' })), y2 = moving(f.note('y2', { summary: 'Y2' }));
+        at(f.row('between'), 530);
+        const z1 = moving(f.note('z1', { summary: 'Z1' })), z2 = moving(f.note('z2', { summary: 'Z2' }));
+        await settle();
+        at(y1, 400, 50); at(y2, 460, 50); unlaid(z1); at(z2, 600, 50);
+        f.act(y2).click();
+        await settle();
+        // X opens: its tucked cards have no box until the write lays them out, then come out from behind its front.
+        unlaid(x1); unlaid(x2); at(x3, 40, 50);
+        reveal = () => { at(x1, 40, 200); at(x2, 250, 24); at(x3, 280, 50); };
+        f.act(x3).click();
+        await settle();
+        // Mid-way, as drawn: the tall card reaches into the band, the short one after it still lies above its top.
+        at(x1, 40, 200); at(x2, 40, 24); at(x3, 40, 60);
+        // A full note in X keeps it open against the press that opens Z and folds Y.
+        f.more(x1).click();
+        let reads = 0;
+        for (const row of far) { const rect = row.rect; row.getBoundingClientRect = () => { reads += 1; return rect; }; }
+        writes.length = 0;
+        pressOn(f.act(z2));
+        assert.equal(z2.dataset.deck, 'open');
+        assert.equal(y2.dataset.deck, 'closed', 'the press folds the other group in its own write');
+        assert.equal(x3.dataset.deck, 'open', 'the group with a full note stays open');
+        assert.deepEqual(writes, [x1], 'the first card drawn in sight holds still, as the reader sees it');
+        assert.ok(reads <= 16, `the rows far above the view were read ${reads} times`);
     } finally { f.close(); }
 });
