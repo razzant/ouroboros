@@ -108,8 +108,8 @@ def build_knowledge_sections(
                 # consolidate, not a reason to amputate context.
                 if len(workpad) > _LARGE_CONTEXT_SECTION_CHARS:
                     log.warning("context: project workpad (%s) is large (%d chars)", pid, len(workpad))
-                sections.append(HostSection("project_workpad", f"## Project workpad ({pid})\n\n{workpad}"
-                                + revision_line("workpad", workpad, hashlib.sha256(raw).hexdigest())))
+                sections.append(report_text(f"## Project workpad ({pid})\n\n{workpad}"
+                                + revision_line("workpad", workpad, hashlib.sha256(raw).hexdigest()), "project_workpad"))
         except Exception:
             log.debug("project journal/workpad context injection failed", exc_info=True)
     return sections
