@@ -432,11 +432,11 @@ def _lookups(db):
     return db if isinstance(db, (_IndexLookups, _Snapshot)) else _IndexLookups(db)
 
 
-_CAPTURE: ContextVar[Optional[Tuple[str, _Snapshot]]] = ContextVar("chronicle_capture", default=None)
+_CAPTURE: ContextVar[Optional[Tuple[str, _Snapshot, bool]]] = ContextVar("chronicle_capture", default=None)
 
 
 @contextmanager
-def capture(data_root: Any, *, tail: str = "all"):
+def capture(data_root: Any, *, tail: str = "all", read_only: bool = False):
     """One state of this installation's chronicle for every reader inside the block (one capture).
 
     The index is read once (``_SNAPSHOT_SQL`` and, page by page, the stored tail facts its view reads, in one
@@ -444,26 +444,29 @@ def capture(data_root: Any, *, tail: str = "all"):
     pinned for the block; inside a capture of the same chronicle this is that capture. Of the stored tail
     facts it reads what its view reads (``tail``: every row, ``"terminal"`` rows or ``"none"``); a reader
     asking for more reads the index. It yields the facts its readers derive once (``capture_memo``);
-    without a journal nothing is pinned and it yields None. A publication inside the block is not seen
-    by its readers.
+    without a journal nothing is pinned and it yields None. Passive captures also suppress reader-driven
+    tail publication and index catch-up, including inside nested ordinary reads.
     """
     store = ChronicleStore(data_root)
     snapshot = store._pinned()
-    if snapshot is not None or not store.log_path.exists():
-        yield None if snapshot is None else snapshot.memo
-        return
-    snapshot = timed("memory_view.chronicle", _read_snapshot, store, tail)
-    token = _CAPTURE.set((str(store.index_path), snapshot))
+    if snapshot is None:
+        if not store.log_path.exists():
+            if read_only:
+                raise OSError("The chronicle journal is absent")
+            yield None
+            return
+        snapshot = timed("memory_view.chronicle", _read_snapshot, store, tail, **({"read_only": True} if read_only else {}))
+    token = _CAPTURE.set((str(store.index_path), snapshot, read_only or store._passive_capture()))
     try:
         yield snapshot.memo
     finally:
         _CAPTURE.reset(token)
 
 
-def _read_snapshot(store: "ChronicleStore", tail: str) -> _Snapshot:
+def _read_snapshot(store: "ChronicleStore", tail: str, *, read_only: bool = False) -> _Snapshot:
     """One state of the index in one read transaction, then parsed outside it (``capture``)."""
     terminal_only = _TAIL_SCOPES[tail]
-    with store._index() as db:
+    with (store._index(read_only=True) if read_only else store._index()) as db:
         texts = [db.execute(sql).fetchone()[0] for sql in _SNAPSHOT_SQL]
         held = () if terminal_only is None else (_tail_rows(db, terminal_only),)
     return _Snapshot([*(json.loads(text or "[]") for text in texts), *held], tail)
@@ -494,6 +497,10 @@ class ChronicleStore:
         held = _CAPTURE.get()
         return held[1] if held is not None and held[0] == str(self.index_path) else None
 
+    def _passive_capture(self) -> bool:
+        held = _CAPTURE.get()
+        return held is not None and held[0] == str(self.index_path) and held[2]
+
     def journal_size(self) -> int:
         """The size of ``records.jsonl`` the reads reflect: the file's, or the size a pinned capture indexed."""
         snapshot = self._pinned()
@@ -507,13 +514,16 @@ class ChronicleStore:
     # --- projection --------------------------------------------------------------------------------
 
     @contextmanager
-    def _index(self):
+    def _index(self, *, read_only: bool = False):
         """A reader's projection. While the index holds every authority byte (its ``offset`` equals the size
         of ``records.jsonl`` within one read snapshot) it is read on a read-only connection with no lock file,
         no schema script and no catch-up: SQLite's own locks order the read against a publisher's commit.
         Otherwise, and where kernel locks are not enforced (the name tier), the publisher's locked catch-up."""
-        db = self._current()
+        read_only = read_only or self._passive_capture()
+        db = self._current(probe_lock=False) if read_only else self._current()
         if db is None:
+            if read_only:
+                raise OSError("The chronicle index is not current")
             with self._publishing() as db:
                 yield db
             return
@@ -523,11 +533,14 @@ class ChronicleStore:
         finally:
             db.close()
 
-    def _current(self) -> Optional[sqlite3.Connection]:
+    def _current(self, *, probe_lock: bool = True) -> Optional[sqlite3.Connection]:
         # The platform layer keeps each directory's decided lock tier; an undecided probe is asked again.
-        if not self.index_path.exists() or not kernel_file_locks_enforced(self.lock_path):
+        if not self.index_path.exists() or not kernel_file_locks_enforced(self.lock_path, probe=probe_lock):
             return None
         try:
+            if not probe_lock and store._read_header(self.index_path)[18:20] != b"\x01\x01":
+                # A WAL reader may create -wal/-shm. The Chronicle writer uses rollback mode.
+                return None
             # Counted like every store connection: a raw read of this file never closes a descriptor under the
             # snapshot (POSIX drops this process's locks on any close; ``store._borrow``).
             db = store.counted_connect(f"{self.index_path.absolute().as_uri()}?mode=ro", self.index_path, uri=True)
@@ -1344,8 +1357,10 @@ class ChronicleStore:
                     wait_sec: float = 0) -> bool:
         """Store projected tail rows and the ``state`` naming them in ONE index transaction, only while the stored
         state is still the ``expected`` one its writer read (compare-and-set: concurrent writers in several
-        processes store each row once and never leave a hole). ``replace`` drops the stored rows first. A lock
-        held past ``wait_sec`` or a refused write stores nothing: the rows wait for the next writer."""
+        processes store each row once and never leave a hole). ``replace`` drops the stored rows first. A busy
+        lock, a passive capture or a refused write leaves the rows for the next writer."""
+        if self._passive_capture():
+            return False
         try:
             with self._publishing(wait_sec) as db:
                 if self._state(db, "tail") != expected:

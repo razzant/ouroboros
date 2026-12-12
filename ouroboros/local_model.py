@@ -1115,9 +1115,10 @@ class LocalModelManager:
         return {"context_window": window, "confirmed": True, "source": "published_server_arguments",
                 "process_id": int(binding["pid"]), "port": port}
 
-    def measure_prepared_input(self, payload: Dict[str, Any], *, expected_port: Optional[int] = None) -> Dict[str, Any]:
+    def measure_prepared_input(self, payload: Dict[str, Any], *, expected_port: Optional[int] = None,
+                               loaded_only: bool = False) -> Dict[str, Any]:
         """Bounded read-only I/O to the same owned server; it never generates tokens."""
-        from ouroboros.local_model_server import input_fingerprint
+        from ouroboros.local_model_server import LOCAL_WIRE_API_KEY, MEASURE_CHAT_PATH, MEASURE_LOADED_CHAT_PATH, input_fingerprint
 
         evidence = self.serving_context_evidence(bind_endpoint=True)
         unknown = {"supported": False, "input_is_exact": False, "reason": "measurement_unavailable"}
@@ -1133,8 +1134,10 @@ class LocalModelManager:
 
             with requests.Session() as session:
                 session.trust_env = False  # Owned loopback must not use an external proxy.
-                response = session.post(f"http://127.0.0.1:{port}/extras/measure_chat",
-                                        json=payload, timeout=5.0, allow_redirects=False)
+                path = MEASURE_LOADED_CHAT_PATH if loaded_only else MEASURE_CHAT_PATH
+                response = session.post(f"http://127.0.0.1:{port}{path}", json=payload, timeout=5.0,
+                                        allow_redirects=False, **({"headers": {"Authorization": f"Bearer {LOCAL_WIRE_API_KEY}"}}
+                                                                  if loaded_only else {}))
                 if response.status_code != 200:
                     return unknown
                 measured = response.json()
@@ -1142,7 +1145,14 @@ class LocalModelManager:
             if (not isinstance(measured, dict) or measured.get("process_id") != expected_pid
                     or not current.get("confirmed")
                     or any(current.get(key) != evidence.get(key) for key in ("source", "process_id", "port", "context_window"))
-                    or measured.get("native_input_sha256") != input_fingerprint(payload)
+                    or loaded_only and measured.get("loaded_only") is not True):
+                return {**unknown, "reason": "measurement_route_changed"}
+            if loaded_only and measured.get("reason") in (
+                "count_busy", "selected_model_not_loaded", "no_weights", "no_decoder",
+                "embedding_or_pooling_mode", "selected_formatter_unverified",
+            ):
+                return {**unknown, "reason": measured["reason"]}
+            if (measured.get("native_input_sha256") != input_fingerprint(payload)
                     or measured.get("context_window") != current.get("context_window")):
                 return {**unknown, "reason": "measurement_route_changed"}
             return measured

@@ -1186,6 +1186,7 @@ def _probe_window(
     force: bool = False,
     target: Optional[dict] = None,
     api_key: Optional[str] = None,
+    serving_window: Optional[int] = None,
 ) -> Tuple[CapabilityEvidence, str]:
     """Resolve Capability Evidence for a route, using the cache unless ``force``; with the fact of this call's
     own metadata read: ``answered``, ``failed`` (the failure of the attempt, also when a prior record is kept), or
@@ -1202,13 +1203,12 @@ def _probe_window(
         "source_id", "credential_profile_id", "account_fingerprint",
     ))
 
-    if use_local:
-        # Stored local rows have no serving-instance binding and may contain
-        # training metadata or an invented fallback. Keep them as history only.
-        window = _local_health_window(model)
+    if use_local or serving_window is not None:
+        # The meter brings a physical MetadataWindow from its own bound read. Never publish or re-probe it here.
+        window = _local_health_window(model) if serving_window is None else serving_window
         return stamp_receipt(CapabilityEvidence(
-            window, STATUS_CONFIRMED if window > 0 else STATUS_UNPROBEABLE,
-            SOURCE_LOCAL_HEALTH if window > 0 else SOURCE_NONE, fp, model, provider,
+            int(window), STATUS_CONFIRMED if window > 0 else STATUS_UNPROBEABLE,
+            getattr(window, "source", SOURCE_LOCAL_HEALTH) if window > 0 else SOURCE_NONE, fp, model, provider,
             ts=utc_now_iso(), detail="live serving window" if window > 0 else "serving window unknown",
         ), instance_id=getattr(window, "instance_id", "")), "answered" if window > 0 else ""
 
@@ -1426,7 +1426,8 @@ def _pinned_record(drive_root: Any, route: Dict[str, Any], fingerprint: str = ""
                             detail="recorded capacity of the pinned account (catalog unavailable)")
 
 
-def probe(drive_root: Any, *, ask: Optional[Dict[str, Any]] = None, target: Optional[dict] = None, **route) -> CapabilityEvidence:
+def probe(drive_root: Any, *, ask: Optional[Dict[str, Any]] = None, target: Optional[dict] = None,
+          include_response_limit: bool = True, **route) -> CapabilityEvidence:
     """Resolve independent context and output facts; one owner's window ack cannot suppress output discovery.
 
     Declaration precedence, owned here: a role window (``with_role_window``) > the route's acknowledgement > fresh
@@ -1491,8 +1492,9 @@ def probe(drive_root: Any, *, ask: Optional[Dict[str, Any]] = None, target: Opti
             ts=str(ack.get("ts") or ""), detail=f"owner-ack by {ack.get('owner') or 'owner'}",
             **{key: str(options.get(key) or "") for key in (
                 "source_id", "credential_profile_id", "account_fingerprint")})
-    evidence.response_limit = asdict(probe_response_limit(drive_root, evidence, route if lent is None else {
-        **route, "allow_fetch": False}, read_failed=read_failed, read=stated, target=target))  # this read's failure is never that account's
+    if include_response_limit:  # A bound Nano meter needs only the window, not a new response-limit target read.
+        evidence.response_limit = asdict(probe_response_limit(drive_root, evidence, route if lent is None else {
+            **route, "allow_fetch": False}, read_failed=read_failed, read=stated, target=target))  # not that account's failure
     evidence.read = read
     return evidence
 

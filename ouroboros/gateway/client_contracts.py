@@ -261,6 +261,37 @@ class SettingsReadResponse(TypedDict, total=False):
     _meta: _contracts.SettingsMeta
 
 
+class _MainMemoryBudgetCounts(TypedDict, total=False):
+    status: Literal["measured", "unavailable"]
+    reason: str
+    window_tokens: int
+    frame_tokens: int
+    installation_tokens: int
+    work_reserve_tokens: int
+    reply_reserve_tokens: int
+    used_tokens: int
+    available_tokens: int
+    excess_tokens: int
+    too_small: bool
+    low_headroom: bool
+
+
+class MainMemoryBudgetResponse(_MainMemoryBudgetCounts, total=False):
+    """``GET /api/settings?main_memory_budget=1`` (§6.6): the read-only compact Main Nano budget.
+
+    ``reference`` names the verified template/vocabulary family on success. The internal measurement of a
+    pending edit adds ``pending`` only on exact in-process measurement; the Settings GET accepts no edits.
+    If unavailable, ``reason`` names why (e.g. ``count_busy`` or ``settings_changed``). The page shows a figure
+    only beside the same read's ``settings_tokens`` (its ``_meta.tokens``)."""
+
+    model: str
+    write_limited: bool
+    scope: str
+    settings_tokens: Dict[str, str]
+    reference: str
+    pending: _MainMemoryBudgetCounts
+
+
 class SettingsPolicyAxis(TypedDict, total=False):
     """Configured/effective owner policy values shown by Settings."""
 
@@ -1044,7 +1075,7 @@ __all__ = [
     "SetupLocalRoutingMode", "SetupBudgetField", "SetupSubscriptionField", "SetupContract",
     "SetupLocalPreset", "SetupInitialState", "SetupConsciousnessOffer", "SetupBootstrap", "OnboardingBootstrapResponse",
     "SettingsSaveRequest", "SettingsChange", "SettingsReceipt", "SettingsTiming", "SettingsRestartState",
-    "SettingsReadResponse", "SettingsPolicyAxis", "SettingsPolicyState", "SettingsDeploymentChecker", "SettingsDeploymentRequirement", "SettingsDeploymentExtensions",
+    "SettingsReadResponse", "MainMemoryBudgetResponse", "SettingsPolicyAxis", "SettingsPolicyState", "SettingsDeploymentChecker", "SettingsDeploymentRequirement", "SettingsDeploymentExtensions",
     "SettingsDeploymentPolicy", "SettingsWriteRefusal",
     "AuthLoginRequest", "AuthLoginResponse",
     "ContractBody", "ContractHttpEntry", "ContractWsEntry", "ContractWs", "GatewayContractResponse",
