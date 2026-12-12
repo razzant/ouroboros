@@ -21,7 +21,7 @@ from types import SimpleNamespace
 import pytest
 
 from ouroboros.send_clock import CLOCK_NOTE_PREFIX
-from ouroboros import fallback_cooldown, loop, loop_llm_call, model_wait
+from ouroboros import loop, loop_llm_call, model_wait
 from ouroboros import llm_claudexor as transport
 from ouroboros import usage_accounting as ua
 from ouroboros.loop_llm_call import call_llm_with_retry, provider_no_call_source
@@ -174,7 +174,6 @@ def test_a_spent_send_budget_ends_rotation(setup):
 def one_fallback(monkeypatch):
     monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", FALLBACK)
     monkeypatch.setenv("OUROBOROS_TASK_REVIEW_MODE", "off")
-    monkeypatch.setattr(fallback_cooldown, "is_cooling_down", lambda *_args: False)
 
 
 def _api_fallback(ctx, monkeypatch, *, answer):
@@ -381,7 +380,6 @@ def test_a_readable_unknown_fallback_operation_fences_the_round(main_call, one_f
 def test_a_candidate_defers_only_while_a_later_route_or_the_owner_question_follows(main_call, monkeypatch):
     ctx, _gateway, _owner, _events, _decide, _observations = main_call
     monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", "openai::one,openai::two")
-    monkeypatch.setattr(fallback_cooldown, "is_cooling_down", lambda *_args: False)
     monkeypatch.setattr(loop, "_rebind_context_fit_plan", lambda plan, *_a, **_kw: (plan, "max"))
     seen = []
     monkeypatch.setattr(loop, "_call_round_model",
@@ -425,7 +423,6 @@ def test_presence_keeps_intermediate_fallback_refusal_after_later_bad_request(ma
     ctx, _gateway, owner, _events, _decide, _observations = main_call
     tools = _loop_tools(ctx, owner)
     monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", "openai::one,openai::two")
-    monkeypatch.setattr(fallback_cooldown, "is_cooling_down", lambda *_args: False)
     monkeypatch.setattr(loop, "_rebind_context_fit_plan", lambda plan, *_a, **_kw: (plan, "max"))
     seen = []
 
@@ -460,7 +457,6 @@ def test_ordinary_task_keeps_intermediate_fallback_quota_for_owner_wait(main_cal
     ctx, _gateway, owner, _events, _decide, _observations = main_call
     tools = _loop_tools(ctx, owner)
     monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", "openai::one,openai::two")
-    monkeypatch.setattr(fallback_cooldown, "is_cooling_down", lambda *_args: False)
     rebounds = []
 
     def rebind(plan, *_args, **kwargs):
@@ -517,13 +513,12 @@ def test_received_field_refusal_stays_with_its_attempt_after_failed_deferred_tri
     tools = _loop_tools(ctx, owner)
     spare = "spare-model"
     alternate = "claudexor::codex=" + spare
-    tail = "claudexor::codex=unused-model"
+    tail = "openai::unused-model"
     monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", f"{alternate},{tail}")
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     monkeypatch.setenv("OUROBOROS_TASK_REVIEW_MODE", "off")
-    # The next candidate cools down after the engine's pool verdict. The first spare therefore defers
-    # its wait during the walk and is tried once more only after the deferred decision below.
-    monkeypatch.setattr(fallback_cooldown, "is_cooling_down",
-                        lambda model, *_: model == tail and len(gateway.accepted_operations) >= 2)
+    # The next candidate is present so the first spare defers its wait during the walk; tail cannot
+    # dispatch without an API key, so the deferred wait fires and tries the spare once more.
     monkeypatch.setattr(owner, "wait", lambda *_a, **_kw: pytest.fail("unexpected inline resource wait"))
     asked = []
     monkeypatch.setattr(model_wait.ResourceDeferral, "ask_owner",
@@ -564,7 +559,6 @@ def _two_route_walk(ctx, owner, monkeypatch, overrides=None):
     """Two configured routes with live waiting, every recovery read through the round's own caller."""
     tools = _loop_tools(ctx, owner)
     monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", "openai::one,openai::two")
-    monkeypatch.setattr(fallback_cooldown, "is_cooling_down", lambda *_args: False)
     monkeypatch.setattr(loop, "_rebind_context_fit_plan", lambda plan, *_a, **_kw: (plan, "max"))
     waiter = SimpleNamespace(waits_allowed=True, overrides=dict(overrides or {}))
     monkeypatch.setattr(model_wait, "current_model_wait", lambda: waiter)
@@ -947,7 +941,6 @@ def test_owner_selected_account_rebinds_fallback_before_physical_send(main_call,
     monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", MODEL + ",openai::dead-fallback")
     monkeypatch.setenv("OUROBOROS_FALLBACK_ATTEMPTS_PER_MODEL", "1")
     monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"fallback": ["account-a", ""]}))
-    monkeypatch.setattr(fallback_cooldown, "is_cooling_down", lambda *_args: False)
     gateway.results = [_pool_quota(), result(route=ROUTE_B)]
     gateway.dispatch = ["not_started", "response_received"]
     ctx.active_model = "openai::unavailable-primary"
@@ -1015,7 +1008,6 @@ def test_owner_selected_account_rebinds_primary_before_physical_send(main_call, 
     ctx, gateway, waiter, events, _decide, _observations = main_call
     monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", "openai::dead-fallback")
     monkeypatch.setenv(MODEL_ACCOUNTS_KEY, json.dumps({"main": "account-a"}))
-    monkeypatch.setattr(fallback_cooldown, "is_cooling_down", lambda *_args: False)
     ctx.context_fit_plan = replace(ctx.context_fit_plan, window_tokens=900_000, route_fp="capacity-account-a")
     gateway.results = [_pool_quota(), result(route=ROUTE_B)]
     gateway.dispatch = ["not_started", "response_received"]
@@ -1090,7 +1082,6 @@ def test_presence_quota_turn_never_waits_and_ends_in_a_typed_temporary_refusal_w
     ctx, gateway, owner, events, _decide, _observations = presence
     if configured_fallback:
         monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", FALLBACK)
-        monkeypatch.setattr(fallback_cooldown, "is_cooling_down", lambda *_args: False)
     monkeypatch.setenv("OUROBOROS_TASK_REVIEW_MODE", "off")
     api_calls = _api_fallback(ctx, monkeypatch, answer=False)
     gateway.results, gateway.dispatch = [_pool_quota()], ["not_started"]

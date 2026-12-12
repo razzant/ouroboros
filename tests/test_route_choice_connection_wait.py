@@ -52,8 +52,6 @@ def data_root(tmp_path, monkeypatch):
     monkeypatch.setenv("OUROBOROS_TASK_REVIEW_MODE", "off")
     monkeypatch.setattr(loop_mod, "_rebind_context_fit_plan", lambda plan, *_a, **_kw: (plan, "max"))
     monkeypatch.setattr(loop_mod, "_server_web_allowed_by_task", lambda _ctx: False)
-    from ouroboros import fallback_cooldown
-    monkeypatch.setattr(fallback_cooldown, "is_cooling_down", lambda *_a: False)
     return root
 
 

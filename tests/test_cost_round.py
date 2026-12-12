@@ -136,7 +136,6 @@ def test_a_round_s_recovery_calls_run_in_their_own_window(tmp_path, monkeypatch)
     a window of its own: the answering call's ``llm_round`` carries what the recovery counted, not the failed call's
     (``probe`` 1), with no ``round_top``, and the batch's end still times the next round's own call."""
     import ouroboros.loop as loop
-    from ouroboros import fallback_cooldown
     from ouroboros.llm_observability import round_receipt
     from ouroboros.tools.registry import ToolRegistry
 
@@ -156,7 +155,6 @@ def test_a_round_s_recovery_calls_run_in_their_own_window(tmp_path, monkeypatch)
 
     monkeypatch.setattr(loop, "call_llm_with_retry", fake_call)
     monkeypatch.setattr(loop, "_rebind_context_fit_plan", lambda plan, *_a, **_kw: (plan, "max"))
-    monkeypatch.setattr(fallback_cooldown, "is_cooling_down", lambda *_a: False)
     monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", "fb/one")
     monkeypatch.setenv("OUROBOROS_TASK_REVIEW_MODE", "off")
     registry = ToolRegistry(repo_dir=tmp_path, drive_root=tmp_path)

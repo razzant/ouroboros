@@ -724,7 +724,9 @@ def _resend_low(ctx: Any, view: Any, send: Any, held: dict, position: int) -> An
     if "source" in held:
         from ouroboros.llm_messages import drop_source_native_messages
 
-        ctx.messages[:] = drop_source_native_messages(ctx.messages, source=held["source"])[0]
+        dropped, changed = drop_source_native_messages(ctx.messages, source=held["source"])
+        if changed is not None:
+            ctx.messages[:] = dropped
     return send(_physical_of(ctx, view, _loop()._measure_round_main_fit(view, automatic_pass_used=False)),
                 first_attempt=position)
 

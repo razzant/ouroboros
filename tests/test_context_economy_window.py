@@ -685,7 +685,7 @@ def _native(main_call, monkeypatch, tmp_path, *, task_text="hi", owner_mode="low
     the primary pins account-a, its configured fallback account-b, and every production rebind reads it.
     ``holds_reply``: accounts whose stated total is known to hold the reply too (as after a size refusal), so a request
     under way reads it less the whole reserve; any other stated total is read less the reply floor."""
-    from ouroboros import capability_evidence as ce, context, fallback_cooldown, loop_transport
+    from ouroboros import capability_evidence as ce, context, loop_transport
     from ouroboros.model_slots import MODEL_ACCOUNTS_KEY
     from ouroboros.tool_policy import initial_tool_schemas
     from tests._memory_view_context import world
@@ -699,7 +699,6 @@ def _native(main_call, monkeypatch, tmp_path, *, task_text="hi", owner_mode="low
         monkeypatch.setenv(key, value)
     monkeypatch.delenv("USE_LOCAL_MAIN", raising=False)
     monkeypatch.delenv("USE_LOCAL_FALLBACK", raising=False)
-    monkeypatch.setattr(fallback_cooldown, "is_cooling_down", lambda *_a: False)
     monkeypatch.setattr(loop_transport, "upstream_transport_reachable", lambda *_a, **_kw: pytest.fail("no probe"))
     windows = {}
 

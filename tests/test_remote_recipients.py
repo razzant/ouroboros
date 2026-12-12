@@ -902,7 +902,7 @@ def test_a_room_made_while_main_runs_on_a_server_starts_there_unconsented_and_it
     import queue
 
     import ouroboros.loop as loop_mod
-    from ouroboros import fallback_cooldown, llm_claudexor, loop_llm_call, route_choice, usage_accounting
+    from ouroboros import llm_claudexor, loop_llm_call, route_choice, usage_accounting
     from ouroboros.composer_cognition import _update_room
     from ouroboros.llm import LLMClient
     from ouroboros.task_results import write_task_result
@@ -925,7 +925,6 @@ def test_a_room_made_while_main_runs_on_a_server_starts_there_unconsented_and_it
     monkeypatch.setattr(llm_claudexor, "ensure_owned_gateway", lambda **_kw: here)
     monkeypatch.setattr(loop_mod, "_rebind_context_fit_plan", lambda plan, *_a, **_kw: (plan, "max"))
     monkeypatch.setattr(loop_llm_call.time, "sleep", lambda _sec: None)
-    monkeypatch.setattr(fallback_cooldown, "is_cooling_down", lambda *_a: False)
     monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", HERE)
     monkeypatch.setenv("OUROBOROS_TASK_REVIEW_MODE", "off")
     monkeypatch.setenv("TOTAL_BUDGET", "100")
@@ -976,7 +975,6 @@ def test_a_work_moved_into_a_new_room_waits_saying_where_to_confirm_its_server_e
 
     import ouroboros.loop as loop_mod
     from ouroboros import (
-        fallback_cooldown,
         llm_claudexor,
         loop_llm_call,
         loop_transport,
@@ -1003,7 +1001,6 @@ def test_a_work_moved_into_a_new_room_waits_saying_where_to_confirm_its_server_e
     monkeypatch.setattr(llm_claudexor, "ensure_owned_gateway", lambda **_kw: here)
     monkeypatch.setattr(loop_mod, "_rebind_context_fit_plan", lambda plan, *_a, **_kw: (plan, "max"))
     monkeypatch.setattr(loop_llm_call.time, "sleep", lambda _sec: None)
-    monkeypatch.setattr(fallback_cooldown, "is_cooling_down", lambda *_a: False)
     monkeypatch.setenv("OUROBOROS_MODEL_FALLBACKS", "")
     monkeypatch.setenv("OUROBOROS_TASK_REVIEW_MODE", "off")
     monkeypatch.setenv("TOTAL_BUDGET", "100")

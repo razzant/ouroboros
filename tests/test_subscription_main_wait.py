@@ -516,8 +516,6 @@ def test_original_fallback_ordinal_keeps_account_after_filters(tmp_path, monkeyp
     seen = []
     monkeypatch.setattr(loop, "_rebind_context_fit_plan", lambda _plan, *_args, **kwargs: (seen.append(kwargs["model_role"]) or _plan, "max"))
     monkeypatch.setattr(loop, "_call_round_model", lambda call: (None, 0, "max"))
-    from ouroboros import fallback_cooldown
-    monkeypatch.setattr(fallback_cooldown, "is_cooling_down", lambda *_args: False)
     loop._run_cross_model_fallback_chain(
         llm=ctx.llm, ctx=ctx.tools._ctx, tools=ctx.tools, messages=ctx.messages,
         active_model=ctx.active_model, active_use_local=False, tool_schemas=[], active_effort="medium",
