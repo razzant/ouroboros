@@ -18,7 +18,8 @@ from __future__ import annotations
 import copy
 import json
 import math
-from dataclasses import replace
+from dataclasses import asdict, replace
+from datetime import timedelta
 from types import SimpleNamespace
 
 import pytest
@@ -28,17 +29,19 @@ from ouroboros import context_fit, loop
 from ouroboros import loop_model_call as lmc
 from ouroboros.context_renewal import RENEWAL_COUNTS
 from ouroboros.llm_attempt import main_context_fit_refusal
-from ouroboros.usage_accounting import AttemptRequest
+from ouroboros.usage_accounting import AttemptRequest, PhysicalAttemptContext
 from tests.test_context_local_density import _cyrillic_dense
-from tests.test_context_refused_density import (_declined, _exchange, _kept, _next_request, _owner_said, _raw,
-                                                _renewed, _reply, _served, _size_refused, _slot_free_for)
+from tests.test_context_refused_density import (_checkpoints, _declined, _exchange, _kept, _next_request, _owner_said,
+                                                _raw, _refused_at, _renewed, _reply, _served, _size_refused,
+                                                _slot_free_for)
 
 
-def _admission(limit_ctx, tools, rows=None, *, mode, wire, project=None):
+def _admission(limit_ctx, tools, rows=None, *, mode, wire, project=None, extra=0):
     """The next round's pre-send admission of ``rows`` (else the view the renewal left), prepared as
     ``_dispatch_round_model`` prepares a send (sealed, its facts row appended, its fit measured) and sent with a
     ``wire``-token reply in canonical JSON. ``project``: the send's own projection of those rows (its image mode's),
-    whose estimate that admission takes. ``(size it is judged at, its refusal facts or None)``."""
+    whose estimate that admission takes; ``extra``: tokens that send writes past their price. ``(size it is judged
+    at, its refusal facts or None)``."""
     from ouroboros.context_measurement import bounded_prompt_tokens_for_payload
     from ouroboros.loop_messages import append_context_facts
     from ouroboros.send_clock import pending_clock_row_tokens
@@ -55,16 +58,18 @@ def _admission(limit_ctx, tools, rows=None, *, mode, wire, project=None):
     append_context_facts(ctx)
     disposition = loop._measure_round_main_fit(ctx, automatic_pass_used=False)
     sent = project(ctx.messages) if project else ctx.messages
-    size = bounded_prompt_tokens_for_payload({"messages": sent}, 0) + pending_clock_row_tokens({}, task_type="task")
+    size = (bounded_prompt_tokens_for_payload({"messages": sent}, 0) + pending_clock_row_tokens({}, task_type="task")
+            + extra)
     request = AttemptRequest(plan.model, "openai", prompt_tokens_bounded_estimate=size, max_completion_tokens=wire,
                              candidate_measurement_kind="canonical_json_v1",
                              physical_context=loop._physical_context_for_fit(disposition))
     return math.ceil(size * disposition.measurement.measurement_density), main_context_fit_refusal(request)
 
 
-def _refused_by_admission(limit_ctx, tools, *, mode, wire):
+def _refused_by_admission(limit_ctx, tools, *, mode, wire, extra=0):
     """This round as the loop files a refusal its own admission made before sending: the round's real fit of the
-    view, then that admission's facts at the ``wire``-token reply kept as the round's size refusal."""
+    view, then that admission's facts at the ``wire``-token reply kept as the round's size refusal. ``extra``: tokens
+    its send wrote past the rows' price, which that admission measured."""
     from ouroboros.context_view_facts import SIZE_REFUSAL_KEY, remember_size_refusal
 
     usage, plan = limit_ctx.accumulated_usage, limit_ctx.context_fit_plan
@@ -74,7 +79,7 @@ def _refused_by_admission(limit_ctx, tools, *, mode, wire):
                           messages=limit_ctx.messages, tool_schemas=[], active_effort="high", accumulated_usage=usage,
                           tools=tools, round_idx=limit_ctx.round_idx, fallback_trial=None, refused_density=None)
     disposition = loop._measure_round_main_fit(ctx, automatic_pass_used=False)
-    request = AttemptRequest(plan.model, "openai", prompt_tokens_bounded_estimate=_raw(limit_ctx),
+    request = AttemptRequest(plan.model, "openai", prompt_tokens_bounded_estimate=_raw(limit_ctx) + extra,
                              max_completion_tokens=wire, candidate_measurement_kind="canonical_json_v1",
                              physical_context=loop._physical_context_for_fit(disposition))
     facts = main_context_fit_refusal(request)
@@ -552,9 +557,10 @@ def test_an_unprepared_round_prices_a_text_seed_as_sent_where_its_last_image_lef
     assert _admission(limit_ctx, tools, mode="low", wire=4_000, project=project)[1] is None  # that round admits it
 
 
-def _nano_frame(tmp_path, monkeypatch, book_words=0):
+def _nano_frame(tmp_path, monkeypatch, book_words=0, serving=0):
     """A Nano frame declaring a total of 108 192 on route ``wire-route`` (whose send asks a 16 384-token reply), its
-    system row holding a handbook of ``book_words`` words as the renderer's own block where there is one."""
+    system row holding a handbook of ``book_words`` words as the renderer's own block where there is one. ``serving``:
+    the total that route's own server states now, that declaration the owner's setting beside it."""
     from ouroboros.context_window import resolve_window
     from ouroboros.section_floor import RequiredBookPlacement
     from tests._context_fit_fixtures import _plan, _projection
@@ -563,13 +569,16 @@ def _nano_frame(tmp_path, monkeypatch, book_words=0):
     monkeypatch.setattr(context_fit, "_route_calibration_ratio", lambda *_a, **_kw: 1.0)
     monkeypatch.setattr(ce, "resolve_main_token_density", lambda *_a, **_kw: (1.0, "cold_estimate"))
     evidence = ce.CapabilityEvidence(108_192, "confirmed", "metadata", "wire-route", window_kind="total")
+    if serving:
+        evidence = replace(evidence, source=ce.SOURCE_USER_SETTING, provider="openai-compatible", server_window={
+            "tokens": serving, "kind": "total", "source": ce.SOURCE_SERVER_METADATA, "observed_at": ce.utc_now_iso()})
     start, projection = resolve_window(evidence, 8_192, observation_fp="wire-route"), _projection("nano")
     if book_words:
         blocks = [{"type": "text", "text": text} for text in ("rules", "book " * book_words, "room")]
         projection = replace(projection, system_content_json=json.dumps(blocks),
                              book_placement=RequiredBookPlacement(1, None))
-    return replace(_plan(preferred="nano", window=start.total_equivalent), route_fp="wire-route", window_record=start,
-                   nano_projection=projection), projection
+    return replace(_plan(preferred="nano", window=start.total_equivalent), provider=evidence.provider or "openai",
+                   route_fp="wire-route", window_record=start, nano_projection=projection), projection
 
 
 @pytest.mark.parametrize("core,book,taken,outcome", [
@@ -747,3 +756,647 @@ def test_a_refusal_in_the_wider_window_the_server_answered_sends_nothing_whole_a
     assert "physical_cut" in _renewed(limit_ctx, tools, events) and older not in limit_ctx.messages
     tokens, window = _next_request(limit_ctx, tools, counted=True)
     assert window == 65_536 and 0 < tokens <= window - 8_192
+
+
+#: What a provider answered about requests of ``size`` input tokens it refused, oldest first: the total it stated, 0
+#: for no number. ``context_window.record_refusal`` makes the window of them: a numberless answer leaves the refused
+#: size itself, its input or (a reply raised past Main's reserve) its input and reply, unless the request stood inside
+#: the reply reservation of the total the route declares, which it then confirms.
+_ANSWERS = {"input": lambda size: [0], "raised-reply": lambda size: [0], "confirmed": lambda size: [0],
+            "stated": lambda size: [size + 16_384], "tied": lambda size: [size + 16_384, 0],
+            "exceeded": lambda size: [size + 16_448, 0]}
+
+
+def _spent_passes(tmp_path, monkeypatch, rows, answer, *, gap=280, pending="", taken=0, age=0, serving=0, words=True):
+    """A round whose last pass its provider refused too (``_ANSWERS``), on a route that declares a total of 108 192:
+    with ``rows`` between its core and my human's newest words (``words=False``: none, ``rows`` close the view, as on
+    a Continue), the next round's request (its own facts row beside them) is ``gap`` tokens over the refused one.
+    ``pending``: a refused send that round still has to tell. ``taken``: an input another task's answered request on
+    this route left before those answers (``record_input_anchor``), ``age`` seconds ago; ``serving`` as in
+    ``_nano_frame``. ``(limit_ctx, tools, events, reply)``."""
+    from ouroboros.context_view_facts import REFUSED_SENDS_KEY, SIZE_REFUSAL_KEY
+    from ouroboros.context_window import record_observation, record_refusal
+
+    plan, _projection = _nano_frame(tmp_path, monkeypatch, serving=serving)
+    record, reply = replace(plan.window_record, reserve=16_384), 70_000 if answer == "raised-reply" else 16_384
+    plan = replace(plan, preferred_mode="low", initial_mode="low", window_record=record)
+    core = _kept(72_450 if answer == "confirmed" else 20_000)  # past 91 808 the request stands in that reservation
+    limit_ctx, tools, events = _size_refused(tmp_path, monkeypatch, [core, *rows, *([_owner_said()] if words else [])],
+                                             capacity=108_192, reserve=16_384, plan=plan)
+    plan, usage = limit_ctx.context_fit_plan, limit_ctx.accumulated_usage
+    if pending:
+        usage[REFUSED_SENDS_KEY] = [{"physical_attempt_id": "att-new", "text": pending}]
+    size, refusal = _admission(limit_ctx, tools, mode="low", wire=reply)
+    assert refusal is None  # the declared window alone takes that round's request
+    if taken:
+        then = (ce.utc_now() - timedelta(seconds=age)).isoformat()
+        with monkeypatch.context() as past:
+            past.setattr(ce, "utc_now_iso", lambda: then)
+            record_observation(tmp_path, "wire-route", accepted=taken, kind="input", reserve=16_384, transmitted=reply)
+    for total in _ANSWERS[answer](size - gap):
+        said = {"_last_llm_provider_message": f"This endpoint's maximum context length is {total} tokens."}
+        assert record_refusal(said if total else {}, plan, size - gap,
+                              candidate=SimpleNamespace(max_completion_tokens=reply))
+    usage[SIZE_REFUSAL_KEY] = {"round": limit_ctx.round_idx, "model": plan.model, "route_fp": plan.route_fp,
+                               "kind": "input", "tokens": size - gap, "reserve": reply, "basis": "sent_estimate"}
+    assert _admission(limit_ctx, tools, mode="low", wire=reply)[1] is not None  # what those answers leave refuses it
+    return limit_ctx, tools, events, reply
+
+
+def _bookkeeping(shape):
+    """``(rows, pending)`` of a view with none of my work: the host's earlier facts rows or a refused send's twelve told
+    notices, behind my human's earlier words; or what a cut spends last, alone: those words (a facts row too small to
+    pay its record between them and the newest turn), an acceptance observation (untyped). A cut pays
+    ``_spent_passes``' gap only with every such row. (The held quote handles: ``_held_handles``.)"""
+    from ouroboros.context_budget import bound_host_row
+    from ouroboros.context_view_facts import CONTEXT_FACTS_NAME
+    from ouroboros.size_refusal import counts_text
+
+    def facts(words):
+        return bound_host_row(CONTEXT_FACTS_NAME, "[CONTEXT_FACTS] round 4: " + "fact " * words)
+
+    def notice(attempt):
+        return counts_text({"physical_attempt_id": attempt, "host_reply_allowance": 16_384,
+                            "host": {"input": 28_500, "basis": "sent_estimate", "density": 1.0}})
+    told = [bound_host_row("ouroboros_refused_send", "[CONTEXT_FACTS] " + notice(f"att-{n}")) for n in range(12)]
+    rows = {"one-fact": [facts(600)], "two-facts": [facts(300), facts(300)], "told": told, "told-and-a-new-one": told,
+            "earlier-words": [_owner_said(600), facts(40)],
+            "acceptance": [{"role": "user", "content": "[SYSTEM NOTICE] " + "criterion " * 300,
+                            "acceptance_observation": True}]}
+    return rows[shape], notice("att-new") if shape.endswith("new-one") else ""
+
+
+@pytest.mark.parametrize("shape,answer,goes", [
+    *((shape, answer, goes) for answer, goes in (("input", False), ("stated", True)) for shape in (
+        "one-fact", "two-facts", "told", "told-and-a-new-one", "earlier-words", "acceptance")),
+    *((shape, "raised-reply", False) for shape in ("one-fact", "told-and-a-new-one", "earlier-words")),
+    *(("one-fact", answer, True) for answer in ("tied", "exceeded"))])
+def test_a_window_guessed_from_a_refusal_opens_no_round_without_my_work(tmp_path, monkeypatch, shape, answer, goes):
+    """#5336: a provider that refuses without a number leaves the refused size as the window. A cut of host rows alone
+    came under it, the next round wrote such rows again, the provider refused that request too, and so without end.
+    Host rows, an untyped host row and my human's earlier words buy no round there: nothing moves and the round ends
+    with its named refusal. Where a number refuses the view as well (stated by the provider, alone or tied with or
+    beyond the refused size; declared and confirmed: below), the very same rows leave as before."""
+    rows, pending = _bookkeeping(shape)
+    early = [_owner_said(40)] if shape.startswith(("one", "two", "told")) else []  # no part of the newest turn
+    limit_ctx, tools, events, reply = _spent_passes(tmp_path, monkeypatch, [*early, *rows], answer, pending=pending)
+    before = copy.deepcopy(limit_ctx.messages)
+    if not goes:
+        assert _declined(limit_ctx, tools, events) and not _checkpoints(tmp_path)
+        return
+    cut = _renewed(limit_ctx, tools, events)["physical_cut"]
+    assert [before[position] for position in cut["positions"]] == rows
+    assert _admission(limit_ctx, tools, mode="low", wire=reply)[1] is None
+
+
+@pytest.mark.parametrize("shape,work,answer", [
+    *((shape, "reply", answer) for shape in ("two-facts", "told-and-a-new-one")
+      for answer in ("input", "raised-reply", "stated")),
+    ("two-facts", "ended-review", "input"), ("two-facts", "ended-review", "stated"),
+    ("two-facts", "reply-and-words", "input")])
+def test_under_a_guessed_window_the_first_cut_that_spends_my_work_goes(tmp_path, monkeypatch, shape, work, answer):
+    """#5336, the other way: an older reply of mine, or the review of a change that ended (it stays, shown as its
+    list), is never written again, so a request without it is a real shorter one. The first cut in order that spends
+    one goes: every host row before it, no later reply, none of my human's words though they stand first; those leave
+    last, beside it, only where the request still does not fit (``reply-and-words``). Its exact input is kept. Where
+    the provider stated the number, the host's rows alone still pay."""
+    import hashlib
+
+    from ouroboros import review_history_view as view
+    from tests.test_review_index_row import ENDED, concluded_history
+
+    (host, pending), last = _bookkeeping(shape), work == "reply-and-words"
+    early, older, later = _owner_said(600 if last else 40), _reply("older", 40), _reply("later", 40)
+    reviews = view._change_rows({**concluded_history(scale=300)[1], "concluded": {"rec-1": dict(ENDED)}}, "t")
+    mine = reviews if work == "ended-review" else [older]
+    limit_ctx, tools, events, reply = _spent_passes(tmp_path, monkeypatch, [early, *mine, *host, later], answer,
+                                                    gap=900 if last else 280, pending=pending)
+    before = copy.deepcopy(limit_ctx.messages)
+    cut = _renewed(limit_ctx, tools, events)["physical_cut"]
+    left = {"reply": [older, *host], "ended-review": host, "reply-and-words": [early, older, *host, later]}[work]
+    if answer == "stated":
+        left = host
+    listed = reviews[:1] if work == "ended-review" and answer != "stated" else []
+    assert [before[position] for position in cut["positions"]] == left
+    assert [before[position] for position in cut.get("listed_positions", ())] == listed
+    kept = hashlib.sha256(json.dumps(before, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+    assert [name[:64] for name in _checkpoints(tmp_path)] == [kept]
+    assert _admission(limit_ctx, tools, mode="low", wire=reply)[1] is None  # that round admits what went out
+
+
+@pytest.mark.parametrize("taken,age,serving,goes", [
+    (0, 0, 0, True), (120_000, 0, 0, False), (120_000, 0, 160_000, False), (120_000, 25 * 3600, 160_000, True)],
+    ids=["declared-total-stands", "acceptance-outgrew-it", "outgrown-beside-a-server-read",
+         "acceptance-expired-beside-a-server-read"])
+def test_a_refusal_confirms_a_declared_total_only_while_no_acceptance_outgrew_it(tmp_path, monkeypatch, taken, age,
+                                                                                serving, goes):
+    """A guessed window, the declaration gone: a request inside the reply reservation of the total the plan declared is
+    refused without a number and recorded as that very total (``context_window.record_refusal`` reads the record the
+    plan was built with), though another task's answered request of 120 000 on this route outgrew the declaration
+    since. The window holds the refusal's number and no longer the declaration, so host rows buy no round; while the
+    declaration stands, the same rows leave as before. Beside its server's own statement an acceptance counts for a
+    day: the record still names an older one, but the owner's setting stands again."""
+    from ouroboros.context_window import resolve_window
+
+    rows = _bookkeeping("one-fact")[0]
+    limit_ctx, tools, events, reply = _spent_passes(tmp_path, monkeypatch, [_owner_said(40), *rows], "confirmed",
+                                                    taken=taken, age=age, serving=serving)
+    record = resolve_window(limit_ctx.context_fit_plan, 16_384, publish=False)
+    assert (record.total.source, record.total.basis, record.total.tokens, record.accepted) == (
+        "refusal", "anchored_estimate", 108_192, taken)
+    assert [limit.tokens for limit in record.declared] == [108_192]
+    assert (record.contradicted_by.tokens if record.contradicted_by else 0) == serving
+    before = copy.deepcopy(limit_ctx.messages)
+    if not goes:
+        assert _declined(limit_ctx, tools, events) and not _checkpoints(tmp_path)
+        return
+    cut = _renewed(limit_ctx, tools, events)["physical_cut"]
+    assert [before[position] for position in cut["positions"]] == rows
+    assert _admission(limit_ctx, tools, mode="low", wire=reply)[1] is None
+
+
+def _held_handles(count):
+    """``count`` quote handles held by this turn, in the row the round-top drain shows them in
+    (``loop_round_limits._show_held_quote_handles``)."""
+    from ouroboros.context_budget import QUOTE_HANDLES_KIND, bound_host_row
+
+    return bound_host_row(QUOTE_HANDLES_KIND, "[Host fact: owner_quote_handles held by this turn]\n"
+                          + json.dumps([f"handle-{n}" for n in range(count)]))
+
+
+@pytest.mark.parametrize("shape,answer,spent", [
+    ("before-any-act", "stated", ()), ("after-an-act", "stated", ()), ("older-handles", "stated", (0,)),
+    ("older-handles", "input", ()), ("older-reply", "stated", (0,))])
+def test_held_quote_handles_a_cut_takes_come_back_before_the_next_round(tmp_path, monkeypatch, shape, answer, spent):
+    """Astra (#5336): the round-top drain shows this turn's quote handles again wherever no row holds their current
+    list. Before any act (a Continue holds them) or behind my later reply, a cut took that row: the view came inside
+    the limit the provider stated only by a row the next round brought back, so that round met the same refusal before
+    it sent, and so without end. The current row stays now, and where nothing else pays the round ends with its named
+    refusal; an older row the drain replaced, or an older reply of mine, still pays where a number refuses the view,
+    and that older row alone buys no guessed round."""
+    from ouroboros.context_budget import bound_host_row
+    from ouroboros.context_renewal import renew_after_refusal
+    from ouroboros.context_view_facts import CONTEXT_FACTS_NAME
+    from ouroboros.loop_round_limits import _show_held_quote_handles
+
+    current, later, older = _held_handles(400), _reply("later", 40), _reply("older", 600)
+    rows = {"before-any-act": [current], "after-an-act": [current, later],
+            "older-handles": [_held_handles(399), current], "older-reply": [older, current, later]}[shape]
+    sent = bound_host_row(CONTEXT_FACTS_NAME, "[CONTEXT_FACTS] round 1: the refused send")
+    limit_ctx, tools, events, reply = _spent_passes(tmp_path, monkeypatch, [*rows, sent], answer, words=False)
+    tools._ctx._held_owner_messages = {f"handle-{n}": {} for n in range(400)}
+    before = copy.deepcopy(limit_ctx.messages)
+    renewed = renew_after_refusal(limit_ctx, tools)
+    _show_held_quote_handles(tools._ctx, limit_ctx.messages)  # the next round's drain
+    assert (renewed, _admission(limit_ctx, tools, mode="low", wire=reply)[1] is None) == (bool(spent),) * 2
+    if not spent:
+        assert limit_ctx.messages == before and limit_ctx.accumulated_usage["_context_refusal_frame"]
+        assert not events and not _checkpoints(tmp_path)
+        return
+    assert [before[position] for position in events[-1]["physical_cut"]["positions"]] == [rows[i] for i in spent]
+    assert limit_ctx.messages.count(current) == 1
+
+
+@pytest.mark.parametrize("mine,guess,spent", [(False, -300, ()), (True, -300, (1, 2)), (False, 600, (1,))],
+                         ids=["only-words-pay-the-guess", "my-reply-pays-the-guess", "one-cut-inside-both"])
+def test_past_a_known_limit_only_my_work_pays_a_guess(tmp_path, monkeypatch, mine, guess, spent):
+    """Neon, Carbon (#5336): a limit the provider stated and a smaller one a numberless refusal left (90 000 and 75 000
+    in their case, the view 95 000) both refuse the view, so no guess alone refuses it. Without the host's facts row it
+    comes inside the stated limit and the guess alone refuses it: what a cut spends past that pays the guess alone, so
+    it must spend my work, and my human's earlier words alone buy no round. A cut that comes inside both at once is
+    the real limit's own and goes."""
+    from ouroboros.context_window import record_refusal
+
+    rows = [_owner_said(600), _bookkeeping("one-fact")[0][0], *([_reply("older", 600)] if mine else [])]
+    limit_ctx, tools, events, reply = _spent_passes(tmp_path, monkeypatch, rows, "stated")
+    inside, refused = _admission(limit_ctx, tools, [row for row in limit_ctx.messages if row is not rows[1]],
+                                 mode="low", wire=reply)
+    assert refused is None  # the facts row alone brings the view inside the stated limit
+    assert record_refusal({}, limit_ctx.context_fit_plan, inside + guess,
+                          candidate=SimpleNamespace(max_completion_tokens=reply))
+    before = copy.deepcopy(limit_ctx.messages)
+    if not spent:
+        assert _declined(limit_ctx, tools, events) and not _checkpoints(tmp_path)
+        return
+    cut = _renewed(limit_ctx, tools, events)["physical_cut"]
+    assert [before[position] for position in cut["positions"]] == [rows[i] for i in spent]
+    assert rows[0] in limit_ctx.messages and _admission(limit_ctx, tools, mode="low", wire=reply)[1] is None
+
+
+@pytest.mark.parametrize("stated", [False, True], ids=["guessed-window", "stated-window"])
+@pytest.mark.parametrize("unprepared", [True, False], ids=["unprepared-round", "dearer-price"])
+def test_this_rounds_own_refusal_in_a_guessed_window_is_the_guess(tmp_path, monkeypatch, unprepared, stated):
+    """Astra (#5336): where the next round cannot be prepared here, this round's own frame judges the view; where that
+    round admits a view this round's own price refused, that price decides in the window that refused it
+    (``refused_view``). Where that window is a numberless refusal's size alone, so is the refusal: the host's rows
+    alone buy no round. Where the provider stated that number, the same rows leave as before."""
+    from ouroboros import loop_round_limits
+    from ouroboros.context_view_facts import SIZE_REFUSAL_KEY
+    from ouroboros.context_window import record_refusal, resolve_window
+
+    plan, _projection = _nano_frame(tmp_path, monkeypatch)
+    plan = replace(plan, preferred_mode="low", initial_mode="low", window_record=replace(plan.window_record,
+                                                                                         reserve=16_384))
+    facts = _bookkeeping("one-fact")[0][0]
+    limit_ctx, tools, events = _size_refused(tmp_path, monkeypatch, [_kept(20_000), facts, _owner_said()],
+                                             capacity=108_192, reserve=16_384, plan=plan)
+    plan, usage = limit_ctx.context_fit_plan, limit_ctx.accumulated_usage
+    size, refusal = _admission(limit_ctx, tools, mode="low", wire=16_384)
+    assert refusal is None  # the declared window alone takes it
+    window = _raw(limit_ctx) - 300 if unprepared else size + 200  # an earlier refusal left it
+    said = {"_last_llm_provider_message": f"This endpoint's maximum context length is {window + 16_384} tokens."}
+    assert record_refusal(said if stated else {}, plan, window, candidate=SimpleNamespace(max_completion_tokens=16_384))
+    usage.update({"_context_capacity_total_tokens": resolve_window(plan, 16_384, publish=False).admitted_equivalent,
+                  "_context_measurement_density": 1.0 if unprepared else 1.25, SIZE_REFUSAL_KEY: {
+                      "round": limit_ctx.round_idx, "model": plan.model, "route_fp": plan.route_fp, "kind": "input",
+                      "tokens": size, "reserve": 16_384, "basis": "sent_estimate"}})
+    assert (_admission(limit_ctx, tools, mode="low", wire=16_384)[1] is None) is not unprepared
+    if unprepared:
+        def unavailable(*_a, **_kw):
+            raise RuntimeError("that round's preparation is unavailable here")
+        monkeypatch.setattr(loop_round_limits, "_measure_trial_candidate", unavailable)
+    before = copy.deepcopy(limit_ctx.messages)
+    if not stated:
+        assert _declined(limit_ctx, tools, events) and not _checkpoints(tmp_path)
+        return
+    cut = _renewed(limit_ctx, tools, events)["physical_cut"]
+    assert [before[position] for position in cut["positions"]] == [facts]
+
+
+def _sent_past_its_price(tmp_path, monkeypatch, older):
+    """Opus (#5336): a round whose own check refused its request before sending, measured as its send wrote it, 1 000
+    tokens past what its rows and clock line price (the text blocks and cache marks a sealed send adds,
+    ``llm_messages._copy_messages_with_cache_policy``), in the window the provider stated, where leaving the oldest of
+    two earlier rounds' host facts rows comes inside that window by that price, never by that measure (each round
+    writes its own facts row, ``append_context_facts``, so the last one ages). ``(limit_ctx, tools, events, rows,
+    facts)``: ``rows`` those facts rows, then my older reply of ``older`` words (none at 0) and my human's words; its
+    usage one execution's after three usable answers."""
+    from ouroboros.context_budget import bound_host_row
+    from ouroboros.context_view_facts import CONTEXT_FACTS_NAME
+    from ouroboros.context_window import record_refusal, resolve_window
+    from ouroboros.send_clock import pending_clock_row_tokens
+
+    plan, _projection = _nano_frame(tmp_path, monkeypatch)
+    plan = replace(plan, preferred_mode="low", initial_mode="low", window_record=replace(plan.window_record,
+                                                                                         reserve=16_384))
+    facts = [bound_host_row(CONTEXT_FACTS_NAME, f"[CONTEXT_FACTS] round {n}: " + "fact " * 1_200) for n in (3, 4)]
+    rows = [_kept(20_000), *facts, *([_reply("older", older)] if older else ()), _owner_said()]
+    limit_ctx, tools, events = _size_refused(tmp_path, monkeypatch, rows, capacity=108_192, reserve=16_384, plan=plan)
+    plan, usage = limit_ctx.context_fit_plan, limit_ctx.accumulated_usage
+    usage.update({"execution_id": "execution-1", "rounds": 3})
+    lean = [row for row in rows if row is not facts[0]]
+    room = _admission(limit_ctx, tools, lean, mode="low", wire=16_384)[0] + 800  # its cut record's room too
+    said = {"_last_llm_provider_message": f"This endpoint's maximum context length is {room + 16_384} tokens."}
+    assert record_refusal(said, plan, room, candidate=SimpleNamespace(max_completion_tokens=16_384))
+    usage["_context_capacity_total_tokens"] = resolve_window(plan, 16_384, publish=False).admitted_equivalent
+    assert _admission(limit_ctx, tools, mode="low", wire=16_384)[1] is not None  # the whole view: past it by any price
+    assert _admission(limit_ctx, tools, lean, mode="low", wire=16_384, extra=1_000)[1] is not None  # by that measure
+    _refused_by_admission(limit_ctx, tools, mode="low", wire=16_384,
+                          extra=pending_clock_row_tokens({}, task_type="task") + 1_000)  # its clock line, then more
+    return limit_ctx, tools, events, rows, facts
+
+
+@pytest.mark.parametrize("older,answered", [(1_200, False), (0, False), (0, True)],
+                         ids=["my-reply-pays", "nothing-pays", "an-answer-between"])
+def test_a_host_cut_buys_one_round_between_usable_answers(tmp_path, monkeypatch, older, answered):
+    """Opus (#5336), council a12 (rev9): renewal after renewal left only the host's aged facts row, came inside the
+    stated window by the rows' price and was refused again by the send's own check before sending, with no model call.
+    A direct cut of host rows alone buys one round between two usable answers of this execution; stored and read back
+    as JSON, that mark still stands. The next round's own facts row takes the view past that window by price alone:
+    my older reply then pays, and the send's check admits the view, or the round ends; a usable answer between them
+    buys a host cut again."""
+    from ouroboros.context_budget import bound_host_row
+    from ouroboros.context_renewal import HOST_CUT_KEY
+    from ouroboros.context_view_facts import CONTEXT_FACTS_NAME
+    from ouroboros.send_clock import pending_clock_row_tokens
+
+    limit_ctx, tools, events, rows, facts = _sent_past_its_price(tmp_path, monkeypatch, older)
+    usage, before = limit_ctx.accumulated_usage, copy.deepcopy(limit_ctx.messages)
+    cut = _renewed(limit_ctx, tools, events)["physical_cut"]
+    assert [before[position] for position in cut["positions"]] == facts[:1]  # a host row alone: one round
+    assert usage[HOST_CUT_KEY] == ["execution-1", 3]
+    assert usage[lmc.CONTEXT_REFUSAL_ROUND_KEY] == limit_ctx.round_idx  # the next round's, no same-round redial
+    usage[HOST_CUT_KEY] = json.loads(json.dumps(usage[HOST_CUT_KEY]))  # as a stored usage returns it
+    assert _admission(limit_ctx, tools, mode="low", wire=16_384, extra=1_000)[1] is not None  # refused again
+    if answered:
+        limit_ctx.messages.append(_reply("answer", 30))
+        usage["rounds"] += 1
+    limit_ctx.messages.append(bound_host_row(CONTEXT_FACTS_NAME, "[CONTEXT_FACTS] round 5: " + "fact " * 900))
+    limit_ctx.round_idx += 1
+    usage[lmc.CONTEXT_REFUSAL_ROUND_KEY] = limit_ctx.round_idx
+    assert _admission(limit_ctx, tools, mode="low", wire=16_384)[1] is not None  # past the window by price alone
+    _refused_by_admission(limit_ctx, tools, mode="low", wire=16_384,
+                          extra=pending_clock_row_tokens({}, task_type="task") + 1_000)
+    before, kept = copy.deepcopy(limit_ctx.messages), _checkpoints(tmp_path)
+    if not (older or answered):
+        assert _declined(limit_ctx, tools, events) and _checkpoints(tmp_path) == kept
+        return
+    left = [before[position] for position in _renewed(limit_ctx, tools, events)["physical_cut"]["positions"]]
+    assert usage[HOST_CUT_KEY] == ["execution-1", 4 if answered else 3]
+    if answered:
+        assert left == facts[1:]
+    else:
+        assert left == [facts[1], rows[3]]
+        assert _admission(limit_ctx, tools, mode="low", wire=16_384, extra=1_000)[1] is None
+
+
+@pytest.mark.parametrize("mark,goes", [(["execution-1", 3], False), (["execution-1", 2], True),
+                                       (["execution-0", 3], True)],
+                         ids=["no-answer-since", "an-answer-since", "another-execution"])
+def test_a_host_cut_is_spent_until_the_next_usable_answer(tmp_path, monkeypatch, mark, goes):
+    """Council a12 (rev9): the round a host cut bought, when it ends refused before a usable answer of the same
+    execution, cannot buy another with host rows alone; a usable answer since, or another execution, can."""
+    from ouroboros.context_renewal import HOST_CUT_KEY
+
+    limit_ctx, tools, events, _rows, facts = _sent_past_its_price(tmp_path, monkeypatch, 0)
+    limit_ctx.accumulated_usage[HOST_CUT_KEY], before = mark, copy.deepcopy(limit_ctx.messages)
+    if not goes:
+        assert _declined(limit_ctx, tools, events) and not _checkpoints(tmp_path)
+        return
+    cut = _renewed(limit_ctx, tools, events)["physical_cut"]
+    assert [before[position] for position in cut["positions"]] == facts[:1]
+    assert limit_ctx.accumulated_usage[HOST_CUT_KEY] == ["execution-1", 3]
+
+
+@pytest.mark.parametrize("facts_words,needed", [(100, True), (1_200, False)], ids=["only-their-words", "host-rows-fit"])
+@pytest.mark.parametrize("delivered", ["typed", "bound", "misbound", "untyped"])
+def test_a_spent_host_cut_frees_my_humans_earlier_words_only_where_nothing_else_comes_inside(
+        tmp_path, monkeypatch, facts_words, needed, delivered):
+    """Council a12 (rev9): a host cut already bought this execution's round since its last usable answer, and the
+    stated window still refuses the view by its price. Where no set of host rows comes inside, my human's earlier
+    words leave, last and exact in the checkpoint; where host rows alone would come inside, the round ends and their
+    words stay. Their row is the one the loop delivers (typed ``owner_words``, bound to no text hash, Astra and Neon
+    on #5336: only a fixture was bound), or one a binding keeps exact; a binding that no longer matches its text and an
+    untyped row are no one's exact words to free, so there the round ends."""
+    from ouroboros.context_budget import HOST_TEXT_SHA_KEY, OWNER_WORDS_KIND, bound_host_row
+    from ouroboros.context_renewal import HOST_CUT_KEY
+    from ouroboros.context_view_facts import CONTEXT_FACTS_NAME
+    from ouroboros.context_window import record_refusal, resolve_window
+
+    plan, _projection = _nano_frame(tmp_path, monkeypatch)
+    plan = replace(plan, preferred_mode="low", initial_mode="low", window_record=replace(plan.window_record,
+                                                                                         reserve=16_384))
+    facts = [bound_host_row(CONTEXT_FACTS_NAME, f"[CONTEXT_FACTS] round {n}: " + "fact " * facts_words) for n in (3, 4)]
+    text = "[Message from my human]: " + "earlier " * 1_200
+    handed = []
+    loop._append_or_merge_user_message(handed, text, kind=OWNER_WORDS_KIND)  # the loop's own delivery of their words
+    earlier = {"typed": handed[0], "untyped": {"role": "user", "content": text},
+               "bound": bound_host_row("owner_words", text),
+               "misbound": {**handed[0], HOST_TEXT_SHA_KEY: "0" * 64}}[delivered]
+    assert set(handed[0]) == {"role", "_host_context_kind", "content"} and "_host_text_sha256" not in handed[0]
+    rows = [_kept(20_000), facts[0], earlier, facts[1], _owner_said()]
+    limit_ctx, tools, events = _size_refused(tmp_path, monkeypatch, rows, capacity=108_192, reserve=16_384, plan=plan)
+    plan, usage = limit_ctx.context_fit_plan, limit_ctx.accumulated_usage
+    usage.update({"execution_id": "execution-1", "rounds": 3, HOST_CUT_KEY: ["execution-1", 3]})
+    exact = delivered in {"typed", "bound"}  # whose earlier words a cut may free, read again in the checkpoint
+    lean = [row for row in rows if row is not (earlier if needed else facts[0])]
+    room = _admission(limit_ctx, tools, lean, mode="low", wire=16_384)[0] + 800
+    said = {"_last_llm_provider_message": f"This endpoint's maximum context length is {room + 16_384} tokens."}
+    assert record_refusal(said, plan, room, candidate=SimpleNamespace(max_completion_tokens=16_384))
+    usage["_context_capacity_total_tokens"] = resolve_window(plan, 16_384, publish=False).admitted_equivalent
+    _refused_by_admission(limit_ctx, tools, mode="low", wire=16_384)
+    before = copy.deepcopy(limit_ctx.messages)
+    if not needed or not exact:
+        assert usage[HOST_CUT_KEY] == ["execution-1", 3]
+        assert _declined(limit_ctx, tools, events) and not _checkpoints(tmp_path)
+        return
+    cut = _renewed(limit_ctx, tools, events)["physical_cut"]
+    assert [before[position] for position in cut["positions"]] == [facts[0], earlier, facts[1]]
+    assert _checkpoints(tmp_path)  # their exact words read again there
+    assert usage[HOST_CUT_KEY] == ["execution-1", 3]
+
+
+@pytest.mark.parametrize("accepted,answered", [(0, False), (40_000, False), (0, True)],
+                         ids=["counted-again", "outgrown-then-counted", "an-answer-between"])
+def test_a_wider_window_sends_the_view_whole_once_between_usable_answers(tmp_path, monkeypatch, accepted, answered):
+    """Council a12: the built-in server refused the view in its 32 768 window before sending, then its count for the
+    renewal answered 65 536, and the view went whole (outgrown there by an earlier acceptance, or counted); the next
+    round's own count found 32 768 again and refused it, and the renewal's count answered 65 536 once more. That width
+    sent it whole already since the last usable answer, so the round ends there; stored as JSON, the mark still holds,
+    and a usable answer between them sends it whole again."""
+    from ouroboros.context_renewal import WHOLE_KEY, renew_after_refusal
+    from ouroboros.context_window import record_observation
+    from tests.test_context_refused_density import _filed_local_refusal, _payload_tokens
+
+    monkeypatch.setattr(ce, "canonical_evidence_root", lambda: tmp_path)
+    monkeypatch.setattr(context_fit, "_route_calibration_ratio", lambda *_a, **_kw: 1.0)
+    monkeypatch.setattr(ce, "resolve_main_token_density", lambda *_a, **_kw: (1.0, "cold_estimate"))
+    limit_ctx, tools, events = _size_refused(tmp_path, monkeypatch, [_kept(14_000), _reply("older", 6_000),
+                                             _owner_said()], capacity=38_192, reserve=8_192, local=True)
+    usage = limit_ctx.accumulated_usage
+    usage.update({"execution_id": "execution-1", "rounds": 3})
+    if accepted:
+        record_observation(tmp_path, limit_ctx.context_fit_plan.route_fp, accepted=accepted, kind="input",
+                           reserve=8_192, transmitted=8_192)
+    before = json.loads(json.dumps(limit_ctx.messages))
+    for turn in range(2):
+        _served(monkeypatch, _payload_tokens, window=32_768)
+        _filed_local_refusal(limit_ctx, tools, window=32_768)
+        _served(monkeypatch, _payload_tokens, window=65_536)
+        if turn and not answered:
+            assert _declined(limit_ctx, tools, events)
+            return
+        assert renew_after_refusal(limit_ctx, tools) is True and limit_ctx.messages == before and not events
+        assert usage[WHOLE_KEY] == ["execution-1", 3 + turn, 65_536]
+        usage[WHOLE_KEY] = json.loads(json.dumps(usage[WHOLE_KEY]))  # as a stored usage returns it
+        limit_ctx.round_idx += 1
+        usage[lmc.CONTEXT_REFUSAL_ROUND_KEY] = limit_ctx.round_idx
+        usage["rounds"] += answered
+
+
+def _declaring(tmp_path, monkeypatch, tokens, source="metadata", **facts):
+    """A plan on route ``wire-route`` whose ``source`` declares a window of ``tokens``, read as a start reads it."""
+    from ouroboros.context_window import resolve_window
+    from tests._context_fit_fixtures import _plan
+
+    monkeypatch.setattr(ce, "canonical_evidence_root", lambda: tmp_path)
+    evidence = ce.CapabilityEvidence(tokens, "confirmed", source, "wire-route", **{"provider": "openai", **facts})
+    start = resolve_window(evidence, 16_384, observation_fp="wire-route")
+    return replace(_plan(window=start.total_equivalent), provider=evidence.provider, route_fp="wire-route",
+                   window_record=start)
+
+
+def _refused_view(plan, size):
+    """``(record, inferred)``: the window ``plan``'s store leaves now, and whether the refusal Main's own admission
+    gives there to a view of ``size`` tokens with a 16 384-token reply rests on a guess alone
+    (``_Admission.inferred``)."""
+    from ouroboros.context_renewal import _inferred_alone
+    from ouroboros.context_window import resolve_window
+
+    record = resolve_window(plan, 16_384, publish=False)
+    physical = PhysicalAttemptContext("owner_low", "low", "cold_estimate", plan.route_fp, "t:round:1", None,
+                                      record.admitted_equivalent, False, False, window_record=record)
+    refusal = main_context_fit_refusal(AttemptRequest(
+        plan.model, plan.provider, physical_context=physical, prompt_tokens_bounded_estimate=size,
+        max_completion_tokens=16_384, candidate_measurement_kind="canonical_json_v1"))
+    assert refusal is not None  # that admission refuses the view
+    return record, _inferred_alone(record, refusal)
+
+
+@pytest.mark.parametrize("taken,stated,guess,size,alone", [
+    (0, 0, 80_000, 80_280, False), (90_000, 0, 80_000, 80_280, True),
+    (0, 0, 75_000, 79_000, True), (0, 0, 75_000, 81_000, False),
+    (90_000, 0, 75_000, 81_000, True), (0, 78_000, 75_000, 79_000, True)],
+    ids=["same-size-declaration-stands", "same-size-declaration-outgrown", "inside-the-declared-input",
+         "past-the-declared-input", "past-an-outgrown-declaration", "past-a-replaced-refusal"])
+def test_a_declared_input_refuses_beside_a_guess_only_while_it_stands(tmp_path, monkeypatch, taken, stated, guess, size,
+                                                                     alone):
+    """An input of 80 000 declared; since then perhaps an acceptance of ``taken`` on this route, or a limit of
+    ``stated`` its provider named; last, a request of ``guess`` refused without a number, which ``record_refusal``
+    records as its size. While the declaration stands it makes a guess of its own size a known number, and it refuses
+    a view past 80 000 by itself, though the smaller guess refuses it too; a view inside it meets the guess alone. A
+    declaration an acceptance outgrew, or a refusal a newer one replaced, refuses nothing any more."""
+    from ouroboros.context_window import record_observation, record_refusal
+
+    plan = _declaring(tmp_path, monkeypatch, 80_000, window_kind="input")
+    if taken:
+        record_observation(tmp_path, "wire-route", accepted=taken, kind="input", reserve=16_384, transmitted=16_384)
+    named = [{"_last_llm_provider_message": f"prompt is too long: 90000 tokens > {stated} maximum"}] if stated else []
+    for said in (*named, {}):
+        assert record_refusal(said, plan, guess, candidate=SimpleNamespace(max_completion_tokens=16_384))
+    record, inferred = _refused_view(plan, size)
+    assert (record.input.source, record.input.basis, record.input.tokens, record.total, record.accepted) == (
+        "refusal", "anchored_estimate", guess, None, taken)
+    assert [(limit.source, limit.kind, limit.tokens) for limit in record.declared] == [("metadata", "input", 80_000)]
+    assert inferred is alone
+
+
+@pytest.mark.parametrize("stated", [True, False], ids=["number-stated", "number-guessed"])
+def test_a_reply_charged_for_a_guess_alone_is_a_guess(tmp_path, monkeypatch, stated):
+    """Two roles on one route: the one declaring 200 000 is refused inside its reply reservation, which records that
+    total. Above the 108 192 the other role declares it limits nothing, but it says that the reply counts, so there a
+    view of 95 000 meets the whole 16 384-token charge. Where the provider never named that number, neither it nor the
+    charge is known. The window without it only rides beside the record, in none of its fields."""
+    from ouroboros.context_window import record_refusal
+
+    other, plan = (_declaring(tmp_path, monkeypatch, tokens) for tokens in (200_000, 108_192))
+    said = {"_last_llm_provider_message": "This endpoint's maximum context length is 200000 tokens."} if stated else {}
+    assert record_refusal(said, other, 190_000, candidate=SimpleNamespace(max_completion_tokens=16_384))
+    record, inferred = _refused_view(plan, 95_000)
+    assert (record.total.source, record.total.tokens, record.floor) == ("metadata", 108_192, None)
+    assert inferred is not stated and "unguessed" not in asdict(record)
+
+
+@pytest.mark.parametrize("later,alone", [(0, False), (25 * 3600, True)], ids=["read-stands", "read-expired"])
+def test_a_refusal_confirms_a_servers_window_only_while_its_read_stands(tmp_path, monkeypatch, later, alone):
+    """The built-in server's own window of 108 192 (``local_health``), the plan built under that read; a request inside
+    its reply reservation refused without a number ``later`` seconds on is recorded as that total. While the read stands
+    it wins the tie and is the window; once it aged out it is unknown though the plan still names it, and the refusal's
+    number rests on nothing else."""
+    from ouroboros.context_window import record_refusal
+
+    plan = _declaring(tmp_path, monkeypatch, 108_192, "local_health", provider="local", ts=ce.utc_now_iso())
+    now = ce.utc_now() + timedelta(seconds=later)
+    monkeypatch.setattr(ce, "utc_now", lambda: now)
+    monkeypatch.setattr(ce, "utc_now_iso", lambda: now.isoformat())
+    assert record_refusal({}, plan, 100_000, candidate=SimpleNamespace(max_completion_tokens=16_384))
+    record, inferred = _refused_view(plan, 100_280)
+    assert (record.total.source, record.total.tokens) == ("refusal" if later else "local_health", 108_192)
+    assert [(limit.source, limit.tokens) for limit in record.declared] == [("local_health", 108_192)]
+    assert inferred is alone
+
+
+def test_a_redial_failing_otherwise_leaves_no_earlier_size_refusal_to_renew_or_point_by(monkeypatch):
+    """#5336, 17:45: a redial of the same round (Nano's last pointer) that then fails without a size refusal of its own
+    leaves the round's earlier one deciding nothing; a configured route's trial after it keeps the round's own."""
+    from ouroboros import primary_route_observation, project_placement, vision_routing
+    from ouroboros.context_input_selection import project_start_input
+    from ouroboros.context_renewal import renew_after_refusal
+
+    kinds, usage = [], {}
+
+    def dispatch(ctx, disposition, **_kw):
+        ctx.accumulated_usage["_last_llm_error_kind"] = kinds.pop(0)
+        return None, 0.0
+
+    for module, name, value in (
+            (loop, "_measure_round_main_fit", lambda ctx, **_kw: None), (loop, "_dispatch_round_model", dispatch),
+            (loop, "last_physical_attempt_capture", lambda: None), (lmc, "take_max", lambda ctx, found, **_kw: found),
+            (lmc, "remember_size_refusal", lambda *_a, **_kw: None),
+            (lmc, "_fit_route_tool_ceiling", lambda ctx: False),
+            (lmc.routing_wait, "append_routing_receipts", lambda ctx: False),
+            (lmc, "_project_wake_input", lambda ctx, overflowed=False: False),
+            (primary_route_observation, "observe_primary_route", lambda ctx: ""),
+            (project_placement, "append_placement_notice", lambda *_a, **_kw: None),
+            (vision_routing, "retry_refused_image_round", lambda ctx, capture: None)):
+        monkeypatch.setattr(module, name, value)
+
+    def call(kind, **frame):
+        kinds.append(kind)
+        ctx = SimpleNamespace(accumulated_usage=usage, tools=SimpleNamespace(_ctx=SimpleNamespace()), round_idx=3,
+                              context_fit_plan=None, messages=[{"role": "user", "content": "hi"}], active_model="m",
+                              active_context_mode="low", defer_resource_wait=False, attempt_cap=None, **frame)
+        assert lmc._call_round_model_once(ctx)[0] is None
+        return ctx
+
+    call("context_overflow")  # the round's own size refusal
+    call("provider_unavailable", fallback_source=("acting view",))  # a configured route's trial after it
+    assert usage[lmc.CONTEXT_REFUSAL_ROUND_KEY] == 3
+    redial = call("provider_unavailable")  # the same round's redial fails otherwise
+    assert lmc.CONTEXT_REFUSAL_ROUND_KEY not in usage
+    assert renew_after_refusal(redial, None) is False and project_start_input(redial, last=True) is False
+
+
+@pytest.mark.parametrize("retry,trial,kept", [
+    ("provider_unavailable", None, False), ("context_overflow", None, True), ("provider_unavailable", ("acting view",), True)],
+    ids=["retry-fails-otherwise", "retry-refuses-by-size", "a-configured-routes-trial"])
+def test_a_retry_in_the_round_failing_otherwise_leaves_no_earlier_size_refusal_to_renew_or_point_by(
+        tmp_path, monkeypatch, retry, trial, kept):
+    """#5336 (Neon): the round's own size refusal recovers in the round (``_recover_context_overflow``); the retry
+    after its first change then fails. Without a size refusal of its own it ends the round as a redial failing
+    otherwise does: the earlier refusal decides nothing, so no renewal and no last pointer follow. The retry's own
+    size refusal keeps the round's, as does a configured route's trial it follows; the renewal then cuts as before.
+    The real round call and recovery on the renewal harness of ``_refused_at``: its view could be renewed and cut."""
+    from ouroboros import context_input_selection as selection, primary_route_observation, project_placement, vision_routing
+    from ouroboros.context_input_selection import project_start_input
+    from ouroboros.context_renewal import renew_after_refusal
+    from tests.test_context_refused_density import _older_and_owner
+    from tests.test_loop_compaction import _failed_capture, _fit, _measure_cycle, _steps_applied
+
+    limit_ctx, tools, events = _refused_at(tmp_path, monkeypatch, _older_and_owner()[2])
+    usage, plan = limit_ctx.accumulated_usage, limit_ctx.context_fit_plan
+    sends = []
+
+    def dispatch(ctx, disposition, **kw):
+        ctx.accumulated_usage["_last_llm_error_kind"] = "context_overflow" if not sends else retry
+        if sends and trial:
+            ctx.fallback_source = trial  # the walk's configured route follows the refusal, before the retry
+        sends.append(kw.get("max_tokens"))
+        return None, 0.0
+
+    for module, name, value in (
+            (loop, "_measure_round_main_fit", _measure_cycle([_fit(estimated_input=30_000)])),
+            (loop, "_dispatch_round_model", dispatch),
+            (loop, "last_physical_attempt_capture", lambda: _failed_capture(reserve=lmc.MAIN_REPLY_RESERVE_TOKENS + 1_000)),
+            (lmc, "take_max", lambda ctx, found, **_kw: found), (lmc, "_fit_route_tool_ceiling", lambda ctx: False),
+            (lmc.routing_wait, "append_routing_receipts", lambda ctx: False),
+            (lmc, "_project_wake_input", lambda ctx, overflowed=False: False),
+            (primary_route_observation, "observe_primary_route", lambda ctx: ""),
+            (project_placement, "append_placement_notice", lambda *_a, **_kw: None),
+            (vision_routing, "retry_refused_image_round", lambda ctx, capture: None)):
+        monkeypatch.setattr(module, name, value)
+    _steps_applied(monkeypatch, lambda step: False)  # no later pass changes the view, so none of them sends again
+    read, asked = selection.unconsumed_input, []
+    monkeypatch.setattr(selection, "unconsumed_input", lambda *a, **kw: asked.append(1) or read(*a, **kw))
+
+    context = loop._RoundModelCallContext(
+        llm=SimpleNamespace(), messages=limit_ctx.messages, tools=tools, context_fit_plan=plan,
+        active_model=getattr(plan, "model", ""), tool_schemas=list(limit_ctx.tool_schemas), active_effort="high",
+        max_retries=1, drive_logs=limit_ctx.drive_logs, task_id="t", round_idx=limit_ctx.round_idx, event_queue=None,
+        accumulated_usage=usage, task_type="task", active_use_local=False,
+        active_context_mode=usage.get("_context_fit_mode") or "low",
+        drive_root=tmp_path)
+    assert lmc._call_round_model_once(context)[0] is None
+    assert len(sends) == 2 and sends[1] <= lmc.MAIN_REPLY_RESERVE_TOKENS  # the retry, at most at the reserve
+    assert usage["_last_llm_error_kind"] == retry
+    if kept:
+        assert usage[lmc.CONTEXT_REFUSAL_ROUND_KEY] == limit_ctx.round_idx
+    else:
+        assert lmc.CONTEXT_REFUSAL_ROUND_KEY not in usage
+    before, published = json.loads(json.dumps(limit_ctx.messages)), len(events)
+    asked.clear()  # the round's own call read the start too; what the readers ask is counted from here
+    assert renew_after_refusal(limit_ctx, tools) is kept
+    assert project_start_input(context, last=True) is False  # no start of this view is unread: the gate alone differs
+    assert bool(asked) is kept and (usage.get(lmc.CONTEXT_REFUSAL_ROUND_KEY) == limit_ctx.round_idx) is kept
+    if not kept:
+        assert limit_ctx.messages == before and len(events) == published

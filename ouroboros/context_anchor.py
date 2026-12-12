@@ -380,6 +380,17 @@ def admission_price(plan: Any, raw_input: int, *, anchor: Optional[InputAnchor] 
 CONTEXT_REFUSAL_ROUND_KEY = "_context_refusal_round"
 
 
+def lapse_round_refusal(ctx: Any, cost: Any) -> Tuple[Any, Any, str]:
+    """A round's own call that failed without a size refusal of its own, a redial of the same round included: an
+    earlier call's no longer lets the round renew or point (``context_renewal.renew_after_refusal``,
+    ``context_input_selection.project_start_input``). A configured route's trial (``fallback_source``) keeps the
+    round's own refusal its walk follows. The round call's failure, as ``loop_model_call._call_round_model_once``
+    returns it."""
+    if getattr(ctx, "fallback_source", None) is None:
+        ctx.accumulated_usage.pop(CONTEXT_REFUSAL_ROUND_KEY, None)
+    return None, cost, ctx.active_context_mode
+
+
 def _route_fit_key(key: str) -> bool:
     """Route-fit state a failed candidate's walk must not leave behind. The conversation's per-model
     facts (anchors, accepted floors, refused sizes) and the latest size refusal are evidence, not route state.
