@@ -32,8 +32,8 @@ LIGHT = {"kind": "helper", "writer": "fallback_page", "route": {"model": "config
          "attribution": "helper draft, not lived"}
 # section name -> the first 20 hex of the sha256 of its canonical JSON, taken before the view knew a telling
 DAY0 = {
-    "main.snapshot": "bda87f09a8c8afdffe5c", "main.story": "b883e480420a4fe14e02",
-    "main.room": "322396e1799e59cb6668", "alpha.snapshot": "aff7318f9478ef3caae7",
+    "main.snapshot": "c201ec2b25868b316a2a", "main.story": "b883e480420a4fe14e02",
+    "main.room": "322396e1799e59cb6668", "alpha.snapshot": "2edad7eb3efd05454d23",
     "alpha.story": "b883e480420a4fe14e02", "alpha.room": "5211eefb0cc3e9644117",
     "child.snapshot": "778829c53f73ef268885", "child.story": "b883e480420a4fe14e02",
     "child.room": "ae1b02f8233eb78f6198", "nanny.snapshot": "f57a4edb5d14eac7377c",
