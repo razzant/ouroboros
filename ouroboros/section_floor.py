@@ -32,11 +32,11 @@ BOOK_MAPS = ("body_map",)
 
 
 def reserve_memory_section(section: Union[str, HostSection]) -> bool:
-    """The memory already carried in an owned Nano start, whether priced by vocabulary or estimated."""
-    name = getattr(section, "section_id", section)
-    return (getattr(section, "report_family", "") == "owner_rules" or name.startswith("held_note:")
-            or name in ("identity", "scratchpad", "memory_marks", "shared_understanding", "owner_rules",
-                        "project_workpad", *INDEX_STEPS, "story", "room", "program"))
+    """Memory carried in an owned Nano start; a report family can keep its ordinary inventory address."""
+    name = getattr(section, "report_family", "") or getattr(section, "section_id", section)
+    return name.startswith("held_note:") or name in (
+        "identity", "scratchpad", "memory_marks", "shared_understanding", "owner_rules", "project_workpad",
+        *INDEX_STEPS, "story", "room", "program")
 
 
 @dataclass(frozen=True, eq=False, repr=False)

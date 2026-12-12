@@ -20,6 +20,7 @@ if TYPE_CHECKING:
     from ouroboros.context_anchor import InputAnchor
     from ouroboros.context_fit import ContextFitPlan
     from ouroboros.context_window import WindowLimit, WindowRecord
+    from ouroboros.memory_view import FloorLevel
     from ouroboros.physical_attempt_context import PhysicalAttemptContext
 
 ContextProfile = Literal["owner_max", "owner_low", "owner_nano", "task_local_low", "task_local_nano"]
@@ -54,14 +55,17 @@ def _request_tokens(system_content: List[Dict[str, Any]], user_content_json: str
 
 
 class MinimumViewUnfit(ValueError):
-    """The core, assignment, resident tools and work room cannot fit this route."""
+    """A start cannot fit this route. The offline report uses the refused frame, not a trial render."""
     physical = True  # False: the request itself fits the window, only the start work room beside it does not
 
     def __init__(self, message: str, *, fixed_tokens: int, memory_tokens: int,
                  reserve_tokens: int, window_tokens: int, ratio: float, work_room_tokens: int = 0,
                  required_book_tokens: int = 0, ordinary_view_fits: bool = False, memory_measured: bool = True,
-                 parts: Iterable[Tuple[str, int]] = (), book_bound: Optional[Tuple[int, Optional[WindowLimit], int]] = None):
+                 parts: Iterable[Tuple[str, int]] = (), book_bound: Optional[Tuple[int, Optional[WindowLimit], int]] = None,
+                 mode: str = "", level: Optional[FloorLevel] = None, schemas=(), host_sections=()):
         self.memory_measured, self.parts = memory_measured, tuple(parts)
+        self.mode, self.level = mode, level
+        self.schemas, self.host_sections = tuple(schemas), tuple(host_sections)
         self.book_bound = book_bound  # input available, its binding limit and charged reserve, only for a cold book refusal
         self.raw_input_tokens = fixed_tokens + memory_tokens
         self.measurement_density = ratio

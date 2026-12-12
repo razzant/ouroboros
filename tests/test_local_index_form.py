@@ -135,7 +135,7 @@ def test_same_length_changes_need_a_comparable_price_or_the_wire(monkeypatch, sc
     calls = manager(monkeypatch)
     core, params, parts, schemas, texts = scene
     dense, ordinary = "zxqwv " * 1_000, "notes " * 1_000
-    report = part_name in {"health", "recent_events"}
+    report = part_name in {"project_workpad", "health", "recent_events"}
 
     def section(text):
         return capture_sections([report_text(text, part_name)], prefix="dynamic")[0] if report else HostSection(part_name, text)
@@ -459,18 +459,20 @@ def test_reserve_counts_only_the_difference_to_each_floor():
     assert lif.reserve_fits(price, 71_808, (80_000, 8_192, 20_001, 15_000)) == "nano reserves"
 
 
-def test_measured_owner_rules_get_memory_credit_under_their_captured_id(monkeypatch, scene):
+@pytest.mark.parametrize("family", ["owner_rules", "project_workpad"])
+def test_measured_memory_reports_get_credit_under_their_captured_id(monkeypatch, scene, family):
     from ouroboros.section_floor import capture_sections, report_text
 
     manager(monkeypatch)
     core, params, parts, schemas, texts = scene
-    rules, = capture_sections([report_text("notes " * 3_001, "owner_rules")], prefix="stable")
-    sections = (*parts[:2], rules)
+    part, = capture_sections([report_text("notes " * 3_001, family)], prefix="head")
+    sections = (*parts[:2], part)
     fit = lif.StartIndexForms.for_start(core, **params)
     fit.measure(sections, schemas, [({}, texts)], 30_000, (39_700, 30_000, schemas, texts))
     price = fit.price(sections, {}, texts, 30_000)
-    assert price.parts["stable_0"][2] == 3_001
+    assert price.parts["head_0"][2] == 3_001
     assert lif.reserve_fits(price, fit.total(price), (80_000, 8_192, 20_000, 15_000), sections) is True
+    assert lif.reserve_fits(price, fit.total(price), (80_000, 8_192, 20_000, 15_000)) == "nano reserves"
 
 
 def test_room_price_excludes_its_dynamic_floor_receipt():

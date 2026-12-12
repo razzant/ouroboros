@@ -767,7 +767,7 @@ def route_window(route: Dict[str, Any], evidence: Any, preferred: str) -> Tuple[
 
 
 def _final_view(shown, snapshot, core, mode, room_fact, *, fixed, ratio, window, reserve, output_reserve, window_record,
-                start_room, require_admission, work, optional_map, cold_return=False):
+                start_room, require_admission, work, optional_map, cold_return=False, schemas=(), host_sections=()):
     """Draw the selected room as system text and program data; then add the required handbook.
 
     A start yields for it (``optional_map``) or names its refusal. Local senders count the sealed request exactly.
@@ -782,7 +782,8 @@ def _final_view(shown, snapshot, core, mode, room_fact, *, fixed, ratio, window,
         optional_map=optional_map, opening_address=core.opening_program_address, cold_return=cold_return)
     if unfit is not None:
         raise MinimumViewUnfit("This task's directly required handbook cannot fit beside its ordinary view",
-            window_tokens=window, ratio=ratio, required_book_tokens=book, ordinary_view_fits=not cold_return, **unfit)
+            window_tokens=window, ratio=ratio, required_book_tokens=book, ordinary_view_fits=not cold_return,
+            mode=mode, level=shown.level, schemas=schemas, host_sections=host_sections, **unfit)
     if note:
         facts = {**facts, BOOK_NOTE_KEY: note}
     if book and room_fact:
@@ -1157,15 +1158,15 @@ def _view_projections(core: ContextCore, governance: Mapping[str, Tuple[Any, ...
                                else "Protected owner words and the minimum view cannot fit the usable input",
                                fixed_tokens=fixed, memory_tokens=floor.tokens_of(shown.story_chars) + floor.tokens_of(shown.room_chars),
                                reserve_tokens=reserve, window_tokens=window, ratio=ratio, memory_measured=held_heads or not core_alone,
+                               mode=mode, level=shown.level, schemas=sent.schemas, host_sections=receipts,
                                work_room_tokens=work() if core_alone else 0, parts=refusal_parts(core, sections[mode], receipts, sent.schemas, shown, user_content_json, mode=mode, provider=provider, reasoning_effort=reasoning_effort, api_surface=api_surface))
     def optional_map():  # the required handbook's next yield: optional maps, then an unread Low start's Body Map
-        nonlocal receipts
-        receipts = yield_for_book(sections[mode], receipts, core, retain=retain, maps=can_yield_maps and mode == "low") or receipts
+        receipts[:] = yield_for_book(sections[mode], receipts, core, retain=retain, maps=can_yield_maps and mode == "low") or receipts
         return measure(mode, sent, section_views(sections[mode], receipts))
     story, room, room_data, receipt, book_note_chars = _final_view(shown, snapshot, whole_core, mode, room_fact, fixed=fixed, ratio=ratio,
         window=window, reserve=reserve, output_reserve=output_reserve, work=work, window_record=limits(mode)[3], optional_map=optional_map,
-        start_room=known_window and (kept is None or start_work), cold_return=cold_resume,
-        require_admission=kept is None and known_window and current_messages is None and provider != "local")
+        start_room=known_window and (kept is None or start_work), cold_return=cold_resume, schemas=sent.schemas,
+        host_sections=receipts, require_admission=kept is None and known_window and current_messages is None and provider != "local")
     counted("view_texts_kept", 2 if snapshot else 0)  # the story and the room text this fit delivers
     whole = shown.level is None or floor.mv.story_is_whole(shown.level)  # the delivered level's own fact: no render
     def capture(m, rows):
