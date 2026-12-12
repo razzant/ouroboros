@@ -1133,6 +1133,25 @@ def test_a_held_row_and_a_held_record_are_refused_with_their_holders_named(tmp_p
     assert telling(store, over=[first["id"]]).conflict_ids == (over.record["id"],)
 
 
+def test_a_selection_replaces_free_records_and_never_one_a_telling_holds(tmp_path):
+    store = ChronicleStore(tmp_path)
+    free, held = page(store, "a1", room="a").record, page(store, "a2", room="a", at=1).record
+    told = telling(store, rooms={"a": ["a7"]}, over=[held["id"]], through_gist={"count": 0, "task_ids": []}).record
+    assert told["over"]["through_gist"] == {"count": 0, "task_ids": []}  # the caller's account, kept verbatim
+    assert store.row_holders({"a": ["a7", "a1", "a9"], "b": ["a7"]}) == {("a", "a7"): told["id"], ("a", "a1"): free["id"]}
+    account = store.publish_account(room_id="1", text="Across.", sources=[free["id"], held["id"]], author=MIND).record
+    before = store.log_path.read_bytes()
+    refused = store.select_account(account["id"], replaces=[free["id"], held["id"]], author=MIND, reason="told")
+    assert (refused.ok, refused.reason, refused.conflict_ids) == (False, "already_held", (told["id"],))
+    assert store.log_path.read_bytes() == before and store.holder_of(free["id"]) is None
+    # Over free records it works as it always did; standing over the holder is how the held one is taken; hiding
+    # the account needs no free record at all.
+    assert store.select_account(account["id"], replaces=[free["id"]], author=MIND, reason="told").ok
+    assert store.holder_of(free["id"]) == account["id"] and store.holder_of(held["id"]) == told["id"]
+    assert store.select_account(account["id"], replaces=[free["id"], told["id"]], author=MIND, reason="over the holder").ok
+    assert store.select_account(account["id"], replaces=[held["id"]], author=MIND, reason="not now", shown=False).ok
+
+
 def test_a_telling_over_a_telling_nests_and_the_walk_finds_the_leaves(tmp_path):
     store = ChronicleStore(tmp_path)
     named = _nested_tellings(store)

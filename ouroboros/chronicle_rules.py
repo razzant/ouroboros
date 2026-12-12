@@ -259,8 +259,9 @@ class RecordRules:
             return refuse("invalid", "over.tellings and cite name distinct records: one is stood over or cited, not both")
         if not (rooms or held or cite):
             return refuse("invalid", "a telling stands over rows or records, or cites the records it stands beside")
-        if not isinstance(over.get("left", {}), dict):
-            return refuse("invalid", "over.left is an object: what was left where it stood, and why")
+        if not isinstance(over.get("left", {}), dict) or not isinstance(over.get("through_gist", {}), dict):
+            return refuse("invalid", "over.left (what was left where it stood, and why) and over.through_gist (the "
+                          "works taken through their own gist) are objects")
         if (refusal := self._unfrozen(db, (*held, *cite))) is not None:
             return refusal
         candidate = mapping(record.get("metadata")).get("candidate")
@@ -308,6 +309,12 @@ class RecordRules:
         missing = tuple(str(i) for i in ids if self._get(db, i) is None)
         if missing:
             return refuse("target_missing", "replaces names records of this chronicle", conflict_ids=missing)
+        holders = {telling for (telling,) in db.execute(
+            "SELECT holder_id FROM held_by WHERE member_id IN (%s)" % ",".join("?" * len(ids)),
+            [str(i) for i in ids])} if ids and record["shown"] else set()
+        if holders:  # hiding an account (shown false) takes nothing and is never refused
+            return refuse("already_held", "a record it would replace stands under a telling: to take it, stand over "
+                          "that telling", conflict_ids=self._by_sequence(db, holders))
         return None
 
     def _rule_mark(self, db, record):

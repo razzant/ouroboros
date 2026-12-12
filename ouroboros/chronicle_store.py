@@ -800,14 +800,16 @@ class ChronicleStore(RecordRules):
     def publish_telling(self, *, room_id: Any, text: str, author: Dict[str, Any],
                         rooms: Optional[Mapping[str, Iterable[Any]]] = None, tellings: Iterable[Any] = (),
                         cite: Iterable[Any] = (), left: Optional[Dict[str, Any]] = None, request: Any = None,
+                        through_gist: Optional[Dict[str, Any]] = None,
                         quotes: Iterable[Dict[str, Any]] = (), host_stamp: Optional[Dict[str, Any]] = None,
                         record_id: Optional[str] = None, metadata: Optional[Dict[str, Any]] = None,
                         quote_resolver: Optional[QuoteResolver] = None, accept: Iterable[Any] = (),
                         accept_reason: str = "") -> PublishResult:
         """One text that stands over rows (``rooms``: room -> the row refs it takes there) and over earlier records
         (``tellings``: each ``{id, revision?}`` or an id, frozen as ``publish_account`` freezes a source), homed in
-        ``room_id``; ``cite`` names records read that keep their place; ``left`` and ``request`` are the caller's
-        own account of what it left and what it was asked, kept verbatim.
+        ``room_id``; ``cite`` names records read that keep their place; ``left``, ``request`` and ``through_gist``
+        are the caller's own account of what it left, what it was asked and which works' rows it took through
+        those works' own gist rather than as rows read, kept verbatim.
 
         A helper's telling is a draft that acts at once, except a delegated helper's over a record the mind wrote:
         an offer (``chronicle_rules.offers``), which takes nothing until accepted. ``accept`` names offers among
@@ -843,7 +845,8 @@ class ChronicleStore(RecordRules):
             over = {"rooms": {str(room): list(refs) if isinstance(refs, (list, tuple)) else refs
                               for room, refs in mapping(rooms).items()},
                     "tellings": frozen["tellings"], **({"left": left} if left is not None else {}),
-                    **({"request": request} if request is not None else {})}
+                    **({"request": request} if request is not None else {}),
+                    **({"through_gist": through_gist} if through_gist is not None else {})}
             record = {"id": ident, "kind": "telling", "room_id": str(room_id), "text": text, "author": author, "over": over,
                       "metadata": {**(metadata or {}), **({"candidate": True} if offered else {})},
                       **({"cite": frozen["cite"]} if frozen["cite"] else {}), **({"quotes": quotes} if quotes else {}),
@@ -1383,6 +1386,14 @@ class ChronicleStore(RecordRules):
                 out += members
                 todo += members
             return out
+
+    def row_holders(self, rooms: Mapping[Any, Iterable[Any]]) -> Dict[Tuple[str, str], str]:
+        """``(room, row ref) -> the acting record that seals it``, for the refs named, each in its room (``page_rows``):
+        indexed, never a room's whole seal."""
+        with self._index() as db:
+            return {(str(room), ref): holder for room, refs in rooms.items() for ref, holder in db.execute(
+                "SELECT row_ref,page_id FROM page_rows WHERE room=? AND row_ref IN (SELECT value FROM json_each(?))",
+                (str(room), _json([str(ref) for ref in refs])))}
 
     def holder_of(self, record_id: Any) -> Optional[str]:
         """The one acting record that stands over this one in the story (``_holders``), or None while it stands at
