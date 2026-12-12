@@ -13514,9 +13514,9 @@ html[data-layout="stack"] .project-panel {
 .chat-live-card.chat-bg-deck-card[data-deck-tucked="1"] { display: none !important; }
 .chat-live-card.chat-bg-deck-card[data-deck="open"]:not([data-deck-first="1"]) { margin-top: -6px; }
 .chat-live-card.chat-bg-deck-card[data-deck][data-deck-span="1"] [data-live-when] { display: none; }
-.chat-live-card.chat-bg-deck-card[data-deck]:not(.subagent):not([data-portal="1"]):is([data-deck-edges], [data-deck-first="1"]) > .chat-live-foot,
-.chat-live-card.chat-bg-deck-card[data-deck]:not(.subagent):not([data-portal="1"]):is([data-deck-edges], [data-deck-first="1"]) > .chat-live-foot > .chat-live-foot-end { display: flex; }
-.chat-live-card.chat-bg-deck-card[data-deck]:not(.subagent):not([data-portal="1"]):is([data-deck-edges], [data-deck-first="1"]) > .chat-live-summary-button { padding-bottom: var(--space-3); }
+.chat-live-card.chat-bg-deck-card[data-deck]:not(.subagent):not([data-portal="1"]):is([data-deck-edges], [data-deck-first="1"]:not([data-deck-join])) > .chat-live-foot,
+.chat-live-card.chat-bg-deck-card[data-deck]:not(.subagent):not([data-portal="1"]):is([data-deck-edges], [data-deck-first="1"]:not([data-deck-join])) > .chat-live-foot > .chat-live-foot-end { display: flex; }
+.chat-live-card.chat-bg-deck-card[data-deck]:not(.subagent):not([data-portal="1"]):is([data-deck-edges], [data-deck-first="1"]:not([data-deck-join])) > .chat-live-summary-button { padding-bottom: var(--space-3); }
 .chat-live-card.chat-bg-deck-card > .chat-relay-words-inside { margin: 0 20px var(--space-3); }
 .chat-live-card.chat-bg-deck-card:not([data-deck]) > :is(.chat-relay-face, .chat-relay-ledge) { display: none; }
 .chat-live-card.chat-bg-deck-card[data-deck] > :is(.chat-relay-face, .chat-relay-ledge) {
@@ -13561,6 +13561,59 @@ html[data-layout="stack"] .project-panel {
 .chat-live-card.chat-bg-deck-card[data-deck][data-row-press] { box-shadow: none; }
 .chat-live-card.chat-bg-deck-card[data-deck][data-row-press] > .chat-relay-face { box-shadow: var(--elev-rest), 0 0 0 100vmax transparent; transition: box-shadow 0.24s ease-out; }
 .chat-live-card.chat-bg-deck-card[data-deck][data-row-press="lift"] > .chat-relay-face { box-shadow: var(--elev-float), 0 0 0 100vmax var(--scrim); }
+
+/* Main's open group: a quiet head says the group (count, range and the shared caret,
+   which folds it) in a strip the group's first card keeps above its face, and the cards lie joined, a space step apart
+   with their inner corners at the inner radius. */
+:is(#page-chat, .chat-instance-panel) {
+    --deck-head-ink: var(--text-meta);
+    --deck-head-range-ink: var(--text-secondary);
+    --deck-head-hover: var(--tone-quiet-hover);
+    --deck-head-focus: var(--focus-accent-border);
+}
+:is(.chat-bubble.chat-relay-note, .chat-live-card.chat-bg-deck-card)[data-deck-join="first"] {
+    --deck-head-room: calc(var(--control-h-sm) + var(--space-1));
+}
+.chat-deck-head.btn {
+    --tone-quiet-hover: var(--deck-head-hover);
+    --focus-accent-border: var(--deck-head-focus);
+    position: absolute;
+    top: 0;
+    inset-inline-start: var(--space-1);
+    max-width: calc(100% - var(--space-2));
+    color: var(--deck-head-range-ink);
+    font-weight: 400;
+    font-variant-numeric: tabular-nums;
+    user-select: none;
+    -webkit-user-select: none;
+}
+.chat-deck-head-count { flex: none; color: var(--deck-head-ink); font-weight: 600; }
+.chat-deck-head-span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.chat-bubble.assistant.chat-relay-note[data-deck-join="first"] { padding-top: calc(var(--space-3) + var(--deck-head-room)); }
+.chat-live-card.chat-bg-deck-card[data-deck][data-deck-join="first"] { padding-top: var(--deck-head-room); }
+:is(.chat-bubble.chat-relay-note, .chat-live-card.chat-bg-deck-card)[data-deck-join="first"] > .chat-relay-face { top: var(--deck-head-room); }
+:is(.chat-bubble.chat-relay-note, .chat-live-card.chat-bg-deck-card)[data-deck-join]:not([data-deck-join="first"]) {
+    margin-top: calc(var(--space-1) - var(--chat-feed-gap));
+}
+:is(.chat-bubble.chat-relay-note, .chat-live-card.chat-bg-deck-card)[data-deck-join="first"] > .chat-relay-face {
+    border-radius: var(--radius-object) var(--radius-object) var(--radius-inner) var(--radius-inner);
+}
+:is(.chat-bubble.chat-relay-note, .chat-live-card.chat-bg-deck-card)[data-deck-join="mid"] > .chat-relay-face { border-radius: var(--radius-inner); }
+:is(.chat-bubble.chat-relay-note, .chat-live-card.chat-bg-deck-card)[data-deck-join="last"] > .chat-relay-face {
+    border-radius: var(--radius-inner) var(--radius-inner) var(--radius-object) var(--radius-object);
+}
+/* Pictures leave beneath the rows, outside the transcript and clipped to its viewport; the layer and each copy take the
+   place chat_relay_deck.js measured (--deck-picture-*, its ride with the scroll too), whatever a row's own rules say of its box. */
+.chat-deck-pictures { overflow: clip; z-index: -1; pointer-events: none; }
+.chat-deck-pictures, :is(#page-chat, .chat-instance-panel) > .chat-deck-pictures > * {
+    position: absolute;
+    top: var(--deck-picture-top);
+    left: var(--deck-picture-left);
+    width: var(--deck-picture-width);
+    height: var(--deck-picture-height);
+}
+:is(#page-chat, .chat-instance-panel) > .chat-deck-pictures > * { margin: 0; box-sizing: border-box; overflow: hidden; max-width: none;
+    translate: 0 var(--deck-picture-ride, 0px); }
 
 /* His words lie in tucked cards: the blue mark after the excerpt says so, on the closed front card. */
 .chat-relay-words-inside {
