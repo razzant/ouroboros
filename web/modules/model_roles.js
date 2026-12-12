@@ -171,7 +171,7 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
     function rowErrors(row) {
         const errors = [];
         if (row.processing_preference && !tierBase(row).includes(row.processing_preference)) errors.push({ field: '[data-model-role-processing]', message: `${row.slot.label}: choose Standard, Fast, Flex or inherited processing.` });
-        if (['main', 'fallback'].includes(row.slot.slot) && !row.model.trim() && !localFallbackValue(row, rows)) {
+        if (['main', 'fallback'].includes(row.slot.slot) && !row.model.trim() && !localFallbackValue(row, rows, connections)) {
             errors.push({ field: '[data-model-role-model]', message: `${row.slot.label}: choose a model${row.slot.slot === 'fallback' ? ' or remove this fallback' : ''}.` });
         }
         const contextInput = getDoc()?.getElementById(`${inputIdFor(row)}-context`);
@@ -583,7 +583,7 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
                        ? fmt('{window} window', { window: windowWords(effectiveContext) }) : ''].filter(Boolean) : [];
             const inheritLine = inheritFacts.length ? `${fmt('Uses {name}', { name: inheritName(row) })} · ${inheritFacts.join(' · ')}` : `Uses ${inheritName(row)}.`;
             const localLine = local && inheritFacts.length ? `Uses the local runtime · ${inheritFacts.join(' · ')}` : 'Uses the local runtime.';
-            const plain = !row.model && row.slot.slot === 'fallback' && !localFallbackValue(row, rows) ? 'Choose a model or remove this fallback.'
+            const plain = !row.model && row.slot.slot === 'fallback' && !localFallbackValue(row, rows, connections) ? 'Choose a model or remove this fallback.'
                 : local ? localLine
                 : remoteNote(row) || keyNote(row) || note || (!row.model ? (row.slot.slot === 'main' ? 'Choose a model to continue.' : inheritLine)
                     : sourceId(row) ? (unlisted ? 'No models were listed for this source. Your selection is kept.'
@@ -1019,7 +1019,7 @@ export function createModelRolesEditor({ hostId, store = claudexorStatus,
             const row = only && loaded ? soleRow() : null;
             return row && { value: modelRoleValue(row), account: savedAccount(row),
                 context: Number(row.context || 0), processing: row.processing_preference, local: Boolean(row.local),
-                errors: rowErrors(row).map(({ message }) => message), slot: row.slot, localLane: Boolean(localFallbackValue(row, rows)),
+                errors: rowErrors(row).map(({ message }) => message), slot: row.slot, localLane: Boolean(localFallbackValue(row, rows, connections)),
                 // the revision of the key its route sends to, as this page shows it ('' none, null not named)
                 revision: sourceRevision(row), tierBinding: row.processing_preference === 'ultrafast' ? rowBinding(row) : '' };
         },
@@ -1183,9 +1183,9 @@ function mountModels(container, { path, ctx }) {
     };
     // Main's two catalogue-decided slots and each fallback's authored source name: only these change when a descriptor
     // arrives late; an unchanged result writes nothing (and no row or focused button is redrawn for it).
-    const mainMetaHtml = (value, account, local, note, sources = heldSources()) => {
+    const mainMetaHtml = (value, account, local, note, sources = heldSources(), connections = mainPainted?.connections) => {
         if (note) return `<span>${escapeHtml(note)}</span>`;
-        const words = routeWords(value, { account, local, modelSources: sources });
+        const words = routeWords(value, { account, local, modelSources: sources, connections });
         return `${routeMark(value, { local, modelSources: sources })}<span>${sourceWordsHtml(words)}</span>`;
     };
     function paintCatalogMeta() {
@@ -1206,25 +1206,26 @@ function mountModels(container, { path, ctx }) {
         const local = (slot) => (Boolean(slots[slot]?.settingsToggleId) && truthy(settings[`USE_LOCAL_${slot.toUpperCase()}`]))
             || usesLocalSuffix(slot, settings[slots[slot]?.settingKey]);
         const engines = engineConnectionRows(settings.OUROBOROS_ENGINE_CONNECTIONS);
-        const route = (slot, follows) => routeWords(settings[slots[slot]?.settingKey], { follows, account: accounts[slot],
-            local: local(slot), modelSources: heldSources(), engines });
         const profiles = settings._meta?.setup_contract?.providerProfiles || {};
+        const connections = apiConnections(settings, profiles);
+        const route = (slot, follows) => routeWords(settings[slots[slot]?.settingKey], { follows, account: accounts[slot],
+            local: local(slot), modelSources: heldSources(), engines, connections });
         const keyWords = (value, onLocal) => {
             const problem = onLocal ? '' : routeKeyProblem(value, settings, profiles);
-            return problem ? keyProblemLine(problem, apiProviderLabel(parseModelSource(value).source, profiles, apiConnections(settings, profiles))) : '';
+            return problem ? keyProblemLine(problem, apiProviderLabel(parseModelSource(value).source, profiles, connections)) : '';
         };
         const mainValue = String(settings[slots.main?.settingKey] || '');
         const mainLocal = local('main');
         // Several keys of Main's provider and no built-in one: Main waits for the owner's choice (#2969), said here too.
         const choice = !mainLocal && Array.isArray(settings._meta?.main_connection_choice) ? settings._meta.main_connection_choice : [];
-        const labels = choice.length > 1 ? choice.map((id) => apiConnections(settings, profiles).find((entry) => entry.id === id)?.label || id) : [];
+        const labels = choice.length > 1 ? choice.map((id) => connections.find((entry) => entry.id === id)?.label || id) : [];
         const main = route('main');
         const pageRows = modelRoleRows(settings, Object.values(slots));
         const roleSummary = (slot) => roleSummaryWords(slot, { settings, slots, pageRows, local, mainLocal, route,
             routeWords, tierNamed, tierWord, windowWords, sources: heldSources(), engines });
         const mainNote = labels.length ? `Choose the key it uses: ${labels.slice(0, -1).join(', ')} or ${labels.at(-1)}.`
             : keyWords(mainValue, local('main'));
-        mainPainted = { value: mainValue, account: accounts.main || '', local: local('main'), note: mainNote };
+        mainPainted = { value: mainValue, account: accounts.main || '', local: local('main'), note: mainNote, connections };
         mainMetaShown = mainMetaHtml(mainPainted.value, mainPainted.account, mainPainted.local, mainPainted.note);
         // The answer is one row: the model, under it the source with its own mark (or what is wrong with its key), and
         // the chevron of a row that opens a level. The role's name is the object's title above.
@@ -1237,7 +1238,7 @@ function mountModels(container, { path, ctx }) {
         const localFallback = truthy(settings.USE_LOCAL_FALLBACK);
         const fallbackHtml = list.map((entry, index) => {
             const note = keyWords(entry.value, localFallback);
-            const words = routeWords(entry.value, { account: entry.account, local: localFallback, modelSources: heldSources(), engines });
+            const words = routeWords(entry.value, { account: entry.account, local: localFallback, modelSources: heldSources(), engines, connections });
             // A lone fallback has no order to change: its head keeps its chevron and Remove (owner decision, 27.11.2026).
             const order = list.length > 1 ? `<button type="button" class="btn btn-ghost btn-sm" data-fallback-move="-1" aria-label="Move fallback ${index + 1} up" ${index ? '' : 'disabled'}>${SHELL_ICONS.orderUp}</button>
                     <button type="button" class="btn btn-ghost btn-sm" data-fallback-move="1" aria-label="Move fallback ${index + 1} down" ${index < list.length - 1 ? '' : 'disabled'}>${SHELL_ICONS.orderDown}</button>` : '';

@@ -10,6 +10,7 @@ import { escapeHtmlAttr as escapeHtml } from './utils.js';
 import { fmt, tr, translateString, tx } from './i18n.js';
 import { modelChooserHtml, updateModelChooserOptions } from './model_chooser.js';
 import { isQwenCloudRow, qwenCloudRefusal } from './qwencloud_preset.js';
+import { KIMI_CODE, isKimiCodeRow, kimiCodeSource } from './kimi_code_preset.js';
 
 export const ROUTE_KIND_API_MODEL = 'api_model';
 export const ROUTE_KIND_AGENT_SESSION = 'agent_session';
@@ -193,7 +194,8 @@ export function apiProviderLabel(id, providerProfiles = {}, connections = []) {
     return name ? `${base} · ${name}` : base;
 }
 
-export function namedConnectionConfigured(row) {  // a QwenCloud key: its key at a pay-as-you-go address (provider_connections._qwencloud_refusal)
+export function namedConnectionConfigured(row) {
+    if (isKimiCodeRow(row)) return row.base_url?.trim() === KIMI_CODE.baseUrl && Boolean(row.api_key?.trim());
     if (row.kind === 'openai-compatible') return isQwenCloudRow(row) ? !qwenCloudRefusal({ baseUrl: row.base_url, apiKey: row.api_key }) : Boolean(row.base_url?.trim());
     if (row.kind === 'gigachat') return Boolean(row.credentials?.trim() || (row.user?.trim() && row.password?.trim()));
     return Boolean(row.api_key?.trim());
@@ -211,6 +213,7 @@ export function namedConnectionConfigured(row) {  // a QwenCloud key: its key at
  */
 export function apiConnections(settings = {}, providerProfiles = {}) {
     const listed = settings?._meta?.connections;
+    const rows = savedConnectionRows(settings);
     if (Array.isArray(listed)) {
         return listed.filter((entry) => entry && entry.id).map((entry) => {
             const id = String(entry.id);
@@ -218,18 +221,20 @@ export function apiConnections(settings = {}, providerProfiles = {}) {
             return { id, kind: String(entry.kind || connectionParts(id).kind), name,
                 builtin: entry.builtin === true || !name, enabled: entry.enabled !== false,
                 configured: entry.configured === true, source: String(entry.source || ''),
+                ...(rows.some((row) => isKimiCodeRow(row) && row.name === name && connectionParts(id).kind === row.kind)
+                    ? { profile: KIMI_CODE.profile } : {}),
                 ...(entry.refusal_episode && typeof entry.refusal_episode === 'object' ? { refusal_episode: entry.refusal_episode } : {}),
                 label: String(entry.display || '') || apiProviderLabel(id, providerProfiles) };
         });
     }
     const present = (key) => String(settings?.[key] ?? '').trim() !== '';
-    const rows = savedConnectionRows(settings);
     return API_PROVIDER_ORDER.flatMap((id) => [{ id, kind: id, name: '', builtin: true,
         enabled: !rows.some((row) => row?.kind === id && row.name === 'default' && row.enabled === false),
         configured: API_PROVIDER_CREDENTIALS[id].some((group) => group.every(present)), source: '',
         label: apiProviderLabel(id, providerProfiles) }, ...rows.filter((row) => row?.kind === id && row.name && row.name !== 'default')
         .map((row) => ({ id: `${id}@${row.name}`, kind: id, name: row.name, builtin: false,
             enabled: row.enabled !== false, configured: namedConnectionConfigured(row), source: '',
+            ...(isKimiCodeRow(row) ? { profile: KIMI_CODE.profile } : {}),
             label: `${apiProviderLabel(id, providerProfiles)} · ${row.label || row.name}` }))]);
 }
 
@@ -241,8 +246,16 @@ function savedConnectionRows(settings = {}) {
     if (typeof rows === 'string') {
         try { rows = JSON.parse(rows); } catch { rows = []; }
     }
-    return (Array.isArray(rows) ? rows : []).map((row) => (isQwenCloudRow(row)
+    return (Array.isArray(rows) ? rows : []).map((row) => (isQwenCloudRow(row) || isKimiCodeRow(row)
         ? { ...row, kind: String(row.kind).trim(), name: String(row.name ?? '').trim() } : row));
+}
+
+export function modelKeyCounts(settings) {
+    const rows = settings?._meta?.connections;
+    if (!Array.isArray(rows)) return null;
+    // Keep the count of configured rows even when one lacks an address; only a mapped row names a profile.
+    const membership = apiConnections(settings).filter((row) => row.configured && isKimiCodeRow(row)).length;
+    return { api: rows.filter((row) => row?.configured).length - membership, membership };
 }
 
 /** The sources the owner can send to: one per enabled connection that holds its credential. */
@@ -284,9 +297,10 @@ export function connectionDefaults(modelDefaults, profile, settings = {}, provid
  *  defaults. Its defaults are what `connectionDefaults` places. A QwenCloud key counts only when no other key serves,
  *  as provider_models.exclusive_direct_kind counts it: beside a direct provider it leaves that provider's defaults. */
 export function setupProviderProfile(settings = {}, providerProfiles = {}, hasLocalModel = false) {
-    const qwen = new Set(savedConnectionRows(settings).filter(isQwenCloudRow).map((row) => `openai-compatible@${row.name}`));
+    const profiled = new Set(savedConnectionRows(settings).filter((row) => isQwenCloudRow(row) || isKimiCodeRow(row))
+        .map((row) => `openai-compatible@${row.name}`));
     const served = configuredApiProviders(settings, providerProfiles).map((entry) => entry.id);
-    const counted = served.filter((id) => !qwen.has(id));
+    const counted = served.filter((id) => !profiled.has(id));
     const kinds = [...new Set((counted.length ? counted : served).map((id) => id.split('@')[0]))];
     if (kinds.includes('openrouter')) return 'openrouter';
     if (kinds.includes('openai-compatible')) return 'openai-compatible';
@@ -295,15 +309,15 @@ export function setupProviderProfile(settings = {}, providerProfiles = {}, hasLo
 }
 
 /**
- * What an unauthored Light and Fallback take on a subscription Main, this computer's or a named engine's
- * (server_runtime.subscription_slot_defaults): no paid service role. Light follows Main unless it already runs on Main's
+ * What an unauthored Light and Fallback take on a subscription Main, this computer's or a named engine's, or a Kimi Code
+ * key's (`connections` name it by profile; server_runtime.subscription_slot_defaults): no paid service role. Light follows Main unless it already runs on Main's
  * own source (a subscription preset's catalog Light, as gateway/onboarding._offered_models keeps it); Fallback stays
  * empty, or takes the local lane's one label when its box is ticked (model_slots.local_lane_label). null when Main is
- * empty, runs on the local runtime or on a key: those keep the key's defaults.
+ * empty, runs on the local runtime or on another key: those keep the key's defaults.
  */
-export function subscriptionSlotDefaults(main, light = '', { localMain = false, localFallback = false } = {}) {
+export function subscriptionSlotDefaults(main, light = '', { localMain = false, localFallback = false, connections = [] } = {}) {
     const route = String(main || '').trim(), { source } = parseModelSource(route);
-    if (!route || localMain || !isSubscriptionSource(source)) return null;
+    if (!route || localMain || !(isSubscriptionSource(source) || kimiCodeSource(source, connections))) return null;
     return { light: parseModelSource(light).source === source ? light : '',
         fallback: localFallback ? (route.endsWith(' (local)') ? route : `${route} (local)`) : '' };
 }

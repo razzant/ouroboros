@@ -55,6 +55,7 @@ from ouroboros.openai_responses import responses_route
 from ouroboros.openai_responses_custody import EXCHANGE_TARGET_KEY, REPLAYED_TARGET_KEY, replay_exposure
 from ouroboros.provider_models import OPENAI_API_SURFACES
 from ouroboros.qwencloud import mark_qwencloud_attempt
+from ouroboros.kimi_code import mark_attempt as mark_kimi_attempt
 from ouroboros.transport_custody import ProviderNotDispatched, is_processing_refusal, standard_retry_send, stream_answered
 from ouroboros.reasoning_artifacts import (
     note_replay_omission,
@@ -627,6 +628,7 @@ class _RecoveryLadderMixin:
             except Exception as exc:
                 prior_capture = strongest_dispatch_capture(prior_capture, getattr(exc, "physical_attempt_capture", None))
                 mark_qwencloud_attempt(exc, target)  # its answer read by QwenCloud's own reference, this send's alone
+                mark_kimi_attempt(exc, target)  # likewise by Kimi Code's documented messages
                 note_wire_send_failed()
                 raise
 
@@ -852,6 +854,7 @@ class _RecoveryLadderMixin:
             except Exception as exc:
                 prior_capture = strongest_dispatch_capture(prior_capture, getattr(exc, "physical_attempt_capture", None))
                 mark_qwencloud_attempt(exc, target)  # its answer read by QwenCloud's own reference, this send's alone
+                mark_kimi_attempt(exc, target)  # likewise by Kimi Code's documented messages
                 note_wire_send_failed()
                 raise
 

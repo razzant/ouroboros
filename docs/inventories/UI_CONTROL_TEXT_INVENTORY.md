@@ -5,7 +5,7 @@ it: `docs/DESIGN.md` "References and actions". Rows are sorted by text so that t
 the same thing sit together: when your diff adds a row, read its neighbours.
 
 412 controls with fixed text in 376 rows, 252 distinct texts;
-336 more controls build their text at run time and are not listed.
+338 more controls build their text at run time and are not listed.
 
 ## Fixed control text
 
@@ -31,7 +31,6 @@ the same thing sit together: when your diff adds a row, read its neighbours.
 | Add the suggested kinds | `btn btn-default btn-sm` | modules/place_sheet.js | 1 |
 | Advanced: sign in from your own terminal | `(no class)` | modules/harness_login_cards.js | 1 |
 | Answer | `(no class)` | modules/delegated_activity.js | 1 |
-| API spending limits Optional with subscriptions | `(no class)` | modules/onboarding_wizard.js | 1 |
 | Apply | `btn` | modules/mcp_import_dialog.js | 1 |
 | Apply maximum | `btn btn-default` | modules/model_roles.js | 1 |
 | Apply to this task | `btn btn-default` | modules/model_wait.js | 1 |
@@ -179,6 +178,7 @@ the same thing sit together: when your diff adds a row, read its neighbours.
 | Keep on Widgets | `btn btn-default btn-sm chat-card-action` | modules/chat_cards.js | 1 |
 | Keep one per model | `btn btn-default` | modules/agents_list_view.js | 1 |
 | Keep only on this computer | `btn btn-default` | modules/settings_github_origin.js | 1 |
+| Keep saved key | `btn btn-default` | modules/settings_provider_cards.js | 1 |
 | Largest parts | `(no class)` | modules/storage_format.js | 1 |
 | Last attempt | `(no class)` | modules/updates.js | 1 |
 | Later | `btn btn-default` | modules/skill_dialogs.js | 1 |

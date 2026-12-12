@@ -146,6 +146,11 @@ def test_numberless_refusal_bounds_the_window_only_at_a_measured_size(tmp_path, 
     for basis in ("number_equals_declared", "status_413"):
         record_refused_input({**usage, "_last_llm_provider_answer": {"basis": basis}}, plan, 911_000, measured=True)
         assert resolve_window(evidence, 65_536, root=tmp_path).usable == 919_379
+    # A bound stated in bytes (Kimi Code's message cap, R5) is no token window either, here read from an older
+    # checkpoint's text alone: an anchored 18,000 estimate of a 5.9 MB body of images became this route's input limit.
+    record_refused_input({"_last_llm_provider_message": "total message size 5943865 exceeds limit 2097152"}, plan,
+                         18_000, measured=True)
+    assert resolve_window(evidence, 65_536, root=tmp_path).usable == 919_379
     record_refused_input({**usage, "_last_llm_provider_answer": {"basis": "typed"}}, plan, 911_000, measured=True)
     window = resolve_window(evidence, 65_536, root=tmp_path)
     assert (window.usable, window.source.split()[0]) == (911_000, "refusal")

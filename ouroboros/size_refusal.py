@@ -46,6 +46,11 @@ class Form:
 
 #: The sentences that name a size refusal, newest servers first. Order matters only where two forms overlap.
 FORMS: Tuple[Form, ...] = (
+    # Kimi Code error-reference.html (2026-12-10, docs only; recheck actual wire on first live refusal).
+    Form("kimi/token-limit", rf"^(?:Invalid request: )?Your request exceeded model token limit: {_N}\b(?: \(requested: {_N}\))?\.?$",
+         ("window", "requested"), "total"),
+    Form("kimi/body-limit", rf"^total message size {_N} exceeds limit (2097152)\.?$",
+         ("requested", "window"), "total", units="bytes"),
     # llama.cpp b12421 / v1.0.0, server-context.cpp:4016 (stand body d-over-context) and :4005 (the !can_split branch).
     Form("llama.cpp/request-exceeds", rf"request \({_N} tokens\) exceeds (?:the )?available context size \({_N} tokens\)",
          ("requested", "window"), "total"),
@@ -86,6 +91,10 @@ FORMS: Tuple[Form, ...] = (
     Form("zai/prompt-too-long", r"^prompt too long\.?$", (), "unknown"),
 )
 _COMPILED = tuple((form, re.compile(form.pattern, re.I)) for form in FORMS)
+
+
+def kimi_size_wording(text: str) -> bool:
+    return any(form.id.startswith("kimi/") and pattern.fullmatch(text.strip()) for form, pattern in _COMPILED)
 
 #: Z.ai's documented 1261 prompt-length refusal (#3858): code "1261" beside "Prompt too long" (or a continuation
 #: stating a context limit) on one current, non-inline object.
@@ -265,7 +274,7 @@ def form_numbers(text: str) -> Optional[SizeRefusal]:
         match = pattern.search(text)
         if match is None:
             continue
-        numbers = {name: int(value.replace(",", "")) for name, value in zip(form.groups, match.groups())}
+        numbers = {name: int(value.replace(",", "")) for name, value in zip(form.groups, match.groups()) if value is not None}
         if (form.meaning == "input_plus_reply" and form.id != "vllm/max-tokens-beside-input"
                 and numbers.get("reply", 0) >= numbers.get("window", 0) > 0):
             return None  # output-only forms; vLLM explicitly states the input + reply equation
@@ -537,7 +546,8 @@ def given_counts(fact: SizeRefusal) -> Dict[str, Any]:
     with ``input_given`` -- ``stated``, ``at_least`` (a lower bound), ``parts`` (the sum of its stated shares, quoted in
     ``input_parts``) or ``total_less_reply`` (the host's arithmetic on a stated total and reply, only where it states
     no input) --, a ``total`` (``total_about`` where it said "about"), the ``reply`` and the ``window``; a bound in no
-    stated unit is ``bound``. A count the answer did not give is absent: no ``input`` means none was established."""
+    stated unit is ``bound``, and a byte bound states its ``units`` beside the refused ``request``'s size. A count the
+    answer did not give is absent: no ``input`` means none was established."""
     from ouroboros.capability_evidence import (
         _CTX_INPUT_PART,
         _CTX_INPUT_PATTERNS,
@@ -545,6 +555,8 @@ def given_counts(fact: SizeRefusal) -> Dict[str, Any]:
         _CTX_TOTAL_PATTERN,
     )
 
+    if fact.units == "bytes":  # a byte form states both numbers (``Form.units``); neither is a token count
+        return {"units": "bytes", "request": fact.requested, "bound": fact.window}
     if fact.units != "tokens":
         return {"bound": fact.window} if fact.window else {}
     text = " ".join(str(fact.upstream or "").split())
@@ -557,7 +569,7 @@ def given_counts(fact: SizeRefusal) -> Dict[str, Any]:
     form, match = next(((candidate, found) for candidate, pattern in _COMPILED
                         if fact.source == f"text:{candidate.id}" and (found := pattern.search(text))), (None, None))
     if form is not None:
-        numbers = {name: int(value.replace(",", "")) for name, value in zip(form.groups, match.groups())}
+        numbers = {name: int(value.replace(",", "")) for name, value in zip(form.groups, match.groups()) if value is not None}
         given.update({key: numbers[key] for key in ("reply", "window") if key in numbers})
         if "requested" in numbers:
             given.update(input=numbers["requested"],
@@ -784,7 +796,9 @@ def counts_text(row: Dict[str, Any]) -> str:
     if "total" in given:
         words.append(f"total {'about ' if given.get('total_about') else ''}{given['total']:,}")
     words += [f"{key} {given[key]:,}" for key in ("reply", "window") if key in given]
-    words += [f"a bound of {given['bound']:,} in no stated unit"] if "bound" in given else []
+    unit = given.get("units") or "in no stated unit"
+    words += [f"request {given['request']:,} {unit}"] if "request" in given else []
+    words += [f"a bound of {given['bound']:,} {unit}"] if "bound" in given else []
     notes = f" ({', '.join(row['notes'])})" if row.get("notes") else ""
     attempt = row.get("physical_attempt_id")
     return (f"Refused send {attempt if attempt else '(attempt not observed)'}: {mine}; "

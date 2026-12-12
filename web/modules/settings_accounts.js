@@ -23,8 +23,9 @@ import { createHarnessMaintenanceController, currentMissing, knownProgram, maint
     maintenanceOperationPending, maintenanceProblemText, maintenanceVersionLine, missingProgram, programsUnknownHtml,
     wakeWords } from './harness_maintenance.js';
 import { harnessPresentation } from './harness_presentation.js';
+import { fmtInto } from './i18n.js';
 import { doorNameHtml, strokeIcon } from './page_icons.js';
-import { apiConnections } from './route_editor_primitives.js';
+import { apiConnections, modelKeyCounts } from './route_editor_primitives.js';
 import { restoreFocusWithoutReveal } from './scroll_fade.js';
 import { editorLine, keyHeads, keyPath, keyTitle, mountKeyPage, parseKeyPath, referencesLine, setKeyEnabled } from './settings_connections.js';
 import { bindSettingRows, doorSign, settingsRow } from './settings_controls.js';
@@ -42,6 +43,9 @@ import { setResult } from './ui_primitives.js';
 import { escapeHtmlAttr as escapeHtml } from './utils.js';
 
 const CUSTOM_KEY_PATH = 'accounts/key/custom';
+const API_KEYS_LEAD = 'Paid by use. A role or an agent names the key it uses.';
+// A membership key draws on its plan, not on a bill by use; at the plan's usage limit a chosen Fallback goes first, else the work waits for the owner's retry.
+const MEMBERSHIP_KEYS_LEAD = 'API keys are billed by use; a membership key uses your plan. At its usage limit, a Fallback you chose is tried first; with none, the work waits until you try again after the reset. A role or an agent names the key it uses.';
 const CHEVRON = doorSign();
 const chipHtml = (chip) => (chip ? `<span class="ui-chip settings-chip" data-tone="${chip.tone}">${escapeHtml(chip.text)}</span>` : '');
 const switchHtml = (attrs, on) => `<label class="ui-switch"><input type="checkbox" role="switch" aria-checked="${on}" ${attrs}${on ? ' checked' : ''}>`
@@ -209,7 +213,7 @@ function keyHeadHtml(head, busy) {
     </div>`;
 }
 
-const doorHtml = (card) => `<button type="button" class="ui-row settings-row" data-kind="door" data-open-path="${keyPath(card.kind)}"${card.hint ? '' : ' data-no-meta'}>
+const doorHtml = (card) => `<button type="button" class="ui-row settings-row" data-kind="door" data-open-path="${card.path || keyPath(card.kind)}"${card.hint ? '' : ' data-no-meta'}>
         <span class="ui-row-title">${escapeHtml(card.title)}</span><span class="ui-row-meta"><span>${escapeHtml(card.hint || '')}</span></span>
         <span class="ui-row-actions">${CHEVRON}</span></button>`;
 
@@ -245,10 +249,10 @@ function mountList(container, { ctx = {} }) {
                 <button type="button" class="btn btn-ghost btn-sm" data-accounts-check hidden>Check</button></p>
         </section>
         <section class="ui-card settings-card" data-setting-row="OUROBOROS_CONNECTIONS">
-            <div class="settings-card-head"><h3 class="settings-card-title">API keys</h3>
+            <div class="settings-card-head"><h3 class="settings-card-title" data-model-keys-title>API keys</h3>
                 <span class="ui-result" data-entry-result role="status" aria-live="polite"></span>
                 <button type="button" class="btn btn-default btn-sm" data-open-path="accounts/key/new">Add key</button></div>
-            <p class="settings-card-lead">Paid by use. A role or an agent names the key it uses.</p>
+            <p class="settings-card-lead" data-model-keys-lead>Paid by use. A role or an agent names the key it uses.</p>
             <div class="settings-rows" data-key-rows></div>
             <details class="ui-disclosure" data-settings-fold hidden><summary>More providers</summary><div class="settings-rows" data-more-rows></div></details>
         </section>
@@ -395,6 +399,10 @@ function mountList(container, { ctx = {} }) {
 
     function paintKeys() {
         if (!settings) return;
+        const counts = modelKeyCounts(settings);
+        // A card that offers paid providers beside membership keys never calls itself the membership keys alone.
+        fmtInto(find('[data-model-keys-title]'), counts?.membership ? 'API and membership keys' : 'API keys');
+        fmtInto(find('[data-model-keys-lead]'), counts?.membership ? MEMBERSHIP_KEYS_LEAD : API_KEYS_LEAD);
         const { keys, more } = keyHeads(settings);
         put('keys', keysEl, keys.map((head) => keyHeadHtml(head, busy.has(head.id))).join('')
             || '<p class="settings-card-note">No API key yet.</p>');
