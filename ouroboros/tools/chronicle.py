@@ -1018,12 +1018,14 @@ def _node_document(store: ChronicleStore, record: Dict[str, Any], revision: str 
     return shown, "\n".join(sections)
 
 
-def _read_node(root: Path, node_id: str, start: int, limit: int, revision: str = "") -> str:
+def _read_node(root: Path, node_id: str, start: int, limit: int, revision: str = "") -> Tuple[str, str]:
+    """``(text, revision read)``: the record as of ``revision``, else as it acts now, whose revision the read keeps."""
     store = _existing_store(root)
     record = store.get(node_id) if store is not None else None
     if record is None:
         raise ValueError(f"memory node {node_id} not found")
     shown, document = _node_document(store, record, revision)
+    read_at = revision or str(store.interpret([record], sources=False)[0].get("revision") or "")
     from ouroboros.memory_sealing import closure_link, covered_rooms, terminal_links
     rooms = covered_rooms(root, record)
     if rooms:  # a conversation page: each room it sealed, with the exact reader of its rows there
@@ -1036,7 +1038,7 @@ def _read_node(root: Path, node_id: str, start: int, limit: int, revision: str =
     told = told_by(store, [shown["id"]]).get(shown["id"]) if shown.get("kind") in STORY_KINDS else None
     header = _record_header(shown, _periods(store, root, [shown]).get(shown["id"]), told or "")
     at = f", revision={revision}" if revision else ""
-    return _window(header, document, start, limit, lambda end: f"memory_read(node_id={node_id}{at}, start={end})")
+    return _window(header, document, start, limit, lambda end: f"memory_read(node_id={node_id}{at}, start={end})"), read_at
 
 
 def _source_bytes(ctx: Any, root: Path, ref: Any) -> Tuple[bytes, str]:
@@ -1190,8 +1192,8 @@ def _memory_read(ctx: Any, node_id: str = "", room_id: Any = None, after_seq: in
                                      landing=lambda mark: mark_landing(mark, root))
             text = _window(head, body, start, limit, lambda n: f"memory_read(room_id='{room_id}', start={n})")
         elif node_id:
-            text = _read_node(root, str(node_id), start, limit, str(revision or ""))
-            note_node(ctx, node_id, text, start)
+            text, read_at = _read_node(root, str(node_id), start, limit, str(revision or ""))
+            note_node(ctx, node_id, text, start, read_at)
         elif rows:
             text = _read_rows(root, _room(ctx, root, room_id), {**bounds, "task_id": task_id, "period": period},
                               start, limit, ctx, fingerprint)

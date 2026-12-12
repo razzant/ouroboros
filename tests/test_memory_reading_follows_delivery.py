@@ -252,6 +252,70 @@ def test_a_record_longer_than_one_result_counts_once_its_windows_reach_its_end(t
     assert n > 2 and long_note in reading.record_of(ctx)["nodes"]
 
 
+def test_a_record_is_read_at_one_revision_and_its_windows_never_join_across_two(tmp_path, monkeypatch):
+    """A page of a record read before a correction and its later pages read after it are two partial reads; the
+    record remembers which revision a whole read was of, the one named or the one current then."""
+    import ouroboros.tools.chronicle as chronicle
+
+    _install(tmp_path)
+    store = ChronicleStore(tmp_path)
+    long_note = store.write_note(room_id="1", task_id="t9", text="ab" * 2200, author=shared.MIND).record["id"]
+    short = store.write_note(room_id="1", task_id="t9", text="a short note", author=shared.MIND).record["id"]
+    ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path, task_id="h1", current_chat_id=1)
+    read(ctx, call_id="s1", node_id=short)
+    assert reading.record_of(ctx)["revisions"][short] == short  # uncorrected: its own id is its revision
+    monkeypatch.setattr(chronicle, "tool_result_limit", lambda _name: 1000)
+
+    def to_the_end(call, start):
+        n = 0
+        while True:
+            n += 1
+            text = read(ctx, call_id=f"{call}{n}", node_id=long_note, start=start)
+            line = next(each for each in text.split("\n") if each.startswith("chars "))
+            if "next_start=" not in line:
+                return
+            start = int(line.split("next_start=")[1].split(" ")[0].rstrip(";"))
+
+    first = read(ctx, call_id="a1", node_id=long_note)
+    resume = int(first.split("next_start=")[1].split(" ")[0].rstrip(";").split("\n")[0])
+    fix = store.correct(long_note, "and one more fact", shared.MIND).record["id"]
+    to_the_end("b", resume)  # the rest, now of the corrected record: its first page was of the older revision
+    assert long_note not in reading.record_of(ctx)["nodes"]
+    to_the_end("c", 0)
+    record = reading.record_of(ctx)
+    assert long_note in record["nodes"] and record["revisions"][long_note] == fix
+    monkeypatch.setattr(chronicle, "tool_result_limit", lambda _name: 100_000)
+    assert store.correct(short, "corrected later", shared.MIND).ok
+    read(ctx, call_id="s2", node_id=short, revision=short)
+    assert reading.record_of(ctx)["revisions"][short] == short  # the revision the read named, not the current one
+
+
+def test_a_start_that_counts_its_older_pages_still_credits_the_accounts_and_pages_it_drew_whole():
+    story = [{"id": "account", "kind": "account"}, {"id": "whole", "kind": "page"}, {"id": "counted", "kind": "page"},
+             {"id": "lead", "kind": "part"}, {"id": "told", "kind": "page", "told_by": "account"}]
+    snapshot = SimpleNamespace(room={}, story=story)
+    gone = {"F5a": ["story"], "F5": ["counted"], "F5l": ["lead"]}
+    assert reading._drawn_records(snapshot, gone) == ["account", "whole"]
+    assert reading._drawn_records(snapshot, {}) == ["account", "whole", "counted", "lead"]
+
+
+def test_a_finished_works_gist_counts_only_for_a_request_that_carried_it_whole(tmp_path):
+    _install(tmp_path)
+    gist = "The count is done. Two crates were short."
+    _append(tmp_path, shared.msg(_ts(20), "Counted it.", direction="out", task_id="done1", root_task_id="done1"),
+            _finish(21, 1, "done1", wake_summary=gist),
+            shared.msg(_ts(22), "Still counting.", direction="out", task_id="open1", root_task_id="open1"))
+    snapshot, text = _view(tmp_path, MAIN_TASK)
+    assert f"«{gist}»" in text
+    clipped = _ctx(snapshot)  # the same view with the gist cut to its first sentence: a work's line, not its telling
+    reading.note_view(clipped, None, [{"role": "system", "content": text.replace(gist, "The count is done.")}])
+    assert reading.record_of(clipped)["gists"] == {}
+    whole = _ctx(snapshot)
+    reading.note_view(whole, None, [{"role": "system", "content": [{"type": "text", "text": text}]}])
+    credited = reading.record_of(whole)["gists"]
+    assert set(credited) == {"done1"} and isinstance(credited["done1"]["pos"], int)  # a work with no gist earns none
+
+
 def test_an_idle_request_does_no_reading_work(monkeypatch):
     record = {"pending": [], "rooms": {}, "windows": {}}
     monkeypatch.setattr(reading, "_tool_texts", lambda *a: 1 / 0)
