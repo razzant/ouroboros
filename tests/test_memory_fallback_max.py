@@ -114,3 +114,66 @@ def test_a_run_light_kept_leaves_the_next_run_of_the_room_in_turn(tmp_path, monk
     assert kept.outcome == "kept_original" and kept.unit.member_ids == (first,)
     assert _run(tmp_path, _Light(PART), direct=True, trace=_crowded()).outcome == "published"
     assert _drafts(tmp_path)[0]["covers"]["member_ids"] == [last]  # the told page stays the account's
+
+
+# --- a room that holds tellings: Light keeps today's reach, around them -------------------------------------------
+
+def _telling_over(root, page, row_pos):
+    """A telling of mine over one page of Main and one of its open rows, written through the store."""
+    from tests.test_memory_fallback import _addresses
+
+    store = ChronicleStore(root)
+    told = store.publish_telling(room_id="1", text="MY TELLING", author=shared.MIND, tellings=[page],
+                                 rooms={"1": [_addresses(root)[row_pos]["row_sha256"]]})
+    assert told.ok, told
+    return told.record["id"]
+
+
+def test_light_folds_the_rooms_pages_around_a_telling_and_takes_neither_it_nor_what_it_holds(tmp_path, monkeypatch, light):
+    from ouroboros import memory_view as mv
+
+    shared.world(tmp_path)
+    _consciousness(monkeypatch, False)
+    first, held, last = (_mind_page(tmp_path, "1", n, n)["id"] for n in (10, 11, 12))
+    telling = _telling_over(tmp_path, held, 13)
+    store = ChronicleStore(tmp_path)
+    llm = _Light(PART)
+    run = _run(tmp_path, llm, direct=True, trace=_crowded())
+    # The pages on either side of the held one are adjacent in the room's order: one run, one part, no refusal.
+    assert run.outcome == "published" and run.unit.key == f"max:1:{first}" and len(llm.prompts) == 1, run
+    [part] = _drafts(tmp_path)
+    assert part["kind"] == "part" and part["covers"]["member_ids"] == [first, last]
+    assert "MY TELLING" not in llm.prompts[0] and f"page {11}-{11}" not in llm.prompts[0]  # neither was its input
+    assert (store.holder_of(held), store.holder_of(telling)) == (telling, None)
+    assert [store.holder_of(page) for page in (first, last)] == [part["id"], part["id"]]
+    # The view is consistent: the part and the telling stand at the top, each over its own, and no entry is lost.
+    snapshot = mv.capture_memory_view(tmp_path, {"id": "after", "chat_id": 1}, mv.ViewSpec("integrator", room_id="1"))
+    story = {entry["id"]: entry for entry in snapshot.story if entry["kind"] != "legacy"}
+    assert {ident for ident, entry in story.items() if not entry.get("told_by")} == {part["id"], telling}
+    assert story[held]["told_by"] == telling and first not in story and last not in story
+    assert all(store.holder_of(ident) == entry.get("told_by") for ident, entry in story.items())
+    text = mv.render_story(snapshot)
+    assert "MY TELLING" in text and "page 11-11" not in text and mv.render_room(snapshot)
+    # Nothing is left for a second pass: the telling and its page are no unit.
+    again = _Light(PART)
+    assert _run(tmp_path, again, direct=True, trace=_crowded()).outcome == "nothing" and again.prompts == []
+
+
+def test_a_room_whose_pages_a_telling_holds_gives_light_nothing_and_a_withdrawn_telling_gives_them_back(
+        tmp_path, monkeypatch, light):
+    shared.world(tmp_path)
+    _consciousness(monkeypatch, False)
+    page = _mind_page(tmp_path, "1", 10, 11)["id"]
+    telling = _telling_over(tmp_path, page, 12)
+    llm = _Light(PART)
+    assert _run(tmp_path, llm, direct=True, trace=_crowded()).outcome == "nothing"
+    assert llm.prompts == [] and _drafts(tmp_path) == []
+    # A shortage that names the telling and its page by address folds neither: no unit, no call, no refusal.
+    named = {mi.VIEW_TRACE_KEY: {"role": "integrator", "room_id": "1", "floor": {
+        "steps": {"F5": 2}, "window_tokens": 272_000, "mode": "max", "by_budget": 0,
+        "newest_addressed_row": None, "pointer_records": [telling, page]}}}
+    assert _run(tmp_path, llm, direct=True, trace=named).outcome == "nothing" and llm.prompts == []
+    # Withdrawn, the telling lets go and the page is the room's to fold again, as before it.
+    assert ChronicleStore(tmp_path).decide(telling, False, shared.MIND, "told wrongly").ok
+    assert _run(tmp_path, llm, direct=True, trace=_crowded()).outcome == "published"
+    assert _drafts(tmp_path)[0]["covers"]["member_ids"] == [page]

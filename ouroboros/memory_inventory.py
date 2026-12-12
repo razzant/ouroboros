@@ -673,7 +673,8 @@ def legacy_pointer_rows(store: ChronicleStore) -> List[Dict[str, Any]]:
                          "legacy_block": meta.get("legacy_block"), "range_text": meta.get("legacy_range_text"),
                          "messages": meta.get("room_message_count"),  # the old writer's own count for the room
                          "covers": row.get("covers"), "revision": row["revision"], "transfer": meta.get("transfer"),
-                         "folded_into": row["folded_into"], "sequence": row["sequence"]})
+                         "folded_into": row["folded_into"], "sequence": row["sequence"],
+                         **({"held_by": row["held_by"]} if row.get("held_by") else {})})  # under a telling, when it is
     return sorted(pointers, key=lambda p: (p["legacy_block"] if type(p["legacy_block"]) is int else float("inf"),
                                            bool(p["transfer"]), "" if p["transfer"] else p["room_id"], p["sequence"]))
 
