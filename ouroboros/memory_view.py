@@ -55,7 +55,7 @@ from ouroboros.memory_view_account import (account_entries, account_lines, accou
                                          page_quote_lines, story_quote_rows as story_quote_rows, told_here, told_map)
 from ouroboros.memory_view_legacy import INDENT, TRANSFER_LABEL, indented as _indented, retelling_status, retold_lines
 from ouroboros.memory_view_marks import _capture_marks, _late_reviews_text, _marks_text, _portable_ref, source_reader
-from ouroboros.memory_view_parts import RoomLines, mapping as _mapping, placed_pages, rendered as _rendered
+from ouroboros.memory_view_parts import RoomLines, join_room_parts, mapping as _mapping, placed_pages, rendered as _rendered
 from ouroboros.context_timing import counted, timed_section
 from ouroboros.utils import append_jsonl, sha256_text, utc_now_iso
 
@@ -351,10 +351,10 @@ def _owner_words_block(task: Mapping[str, Any], drive_root: Any = None, marks: A
                            rendered=rendered)
 
 
-def _activation(store: ChronicleStore) -> Dict[str, Any]:
+def _activation(store: ChronicleStore, *, activate: bool = True) -> Dict[str, Any]:
     """``{"state": "active"}`` after the one legacy import, else the import's kind and reason."""
     try:
-        receipt = store.ensure_activated()
+        receipt = store.ensure_activated() if activate else store.activation()
     except Exception as exc:  # the store's own refusal to open its journal; the view must still render
         log.warning("memory view: the chronicle cannot be activated", exc_info=True)
         return {"state": "journal_unreadable", "reason": f"{type(exc).__name__}: {exc}"}
@@ -941,7 +941,7 @@ def _capture_live(store: ChronicleStore, root: pathlib.Path, spec: ViewSpec, lab
 
 
 def capture_memory_view(drive_root: Any, task: Mapping[str, Any], spec: ViewSpec, *,
-                        rendered: Optional[list] = None) -> MemoryViewSnapshot:
+                        rendered: Optional[list] = None, activate: bool = True) -> MemoryViewSnapshot:
     """The facts of one request's view, read once; the chronicle is activated exactly once here. Until the import
     completes (another importer holds the legacy lock, the import was refused, the journal cannot be opened) the snapshot
     holds only the reason and room id: no story, lanes or other conversations, no chain read; the owner-words block still
@@ -954,7 +954,7 @@ def capture_memory_view(drive_root: Any, task: Mapping[str, Any], spec: ViewSpec
         return _owner_words_block(task, root, marks=marks, sources=word_sources,
                                   rendered=rendered) if spec.owner_words else ""
 
-    status = _activation(ChronicleStore(root))
+    status = _activation(ChronicleStore(root), activate=activate)
     label = room_labeler(root)
     bare = {"room_id": spec.room_id, "label": label(spec.room_id)} if spec.room_id is not None else None
     if status["state"] != "active":
@@ -969,7 +969,11 @@ def capture_memory_view(drive_root: Any, task: Mapping[str, Any], spec: ViewSpec
         with capture(root, tail=tail) as derived:
             frontier, sequence = legacy_frontier(store), store.newest_sequence()  # the marks below read this state
             story, story_status, refusals = capture_story(store, root, label) if spec.story else ([], {}, [])
-            room, groups, marks, waiting, acting, registry = _capture_live(store, root, spec, label, story)
+            if activate:
+                room, groups, marks, waiting, acting, registry = _capture_live(store, root, spec, label, story)
+            else:  # standing-memory measurement keeps Main's mark selection but reads no open dialogue
+                room, groups, waiting, acting, registry = None, [], {}, None, ""
+                marks = _capture_marks(store, spec, label)
         owner_words = words(acting)
         if room:
             from ouroboros.memory_forms import mark_reply_protection
@@ -1483,7 +1487,7 @@ def render_room(snapshot: MemoryViewSnapshot, level: FloorLevel = FULL_VIEW, *, 
     counted("view_renders", key=("room", id(snapshot), level.addressed, floor_note))
     draw = (lambda key, make: observe(key, make())) if observe is not None else lambda _key, make: make()
     texts = _room_parts(snapshot, dict(level.addressed), draw, part=part, pages=(found := {} if pages is not None else None))
-    return placed_pages(pages, found, texts, "\n\n".join(part for part in (*texts, floor_note if snapshot.active else "") if part))
+    return placed_pages(pages, found, texts, join_room_parts(texts, floor_note if snapshot.active else ""))
 
 
 def room_chars(snapshot: MemoryViewSnapshot, level: FloorLevel = FULL_VIEW, *, floor_note: str = "") -> int:

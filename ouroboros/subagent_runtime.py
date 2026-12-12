@@ -312,24 +312,19 @@ def _review_migration_facts(settings: Mapping[str, Any]) -> dict[str, str]:
     return {key: value for key, value in facts.items() if value}
 
 
-def review_facts_block(snapshot: Optional[TaskSettingsSnapshot] = None, *,
-                       activity_out: Optional[list[str]] = None) -> str:
+def review_facts_block(snapshot: Optional[TaskSettingsSnapshot] = None, *, activity_out: Optional[list[str]] = None,
+                       settings_override: Optional[Mapping] = None, publish_prices: bool = True,
+                       reference: bool = False) -> str:
     """``## Review``: the review POOL this task's settings snapshot serves — the enabled catalog rows the owner
     marked as reviewers, read through the same builder every review surface runs (``review_pool_slots``), never
     live settings or the last execution; ``None`` reads the bound task scope. Each seat is named by its catalog
     handle (the same handle ``## Available subagents`` shows and ``review_change(reviewers=[…])`` accepts); its
     ``seat_id`` is the stored row id the records carry. Every row retains its model, effort and delivery.
-    ``source`` is ``structured`` (a non-empty pool), ``empty`` (a readable catalog
-    with no marked row — a loud, configured fact whose one seat is the Main model reviewing alone,
-    ``main_self_review: true``), ``error`` (a malformed catalog or a refused migration), or ``unknown``
-    (an unreadable document with no frozen catalog). A seat without a
-    catalog row (the Main seat) is named by its ``seat_id``. Stable for the task (cache-marked prefix B).
-
-    What every settled review on the install changes — each seat's measured price (``cost_hint``), its
-    cost facts and its last-review status — would rewrite that prefix for every later start, so it is
-    one ``## Review seat activity`` block appended to ``activity_out`` for the changing part (C), beside
-    the task's recent ledger records (:func:`review_records_block`). These facts never rank seats or
-    change routing; a pool without seats appends nothing."""
+    ``source`` states readable marked or empty pool (Main reviews alone), malformed/refused migration, or
+    unreadable catalog. The implicit Main seat uses its ``seat_id``. The pool stays in cached prefix B;
+    changing prices, last executions and measurements go in C beside review records, never ranking seats.
+    The Nano meter supplies its captured settings without publishing prices. Its reference renders the same
+    Main with no configured pool, migration or activity history, using this same producer."""
     from ouroboros import reviewer_slot_config as rs
     from ouroboros.config import get_runtime_mode, resolve_data_dir, task_settings_scope
     from ouroboros.configured_subagents import SUBAGENTS_SETTING, parse_configured_subagents
@@ -341,7 +336,9 @@ def review_facts_block(snapshot: Optional[TaskSettingsSnapshot] = None, *,
 
     with task_settings_scope(snapshot) if snapshot is not None else contextlib.nullcontext():
         try:
-            settings = runtime_subagent_settings()
+            settings = runtime_subagent_settings() if settings_override is None else dict(settings_override)
+            if reference:
+                settings.pop(SUBAGENTS_SETTING, None)
             state = rs.review_pool_state(settings.get(SUBAGENTS_SETTING))
         except SubagentSelectionError as exc:
             settings, state = {}, {"state": "unknown", "error": exc.detail}
@@ -350,16 +347,18 @@ def review_facts_block(snapshot: Optional[TaskSettingsSnapshot] = None, *,
         activity: list[dict[str, Any]] = []
         slots: list[Any] = []
         without_credentials: list[str] = []
-        recent = rs.reviewer_slot_last_executions()
+        facts_root = None if reference else resolve_data_dir()
+        recent = {} if reference else rs.reviewer_slot_last_executions()
         if source not in {"error", "unknown"}:
             try:
                 raw = settings.get(SUBAGENTS_SETTING)
                 roster = parse_configured_subagents(raw) if str(raw or "").strip() else None
                 handles = roster_handles(roster, settings) if roster is not None else {}
-                slots = rs.review_pool_slots(settings)
+                slots = rs.review_pool_slots(settings, effort_range_override=(
+                    effort_range(settings) if settings_override is not None else None))
             except ValueError as exc:  # e.g. a marked session row without a concrete harness
                 source, error, slots = "error", str(exc), []
-            price_of = review_price_reader(resolve_data_dir())
+            price_of = review_price_reader(facts_root, publish=publish_prices)
             for slot in slots:
                 session = slot.route is ReviewRouteKind.AGENT_SESSION
                 last = recent.get(slot.slot_id) or {}
@@ -384,12 +383,12 @@ def review_facts_block(snapshot: Optional[TaskSettingsSnapshot] = None, *,
                 # A session seat logs in itself; an api seat answers only with its provider's key.
                 if not session and not model_has_credentials_in_settings(slot.model, dict(settings), use_local=slot.use_local):
                     without_credentials.append(pool[-1]["subagent_id"])
-            seats_measured = seat_facts(resolve_data_dir(), [(s.subagent_id or s.slot_id, s.session_target or s.model) for s in slots])
+            seats_measured = seat_facts(facts_root, [(s.subagent_id or s.slot_id, s.session_target or s.model) for s in slots])
             for seat, measured in zip(activity, seats_measured["seats"]):
                 seat["measured"] = measured
         # No marked row: the seats built are the one Main seat (``review_pool_slots``).
         main_alone = state["state"] == "empty" and bool(slots)
-        migration = _review_migration_facts(settings) if source != "unknown" else {}
+        migration = _review_migration_facts(settings) if not reference and source != "unknown" else {}
         if migration.get("error") and source != "error":
             source, error = "error", migration["error"]
         unanswerable = source == "structured" and coupling_unanswerable(slots)

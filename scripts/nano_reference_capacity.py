@@ -475,8 +475,8 @@ def capture_start(text, model, count, source, *, present, sizes, installed=None,
     from ouroboros import context_budget, send_clock
     from ouroboros.agent import Env
     from ouroboros.agent_dispatch import _initial_effort_for
-    from ouroboros.client_surface import normalize_client_surface
     from ouroboros.context_fit import MinimumViewUnfit
+    from ouroboros.nano_budget_reference import web_reference_ingress
     from ouroboros.llm import LLMClient
     from ouroboros.local_model_server import (
         COUNT_TEXT_MAX_CHARS, COUNT_TEXT_MAX_TEXTS, count_text_batches, input_fingerprint, template_arguments,
@@ -510,11 +510,10 @@ def capture_start(text, model, count, source, *, present, sizes, installed=None,
     snapshot = load_queue_document(drive)
     router = SimpleNamespace(DRIVE_ROOT=drive, RUNNING={}, PENDING=[])
     roots = RootSnapshot(gap="queue_snapshot_unreadable") if snapshot.get("_snapshot_invalid") else addressable_roots(router)
-    surface = normalize_client_surface({"ua": "Synthetic Web Main sizing probe", "pywebview": False,
-        "narrow_layout": False, "coarse_pointer": False, "viewport": {"w": 1440, "h": 900},
-        "interface_size": 100, "device_pixel_ratio": 1, "captured_at": WHEN.isoformat(), "timezone": "UTC"})
-    metadata = _decision_turn_metadata(router, 1, "nano-reference", {"source": "web", "origin_suppressed": True,
-        "client_surface": {**surface, "received_at": WHEN.isoformat()}}, roots, decided_project_id="")
+    ingress = web_reference_ingress()
+    if ingress["client_surface"]["captured_at"] != WHEN.isoformat():
+        raise ValueError("the reference Web and round clocks disagree")
+    metadata = _decision_turn_metadata(router, 1, "nano-reference", ingress, roots, decided_project_id="")
     registry = ToolRegistry(ROOT, drive)
     task = {"type": "task", "id": "nano-reference", "chat_id": 1, "source": "web", "use_local_model": True,
             "text": f"Use this synthetic work material:\n{text}\nEnd of synthetic work material.", "metadata": metadata}
@@ -581,8 +580,10 @@ def capture_start(text, model, count, source, *, present, sizes, installed=None,
         system, facts = capture(core, governance, story, room, mode, addressed, receipts, whole, **kwargs)
         if mode == "nano":  # every Nano projection, the refusal passes' too: the sent one is chosen below
             text_ = "\n\n".join(block["text"] for block in system if block.get("type") == "text")
+            shown = kwargs["shown"]
             projections[text_] = {"core": core, "governance": governance, "addressed": dict(addressed),
-                                  "story": story, "room": room, "system": text_}
+                                  "story": story, "room": room, "system": text_,
+                                  "floor_note": getattr(shown, "note", ""), "room_pieces": getattr(shown, "room_pieces", ())}
         return system, facts
 
     def remember_marks(*args, **kwargs):

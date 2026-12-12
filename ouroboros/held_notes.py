@@ -417,7 +417,7 @@ def _reasons(carriers: tuple, unheld: tuple) -> str:
 
 
 def _entry(note: knowledge.KnowledgeNote, matched: list[str], *, first: bool, ctx: Any,
-           carriers: tuple = (), unheld: tuple = ()) -> HeldNoteSection:
+           carriers: tuple = (), unheld: tuple = (), read_only: bool = False) -> HeldNoteSection:
     topic, revision, head = note.address.topic, note.revision, note_head(note.source)
     names = ", ".join(repr(name) for name in matched)
     label = (f"{_HEADING}\n\n" if first else "") + (
@@ -426,7 +426,7 @@ def _entry(note: knowledge.KnowledgeNote, matched: list[str], *, first: bool, ct
     reader = f"knowledge_read(topic={topic!r}, scope='global', version={revision!r})"
     length = len(note.text)
     restriction = _reader_restriction(ctx, note.address.canonical_root, topic, revision, length)
-    if not restriction:
+    if not restriction and not read_only:
         try:
             knowledge_versions.retain_held_version(note, revision)
         except OSError:
@@ -468,6 +468,9 @@ def turn_sections(root: Path, task: Mapping[str, Any], spec: Any, navigation: Ma
 
         ctx = SimpleNamespace(drive_root=root, task_metadata=task.get("metadata") or task,
                               task_contract=build_task_contract(dict(task)), project_id=task.get("project_id"))
+    if navigation.get("read_only"):
+        # Quote the ordinary reader's wire spelling for the meter. This projection is never delivered to a mind.
+        return [entry for entry, _ in held_selection(root, names, inventory, navigation, ctx, strict=True)]
     try:  # a read that failed is never cached as the shelf's state: the first tail reads it again under the lock
         pairs = held_selection(root, names, inventory, navigation, ctx, strict=True)
         seed = {"stamp": navigation.get("publication"), "names": tuple(names), "pairs": pairs,
@@ -597,14 +600,14 @@ def _with_links(held: list, rows: Mapping, navigation: Mapping, ctx: Any, strict
         for topic, note in targets.items():
             carriers.setdefault(topic, []).append(reason)
             linked.setdefault(topic, note)
-    entries = []
+    entries, read_only = [], bool(navigation.get("read_only"))
     for note, matched in held:
         topic = note.address.topic
         entry = _entry(note, matched, first=not entries, ctx=ctx, carriers=tuple(carriers.pop(topic, ())),
-                       unheld=tuple(unheld.get(topic, ())))
+                       unheld=tuple(unheld.get(topic, ())), read_only=read_only)
         entries.append((entry.with_index(rows[topic], navigation), note))
     for topic in sorted(carriers):
-        entry = _entry(linked[topic], [], first=not entries, ctx=ctx, carriers=tuple(carriers[topic]))
+        entry = _entry(linked[topic], [], first=not entries, ctx=ctx, carriers=tuple(carriers[topic]), read_only=read_only)
         entries.append((entry.with_index(rows.get(topic, {}), navigation), linked[topic]))
     return entries
 

@@ -559,7 +559,7 @@ def review_pool_slots(
     snapshot: Any = None,
     *,
     role_hint: str = "",
-    default_effort: str = "",
+    default_effort: str = "", effort_range_override: Optional[Dict[str, str]] = None,
     **slot_fields: Any,
 ) -> List[Any]:
     """THE review pool as ``ReviewSlot`` rows — the one builder every review
@@ -588,7 +588,7 @@ def review_pool_slots(
     # A review wave starts inside a running task: its seats read the owner's CURRENT range
     # once, together, so the decision, the roster fingerprint and the ordered-weaker
     # baseline of one build agree (the parent task keeps the range it started with).
-    rng = live_effort_range()
+    rng = live_effort_range() if effort_range_override is None else effort_range_override
     rows = _pool_rows(_catalog_settings(snapshot), allow_env_fallback=snapshot is None) or [main_review_row(snapshot)]
     return [
         _delivery_slot(row, role_hint=role_hint, default_effort=default_effort, rng=rng, **slot_fields)

@@ -589,10 +589,8 @@ def resolve_context_fit_route(
     actual operation receipts when it rebinds. A manual role window is an owner
     sizing assertion only; it neither changes the provider nor writes a scope ack.
     """
-    from ouroboros.capability_evidence import with_role_window
-    from ouroboros.response_limits import probe_context_route
+    from ouroboros.response_limits import apply_context_role_window, probe_context_route
     from ouroboros.config import DATA_DIR
-    from ouroboros.model_slots import MODEL_CONTEXT_WINDOWS_KEY, model_role_option
 
     route, settings = _context_route(task)
     # The account a restore's send will prefer (``model_route_preferred``) is looked up, never asked as a pin: without
@@ -609,12 +607,7 @@ def resolve_context_fit_route(
         route["options"] = {**route["options"], **{key: getattr(evidence, key) for key in (
             "source_id", "credential_profile_id", "account_fingerprint")}}
         route["window_observation_fp"] = route_observation_scope(route, settings, target=route.get("_resolved_target"))
-    target = route.get("_resolved_target") or {}
-    window = route.get("bound_role_window") if target.get("requested_load_window") is not None else None
-    if window is None:
-        window = int(model_role_option(MODEL_CONTEXT_WINDOWS_KEY, route["model_role"], settings=settings,
-                                       model=route["model"], use_local=bool(route.get("use_local"))))
-    return route, with_role_window(evidence, window)
+    return route, apply_context_role_window(evidence, route, settings)
 
 
 def _route_key(task: Dict[str, Any]) -> Optional[str]:

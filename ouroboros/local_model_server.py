@@ -29,6 +29,7 @@ from ouroboros.local_reply_grammar import gemma4_tail, is_gemma4_call_id
 LOCAL_WIRE_MODEL = "local-model"
 LOCAL_WIRE_API_KEY = "local"  # The built-in client's placeholder, not a discovered credential.
 MEASURE_CHAT_PATH = "/extras/measure_chat"
+MEASURE_LOADED_CHAT_PATH = "/extras/measure_loaded_chat"
 CACHE_STATS_PATH = "/extras/cache_stats"
 COUNT_TEXT_PATH = "/extras/count_text"
 COUNT_TEXT_MAX_TEXTS = 32  # one batch of changed Nano sections and their candidate forms
@@ -95,7 +96,6 @@ def calibration_identity(artifact, model):
     """A conservative revision of the loaded vocabulary and actual Jinja template, without reading GGUF weights."""
     if not artifact or model is None:
         return ""
-    import jinja2
     import llama_cpp
 
     path, stamp = artifact
@@ -106,15 +106,22 @@ def calibration_identity(artifact, model):
         formatter = getattr(formatter, "__wrapped__", formatter)
         if type(formatter) is not llama_cpp.llama_chat_format.Jinja2ChatFormatter:
             return ""
-        native = _local_file_identity(llama_cpp.llama_cpp._lib._name)
-        if native is None:
-            return ""
-        value = ("native-gguf-jinja-v1", stamp, native, llama_cpp.__version__, jinja2.__version__,
-                 model.chat_format, formatter.template,
-                 formatter.bos_token, formatter.eos_token)
-        return hashlib.sha256(json.dumps(value, ensure_ascii=False).encode("utf-8")).hexdigest()
+        return calibration_key(stamp, model.chat_format, formatter.template, formatter.bos_token, formatter.eos_token)
     except (AttributeError, OSError, ValueError, TypeError, RuntimeError, KeyError):
         return ""
+
+
+def calibration_key(stamp, chat_format, template, bos, eos):
+    """The same file/renderer revision can be witnessed by both the serving loader and a local vocabulary reader."""
+    import jinja2
+    import llama_cpp
+
+    native = _local_file_identity(llama_cpp.llama_cpp._lib._name)
+    if native is None or stamp is None:
+        return ""
+    value = ("native-gguf-jinja-v1", stamp, native, llama_cpp.__version__, jinja2.__version__,
+             chat_format, template, bos, eos)
+    return hashlib.sha256(json.dumps(value, ensure_ascii=False).encode("utf-8")).hexdigest()
 
 
 def read_calibration_identity(manager, instance):
@@ -651,7 +658,7 @@ def install_checkpointed_chat(llama_class: Any = None) -> None:
     llama_class.create_chat_completion = create_chat_completion
 
 
-def measure_chat_input(model: Any, payload: dict) -> dict:
+def measure_chat_input(model: Any, payload: dict, *, formatter=None) -> dict:
     """Render through the selected provider formatter without running inference.
 
     Only the provider's generic single-completion adapter establishes this
@@ -665,7 +672,7 @@ def measure_chat_input(model: Any, payload: dict) -> dict:
               "native_input_sha256": input_fingerprint(payload),
               "output_limit_enforced": False, "reasoning_included_in_limit": None,
               "reason": "selected_formatter_not_measurable"}
-    formatter = served_chat_formatter(model)
+    formatter = served_chat_formatter(model) if formatter is None else formatter
     if formatter is None:
         return result
     try:
@@ -733,7 +740,7 @@ def loaded_chat_status(proxy: Any) -> str:
     return "unavailable"
 
 
-def with_measurement_route(app, *, calibration=""):
+def with_measurement_route(app, *, calibration="", calibrated_model=None, vocab_recipe=None):
     """Reuse the server's authentication, model proxy and inference exclusion lock."""
     from anyio import WouldBlock
     from fastapi import Depends
@@ -744,11 +751,10 @@ def with_measurement_route(app, *, calibration=""):
     class CountTextRequest(BaseModel):
         texts: list[str]
 
-    async def measurement_model():
-        # The outer lock tells a live stream to stop. This read must only wait
-        # on the existing inference lock, never signal cancellation to a peer.
-        async with server_app.llama_inner_lock:
-            yield server_app._llama_proxy
+    def current_calibration():
+        if calibrated_model is not None and getattr(server_app._llama_proxy, "_current_model", None) is not calibrated_model:
+            return ""
+        return calibration
 
     @app.get(MEASURE_CHAT_PATH, dependencies=[Depends(server_app.authenticate)], include_in_schema=False)
     async def readiness():
@@ -764,7 +770,7 @@ def with_measurement_route(app, *, calibration=""):
             finally:
                 lock.release()
         return {"process_id": os.getpid(), "model": LOCAL_WIRE_MODEL, "chat_readiness": status,
-                "calibration_identity": calibration}
+                "calibration_identity": current_calibration()}
 
     @app.get(CACHE_STATS_PATH, dependencies=[Depends(server_app.authenticate)], include_in_schema=False)
     async def cache_stats():
@@ -774,10 +780,38 @@ def with_measurement_route(app, *, calibration=""):
             return {"process_id": os.getpid(), **local_model_checkpoints.cache_stats(model)}
 
     @app.post(MEASURE_CHAT_PATH, dependencies=[Depends(server_app.authenticate)])
-    async def measure(body: CreateChatCompletionRequest, proxy=Depends(measurement_model)):
+    async def measure(body: CreateChatCompletionRequest):
         # The vendor model drops the template's own arguments; the count takes them as the carrier bound them.
         counted = {**body.model_dump(), "chat_template_kwargs": _TEMPLATE_ARGUMENTS.get()}
-        return {**measure_chat_input(proxy(body.model), counted), "calibration_identity": calibration}
+        async with server_app.llama_inner_lock:
+            return {**measure_chat_input(server_app._llama_proxy(body.model), counted), "calibration_identity": calibration}
+
+    @app.post(MEASURE_LOADED_CHAT_PATH, dependencies=[Depends(server_app.authenticate)])
+    async def measure_loaded(body: CreateChatCompletionRequest):
+        # A distinct path makes an old companion refuse instead of ignoring a flag and taking the legacy path.
+        proof = {"process_id": os.getpid(), "loaded_only": True}
+        lock = server_app.llama_inner_lock
+        try:
+            lock.acquire_nowait()
+        except WouldBlock:
+            return {**proof, "reason": "count_busy"}
+        try:
+            proxy = server_app._llama_proxy
+            status = loaded_chat_status(proxy) if body.model == LOCAL_WIRE_MODEL else "selected_model_not_loaded"
+            if status != "ready":
+                return {**proof, "reason": "selected_formatter_unverified" if status == "unavailable" else status}
+            from ouroboros.nano_budget_reference import MIXED
+
+            model = proxy._current_model
+            counted = {**body.model_dump(), "chat_template_kwargs": _TEMPLATE_ARGUMENTS.get()}
+            exact = measure_chat_input(model, counted)
+            sample = len(model.tokenize(MIXED.encode(), add_bos=False, special=False)) if exact["input_is_exact"] else None
+            key = current_calibration()
+            if key and vocab_recipe is not None:
+                proof["vocab_recipe"] = vocab_recipe
+            return {**exact, **proof, "reference_text_tokens": sample, "calibration_identity": key}
+        finally:
+            lock.release()
 
     @app.post(COUNT_TEXT_PATH, dependencies=[Depends(server_app.authenticate)])
     async def count_text(body: CountTextRequest):
@@ -831,7 +865,16 @@ def owned_create_app(create_app):
         artifact = calibration_artifact(selected[0]) if len(selected) == 1 and not os.environ.get("CONFIG_FILE") else None
         app = create_app(*args, **kwargs)
         model = getattr(getattr(server_app, "_llama_proxy", None), "_current_model", None)
-        return with_template_arguments(with_measurement_route(app, calibration=calibration_identity(artifact, model)))
+        calibration = calibration_identity(artifact, model)
+        recipe = None
+        if calibration:
+            formatter = served_chat_formatter(model)
+            formatter = getattr(formatter, "__wrapped__", formatter)
+            # The one reproducible native renderer; the serving counter handles templates consulting the clock.
+            if formatter.add_generation_prompt is True and "strftime_now" not in formatter.template:
+                recipe = dict(template=formatter.template, bos_token=formatter.bos_token, eos_token=formatter.eos_token)
+        return with_template_arguments(with_measurement_route(app, calibration=calibration, vocab_recipe=recipe,
+                                                             calibrated_model=model if recipe is not None else None))
 
     return owned_app
 

@@ -333,21 +333,21 @@ def witnessed_settings_snapshot() -> Optional[tuple]:
 
 
 @contextlib.contextmanager
-def live_route_scope():
-    """One reading of the live route view and its operator environment, held for every route read inside the scope.
+def live_route_scope(*, read_only_settings: Mapping | None = None):
+    """Keep a naming call's slot, target and dispatch witness on one reading (even if unreadable).
 
-    A naming call chooses its model, its lane and its connection together: the scope keeps the view and the
-    environment fallback that ``live_reader`` captured, so ``resolve_target`` and the dispatch-account witness read
-    the same configuration the slot was chosen from. An unreadable view (``None``) pins like any other, so a repair
-    landing mid-scope never swaps the configuration under the slot. The witness is the document stamp of that same
-    reading (``witnessed_settings_snapshot``), never a second stat taken after it, so the revision a dispatch account
-    names belongs to the document the key came from. A nested scope reuses the outer reading rather than taking a
-    second one. Outside the scope the live view is read as usual; a save that lands before the send is caught by the
-    dispatch seam's own connection check, never by sending a stale target."""
+    Nested live scopes reuse that reading, including its environment fallback and same-read document stamp;
+    dispatch still checks the connection. A read-only projection can instead bind its own effective settings,
+    replacing any outer view for its duration without a witnessed dispatch revision.
+    """
     from ouroboros.settings_integrity import SETTINGS_ENV_LOCK
 
     held = _PINNED_SNAPSHOT.get()
-    if held is not _UNPINNED:
+    if read_only_settings is not None:
+        effective = dict(read_only_settings)
+        environ = _project(effective)
+        view, snapshot = (effective, environ), None
+    elif held is not _UNPINNED:
         view, environ, snapshot = _PINNED_VIEW.get(), _PINNED_ENV.get(), held
     else:
         view, stamp = _route_view_reading()

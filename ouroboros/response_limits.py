@@ -430,13 +430,14 @@ def dispatch_target(model: str, settings: Any = None) -> dict:
     return resolve_target(model, settings)
 
 
-def bind_context_route(route: dict, settings: dict) -> None:
-    """Capture Main's executable target once, before metadata and observation lookup."""
+def bind_context_route(route: dict, settings: dict, *, target: dict | None = None) -> None:
+    """Use Main's executable target, resolving it only if the caller did not already bind it."""
     from ouroboros.context_window import route_observation_scope
     from ouroboros.llm_attempt import ConnectionUnavailable
 
     try:
-        target = None if route["use_local"] else dispatch_target(route["model"], settings)
+        if target is None and not route["use_local"]:
+            target = dispatch_target(route["model"], settings)
     except ConnectionUnavailable:
         target = None  # no executable route; retain its unknown observation scope
     route["_resolved_target"] = target
@@ -457,6 +458,19 @@ def probe_context_route(drive_root, route: dict, *, task: dict, **options):
         options=route["options"] or None, target=target,
         force=refresh_server or bool(task.get("route_read_again")),  # the horizon guard's repeat of its own failed early read
         **({"api_key": target.get("api_key", "")} if target is not None else {}), **options)
+
+
+def apply_context_role_window(evidence, route: dict, settings: dict):
+    """Apply Main fitting's role/route override after the server's own read and any acknowledgement."""
+    from ouroboros.capability_evidence import with_role_window
+    from ouroboros.model_slots import MODEL_CONTEXT_WINDOWS_KEY, model_role_option
+
+    target = route.get("_resolved_target") or {}
+    window = route.get("bound_role_window") if target.get("requested_load_window") is not None else None
+    if window is None:
+        window = int(model_role_option(MODEL_CONTEXT_WINDOWS_KEY, route["model_role"], settings=settings,
+                                       model=route["model"], use_local=bool(route.get("use_local"))))
+    return with_role_window(evidence, window)
 
 
 def _dispatch_route(route: dict, *, target: dict | None = None) -> tuple:

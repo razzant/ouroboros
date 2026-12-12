@@ -246,18 +246,18 @@ _KERNEL_LOCK_TIER: dict = {}  # lock directory -> (kernel locks enforced there, 
 _KERNEL_LOCK_TIER_LOCK = threading.Lock()  # one probe per directory, one verdict for every thread
 
 
-def kernel_file_locks_enforced(lock_path: pathlib.Path, *, known: Optional[tuple] = None) -> bool:
-    """Probe/cache per directory; restore ``known=(tier, errno)`` after mount validation,
-    or ``(None, None)`` to recheck. Unprobeable paths retry; unsupported/ENOLCK use name locking."""
+def kernel_file_locks_enforced(lock_path: pathlib.Path, *, known: Optional[tuple] = None, probe: bool = True) -> bool:
+    """Probe/cache per directory. Restore a ``known=(tier, errno)`` after mount validation; clear with ``(None, None)``.
+    ``probe=False`` skips the scratch write for readers ordered by SQLite; unsupported/ENOLCK uses name locking."""
     directory = os.path.realpath(str(pathlib.Path(lock_path).parent))
     with _KERNEL_LOCK_TIER_LOCK:
         if known is not None:
             _KERNEL_LOCK_TIER[directory] = known
         tier, refused = _KERNEL_LOCK_TIER.get(directory, (None, None))
-        if tier is None:
-            probe = os.path.join(directory, f".kernel-lock-probe.{os.getpid()}.{time.time_ns()}")
+        if tier is None and probe:
+            probe_path = os.path.join(directory, f".kernel-lock-probe.{os.getpid()}.{time.time_ns()}")
             try:
-                fd = os.open(probe, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+                fd = os.open(probe_path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
             except OSError:
                 log.debug("Cannot probe kernel lock support under %s", directory, exc_info=True)
                 return True  # undecided: enforced now, probed again next time
@@ -270,13 +270,13 @@ def kernel_file_locks_enforced(lock_path: pathlib.Path, *, known: Optional[tuple
             finally:
                 os.close(fd)
                 try:
-                    os.unlink(probe)
+                    os.unlink(probe_path)
                 except OSError:
-                    log.debug("Kernel-lock probe %s left behind", probe, exc_info=True)
+                    log.debug("Kernel-lock probe %s left behind", probe_path, exc_info=True)
             if not tier:
                 log.warning("Name-only locks under %s (errno %s)", directory, refused)
             _KERNEL_LOCK_TIER[directory] = (tier, refused)
-    return tier
+    return tier is not False
 
 
 def acquire_exclusive_file_lock(

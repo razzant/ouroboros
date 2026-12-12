@@ -15,6 +15,11 @@ on:
       - 'ouroboros/chronicle*.py'
       - 'ouroboros/knowledge*.py'
       - 'ouroboros/held_notes.py'
+      - 'ouroboros/platform_layer.py'
+      - 'tests/test_memory_budget.py'
+      - 'tests/test_memory_budget_counter.py'
+      - 'tests/_nano_context_fixture.py'
+      - 'ouroboros/nano_budget_reference.py'
       - 'ouroboros/skill_catalogue.py'
       - 'ouroboros/skill_loader.py'
       - 'ouroboros/contracts/skill_manifest.py'
@@ -195,6 +200,15 @@ jobs:
         run: |
           TMPDIR="$RUNNER_TEMP" PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$RUNNER_TEMP/nano-reference-wheels" \
             python -m pytest -p no:cacheprovider -s tests/test_nano_call_memory_capacity.py
+      - name: Check the Main memory meter on the same pinned templates
+        if: ${{ !cancelled() }}
+        env:
+          PYTHONPATH: ${{ runner.temp }}/nano-reference-wheels
+          NANO_METER_REFERENCE_ASSETS: ${{ runner.temp }}/nano-reference-assets
+        run: |
+          TMPDIR="$RUNNER_TEMP" PYTHONDONTWRITEBYTECODE=1 python -m pytest -p no:cacheprovider -o addopts= -q \
+            tests/test_memory_budget.py::test_pinned_templates_reconcile_the_same_memory_with_a_physical_first_round \
+            tests/test_memory_budget_counter.py::test_standalone_http_counts_the_public_probe_and_all_budget_envelopes_with_the_same_pinned_vocabulary
       # The fresh frame the ratchet counts, machine strings stood in, per tokenizer: compared with a local --dump (r10).
       - name: Preserve the counted fresh frame
         if: ${{ always() }}

@@ -9,6 +9,14 @@ from ouroboros.subagent_runtime import review_pool_host_section, subagent_catalo
 from tests import _memory_scale_fixture as scale
 
 
+def llama_cpp_template_arguments(body):
+    """Emulate b12421's server-side /apply-template defaults, not fields sent by the client."""
+    args = {"enable_thinking": True, **body.get("chat_template_kwargs", {})}
+    if effort := body.get("reasoning_effort"):
+        args["reasoning_effort"] = effort
+    return args
+
+
 def catalog():
     rows = []
     for group, count, chars in [('opus', 2, 444), ('sonnet', 3, 368), ('fable', 2, 607), ('haiku', 2, 311)]:

@@ -279,6 +279,79 @@ def test_owned_chat_readiness_get_uses_vendor_auth_and_inner_lock(monkeypatch):
     asyncio.run(run())
 
 
+def test_settings_counts_only_the_ready_selection_without_waiting_or_loading(native_model, monkeypatch):
+    import anyio
+
+    llama = pytest.importorskip("llama_cpp")
+    server = pytest.importorskip("llama_cpp.server.app")
+    FastAPI = pytest.importorskip("fastapi").FastAPI
+    from ouroboros.local_model_server import MEASURE_LOADED_CHAT_PATH, LOCAL_WIRE_MODEL
+    from ouroboros.nano_budget_reference import MIXED
+
+    def must_not_run(*args, **kwargs):
+        pytest.fail("Settings acquired the interrupt lock or selected a model through the loader")
+
+    proxy = object.__new__(server.LlamaProxy)
+    proxy._model_settings_dict = {LOCAL_WIRE_MODEL: None, "other": None}
+    proxy._default_model_alias = "other"
+    proxy._current_model_alias = LOCAL_WIRE_MODEL
+    proxy._current_model = native_model
+    native_model.model_params = SimpleNamespace(vocab_only=False)
+    native_model.context_params = SimpleNamespace(embeddings=False)
+    native_model._model = SimpleNamespace(model=object())
+    native_model._ctx = SimpleNamespace(ctx=object())
+    tokenize = native_model.tokenize
+    native_model.tokenize = lambda text, **kw: [1] * 35 if text == MIXED.encode() else tokenize(text, **kw)
+    monkeypatch.setattr(server.LlamaProxy, "__call__", must_not_run)
+    monkeypatch.setattr(server, "_llama_proxy", proxy)
+    monkeypatch.setattr(llama, "llama_model_has_decoder", lambda _: True)
+    monkeypatch.setattr(llama, "llama_pooling_type", lambda _: llama.LLAMA_POOLING_TYPE_NONE)
+
+    async def run():
+        inner = anyio.Lock()
+        monkeypatch.setattr(server, "llama_inner_lock", inner)
+        monkeypatch.setattr(server, "llama_outer_lock", SimpleNamespace(acquire=must_not_run))
+        app = with_template_arguments(with_measurement_route(FastAPI()))
+        app.dependency_overrides[server.authenticate] = lambda: None
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://local") as client:
+            payload = {"model": LOCAL_WIRE_MODEL, "messages": [{"role": "user", "content": "synthetic"}],
+                       "chat_template_kwargs": {"enable_thinking": True}}
+
+            async def count(**override):
+                response = await asyncio.wait_for(client.post(MEASURE_LOADED_CHAT_PATH, json={**payload, **override}), 1)
+                assert response.status_code == 200
+                row = response.json()
+                assert row["loaded_only"] and row["process_id"] == os.getpid()
+                return row
+
+            async with inner:
+                assert (await count())["reason"] == "count_busy"
+                assert inner.locked()
+            assert (await count(model="other"))["reason"] == "selected_model_not_loaded"
+            proxy._current_model_alias = "other"
+            assert (await count())["reason"] == "selected_model_not_loaded"
+            proxy._current_model_alias = LOCAL_WIRE_MODEL
+            proxy._current_model = None
+            assert (await count())["reason"] == "selected_model_not_loaded"
+            proxy._current_model = native_model
+            native_model.model_params.vocab_only = True
+            assert (await count())["reason"] == "no_weights"
+            native_model.model_params.vocab_only = False
+            with monkeypatch.context() as patch:
+                patch.setattr(llama, "__version__", "unproved")
+                assert (await count())["reason"] == "selected_formatter_unverified"
+            native_model.chat_handler = must_not_run  # callable but not the audited single-completion formatter
+            assert (await count())["reason"] == "selected_formatter_not_measurable"
+            native_model.chat_handler = None
+            assert not native_model.seen
+            counted = await count()
+            assert (counted["input_tokens"], counted["reference_text_tokens"]) == (60826, 35)
+            assert counted["native_input_sha256"] == input_fingerprint(payload)
+            assert native_model.seen[0]["enable_thinking"] is True and not inner.locked()
+
+    asyncio.run(run())
+
+
 def test_the_optional_text_count_never_waits_behind_a_generation(monkeypatch):
     """The planning count of fragments is optional: a generation holding the inference lock gets ``text_count_busy``
     at once, with no model selected and nothing tokenized, and the lock is left exactly as it was."""
