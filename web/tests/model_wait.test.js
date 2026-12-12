@@ -180,6 +180,37 @@ test('the controller tells its card whether an admitted wait needs the owner, fr
     assert.deepEqual(tone(), [false, false, 'live']);
 });
 
+test('a spent Kimi Code window reads as a membership limit with a manual retry; other refusals keep their words', (t) => {
+    const env = installDom();
+    t.after(() => restoreDom(env.prior));
+    const root = document.createElement('div');
+    const timelineEl = document.createElement('div');
+    root.append(timelineEl);
+    (document.getElementById('content') || document.body).appendChild(root);
+    const controller = createModelWaitController({ getRecord: () => ({ root, timelineEl, finished: false }) });
+    t.after(() => controller.destroy());
+    const said = (name) => root.querySelector(`[data-wait-${name}]`).textContent;
+    // The direct route's row as the host publishes it (ouroboros/model_wait.py `wait`).
+    const member = { model: 'openai-compatible@member::k3.1-pro', connection: 'openai-compatible@member', connection_profile: 'kimi-code',
+        source: '', reason: 'quota', reset_at: '', auto_continue: false, availability_observation: 'unavailable', requires_owner_action: true };
+    let revision = 0;
+    const show = (extra = {}) => controller.observe('task', { model_waits: { 'wait-light': row({ ...member, ...extra, revision: ++revision }) } });
+    show({ refusal_code: 'subscription_window_exhausted' });
+    assert.deepEqual([said('reason'), said('model'), said('reset')], ['Membership usage limit reached', 'k3.1-pro · Kimi Code membership key',
+        'Reset time not reported; check it in Kimi Code Console. Try again after the reset, choose another model, or stop.']);
+    assert.deepEqual([root.querySelector('[data-wait-reason]').dataset.tone, root.querySelector('[data-wait-auto]').parentElement.hidden,
+        root.querySelector('[data-wait-login]').hidden, root.querySelector('[data-wait-change]').hidden], ['warn', true, true, false]);
+    show({ refusal_code: 'subscription_window_exhausted', managed: true });
+    assert.equal(said('reset'), 'Reset time not reported; check it in Kimi Code Console. Try again after the reset, or stop. '
+        + 'Your organization sets this model; only its administrator changes it.');
+    // A 429 without the host's window fact (a credit limit) and another provider's row stay as they were.
+    for (const extra of [{}, { connection_profile: undefined, refusal_code: 'subscription_window_exhausted' }]) {
+        show(extra);
+        assert.deepEqual([said('reason'), said('model')], ['Waiting for provider access', 'k3.1-pro · Configured API access']);
+        assert.match(said('reset'), /^Automatic access checks are unavailable\./);
+    }
+});
+
 test('a requested Settings save that did not land is told only once its wait resolved', () => {
     const resolved = row({ state: 'resolved', role: 'reviewer:one', applied_request_id: 'mine' });
     assert.equal(unsavedPersistenceNotice(resolved, { request_id: 'mine', saved: false }),
@@ -417,6 +448,14 @@ test('live wait -> terminal refusal -> retry live wait transitions cleanly and d
     });
     root.querySelector('[data-wait-settings]').click();
     assert.equal(opened.at(-1), 'accounts/key/openrouter/or-anth');
+
+    // The row's own provider fact survives deletion from Settings.
+    controller.observe('task', {
+        model_waits: { 'wait-1': row({ wait_id: 'wait-1', task_attempt: 1, revision: 2,
+            model: 'openai-compatible@member::k3.1-pro', connection: 'openai-compatible@member',
+            connection_profile: 'kimi-code', reason: 'connection_unavailable', availability_observation: 'unavailable' }) },
+    });
+    assert.match(root.querySelector('[data-wait-reset]').textContent, /This membership key is turned off or removed/);
 
     // 2. Task terminates on attempt 1 with connection_refusal -> mounts dedicated terminal host with Open Accounts and keys.
     record.finished = true;

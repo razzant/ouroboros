@@ -311,6 +311,36 @@ test('the Access step says what a Reviewer tick means under the chosen Access, r
     }, { prepare });
 });
 
+for (const authored of [false, true]) test(`Kimi Code wizard Finish ${authored ? 'keeps the chosen' : 'drops the proposed'} fallback`, { timeout: 3000 }, async () => {
+    const route = 'openai-compatible@membership::k3.1-pro';
+    const fallback = authored ? 'openrouter::fixture/owner-fallback' : BOOTSTRAP.initialState.fallbackModel;
+    const bootstrap = { ...BOOTSTRAP, stepOrder: ['models', 'summary'], initialState: { ...BOOTSTRAP.initialState,
+        connections: [{ kind: 'openai-compatible', name: 'membership', profile: 'kimi-code',
+            base_url: 'https://api.kimi.ai/coding/v1', api_key: 'fixture-membership-only' }],
+        openrouterKey: 'fixture-router-not-a-secret', mainModel: route, fallbackModel: fallback,
+        automaticModels: authored ? [] : ['fallbackModel'] } };
+    let submit, complete;
+    const submitted = new Promise((resolve) => { submit = resolve; });
+    const completed = new Promise((resolve) => { complete = resolve; });
+    const location = { origin: 'http://127.0.0.1:8765', replace: complete };
+    const fetch = async (url, init) => {
+        const path = String(url);
+        const finishing = path === '/api/onboarding/complete';
+        if (finishing) submit(JSON.parse(init.body));
+        const body = finishing ? { ok: true, runtime_mode: 'advanced', restart_required: false } : { items: [], model_sources: [], errors: [] };
+        return { ok: true, status: 200, json: async () => body, text: async () => JSON.stringify(body) };
+    };
+    await withWizard(bootstrap, `kimi-finish=${authored}`, async ({ doc }) => {
+        doc.getElementById('next-btn').fire('click');  // Models → Summary
+        assert.match(doc.getElementById('root').innerHTML, /Start Ouroboros/);
+        doc.getElementById('next-btn').fire('click');
+        const body = await submitted;
+        assert.equal(body.OUROBOROS_MODEL, route);
+        assert.equal(body.OUROBOROS_MODEL_FALLBACKS, authored ? fallback : '');
+        await completed;
+    }, { fetch, location });
+});
+
 test('wizard renders and submits the edited owner draft on Finish', { timeout: 3000 }, async () => {
     // Keep the real contract and input handlers: only start at the model step,
     // after provider access, so this regression needs no subscription service.
@@ -1502,6 +1532,84 @@ test('Summary says what an exhausted subscription quota does, with and without a
     assert.match(partial.budget, /id="budget-gaps"[^>]*>Partly counted: all model roles \(text only, off-peak, USD only\); Web search \(USD only\)\.<\/div>/);
 });
 
+// What the Consciousness step says its wakes spend follows how the draft reaches models: only subscriptions and Kimi Code
+// membership keys (told apart by profile, whatever the key is named) spend quota; any key that bills by use keeps the
+// separate-quota sentence; empty access never reaches the step. A local model beside a subscription is Codex parity.
+test('the Consciousness step names the quota only where subscriptions and membership keys alone pay, and Off stays a choice', async () => {
+    const subscription = JSON.parse(readFileSync(new URL('./fixtures/subscription_setup.json', import.meta.url), 'utf8'));
+    const quota = BOOTSTRAP.consciousnessOffer.words.subscriptionCost.replace(/'/g, '&#39;');
+    const kimi = (extra = {}) => ({ kind: 'openai-compatible', name: 'renamed-key', profile: 'kimi-code',
+        base_url: 'https://api.kimi.ai/coding/v1', api_key: 'fixture-membership-only', ...extra });
+    const local = { localSource: '/models/local-test.gguf', localRoutingMode: 'all' };
+    const fetchFor = (connected, completions) => async (url, init = {}) => {
+        const path = String(url);
+        let body = {};
+        if (path === '/api/model-catalog?view=sources' || path.startsWith('/api/onboarding/model-catalog')) body = subscription.catalog;
+        else if (path === '/api/claudexor/status' && connected) body = subscription.status;
+        else if (localRoute(path, 'status')) body = { status: 'offline', settings_application: stoppedSettingsApplication('offline') };
+        else if (path === '/api/onboarding/complete') { completions?.push(JSON.parse(init.body)); body = { ok: true, runtime_mode: 'advanced', restart_required: false }; }
+        return { ok: true, status: 200, json: async () => body, text: async () => JSON.stringify(body) };
+    };
+    const settle = async () => { for (let i = 0; i < 20; i += 1) await new Promise((resolve) => setImmediate(resolve)); };
+    // Walk Accounts → Next; the page it lands on is the answer.
+    const afterAccounts = async (query, { connected = false, ...initial }) => {
+        let html = '';
+        const bootstrap = { ...BOOTSTRAP, stepOrder: ['accounts', 'consciousness'], initialState: { ...BOOTSTRAP.initialState, ...initial } };
+        await withWizard(bootstrap, `quota-matrix=${query}`, async ({ doc }) => {
+            await settle();
+            doc.getElementById('next-btn').fire('click');
+            await settle();
+            html = doc.getElementById('root').innerHTML;
+        }, { fetch: fetchFor(connected) });
+        return html;
+    };
+    for (const [name, initial, quotaOnly] of [
+        ['Kimi key alone', { connections: [kimi()] }, true],
+        ['Kimi key and a connected subscription', { connections: [kimi()], connected: true }, true],
+        ['a connected subscription alone', { connected: true }, true],
+        ['a subscription beside a local model', { ...local, connected: true }, true],
+        ['Kimi key beside an API key', { connections: [kimi()], openrouterKey: 'fixture-router-not-a-secret' }, false],
+        ['Kimi key beside an API key and a subscription', { connections: [kimi()], openrouterKey: 'fixture-router-not-a-secret', connected: true }, false],
+        ['a turned-off Kimi key beside an API key', { connections: [kimi({ enabled: false })], openrouterKey: 'fixture-router-not-a-secret' }, false],
+        ['a turned-off Kimi key beside a local model', { connections: [kimi({ enabled: false })], ...local }, false],
+        ['a local model alone', local, false],
+        ['an API key alone', { openrouterKey: 'fixture-router-not-a-secret' }, false],
+    ]) {
+        const html = await afterAccounts(name.replace(/\W+/g, '-'), initial);
+        assert.match(html, /data-consciousness-step/, `${name}: the walk reached the step`);
+        assert.equal(html.includes(quota), quotaOnly, `${name}: quota sentence ${quotaOnly ? 'said' : 'not said'}`);
+        assert.equal(html.includes('Subscription quota is separate'), !quotaOnly, `${name}: separate-quota sentence ${quotaOnly ? 'absent' : 'present'}`);
+        assert.match(html, /data-consciousness-choice="on" aria-pressed="true"/, `${name}: On is the default`);
+    }
+    // Empty access keeps Accounts' own gate: Next leaves the step where it is.
+    assert.doesNotMatch(await afterAccounts('quota-matrix-empty', {}), /data-consciousness-step/);
+    // Off is a deliberate choice that Start carries, with a Kimi key as with any other access; untouched, the step starts On.
+    for (const choice of ['on', 'off']) {
+        const completions = [];
+        let buttons = [];
+        const bootstrap = { ...BOOTSTRAP, stepOrder: ['consciousness', 'summary'], initialState: { ...BOOTSTRAP.initialState, connections: [kimi()],
+            mainModel: 'openai-compatible@renamed-key::k3.1-pro', fallbackModel: '', automaticModels: [] } };
+        const prepare = (doc) => {
+            buttons = ['off', 'on'].map((value) => {
+                const button = inertElement();
+                button.getAttribute = (key) => key === 'data-consciousness-choice' ? value : null;
+                return button;
+            });
+            const root = doc.getElementById('root'), others = root.querySelectorAll;
+            root.querySelectorAll = (selector) => selector === '[data-consciousness-choice]' ? buttons : others(selector);
+        };
+        await withWizard(bootstrap, `quota-matrix-choice=${choice}`, async ({ doc }) => {
+            await settle();
+            buttons[choice === 'off' ? 0 : 1].fire('click');
+            doc.getElementById('next-btn').fire('click');   // Consciousness → Summary
+            await settle();
+            doc.getElementById('next-btn').fire('click');   // Start
+            await settle();
+        }, { fetch: fetchFor(false, completions), prepare });
+        assert.equal(completions.at(-1)?.consciousness, choice === 'on', `Start carries ${choice}`);
+    }
+});
+
 // Review r1 (Astra M1): pressing Update on Accounts can bring a catalog row the first preview did not have (Luna). A
 // slot still holding what an earlier preview proposed is asked again, blank, so the next preview proposes from the new
 // catalog and Light moves to Luna; a Main the owner set is sent as set, and nothing is proposed beside it.
@@ -2579,4 +2687,56 @@ test('the Models step takes a Main on a remote engine with no account or key her
     const api = await next('main=api-without-key', 'openai::gpt-x');
     assert.equal(api.said, 'Main uses OpenAI, which has no configured access in this setup.');
     assert.doesNotMatch(api.html, /How far Ouroboros reaches/);
+});
+
+// R4: a Kimi Code membership key alone is quota, like a subscription: Budget does not ask for API limits (a blank one takes
+// the server's default), says how the key waits, and Summary follows. Beside any key that bills by use, or a local model
+// alone, the limits are asked exactly as before.
+test('Budget asks no API limits where a Kimi Code key is the only access, and keeps them beside a metered key', async () => {
+    const route = 'openai-compatible@kimi-code::k3.1-pro';
+    const kimi = (extra = {}) => ({ kind: 'openai-compatible', name: 'kimi-code', label: 'Kimi Code', profile: 'kimi-code',
+        base_url: 'https://api.kimi.ai/coding/v1', api_key: 'fixture-membership-key', ...extra });
+    const fetch = async (url) => {
+        const body = String(url) === '/api/onboarding/complete' ? { ok: true, runtime_mode: 'advanced', restart_required: false }
+            : { items: [], model_sources: [], errors: [] };
+        return { ok: true, status: 200, json: async () => body, text: async () => JSON.stringify(body) };
+    };
+    const settle = async () => { for (let i = 0; i < 20; i += 1) await new Promise((resolve) => setImmediate(resolve)); };
+    const walk = async (name, initial) => {
+        const bootstrap = { ...BOOTSTRAP, stepOrder: ['budget', 'summary'], initialState: { ...BOOTSTRAP.initialState, mainModel: route,
+            fallbackModel: '', automaticModels: [], totalBudget: '', perTaskCostUsd: '', ...initial } };
+        const seen = {};
+        await withWizard(bootstrap, `kimi-budget=${name}`, async ({ doc }) => {
+            await settle();
+            seen.budget = doc.getElementById('root').innerHTML;
+            doc.getElementById('next-btn').fire('click');
+            await settle();
+            seen.after = doc.getElementById('root').innerHTML;
+        }, { fetch });
+        return seen;
+    };
+    const closed = (html) => /<details class="wizard-collapse" data-collapse="api-budget" >/.test(html);
+    const reachedSummary = (html) => /Start Ouroboros/.test(html);
+    const held = (html) => /id="next-btn" type="button" disabled/.test(html) && /id="total-budget"/.test(html);  // Continue stays shut on Budget
+
+    const alone = await walk('alone', { connections: [kimi()] });
+    assert.ok(closed(alone.budget), 'the API limits stand closed');
+    assert.match(alone.budget, /Optional with a membership key/);
+    assert.match(alone.budget, /Kimi Code membership<\/h3>[\s\S]*?Ouroboros knows no price or remaining quota for it[\s\S]*?you try again after the reset/);
+    assert.equal(held(alone.budget), false, 'Continue is open with blank limits');
+    assert.ok(reachedSummary(alone.after), 'blank limits do not stop Continue');
+    assert.match(alone.after, /Waits for you to try again after the reset/);
+    assert.doesNotMatch(alone.after, /Total API budget/);
+
+    const mixed = await walk('mixed', { connections: [kimi()], openrouterKey: 'fixture-router-not-a-secret' });
+    assert.equal(closed(mixed.budget), false, 'beside a metered key the limits stay open');
+    assert.doesNotMatch(mixed.budget, /Optional with a membership key/);
+    assert.match(mixed.budget, /<span class="selection-badge">Required<\/span>/, 'limits that hold Continue are not called optional');
+    assert.ok(held(mixed.budget), 'and blank limits still keep Continue shut');
+    assert.equal(reachedSummary(mixed.after), false);
+
+    const off = await walk('off', { connections: [kimi({ enabled: false })], openrouterKey: 'fixture-router-not-a-secret' });
+    assert.equal(closed(off.budget), false, 'a turned-off Kimi key does not make the budget optional');
+    assert.ok(held(off.budget));
+    assert.equal(reachedSummary(off.after), false);
 });

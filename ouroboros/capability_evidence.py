@@ -1097,21 +1097,13 @@ def _claudexor_metadata_evidence(model: str, base_url: str, headers: Any,
 def _openai_compatible_metadata_window(
     model: str, base_url: str, allow_fetch: bool, api_key: Optional[str] = None, *, provider: str = "", evidence_root=None,
 ) -> int:
-    """The window ``_openai_compatible_metadata_reading`` reads, as a number that names its source."""
-    window, source = _openai_compatible_metadata_reading(model, base_url, allow_fetch, api_key, provider=provider,
-                                                         evidence_root=evidence_root)
-    return MetadataWindow(window, source or SOURCE_PROVIDER_METADATA)
-
-
-def _openai_compatible_metadata_reading(
-    model: str, base_url: str, allow_fetch: bool, api_key: Optional[str] = None, *, provider: str = "", evidence_root=None,
-) -> Tuple[int, str]:
-    """Read through the server owner, binding the key and persistence root here."""
+    """Read through the server owner, binding the key and persistence root here, as a number that names its source."""
     if not allow_fetch or not str(base_url or "").strip() or not str(model or "").strip():
-        return 0, ""
+        return MetadataWindow(0)
     from ouroboros.server_window import read_metadata_window
-    return read_metadata_window(model, base_url, _route_api_key(model) if api_key is None else api_key,
-                                provider=provider, evidence_root=evidence_root or canonical_evidence_root())
+    window, source = read_metadata_window(model, base_url, _route_api_key(model) if api_key is None else api_key,
+                                          provider=provider, evidence_root=evidence_root or canonical_evidence_root())
+    return MetadataWindow(window, source or SOURCE_PROVIDER_METADATA)
 
 
 def _route_api_key(model: str) -> str:
@@ -1212,9 +1204,10 @@ def _probe_window(
             ts=utc_now_iso(), detail="live serving window" if window > 0 else "serving window unknown",
         ), instance_id=getattr(window, "instance_id", "")), "answered" if window > 0 else ""
 
-    cache_key = fp
-    from ouroboros.server_window import ollama_window_request, private_host, read_metadata_window, read_ollama_window
+    from ouroboros.kimi_code import is_kimi_code, metadata_cache_key
+    from ouroboros.server_window import ollama_window_request, private_host, read_bound_metadata_window, read_metadata_window, read_ollama_window
     from ouroboros.llm_ollama import OllamaRouteUnsettledError, OllamaUpgradeRequired
+    cache_key = metadata_cache_key(fp, target, model)
     try:
         native = ollama_window_request(provider, model, base_url, api_key=api_key, headers=headers,
                                        target=target, allow_fetch=allow_fetch, force=force, probes=data.get("probes"))
@@ -1281,8 +1274,11 @@ def _probe_window(
             raise
         except OllamaRouteUnsettledError as exc:
             return CapabilityEvidence(0, STATUS_FAILED, SOURCE_NONE, fp, model, provider, detail=str(exc)), "failed"
-    if native is None and headers and target and provider == "openai-compatible" and private_host(base_url):
-        # A private gateway can route the same model name to a different runner by header.
+    if native is None and is_kimi_code(target):
+        window, source = read_bound_metadata_window(model, target, evidence_root=drive_root)
+        observed_at, stated = utc_now_iso(), [source]
+    elif native is None and headers and target and provider == "openai-compatible" and private_host(base_url):
+        # A private gateway uses the routing headers of its resolved connection.
         window, source = read_metadata_window(model, base_url, target.get("api_key", ""), provider=provider,
                                               evidence_root=drive_root, headers=headers)
         observed_at, stated = utc_now_iso(), [source]
@@ -1347,7 +1343,7 @@ def _probe_window(
         ev = CapabilityEvidence(0, STATUS_UNPROBEABLE, SOURCE_NONE, fp, model, provider, ts=utc_now_iso(),
                                 detail="no provider window metadata; sizing evidence is unknown")
     _store_evidence(drive_root, "probes", cache_key, ev.to_json())
-    return ev, "failed" if ev.status == STATUS_FAILED else ""
+    return ev, "failed" if ev.status == STATUS_FAILED or is_kimi_code(target) else ""  # do not repeat Kimi's read for output
 
 
 def with_role_window(evidence: CapabilityEvidence, window: int) -> CapabilityEvidence:
@@ -1449,9 +1445,13 @@ def probe(drive_root: Any, *, ask: Optional[Dict[str, Any]] = None, target: Opti
     from ouroboros.response_limits import probe_response_limit
 
     from ouroboros.qwencloud import is_qwencloud_target
+    from ouroboros.kimi_code import is_kimi_code
     from ouroboros.server_window import private_host
     if is_qwencloud_target(target):  # its endpoint serves no model list (``ouroboros.qwencloud``): nothing to read
         route["allow_fetch"] = False
+    elif is_kimi_code(target):
+        # The installed app's honest User-Agent goes over HTTP, not into the route's capability identity.
+        route.update(base_url=target["base_url"], api_key=target["api_key"])
     elif target and route["provider"] == "openai-compatible" and private_host(target.get("base_url")):
         if target.get("default_headers"):
             route["headers"] = target["default_headers"]

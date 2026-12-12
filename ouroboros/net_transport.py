@@ -703,6 +703,35 @@ def _keeps_query_after_path(target: Dict[str, Any]) -> bool:
                 and private_host(base_url))
 
 
+def ouroboros_client_headers() -> dict[str, str]:
+    """Our own client identity for routes that ask callers to identify themselves."""
+    from ouroboros import __version__
+
+    return {"User-Agent": f"Ouroboros/{__version__}"}
+
+
+_profiled_client_classes: dict = {}
+
+
+def _profiled_client_class(base):
+    """Do not inherit ambient SDK headers or allow redirects for a bound profile key.
+
+    The SDK rereads OPENAI_CUSTOM_HEADERS and organization/project even in copy/with_options.
+    In particular an ambient Authorization header can replace or duplicate the bound key.
+    """
+    if base not in _profiled_client_classes:
+        class Profiled(base):
+            def __init__(self, **kwargs):
+                super().__init__(**kwargs)
+                if getattr(self._client, "follow_redirects", True):
+                    raise RuntimeError("A profiled client must not follow redirects; nothing was sent")
+                self.organization = self.project = None
+                self._custom_headers = dict(kwargs.get("default_headers") or {})
+
+        _profiled_client_classes[base] = Profiled
+    return _profiled_client_classes[base]
+
+
 def openai_client_class(target: Dict[str, Any], *, async_client: bool = False):
     """The openai SDK client class for ``target``: the SDK's own, its keyless form, its query form, or both.
 
@@ -726,17 +755,24 @@ def openai_client_class(target: Dict[str, Any], *, async_client: bool = False):
     require_endpoint(target)  # a compatible route without its address never reaches the SDK's default host
     require_key(target)
     client = openai.AsyncOpenAI if async_client else openai.OpenAI
-    if target.get("keyless") and not str(target.get("api_key") or "").strip():
+    if _keyless(target):
         keyless = _keyless_client_classes.get(client)
         if keyless is None:
             keyless = _keyless_client_classes[client] = _keyless_client_class(client, async_client)
         client = keyless
-    else:
-        from ouroboros.qwencloud import is_qwencloud_target, qwencloud_client_class
-
-        if is_qwencloud_target(target):
-            client = qwencloud_client_class(client)  # its own key and headers alone, nothing from the SDK's environment
+    elif profiled_client(target):
+        client = _profiled_client_class(client)
     return _queried_client_class(client) if _keeps_query_after_path(target) else client
+
+
+def _keyless(target: Dict[str, Any]) -> bool:
+    return bool(target.get("keyless")) and not str(target.get("api_key") or "").strip()
+
+
+def profiled_client(target: Dict[str, Any]) -> bool:
+    """Whether ``target``'s client is the profiled one, which drops the SDK's environment (``_profiled_client_class``):
+    the one predicate client construction and ``sdk_environment_identity`` share; a keyless target is never it."""
+    return target.get("provider") == "openai-compatible" and bool(target.get("profile")) and not _keyless(target)
 
 
 _SDK_ACCOUNT_ENV = {"organization": "OPENAI_ORG_ID", "project": "OPENAI_PROJECT_ID"}
@@ -773,13 +809,12 @@ def sdk_environment_identity(target: Dict[str, Any]) -> list:
     them as another account or tenant, so a send carrying an attached original goes only when none is listed
     (``vision_media._unbound_transport``); nothing is stripped. Not listed: the direct OpenAI target's own
     organization and project (``openai_sdk_account``), a header the route passes itself (it wins), the
-    ``Authorization`` a keyless endpoint omits from every request, and anything on QwenCloud."""
-    from ouroboros.qwencloud import is_qwencloud_target
-
-    if is_qwencloud_target(target):
-        return []  # its client drops the SDK's environment (``qwencloud.qwencloud_client_class``)
+    ``Authorization`` a keyless endpoint omits from every request, and all of it on a profiled client
+    (``profiled_client``: QwenCloud, Kimi Code)."""
+    if profiled_client(target):
+        return []  # its client drops the SDK's environment (``_profiled_client_class``)
     direct, routed = target.get("sdk_account") is not None, target.get("default_headers") or {}
-    keyless = bool(target.get("keyless")) and not str(target.get("api_key") or "").strip()
+    keyless = _keyless(target)
     added = [] if direct else [name for name in _SDK_ACCOUNT_ENV.values() if name in os.environ]
     for name, _value in _sdk_header_lines():
         lower = name.lower()

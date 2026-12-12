@@ -58,70 +58,9 @@ def qwencloud_address(base_url: Any) -> str:
     return f"https://{host}/compatible-mode/v1"
 
 
-def is_qwencloud_row(row: Mapping[str, Any] | None) -> bool:
-    """A row that carries the profile: a named compatible key chosen as QwenCloud's. Its kind is read as
-    ``provider_connections.find_row`` reads it, without surrounding blanks: a row found as compatible is judged so."""
-    return (isinstance(row, Mapping) and str(row.get("kind") or "").strip() == KIND
-            and str(row.get("profile") or "").strip().lower() == PROFILE)
-
-
-def profile_error(word: Any) -> str:
-    """Why a row's ``profile`` word is no choice, or '': a blank one is none."""
-    return "" if isinstance(word, str) and word.strip().lower() in ("", PROFILE) else f"profile must be {PROFILE}"
-
-
-def qwencloud_row_error(row: Mapping[str, Any]) -> str:
-    """Why a row's ``profile`` may not be saved (``provider_connections.normalize_connections``), or ''."""
-    word = row.get("profile")
-    if error := profile_error(word):
-        return error
-    if not word.strip():
-        return ""
-    if row.get("kind") != KIND:
-        return f"profile {PROFILE} belongs to an OpenAI-compatible key"
-    if not is_qwencloud_payg(row.get("base_url")):
-        return (f"QwenCloud needs a pay-as-you-go Base URL, https://<region>.{HOST}/compatible-mode/v1, where the "
-                f"region is {', '.join(PAYG_REGIONS)}")
-    return ""
-
-
-def canonical_row(row: Mapping[str, Any]) -> dict:
-    """A row as saved: a profile row's word in lower case at its canonical address; a blank word is no profile."""
-    if not str(row.get("profile") or "").strip():
-        return {key: value for key, value in row.items() if key != "profile"}
-    return {**row, "profile": PROFILE, "base_url": qwencloud_address(row.get("base_url"))}
-
-
-def qwencloud_key_moves(before: Mapping[str, Any] | None, after: Mapping[str, Any] | None) -> bool:
-    """Whether a kept key would serve another profile or endpoint than it was saved for, either row being a profile
-    row (two rows of ``kind``/``provider``, ``profile`` and ``base_url``, saved and drafted): a QwenCloud key works
-    only where it was created, so it travels only re-entered, and no other key becomes QwenCloud's by a later choice.
-    A draft address that is no pay-as-you-go one is the save's own refusal (``qwencloud_row_error``), not a move."""
-    def profiled(row: Mapping[str, Any] | None) -> bool:
-        return bool(row) and is_qwencloud_row({**row, "kind": row.get("kind") or row.get("provider")})
-
-    old, new = profiled(before), profiled(after)
-    if not (old or new):
-        return False
-    if old != new:
-        return True
-    target = qwencloud_address((after or {}).get("base_url"))
-    return bool(target) and target != qwencloud_address((before or {}).get("base_url"))
-
-
-def target_profile(provider: Any, get: Any, connection: str = "") -> dict:
-    """What a resolved target carries of its named row's profile (``llm_routing.resolve_target``): ``get`` reads the
-    row, judged by ``is_qwencloud_row`` alone, whose address ``provider_connections.connection_values`` gives in
-    canonical form or refuses; a target that would send elsewhere is refused here too. Its requests follow no
-    redirect: a pay-as-you-go key is sent to that one endpoint, never to another host or region."""
-    if not connection or not is_qwencloud_row({"kind": provider, "profile": get("profile", "")}):
-        return {}
-    base_url = get("base_url", "")
-    if not base_url or qwencloud_address(base_url) != base_url:
-        from ouroboros.llm_attempt import ConnectionUnavailable
-
-        raise ConnectionUnavailable(f"{KIND}@{connection}", "not_a_qwencloud_endpoint")
-    return {"profile": PROFILE, "follow_redirects": False}
+def invalid_address_message() -> str:
+    return (f"QwenCloud needs a pay-as-you-go Base URL, https://<region>.{HOST}/compatible-mode/v1, where the "
+            f"region is {', '.join(PAYG_REGIONS)}")
 
 
 def is_qwencloud_target(target: Mapping[str, Any] | None) -> bool:
@@ -194,27 +133,3 @@ def mark_qwencloud_attempt(exc: BaseException, target: Mapping[str, Any]) -> Non
             exc.qwencloud_attempt = True  # type: ignore[attr-defined]
         except Exception:
             pass
-
-
-def qwencloud_client_class(base):
-    """``base`` for a profile row's target: its requests carry the route's own headers and key and nothing the SDK
-    read from its environment. The SDK lays ``OPENAI_CUSTOM_HEADERS`` over its own ``Authorization`` (the same case
-    replaces the key, another case sends both) and adds ``OPENAI_ORG_ID``/``OPENAI_PROJECT_ID``; ``copy()`` and
-    ``with_options()`` read them again, so every construction here drops them. A client whose HTTP client would
-    follow a redirect is refused as it is built, before any request (``target_profile``)."""
-    cached = _CLIENT_CLASSES.get(base)
-    if cached is None:
-        class QwenCloud(base):
-            def __init__(self, **kwargs):
-                super().__init__(**kwargs)
-                if getattr(self._client, "follow_redirects", True):
-                    raise RuntimeError("QwenCloud's client must not follow redirects; nothing was sent")
-                self.organization = self.project = None
-                self._custom_headers = dict(kwargs.get("default_headers") or {})
-
-        cached = _CLIENT_CLASSES[base] = QwenCloud
-        cached.__name__ = cached.__qualname__ = f"QwenCloud{base.__name__}"
-    return cached
-
-
-_CLIENT_CLASSES: dict[Any, Any] = {}

@@ -23,7 +23,8 @@ import { applyPayload, setMissTransport } from '../modules/i18n.js';
 import { hostLivePage, mountLivePage, settingsShows } from '../modules/live_pages.js';
 import { initSettings } from '../modules/settings.js';
 import { bindSettingRows, readSettings, settingsRow, writeEntry } from '../modules/settings_controls.js';
-import { askOuroboros, beingState, homeAnswers, mountSettingsHome, needRows } from '../modules/settings_home.js';
+import { askOuroboros, beingState, homeAnswers, mountSettingsHome, needRows, searchEntries, searchSettings } from '../modules/settings_home.js';
+import { KIMI_CODE } from '../modules/kimi_code_preset.js';
 import { registerSettingsPage, settingsPageFor } from '../modules/settings_pages.js';
 import { rowById } from '../modules/settings_rows.js';
 import { createStateSnapshotSequencer, readStateSnapshot } from '../modules/state_snapshots.js';
@@ -165,6 +166,22 @@ test('a row answers its fact, says when it was not read, and marks the owner\'s 
     const needy = { enabled: true, servers: [{ enabled: true, tool_count: 1, sign_in: { state: 'needed' } }] };
     assert.deepEqual([homeAnswers({ tools: needy })['page:skills'].owner, answers['page:skills'].owner], [true, false]);
     assert.equal(homeAnswers({ settings: { _meta: {} } }).permissions.text, 'Not reported');
+});
+
+test('the Accounts summary counts membership keys separately', () => {
+    const membership = { id: 'openai-compatible@my-key', kind: 'openai-compatible', name: 'my-key', configured: true };
+    const connections = (rows) => homeAnswers({ settings: { _meta: { connections: rows },
+        OUROBOROS_CONNECTIONS: [{ kind: membership.kind, name: membership.name, profile: 'kimi-code' }] } }).accounts.text;
+    assert.equal(connections([membership]), '1 membership key');
+    assert.equal(connections([membership, { id: 'openai', configured: true }]), '1 API key, 1 membership key');
+});
+
+test('search finds the Kimi Code key behind More providers and opens its page', () => {
+    const entries = searchEntries({ forms: [] });
+    for (const words of ['Kimi Code', 'kimi', 'membership key', 'More providers']) {
+        const hit = searchSettings(words, entries).find((entry) => entry.id === 'door:kimi-code');
+        assert.deepEqual([hit?.to, hit?.name, hit?.where], [KIMI_CODE.path, 'Kimi Code', 'Accounts and keys › More providers'], words);
+    }
 });
 
 test('Host computer and Updates answer on every host: who can open it where the host starts nothing, the version until the status is read', () => {

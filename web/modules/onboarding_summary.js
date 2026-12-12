@@ -11,11 +11,13 @@ import { resolveModelRoleAssignments } from './model_role_values.js';
 import { familyLabels } from './onboarding_agents_step.js';
 import { sourcePresentation } from './harness_presentation.js';
 import { languageBlockHtml } from './settings_language.js';
-import { apiProviderLabel, isLocalFilesystemSource, isSubscriptionSource, processingIntentLabel } from './route_editor_primitives.js';
+import { apiConnections, apiProviderLabel, isLocalFilesystemSource, isSubscriptionSource, processingIntentLabel } from './route_editor_primitives.js';
+import { KIMI_CODE_PAY, kimiCodeSource } from './kimi_code_preset.js';
 import { computerLabel } from './computers.js';
 import { PACKET_ONLY_POOL_WARNING, packetOnlyReviewPool, reviewPoolRows } from './subagents_settings.js';
 
 const trim = (value) => String(value || '').trim();
+const lower = (text) => text.charAt(0).toLowerCase() + text.slice(1);
 const rowsHtml = (rows) => rows.map(([label, value]) => `<div class="summary-kv"><strong>${escapeHtml(label)}</strong><span>${escapeHtml(value)}</span></div>`).join('');
 // The keys a draft can hold, in Accounts' words; a value beside the label replaces «configured».
 const KEY_ROWS = [['anthropicKey', 'Anthropic'], ['zaiKey', 'Z.ai (GLM)'], ['deepseekKey', 'DeepSeek'], ['minimaxKey', 'MiniMax'],
@@ -47,14 +49,17 @@ export function createSummaryStep({ contract = {}, state, consciousness, localSl
     let shownNotes = {};
 
     // One model role as Start saves it. The route's effective lane decides: the local runtime, else the subscription
-    // the full descriptor read names (whether or not it serves this setup), else the API source, always in words.
+    // the full descriptor read names (whether or not it serves this setup), else the API source, always in words; a
+    // Kimi Code key by its name and how it is paid, as the Main composer says it (chat_model_routes.js).
     // `compact` keeps the source, the model and a pinned account: Main's row among the choices.
     function assignment(role, read, localName, compact = false) {
         const { slot, local, source, model, account, inherits, context, processing, inheritedProcessing } = role;
         const remote = source.startsWith('remote:'), subscription = !local && isSubscriptionSource(source);
         const [, engine, ...name] = remote ? source.split(':') : [];
+        const connections = subscription ? [] : apiConnections(read.draft, profiles);
         const provider = subscription ? sourcePresentation(remote ? name.join(':') : source.slice(13), read.sources).label
-            : apiProviderLabel(source, profiles);
+            : kimiCodeSource(source, connections) ? `${apiProviderLabel(source, profiles, connections)} · ${KIMI_CODE_PAY}`
+                : apiProviderLabel(source, profiles);
         const facets = [local ? (localName ? `Local · ${localName}` : 'Local model')
             : [remote && computerLabel(engine), provider, model].filter(Boolean).join(' · ')];
         if (subscription && (account || !compact)) facets.push(account ? `Account: ${account}` : 'Auto rotation');
@@ -97,6 +102,15 @@ export function createSummaryStep({ contract = {}, state, consciousness, localSl
         const roles = resolveModelRoleAssignments(read.draft, slots, localSlot).filter((role) => role.local || role.model);
         const main = roles.find((role) => role.slot === 'main');
         const usesSubscription = roles.some(({ local, source }) => !local && isSubscriptionSource(source));
+        const connections = apiConnections(read.draft, profiles);
+        const usesMembership = roles.some(({ local, source }) => !local && !isSubscriptionSource(source) && kimiCodeSource(source, connections));
+        const fallback = roles.some((role) => role.slot === 'fallback');
+        // Both wait for the reset, but a subscription's own pool is watched and continues by itself; a Kimi Code key is not
+        // watched: the work waits for the owner's Try again (after the Fallback, where one is chosen).
+        const subscriptionWait = fallback ? 'Tries the Fallback, then waits for the reset' : 'Waits for the reset, then continues';
+        const membershipWait = fallback ? 'Tries the Fallback, then waits for you to try again after the reset' : 'Waits for you to try again after the reset';
+        const quotaWait = usesSubscription && usesMembership ? `Subscriptions: ${lower(subscriptionWait)}. Kimi Code key: ${lower(membershipWait)}`
+            : usesMembership ? membershipWait : subscriptionWait;
         const routing = (contract.localRoutingModes || []).find((mode) => mode.value === state.localRoutingMode)?.label || 'Cloud models only';
         return {
             choices: [['Connected access', connected],
@@ -106,10 +120,9 @@ export function createSummaryStep({ contract = {}, state, consciousness, localSl
                 ['Access level', accessLabel(state.runtimeMode)],
                 ...(trim(state.skillsRepoPath) ? [['Skills repo', trim(state.skillsRepoPath)]] : []),
                 ...consciousness.summaryRows()],
-            limits: [...(read.api || !read.subscription ? [['Total API budget', formatUsd2(state.totalBudget)],
+            limits: [...(!read.quota && (read.api || !read.subscription) ? [['Total API budget', formatUsd2(state.totalBudget)],
                 ['Per-task API cap', formatUsd2(state.perTaskCostUsd)]] : []),
-                ...(usesSubscription ? [['When quota runs out', roles.some((role) => role.slot === 'fallback') ? 'Tries the Fallback, then waits for the reset'
-                    : 'Waits for the reset, then continues']] : [])],
+                ...(usesSubscription || usesMembership ? [['When quota runs out', quotaWait]] : [])],
             assignments: [...(read.local ? [['Local routing', routing]] : []),
                 ...slots.map((slot) => [slot.slot === 'consciousness' ? 'Consciousness model' : slot.label.replace(/ Model$/, ''),
                     roles.filter((role) => role.slot === slot.slot).map((role) => assignment(role, read, local.name)).join(' → ') || 'None']),

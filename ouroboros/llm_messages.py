@@ -20,6 +20,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from ouroboros.anthropic_native_custody import custody_private_key, scrub_native_custody
 from ouroboros.context_budget import ROW_ONLY_HOST_KEYS
+from ouroboros.kimi_code import ECHO_OWNER_KEY
 from ouroboros.llm_attempt import _VALID_CACHE_TTLS
 from ouroboros.local_request_pages import paged_rows
 from ouroboros.provider_models import normalize_model_identity
@@ -68,7 +69,7 @@ HOST_ONLY_MESSAGE_KEYS = frozenset({
     "_review_image_id", "_original_image_url", "acceptance_observation", "_acceptance_observation", "review_feedback",
     "_capture_source", "_canonical", "_requested_look", "_media_original", "_tool_answer", "_call_frame_source", "_call_frame_digest",
     "_call_frame_original",
-    DISPLAY_KEY,
+    DISPLAY_KEY, ECHO_OWNER_KEY,
 })
 DELIVERY_MESSAGE_KEYS = frozenset({"_call_frame_source", "_call_frame_digest"})
 # What a string-only role's text blocks are folded with in a send copy (``_copy_messages_with_cache_policy``).
@@ -785,11 +786,13 @@ def strip_empty_sdk_fields(message: Dict[str, Any]) -> Dict[str, Any]:
     """``message`` without the ``SDK_EMPTY_FIELDS`` that are None, in place, returned. A strict server refuses them
     when the message goes back as history: llama-cpp-python 0.3.38's request model answered ``function_call: None``
     with seven validation errors and HTTP 500 on the built-in model's second round. A field with a value (a real
-    ``function_call``, calls) and every other field stay; the response's other parts are not this helper's (a whole
+    ``function_call``, calls) and other fields stay, except the host's echo stamp, which only its receiver writes;
+    the response's other parts are not this helper's (a whole
     ``model_dump(exclude_none=True)`` would also drop usage facts such as ``cached_tokens: None``)."""
     for field in SDK_EMPTY_FIELDS:
         if field in message and message[field] is None:
             del message[field]
+    message.pop(ECHO_OWNER_KEY, None)
     return message
 
 
@@ -976,7 +979,7 @@ class _MessageShapingMixin:
             msg.pop("reasoning", None)
             if not keep_reasoning_details:
                 msg.pop("reasoning_details", None)
-            if not keep_reasoning_content:
+            if msg.pop(ECHO_OWNER_KEY, None) is not None or not keep_reasoning_content:
                 msg.pop("reasoning_content", None)
             msg.pop("response_id", None)
             content = msg.get("content")

@@ -58,11 +58,11 @@ export const modelRoleValue = (row) => row.routeValue || composeModelSource(row.
  *  box later leaves that chain rather than the label read as a network id. '' for every other row: an unticked or
  *  unfinished one stays a choice still to make, and a read value, a saved fallback whose model was erased
  *  (`savedRouteValue`) or a second fallback never takes it. */
-export function localFallbackValue(row, rows) {
+export function localFallbackValue(row, rows, connections = []) {
     if (row.slot.slot !== 'fallback' || row.model || row.savedRouteValue || !row.local || !row.localChosen
         || rows.filter((entry) => entry.slot.slot === 'fallback').length !== 1) return '';
     const main = rows.find((entry) => entry.slot.slot === 'main');
-    return (main && subscriptionSlotDefaults(modelRoleValue(main), '', { localMain: main.local, localFallback: true })?.fallback) || '';
+    return (main && subscriptionSlotDefaults(modelRoleValue(main), '', { localMain: main.local, localFallback: true, connections })?.fallback) || '';
 }
 
 /** The settings document's own record of that choice, read by the server (server_runtime.local_fallback_only). */
