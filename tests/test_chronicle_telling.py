@@ -186,6 +186,7 @@ def test_a_telling_records_the_conversations_it_stands_over_and_what_lies_across
     assert scope["conversations"] == ["github:me:repo.1"] and "across" not in scope
     assert scope["stream_span"] == [positions[sha(issues[0])], positions[sha(issues[1])]]
     assert (scope["ts_span"]["start"], scope["ts_span"]["end"]) == (issues[0]["ts"], issues[1]["ts"])
+    assert scope["rooms"] == {room: {"from": _addr(row), "to": _addr(row)} for room, row in ((i1, issues[0]), (i2, issues[1]))}
     # A held page adds its room's conversation; Main and a Project are their own; no rows taken, no span.
     held = tell(ctx, text="Main's page again.", over=[page])
     assert scope_of(held) == {"conversations": ["main"]}

@@ -253,19 +253,18 @@ class _Lister:
     # --- what each relation holds ---------------------------------------------------------------------
 
     def _under_page(self, record: Dict[str, Any]) -> Tuple[str, List[_Entry]]:
-        covers = record.get("covers") if isinstance(record.get("covers"), dict) else {}
         entries: List[_Entry] = []
         notes: List[str] = []
         counted: List[str] = []
         for room, refs in _rooms_of(record).items():
+            first, last = _bounds(record, room)
             notes += [ref[5:] for ref in refs if str(ref).startswith("note:") and ref[5:] not in notes]
             wanted = {str(ref) for ref in refs if not str(ref).startswith("note:")}
             if not wanted:
                 continue
             try:
                 try:
-                    rows = list(chat_chain.iter_room_rows(self.root, room, from_addr=covers.get("first"),
-                                                          to_addr=covers.get("last")))
+                    rows = list(chat_chain.iter_room_rows(self.root, room, from_addr=first, to_addr=last))
                 except (chat_chain.RowAddressError, ValueError):  # a span bound that no longer resolves: the room whole
                     rows = list(chat_chain.iter_room_rows(self.root, room))
             except StoreError as exc:  # an interval still importing or unreadable: named, never "no rows"
@@ -551,6 +550,17 @@ def _rooms_of(page: Mapping[str, Any]) -> Dict[str, Any]:
     covers = page.get("covers") if isinstance(page.get("covers"), Mapping) else {}
     rooms = covers.get("rooms")
     return dict(rooms) if isinstance(rooms, Mapping) else {str(page.get("room_id")): covers.get("rows") or []}
+
+
+def _bounds(record: Mapping[str, Any], room: str) -> Tuple[Any, Any]:
+    """The first and last row a record seals in ``room``, as it recorded them: a page's ``covers``, a telling's
+    ``over.scope.rooms``; ``(None, None)`` reads the room whole (a telling from before that fact)."""
+    if record.get("kind") != "telling":
+        covers = record.get("covers") if isinstance(record.get("covers"), Mapping) else {}
+        return covers.get("first"), covers.get("last")
+    scope = (record.get("over") or {}).get("scope")
+    held = (scope.get("rooms") or {}).get(room) if isinstance(scope, Mapping) else None
+    return (held.get("from"), held.get("to")) if isinstance(held, Mapping) else (None, None)
 
 
 def _n(count: Any, word: str) -> str:

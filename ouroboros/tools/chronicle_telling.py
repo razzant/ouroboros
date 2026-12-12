@@ -125,7 +125,8 @@ def _scope(root: Path, rooms: Mapping[str, Any], taken: List[Tuple[str, Entry]],
     key ``{to, conversation: true}`` gathers rooms by (``memory_view_conversations.conversation_of`` over the room's
     open rows, else its sealed ones, as the view reads a room); a telling under it gives the ones it recorded.
     ``across``: the records under it that belong to no one conversation, an account and a telling that recorded
-    none (through a telling under it, that one's own). ``ts_span`` and ``stream_span``: of the rows it takes."""
+    none (through a telling under it, that one's own). ``ts_span`` and ``stream_span``: of the rows it takes;
+    ``rooms``: each room's first and last taken row by stored position, the bounds its rows are read back within."""
     from ouroboros import memory_inventory
     from ouroboros.chronicle_store import source_time_span
     from ouroboros.memory_view_conversations import conversation_of
@@ -155,7 +156,9 @@ def _scope(root: Path, rooms: Mapping[str, Any], taken: List[Tuple[str, Entry]],
     entries = [entry for _room, entry in taken]
     return {"conversations": sorted(keys), **({"across": across} if across else {}),
             **({"ts_span": source_time_span(entry[1].get("ts") for entry in entries),
-                "stream_span": [min(entry[2] for entry in entries), max(entry[2] for entry in entries)]} if entries else {})}
+                "stream_span": [min(entry[2] for entry in entries), max(entry[2] for entry in entries)],
+                "rooms": {room: {"from": chat_chain.format_address(held[0][0]), "to": chat_chain.format_address(held[-1][0])}
+                          for room, held in _by_room(taken).items()}} if entries else {})}
 
 
 def _answer(ctx: Any, result: PublishResult, store: ChronicleStore) -> str:
