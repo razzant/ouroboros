@@ -967,8 +967,10 @@ def test_tools_module_imports_no_retired_memory_machinery_and_lazy_domains_stay_
     # Retained source bytes reach D05 through its scoped reader (``recent_tasks.read_scoped_actor_source``), which admits
     # the reading actor before the artifact loader runs. A task page's owner lookups live in chronicle_task_coverage.py:
     # the D15->D17 boundary they cross stays lazy there.
-    lazy = {"tools/chronicle.py": {"ouroboros.dialogue_evidence", "ouroboros.projects_registry",
-                                   "ouroboros.store_bindings", "ouroboros.terminal_projection", "ouroboros.tools.recent_tasks"},
+    # The room, the row expansion and the host stamp live in tools/chronicle_coverage.py with their lazy boundaries.
+    lazy = {"tools/chronicle.py": {"ouroboros.projects_registry", "ouroboros.store_bindings", "ouroboros.tools.recent_tasks"},
+            "tools/chronicle_coverage.py": {"ouroboros.dialogue_evidence", "ouroboros.store_bindings",
+                                            "ouroboros.terminal_projection"},
             "chronicle_task_coverage.py": {"ouroboros.chat_annotations", "ouroboros.project_dialogue",
                                            "ouroboros.projects_registry"}}
     top, nested = {}, {}
@@ -979,7 +981,8 @@ def test_tools_module_imports_no_retired_memory_machinery_and_lazy_domains_stay_
         assert not (top[path] | nested[path]) & forbidden, path
         assert lazy[path] <= nested[path] and not lazy[path] & top[path], path
         assert not top[path] & {"ouroboros.artifacts", "ouroboros.project_dialogue"}, path
-    assert "ouroboros.chronicle_task_coverage" in top["tools/chronicle.py"]  # the facade's page selection is its owner's
+    assert "ouroboros.chronicle_task_coverage" in top["tools/chronicle_coverage.py"]  # a task page's selection is its owner's
+    assert "ouroboros.tools.chronicle" not in top["tools/chronicle_coverage.py"] | nested["tools/chronicle_coverage.py"]
 
 
 def test_the_write_and_read_schemas_carry_account_selection_and_revision():

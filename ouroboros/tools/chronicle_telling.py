@@ -1,7 +1,7 @@
 """``chronicle_write(kind='telling')``: one text that stands in place of what it retells.
 
 The writer names what the telling stands over (``over``): rows of any rooms by the selectors a page takes
-(``tools.chronicle._expand``), earlier records by id, or a room's records that nothing holds. The host turns that
+(``tools.chronicle_coverage._expand``), earlier records by id, or a room's records that nothing holds. The host turns that
 into an exact set before the publication lock, in this order:
 
 1. *One holder.* A row another acting record seals and a record another holds are left, each with its holder's id
@@ -35,8 +35,8 @@ from ouroboros.chronicle_store import ChronicleStore, PublishResult
 from ouroboros.dialogue_provenance import row_class
 from ouroboros.memory_reading import record_of
 from ouroboros.tool_call_log import chronicle_lead_metadata
-from ouroboros.tools.chronicle import (_arg_error, _expand, _published, _quote_resolver, _refused, _room, host_stamp,
-                                       page_room_label)
+from ouroboros.tools.chronicle_coverage import (_arg_error, _expand, _published, _quote_resolver, _refused, _room,
+                                                host_stamp, page_room_label)
 
 Entry = Tuple[Dict[str, Any], Dict[str, Any], int]
 _STANDING = ("page", "part", "legacy", "telling")  # what {tellings_of} lists of a room; an account is named by id

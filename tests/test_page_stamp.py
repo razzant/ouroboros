@@ -308,9 +308,10 @@ def test_the_stamp_body_lives_only_in_terminal_projection_and_host_stamp_delegat
         tree = ast.parse((REPO / relative).read_text(encoding="utf-8"))
         return {node.name for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)}
 
-    tools = (REPO / "ouroboros" / "tools" / "chronicle.py").read_text(encoding="utf-8")
+    tools = (REPO / "ouroboros" / "tools" / "chronicle_coverage.py").read_text(encoding="utf-8")  # ``host_stamp``'s home
     assert {"stamp_facts", "part_stamp", "_stamp_entry", "_result_entry"} <= defined("ouroboros/terminal_projection.py")
-    assert not {"stamp_facts", "part_stamp", "_stamp_entry", "_result_entry"} & defined("ouroboros/tools/chronicle.py")
+    for module in ("ouroboros/tools/chronicle.py", "ouroboros/tools/chronicle_coverage.py"):
+        assert not {"stamp_facts", "part_stamp", "_stamp_entry", "_result_entry"} & defined(module)
     tree = ast.parse(tools)
     host = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "host_stamp")
     lazy = {node.module for node in ast.walk(host) if isinstance(node, ast.ImportFrom)}

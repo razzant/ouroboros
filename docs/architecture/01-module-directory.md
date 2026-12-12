@@ -577,6 +577,7 @@ ouroboros/ — agent core and shared runtime (§6)
     task_retention.py — `set_task_retention` (Keep)
     knowledge.py — topic knowledge files/index
     chronicle.py — `chronicle_write`/`memory_read`/`memory_mark` (`memory_members.py`, via `knowledge.py`), source-paged (§6)
+    chronicle_coverage.py — what the chronicle's writers share: a call's room, the rows its selectors name, host stamp, quote check, typed reply (§6)
     chronicle_telling.py — the telling writer of `chronicle_write`: one holder, the read floor for every author, offers (§6)
     memory_tools.py — `registry.md` tools
     health.py — codebase health tool
