@@ -135,7 +135,8 @@ def story_quote_rows(snapshot):
         story = sorted(snapshot.story, key=lambda r: tuple(r.get("floor_order", (0, 0))))
         snapshot.__dict__["_story_quotes"] = {
             f"quote:{entry['id']}:{n}": {**q, "line": quote_line(q), "carried": True}
-            for entry in story if entry.get("kind") not in ("legacy", "account") and not entry.get("told_by")
+            for entry in story if entry.get("kind") not in ("legacy", "account") and entry.get("scope") != "across"
+            and not entry.get("told_by")  # an account's quotes, and those of a telling across conversations, stay
             for n, q in enumerate(entry.get("quotes") or ()) if q.get("speaker") == "human"}
     return snapshot.__dict__["_story_quotes"]
 

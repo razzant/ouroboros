@@ -67,7 +67,7 @@ def test_a_telling_stands_whole_in_my_story_where_it_was_written_and_the_old_rec
     drawn = block(text, told)
     assert drawn.split("\n")[1] == f"### {entry['label']} · {entry['period']} · telling {told}"
     assert mv._indented(words) in drawn and mv._minute(rows[4]["ts"]) in entry["period"] and mv._minute(rows[5]["ts"]) in entry["period"]
-    assert (f"- stands in place of 2 rows of 1 room; each with its reader, one read below: memory_read(node_id='{told}')"
+    assert (f"- stands in place of 2 rows of 1 room; each with its reader, one read below: memory_read(members=true, node_id='{told}')"
             in drawn.split("\n"))
     # The story's opening lines are the same bytes, and one line about tellings follows them from the first one on.
     assert text.split("\n")[:4] == ["## My story", "", mv._STORY_INTRO, tellings.ORDER_LINE]
@@ -134,7 +134,7 @@ def test_a_continuing_close_takes_its_page_and_rows_out_of_the_view_and_the_top_
     assert f" {earlier}\n" not in text and "An earlier telling of the matter." not in text  # not drawn at the top
     assert block(text, kept) == block(story_before, kept)  # what nothing retells keeps its bytes
     assert (f"- stands in place of 2 rows of 1 room and 1 record; each with its reader, one read below: "
-            f"memory_read(node_id='{ident}')") in block(text, ident)
+            f"memory_read(members=true, node_id='{ident}')") in block(text, ident)
     assert "told through this account" not in text  # no account stands here: the telling's own line counts
     # The room: the rows it took are no longer open; the one it was not shown is; the page left the room's page to
     # the story, and one line says how many of the room's records my telling tells.
@@ -266,8 +266,13 @@ def two_scopes(root):
     read_rows(ctx, 1, rows[2], rows[5])
     read_rows(ctx, alpha, a[0], a[1], "ra")
     inside = tell(ctx, text="Inside one conversation. " + LEFT_OUT * 6, over=[span(rows[2], rows[3])])["node_id"]
-    wide = tell(ctx, text="Across two conversations. " + KEPT * 6, over=[span(rows[4], rows[5]), span(a[0], a[1], alpha)])["node_id"]
+    wide = tell(ctx, text="Across two conversations. " + KEPT * 6, over=[span(rows[4], rows[5]), span(a[0], a[1], alpha)],
+                quotes=[{"address": _addr(rows[4]), "text": "word 4", "speaker": "human"}])["node_id"]
     return page, inside, wide
+
+
+def _addr_of(snapshot, ident):
+    return entry_of(snapshot, ident)["quotes"][0]["address"]
 
 
 def test_a_telling_within_one_conversation_takes_a_pages_forms_at_a_pages_stages_and_one_across_takes_none(tmp_path):
@@ -284,6 +289,8 @@ def test_a_telling_within_one_conversation_takes_a_pages_forms_at_a_pages_stages
 
     # No rung of its own: the same steps at the same stages as the page beside it; across conversations, none.
     assert of(inside) == of(page) == {("F5l", "story_openings"), ("F5", "story_openings")} and of(wide) == set()
+    quote = f"- quote (human, {_addr_of(snapshot, wide)}): word 4"
+    assert quote in block(whole, wide) and not any(ident.startswith(f"quote:{wide}:") for _step, ident in forms)
     # Its lead, then its address, by the forms a page takes.
     lead = mv.render_story(snapshot, mv.FloorLevel((("F5l", (inside, page)),)))
     assert "Inside one conversation." in lead and "A page beside them." in lead and LEFT_OUT.strip() not in lead
@@ -493,7 +500,7 @@ def test_a_tellings_words_are_never_a_works_gist(tmp_path):
 
 # --- readers ------------------------------------------------------------------------------------------------------
 
-def test_the_readers_list_a_telling_what_stands_under_it_and_who_holds_a_record(tmp_path):
+def test_the_readers_list_a_telling_what_stands_under_it_and_who_holds_a_record(tmp_path, monkeypatch):
     from ouroboros.memory_reader import read_memory
     from ouroboros.tools.chronicle import _memory_read
     from tests.test_memory_reading_follows_delivery import read
@@ -543,6 +550,16 @@ def test_the_readers_list_a_telling_what_stands_under_it_and_who_holds_a_record(
     assert f"holds revision {held}" in under and f"memory_read(node_id='{held}', revision='{held}')" in under
     assert f"cites revision {cited}" in under
     assert _memory_read(reader, members=True, node_id=held) == plain["page"]  # a page's own listing is unchanged
+    # Its rows are read back within the bounds its write recorded for each room, never the room whole.
+    from ouroboros import chat_chain
+
+    asked, real = [], chat_chain.iter_room_rows
+    monkeypatch.setattr(chat_chain, "iter_room_rows", lambda root, room, **bounds: (asked.append((str(room), bounds)), real(root, room, **bounds))[1])
+    assert _memory_read(reader, members=True, node_id=told) == under
+    assert asked[:2] == [("1", {"from_addr": _addr(main[3]), "to_addr": _addr(main[4])}),
+                         (alpha, {"from_addr": _addr(a[0]), "to_addr": _addr(a[1])})]
+    assert all(bounds.get("from_addr") and bounds.get("to_addr") for _room, bounds in asked)  # the pages under it too
+    monkeypatch.undo()
     # The view's room facts say that tellings stand over the room's rows.
     assert "; tellings over its rows: 1" in story_of(tmp_path)[2]
     # The extensions' reader returns it as the other story kinds: listed, dated, with what it holds as sources.

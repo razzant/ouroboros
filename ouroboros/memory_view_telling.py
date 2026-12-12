@@ -162,7 +162,8 @@ def lines(entry: Mapping[str, Any]) -> List[str]:
              _n(holds["records"], "record") if holds.get("records") else ""]
     named = [words for words in named if words]
     what = " and ".join([", ".join(named[:-1]), named[-1]] if len(named) > 1 else named) or "nothing it holds now"
-    return [f"- stands in place of {what}; each with its reader, one read below: memory_read(node_id='{entry['id']}')",
+    return [f"- stands in place of {what}; each with its reader, one read below: "
+            f"memory_read(members=true, node_id='{entry['id']}')",
             *change_lines(entry)]
 
 
