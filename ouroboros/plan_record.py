@@ -768,7 +768,8 @@ def _fit(record: Dict[str, Any]) -> Dict[str, Any]:
     return record
 
 
-def _update_plan_record(root: Any, task_id: str, mutator: Callable[[Dict[str, Any]], Optional[Dict[str, Any]]]) -> Dict[str, Any]:
+def _update_plan_record(root: Any, task_id: str, mutator: Callable[[Dict[str, Any]], Optional[Dict[str, Any]]], *,
+                        last_word: Any = None) -> Dict[str, Any]:
     """Strict transactional update without fallback; a mutator returning None leaves the task unwritten."""
     from ouroboros.task_results import STATUS_RUNNING, validate_task_id
 
@@ -786,7 +787,7 @@ def _update_plan_record(root: Any, task_id: str, mutator: Callable[[Dict[str, An
         })
 
     try:
-        updated = patch_document(root, task_id, _merge)
+        updated = patch_document(root, task_id, _merge, last_word=last_word)
     except StoreError as exc:
         raise PlanRecordInvalid(f"PLAN_RECORD_UNAVAILABLE: {exc}") from exc
     return validate_record(updated.get(PLAN_RECORD_KEY))
@@ -899,10 +900,14 @@ def participant_patch(participant: Mapping[str, Any], facts: Mapping[str, Any]) 
 
 
 def update_participant(root: Any, task_id: str, *, ask_id: str, seat_id: str, facts: Mapping[str, Any], checkpoint: bool = False,
-                       retry_key: str = "") -> Dict[str, Any]:
+                       retry_key: str = "", on_reply: Any = None) -> Dict[str, Any]:
     """Merge observations under the record lock; a checkpoint binds the start compare-and-set.
-    A write of a dispatch (``retry_key``) whose ask is gone or now another's writes nothing; its start is refused."""
+    A replaced dispatch writes nothing. ``on_reply(txn, current)`` stages the duty in the same write
+    that accepts a pending seat's retained reply."""
+    accepted = False
+
     def _merge(record: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        nonlocal accepted
         ask = next((a for a in record.get("asks", []) if str(a.get("ask_id") or "") == str(ask_id)), None)
         if retry_key and (ask is None or not same_dispatch(ask, retry_key)):
             if checkpoint:
@@ -917,11 +922,19 @@ def update_participant(root: Any, task_id: str, *, ask_id: str, seat_id: str, fa
             raise PlanRecordInvalid(f"PLAN_RECORD_INVALID: invocation conflicts with seat {seat_id!r} in ask {ask_id!r}")
         if not (updates := facts if checkpoint else participant_patch(participant, facts)):
             return None  # includes another collector winning after the unlocked read
+        if (ref := updates.get("reply_ref")) and ref == participant.get("reply_ref"):
+            updates = {k: v for k, v in updates.items() if k != "answered_at"}  # one acceptance date for the same source
+        accepted = bool(on_reply is not None and participant["status"] == "pending" and updates.get("reply_ref"))
         participant.update(copy.deepcopy(dict(updates)))
         _ask_panel_outcomes(ask)
         return record
 
-    return _update_plan_record(root, task_id, _merge)
+    def owe(txn, current, updated):
+        if accepted:
+            on_reply(txn, current)
+        return updated
+
+    return _update_plan_record(root, task_id, _merge, last_word=owe if on_reply is not None else None)
 
 
 _STOPPED_FACT_KEYS = ("reply", "parse_error", "error", "failure_code", "reset_at", "http_status", "transport_status",

@@ -10,11 +10,13 @@ history) persists the full source first, then calls ``publish_late_review`` once
 publication with immutable facts: no live context, no clock.
 
 The publication becomes ONE chronicle ``mark`` signed by the host (``LATE_REVIEW_OPERATION``)
-in the room the memory view reads for that work: the room ``dialogue_evidence.own_room_chat``
+in the room the memory view reads for that work: the room ``owning_room``
 proves (a project binding, the chat, its ancestors) when it is Main, a registered Project room
 or the conversation of Presence-bound work. Another transport chat, the hidden partition or no
-chat is never guessed into Main: no mark is placed (``not_activated``) and the full source stays
-retained. The mark id is the publication's, so a repeat is ``unchanged``, a released mark stays
+chat is never guessed into Main: a proven absence is one mark in the on-demand list, without
+review prose. The active mark can acquire a proven room and its retained excerpt; release and
+placement use the same Chronicle journal, never the retry store. The mark id is the publication's,
+so a repeat is ``unchanged``, a released mark stays
 released (the journal replays the release after index loss) and the same id with other facts is
 a ``conflict`` that writes nothing. The text is the writer's own words, each line and the whole
 bounded with a disclosed omission (``utils.truncate_within_limit``); the target is the retained
@@ -24,7 +26,7 @@ names another reader (``source_read``).
 ``memory_view`` shows its words only in that room; every integrating start counts the others in
 its waiting line (``memory_waiting``: how many, in how many rooms, the oldest) and
 ``memory_read(room_id='late_reviews')`` lists them by room and work. Only the integrating mind
-releases it, with a reason (``chronicle_store._rule_mark_release``). Showing it, a tool read or a
+releases it, with a reason (``chronicle_store._rule_mark_change``). Showing it, a tool read or a
 mailbox acknowledgement of a notice is not that release.
 
 A left wave's mark also keeps what its record said when it was published (``review.outcome``, from
@@ -49,9 +51,8 @@ longer collect it is that same producer duty, derived by the pass rather than wr
 (``review_owner_custody.settle_uncollected_reviews``). The off-loop maintenance pass replays those
 rows (``replay_owed_late_reviews``); a placed, unchanged or released mark discharges the row, so a
 replay can neither duplicate nor resurrect it, and a mark id that names another kind of mark
-(``conflict``) discharges nothing. A plan
-reply needs no row of its own: its ask records which seats are still pending, so the maintenance child job
-collects ended tasks' pending seats at $0 (``_collect_ended_plan_asks``).
+(``conflict``) discharges nothing. A plan ask's pending seat is its collection duty at $0
+(``_collect_ended_plan_asks``); accepting a reply stages the publisher's end or placement duty in the same write.
 """
 from __future__ import annotations
 
@@ -60,10 +61,9 @@ import json
 import logging
 import pathlib
 import sqlite3
-from types import SimpleNamespace
 from typing import Any, Dict, Mapping, NamedTuple, Optional
 
-from ouroboros.chronicle_store import LATE_REVIEW_OPERATION, ChronicleStore
+from ouroboros.chronicle_store import LATE_REVIEW_OPERATION, ChronicleStore, is_late_review_mark
 from ouroboros.contracts.chat_id_policy import HIDDEN_CHAT_ID, WEB_UI_CHAT_ID, is_a2a_chat_id
 from ouroboros.utils import truncate_within_limit
 
@@ -77,12 +77,13 @@ LINE_LIMIT = 800  # one line of the writer's words
 TEXT_LIMIT = 4000  # the whole mark: the view never degrades a mark, so the bound is set here
 OWED_SET = "late_review_marks"  # owner-held rows: id -> {record, status? | left_review, after_end?}
 # A publication no mark holds yet stays owed as its frozen record, status beside it: a store that could not serve, an
-# owning room not proven (never guessed into another room) or memory not activated. A later replay places it.
+# unread authority or inactive memory. Old ``not_activated`` rows replay by their original source.
 KEPT_OWED = frozenset({"failed", "not_activated", "memory_not_activated"})
+_AUTHORITY_READ_ERRORS = (OSError, ValueError, RuntimeError, sqlite3.Error)
 
 
 class LateReviewMark(NamedTuple):
-    """``saved``, ``unchanged``, ``not_activated`` (the owning room is not proven), ``memory_not_activated``,
+    """``saved`` or ``unchanged`` (with or without a room), ``memory_not_activated``,
     ``conflict``, ``invalid``, ``owed`` (kept for after its author ended) or ``failed`` (an I/O or lock
     failure: the publication stays owed)."""
     status: str
@@ -97,22 +98,26 @@ def late_review_mark_id(surface: str, task_id: str, publication_id: str) -> str:
 
 
 def owning_room(drive_root: Any, task_id: str, chat_id: Any) -> Optional[str]:
-    """The room the view reads for this work when its ownership is proven, else ``None`` (never a guessed Main)."""
-    from ouroboros.dialogue_evidence import own_room_chat, task_room_record  # D15->D06 is lazy-only
+    """Proven room or proven lack of one; a failed authority read raises, never guessing Main."""
     from ouroboros.dialogue_provenance import presence_record_binding
-    from ouroboros.memory_inventory import membership_facts
+    from ouroboros.projects_registry import RoomResolver, list_reserved_projects
+    from ouroboros.task_results import load_task_result
 
-    try:
-        own = own_room_chat(SimpleNamespace(task_id=task_id, task_metadata={}, current_chat_id=chat_id), drive_root)
-    except (TypeError, ValueError):
-        return None
+    task = load_task_result(drive_root, task_id, strict=True) or {}
+    rooms = RoomResolver(drive_root, strict=True)
+    if bound := rooms(task_id, task.get("parent_task_id"), task.get("root_task_id")):
+        return str(bound)
+    own = next((value for value in (chat_id, task.get("chat_id")) if value not in (None, "")), None)
     if own is None:
+        for ancestor in (task.get("parent_task_id"), task.get("root_task_id")):
+            if ancestor and (own := rooms.lineage(ancestor).get("chat_id")) is not None:
+                break
+    if own is None or (own := int(own)) == HIDDEN_CHAT_ID or is_a2a_chat_id(own):
         return None
-    if own == WEB_UI_CHAT_ID or own in membership_facts(drive_root).project_chat_ids:
+    if own == WEB_UI_CHAT_ID or presence_record_binding(task):
         return str(own)
-    presence = (own != HIDDEN_CHAT_ID and not is_a2a_chat_id(own)
-                and presence_record_binding(task_room_record(drive_root, task_id)))
-    return str(own) if presence else None
+    projects = list_reserved_projects(drive_root, strict=True, require_readable=True)
+    return str(own) if any(own == row["chat_id"] for row in projects) else None
 
 
 def _facts(record: Any) -> Dict[str, Any]:
@@ -164,7 +169,36 @@ def _mark(mark_id: str, room: str, facts: Mapping[str, Any]) -> Dict[str, Any]:
             "review": {"surface": facts["surface"], "task_id": facts["task_id"],
                        "publication_id": facts["publication_id"], "settled_at": facts["settled_at"],
                        "subject": facts["subject"], "source_read": facts.get("source_read"),
+                       **({"publication_sha256": _publication_digest(facts)} if facts.get("settlement_source_sha256") else {}),
                        **({"outcome": outcome} if isinstance(outcome, dict) else {})}}
+
+
+def _roomless_mark(root, mark, facts):
+    """Keep ordinary readers free of unplaced review prose. Retain the exact future room excerpt by hash."""
+    from ouroboros.artifacts import LATE_REVIEW_PLACEMENT_PREFIX, store_actor_source_bytes
+
+    ref = store_actor_source_bytes(root, facts["task_id"], category="context_checkpoints",
+                                   source_id=f"{LATE_REVIEW_PLACEMENT_PREFIX}{mark['id']}", data=mark["text"].encode(), extension="txt")
+    notice = _text({**facts, "lines": ["Read the retained source for the feedback."], "subject": {}})
+    return {**mark, "text": notice, "review": {**mark["review"], "placement_text": ref, "chat_id": facts.get("chat_id"),
+                                                 "publication_sha256": _publication_digest(facts)}}
+
+
+def _publication_digest(facts):
+    body = {key: value for key, value in facts.items() if key not in ("chat_id", "room_id", "settled_at")}
+    if body.get("settlement_source_sha256"):
+        # The producer supplies equivalence over its exact source except for mutable bookkeeping.
+        body["source_ref"] = {k: v for k, v in body["source_ref"].items() if k not in ("path", "sha256", "size", "read")}
+    return hashlib.sha256(json.dumps(body, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
+
+def _same_date(a, b):
+    return not a or not b or a == b  # an old producer could omit its settlement date
+
+
+def _same_publication(left, right):
+    return (_publication_digest(_facts(left)) == _publication_digest(right)
+            and _same_date(left.get("settled_at"), right["settled_at"]))
 
 
 def outcome_facts(record: Any) -> Optional[Dict[str, Any]]:
@@ -326,20 +360,18 @@ def publish_late_review(drive_root: Any, record: Mapping[str, Any]) -> LateRevie
     its verdict clause, then one line per seat of the whole roster, pending and unknown seats included),
     ``subject`` (scalar identity of what the reviewers read), ``source_ref`` (the retained full source),
     optional ``source_read``, ``settled_at`` and the writer's already-proven ``room_id`` (frozen with its source).
+    A left wave's ``settlement_source_sha256`` compares its source without the attempt's mutable phase/status,
+    leaving the exact source_ref intact.
     """
     try:
         facts = _facts(record)
     except ValueError as exc:
         return LateReviewMark("invalid", detail=str(exc))
     mark_id = late_review_mark_id(facts["surface"], facts["task_id"], facts["publication_id"])
-    if facts["surface"] == "result" and facts["subject"].get("record_id"):
-        try:
-            resolve_pending_result_review(drive_root, facts["task_id"], str(facts["subject"]["record_id"]))
-        except Exception:  # the mark still carries the verdict; the stored outcome keeps its warning
-            log.warning("late result review %s of task %s could not update its outcome", facts["publication_id"],
-                        facts["task_id"], exc_info=True)
     try:
         outcome = _publish(pathlib.Path(drive_root), mark_id, facts)
+        if outcome.status in {"saved", "unchanged"}:
+            _resolve_result(drive_root, facts)
     except Exception as exc:  # a store that cannot serve (StoreError, …): the publication stays owed
         outcome = LateReviewMark("failed", mark_id, "", f"{type(exc).__name__}: {exc}")
     if outcome.status in KEPT_OWED:  # warned when its frozen row is written (or refused), not on unchanged passes
@@ -353,7 +385,7 @@ def publish_late_review(drive_root: Any, record: Mapping[str, Any]) -> LateRevie
         log.warning("late review %s of task %s kept no mark in view: %s (%s)", facts["publication_id"],
                     facts["task_id"], outcome.status, outcome.detail)
     if outcome.status not in KEPT_OWED | {"conflict"}:  # a mark-id collision deletes nothing: the row keeps its facts
-        _owed(drive_root, mark_id, None)
+        _owed(drive_root, mark_id, None, publication=facts)
     return outcome
 
 
@@ -368,13 +400,30 @@ def _keep_owed(drive_root: Any, mark_id: str, row: Dict[str, Any]) -> Optional[b
                 return False
     except Exception:
         log.debug("owed late review %s unreadable before it is kept", mark_id, exc_info=True)
-    return True if _owed(drive_root, mark_id, row) else None
+    try:
+        with store.open_store(drive_root, write=True) as txn:
+            held = txn.get_row(OWED_SET, mark_id) or {}
+            if isinstance(held.get("record"), dict):
+                return False  # the first retained publication owns this id, even on a failed attempt
+            if isinstance(held.get("plan_end_check"), dict) and not (
+                    isinstance(row.get("record"), dict) and _same_publication(held["plan_end_check"], row["record"])):
+                return False  # replace a check only with confirmation of those same words
+            txn.put_row(OWED_SET, mark_id, row)
+        return True
+    except Exception:
+        log.warning("late review %s: its owed row could not be kept", mark_id, exc_info=True)
+        return None
 
 
 # The objective keys ``outcomes._objective_axis`` derives from the review axis; any other key on the objective (its
 # ``warning``/``warnings``: ``receipt_absent``, custody) is another producer's independent fact, and so is one of these
 # keys another producer set over that derivation (a publication receipt veto, deferred child results, delivery control).
 _REVIEW_DERIVED_OBJECTIVE = frozenset({"status", "source", "review_status", "reason", "outcome_tier"})
+
+
+def _resolve_result(root, review):
+    if review.get("surface") == "result" and (record_id := review["subject"].get("record_id")):
+        resolve_pending_result_review(root, review["task_id"], str(record_id))
 
 
 def _pending_review(row: Mapping[str, Any], record_id: str) -> tuple:
@@ -400,7 +449,7 @@ def resolve_pending_result_review(drive_root: Any, task_id: str, record_id: str)
     from ouroboros.outcomes import _objective_axis
     from ouroboros.task_results import _TRULY_TERMINAL_STATUSES, write_task_result
 
-    row = ended_task_row(drive_root, task_id) or {}
+    row = ended_task_row(drive_root, task_id, strict=True) or {}
     if not _pending_review(row, record_id)[2]:
         return False
     record = ledger.load_record(drive_root, record_id) or {}
@@ -553,6 +602,47 @@ def announce_current_outcome(drive_root: Any, task_id: str, record_id: str, subj
     return event
 
 
+def plan_reply_placement(root, task_id):
+    """Freeze available authority before the plan writes its reply. Room failure never vetoes that write."""
+    try:
+        ended = ended_task_row(root, task_id, strict=True)
+    except _AUTHORITY_READ_ERRORS:
+        return None  # recheck at settlement
+    if ended is None:
+        return None
+    chat = ended.get("chat_id")
+    try:
+        return owning_room(root, task_id, chat) or "", chat
+    except _AUTHORITY_READ_ERRORS:
+        return None, chat  # proven end, unread room: the publisher retries placement
+
+
+def stage_plan_reply(txn, current, record, placement):
+    """In the reply's transaction, keep its exact publication or its as-yet unclassified delivery."""
+    from ouroboros.task_results import _TRULY_TERMINAL_STATUSES
+
+    ended = current.get("status") in _TRULY_TERMINAL_STATUSES
+    delivery = ("recorded after its task ended" if ended else
+                "receipt by its author while the task was active was not confirmed")
+    head, *rest = record["lines"]
+    facts = _facts({**record, "lines": [f"{head}, {delivery}: advice for whoever continues this work, "
+                                       "not a verdict; it holds nothing.", *rest]})
+    mark_id = late_review_mark_id(facts["surface"], facts["task_id"], facts["publication_id"])
+    if txn.get_row(OWED_SET, mark_id) is not None:
+        return None  # never replace another retained publication
+    if ended:
+        chat = current.get("chat_id")
+        facts.update(chat_id=chat, room_id=placement[0] if placement is not None and placement[1] == chat else None)
+    duty = {"record" if ended else "plan_end_check": facts}
+    txn.put_row(OWED_SET, mark_id, duty)
+    return mark_id, duty
+
+
+def finish_plan_reply(root, mark_id, duty):
+    """Try delivery after commit; maintenance can replay the same durable duty."""
+    _settle_owed(root, mark_id, duty)
+
+
 def owe_late_review(drive_root: Any, record: Mapping[str, Any]) -> LateReviewMark:
     """Keep one late review owed until its author's task ended, then publish it (``replay_owed_late_reviews``).
 
@@ -573,15 +663,16 @@ def owe_late_review(drive_root: Any, record: Mapping[str, Any]) -> LateReviewMar
 def replay_settled_late_review(drive_root: Any, mark_id: str) -> Optional[LateReviewMark]:
     """After task end, reuse a publication's frozen source/room instead of composing it from changed facts."""
     from ouroboros import store
-    from ouroboros.chronicle_store import is_late_review_mark
-
     try:
         mark = ChronicleStore(drive_root).get(mark_id)  # includes released marks: a replay cannot resurrect one
-        if mark is not None:  # the caller discharges an ``unchanged`` duty once its wave closed; a ``conflict`` keeps it
-            return LateReviewMark("unchanged" if is_late_review_mark(mark) else "conflict", mark_id, mark.get("room_id", ""))
+        if mark is not None:
+            if not is_late_review_mark(mark):
+                return LateReviewMark("conflict", mark_id, mark.get("room_id", ""))
+            _resolve_result(drive_root, mark["review"])
+            return LateReviewMark("unchanged", mark_id, mark.get("room_id", ""))
         with store.open_store(drive_root, write=False) as txn:
             owed = txn.get_row(OWED_SET, mark_id) or {}
-    except (OSError, ValueError, TimeoutError, sqlite3.Error) as exc:
+    except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
         return LateReviewMark("failed", mark_id, "", f"frozen settlement unreadable: {type(exc).__name__}: {exc}")
     return publish_late_review(drive_root, owed["record"]) if isinstance(owed.get("record"), dict) else None
 
@@ -617,6 +708,7 @@ def replay_owed_late_reviews(drive_root: Any, *, stop: Any = None) -> Dict[str, 
     from ouroboros import store  # D15->D17 is lazy-only
 
     report = {"settled": 0, "waiting": 0, "retired": 0, "failed": 0}
+    _place_roomless(ChronicleStore(drive_root), stop)
     try:
         with store.open_store(drive_root, write=False) as txn:
             rows = txn.set_rows(OWED_SET)
@@ -626,7 +718,7 @@ def replay_owed_late_reviews(drive_root: Any, *, stop: Any = None) -> Dict[str, 
     for duty_id, row in rows.items():
         if stop is not None and stop():
             break
-        duty = next((row[key] for key in ("record", "left_review") if isinstance(row.get(key), dict)), None)
+        duty = next((row[key] for key in ("record", "left_review", "plan_end_check") if isinstance(row.get(key), dict)), None)
         if duty is None:
             report["retired"] += _owed(drive_root, duty_id, None)
         elif row.get("after_end") and not _author_gone(drive_root, duty, row):
@@ -639,6 +731,34 @@ def replay_owed_late_reviews(drive_root: Any, *, stop: Any = None) -> Dict[str, 
         for status, count in settle_uncollected_reviews(drive_root, rows, stop=stop).items():
             report[status] += count
     return report
+
+
+def _place_roomless(chronicle, stop):
+    """Check only active unplaced marks. Read room and excerpt before the Chronicle lock; release may win."""
+    from ouroboros.artifacts import read_actor_source_bytes
+
+    if (stop and stop()) or not chronicle.log_path.is_file():
+        return
+    try:
+        marks = chronicle.active_marks("", include_global=False)
+    except (OSError, ValueError, sqlite3.Error):
+        log.warning("roomless late reviews unreadable; their placement stays pending", exc_info=True)
+        return
+    for mark in marks:
+        if stop and stop():
+            return
+        if not is_late_review_mark(mark) or not (ref := mark["review"].get("placement_text")):
+            continue
+        review = mark["review"]
+        try:
+            if room := owning_room(chronicle.data_root, review["task_id"], review.get("chat_id")):
+                text = read_actor_source_bytes(chronicle.data_root, review["task_id"], ref).decode()
+                result = chronicle.publish([{"kind": "mark_place", "target_id": mark["id"], "room_id": room,
+                                             "author": mark["author"], "text": text}])
+                if not result.ok and result.reason != "target_missing":
+                    log.warning("late review %s placement refused: %s", mark["id"], result.detail)
+        except (OSError, ValueError, RuntimeError, sqlite3.Error):
+            log.debug("late review %s placement deferred", mark["id"], exc_info=True)
 
 
 def _collect_ended_plan_asks(drive_root: Any, stop: Any, *, candidates=None, on_examined=None) -> int:
@@ -681,6 +801,24 @@ def _settle_owed(drive_root: Any, duty_id: str, row: Mapping[str, Any], stop: An
     try:
         if isinstance(row.get("record"), dict):
             status = publish_late_review(drive_root, row["record"]).status
+        elif isinstance(row.get("plan_end_check"), dict):
+            from ouroboros import store
+            from ouroboros.task_results import _TRULY_TERMINAL_STATUSES
+
+            record = row["plan_end_check"]
+            with store.open_store(drive_root, write=True) as txn:
+                held = txn.get_row(OWED_SET, duty_id)
+                if held != row:
+                    return "waiting" if held is not None else "settled"
+                task_status = txn.row(record["task_id"], "status")
+                if not task_status:
+                    return "waiting"  # absence is not evidence of a live or ended author
+                if task_status not in _TRULY_TERMINAL_STATUSES:
+                    txn.delete_row(OWED_SET, duty_id)  # the live task has its ordinary plan reply
+                    return "retired"
+                row = {"record": record}  # freeze the observed end before Chronicle or placement can fail
+                txn.put_row(OWED_SET, duty_id, row)
+            status = publish_late_review(drive_root, record).status
         else:
             from ouroboros.review_pause import settle_left_review  # D15->D06 is lazy-only
 
@@ -692,11 +830,12 @@ def _settle_owed(drive_root: Any, duty_id: str, row: Mapping[str, Any], stop: An
         return status
     if status in KEPT_OWED or status == "conflict":
         return "waiting"  # its frozen publication, or a mark-id collision, keeps the row owed
-    _owed(drive_root, duty_id, None)  # a placed, unchanged, released or invalid outcome discharges it
+    _owed(drive_root, duty_id, None, expected=row)  # a concurrent writer's newer duty is not this one
     return "settled"
 
 
-def _owed(drive_root: Any, mark_id: str, row: Optional[Dict[str, Any]], *, replace: bool = True) -> bool:
+def _owed(drive_root: Any, mark_id: str, row: Optional[Dict[str, Any]], *, replace: bool = True,
+          expected=None, publication=None) -> bool:
     """Write (``row``) or discharge (``None``) one owed publication; False when the store refused."""
     from ouroboros import store  # D15->D17 is lazy-only
 
@@ -706,9 +845,13 @@ def _owed(drive_root: Any, mark_id: str, row: Optional[Dict[str, Any]], *, repla
                 if txn.get_row(OWED_SET, mark_id) is None:
                     return True
         with store.open_store(drive_root, write=True) as txn:
+            held = txn.get_row(OWED_SET, mark_id)
+            frozen = (held or {}).get("record") or (held or {}).get("plan_end_check")
             if row is None:
-                txn.delete_row(OWED_SET, mark_id)
-            elif replace or txn.get_row(OWED_SET, mark_id) is None:
+                if ((expected is None or held == expected) and (publication is None or not isinstance(frozen, dict)
+                        or _same_publication(frozen, publication))):
+                    txn.delete_row(OWED_SET, mark_id)
+            elif held is None or replace and not isinstance(frozen, dict):
                 txn.put_row(OWED_SET, mark_id, row)
         return True
     except Exception:
@@ -738,7 +881,7 @@ def ended_task_row(drive_root: Any, task_id: str, *, strict: bool = False) -> Op
     from ouroboros.task_results import _TRULY_TERMINAL_STATUSES, load_task_result  # D15->D17 is lazy-only
 
     try:
-        row = load_task_result(drive_root, task_id) or {}
+        row = load_task_result(drive_root, task_id, strict=strict) or {}
     except Exception:
         if strict:
             raise
@@ -748,14 +891,10 @@ def ended_task_row(drive_root: Any, task_id: str, *, strict: bool = False) -> Op
 
 
 def _publish(root: pathlib.Path, mark_id: str, facts: Mapping[str, Any]) -> LateReviewMark:
-    try:
-        room = facts["room_id"] if "room_id" in facts else owning_room(root, facts["task_id"], facts.get("chat_id"))
-    except (OSError, ValueError, sqlite3.Error) as exc:  # an unreadable binding or Project registry
-        return LateReviewMark("failed", mark_id, "", f"owning room unreadable: {type(exc).__name__}: {exc}")
+    room = facts.get("room_id")
     if room is None:
-        return LateReviewMark("not_activated", mark_id, "", (
-            f"the room owning chat {facts.get('chat_id')!r} of task {facts['task_id']} is not proven; no mark is "
-            f"placed and the full source stays retained at {facts['source_ref']['path']}"))
+        room = owning_room(root, facts["task_id"], facts.get("chat_id"))
+    room = room or ""
     try:
         store = ChronicleStore(root)
         receipt = store.ensure_activated()
@@ -763,12 +902,23 @@ def _publish(root: pathlib.Path, mark_id: str, facts: Mapping[str, Any]) -> Late
             kind = str((receipt or {}).get("kind") or "import_failed")
             return LateReviewMark("failed" if kind == "import_pending" else "memory_not_activated", mark_id, room,
                                   f"{kind}: {(receipt or {}).get('reason') or 'no activation receipt'}")
-        result = store.publish([_mark(mark_id, room, facts)])
+        mark = _mark(mark_id, room, facts)
+        if not room:
+            mark = _roomless_mark(root, mark, facts)
+        result = store.publish([mark])
     except (OSError, TimeoutError, sqlite3.Error) as exc:
         return LateReviewMark("failed", mark_id, room, f"{type(exc).__name__}: {exc}")
     except ValueError as exc:  # the store's own refusal to open its journal
         return LateReviewMark("memory_not_activated", mark_id, room, f"{type(exc).__name__}: {exc}")
     if result.ok:
         return LateReviewMark(result.reason, mark_id, room)
-    return LateReviewMark("conflict" if result.detail.startswith("identity collision") else "invalid", mark_id, room,
-                          f"{result.reason}: {result.detail}")
+    collision = result.detail.startswith("identity collision")
+    if collision:
+        original = store.get(mark_id) or {}
+        kept = original.get("review") or {}
+        if (is_late_review_mark(original) and kept.get("publication_sha256") == _publication_digest(facts)
+                and _same_date(kept.get("settled_at"), facts["settled_at"])
+                and (kept.get("placement_text") or original.get("room_id") == room)):
+            # Keep the first mark's exact source, including when released. Placement belongs to the active index.
+            return LateReviewMark("unchanged", mark_id, original.get("room_id", ""))
+    return LateReviewMark("conflict" if collision else "invalid", mark_id, room, f"{result.reason}: {result.detail}")

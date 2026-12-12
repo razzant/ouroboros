@@ -52,7 +52,7 @@ import os
 import pathlib
 import sqlite3
 import uuid
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from contextvars import ContextVar
 from typing import Any, Callable, Dict, Iterable, List, Mapping, NamedTuple, Optional, Tuple
 
@@ -63,9 +63,9 @@ from ouroboros.platform_layer import (acquire_exclusive_file_lock, kernel_file_l
                                       release_exclusive_file_lock)
 from ouroboros.utils import append_jsonl, assert_test_data_path, utc_now_iso
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 KINDS = frozenset({"page", "part", "note", "correction", "decision", "mark", "mark_view", "mark_release",
-                   "legacy", "gap", "activation", "account", "selection"})
+                   "mark_place", "legacy", "gap", "activation", "account", "selection"})
 AUTHOR_KINDS = frozenset({"mind", "helper", "host", "legacy_helper", "source_author"})
 STORY_KINDS = ("page", "part", "note", "legacy", "gap", "account")
 # An account or its selection changes the common view, not what one room's story says: neither moves a room head.
@@ -159,7 +159,7 @@ def source_time_span(timestamps: Iterable[Any], *, incomplete: bool = False) -> 
 
 # A host-signed mark that keeps late reviewer feedback in view in its room (``late_review_marks``). The
 # feedback waits for the integrating mind: a delegated child or nanny is a helper, so only another
-# focus releases it, with a reason (``_rule_mark_release``); a first show, a page seal or a read never does.
+# focus releases it, with a reason (``_rule_mark_change``); a first show, a page seal or a read never does.
 LATE_REVIEW_OPERATION = "late_review"
 DELEGATED_FOCUS_ROLES = frozenset({"child", "nanny"})
 
@@ -520,18 +520,13 @@ class ChronicleStore:
         no schema script and no catch-up: SQLite's own locks order the read against a publisher's commit.
         Otherwise, and where kernel locks are not enforced (the name tier), the publisher's locked catch-up."""
         read_only = read_only or self._passive_capture()
-        db = self._current(probe_lock=False) if read_only else self._current()
-        if db is None:
-            if read_only:
-                raise OSError("The chronicle index is not current")
-            with self._publishing() as db:
-                yield db
-            return
-        store_timing.count("chronicle.read")
-        try:
+        current = self._current(probe_lock=False) if read_only else self._current()
+        if current is not None:
+            store_timing.count("chronicle.read")
+        elif read_only:
+            raise OSError("The chronicle index is not current")
+        with (closing(current) if current is not None else self._publishing()) as db:
             yield db
-        finally:
-            db.close()
 
     def _current(self, *, probe_lock: bool = True) -> Optional[sqlite3.Connection]:
         # The platform layer keeps each directory's decided lock tier; an undecided probe is asked again.
@@ -668,11 +663,14 @@ class ChronicleStore:
             elif kind == "mark":
                 db.execute("INSERT INTO active_marks VALUES (?,?,?,?,?)",
                            (record_id, room, record.get("scope", "room"), seq, encoded))
-            elif kind == "mark_view":
-                active = db.execute("SELECT body FROM active_marks WHERE id=?", (record["target_id"],)).fetchone()
-                if active:
-                    mark = {**json.loads(active[0]), "visibility": record["visibility"], "view_decision": record}
-                    db.execute("UPDATE active_marks SET body=? WHERE id=?", (_json(mark), record["target_id"]))
+            elif kind in ("mark_view", "mark_place"):
+                target = record["target_id"]
+                if active := db.execute("SELECT body FROM active_marks WHERE id=?", (target,)).fetchone():
+                    fields = {"room_id": room, "text": record["text"]} if kind == "mark_place" else {
+                        "visibility": record["visibility"], "view_decision": record}
+                    body = _json({**json.loads(active[0]), **fields})
+                    db.execute("UPDATE active_marks SET room=COALESCE(?,room), body=? WHERE id=?",
+                               (fields.get("room_id"), body, target))
             elif kind == "mark_release":
                 db.execute("DELETE FROM active_marks WHERE id=?", (record["target_id"],))
             elif kind == "page" and not record.get("metadata", {}).get("candidate"):
@@ -944,7 +942,8 @@ class ChronicleStore:
             return _refuse("invalid", f"a {kind} is written by the mind, or drafted by a helper")
         if kind in ("page", "part", "account") and record.get("quotes") and not quotes_verified:
             return _refuse("quote_mismatch", "quotes are verified by publish_page/publish_part/publish_account")
-        rule = getattr(self, "_rule_" + kind, None)
+        policy = "mark_change" if kind in ("mark_view", "mark_release", "mark_place") else kind
+        rule = getattr(self, "_rule_" + policy, None)
         return rule(db, record) if rule else None
 
     def _rule_page(self, db, record):
@@ -1122,21 +1121,29 @@ class ChronicleStore:
                 return _refuse("quote_mismatch", "the quote is not an exact substring of the marked record")
         return None
 
-    def _rule_mark_view(self, db, record):
-        if db.execute("SELECT 1 FROM active_marks WHERE id=?", (record.get("target_id", ""),)).fetchone() is None:
-            return _refuse("target_missing", "no active mark has this id", conflict_ids=(str(record.get("target_id")),))
-        if record.get("visibility") not in ("full", "meaning") or not _nonblank(record.get("reason")):
-            return _refuse("invalid", "a mark view is full or meaning, with a reason")
-        return None
-
-    def _rule_mark_release(self, db, record):
-        active = db.execute("SELECT body FROM active_marks WHERE id=?", (record.get("target_id", ""),)).fetchone()
+    def _rule_mark_change(self, db, record):
+        kind = record["kind"]
+        target = record.get("target_id", None if kind == "mark_place" else "")
+        active = db.execute("SELECT room,body FROM active_marks WHERE id=?", (target,)).fetchone()
+        if kind == "mark_place":
+            if not active or active[0] or not is_late_review_mark(mark := json.loads(active[1])):
+                return _refuse("target_missing", "no active late review without a room has this id")
+            text = record.get("text")
+            preview = (mark.get("review") or {}).get("placement_text") or {}
+            if (mark["author"] != record["author"] or not record["room_id"].isdigit() or record["room_id"] == "0"
+                    or not isinstance(text, str) or hashlib.sha256(text.encode()).hexdigest() != preview.get("sha256")):
+                return _refuse("invalid", "only the late-review producer can place the mark in its proven room")
+            return None
         if active is None:
             return _refuse("target_missing", "no active mark has this id", conflict_ids=(str(record.get("target_id")),))
-        if not _nonblank(record.get("reason")):
+        reason = _nonblank(record.get("reason"))
+        if kind == "mark_view":
+            return None if reason and record.get("visibility") in ("full", "meaning") else _refuse(
+                "invalid", "a mark view is full or meaning, with a reason")
+        if not reason:
             return _refuse("invalid", "a mark release needs an explicit reason")
         author = record["author"]
-        if is_late_review_mark(json.loads(active[0])) and (
+        if is_late_review_mark(json.loads(active[1])) and (
                 author["kind"] != "mind" or author["focus"]["role"] in DELEGATED_FOCUS_ROLES):
             return _refuse("not_integrator", "late review feedback the host keeps in view is released by the "
                            "integrating mind with its reason; a delegated helper reports it instead",

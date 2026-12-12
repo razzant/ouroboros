@@ -659,14 +659,16 @@ def dispatch_ask(ctx: Any, prepared: PreparedAsk, *, revision: Optional[Mapping[
     for row in rows:
         sid = str(row.get("slot_id") or "")
         facts = reply_facts_from_row(row)
-        current = next((p for a in record.get("asks") or [] if a.get("ask_id") == prepared.ask_id for p in a.get("participants") or []
-                        if str(p.get("seat_id") or "") == sid), None)
+        if facts.get("status") != "pending":
+            record = record_reply(ctx, state_root=state_root, task_id=task_id, ask_id=prepared.ask_id, seat_id=sid,
+                                  row=row, retry_key=prepared.retry_key) or record
+            continue
         # a seat the custody hook settled meanwhile keeps its answer: ``update_participant`` refuses the pending echo
         try:
             record = plan_record.update_participant(state_root, task_id, ask_id=prepared.ask_id, seat_id=sid, facts=facts,
                                                     retry_key=prepared.retry_key)
         except (OSError, StoreError, plan_record.PlanRecordInvalid) as exc:
-            if (facts.get("status") != "pending" or not facts.get("operation_id") or
+            if (not facts.get("operation_id") or
                     (isinstance(exc, plan_record.PlanRecordInvalid) and not isinstance(exc.__cause__, StoreError))):
                 raise
             # The barrier released this seat to custody; a failed progress write is not failed dispatch.
@@ -674,12 +676,6 @@ def dispatch_ask(ctx: Any, prepared: PreparedAsk, *, revision: Optional[Mapping[
             _progress(ctx, f"📐 Plan: {sid}'s dispatch progress could not be recorded ({type(exc).__name__}); "
                            "the original ask is still pending. Collect it with plan_task(); do not send it again.")
             continue
-        if facts.get("status") != "pending":
-            reply_ref = settle_ledger_seat(state_root, task_id, record_id, sid, facts, raw_text=str(row.get("text") or ""))
-            if reply_ref:
-                record = plan_record.update_participant(state_root, task_id, ask_id=prepared.ask_id, seat_id=sid, facts={"reply_ref": reply_ref},
-                                                        retry_key=prepared.retry_key)
-            _announce_reply(ctx, current or {"seat_id": sid}, facts)
     _reference(ctx, task_id, record, state_root)
     return record, record_id
 
@@ -738,6 +734,8 @@ def record_reply(ctx: Any, *, state_root: pathlib.Path, task_id: str, ask_id: st
                  retry_key: str = "") -> Optional[Dict[str, Any]]:
     """Settle one seat's row into the record and the ledger; ``None`` when the ask or seat is unknown or the
     number now names another dispatch than ``retry_key`` (the row stays in its own custody)."""
+    from ouroboros import late_review_marks as late
+
     record = plan_record.load_plan_record(state_root, task_id)
     ask, participant = _ask_and_participant(record, ask_id, seat_id, retry_key)
     if ask is None or participant is None:
@@ -745,50 +743,54 @@ def record_reply(ctx: Any, *, state_root: pathlib.Path, task_id: str, ask_id: st
     facts = reply_facts_from_row(row)
     if not plan_record.participant_patch(participant, facts):
         return record  # unchanged custody loss is an observation, not another task write
-    record = plan_record.update_participant(state_root, task_id, ask_id=ask_id, seat_id=seat_id, facts=facts, retry_key=retry_key)
-    if _ask_and_participant(record, ask_id, seat_id, retry_key)[0] is None:
-        return None  # replaced between the read and the locked write: the later ask keeps its seats
+    duty = placement = reply = None
     if facts.get("status") != "pending" and ask.get("record_id"):
         reply_ref = settle_ledger_seat(state_root, task_id, str(ask["record_id"]), seat_id, facts, raw_text=str(row.get("text") or ""))
         if reply_ref:
-            record = plan_record.update_participant(state_root, task_id, ask_id=ask_id, seat_id=seat_id, retry_key=retry_key, facts={
-                "reply_ref": reply_ref, **({"operation_id": facts["operation_id"]} if facts.get("operation_id") else {})})
-            if participant.get("status") == "pending":  # it settles now
-                _keep_late_reply_in_view(state_root, task_id, ask, participant, facts, reply_ref)
+            facts["reply_ref"] = reply_ref
+            if participant.get("status") == "pending":
+                reply = _late_reply_record(task_id, ask, participant, facts, reply_ref)
+                placement = late.plan_reply_placement(state_root, task_id) if reply else None
+
+    def stage(txn, current):
+        nonlocal duty
+        duty = late.stage_plan_reply(txn, current, reply, placement)
+
+    record = plan_record.update_participant(state_root, task_id, ask_id=ask_id, seat_id=seat_id, facts=facts,
+                                            retry_key=retry_key, on_reply=stage if reply else None)
+    if _ask_and_participant(record, ask_id, seat_id, retry_key)[0] is None:
+        return None  # replaced between the read and the locked write: the later ask keeps its seats
+    if duty is not None:
+        late.finish_plan_reply(state_root, *duty)
     if ctx is not None:
         _announce_reply(ctx, participant, facts)
         _reference(ctx, task_id, record, state_root)
     return record
 
 
-def _keep_late_reply_in_view(state_root: pathlib.Path, task_id: str, ask: Mapping[str, Any], participant: Mapping[str, Any],
-                             facts: Mapping[str, Any], reply_ref: Mapping[str, Any]) -> None:
-    """A reply that settles after its task ended stays in view in the task's room until the integrating mind
-    releases it (#1738, ``late_review_marks``): advice for whoever continues the work, never a verdict, a hold
-    or a wake. The mark points at the ledger's retained reply and copies nothing else. A reply that lands
-    while its author runs stays with the gate and ``plan_task()``."""
-    from ouroboros import late_review_marks
-    source, ended = reply_ref.get("ref"), late_review_marks.ended_task_row(state_root, task_id)
-    if not isinstance(source, Mapping) or ended is None:
+def _late_reply_record(task_id: str, ask: Mapping[str, Any], participant: Mapping[str, Any],
+                       facts: Mapping[str, Any], reply_ref: Mapping[str, Any]) -> Optional[dict]:
+    """The advice and exact source. The publication owner supplies the delivery fact."""
+    source = reply_ref.get("ref")
+    if not isinstance(source, Mapping):
         return
     who, seat = plan_reply_name(participant, facts), str(participant.get("seat_id") or "")
     reply = facts.get("reply") or {}
     lines = [f"Plan council reply from {who} to ask {ask.get('ask_id')} on "
-             f"{plan_record.ask_subject(ask.get('revision'), plan=True)}, "
-             "recorded after its task ended: advice for whoever continues this work, not a verdict; it holds nothing."]
+             f"{plan_record.ask_subject(ask.get('revision'), plan=True)}"]
     if facts.get("status") != "answered":
         lines.append("Its reply could not be read as the reply object; the full text is in its retained source.")
     if earlier := plan_record.earlier_report_hint(facts).strip():
         lines.append(earlier)
     lines += [f"Prose: {' '.join(str(reply['prose']).split())}"] if str(reply.get("prose") or "").strip() else []
     lines += [f"- objection {o.get('id')}: {' '.join(str(o.get('text') or '').split())}" for o in reply.get("objections") or []]
-    late_review_marks.publish_late_review(state_root, {
+    return {
         "surface": "plan_review", "task_id": task_id, "publication_id": f"plan-late:{ask.get('ask_id')}:{seat}"
         + (f":{facts['operation_id']}" if participant.get("superseded_operation_ids") else ""),
-        "chat_id": ended.get("chat_id"), "lines": lines,
+        "lines": lines,
         "settled_at": str(facts.get("answered_at") or ""), "source_ref": {**source, "task_id": str(reply_ref.get("task_id") or task_id)},
         "subject": {"ask_id": str(ask.get("ask_id") or ""), "seat_id": seat, "plan_revision": ask.get("revision"),
-                    "record_id": str(ask.get("record_id") or "")}})
+                    "record_id": str(ask.get("record_id") or "")}}
 
 
 def settle_released_reply(usage_ctx: Any, *, request: Any, task_id: str, actor: Any, settled_wave: Dict[str, str],

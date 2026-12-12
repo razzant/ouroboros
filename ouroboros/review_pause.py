@@ -924,10 +924,10 @@ def _close_left_attempt(record: Dict[str, Any], attempt: Any, seats: List[Dict[s
 
     mark, room = getattr(placed, "mark_id", "") or _left_mark_id(record), getattr(placed, "room_id", "")
     kept = sum(bool(str(seat.get("raw_text") or seat.get("text") or "").strip()) for seat in seats)  # their words
+    where = (f"in room {room}" if room else "in the list without a room") if getattr(placed, "status", "") in {
+        "saved", "unchanged"} else "(not placed yet: its publication stays owed)"
     details = ("Its author ended before this paid review formed a panel record; this attempt records no verdict of its "
-               f"own. {kept} seat(s) kept an answer; they are in its late-review mark {mark} "
-               + (f"in room {room}" if room and getattr(placed, "status", "") in {"saved", "unchanged"}
-                  else "(not placed yet: its publication stays owed)")
+               f"own. {kept} seat(s) kept an answer; they are in its late-review mark {mark} {where}"
                + (f", and its full source is retained at {source}." if source else "."))
     try:
         close_recordless_attempt(_left_review_root(record), attempt, [_lost_closed(seat) if _seat_unknown(seat) else seat
@@ -1144,24 +1144,38 @@ def _left_review_mark(record: Dict[str, Any], attempt: Any, seats: List[Dict[str
     from ouroboros.artifacts import store_actor_source_bytes
     from ouroboros.late_review_marks import outcome_facts, outcome_words  # D06->D15 is lazy-only
     from ouroboros.merge_receipts import review_settlement_facts
+    from ouroboros.review_records import project_named_evidence
 
     surface, task_id, retry_key = str(record["surface"]), str(record["task_id"]), str(record["retry_key"])
     root = record.get("canonical_root") or record["drive_root"]
     attempt_no = int(record.get("attempt") or 0)
     revision = (settled or {}).get("revision")
     merged, room_facts, merge_words = review_settlement_facts(root, task_id, str(record.get("record_id") or ""), revision, in_room=True)
+    unknown = [seat for seat in seats if _seat_unknown(seat)]
+    # The listener's count belongs to its notice; the retained settlement counts its own evidence.
+    roster = (settled or {}).get("rows")
+    unknown_count = (sum(map(_seat_unknown, roster)) if roster else None) if gap else len(unknown)
     source = {"kind": "left_review_settlement", "gap": gap, "seats": seats, "merged_under_record": merged,
-              **room_facts, "review_revision": revision,
+              **room_facts, "review_revision": revision, "unknown_seats": unknown_count,
               **{key: record.get(key) for key in ("surface", "task_id", "attempt", "record_id", "retry_key",
-                                                  "unknown_seats", "msg_id", "left", "reason")},
+                                                  "msg_id", "left", "reason")},
               "attempt_row": {key: getattr(attempt, key, None) for key in (
                   "repo_key", "tool_name", "attempt", "review_record_id", "pre_review_fingerprint", "phase",
                   "status", "block_reason")} if attempt is not None else None}
+    def encode(row):
+        return json.dumps(row, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")
+
     ref = store_actor_source_bytes(root, task_id, category="context_checkpoints",
         source_id=f"left-review-{surface}-{hashlib.sha256(retry_key.encode()).hexdigest()[:16]}",
-        data=json.dumps(source, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8"), extension="json")
+        data=encode(source), extension="json")
+    equivalent = {}
+    if attempt is not None and (settled or {}).get("state") == "settled":
+        # Keep both snapshots exact. Closing the attempt changes its phase/status and projects the
+        # same producer's file inventory to an address. Only the comparison uses that projection.
+        stable_attempt = {k: v for k, v in source["attempt_row"].items() if k not in ("phase", "status")}
+        stable_source = {**source, "attempt_row": stable_attempt, "seats": [project_named_evidence(seat) for seat in seats]}
+        equivalent["settlement_source_sha256"] = hashlib.sha256(encode(stable_source)).hexdigest()
     named = f"attempt #{attempt_no}" if attempt_no else f"record {record.get('record_id') or retry_key[-12:]}"
-    unknown = [seat for seat in seats if _seat_unknown(seat)]
     how = ("that continued after the tool returned" if surface == "skill"
            else "that its author stopped waiting for" if record.get("left") == "unwaited"
            else "that never reached its author" if record.get("left") == "unread"
@@ -1194,7 +1208,8 @@ def _left_review_mark(record: Dict[str, Any], attempt: Any, seats: List[Dict[str
         head += f" {len(unknown)} seat(s) have no retained outcome and stay unknown; nothing is sent again."
     receipt = ["Every outcome below was already returned to its author's saved transcript."] if whole else []
     return {"surface": _LEFT_SURFACES.get(surface, surface), "task_id": task_id, "source_ref": ref,
-            "publication_id": _left_publication_id(record), **room_facts, "outcome": outcome,
+            "settled_at": settled.get("ts") if settled and settled.get("state") == "settled" else "",
+            "publication_id": _left_publication_id(record), **room_facts, **equivalent, "outcome": outcome,
             "lines": [head, *receipt, *merge_words, *(f"- {seat.get('model') or 'reviewer'} (seat {seat['slot_id']}): {_seat_words(seat)}"
                               for seat in seats)],
             "subject": {"retry_key": retry_key, "attempt": attempt_no, "record_id": str(record.get("record_id") or ""),

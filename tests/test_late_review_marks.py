@@ -6,7 +6,7 @@ the record a pre-fold late acceptance settlement wrote, whose marks stay as hist
 The next request of that room carries it through the real memory view and context assembly;
 another room's request does not; consciousness reads foreign marks by pointer. Showing, reading, a page seal and a fitted window never
 release it; only the integrating mind's ``memory_mark(release_ids, reason)`` does, and a replay
-never brings it back, also after the index is lost. An unproven room keeps no mark. No test
+never brings it back, also after the index is lost. Proven roomlessness is listed without prose. No test
 calls a model or the network.
 """
 from __future__ import annotations
@@ -15,6 +15,7 @@ import json
 import re
 import threading
 import time
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -92,15 +93,138 @@ def test_a_publication_is_one_host_mark_of_its_proven_room_and_a_replay_changes_
 
 
 @pytest.mark.parametrize("chat,meta", [(777, None), (0, None), (None, None), (-5, None), (777, {"presence": {}})])
-def test_an_unproven_room_keeps_no_mark_and_never_defaults_to_main(tmp_path, chat, meta):
+def test_review_without_a_room_has_one_listed_mark_and_never_defaults_to_main(tmp_path, chat, meta):
     shared.world(tmp_path)
     seed_result(tmp_path, "other1", {"status": "completed", **({"chat_id": chat} if chat is not None else {}),
                                      **({"metadata": meta} if meta else {})})
-    before = ChronicleStore(tmp_path).observation_snapshot()[1]
     outcome = publish_late_review(tmp_path, _record(tmp_path, "other1", chat, "a real defect"))
-    assert outcome.status == "not_activated" and outcome.room_id == ""
-    assert "not proven" in outcome.detail and "source_handles/context_checkpoints/late-other1-" in outcome.detail
-    assert ChronicleStore(tmp_path).observation_snapshot()[1] == before, "nothing was written"
+    assert outcome.status == "saved" and outcome.room_id == ""
+    [mark] = _late_marks(tmp_path)
+    assert mark["id"] == outcome.mark_id and mark["room_id"] == "" and "a real defect" not in mark["text"]
+
+
+def test_roomless_review_is_discovered_and_source_scoped_then_placed_or_released(tmp_path, monkeypatch):
+    from ouroboros.late_review_marks import replay_owed_late_reviews
+    from ouroboros.memory_waiting import text as waiting_text
+
+    env, memory, rooms = world(tmp_path)
+    tmp_path = memory.drive_root
+    monkeypatch.setattr("ouroboros.config.DATA_DIR", tmp_path)
+    scope = store_actor_source_bytes(tmp_path, "other1", category="context_checkpoints",
+                                    source_id="focus_source_journal_read", data=b"PRIVATE-REVIEW", extension="md")
+    kept = _record(tmp_path, "other1", 777, "PRIVATE-REVIEW", source_ref=scope)
+    released = _record(tmp_path, "other2", 777, "RELEASED-PROSE")
+    marks = [publish_late_review(tmp_path, row).mark_id for row in (kept, released)]
+    ctx = _ctx(tmp_path, "main1", direct=True)
+    listed = _memory_read(ctx, room_id="late_reviews")
+    assert "Without a room: 2" in listed and "PRIVATE-REVIEW" not in listed
+    ref = json.loads(re.search(r"memory_read\(source_ref=(\{.*?\})\)", listed.split(f"; mark {marks[0]}")[0]).group(1))
+    assert "PRIVATE-REVIEW" in _memory_read(ctx, source_ref=ref)
+    child = _ctx(tmp_path, "kid", meta=CHILD)
+    assert "TOOL_FORBIDDEN" in _memory_read(child, source_ref=ref)
+    assert "PRIVATE-REVIEW" not in _memory_read(child, node_id=marks[0])
+    excerpt = ChronicleStore(tmp_path).get(marks[0])["review"]["placement_text"]
+    assert "TOOL_FORBIDDEN" in _memory_read(child, source_ref={**excerpt, "task_id": "other1"})
+    wake = {"id": "wake", "chat_id": 1, "metadata": WAKE}
+    assert "2 without a room" in waiting_text(mv.capture_memory_view(tmp_path, wake, mv.view_spec_for_task(wake, tmp_path)).waiting)
+    assert "PRIVATE-REVIEW" not in blocks(env, memory, {"id": "main-next", "chat_id": 1})[2]
+    chronicle = ChronicleStore(tmp_path)
+    original = chronicle.get(marks[0])
+    assert _release(tmp_path, marks[1])["ok"]
+    for task in ("other1", "other2"):
+        seed_result(tmp_path, task, {"status": "completed", "chat_id": rooms["alpha"]})
+    replay_owed_late_reviews(tmp_path)
+    # An older index can retain the view decision in the original, roomless address.
+    assert chronicle.publish([{"kind": "mark_view", "target_id": marks[0], "room_id": "",
+                               "author": {"kind": "mind", "task_id": "reader", "focus": {"role": "root"}},
+                               "visibility": "full", "reason": "keep the whole review"}]).ok
+    chronicle.index_path.unlink()  # the journal reconstructs both release and placement
+    [after] = _late_marks(tmp_path)
+    assert (after["id"], after["room_id"], after["target_ref"]) == (
+        marks[0], str(rooms["alpha"]), {**scope, "task_id": "other1"})
+    assert after["ts"] == original["ts"] and after["view_decision"]["room_id"] == ""
+    assert "PRIVATE-REVIEW" in room_text(tmp_path, {"id": "alpha-turn", "chat_id": rooms["alpha"]})
+    assert "PRIVATE-REVIEW" not in room_text(tmp_path, {"id": "main-turn", "chat_id": 1})
+    assert publish_late_review(tmp_path, released).status == "unchanged"
+    assert publish_late_review(tmp_path, {**kept, "lines": ["wrong"]}).status == "conflict"
+    assert _late_marks(tmp_path) == [after]
+    assert _release(tmp_path, marks[0])["ok"]
+    [release] = chronicle.targeting(marks[0], ("mark_release",))
+    assert release["room_id"] == str(rooms["alpha"])
+    assert not _late_marks(tmp_path)
+
+
+def test_view_replays_an_older_mark_whose_body_has_no_room(tmp_path):
+    from ouroboros.chronicle_store import capture
+
+    chronicle = ChronicleStore(tmp_path)
+    child = {"kind": "mind", "task_id": "helper", "focus": {"role": "child"}}
+    original = {"kind": "mark", "id": "older-mark", "scope": "room", "text": "Old ordinary mark",
+                "ts": "2026-09-11T04:00:00+00:00", "author": child, "target_ref": {"kind": "task", "id": "prior"}}
+    chronicle.directory.mkdir(parents=True)
+    chronicle.log_path.write_text(json.dumps({"kind": "transaction", "schema": 1, "records": [original]}) + "\n",
+                                  encoding="utf-8")
+    assert chronicle.set_mark_view(original["id"], "meaning", child, "keep the meaning").ok
+    chronicle.index_path.unlink()
+    [mark] = chronicle.active_marks("", include_global=False)
+    assert mark["ts"] == original["ts"] and mark["visibility"] == "meaning" and "room_id" not in mark
+    assert not chronicle.active_marks("1", include_global=False) and not chronicle.records(kinds=("gap",))
+    with capture(tmp_path, tail="none"):
+        assert chronicle.active_marks("", include_global=False) == [mark]
+    assert chronicle.release_mark(original["id"], child, "no longer needed").ok
+    assert not chronicle.active_marks("")
+
+
+def test_unreadable_room_defers_and_old_owed_sources_are_replayed(tmp_path, monkeypatch):
+    from ouroboros import late_review_marks as late, store
+    from ouroboros.projects_registry import RoomResolver
+
+    shared.world(tmp_path)
+    new, old = (_record(tmp_path, name, 777, name, settled_at="" if name == "old" else "2026-10-14T05:00:00+00:00")
+                for name in ("new", "old"))
+    old_id = late.late_review_mark_id(old["surface"], old["task_id"], old["publication_id"])
+    with store.open_store(tmp_path, write=True) as txn:
+        txn.put_row(late.OWED_SET, old_id, {"status": "not_activated", "record": old})
+    with monkeypatch.context() as broken:
+        def unavailable(*_args):
+            raise store.StoreBusy("bindings unavailable")
+        broken.setattr(RoomResolver, "__call__", unavailable)
+        assert publish_late_review(tmp_path, new).status == "failed"
+        assert not _late_marks(tmp_path) and len(_owed_rows(tmp_path)) == 2
+    assert late.replay_owed_late_reviews(tmp_path)["settled"] == 2 and not _owed_rows(tmp_path)
+    assert {mark["target_ref"]["sha256"] for mark in _late_marks(tmp_path)} == {
+        new["source_ref"]["sha256"], old["source_ref"]["sha256"]}
+    listed = _memory_read(_ctx(tmp_path, "main1"), room_id="late_reviews")
+    assert "settled 2026-10-14T05:00:00+00:00; result review of task new" in listed
+    assert re.search(r"kept since .+; result review of task old;", listed)
+
+
+def test_late_pass_retries_its_card_after_release(tmp_path, monkeypatch):
+    from ouroboros import late_review_marks as late, review_ledger, store
+    from ouroboros.task_results import load_task_result, write_task_result
+
+    shared.world(tmp_path)
+    review = {"status": "awaiting", "source": "result_review",
+              "pending_review": {"record_id": "rl-late", "subject_sha": "subject-a"}}
+    write_task_result(tmp_path, "main1", "completed", chat_id=1, outcome_axes={"review": review})
+    record = _record(tmp_path, "main1", 1, "real PASS", surface="result", room_id="1", subject={"record_id": "rl-late"})
+    monkeypatch.setattr(review_ledger, "load_record", lambda *_args: {
+        "subject": {"diff_sha": "subject-a"}, "verdict": {"aggregate": "PASS"}})
+    pushed = []
+    monkeypatch.setattr("supervisor.message_bus.try_get_bridge", lambda: SimpleNamespace(push_log=pushed.append))
+    with monkeypatch.context() as broken:
+        def unreadable(*_args, **_kwargs):
+            raise store.StoreBusy("task row temporarily unavailable")
+        broken.setattr(late, "ended_task_row", unreadable)
+        attempted = publish_late_review(tmp_path, record)
+        assert attempted.status == "failed" and len(_late_marks(tmp_path)) == len(_owed_rows(tmp_path)) == 1
+    assert _release(tmp_path, attempted.mark_id)["ok"] and not pushed
+    assert late.replay_owed_late_reviews(tmp_path)["settled"] == 1 and not _owed_rows(tmp_path)
+    assert not _late_marks(tmp_path) and load_task_result(tmp_path, "main1")["outcome_axes"]["review"]["status"] == "pass"
+    [event] = pushed
+    assert event["current_outcome"]["outcome_axes"]["review"]["status"] == "pass"
+    late.replay_owed_late_reviews(tmp_path)
+    assert len(pushed) == 1
 
 
 def test_other_facts_under_one_publication_conflict_and_bad_records_write_nothing(tmp_path):
@@ -120,6 +244,55 @@ def test_other_facts_under_one_publication_conflict_and_bad_records_write_nothin
              "source_ref": {"kind": "review_ledger_record", "path": "state/x.json", "sha256": "ab"}}
     assert publish_late_review(tmp_path, other).status == "saved", "a non-task source names its own reader"
     assert len(_late_marks(tmp_path)) == 2
+
+
+@pytest.mark.parametrize("difference", ["representation", "answer", "inventory"])
+@pytest.mark.parametrize("lost", [False, True])
+def test_left_wave_discharge_compares_evidence_not_its_representation(tmp_path, monkeypatch, difference, lost):
+    from ouroboros import late_review_marks as late, review_pause
+    from ouroboros.artifacts import read_actor_source_bytes
+    from ouroboros.review_records import project_named_evidence
+
+    shared.world(tmp_path)
+    left = {"surface": "commit", "task_id": "main1", "attempt": 1, "retry_key": "same-wave",
+            "record_id": "rl-1", "drive_root": tmp_path, "left": "addressed"}
+    settled = {"state": "settled", "ts": "2026-12-11T15:00:00+00:00", "revision": 2, "verdict": {"aggregate": "PASS"}}
+    def seat(digest, answer):
+        named = [{"path": ".review-evidence/witness.txt", "size": 65, "sha256": digest, "mode": 0o644}]
+        return {"slot_id": "first", "operation_id": "op-1", "raw_text": answer, "status": "ok",
+                "response_ref": {"call_id": "op-1_response"}, "usage": {"checking_evidence": {"named_evidence": named}}}
+
+    original = seat("a" * 64, "Original reviewer answer")
+    updated = project_named_evidence(seat("b" * 64 if difference == "inventory" else "a" * 64,
+                                         "Different reviewer answer" if difference == "answer" else "Original reviewer answer"))
+    other = [{"slot_id": "second", "operation_id": "op-2", "operation_state": "custody_lost"}] if lost else []
+    before = review_pause._left_review_mark({**left, "unknown_seats": 0},
+        SimpleNamespace(status="reviewing", phase="late_wait"), [original, *other], "", settled)
+    after = review_pause._left_review_mark(
+        {**left, "unknown_seats": int(lost)}, SimpleNamespace(status="reviewed", phase="review_only"),
+        [updated, *other], "", settled)
+    assert before["lines"] == after["lines"] and before["source_ref"] != after["source_ref"]
+
+    def refused(*_args, **_kwargs):
+        raise OSError("one Chronicle mark write failed")
+
+    with monkeypatch.context() as fault:
+        fault.setattr(ChronicleStore, "publish", refused)
+        assert publish_late_review(tmp_path, before).status == "failed"
+    mark = publish_late_review(tmp_path, after)
+    assert mark.status == "saved"
+    late.replay_owed_late_reviews(tmp_path)
+    differs = difference != "representation"
+    assert (mark.mark_id in _owed_rows(tmp_path)) is differs
+    [saved] = _late_marks(tmp_path)
+    assert saved["id"] == mark.mark_id and saved["target_ref"]["sha256"] == after["source_ref"]["sha256"]
+    assert publish_late_review(tmp_path, before).status == ("conflict" if differs else "unchanged")
+    for source, expected in ((before["source_ref"], original), (after["source_ref"], updated)):
+        snapshot = json.loads(read_actor_source_bytes(tmp_path, "main1", source))
+        assert snapshot["unknown_seats"] == int(lost) and snapshot["seats"][0] == expected
+    reader = _ctx(tmp_path, "main1", direct=True)
+    assert "Original reviewer answer" in _memory_read(reader, source_ref={**before["source_ref"], "task_id": "main1"})
+    assert "review_only" in _memory_read(reader, source_ref=saved["target_ref"])
 
 
 def test_a_store_that_cannot_serve_is_a_failure_the_writer_keeps_never_an_exception(tmp_path, monkeypatch):
@@ -857,11 +1030,10 @@ def _held_world(tmp_path, monkeypatch, task_id, *, pid=2_000_000_001, tool="comm
 
 
 @pytest.mark.parametrize("owner", ["alive", "unknown", "no_pid", "dead"])
-def test_a_pseudo_owners_wave_is_judged_by_its_owner_process_alone_and_its_unplaced_mark_stays_owed(
+def test_a_pseudo_owners_wave_is_judged_by_its_owner_process_alone_and_later_listed(
         tmp_path, monkeypatch, owner):
     """The Skills API buys under a literal task id whose row reads ``failed``: that row proves nothing. Only its owner
-    process gone frees the wave; its room is not proven, so the publication stays owed as a frozen row (never placed
-    in another room, not rewritten by a later pass) while the attempt closes as infrastructure."""
+    process gone frees the wave; a roomless mark keeps the source while its attempt closes as infrastructure."""
     from ouroboros.late_review_marks import replay_owed_late_reviews
     from ouroboros.task_results import write_task_result
     from tests.test_unwaited_review_settlement import _saved
@@ -873,17 +1045,11 @@ def test_a_pseudo_owners_wave_is_judged_by_its_owner_process_alone_and_its_unpla
     if owner != "dead":
         assert report["waiting"] == report["settled"] == 0 and world.held() and _owed_rows(world.data) == {}
         return
-    assert report == {"settled": 0, "waiting": 1, "retired": 0, "failed": 0} and not world.held()
-    assert _saved(world).phase == "infra" and "its publication stays owed" in _saved(world).block_details
-    assert "in room" not in _saved(world).block_details, "a mark is said to be in a room only once it was placed"
-    [(mark_id, row)] = _owed_rows(world.data).items()
-    assert row["status"] == "not_activated" and "the process that bought it ended" in row["record"]["lines"][0]
-    assert "finishes requested setup" not in row["record"]["lines"][0], "the job that would have died with its process"
-    assert _late_marks(world.data) == [] and mark_id in _saved(world).block_details
-    with monkeypatch.context() as writes:
-        writes.setattr("ouroboros.late_review_marks._owed", lambda *_a, **_k: pytest.fail("an unchanged row was rewritten"))
-        assert replay_owed_late_reviews(world.data)["waiting"] == 1
-    assert list(_owed_rows(world.data)) == [mark_id]
+    assert report == {"settled": 1, "waiting": 0, "retired": 0, "failed": 0} and not world.held()
+    [mark] = _late_marks(world.data)
+    assert _saved(world).phase == "infra" and "list without a room" in _saved(world).block_details
+    assert mark["room_id"] == "" and mark["id"] in _saved(world).block_details
+    assert replay_owed_late_reviews(world.data)["waiting"] == 0 and _owed_rows(world.data) == {}
 
 
 @pytest.mark.parametrize("owner", ["unknown", "dead"])
@@ -894,11 +1060,8 @@ def test_a_wave_with_no_task_row_waits_until_the_process_that_bought_it_is_gone(
     replay_owed_late_reviews(world.data)
     assert world.held() is (owner == "unknown")
     rows = _owed_rows(world.data)
-    assert (rows == {}) is (owner == "unknown")
-    if owner == "dead":
-        [row] = rows.values()
-        assert "the process that bought it ended and no task holds it" in row["record"]["lines"][0]
-        assert "none can be formed from these answers now; a new review is a new purchase" in row["record"]["lines"][0]
+    assert rows == {}
+    assert len(_late_marks(world.data)) == int(owner == "dead")
 
 
 def test_a_publication_waiting_for_memory_is_placed_once_memory_is_activated(tmp_path, monkeypatch, caplog):
@@ -1103,6 +1266,7 @@ def test_a_reply_that_settles_while_its_author_runs_stays_with_the_gate_and_plan
     h, transport = council.h, council.transport
     transport.release("m/a")
     s1 = _until(lambda: (lambda p: p if p.get("reply_ref") else None)(_participant(h, "s1")))
+    _until(lambda: not _owed_rows(h.drive))  # the immediate delivery check has seen the living author
     assert s1["status"] == "answered" and _plan_marks(h.drive) == [] and _owed_rows(h.drive) == {}
     text, _result = _call(council.ctx)  # the author's own free read carries it
     assert "Add the rollback step." in text
@@ -1121,6 +1285,221 @@ def test_a_late_reply_reaches_its_rooms_next_view_and_consciousness_and_no_other
     assert "Plan council reply from s1 (model not reported; requested m/a)" in room_text(h.drive, {"id": "wake1", "chat_id": 1, "metadata": WAKE})
     other = room_text(h.drive, {"id": "alpha-turn", "chat_id": council.rooms["alpha"]})
     assert "Plan council reply" not in other
+
+
+def test_ended_plan_reply_with_proven_room_publishes_during_current_store_outage(council, monkeypatch):
+    from ouroboros import late_review_marks as late, store
+
+    h, transport = council.h, council.transport
+    _end(h)
+    publish = late.publish_late_review
+
+    def during_outage(root, record):
+        assert record["room_id"] == "1"  # the real plan organ established it before this fault
+        with monkeypatch.context() as broken:
+            def unavailable(*_args, **_kwargs):
+                raise store.StoreBusy("current.sqlite unavailable at publication")
+            broken.setattr(store, "open_store", unavailable)
+            return publish(root, record)
+
+    monkeypatch.setattr(late, "publish_late_review", during_outage)
+    transport.release("m/a")
+    [mark] = _until(lambda: _plan_marks(h.drive))
+    assert mark["room_id"] == "1" and "Add the rollback step." in mark["text"]
+    assert "Add the rollback step." in _memory_read(_ctx(h.drive, "main1", direct=True), source_ref=mark["target_ref"])
+    assert transport.calls.count("m/a") == 1
+
+
+def test_plan_reply_owes_placement_if_room_read_fails_as_author_ends(council, monkeypatch):
+    from ouroboros import late_review_marks as late
+    from ouroboros.tools import plan_ask
+
+    h, transport = council.h, council.transport
+    update, record_reply = plan_record.update_participant, plan_ask.record_reply
+    done = threading.Event()
+
+    def end_after_reference(root, task_id, **kw):
+        result = update(root, task_id, **kw)
+        if kw["seat_id"] == "s1" and kw["facts"].get("reply_ref"):
+            _end(h)
+        return result
+
+    def watch(ctx, **kw):
+        try:
+            return record_reply(ctx, **kw)
+        finally:
+            if kw["seat_id"] == "s1":
+                done.set()
+
+    def unreadable(_root, task, chat):
+        assert (task, chat) == (PLAN_TASK, 1)
+        raise OSError("room authority is momentarily unreadable")
+
+    with monkeypatch.context() as fault:
+        fault.setattr(plan_record, "update_participant", end_after_reference)
+        fault.setattr(plan_ask, "record_reply", watch)
+        fault.setattr(late, "owning_room", unreadable)
+        transport.release("m/a")
+        assert done.wait(20)
+        assert _participant(h, "s1")["reply_ref"] and _plan_marks(h.drive) == []
+        [debt] = _owed_rows(h.drive).values()
+        assert debt["record"].get("room_id") is None
+
+    assert late.replay_owed_late_reviews(h.drive)["settled"] == 1
+    [mark] = _plan_marks(h.drive)
+    reader = _ctx(h.drive, "main1", direct=True)
+    assert mark["room_id"] == "1" and _memory_read(reader, room_id="late_reviews").count(mark["id"]) == 1
+    assert "Add the rollback step." in _memory_read(reader, source_ref=mark["target_ref"])
+    assert _release(h.drive, mark["id"], direct=True)["ok"]
+    assert late.replay_owed_late_reviews(h.drive)["settled"] == 0 and not _owed_rows(h.drive)
+    assert _plan_marks(h.drive) == [] and transport.calls.count("m/a") == 1
+
+
+def test_room_authority_unavailable_before_a_plan_reply_does_not_prevent_recording(council, monkeypatch):
+    from ouroboros import late_review_marks as late, maintenance, plan_collection_job
+    from ouroboros.tools import plan_ask
+
+    h, transport = council.h, council.transport
+    done, faults = threading.Event(), []
+    record_reply = plan_ask.record_reply
+
+    def watch(ctx, **kwargs):
+        try:
+            return record_reply(ctx, **kwargs)
+        finally:
+            if kwargs["seat_id"] == "s1":
+                done.set()
+
+    def missing_room(_root, task, chat):
+        assert (task, chat) == (PLAN_TASK, 1)
+        faults.append(True)
+        raise ValueError("room registry temporarily unreadable (not contention)")
+
+    monkeypatch.setattr(maintenance.child, "request", lambda *a, **kw: None)
+    maintenance.run_job(h.drive, plan_collection_job.JOB)  # enter addressed mode before the fault
+    _end(h)
+    with monkeypatch.context() as fault:
+        fault.setattr(plan_ask, "record_reply", watch)
+        fault.setattr(late, "owning_room", missing_room)
+        transport.release("m/a")
+        assert done.wait(25)
+        seat = _participant(h, "s1")
+        assert faults and seat["status"] == "answered" and seat.get("reply_ref"), seat
+        ref = seat["reply_ref"]
+        assert "Add the rollback step." in _memory_read(_ctx(h.drive, "reader", direct=True),
+                                                      source_ref={**ref["ref"], "task_id": ref["task_id"]})
+        _sweep(h.drive, monkeypatch)
+        assert not _plan_marks(h.drive) and len(_owed_rows(h.drive)) == 1
+    _sweep(h.drive, monkeypatch)  # just recover the registry; no new reply, task write or boot
+    [mark] = _plan_marks(h.drive)
+    assert mark["room_id"] == "1" and mark["target_ref"] == {**ref["ref"], "task_id": ref["task_id"]}
+    assert not _owed_rows(h.drive) and transport.calls.count("m/a") == 1
+
+
+@pytest.mark.parametrize("timing", ["ended_at_ref", "still_running", "ends_before_first_check"])
+def test_plan_reply_survives_an_outage_after_its_reply_ref_commit(council, monkeypatch, timing):
+    """The store stops serving after the atomic reply write. No second callback is needed, and a task
+    found terminal after recovery is not assumed to have ended before the reply was recorded."""
+    import errno
+    from ouroboros import store
+    from ouroboros.task_results import write_task_result
+    from ouroboros.tools import plan_ask
+
+    h, transport = council.h, council.transport
+    record_reply, update, file_identity = plan_ask.record_reply, plan_record.update_participant, store.file_identity
+    blocked, done = threading.Event(), threading.Event()
+    proof = []
+    current = store.store_path(h.drive).resolve()
+
+    def after_reference(root, task, **kwargs):
+        record = update(root, task, **kwargs)
+        if kwargs["seat_id"] == "s1" and kwargs["facts"].get("reply_ref"):
+            ref = _participant(h, "s1")["reply_ref"]
+            proof.extend(duty["plan_end_check"]["source_ref"] for duty in _owed_rows(root).values())
+            assert proof == [{**ref["ref"], "task_id": ref["task_id"]}]
+            if timing == "ended_at_ref":
+                _end(h)  # no recorded occurrence; the end is saved between reference and delivery check
+            blocked.set()
+            for write in (False, True):
+                with pytest.raises(store.StoreBusy):
+                    with store.open_store(root, write=write):
+                        pytest.fail("the current store was available during its fault")
+        return record
+
+    def read_failed(path):
+        if blocked.is_set() and Path(path).resolve() == current:
+            raise OSError(errno.EMFILE, "synthetic uninspectable current.sqlite")
+        return file_identity(path)
+
+    def watch(ctx, **kwargs):
+        try:
+            return record_reply(ctx, **kwargs)
+        finally:
+            if kwargs["seat_id"] == "s1":
+                done.set()
+
+    with monkeypatch.context() as fault:
+        fault.setattr(plan_record, "update_participant", after_reference)
+        fault.setattr(plan_ask, "record_reply", watch)
+        fault.setattr(store, "file_identity", read_failed)
+        transport.release("m/a")
+        assert done.wait(25) and blocked.is_set() and proof
+        by_model = dict(zip(transport.calls, transport.workers))
+        by_model["m/a"].join(10)
+        assert not by_model["m/a"].is_alive()
+        assert not _plan_marks(h.drive)
+    if timing == "ends_before_first_check":
+        # A later, known end before the first successful check still does not prove receipt while live.
+        write_task_result(h.drive, PLAN_TASK, "completed", chat_id=1, _terminal_observed=True)
+    ref = _participant(h, "s1")["reply_ref"]
+    assert _participant(h, "s1")["status"] == "answered" and len(_owed_rows(h.drive)) == 1
+    reader = _ctx(h.drive, "reader", direct=True)
+    assert "Add the rollback step." in _memory_read(reader, source_ref=proof[0])
+    _sweep(h.drive, monkeypatch)
+    if timing != "still_running":
+        [mark] = _plan_marks(h.drive)
+        assert _memory_read(reader, room_id="late_reviews").count(mark["id"]) == 1
+        assert mark["target_ref"] == {**ref["ref"], "task_id": ref["task_id"]}
+        assert "was not confirmed" in mark["text"] and "recorded after its task ended" not in mark["text"]
+        assert _release(h.drive, mark["id"], direct=True)["ok"]
+    else:
+        assert not _plan_marks(h.drive)
+        assert "Add the rollback step." in _call(council.ctx)[0]
+        _end(h)
+    _sweep(h.drive, monkeypatch)
+    assert not _plan_marks(h.drive) and not _owed_rows(h.drive) and transport.calls.count("m/a") == 1
+
+
+def test_plan_reply_and_its_delivery_duty_roll_back_together(council, monkeypatch):
+    from ouroboros import late_review_marks as late, store
+
+    h, transport = council.h, council.transport
+    real_save, refused = store.Txn.store_task, threading.Event()
+    duty_id = late_review_mark_id("plan_review", PLAN_TASK, "plan-late:a1:s1")
+
+    def fail_write(txn, document, **kwargs):
+        if document["task_id"] == PLAN_TASK:
+            ref = document["plan_record"]["asks"][0]["participants"][0].get("reply_ref")
+            if ref:
+                assert txn.get_row(late.OWED_SET, duty_id)["plan_end_check"]["source_ref"]["sha256"] == ref["ref"]["sha256"]
+                refused.set()
+                raise store.StoreBusy("synthetic refusal of the task document write")
+        return real_save(txn, document, **kwargs)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(store.Txn, "store_task", fail_write)
+        transport.release("m/a")
+        assert refused.wait(25)
+        worker = dict(zip(transport.calls, transport.workers))["m/a"]
+        worker.join(15)
+        assert not worker.is_alive()
+    assert _participant(h, "s1")["status"] == "pending" and not _owed_rows(h.drive) and not _plan_marks(h.drive)
+    _end(h)
+    _sweep(h.drive, monkeypatch)
+    [mark] = _plan_marks(h.drive)
+    assert mark["id"] == duty_id and "recorded after its task ended" in mark["text"]
+    assert "Add the rollback step." in _memory_read(_ctx(h.drive, "reader", direct=True), source_ref=mark["target_ref"])
+    assert _participant(h, "s1")["status"] == "answered" and not _owed_rows(h.drive) and transport.calls.count("m/a") == 1
 
 
 @pytest.mark.parametrize("end", ["completed", "failed", "cancelled"])

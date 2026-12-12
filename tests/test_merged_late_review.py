@@ -254,10 +254,10 @@ def test_an_unreadable_frozen_mark_does_not_recompose_or_lose_its_pending_public
 
 
 @pytest.mark.parametrize(("room_state", "merged"), [("unreadable", False), ("unproven", True)])
-def test_a_room_read_failure_and_a_proven_absence_both_keep_the_mark_owed(world, monkeypatch, merged, room_state):
-    """An unreadable room is a failure a later pass retries; a room proven absent is never guessed into another
-    room: its publication stays owed as a frozen row, and a later pass neither rewrites nor places it."""
+def test_an_unreadable_room_stays_owed_but_proven_absence_publishes_roomless(world, monkeypatch, merged, room_state):
+    """Retry an unreadable binding; list proven absence once without putting a mark or prose in Main."""
     from ouroboros import late_review_marks as late, review_operation, store
+    from tests.test_late_review_marks import _ctx, _memory_read, room_text
 
     record = _record(world.root, "merge-task")
     if merged:
@@ -282,16 +282,24 @@ def test_a_room_read_failure_and_a_proven_absence_both_keep_the_mark_owed(world,
     with monkeypatch.context() as fault:
         fault.setattr(late, "owning_room", room)
         outcome = late.replay_owed_late_reviews(world.root)
-    assert receptive._late_marks(world.root) == []
     if room_state == "unproven":
-        assert outcome == {"settled": 0, "waiting": 1, "retired": 0, "failed": 0}
-        assert owed()["status"] == "not_activated" and "left_review" not in owed()
+        assert outcome == {"settled": 1, "waiting": 0, "retired": 0, "failed": 0}
+        mark, = receptive._late_marks(world.root)
+        assert (mark["id"], mark["room_id"]) == (mark_id, "")
+        assert "PR #7" not in mark["text"] and owed() is None
+        ctx = _ctx(world.root, "main1", direct=True)
+        listed = _memory_read(ctx, room_id="late_reviews")
+        assert "Without a room: 1" in listed and mark_id in listed and "PR #7" not in listed
+        assert mark_id not in room_text(world.root, {"id": "main-turn", "chat_id": 1})
+        retained = json.loads(read_actor_source_bytes(world.root, "merge-task", mark["target_ref"]))
+        assert [receipt["number"] for receipt in retained["merged_under_record"]] == [7]
         with monkeypatch.context() as fault:
             fault.setattr(late, "owning_room", room)
             assert late.replay_owed_late_reviews(world.root)["settled"] == 0
-        assert owed()["status"] == "not_activated" and receptive._late_marks(world.root) == []
+        assert owed() is None and receptive._late_marks(world.root) == [mark]
         return
 
+    assert receptive._late_marks(world.root) == []
     assert outcome == {"settled": 0, "waiting": 0, "retired": 0, "failed": 1}
     frozen = owed()["record"]
     assert "room_id" not in frozen, "a failed lookup is not an observed absence"

@@ -12,6 +12,8 @@ review_substrate.py re-exports every name.
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
+import hashlib
+import json
 import uuid
 from typing import Any, Dict, List, Mapping, Optional
 
@@ -26,6 +28,26 @@ AUTHOR_ACTION_VALUES = frozenset({"finish", "stop"})
 # Every review informs and none forbids (BIBLE P3); the value Advisory-era records also carry,
 # so fingerprints and reuse keys keep their bytes. Older records keep "blocking" as history.
 RECORDED_REVIEW_AUTHORITY = "advisory"
+
+
+_EVIDENCE_REF_KEYS = frozenset({"retained_in", "sha256", "bytes", "file_count"})
+
+
+def project_named_evidence(row: Any) -> Any:
+    """Copy a seat row with its inventory addressed by its exact producer payload, for storage or comparison."""
+    ref = row.get("response_ref") if isinstance(row, dict) else None
+    usage = row.get("usage") if ref and not (isinstance(ref, str) and not ref.strip()) else None
+    evidence = usage.get("checking_evidence") if isinstance(usage, dict) else None
+    named = evidence.get("named_evidence") if isinstance(evidence, dict) else None
+    already = (isinstance(named, dict) and set(named) == _EVIDENCE_REF_KEYS
+               and isinstance(named.get("sha256"), str) and len(named["sha256"]) == 64
+               and type(named.get("bytes")) is int and type(named.get("file_count")) is int)
+    if not named or already:
+        return row
+    canonical = json.dumps(named, ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    projected = {"retained_in": ref, "sha256": hashlib.sha256(canonical).hexdigest(),
+                 "bytes": len(canonical), "file_count": len(named) if isinstance(named, list) else 0}
+    return {**row, "usage": {**usage, "checking_evidence": {**evidence, "named_evidence": projected}}}
 
 
 def reported_review_cost(usage: Mapping[str, Any], headers: Mapping[str, Any] | None = None) -> float | None:

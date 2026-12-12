@@ -7,6 +7,7 @@ import hashlib
 import json
 
 from ouroboros import review_state as store
+from ouroboros.review_records import project_named_evidence
 
 
 def _attempt(**values):
@@ -55,8 +56,8 @@ def test_projection_is_idempotent_and_does_not_mutate_the_row():
     response_ref = {"call_id": "call-1"}
     row = _row(inventory, response_ref=response_ref)
     original = copy.deepcopy(row)
-    once = store._project_named_evidence(row)
-    assert store._project_named_evidence(once) is once
+    once = project_named_evidence(row)
+    assert project_named_evidence(once) is once
     assert row == original
     assert row["usage"]["checking_evidence"]["named_evidence"] is inventory
     evidence = once["usage"]["checking_evidence"]
@@ -81,7 +82,7 @@ def test_rows_without_a_response_ref_stay_unchanged():
         "usage": {"checking_evidence": {"named_evidence": inventory}},
     }
     for row in (missing, blank, empty_ref, empty_inventory, absent_inventory):
-        assert store._project_named_evidence(row) is row
+        assert project_named_evidence(row) is row
     assert store._project_scope(malformed_scope) is malformed_scope
     assert missing["usage"]["checking_evidence"]["named_evidence"] == inventory
     assert empty_inventory["usage"]["checking_evidence"]["named_evidence"] == []

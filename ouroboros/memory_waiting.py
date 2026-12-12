@@ -52,8 +52,9 @@ def measure(marks, notes, conversations=(), drafts=None):
 
     rooms = Counter(room for room, _note in unsealed)
     outcomes = [mark_outcome(mark) for mark in reviews]  # the facts published with each mark: no read here
-    return {"late_reviews": {**facts(reviews, lambda mark: mark.get("ts")),  # how many rooms hold them: a count of the
-                             "in_rooms": len({str(mark.get("room_id")) for mark in reviews}),  # set, never a pick
+    return {"late_reviews": {**facts(reviews, lambda mark: mark.get("ts")),
+                             "in_rooms": len({str(mark["room_id"]) for mark in reviews if mark.get("room_id")}),
+                             "without_room": sum(not mark.get("room_id") for mark in reviews),
                              "clean_pass": sum(1 for outcome in outcomes if clean_pass(outcome)),
                              "unrecorded": sum(1 for outcome in outcomes if outcome is None)},
             "notes": {**facts(unsealed, lambda item: item[1].get("date")),
@@ -79,6 +80,8 @@ def text(waiting):
                            *(f"{label} ~{chars} chars" for label, chars in facts.get("largest", ()))])
         held = facts.get("in_rooms")  # absent in a view captured before the count existed
         where = f" in {held} room{'' if held == 1 else 's'}" if held else ""
+        if without := facts.get("without_room"):
+            where += f", {without} without a room"
         # Late reviews: how many say PASS with nothing to read and, while any remain, how many keep no outcome on
         # the mark (the list reads those records). Absent in a view captured before these counts; facts, never a
         # suggestion.
@@ -86,7 +89,10 @@ def text(waiting):
                 + (f", {facts['unrecorded']} with no outcome kept on the mark (the list reads the record where one exists)"
                    if facts.get("unrecorded") else "")
                 if facts.get("count") and "clean_pass" in facts else "")
-        lines.append(f"{cls['subject']} {facts['count']}{where}, oldest {facts['oldest']}{told}"
+        # "kept since" names each kept mark's placement stamp, so it appears only when one exists; an empty
+        # class keeps the shared word and its date slot reads "none" (never a kept-since of nothing).
+        oldest = "oldest kept since" if name == "late_reviews" and facts["count"] else "oldest"
+        lines.append(f"{cls['subject']} {facts['count']}{where}, {oldest} {facts['oldest']}{told}"
                      + (f", most in {rooms}" if rooms else "") + f"; {cls['reader']}; act {cls['act']}")
     return "; waiting for me at the start: " + " | ".join(lines) if lines else ""
 
@@ -118,11 +124,18 @@ def listing(kind, marks, notes, label=None, outcome=mark_outcome, landing=None):
     that review and no merged receipt of their task: approved work that may never have landed, by these two
     records alone."""
     if kind == "late_reviews":
+        from ouroboros.memory_view_marks import source_reader
+
         rows = []
         for m in late_reviews(marks):
             told, became = outcome(m), landing(m) if landing else None
-            rows.append({"id": m["id"], "room": str(m.get("room_id")), "date": str(m.get("ts") or "unknown"),
-                         "task": str((m.get("review") or {}).get("task_id") or "unknown"),
+            room, review = str(m.get("room_id") or ""), m.get("review") or {}
+            reader = (f"memory_read(node_id='{m['id']}')" if room and not review.get("placement_text") else
+                      f"{source_reader(m['target_ref'], review.get('source_read'))}; mark {m['id']}")
+            settled = review.get("settled_at")
+            rows.append({"id": m["id"], "room": room, "date": str(settled or m.get("ts") or "unknown"),
+                         "date_label": "settled" if settled else "kept since",
+                         "task": str(review.get("task_id") or "unknown"), "reader": reader,
                          "review": SURFACE_NAMES.get(str((m.get("author") or {}).get("surface") or ""),
                                                      str((m.get("author") or {}).get("surface") or "review")),
                          "outcome": "; ".join(filter(None, (outcome_words(told), landing_words(became)))),
@@ -136,11 +149,14 @@ def listing(kind, marks, notes, label=None, outcome=mark_outcome, landing=None):
             rooms.setdefault(row["room"], []).append(row)
         lines = []
         for room, items in sorted(rooms.items(), key=lambda item: (item[1][0]["date"], item[0])):
-            lines.append(f"room {room}" + (f" ({label(room)})" if label else "") + f": {len(items)}")
-            lines += [f"  - {row['date']}; {row['review']} of task {row['task']}; {row['outcome']}; "
-                      f"memory_read(node_id='{row['id']}')" for row in items]
-        return (f"{WAITING_CLASSES[kind]['subject']}: {len(rows)} in {len(rooms)} room{'' if len(rooms) == 1 else 's'}"
-                f"; {sum(row['clean'] for row in rows)} PASS with no findings"
+            heading = (f"room {room}" + (f" ({label(room)})" if label else "")) if room else "Without a room"
+            lines.append(f"{heading}: {len(items)}")
+            lines += [f"  - {row['date_label']} {row['date']}; {row['review']} of task {row['task']}; {row['outcome']}; "
+                      f"{row['reader']}" for row in items]
+        without, room_count = len(rooms.get("", ())), len(rooms) - int("" in rooms)
+        return (f"{WAITING_CLASSES[kind]['subject']}: {len(rows)} in {room_count} room{'' if room_count == 1 else 's'}"
+                + (f" ({len(rows) - without} placed, {without} without a room)" if without else "")
+                + f"; {sum(row['clean'] for row in rows)} PASS with no findings"
                 + (f"; {sum(row['idle'] for row in rows)} PASS commit reviews with no commit under that review and no "
                    "merged receipt of their task" if landing else ""), "\n".join(lines))
     rows = [{"id": n["id"], "room": room, "date": str(n.get("date") or "unknown")} for room, n in mind_notes(notes)]
