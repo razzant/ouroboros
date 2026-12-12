@@ -2763,6 +2763,33 @@ def test_every_attribute_the_commit_review_reset_assigns_is_saved_and_restored_b
     assert set(fields) <= set(review_change._CTX_FIELDS)
 
 
+@pytest.mark.parametrize("outer_has_state", [True, False], ids=["outer-values", "outer-absence"])
+def test_nested_review_wave_restores_outer_retry_state(outer_has_state):
+    from types import SimpleNamespace
+
+    from ouroboros.tools import review_change
+
+    outer = {
+        "_review_resume_pending": True,
+        "_pending_review_attempt": object(),
+        "_review_open_peers": [object()],
+        "_review_cyber_pending": "outer-pending",
+        "_review_moved_peer": True,
+    } if outer_has_state else {}
+    ctx = SimpleNamespace(**outer)
+    wave = SimpleNamespace(
+        request=SimpleNamespace(subject="worktree", surface="preflight", since_review=""),
+        frames={}, retry_key="inner-key", record_id="inner-record", rebuttal_sha="", contract_fp="",
+        execution=None, usage_wave_id="", rejoin=None,
+    )
+    with review_change._wave_context(ctx, wave):
+        assert ctx._current_review_retry_key == "inner-key"
+        assert not ctx._review_resume_pending and not ctx._review_moved_peer
+        assert ctx._pending_review_attempt is None and ctx._review_open_peers == []
+        assert ctx._review_cyber_pending == ""
+    assert vars(ctx) == outer
+
+
 # --- #5180: a staged entry stage_working_files replaces is kept in Git before the first index write -----------------
 
 def _kept_refs(repo) -> dict:
