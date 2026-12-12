@@ -42,8 +42,9 @@ A ``telling`` is one text that stands in place of what it retells: rows of any r
 account's sources are and held in ``held_by``). A row and a record stand under one acting holder at a time: a
 telling that names what another holds is refused ``already_sealed`` / ``already_held`` with the holders' ids, and
 to take what is held one stands over its holder. ``cite`` names records read that keep their own place. The
-mind's telling acts at once, and so does a helper's draft; a delegated helper's telling over a record the mind
-wrote is an offer (``metadata.candidate``) that takes nothing until a ``decision`` accepts it. ``accepted=false``
+mind's telling acts at once, and so does a helper's draft; a delegated helper's telling over a record that is
+neither a legacy section nor its own draft is an offer (``metadata.candidate``) that takes nothing until a
+``decision`` accepts it. ``accepted=false``
 withdraws a telling: its rows open and what it held stands at the top again, while a record under an acting
 telling can be corrected or withdrawn without it (the telling reads the change, ``_source_state``). ``holder_of``
 reads the one holder of any record: ``held_by``, else ``folded``, else the selection precedence of ``told``.
@@ -822,8 +823,8 @@ class ChronicleStore(RecordRules):
         ``scope`` are the caller's own account of what it left, what it was asked, which works' rows it took through
         those works' own gist rather than as rows read, and which conversations it stands over, kept verbatim.
 
-        A helper's telling is a draft that acts at once, except a delegated helper's over a record the mind wrote:
-        an offer (``chronicle_rules.offers``), which takes nothing until accepted. ``accept`` names offers among
+        A helper's telling is a draft that acts at once, except a delegated helper's over a record that is neither
+        a legacy section nor its own draft: an offer (``chronicle_rules.offers``), which takes nothing until accepted. ``accept`` names offers among
         ``tellings`` to accept in this same transaction (``accept_reason`` is their decisions' reason): the decisions
         and the telling over them are appended together or not at all. A row or record another acting record holds
         refuses the whole telling with the holders' ids. A repeat of the same record under ``record_id`` is ``unchanged``.

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
+from ouroboros.chronicle_rules import own_draft
 from ouroboros.memory_reading import inside, row_keys
 
 
@@ -204,9 +205,7 @@ def foldable(store: Any, author: Mapping[str, Any], members: Iterable[Any], reco
     nodes, foreign, unshown = set(record.get("nodes") or ()), [], []
     for member in (str(m) for m in members):
         found = store.get(member)
-        signer = (found or {}).get("author") if isinstance((found or {}).get("author"), dict) else {}
-        own = signer.get("kind") == "helper" and isinstance(signer.get("focus"), dict) and (
-            str(signer.get("task_id") or "") == str(author.get("task_id") or ""))
+        own = own_draft(author, found)
         if found is not None and found.get("kind") != "legacy" and not own:
             foreign.append(member)
         elif found is not None and not own and member not in nodes:

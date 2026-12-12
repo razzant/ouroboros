@@ -68,13 +68,24 @@ def is_late_review_mark(mark: Any) -> bool:
     return isinstance(author, Mapping) and author.get("kind") == "host" and author.get("operation") == LATE_REVIEW_OPERATION
 
 
+def own_draft(author: Any, record: Any) -> bool:
+    """Whether a helper's focus signed this record itself: its own draft, the one kind of record it may fold into a
+    part (``memory_coverage.foldable``) or stand over at once (``offers``), decided by the mind or not yet."""
+    signer = mapping(mapping(record).get("author"))
+    return signer.get("kind") == "helper" and isinstance(signer.get("focus"), dict) and (
+        str(signer.get("task_id") or "") == str(mapping(author).get("task_id") or ""))
+
+
 def offers(author: Any, members: Iterable[Any]) -> bool:
-    """A delegated child's or nanny's telling over a record the mind wrote is an offer (``metadata.candidate``): it
-    takes nothing until an integrating focus accepts it. Over rows, notes, legacy sections and helpers' drafts it
-    acts at once, as its pages do; so does a helper without a delegated focus (the Light writer), as its parts do."""
+    """A delegated child's or nanny's telling over a record that is neither a legacy section nor its own draft is an
+    offer (``metadata.candidate``): it takes nothing until an integrating focus accepts it. The mind's records and
+    other writers' are the integrating mind's to place, another helper's draft the mind accepted included: its
+    signer stays a helper, and the mind's decision is not undone by a draft the mind has not met. Over rows, notes,
+    legacy sections and the drafts it signed it acts at once, as its pages and parts do; so does a helper without a
+    delegated focus (the Light writer) over any record, as its parts do."""
     return (mapping(author).get("kind") == "helper"
             and mapping(mapping(author).get("focus")).get("role") in DELEGATED_FOCUS_ROLES
-            and any(mapping(mapping(member).get("author")).get("kind") == "mind" for member in members))
+            and any(mapping(member).get("kind") != "legacy" and not own_draft(author, member) for member in members))
 
 
 def _author_problem(author: Any, kind: Any = None) -> str:
@@ -270,8 +281,9 @@ class RecordRules:
         if candidate and author["kind"] != "helper":
             return refuse("invalid", "a candidate is a signed helper draft awaiting the mind's decision")
         if not candidate and offers(author, [self._get(db, ident) for ident in ids[:len(held)]]):
-            return refuse("not_integrator", "a delegated helper's telling over a record the mind wrote is an offer "
-                          "the integrating mind takes or leaves: it carries metadata.candidate and takes nothing")
+            return refuse("not_integrator", "a delegated helper's telling over a record that is neither a legacy "
+                          "section nor its own draft is an offer the integrating mind takes or leaves: it carries "
+                          "metadata.candidate and takes nothing")
         return self._telling_claims(db, record)
 
     def _telling_claims(self, db, record) -> Optional[PublishResult]:

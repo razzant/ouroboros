@@ -1260,6 +1260,48 @@ def test_a_record_under_a_telling_is_corrected_or_withdrawn_and_the_telling_stay
     assert store.decide(fold["covers"]["member_ids"][0], False, MIND, "x").conflict_ids == (fold["id"],)
 
 
+def test_a_helpers_telling_over_another_helpers_record_is_an_offer_accepted_or_not(tmp_path):
+    """A delegated helper's telling acts at once only over rows, notes, legacy sections and the drafts it signed
+    itself. Another helper's record is the integrating mind's to place, whether the mind has decided on it or not:
+    a telling over one is an offer and takes nothing. The Light writer, a helper without a delegated focus, keeps
+    its reach."""
+    store = ChronicleStore(tmp_path)
+    other = {**CHILD, "task_id": "kid2", "focus": {"role": "child", "task_id": "kid2"}}
+    mine = page(store, "a0", room="a", at=0).record
+    accepted = store.publish_part(room_id="a", text="Light's part, accepted", member_ids=[mine["id"]], author=LIGHT,
+                                  expected_sequence=store.room_head("a")).record
+    assert store.decide(accepted["id"], True, MIND, "it reads well").ok
+    undecided = page(store, "a3", room="a", at=3, author=other).record
+    theirs = telling(store, rooms={"a": ["a4"]}, author=other, room="a").record
+    assert store.decide(theirs["id"], True, MIND, "I take it").ok and store.interpret([theirs])[0]["status"] == "accepted"
+    for target in (accepted, undecided, theirs):
+        offer = telling(store, rooms={"a": [f"x-{target['id']}"]}, over=[target["id"]], author=CHILD, room="a",
+                        text=f"over {target['id']}")
+        assert offer.ok and offer.record["metadata"] == {"candidate": True}, target
+        assert store.interpret([offer.record])[0]["status"] == "candidate"
+        assert store.holder_of(target["id"]) is None and f"x-{target['id']}" not in store.sealed_row_refs("a")
+        by_hand = store.publish([{**body(offer.record), "id": f"by-hand-{target['id']}", "metadata": {}}])
+        assert by_hand.reason == "not_integrator" and store.get(f"by-hand-{target['id']}") is None
+    assert store.holder_of(mine["id"]) == accepted["id"]  # the accepted part still holds the mind's page
+    # The other direction: its own draft, an own draft the mind accepted, a legacy section and rows act at once.
+    own = page(store, "a5", room="a", at=5, author=CHILD).record
+    kept = page(store, "a6", room="a", at=6, author=CHILD).record
+    assert store.decide(kept["id"], True, MIND, "kept").ok
+    section = legacy(store, 1, room="a")
+    acts = telling(store, rooms={"a": ["a7"]}, over=[own["id"], kept["id"], section["id"]], author=CHILD, room="a",
+                   text="over my own")
+    assert acts.ok and "candidate" not in (acts.record.get("metadata") or {})
+    assert {store.holder_of(r["id"]) for r in (own, kept, section)} == {acts.record["id"]} and "a7" in store.sealed_row_refs("a")
+    # Light has no delegated focus: over another helper's record and over the mind's it drafts at once, as its parts do.
+    light = telling(store, over=[undecided["id"]], author=LIGHT, room="a", text="Light over a child's page")
+    assert light.ok and store.interpret([light.record])[0]["status"] == "draft"
+    assert store.holder_of(undecided["id"]) == light.record["id"]
+    # One accepting decision of the mind makes an offer over the accepted part act.
+    first = store.records(kinds=["telling"])
+    offer = next(r for r in first if r["text"] == f"over {accepted['id']}")
+    assert store.decide(offer["id"], True, MIND, "I take it").ok and store.holder_of(accepted["id"]) == offer["id"]
+
+
 def test_a_helpers_telling_drafts_at_once_over_rows_and_offers_over_the_minds_record(tmp_path):
     store = ChronicleStore(tmp_path)
     mine = [page(store, f"a{n}", room="a", at=n).record for n in range(3)]

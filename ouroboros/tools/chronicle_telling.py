@@ -18,8 +18,9 @@ into an exact set before the publication lock, in this order:
    stands over, so the view reads its scope and never guesses it. A holder that appeared meanwhile refuses the
    transaction once; the set is then built again and the outcome reported.
 
-A delegated child's or nanny's telling over a record the mind wrote is an offer (the store decides): it takes
-nothing until the integrating mind accepts it, by a decision or by naming it in ``accept`` of its own telling.
+A delegated child's or nanny's telling over a record that is neither a legacy section nor its own draft is an
+offer (the store decides, ``chronicle_rules.offers``): it takes nothing until the integrating mind accepts it, by a
+decision or by naming it in ``accept`` of its own telling.
 The receipt (``memory_fold_receipt.telling_lines``) is read from the committed record alone, so the same call
 again returns the first receipt and writes nothing.
 """

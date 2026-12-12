@@ -41,8 +41,9 @@ their reading.
 A ``telling`` is one text that stands in place of what it retells, rows of any rooms and
 earlier records alike (``tools.chronicle_telling``): its writer, whoever it is, takes only
 what it was shown whole or read and what no other acting record holds, and the receipt
-names what was left. A delegated focus's telling is its draft; over a record the mind
-wrote it is an offer the mind takes by a decision or in its own telling.
+names what was left. A delegated focus's telling is its draft; over a record that is
+neither a legacy section nor its own draft it is an offer the mind takes by a decision
+or in its own telling.
 
 ``memory_read`` answers in text, one header line per record or row, and never
 JSON. Every mode bounds itself at the source to ``tool_result_limit`` and names
@@ -344,8 +345,8 @@ _WRITERS = {"telling": write_telling, "page": _write_page, "part": _write_part, 
             "correction": _write_correction, "decision": _write_decision,
             "account": _write_account, "selection": _write_selection}
 # A delegated focus is not the integrating mind: it drafts tellings, pages and parts under its own
-# signature (a part over legacy sections and its own drafts only, ``_write_part``; a telling over a record
-# the mind wrote is an offer, ``chronicle_rules.offers``), and the mind accepts or rejects them; notes,
+# signature (a part over legacy sections and its own drafts only, ``_write_part``; a telling over any other
+# record is an offer, ``chronicle_rules.offers``), and the mind accepts or rejects them; notes,
 # corrections and decisions stay the mind's.
 _DRAFTING_ROLES = DELEGATED_FOCUS_ROLES
 _DRAFT_KINDS = frozenset({"telling", "page", "part"})
@@ -1222,7 +1223,7 @@ def chronicle_tools() -> List[ToolEntry]:
     return [
         ToolEntry("chronicle_write", schema(
             "chronicle_write",
-            LEAD_RULE + "\n\n" + "Write my own chronicle record: tell in one text, in their place, what rows of any rooms and earlier records hold (telling: over, cite; its first sentence is its lead), seal a page over a room's closed arcs, fold adjacent records into a part, keep a note for my future self, correct a record, accept a helper draft or offer or withdraw a draft, my own telling, page or part, or a draft I accepted, write an account connecting experience of several rooms over the exact source versions I read (sources), or select an account for the common view in place of the records it names (replaces; the latest selection acts, shown=false withdraws). A delegated child or nanny publishes pages and parts only as drafts signed in its own name for the integrating mind to accept or reject, and tellings likewise (over a record the mind wrote: an offer until the mind takes it); its part folds only legacy sections and its own drafts (its note, correction, decision, account or selection, or a part over other records, is refused: not_integrator). Records are never rewritten. A refusal returns the current revision or room head and the conflicting ids; read them with memory_read.",
+            LEAD_RULE + "\n\n" + "Write my own chronicle record: tell in one text, in their place, what rows of any rooms and earlier records hold (telling: over, cite; its first sentence is its lead), seal a page over a room's closed arcs, fold adjacent records into a part, keep a note for my future self, correct a record, accept a helper draft or offer or withdraw a draft, my own telling, page or part, or a draft I accepted, write an account connecting experience of several rooms over the exact source versions I read (sources), or select an account for the common view in place of the records it names (replaces; the latest selection acts, shown=false withdraws). A delegated child or nanny publishes pages, parts and tellings only as drafts signed in its own name for the integrating mind to accept or reject; its part folds only legacy sections and its own drafts, and its telling over any other record is an offer until the mind takes it (its note, correction, decision, account or selection, or a part over other records, is refused: not_integrator). Records are never rewritten. A refusal returns the current revision or room head and the conflicting ids; read them with memory_read.",
             write, ["kind"]), _chronicle_write),
         ToolEntry("memory_read", schema(
             "memory_read",
