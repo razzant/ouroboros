@@ -412,7 +412,8 @@ def _periods(store: ChronicleStore, root: Path, records: List[Dict[str, Any]]) -
     """Each listed part's, account's or telling's period as read from its members' rooms (``memory_inventory.record_period``)."""
     parts = [record for record in records if record.get("kind") in ("part", "account", "telling")]
     units = {unit.record_id: unit for unit in memory_inventory.legacy_units(store, root)} if parts else {}
-    return {record["id"]: memory_inventory.record_period(store, record, units) for record in parts}
+    known: Dict[str, memory_inventory.Period] = {}  # one walk for the listing: a chain's periods are computed once
+    return {record["id"]: memory_inventory.record_period(store, record, units, memo=known) for record in parts}
 
 
 def _covers_summary(record: Dict[str, Any], period: Optional[memory_inventory.Period]) -> str:

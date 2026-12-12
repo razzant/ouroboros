@@ -718,3 +718,47 @@ def test_the_main_memory_counter_prices_a_tellings_words_and_not_what_it_holds(t
     assert "THE PAGE A TELLING HOLDS." not in story and "THE PAGE A TELLING HOLDS." not in with_memory
     # The receipt's story size is the size of that text, counted once: no second count of a telling beside it.
     assert receipt["blocks"]["story_tokens"] == mf.view_tokens(story) != before["blocks"]["story_tokens"]
+
+
+# --- a long chain of continuing tellings ---------------------------------------------------------------------------
+
+def test_a_chain_of_continuing_tellings_deeper_than_the_interpreters_stack_reads_whole(tmp_path, monkeypatch):
+    """Each close of a continuing matter stands over the telling before it and the rows since. The chain has no
+    maximum depth: a start, the exact reader, the members listing and the extensions' reader all read a chain
+    deeper than the interpreter's stack, and the newest telling's period reaches back to the first row."""
+    import sys
+
+    from ouroboros.memory_reader import read_memory
+    from ouroboros.tools.chronicle import _memory_read
+
+    _install(tmp_path)
+    store = ChronicleStore(tmp_path)
+    depth, previous, ids = sys.getrecursionlimit() + 100, None, []
+    for n in range(depth):
+        stamp = f"2026-10-{1 + n // 1440:02d}T{n // 60 % 24:02d}:{n % 60:02d}:00+00:00"
+        result = store.publish_telling(
+            room_id="1", text=f"The matter as it stands after close {n}.", author=shared.MIND, rooms={"1": [f"row-{n}"]},
+            tellings=[previous] if previous else [],
+            scope={"conversations": ["main"], "stream_span": [100 + n, 100 + n],
+                   "ts_span": {"start": stamp, "end": stamp, "incomplete": False}})
+        assert result.ok, result
+        previous = result.record["id"]
+        ids.append(previous)
+    from ouroboros import memory_inventory
+
+    read, member = [], memory_inventory._member
+    monkeypatch.setattr(memory_inventory, "_member", lambda *args: (read.append(1), member(*args))[1])
+    snapshot, text, _room = story_of(tmp_path)
+    assert snapshot.active, snapshot.store_status
+    assert depth - 1 <= len(read) < 2 * depth  # each telling's one member is read once a capture, not once a holder above it
+    top = entry_of(snapshot, ids[-1])
+    assert [entry["id"] for entry in snapshot.story if entry["kind"] == "telling" and not entry.get("told_by")] == [ids[-1]]
+    assert top["source_period"]["start"].startswith("2026-10-01T00:00") and f"close {depth - 1}." in block(text, ids[-1])
+    assert entry_of(snapshot, ids[0])["told_by"] == ids[1] and snapshot.legacy_blocks["tellings"] == depth
+    ctx = ctx_for(tmp_path, "reader01")
+    document = _memory_read(ctx, node_id=ids[-1])
+    assert document.startswith(f"[telling {ids[-1]}; room 1; ") and "2026-10-01T00:00:00+00:00–" in document.split("\n", 1)[0]
+    assert f"members of telling {ids[-1]} (room:1): it stands over " in _memory_read(ctx, members=True, node_id=ids[-1])
+    [entry] = read_memory(tmp_path, "catalog", {"area": "records", "kinds": ["telling"], "limit": 1,
+                                                 "cursor": f"s{store.get(ids[-2])['sequence']}"})["entries"]
+    assert entry["id"] == ids[-1] and entry["source_period"]["start"].startswith("2026-10-01T00:00")

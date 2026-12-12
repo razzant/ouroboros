@@ -875,7 +875,7 @@ class Period(NamedTuple):
 
 
 def record_period(store: ChronicleStore, record: Mapping[str, Any], units: Mapping[str, LegacyUnit], *,
-                  records: Optional[Mapping[str, Any]] = None) -> Period:
+                  records: Optional[Mapping[str, Any]] = None, memo: Optional[Dict[str, Period]] = None) -> Period:
     """The period and place of a page, part or retold record, from its room's own rows, never the journal's aggregate.
 
     A page: its own covers. A retold record: its unit's rows (``units``: the ready legacy map of one reader);
@@ -886,28 +886,84 @@ def record_period(store: ChronicleStore, record: Mapping[str, Any], units: Mappi
     A telling: the union over the records it holds and the span its write recorded for the rows it took
     (``over.scope``; rows without a recorded span leave it incomplete).
     A reader may supply its complete source-record snapshot to avoid reopening the index for every member.
+
+    A chain of records each standing over the one before (a continuing matter told again at every close) has no
+    maximum depth: the members are walked with an explicit stack, never the interpreter's, and each record's
+    period is computed once and kept (``memo``: the caller's own map for a listing; by default one a capture and
+    a ``units`` map, ``_period_memo``), so a start over a chain of N costs N member reads, not N squared.
     """
+    if record.get("kind") not in _COMPOSITE:
+        return _own_period(record, units)
+    known = _period_memo(store, units) if memo is None else memo
+    get = records.get if records is not None else store.get
+    top = str(record.get("id") or "")
+    if top and top in known:
+        return known[top]
+    pending: List[List[Any]] = [[top, record, None]]  # [id, record, its members once read]
+    path: set = set()
+    while pending:
+        ident, current, members = pending[-1]
+        if ident and ident in known and current is not record:
+            pending.pop()
+            continue
+        if members is None:
+            over = current.get("over") if isinstance(current.get("over"), Mapping) else {}
+            covers = current.get("covers") if isinstance(current.get("covers"), Mapping) else {}
+            ids = covers.get("member_ids") if current.get("kind") == "part" else [
+                (ref.get("id") if isinstance(ref, Mapping) else ref) for ref in over.get("tellings") or current.get("sources") or ()]
+            members = pending[-1][2] = [_member(get, units, str(member_id)) for member_id in ids or ()]
+            path.add(ident)
+            deeper = [[str(member["id"]), member, None] for member in members if member is not None
+                      and member.get("kind") in _COMPOSITE and str(member["id"]) not in known and str(member["id"]) not in path]
+            if deeper:
+                pending.extend(deeper)
+                continue
+        pending.pop()
+        path.discard(ident)
+        period = _union_period(current, [
+            known.get(str(member["id"]), _UNKNOWN) if member.get("kind") in _COMPOSITE else _own_period(member, units)
+            for member in members if member is not None], missing=None in members)
+        if ident:
+            known[ident] = period
+        if current is record:
+            return period
+    return known[top]
+
+
+_COMPOSITE = ("part", "account", "telling")  # a record whose period is the union over what stands under it
+_UNKNOWN = Period(None, -1, "rows")  # a member that cannot be dated: its holder's period is incomplete
+
+
+def _period_memo(store: ChronicleStore, units: Mapping[str, LegacyUnit]) -> Dict[str, Period]:
+    """The periods already computed in this capture for this ``units`` map (held, so its identity names it); a
+    fresh map outside a capture."""
+    held = capture_memo(store.data_root, "record_periods", dict)
+    return held.setdefault(id(units), (units, {}))[1]
+
+
+def _union_period(record: Mapping[str, Any], members: List[Period], *, missing: bool) -> Period:
+    """A part's, account's or telling's period over its members' (``missing``: a member not in this chronicle
+    leaves it incomplete) and, for a telling, the span its write recorded for the rows it took."""
+    over = record.get("over") if isinstance(record.get("over"), Mapping) else {}
+    members = list(members)
+    if missing:
+        members.append(_UNKNOWN)  # a source not in this chronicle: an incomplete period
+    if any(not str(ref).startswith("note:") for refs in (over.get("rooms") or {}).values() for ref in refs):
+        scope = over.get("scope") if isinstance(over.get("scope"), Mapping) else {}
+        members.append(_rows_period(scope.get("ts_span"), scope.get("stream_span")))  # a telling's own rows
+    spans = [period.span for period in members if period.span]
+    bases = {basis for period in members if period.span for basis in period.bases or (period.source,)}
+    span = source_time_span([span[key] for span in spans for key in ("start", "end") if span.get(key)],
+                            incomplete=any(not period.span or period.span.get("incomplete") for period in members)
+                            ) if spans else None
+    firsts = [period.first for period in members if period.first >= 0]
+    return Period(span, min(firsts) if firsts else -1, "mixed" if len(bases) > 1 else next(iter(bases), "rows"),
+                  tuple(sorted(bases)) if len(bases) > 1 else ())
+
+
+def _own_period(record: Mapping[str, Any], units: Mapping[str, LegacyUnit]) -> Period:
+    """The period of a record that stands over no other: a retold record's or a page's own."""
     covers = record.get("covers") if isinstance(record.get("covers"), Mapping) else {}
-    if record.get("kind") in ("part", "account", "telling"):
-        over = record.get("over") if isinstance(record.get("over"), Mapping) else {}
-        ids = covers.get("member_ids") if record.get("kind") == "part" else [
-            (ref.get("id") if isinstance(ref, Mapping) else ref) for ref in over.get("tellings") or record.get("sources") or ()]
-        get = records.get if records is not None else store.get
-        members = [record_period(store, member, units, records=records) for member_id in ids or ()
-                   if (member := _member(get, units, str(member_id))) is not None]
-        if len(members) != len(ids or ()):
-            members.append(Period(None, -1, "rows"))  # a source not in this chronicle: an incomplete period
-        if any(not str(ref).startswith("note:") for refs in (over.get("rooms") or {}).values() for ref in refs):
-            scope = over.get("scope") if isinstance(over.get("scope"), Mapping) else {}
-            members.append(_rows_period(scope.get("ts_span"), scope.get("stream_span")))  # a telling's own rows
-        spans = [period.span for period in members if period.span]
-        bases = {basis for period in members if period.span for basis in period.bases or (period.source,)}
-        span = source_time_span([span[key] for span in spans for key in ("start", "end") if span.get(key)],
-                                incomplete=any(not period.span or period.span.get("incomplete") for period in members)
-                                ) if spans else None
-        firsts = [period.first for period in members if period.first >= 0]
-        return Period(span, min(firsts) if firsts else -1, "mixed" if len(bases) > 1 else next(iter(bases), "rows"),
-                      tuple(sorted(bases)) if len(bases) > 1 else ())
     if record.get("kind") in ("legacy", "gap"):
         unit = units.get(str(record.get("id")))
         if unit is not None and unit.ts_span:
