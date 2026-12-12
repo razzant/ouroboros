@@ -373,8 +373,10 @@ def test_page_one_gathers_the_notes_in_view_and_places_the_observed_sends_cache_
     apart = placed(2 * sum(sizes), provider="gigachat")  # reported beside the input, larger than it
     assert (apart["input_tokens"], apart["cached_tokens"]) == (sum(sizes), 2 * sum(sizes))
     assert (apart["first_uncached_unit"], apart["uncached_units"]) == ("unknown", "unknown") and "no place" in apart["basis"]
-    for unplaced in (placed(sum(sizes) // 2, provider="gigachat"),  # inside the input by number, apart by its provider
-                     placed(sum(sizes) // 2, provider=""),  # a route that names no provider
+    none = placed(0)  # a reported zero read on an inclusive route is a place too: every listed unit was read anew
+    assert (none["cached_tokens"], none["first_uncached_unit"], none["uncached_units"]) == (0, units[0], len(units))
+    for unplaced in (placed(sum(sizes) // 3, provider="gigachat"),  # inside the input by number, apart by its provider alone
+                     placed(sum(sizes) // 3, provider=""),  # a route that names no provider, by that alone
                      placed(sum(sizes) + 1),  # more than the input on a provider whose total is inclusive
                      placed(sum(sizes), total=2 * sum(sizes) + 1)):  # a gateway that added the read on top
         assert (unplaced["first_uncached_unit"], unplaced["uncached_units"]) == ("unknown", "unknown")
