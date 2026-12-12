@@ -118,7 +118,7 @@ def publish_covered_page(root: Path, store: ChronicleStore, author: Dict[str, An
     ``chat_chain.RowAddressError``; covers that name nothing open raise ``ValueError``. A writer's covers
     (``reader``: its tool context, whose reading record is read) keep only the rows and notes it was shown whole or
     read (``memory_coverage.bound``; a delegated writer's, no running work): ``coverage_facts.left_open`` names the
-    rest, and none left is ``NotShown``. Without ``reader`` nothing is bounded (Project close, as before)."""
+    rest, and none left is ``NotShown``. Without ``reader`` nothing is bounded (no caller today)."""
     from contextlib import nullcontext
 
     from ouroboros.store_bindings import one_read  # D15->D17 is lazy-only
