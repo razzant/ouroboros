@@ -32,7 +32,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 from ouroboros import chat_chain, memory_coverage as coverage, memory_fold_receipt as receipts
-from ouroboros.chronicle_import import row_lineage
+from ouroboros.chronicle_import import LEGACY_ROOM_ID, row_lineage
 from ouroboros.chronicle_store import ChronicleStore, PublishResult
 from ouroboros.dialogue_provenance import row_class
 from ouroboros.memory_reading import record_of
@@ -319,6 +319,8 @@ def write_telling(ctx: Any, root: Path, store: ChronicleStore, author: Dict[str,
                       if task in gists})
     facts = {**_facts(root, store, lineage, taken, held_records, quotes),
              **receipts.telling_sizes(store, entries, [(m["id"], m.get("revision")) for m in members], root=root)}
+    # Where its writer's later terminal rows begin, in its home room and each room it took rows in (``memory_sealing``).
+    ends = {room: chat_chain.last_room_position(root, room) for room in sorted({home, *rooms_out}) if room != LEGACY_ROOM_ID}
     result = store.publish_telling(
         room_id=home, text=a["text"], author=author, rooms=rooms_out, tellings=members, cite=cites, left=left or None,
         request=over, quotes=quotes, record_id=ident, accept=[offer for offer in accept if offer in {m["id"] for m in members}],
@@ -326,7 +328,8 @@ def write_telling(ctx: Any, root: Path, store: ChronicleStore, author: Dict[str,
         through_gist={"count": len(sorted_rows[coverage.GIST]), "task_ids": through} if through else None,
         scope=_scope(root, rooms_out, taken, held_records),
         quote_resolver=_quote_resolver(root, lineage, {entry[0]["row_sha256"]: entry[2] for entry in entries}),
-        metadata={"coverage_facts": facts, "room_label": page_room_label(root, home, entries), **chronicle_lead_metadata()})
+        metadata={"coverage_facts": facts, "room_label": page_room_label(root, home, entries),
+                  "terminal_after_pos": ends, **chronicle_lead_metadata()})
     if not result.ok and result.reason in ("already_sealed", "already_held") and not retried:
         return write_telling(ctx, root, store, author, a, retried=True)  # another writer took something meanwhile
     return _answer(ctx, result, store) if result.ok else _published(ctx, result)
