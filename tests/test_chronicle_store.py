@@ -1,20 +1,17 @@
 """Chronicle store: append-only authority, set-based page coverage, folds, heads and typed refusals."""
 import ast
-import datetime
 import hashlib
-import itertools
 import json
 import pathlib
 import sqlite3
-import uuid
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
-from types import SimpleNamespace
 
 import pytest
 
 from ouroboros import chronicle_store
 from ouroboros.chronicle_store import ChronicleStore, PublishResult, correction_line
+from tests._chronicle_pages import fixed_ids_and_clock
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
 MIND = {"kind": "mind", "task_id": "t1", "focus": {"role": "root", "task_id": "t1"}}
@@ -913,15 +910,6 @@ def test_an_account_freezes_source_versions_folds_nothing_and_a_selection_choose
 OLD_KINDS_SHA256 = "7ea8513e793d173da554c611573828a3174796832e6cd2039d8fb3571a70d807"
 
 
-def _fixed_ids_and_clock(monkeypatch):
-    """Publication ids and times that repeat run to run, so the journal built under them is the same bytes each time."""
-    ticks, ids = itertools.count(), itertools.count(1)
-    start = datetime.datetime(2026, 10, 1, tzinfo=datetime.timezone.utc)
-    monkeypatch.setattr(chronicle_store, "utc_now_iso",
-                        lambda: (start + datetime.timedelta(seconds=next(ticks))).isoformat())
-    monkeypatch.setattr(chronicle_store, "uuid", SimpleNamespace(uuid4=lambda: uuid.UUID(int=next(ids))))
-
-
 def _fold(store, room, *members, author=MIND):
     result = store.publish_part(room_id=room, text=f"part over {len(members)} of {room}", member_ids=list(members),
                                 author=author, expected_sequence=store.room_head(room))
@@ -1011,7 +999,7 @@ def _old_readings(store, named):
 
 
 def test_a_journal_of_old_kinds_reads_exactly_as_before_the_telling(tmp_path, monkeypatch):
-    _fixed_ids_and_clock(monkeypatch)
+    fixed_ids_and_clock(monkeypatch)
     store = ChronicleStore(tmp_path)
     named = _old_kinds(store)
     outside = _old_readings(store, named)
@@ -1348,7 +1336,7 @@ def test_holder_of_keeps_todays_answers_for_the_records_of_old_kinds(tmp_path, m
     account the story's own precedence names (``memory_view_account.told_by``), or nobody."""
     from ouroboros.memory_view_account import told_by
 
-    _fixed_ids_and_clock(monkeypatch)
+    fixed_ids_and_clock(monkeypatch)
     store = ChronicleStore(tmp_path)
     named = _old_kinds(store)
     ids = [record["id"] for record in store.records()]
