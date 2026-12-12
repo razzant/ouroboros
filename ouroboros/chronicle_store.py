@@ -63,9 +63,9 @@ from ouroboros.platform_layer import (acquire_exclusive_file_lock, kernel_file_l
                                       release_exclusive_file_lock)
 from ouroboros.utils import append_jsonl, assert_test_data_path, utc_now_iso
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 KINDS = frozenset({"page", "part", "note", "correction", "decision", "mark", "mark_view", "mark_release",
-                   "legacy", "gap", "activation", "account", "selection"})
+                   "mark_place", "legacy", "gap", "activation", "account", "selection"})
 AUTHOR_KINDS = frozenset({"mind", "helper", "host", "legacy_helper", "source_author"})
 STORY_KINDS = ("page", "part", "note", "legacy", "gap", "account")
 # An account or its selection changes the common view, not what one room's story says: neither moves a room head.
@@ -655,11 +655,16 @@ class ChronicleStore:
             elif kind == "mark":
                 db.execute("INSERT INTO active_marks VALUES (?,?,?,?,?)",
                            (record_id, room, record.get("scope", "room"), seq, encoded))
-            elif kind == "mark_view":
+            elif kind in ("mark_view", "mark_place"):
                 active = db.execute("SELECT body FROM active_marks WHERE id=?", (record["target_id"],)).fetchone()
                 if active:
-                    mark = {**json.loads(active[0]), "visibility": record["visibility"], "view_decision": record}
-                    db.execute("UPDATE active_marks SET body=? WHERE id=?", (_json(mark), record["target_id"]))
+                    mark = json.loads(active[0])
+                    if kind == "mark_place":
+                        mark.update(room_id=room, text=record["text"])
+                    else:
+                        mark.update(visibility=record["visibility"], view_decision=record)
+                    db.execute("UPDATE active_marks SET body=?, room=? WHERE id=?",
+                               (_json(mark), mark["room_id"], record["target_id"]))
             elif kind == "mark_release":
                 db.execute("DELETE FROM active_marks WHERE id=?", (record["target_id"],))
             elif kind == "page" and not record.get("metadata", {}).get("candidate"):
@@ -1128,6 +1133,18 @@ class ChronicleStore:
             return _refuse("not_integrator", "late review feedback the host keeps in view is released by the "
                            "integrating mind with its reason; a delegated helper reports it instead",
                            conflict_ids=(str(record["target_id"]),))
+        return None
+
+    def _rule_mark_place(self, db, record):
+        active = db.execute("SELECT body FROM active_marks WHERE id=? AND room=''", (record.get("target_id"),)).fetchone()
+        mark = json.loads(active[0]) if active else None
+        if not is_late_review_mark(mark):
+            return _refuse("target_missing", "no active late review without a room has this id")
+        text = record.get("text")
+        preview = (mark.get("review") or {}).get("placement_text") or {}
+        if (mark["author"] != record["author"] or not record["room_id"].isdigit() or record["room_id"] == "0"
+                or not isinstance(text, str) or hashlib.sha256(text.encode()).hexdigest() != preview.get("sha256")):
+            return _refuse("invalid", "only the late-review producer can place the mark in its proven room")
         return None
 
     def _head(self, db, room) -> int:

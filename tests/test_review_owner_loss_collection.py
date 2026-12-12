@@ -183,11 +183,15 @@ def test_a_death_closed_wave_whose_task_wrote_no_row_does_not_wait_for_one(tmp_p
     monkeypatch.setattr(review_operation, "controller_state", lambda *_a, **_k: owner)
     late_review_marks.replay_owed_late_reviews(tmp_path)
     assert (list(_owed(tmp_path)) == [duty_id]) is (owner == "unknown")
-    if owner == "dead":  # collected: its frozen publication is what stays owed until a room is proven
+    if owner == "dead":  # the buyer is gone; the mark is already listed without a room
         with store.open_store(tmp_path, write=False) as txn:
-            [row] = txn.set_rows(OWED_SET).values()
-        source = json.loads(read_actor_source_bytes(tmp_path, "dead-author", row["record"]["source_ref"]))
+            assert not txn.set_rows(OWED_SET)
+        [mark] = _late_marks(tmp_path)
+        assert mark["room_id"] == ""
+        source = json.loads(read_actor_source_bytes(tmp_path, "dead-author", mark["target_ref"]))
         assert (source["left"], source["reason"]) == ("uncollected", "owner_ended")
+    else:
+        assert _late_marks(tmp_path) == []
 
 
 def _late_marks(root):
@@ -273,23 +277,33 @@ def test_an_owner_death_duty_waits_while_a_recorded_continue_runs(tmp_path):
 
 
 def test_a_publication_with_no_proven_room_is_placed_once_its_room_is_proven(tmp_path):
-    """No room is frozen into a publication while none is proven: kept owed, each replay resolves the room again, and
-    once the work's room is provable the mark is placed, once."""
+    """An already listed roomless mark moves once to the proven room, retaining its source and its release."""
     from ouroboros import late_review_marks, store
+    from ouroboros.chronicle_store import ChronicleStore
     from ouroboros.review_owner_custody import reconcile_review_custody_after_confirmed_process_deaths
     from ouroboros.task_results import write_task_result
+    from ouroboros.tools.chronicle import _memory_read
+    from tests.test_late_review_marks import _ctx, _release
 
     _dead_owners_paid_wave(tmp_path)
     assert reconcile_review_custody_after_confirmed_process_deaths(tmp_path, {DEAD_OWNER})["reconciled"]
     late_review_marks.replay_owed_late_reviews(tmp_path)  # the task wrote no row: its buyer is gone, no room proven
     with store.open_store(tmp_path, write=False) as txn:
-        [row] = txn.set_rows(late_review_marks.OWED_SET).values()
-    assert row["status"] == "not_activated" and "room_id" not in row["record"] and _late_marks(tmp_path) == []
+        assert not txn.set_rows(late_review_marks.OWED_SET)
+    [unplaced] = _late_marks(tmp_path)
+    reader = _ctx(tmp_path, "direct-reader", direct=True)
+    assert unplaced["room_id"] == "" and "Without a room: 1" in _memory_read(reader, room_id="late_reviews")
+    assert "the amount is wrong" in _memory_read(reader, source_ref=unplaced["target_ref"])
     write_task_result(tmp_path, "dead-author", "completed", chat_id=1)
-    assert late_review_marks.replay_owed_late_reviews(tmp_path)["settled"] == 1
+    assert late_review_marks.replay_owed_late_reviews(tmp_path)["settled"] == 0  # placement, not another publication
     late_review_marks.replay_owed_late_reviews(tmp_path)
     [mark] = _late_marks(tmp_path)
-    assert mark["room_id"] == "1"
+    assert (mark["room_id"], mark["id"], mark["target_ref"]) == ("1", unplaced["id"], unplaced["target_ref"])
+    [placement] = ChronicleStore(tmp_path).targeting(mark["id"], ("mark_place",))
+    assert placement["room_id"] == "1" and "Without a room:" not in _memory_read(reader, room_id="late_reviews")
+    assert _release(tmp_path, mark["id"], direct=True)["ok"]
+    late_review_marks.replay_owed_late_reviews(tmp_path)
+    assert _late_marks(tmp_path) == [] and "the amount is wrong" in _memory_read(reader, source_ref=mark["target_ref"])
 
 
 # --- one wave, one identity: its panel record when it has one, else its attempt number ---------------------------

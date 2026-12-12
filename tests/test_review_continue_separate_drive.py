@@ -1471,17 +1471,17 @@ def test_receptive_wait_and_ack_across_verified_chain_without_preseeded_waiting(
 
 
 def test_a_loan_holds_its_drive_only_while_its_duty_still_collects_from_it(tmp_path, monkeypatch):
-    """A lent source drive is held by an owed duty that still collects from it (a ``left_review`` row). Once that
-    duty's publication is frozen as its owed record (its room not proven), it reads nothing from the drive: the loan
-    holds nothing, and the mark is still placed from that frozen record once its room is proven."""
+    """A lent drive stays held while the duty collects from it. A published roomless mark releases
+    the loan, keeps its source, and moves to the proven room without a new publication."""
     from ouroboros import late_review_marks as late
     from ouroboros import store
+    from ouroboros.artifacts import read_actor_source_bytes
     from ouroboros.review_state_custody import _loan_owed
     from tests import _memory_inventory_shared as shared
     from tests._store_shared import seed_result
-    from tests.test_late_review_marks import _late_marks, _record
+    from tests.test_late_review_marks import _late_marks, _record, room_text
 
-    shared.world(tmp_path)
+    rooms = shared.world(tmp_path)
     seed_result(tmp_path, "lender", {"status": "completed", "chat_id": 7})
     record = _record(tmp_path, "lender", 7, "FROZEN-ON-ITS-LOAN")
     mark_id = late.late_review_mark_id(record["surface"], "lender", record["publication_id"])
@@ -1492,10 +1492,22 @@ def test_a_loan_holds_its_drive_only_while_its_duty_still_collects_from_it(tmp_p
             return _loan_owed(txn, {"duties": [mark_id]})
     assert holds(), "a duty that still collects keeps its lent drive"
     monkeypatch.setattr(late, "owning_room", lambda *_a, **_k: None)
-    assert late.publish_late_review(tmp_path, record).status == "not_activated"
+    assert late.publish_late_review(tmp_path, record) == late.LateReviewMark("saved", mark_id)
     with store.open_store(tmp_path, write=False) as txn:
-        assert txn.get_row(late.OWED_SET, mark_id)["status"] == "not_activated"
-    assert not holds(), "a frozen publication reads nothing from the drive"
-    monkeypatch.setattr(late, "owning_room", lambda *_a, **_k: "1")  # its room proven later
-    assert late.replay_owed_late_reviews(tmp_path)["settled"] == 1
-    assert [mark["id"] for mark in _late_marks(tmp_path)] == [mark_id] and not holds()
+        assert txn.get_row(late.OWED_SET, mark_id) is None
+    assert not holds(), "a published mark reads nothing from the lent drive"
+    roomless, = _late_marks(tmp_path)
+    assert (roomless["id"], roomless["room_id"]) == (mark_id, "")
+    assert "FROZEN-ON-ITS-LOAN" not in roomless["text"]
+    source = read_actor_source_bytes(tmp_path, "lender", roomless["target_ref"])
+    assert b"FROZEN-ON-ITS-LOAN" in source
+
+    room = rooms["alpha"]
+    monkeypatch.setattr(late, "owning_room", lambda *_a, **_k: str(room))
+    late.replay_owed_late_reviews(tmp_path)
+    late.replay_owed_late_reviews(tmp_path)
+    placed, = _late_marks(tmp_path)
+    assert (placed["id"], placed["room_id"], placed["target_ref"]) == (mark_id, str(room), roomless["target_ref"])
+    assert read_actor_source_bytes(tmp_path, "lender", placed["target_ref"]) == source
+    assert "FROZEN-ON-ITS-LOAN" in room_text(tmp_path, {"id": "alpha-turn", "chat_id": room})
+    assert not holds()
