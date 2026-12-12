@@ -282,9 +282,8 @@ def test_a_fresh_direct_turns_solve_send_marks_its_physical_zero(tmp_path, monke
     assert solve(work_attempt=lambda *_a: None) == (None, [])  # control: the loop's unset attempt alone marks nothing
 
 
-def test_a_fresh_direct_turns_ending_and_its_card_keep_its_zero(tmp_path, monkeypatch):
+def test_a_fresh_direct_turns_ending_and_its_card_keep_its_zero(tmp_path):
     """Its stored ending, its answer's frame, the host's store and ``task_done`` read the mark as attempt 0."""
-    import ouroboros.terminal_time as terminal_time
     from ouroboros.task_finalization import model_execution_projection, prepare_terminal_send_event
     from supervisor.events_budget import _handle_processing_standard_retry as heard
 
