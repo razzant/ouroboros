@@ -413,6 +413,8 @@ def test_bundled_telegram_reseed_delivers_the_current_version(env):
     ("telegram", "08ed0f824df498a1c43c8ff9e04dd42e5c64ee76", "1.3.3"),
     # Both sides of #3751 had a 1.4.18 manifest, but not the same payload.
     ("telegram", "25cb4131511df8eded3d9762e23173ce9dcb8853", "1.4.18"),
+    # The last seed before #5312 still needs the new routing notice code.
+    ("telegram", "b39cae7705f79305efc0ceb1419a8f7d61a8c21b", "1.6.7"),
 ])
 def test_reseed_from_a_real_previous_seed(tmp_path, monkeypatch, name, source, old_version):
     """Full preceding payload from history: the re-seed delivers the bundled bytes,
