@@ -673,3 +673,48 @@ def test_the_storys_line_of_counts_counts_every_acting_telling_and_none_once_the
     assert counts() == plain[:-1] + "; tellings: 1."
     assert store.decide(first, False, shared.MIND, "told wrongly").ok
     assert counts() == plain  # none left: the line is the bytes it was
+
+
+# --- the Models page memory counter prices a telling as a start draws it ----------------------------------------
+
+def test_the_main_memory_counter_prices_a_tellings_words_and_not_what_it_holds(tmp_path, monkeypatch):
+    """The counter (``memory_budget``) builds its memory envelope from the view's own renderer at the gate's
+    shortest telling, so a journal that holds a telling is priced by what a start sends: the telling whole with its
+    line and the story's two telling lines, and nothing of the page it holds."""
+    from ouroboros import config, memory_budget, memory_floor as mf
+    from ouroboros.loop_messages import _extract_plain_text_from_content
+    from ouroboros.memory import Memory
+
+    repo = __import__("pathlib").Path(__file__).resolve().parents[1]
+    monkeypatch.setattr(config, "REPO_DIR", repo)
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path)
+    memory = Memory(tmp_path, repo)
+    memory.identity_path().parent.mkdir(parents=True)
+    memory.identity_path().write_text("Synthetic identity", encoding="utf-8")
+    memory.scratchpad_path().write_text("Synthetic scratchpad", encoding="utf-8")
+    store = ChronicleStore(tmp_path)
+    store.ensure_activated(wait=True)
+    page = store.publish_page(room_id="1", text="THE PAGE A TELLING HOLDS.", author=shared.MIND,
+                              covers={"rows": ["r1"], "count": 1, "mode": "range", "stream_span": [1, 1]})
+    assert page.ok, page
+
+    def memory_text():
+        captured = memory_budget._capture(tmp_path, {})
+        variants = list(memory_budget._variants(*captured, None, window_tokens=80_000))
+        with_memory, without = ("\n".join(_extract_plain_text_from_content(row.get("content")) for row in variants[n][0])
+                                for n in (2, 1))
+        return captured[1]["memory_view"], captured[1]["registry"]._ctx._budget_memory_view[2], with_memory, without
+
+    _snapshot, before, plain, _without = memory_text()
+    assert "THE PAGE A TELLING HOLDS." in plain and tellings.ORDER_LINE not in plain
+    told = store.publish_telling(room_id="1", text="MY TELLING OVER THAT PAGE.", author=shared.MIND,
+                                 tellings=[page.record["id"]], rooms={"1": ["r2"]})
+    assert told.ok, told
+    snapshot, receipt, with_memory, without = memory_text()
+    story = mv.render_story(snapshot, mf.telling_level(snapshot))
+    for words in ("MY TELLING OVER THAT PAGE.", tellings.ORDER_LINE, "- stands in place of 1 row of 1 room and 1 record;",
+                  "; tellings: 1."):
+        assert words in story and words in with_memory and words not in without, words
+    assert "THE PAGE A TELLING HOLDS." not in story and "THE PAGE A TELLING HOLDS." not in with_memory
+    # The receipt's story size is the size of that text, counted once: no second count of a telling beside it.
+    assert receipt["blocks"]["story_tokens"] == mf.view_tokens(story) != before["blocks"]["story_tokens"]
