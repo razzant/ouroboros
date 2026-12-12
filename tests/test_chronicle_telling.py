@@ -417,6 +417,48 @@ def test_a_helpers_telling_is_its_draft_and_over_the_minds_page_an_offer_the_min
     assert taken["ok"] and store.holder_of(offers[2]) == taken["node_id"] and store.holder_of(pages[2]) == offers[2]
 
 
+def test_a_room_read_credits_each_record_it_returned_whole_and_not_the_stub_of_one_that_did_not_fit(tmp_path):
+    """``memory_read(room_id=…)`` returns a room's records with their acting words: each one returned whole and
+    delivered is read, at the revision returned, so ``tellings_of`` that room takes them. The record too large for
+    the page comes as a stub with its own reader and is not read; nor is anything while the result is undelivered."""
+    rooms, _rows = _install(tmp_path)
+    alpha, store = rooms["alpha"], ChronicleStore(tmp_path)
+    a = [say(tmp_path, 40 + n, f"alpha {n}", room=alpha) for n in range(4)]
+    first = mind_page(tmp_path, alpha, a[0], a[0], "The first stretch.")
+    fixed = store.correct(first, "The first stretch, corrected.", shared.MIND).record["id"]
+    second = mind_page(tmp_path, alpha, a[1], a[1], "The second stretch.")
+    ctx = ctx_for(tmp_path, "wake0001")
+    listing = read(ctx, call_id="room1", deliver=False, room_id=str(alpha))
+    assert "The first stretch, corrected." in listing and "The second stretch." in listing
+    assert not reading.record_of(ctx)["nodes"]  # returned by the tool, not yet delivered by an accepted request
+    reading.note_view(ctx, None, [{"role": "tool", "tool_call_id": "room1", "content": listing}])
+    record = reading.record_of(ctx)
+    assert set(record["nodes"]) == {first, second} and record["revisions"] == {first: fixed, second: second}
+    told = tell(ctx, text="Alpha so far.", room_id=str(alpha), over=[{"tellings_of": {"room_id": str(alpha)}}])
+    assert told["ok"] and told["records"] == 2 and "left" not in told, told
+    assert [(ref["id"], ref["revision"]) for ref in store.get(told["node_id"])["over"]["tellings"]] == [
+        (first, fixed), (second, second)]
+    # The other direction: a record that does not fit the page comes as a stub and stays unread; the page before it
+    # is read; a result cut short in delivery credits nothing.
+    from ouroboros.tools.chronicle import tool_result_limit
+
+    big = mind_page(tmp_path, alpha, a[2], a[2], "The long stretch. " + "x" * tool_result_limit("memory_read"))
+    small = mind_page(tmp_path, alpha, a[3], a[3], "The last stretch.")
+    after = store.get(told["node_id"])["sequence"]
+    other = ctx_for(tmp_path, "wake0002")
+    stub = read(other, call_id="room2", room_id=str(alpha), after_seq=after)
+    assert f"memory_read(node_id={big}) pages it" in stub and not reading.record_of(other)["nodes"]
+    cut = ctx_for(tmp_path, "wake0003")
+    whole = read(cut, call_id="room3", deliver=False, room_id=str(alpha), after_seq=store.get(big)["sequence"])
+    assert "The last stretch." in whole
+    reading.note_view(cut, None, [{"role": "tool", "tool_call_id": "room3", "content": whole[:whole.index("The last") + 8]}])
+    assert not reading.record_of(cut)["nodes"]
+    refused = tell(cut, text="The rest of alpha.", room_id=str(alpha), over=[{"tellings_of": {"room_id": str(alpha)}}])
+    assert (refused["ok"], refused["reason"]) == (False, "not_read")
+    assert refused["left"]["unread"][0]["count"] == 3  # the first telling, the long page and the last one
+    assert small not in reading.record_of(cut)["nodes"]
+
+
 def test_a_decision_accepts_an_offer_only_once_its_decider_read_it(tmp_path):
     """An offer is drawn in no view, so to accept one is to put my records under words I must have read: a decision
     that accepts an offer needs it read, as taking it through my own telling does. Rejecting one stays free, and

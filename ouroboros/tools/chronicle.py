@@ -84,7 +84,7 @@ from ouroboros.knowledge import focus_signature
 from ouroboros.mark_anchors import anchor_problem, describe as describe_anchor
 from ouroboros import memory_fold_receipt as receipts
 from ouroboros.memory_coverage import NotShown, bound, foldable
-from ouroboros.memory_reading import note_node, note_read, record_of, row_window_fingerprint
+from ouroboros.memory_reading import note_listed, note_node, note_read, record_of, row_window_fingerprint
 from ouroboros.memory_view_account import selection_facts, source_change_lines, told_by
 from ouroboros.store import StoreError
 from ouroboros.tool_capabilities import result_window, tool_result_limit
@@ -581,7 +581,9 @@ def _active_marks(store: ChronicleStore, room: str, after_seq: int) -> List[Dict
             for record in store.records(kinds=["mark"], after_seq=after_seq) if record["id"] in active]
 
 
-def _read_records(root: Path, room: str, after_seq: int, limit: int) -> str:
+def _read_records(root: Path, room: str, after_seq: int, limit: int) -> Tuple[str, List[Tuple[str, str, str]]]:
+    """``(the page, the records on it whole)``: each of those as ``(id, its text as printed, the revision printed)``
+    for the read floor (``memory_reading.note_listed``). The stub of a record larger than a page is none of them."""
     store = _existing_store(root)
     head = f"room {room}; head {store.room_head(room) if store is not None else 0}"
     entries: List[Dict[str, Any]] = []
@@ -603,12 +605,13 @@ def _read_records(root: Path, room: str, after_seq: int, limit: int) -> str:
 
     text, shown = _fit(head, texts, exhausted, continuation, limit)
     if shown or not kept:
-        return text
+        return text, [(record["id"], listed, str(record.get("revision") or ""))
+                      for record, listed in zip(kept[:shown], texts) if record["kind"] in _ROOM_KINDS]
     big = kept[0]  # one record larger than a page is read through its own address
     size = len(str(big.get("current_text", big.get("text")) or ""))
     stub = (f"{_record_header(big, periods.get(big['id']), told.get(big['id']) or '')}\n(text of {size} chars does not fit this page: "
             f"memory_read(node_id={big['id']}) pages it)")
-    return f"{head}\n{continuation(1, exhausted and len(kept) == 1)}\n{stub}"
+    return f"{head}\n{continuation(1, exhausted and len(kept) == 1)}\n{stub}", []
 
 
 def _read_rows(root: Path, room: str, bounds: Dict[str, Any], start: int, limit: int, ctx: Any = None,
@@ -990,7 +993,8 @@ def _memory_read(ctx: Any, node_id: str = "", room_id: Any = None, after_seq: in
             text = _read_rows(root, _room(ctx, root, room_id), {**bounds, "task_id": task_id, "period": period},
                               start, limit, ctx, fingerprint)
         else:
-            text = _read_records(root, _room(ctx, root, room_id), after_seq, limit)
+            text, listed = _read_records(root, _room(ctx, root, room_id), after_seq, limit)
+            note_listed(ctx, listed)  # each record this page holds whole is read once the page is delivered
     except _NotActivated as exc:
         return _not_activated(ctx, exc)
     except chat_chain.RowAddressError as exc:

@@ -198,6 +198,20 @@ def note_node(ctx: Any, node_id: Any, text: str, start: int, revision: Any = "")
                                           "revision": str(revision or "")})
 
 
+def note_listed(ctx: Any, entries: Iterable[Tuple[Any, str, Any]]) -> None:
+    """A room's read (``memory_read(room_id=…)``) returned these records whole, each ``(id, its text as printed, the
+    revision printed)``: staged as an exact read of each from its first character to its end, credited when an
+    accepted request delivers that text whole. The stub of a record too large for the page is not among them."""
+    from ouroboros.tool_call_log import current_tool_call_id
+
+    if ctx is None:
+        return
+    with _LOCK:
+        record_of(ctx)["pending"].extend(
+            {"call": current_tool_call_id(), "node": str(ident), "text": _staged(text), "begin": 0, "next": None,
+             "revision": str(revision or "")} for ident, text, revision in entries if ident and text)
+
+
 def _delivered(content: str, staged: Mapping[str, Any]) -> bool:
     """Whether ``content`` holds the staged text whole: its opening found, the slice from there matching its digest."""
     start = content.find(staged["key"])
