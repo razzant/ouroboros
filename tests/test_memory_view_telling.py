@@ -425,3 +425,67 @@ def test_a_helpers_telling_waits_where_its_page_waits_and_an_offer_enters_no_lis
     assert entry_of(snapshot, mine)["told_by"] == offered["node_id"] and "My page, said better by a helper." in block(text, offered["node_id"])
     assert snapshot.waiting["drafts"]["count"] == 0
 
+
+# --- the reading record ---------------------------------------------------------------------------------------------
+
+def test_a_telling_drawn_whole_is_read_at_the_revision_drawn_and_a_shorter_form_of_it_is_not(tmp_path):
+    from ouroboros import memory_coverage as coverage, memory_reading as reading
+    from tests.test_memory_reading_follows_delivery import _ctx
+
+    _install(tmp_path)
+    store = ChronicleStore(tmp_path)
+    rows = [say(tmp_path, 30 + n, f"word {n}") for n in range(2)]
+    writer = ctx_for(tmp_path, "close001")
+    read_rows(writer, 1, rows[0], rows[1])
+    told = tell(writer, text="The telling a later focus is shown. " + LEFT_OUT * 3, over=[span(rows[0], rows[1])])["node_id"]
+    snapshot, text, _room = story_of(tmp_path)
+
+    def focus(task, *forms):
+        ctx = ctx_for(tmp_path, task)
+        ctx.context_fit_plan, ctx.active_context_mode = _ctx(snapshot, forms).context_fit_plan, "max"
+        reading.note_view(ctx, None, [{"role": "system", "content": text}])
+        return ctx, reading.record_of(ctx)
+
+    whole, record = focus("whole001")
+    assert told in record["nodes"] and record["revisions"][told] == entry_of(snapshot, told)["revision"] == told
+    assert coverage.knows(record, {"task_id": "whole001"}, store.get(told))
+    for name, forms in (("lead0001", [("F5l", (told,))]), ("addr0001", [("F5", (told,))]),
+                        ("count001", [("F5", (told,)), ("F5a", ("story",))])):
+        _ctx_short, short = focus(name, *forms)
+        assert told not in short["nodes"] and told not in short["revisions"], name
+        assert not coverage.knows(short, {"task_id": name}, store.get(told))
+    # Read whole at that revision: a correction signed after it is a later revision, which that focus has not read.
+    fix = store.correct(told, "A correction after the view was drawn.", shared.MIND)
+    assert fix.ok
+    stale = tell(whole, text="Over the telling as I read it.", over=[{"id": told, "revision": fix.record["id"]}])
+    assert (stale["ok"], stale["reason"]) == (False, "not_read")
+    assert tell(whole, text="Over the telling as I read it.", over=[told])["ok"]  # at the revision it was drawn
+
+
+def test_a_tellings_words_are_never_a_works_gist(tmp_path):
+    """``record["gists"]`` is filled from a finished work's own summary on its own row. A telling that retells that
+    work, the summary's very words included, credits no gist: its reader has read the telling, not the work."""
+    from ouroboros import memory_reading as reading
+    from tests.test_memory_reading_follows_delivery import _append, _ctx, _finish
+
+    _install(tmp_path)
+    gist = "The count is done. Two crates were short."
+    say(tmp_path, 30, "Counted it.", direction="out", task_id="done0001", root_task_id="done0001")
+    _append(tmp_path, _finish(31, 1, "done0001", wake_summary=gist))
+    shown, room_text = _view(tmp_path, MAIN_TASK)
+
+    def focus(task, snapshot, sent):
+        ctx = ctx_for(tmp_path, task)
+        ctx.context_fit_plan, ctx.active_context_mode = _ctx(snapshot).context_fit_plan, "max"
+        reading.note_view(ctx, None, [{"role": "system", "content": sent}])
+        return ctx
+
+    carried = focus("gist0001", shown, room_text)
+    assert "done0001" in reading.record_of(carried)["gists"]  # the work's own gist, carried whole: credited
+    told = tell(carried, text=f"What the count found. {gist}", over=[{"task_ids": ["done0001"]}], room_id="1")
+    assert told["ok"] and told["through_gist"]["task_ids"] == ["done0001"]
+    snapshot, story, room = story_of(tmp_path)
+    assert gist in story and f"«{gist}»" not in room  # the work's rows are sealed: only the telling says it now
+    later = focus("later001", snapshot, story + "\n" + room)
+    record = reading.record_of(later)
+    assert record["gists"] == {} and told["node_id"] in record["nodes"]
