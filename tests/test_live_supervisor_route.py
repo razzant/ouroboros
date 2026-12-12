@@ -8,6 +8,7 @@ import pytest
 
 from tests._live_world import host_world as host_world
 from tests._shared import saved_settings
+from tests._socket_seal import block_network_except_socketpair
 from tests._helper_owner_words_shared import _session_row, _settings, _supervisor, cognition_row, root_context, schedule
 
 
@@ -184,8 +185,9 @@ def test_call_offers_and_queues_the_exact_local_executor(hybrid, request, tmp_pa
     def no_network(*args, **kwargs):
         pytest.fail('a call catalog and a queued task require no network')
 
-    for method in ('connect', 'connect_ex'):
-        monkeypatch.setattr(socket.socket, method, no_network)
+    # Exercise the Windows event loop's TCP self-pipe wherever Python provides it.
+    monkeypatch.setattr(socket, 'socketpair', getattr(socket, '_fallback_socketpair', socket.socketpair))
+    block_network_except_socketpair(monkeypatch, no_network)
     monkeypatch.setenv('OUROBOROS_SAFETY_MODE', 'off')
     monkeypatch.setenv('OUROBOROS_MAX_SUBAGENT_DEPTH', '4')
     monkeypatch.setenv('LOCAL_MODEL_SOURCE', 'fixture/model.gguf')

@@ -10,6 +10,7 @@ import pytest
 
 from tests._live_world import host_world as host_world
 from tests._shared import saved_settings
+from tests._socket_seal import block_network_except_socketpair
 
 
 # Where the call is (a Project or the Main chat) and the model ordinary new work there starts on; Main itself is
@@ -34,8 +35,9 @@ def test_started_task_result_reaches_live_call_but_other_room_does_not(choice, r
     def no_network(*args, **kwargs):
         pytest.fail('a call catalog and an ordinary queued task require no network')
 
-    for method in ('connect', 'connect_ex'):
-        monkeypatch.setattr(socket.socket, method, no_network)
+    # Exercise the Windows event loop's TCP self-pipe wherever Python provides it.
+    monkeypatch.setattr(socket, 'socketpair', getattr(socket, '_fallback_socketpair', socket.socketpair))
+    block_network_except_socketpair(monkeypatch, no_network)
     monkeypatch.setenv('OUROBOROS_SAFETY_MODE', 'off')
     presence = choice == 'presence-in-main'
     in_main = choice.startswith('main-chat') or presence

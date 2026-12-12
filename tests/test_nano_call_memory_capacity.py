@@ -20,6 +20,7 @@ from tests import _memory_scale_fixture as scale
 from tests import _worlds
 from tests._live_call_start import adapter_start, assert_start_room
 from tests._live_world import host_world as host_world
+from tests._socket_seal import block_network_except_socketpair
 
 ASSETS_ENV = "OUROBOROS_NANO_REFERENCE_ASSETS"
 CALLS = {"grok_realtime", "gemini_live"}
@@ -49,12 +50,13 @@ def qwen():
     return ref.reference_counter(assets, bos), instruction
 
 
-def _no_network(original):
-    def guarded(sock, address):
-        if sock.family in (socket.AF_INET, socket.AF_INET6):
-            pytest.fail("offline sizing tried to open a network connection")
-        return original(sock, address)
-    return guarded
+def _offline(monkeypatch):
+    def refuse(*_args, **_kwargs):
+        pytest.fail("offline sizing tried to open a network connection")
+
+    # Exercise the Windows event loop's TCP self-pipe wherever Python provides it.
+    monkeypatch.setattr(socket, "socketpair", getattr(socket, "_fallback_socketpair", socket.socketpair))
+    block_network_except_socketpair(monkeypatch, refuse)
 
 
 def _measured_profile(folder, corpus, counter, instruction):
@@ -66,9 +68,9 @@ def _measured_profile(folder, corpus, counter, instruction):
     prose = _corpus_writer(corpus)
     with (patch.dict(os.environ, isolated_environment(folder, ref.ROOT), clear=True),
           patch.object(ref, "abracadabra", prose),
-          patch.object(socket.socket, "connect", _no_network(socket.socket.connect)),
-          patch.object(socket.socket, "connect_ex", _no_network(socket.socket.connect_ex)),
+          pytest.MonkeyPatch.context() as network,
           patch.object(memory, "utc_now_iso", return_value=ref.WHEN.isoformat())):
+        _offline(network)
         try:
             source = {"instruction": instruction}
             start = ref.capture_start(WORK, "qwen35", count, source, present=True, sizes=SIZES)
@@ -173,8 +175,7 @@ def test_catalogue_call_opening_holds_promised_memory_and_refuses_a_smaller_wind
         return drive
 
     monkeypatch.setattr(scale, "installed", installed)
-    for name in ("connect", "connect_ex"):
-        monkeypatch.setattr(socket.socket, name, _no_network(getattr(socket.socket, name)))
+    _offline(monkeypatch)
     refusals, persist = [], observability.persist_physical_candidate
 
     def keep(*args, **kwargs):
