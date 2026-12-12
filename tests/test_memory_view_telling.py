@@ -354,6 +354,56 @@ def test_a_storyless_view_addresses_its_rooms_one_conversation_telling_and_never
     assert "Inside one conversation." not in short and "Across two conversations. " + (KEPT * 6).strip() in short
 
 
+def test_a_helpers_undecided_telling_across_conversations_steps_down_as_a_page_until_i_accept_it(tmp_path):
+    """"Across conversations stays whole" is the mind's own choice, as a selected account is: a telling still a
+    helper's draft, whatever its scope, takes a page's forms at a page's stages, its human quotes with it, in my
+    story and on a storyless room page. Accepted by me, the same telling has no shorter form."""
+    from ouroboros import memory_floor as mf
+    from tests.test_chronicle_telling import CHILD
+    from tests.test_memory_view_day0 import _role
+
+    rooms, _rows = _install(tmp_path)
+    alpha = rooms["alpha"]
+    rows = [say(tmp_path, 30 + n, f"word {n}") for n in range(4)]
+    a = [say(tmp_path, 40 + n, f"alpha {n}", room=alpha) for n in range(2)]
+    page = mind_page(tmp_path, 1, rows[0], rows[1], "A page beside it. " + LEFT_OUT * 6)
+    kid = ctx_for(tmp_path, "kid00001", meta=CHILD)
+    read_rows(kid, 1, rows[2], rows[3])
+    read_rows(kid, alpha, a[0], a[1], "ra")
+    wide = tell(kid, text="A helper across two conversations. " + LEFT_OUT * 6,
+                over=[span(rows[2], rows[3]), span(a[0], a[1], alpha)],
+                quotes=[{"address": _addr(rows[2]), "text": "word 2", "speaker": "human"}])["node_id"]
+
+    def forms_of(snapshot, ident):
+        table = mf._elements(snapshot)
+        return {(step, table.stages[step, listed]) for step, listed, *_ in table.listed if listed == ident}
+
+    def quote_forms(snapshot):
+        return [ident for _step, ident, *_ in mf._elements(snapshot).listed if ident.startswith(f"quote:{wide}:")]
+
+    snapshot, whole, _room = story_of(tmp_path)
+    entry = entry_of(snapshot, wide)
+    assert (entry["scope"], entry["status"], entry["label"]) == ("across", "draft", tellings.ACROSS_LABEL)  # the facts stay true
+    assert forms_of(snapshot, wide) == forms_of(snapshot, page) == {("F5l", "story_openings"), ("F5", "story_openings")}
+    assert len(quote_forms(snapshot)) == 1
+    lead = mv.render_story(snapshot, mv.FloorLevel((("F5l", (wide,)),)))
+    assert whole.count(LEFT_OUT.strip()) == 12 and "A helper across two conversations." in lead
+    assert lead.count(LEFT_OUT.strip()) == 6  # the page beside it is whole; the draft is its lead
+    address = mv.render_story(snapshot, mv.FloorLevel((("F5", (wide,)),)))
+    assert (f"- {tellings.ACROSS_LABEL}; {entry['period']}; telling; memory_read(node_id='{wide}')" in address.split("\n")
+            and "A helper across two conversations." not in address)
+    nanny, _story, _page = story_of(tmp_path, {"id": "nan9", "type": "task", "chat_id": 1}, **_role("nanny"))
+    assert ("F4", "room_retellings") in forms_of(nanny, wide) or any(
+        step == "F4" and listed == wide for step, listed, *_ in mf._elements(nanny).listed)
+    # The other direction: accepted by me it is my choice, and across conversations it stays whole on every window.
+    assert ChronicleStore(tmp_path).decide(wide, True, shared.MIND, "it reads true").ok
+    snapshot, accepted, _room = story_of(tmp_path)
+    assert entry_of(snapshot, wide)["status"] == "accepted" and forms_of(snapshot, wide) == set() and quote_forms(snapshot) == []
+    assert forms_of(snapshot, page) == {("F5l", "story_openings"), ("F5", "story_openings")}
+    nanny, _story, _page = story_of(tmp_path, {"id": "nan9", "type": "task", "chat_id": 1}, **_role("nanny"))
+    assert wide not in {listed for _step, listed, *_ in mf._elements(nanny).listed}
+
+
 # --- changes below a telling show beside it, as beside an account -------------------------------------------------
 
 def test_a_record_changed_after_a_telling_froze_it_shows_beside_the_telling_and_its_words_stay(tmp_path):

@@ -132,11 +132,13 @@ def page_quote_lines(entry, gone=(), *, short=False):
 def story_quote_rows(snapshot):
     """Already-carried human words, individually addressable on the owner's stage of the floor."""
     if "_story_quotes" not in snapshot.__dict__:
+        from ouroboros.memory_view_telling import kept_whole  # that module reads this one's source lines
+
         story = sorted(snapshot.story, key=lambda r: tuple(r.get("floor_order", (0, 0))))
         snapshot.__dict__["_story_quotes"] = {
             f"quote:{entry['id']}:{n}": {**q, "line": quote_line(q), "carried": True}
-            for entry in story if entry.get("kind") not in ("legacy", "account") and entry.get("scope") != "across"
-            and not entry.get("told_by")  # an account's quotes, and those of a telling across conversations, stay
+            for entry in story if entry.get("kind") not in ("legacy", "account") and not kept_whole(entry)
+            and not entry.get("told_by")  # an account's quotes, and those of my telling across conversations, stay
             for n, q in enumerate(entry.get("quotes") or ()) if q.get("speaker") == "human"}
     return snapshot.__dict__["_story_quotes"]
 
