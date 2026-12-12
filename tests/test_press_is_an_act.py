@@ -115,20 +115,27 @@ def test_a_live_answer_stays_an_owner_input_and_only_words_are_their_words(tmp_p
 
 
 def test_safety_still_reads_a_press_as_my_humans_answer_to_the_card():
-    """Capability kept: the card check (protected ``safety._owner_yes``) releases a call whose words and destination the
-    answered card holds; a press without words is still such an answer, and a non-owner row carrying the same card
-    is not."""
+    """Capability kept: the card check (protected ``safety._owner_yes``) releases a call whose words the answered card
+    holds once and whose addressee it names on a typed line of its own, outside them (``card_recipient``); a press
+    without words is still such an answer, a non-owner row carrying the same card is not, and a card that only names
+    the person in its sentence answers nothing."""
     from ouroboros import safety
     from ouroboros.safety_evidence import with_author
     from ouroboros.owner_words import answered_card_reply
+    from ouroboros.safety_records import card_recipient
 
-    card = {"quiz_id": "q9", "question": "Send to @alice:\nThanks, taking it up.", "state": "answered",
+    alice = card_recipient("@alice")  # the host's line for an addressee outside every place (``_exit_subject``)
+    card = {"quiz_id": "q9", "question": f"Send this?\n{alice}\nThanks, taking it up.", "state": "answered",
             "options": ["Send it", "Hold"], "answered_index": 0}
     row = {"source": "owner_press", "content": "1. Send it", "quiz_id": "q9", "reply_to": answered_card_reply(card, "a")}
-    subject = lambda: ("Thanks, taking it up.", ["@alice"], False, ["@alice"])  # noqa: E731 - the host's resolved subject
+    subject = lambda: ("Thanks, taking it up.", [alice], False, [alice])  # noqa: E731 - the host's resolved subject
     assert safety._owner_yes(SimpleNamespace(_owner_directives=[row]), subject) == "q9"
     peer = {**row, "source": "principal_task_message"}
     assert safety._owner_yes(SimpleNamespace(_owner_directives=[peer]), subject) == ""
+    # the former card: the person named in a sentence, with no typed line for the addressee
+    said = {**card, "question": "Send to @alice:\nThanks, taking it up."}
+    sentence = {**row, "reply_to": answered_card_reply(said, "a")}
+    assert safety._owner_yes(SimpleNamespace(_owner_directives=[sentence]), subject) == ""
     evidence = with_author(row, {})["author"]
     assert "answer" in evidence and "press" in evidence and "no words of their own" in evidence
     assert "press" not in with_author({**row, "source": "owner_quiz_answer"}, {})["author"]
