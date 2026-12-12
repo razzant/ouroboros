@@ -571,6 +571,7 @@ def test_three_folds_still_name_and_restore_the_earliest_packed_source(tmp_path,
     from ouroboros.review_history_view import load_review_history_view, retain_review_history_view
     from ouroboros.tools.compact_context import _compact_context, record_context_view
     from ouroboros.utils import utc_now_iso
+    from tests._working_notes import _lineage
     from tests.test_context_view_tool import _context
 
     monkeypatch.setenv("OUROBOROS_DATA_DIR", str(tmp_path))
@@ -587,8 +588,10 @@ def test_three_folds_still_name_and_restore_the_earliest_packed_source(tmp_path,
 
     _raw, saved = wc.read_working(tmp_path, ctx.task_id, 1)
     capsule, = (row for row in saved["messages"] if _capsule_metadata(row)[1])
-    lineage = _capsule_metadata(capsule)[1]["source_refs"]
-    assert all(ref in lineage for ref in refs) and binding in lineage
+    newest = _capsule_metadata(capsule)[1]
+    # A note names only its own fold (#5320): its checkpoint and the exact review binding, no earlier checkpoint.
+    assert refs[-1] in newest["source_refs"] and binding in newest["source_refs"]
+    assert not any(ref in newest["source_refs"] for ref in refs[:-1])
     assert saved["context_observations"]["_inspected_context_view"]["messages"] == view
     assert saved["context_observations"]["_last_context_observation"]["messages"] == limit.messages
     selected = retain_review_history_view(tmp_path, ctx.task_id, capsule=capsule, covered=[binding],
@@ -598,7 +601,6 @@ def test_three_folds_still_name_and_restore_the_earliest_packed_source(tmp_path,
                         "updated_at": utc_now_iso()})
     assert legacy.pack_settled(tmp_path)["packed"] == 1
     packed = task_artifact_dir_path(tmp_path, ctx.task_id, create=False)
-    inherited = next(ref for ref in lineage if ref == refs[0])
 
     def reader(ref):
         return read_actor_source_bytes(tmp_path, ctx.task_id, ref, retained=False)
@@ -609,7 +611,10 @@ def test_three_folds_still_name_and_restore_the_earliest_packed_source(tmp_path,
     reviewed, = load_review_history_view(selected, reader)["covered"]
     assert reviewed == binding and reader(reviewed["source_ref"]) == wave
     unit = next(u for u in context_units(original, scope="dialogue") if "first-read" in u.source_text)
-    address = {"checkpoint_ref": inherited, "unit_id": unit.unit_id, "raw_sha256": unit.raw_sha256}
+    notes = _lineage(newest, reader)  # through the packed checkpoints, newest first
+    assert [note["checkpoint_ref"] for note in notes] == refs[::-1]
+    address = next(ref for ref in notes[-1]["source_refs"] if ref.get("unit_id") == unit.unit_id)
+    assert address == {"checkpoint_ref": refs[0], "unit_id": unit.unit_id, "raw_sha256": unit.raw_sha256}
     assert wc.read_working(tmp_path, ctx.task_id, 1)[0] == _raw
     for later in refs[1:]:
         assert not any(u.raw_sha256 == unit.raw_sha256 for u in context_units(json.loads(reader(later))["messages"]))
