@@ -2922,6 +2922,17 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
     color: var(--status-error-fg);
 }
 
+/* The same fact by a direct reply that shows no card (chat_text_bubble.js): the quiet note before its time, in the meta ink of
+   the voice it stands in, on the spacing scale. */
+.msg-retried {
+    margin-top: var(--space-1);
+    color: var(--text-meta);
+    font-size: var(--type-meta);
+    font-weight: 500;
+    line-height: var(--line-meta);
+    overflow-wrap: anywhere;
+}
+
 /* A file the host could not attach to the task: wraps (names must stay readable on a phone). */
 .msg-attachment-outcome {
     margin-top: 6px;
@@ -3425,6 +3436,15 @@ html[data-layout="stack"] .chat-toolbar-row > .chat-scroll-bottom-btn {
 }
 .chat-live-meta-text.chat-live-meta-error > .chat-live-meta-sep {
     color: var(--text-secondary);
+    font-weight: 400;
+}
+
+/* A proven repeat on Standard (standard_retry.js; DESIGN "A work's model on its card"): the facts row's one status word,
+   in the line's own ink at the status weight. It lies flat: a fact of the record, never a control. */
+.chat-live-meta-text.chat-live-meta-retried {
+    font-weight: 500;
+}
+.chat-live-meta-text.chat-live-meta-retried > .chat-live-meta-sep {
     font-weight: 400;
 }
 

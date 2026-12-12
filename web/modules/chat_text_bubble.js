@@ -20,6 +20,7 @@ import { decorateContactSource } from './chat_media.js';
 import { recordAnswerWords } from './message_actions.js';
 import { PROJECT_ROW_TYPES, decorateProjectRow, openAnswerAt, syncSavedProjectContext } from './project_answer.js';
 import { markSwarmLabel } from './swarm_presentation.js';
+import { createRetryNotes } from './standard_retry_notes.js';
 
 /**
  * What a text row's `.message` shows, the one path its bubble (below) and the room's search (chat_search_words.js)
@@ -55,13 +56,16 @@ export function bubbleWords(text, role, { markdown = false, systemType = '', sou
 /**
  * One room's text bubbles. `chatMedia` is the room's media owner (chat_media.js: a row's attachments, its Copy and the
  * room's hold on what a row's action opens), `replies` its replies (chat_reply.js) and `feed` its column of rows;
- * `isMain` and `ownProjectId` name the room; `onDomWrite` is its stable-viewport seam. The returned
+ * `isMain` and `ownProjectId` name the room; `onDomWrite` is its stable-viewport seam; `cards` its work cards by task and
+ * `cardShown(card)` whether one is on screen (a reply's note of a repeat on Standard follows it, and a log frame of
+ * the room that says one reaches it: standard_retry_notes.js). The returned
  * `draw(text, role, { markdown, ts, isProgress, meta, legacyKey, opts })` takes a row as its caller normalized it
  * (`meta`: the identity fields that also deduplicate it; `legacyKey`: its key without a history id) and answers
  * `{ bubble, rich }`: the bubble, built but not yet placed, and whether its words are rich Markdown.
  */
 export function createTextBubbles({ chatMedia, replies, feed, isMain = false, ownProjectId = '',
-    onDomWrite = (write) => write(), enhanceMarkdown = () => {} }) {
+    onDomWrite = (write) => write(), enhanceMarkdown = () => {}, cards, cardShown }) {
+    const retryNotes = createRetryNotes({ cards, cardShown, feed, onDomWrite });
     // Per-node provenance of the latest words drawn/revised onto each bubble (WeakMap: GC'd with removed DOM nodes).
     const revisionState = new WeakMap();
     const isHistoryWrite = (opts) => Boolean(opts?.historyId || Number.isFinite(opts?.readOrder) || Number.isFinite(opts?.requestedAt));
@@ -128,7 +132,7 @@ export function createTextBubbles({ chatMedia, replies, feed, isMain = false, ow
         const pendingHtml = pending ? `<div class="msg-pending">Queued until reconnect</div>` : '';
         // Preserve the card's source link in a standalone row.
         const evidenceHtml = evidenceLinkHtml(opts.evidenceRef);
-        const footer = `${evidenceHtml}${pendingHtml}${timeHtml}`;
+        const footer = `${evidenceHtml}${pendingHtml}${retryNotes.html(bubble, role, isProgress, opts)}${timeHtml}`;
         const label = senderLabel(role, isProgress, systemType, meta);
         bubble.innerHTML = `
             <div class="sender">${escapeHtml(label)}</div>
@@ -162,7 +166,7 @@ export function createTextBubbles({ chatMedia, replies, feed, isMain = false, ow
     }
     // Revise an already-mounted live-call caption (or same-stem revised row) in place without replacing its DOM node
     // or re-rendering unchanged ordinary history rows.
-    draw.revise = function revise(node, text, role, { markdown = false, isProgress = false, meta = {}, legacyKey = '', opts = {} } = {}) {
+    const reviseWords = function revise(node, text, role, { markdown = false, isProgress = false, meta = {}, legacyKey = '', opts = {} } = {}) {
         if (!node || opts.originProjected || node.dataset.originProjected) return false;
         const captionKey = captionRevisionKey(opts.reply, role, meta);
         const prevAddress = node.dataset.rowAddress || '';
@@ -234,6 +238,13 @@ export function createTextBubbles({ chatMedia, replies, feed, isMain = false, ow
         recordRevision(node, opts, !fromHistory);
         return true;
     };
+    // A row's words and what it says of the repeat on Standard are read together, in place (standard_retry_notes.js).
+    draw.revise = (node, text, role, args = {}) => {
+        const noted = retryNotes.sync(node, role, args.isProgress === true, args.opts || {});
+        return reviseWords(node, text, role, args) || noted;
+    };
+    draw.follow = retryNotes.follow;
+    draw.heard = retryNotes.heard;
     draw.reconcile = function reconcile(node, text, role, { markdown = false, isProgress = false, meta = {}, legacyKey = '', opts = {}, adopt = false } = {}) {
         const revised = draw.revise(node, text, role, { markdown, isProgress, meta, legacyKey, opts });
         const adopted = adopt && adoptsRetainedCopy(node, opts) && replies.adopt(opts.reply, node);

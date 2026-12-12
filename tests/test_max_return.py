@@ -1014,11 +1014,13 @@ def auto_max(native_setup, monkeypatch, tmp_path):
     pytest.param(False, "not-started", id="low-not-started"),
     pytest.param(False, "settled", id="low-settled"),
     pytest.param(False, "tier-refused", id="low-tier-refused-no-third-operation"),
+    pytest.param(False, "unknown", id="low-unknown-after-create"),
     pytest.param(True, "paused", id="early-low-paused"),
     pytest.param(True, "released", id="early-low-released"),
     pytest.param(True, "not-started", id="early-low-not-started"),
     pytest.param(True, "settled", id="early-low-settled"),
     pytest.param(True, "tier-refused", id="early-low-tier-refused"),
+    pytest.param(True, "unknown", id="early-low-unknown-after-create"),
 ])
 def test_a_reprepared_max_rebound_keeps_only_the_last_dispatched_view(auto_max, native_setup, monkeypatch, caplog,
                                                                      early, end):
@@ -1026,7 +1028,10 @@ def test_a_reprepared_max_rebound_keeps_only_the_last_dispatched_view(auto_max, 
     takes Max and fails the final sizing check. Both replacement paths only adopt Low when its own attempt goes.
     The Low's request states the signed reasoning it no longer carries; that retirement is logged, counted, written
     to Logs and shown on the task row once, only where that attempt went (received, refused or not), never where a
-    pause, a local refusal or the operation's own proof that it never started brings the Max back."""
+    pause, a local refusal or the operation's own proof that it never started brings the Max back. Only the engine's
+    answer on that Standard Low (``response_received``, a refusal too) marks the work attempt "Retried on Standard":
+    once, in its queue, its usage and its ended card; never the refused Economy, the unsent Standard Max or a Low
+    whose created operation ends unknown."""
     from contextlib import nullcontext
 
     from ouroboros import llm_claudexor, loop_llm_call, loop_messages, loop_model_call, loop_routes, model_slots, model_wait
@@ -1035,7 +1040,8 @@ def test_a_reprepared_max_rebound_keeps_only_the_last_dispatched_view(auto_max, 
     from ouroboros.task_results import write_task_result
     from ouroboros.transcript_prefix import reasoning_retirement_fact
 
-    f, low_sent = auto_max, end in {"settled", "tier-refused"}
+    f, answered = auto_max, end in {"settled", "tier-refused"}  # the engine's answer on the Standard Low
+    low_sent = answered or end == "unknown"  # it went: created, and no proof it never started
     low_admitted = low_sent or end == "not-started"  # the Low's candidate passed its checks and its operation began
     caplog.set_level("WARNING", logger="ouroboros.transcript_prefix")
     root, gateway, client = native_setup
@@ -1056,6 +1062,8 @@ def test_a_reprepared_max_rebound_keeps_only_the_last_dispatched_view(auto_max, 
     gateway.dispatch = ["response_received"] * len(gateway.results)
     if end == "not-started":  # the same refusal, but its operation proves the Low never started: a release, not a send
         gateway.dispatch[1] = "not_started"
+    if end == "unknown":  # the Low's operation was created, then the engine cannot say whether its provider answered
+        gateway.results[1], gateway.dispatch[1] = native.result(outcome="unknown"), "unknown"
     first, high = f.ctx.unsent_max, f.ctx.context_fit_plan
     low, slot = first.low, f.tool_ctx
     high.model_route = low.model_route = native.ROUTE
@@ -1064,10 +1072,11 @@ def test_a_reprepared_max_rebound_keeps_only_the_last_dispatched_view(auto_max, 
     # A cold continuation's last request: a different system row, so the early Low's own one unbinds later signatures.
     slot._last_context_observation = {"messages": [{"role": "system", "content": "An earlier system row."}],
                                       "tool_schemas": []}
-    progress, told = [], []
+    progress, told, bus = [], [], queue.Queue()
+    f.ctx.accumulated_usage["_task_attempt"] = 2  # the work attempt its own Standard retry would mark
     ctx = loop_model_call._RoundModelCallContext(
         client, f.ctx.messages, f.ctx.tools, high, native.MODEL, [], "medium", 1, root / "logs",
-        "task-one", 1, None, f.ctx.accumulated_usage, "task", False, "max", root, model_role="main", unsent_max=first,
+        "task-one", 1, bus, f.ctx.accumulated_usage, "task", False, "max", root, model_role="main", unsent_max=first,
         emit_progress=lambda text, *_args, **row: progress.append((text, row)))
     notes = [bound_host_row(CONTEXT_FACTS_NAME, text) for text in (
         "[CONTEXT_FACTS] round 1 | mode max | Economy", "[CONTEXT_FACTS] round 1 | mode max | Standard",
@@ -1156,7 +1165,7 @@ def test_a_reprepared_max_rebound_keeps_only_the_last_dispatched_view(auto_max, 
     assert [(recipient, refused) for recipient, _, _, refused in f.checked] == checked
     assert len(gateway.creates) == len(gateway.uploads) == 1 + low_admitted
     assert f.states() == ["settled"] + ([] if early else ["released"]) + (
-        [] if end == "paused" else ["settled" if low_sent else "released"])
+        [] if end == "paused" else ["unresolved" if end == "unknown" else "settled" if low_sent else "released"])
     assert gateway.uploads[0][0]["options"]["processingPreference"] == "economy"
     assert len(set(gateway.creates)) == len(gateway.creates)
     assert notes[0] in ctx.messages and notes[1] not in ctx.messages
@@ -1195,6 +1204,18 @@ def test_a_reprepared_max_rebound_keeps_only_the_last_dispatched_view(auto_max, 
                 sum(row.get("card_row_id") == "task-one:reasoning_retired" for _, row in progress),
                 sum("Earlier reasoning not replayed" in record.getMessage() for record in caplog.records))
     assert reported == (int(low_sent),) * 5  # counters, Logs event, task row and log line: once, if it went
+    # "Retried on Standard": the engine answered the Standard Low (a refusal too), and nothing else marks attempt 2.
+    from ouroboros.lead_fact import STANDARD_RETRY_KEY
+    from ouroboros.observability import call_manifest_path
+    from ouroboros.task_finalization import model_execution_projection
+
+    frames = [frame for frame in list(bus.queue) if frame.get("type") == "processing_standard_retry"]
+    assert frames == [{"type": "processing_standard_retry", "task_id": "task-one", "task_attempt": 2}] * answered
+    assert usage.get(STANDARD_RETRY_KEY) == (2 if answered else None)
+    records = [json.loads(call_manifest_path(root, "task-one", f"{key}_model_request").read_text())
+               for _payload, key in gateway.uploads]
+    assert [record.get("standard_retry") for record in records] == [None] + [2] * low_admitted
+    assert (model_execution_projection(usage) or {}).get("standard_retry") is (True if answered else None)
 
 
 @pytest.mark.parametrize("case", ["bound_build", "another_version", "another_build", "recovery_only",

@@ -87,7 +87,7 @@ Matched `client_message_id` retires `Sending...`; same-room `initialization_noti
 
 #### Task cards, errors and reason lines
 
-`card_model.js` model fact (`data-live-model` leads the facts row before `data-live-meta`; `.btn.btn-sm.btn-ghost` / `.btn-warn`, `workModelControl`); DESIGN "A work's model on its card".
+`card_model.js` model fact (`data-live-model` leads the facts row before `data-live-meta`; `.btn.btn-sm.btn-ghost` / `.btn-warn`, `workModelControl`); `standard_retry.js` / `standard_retry_notes.js` keep the server's strict, physical-attempt-bound `standard_retry` (live from a root's `processing` and a card's own member state, and from any ending of that attempt, a late or older one included) as the card's `Retried on Standard` word or a card-less reply's note (a root card with the word also carries `data-standard-retry` for Live Talk's fold); DESIGN "A work's model on its card".
 
 `log_events.js` reduces Chat/Logs cards (five DESIGN §4 task words; no actions/notifications; compact headlines hide raw codes; inter-task delivery in receiver `task_message_injected` and sender `task_message_routed`): only authoritative task facts set terminal state (step failures stay in details), and untyped Logs alone use keyword severity without expanding events. `task_checkpoints.js` owns labels and `taskCheckpointIdentity` (crossings differ by bound/threshold, keep historical labels and persist in Events/Logs, not Chat replay; checkpoints and `context_reclaim` show only in expanded cards). `service_stop` links that launch's files; replayed calls keep typed `ok`/`level` and start proves no liveness. `swarm_fanout` with `role="delegated_run"` denotes a run, not a child; child failures stay local, and only `task_incident` raises urgent toasts.
 

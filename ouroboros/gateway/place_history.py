@@ -16,6 +16,8 @@ from ouroboros.presence_call import call_utterance
 from ouroboros.presence_recovery import CALL_START_FAILED
 from ouroboros.presence_message_facts import non_text_items
 from ouroboros.store import StoreError
+from ouroboros.task_status import SETTLED_STATUSES
+from ouroboros.terminal_projection import STANDARD_RETRY_FIELD, standard_retry_for_attempt
 
 
 def call_start_notice(entry):
@@ -73,6 +75,46 @@ def record_facts(entry):
     return facts
 
 
+def _drop_copied_retry(fact):
+    """Take ``standard_retry`` off one row's own copy of its execution; its other facts stay."""
+    execution = fact.get('model_execution')
+    if not isinstance(execution, dict) or 'standard_retry' not in execution:
+        return
+    if rest := {key: value for key, value in execution.items() if key != 'standard_retry'}:
+        fact['model_execution'] = rest
+    else:
+        del fact['model_execution']
+
+
+def _answering_work(reads, root, task_id, first, identity):
+    """The row of the work answering this arrival's event: its own turn ``first``, or the certified successor that turn
+    handed the event to (``presence_retry_next``, followed and checked as the transport follows it, on the page's
+    reads). ``{}`` where a link or the successor's row does not prove it."""
+    if not first.get('presence_retry_next'):
+        return first
+    from ouroboros.presence_runner import _assert_event_identity, _retry_target
+
+    def read(current):
+        row = reads.load(root, current) or {}
+        _assert_event_identity(row, current, identity)
+        return row
+    try:
+        work = read(_retry_target(root, task_id, identity, read=read))
+    except (OSError, ValueError, StoreError):  # a refused link or identity is a ValueError (``PresenceTurnError``)
+        return {}
+    return work if (work.get('metadata') or {}).get('presence_event_identity') == identity else {}
+
+
+def _ran_again_on_standard(work):
+    """The stored mark of the very attempt the row is on, live or ended. A settled row from before that mark has only
+    its ending to say it; an ending never overrides a mark that names another attempt."""
+    if work.get(STANDARD_RETRY_FIELD) is not None:
+        return standard_retry_for_attempt(work)
+    execution = work.get('model_execution')
+    return (str(work.get('status') or '').lower() in SETTLED_STATUSES
+            and isinstance(execution, dict) and execution.get('standard_retry') is True)
+
+
 def annotate_place_history(messages, entries, root, reads):
     """Only the returned rows, using indexed accepted-row lookups and the page's batch task reader."""
     sources = {entry.get('history_id'): entry for entry in entries or () if record_facts(entry)}
@@ -85,6 +127,13 @@ def annotate_place_history(messages, entries, root, reads):
     accounts = None  # the places' current owner accounts, read once for the page when a person's row needs them
     for message, entry in candidates:
         facts = record_facts(entry)
+        # A call's heard words and a reply share their work's task id, so history's current ending may have copied its
+        # retry onto them: in a Place only the proven opening below says it.
+        _drop_copied_retry(message)
+        outcome = message.get('current_outcome')
+        if isinstance(outcome, dict) and 'standard_retry' in (outcome.get('model_execution') or {}):
+            message['current_outcome'] = outcome = dict(outcome)  # one ending is shared between rows
+            _drop_copied_retry(outcome)
         if facts.get('actor_origin') == MACHINE_ORIGIN and not message.get('sender_label'):
             message['sender_label'] = recorded_speaker_name(entry)
         # The provider send time the arrival recorded (``source_order``); a row without one has none, nor has a call's
@@ -119,8 +168,12 @@ def annotate_place_history(messages, entries, root, reads):
                 except (OSError, ValueError, StoreError):
                     task = {}  # Missing task knowledge proves no attention outcome.
                 metadata = task.get('metadata') or {}
-                if (metadata.get('wake_cause') == 'focus' and entry.get('presence_event_identity')
-                        and metadata.get('presence_event_identity') == entry['presence_event_identity']
-                        and task.get('execution_owner')):
+                identity = entry.get('presence_event_identity')
+                own = bool(identity) and metadata.get('presence_event_identity') == identity
+                if metadata.get('wake_cause') == 'focus' and own and task.get('execution_owner'):
                     facts['attention'] = {'decision': 'focus_started'}
+                if own and _ran_again_on_standard(_answering_work(reads, root, entry['task_id'], task, identity)):
+                    # The work this row opened ran again on Standard (``mark_standard_retry``), live or ended: the
+                    # owner's reading on that work's one anchor, never on a reply no carrier ties to an attempt.
+                    message['model_execution'] = {**(message.get('model_execution') or {}), 'standard_retry': True}
         message['place_history'] = facts

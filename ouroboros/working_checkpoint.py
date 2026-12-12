@@ -873,7 +873,8 @@ def resume_from_working(tools: Any, state: Dict[str, Any], messages: list, trace
     """Restore a frozen working checkpoint; ``(model, effort, local, mode, round, plan, tool_tail)``.
 
     Same ID: the whole continuation (usage, delivery candidate, review and
-    owner-source state) continues. A NEW execution ID (an idle retry) restores the
+    owner-source state) continues; a new attempt's usage drops only the Last call (``lead_fact.PROCESSING_LAST_KEY``)
+    its predecessor's provider answered. A NEW execution ID (an idle retry) restores the
     transcript, route and cumulative execution clock: its own accounting starts
     here (spend stays on the ledger's tree), and it borrows no review or delivery authority
     from the attempt it continues. Nothing is re-executed; runs are disclosed.
@@ -933,6 +934,10 @@ def resume_from_working(tools: Any, state: Dict[str, Any], messages: list, trace
     # Every restore re-reads this start's authority, including a formerly
     # unreadable root. A saved number alone is never monetary authority.
     ctx._cost_ceiling = restore_cost_ceiling(ctx, state.get("cost_ceiling"))
+    if saved.get("_task_attempt") != getattr(ctx, "task_attempt", None):  # a crash retry, a restart: a NEW attempt
+        from ouroboros.lead_fact import PROCESSING_LAST_KEY
+
+        usage.pop(PROCESSING_LAST_KEY, None)  # its ending names only a Last call its own provider answered
     usage["_task_attempt"] = getattr(ctx, "task_attempt", None)
     ctx.working_recovery = None
     plan, mode = rebind_restored_route(tools, state, messages)

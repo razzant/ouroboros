@@ -24,8 +24,8 @@
   "version": "0.1.25"
  },
  "live_conversation": {
-  "content_hash": "375325a7f4eb8486f70261249d44e3a3d82babfcc2524b6deffe591fefb2988d",
-  "version": "0.1.58"
+  "content_hash": "2849875c43cb943cefaa34741d1abd653d0798e67a92456386ca5e64d72e5422",
+  "version": "0.1.59"
  },
  "openai_realtime": {
   "content_hash": "89fb740bdb88cf45ec190adf781594e19e6b80f0073a1b3fa5752b7a9b13a680",

@@ -924,13 +924,11 @@ def public_task_result(result: Dict[str, Any], *, include_outcome_axes: bool = T
     public = project_task_output_readers(public, readers=False)
     from ouroboros.history_retention import retention_summary
 
-    retention = retention_summary(result)
-    if retention:
+    if retention := retention_summary(result):
         public["history_retention"] = retention
     from ouroboros.task_finalization import terminal_host_notice_text
 
-    notice = terminal_host_notice_text(public)
-    if notice:
+    if notice := terminal_host_notice_text(public):
         public["terminal_host_notice"] = notice
     plan_state = public.get("plan_review_state")
     if isinstance(plan_state, dict) and plan_state.get("schema_version") == 1:
@@ -942,8 +940,10 @@ def public_task_result(result: Dict[str, Any], *, include_outcome_axes: bool = T
         public["outcome_axes"] = normalize_outcome_axes(result)
         if isinstance(public.get("artifact_bundle"), dict) and public["artifact_bundle"].get("status"):
             public["artifact_status"] = public["outcome_axes"]["artifacts"]["status"]
-    from ouroboros.terminal_projection import provider_completion_fields
+    from ouroboros.terminal_projection import INTERNAL_RETRY_FIELDS, provider_completion_fields
 
+    for field in INTERNAL_RETRY_FIELDS:
+        public.pop(field, None)
     public.update(provider_completion_fields(public))
     return public
 

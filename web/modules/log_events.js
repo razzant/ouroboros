@@ -12,6 +12,7 @@ import { OBSERVED_OUTCOME_STATUSES, TERMINAL_TASK_DETAIL_STATUSES, executorChip,
 import { acceptanceIncidentClauses } from './acceptance_incident_presentation.js';
 import { fmt, tr, tx } from './i18n.js';
 import { historyRetentionView } from './history_retention.js';
+import { attestedOutcome } from './standard_retry.js';
 import { checkFailureView, redCheckPhrase, toolStepDiagnostic } from './verification_presentation.js';
 import { hostRowDisplayText, noticeBody, noticeLine, taskMessagePresentation, toolErrorDisplayText } from './host_notice_text.js';
 export { agentNoteSignature } from './host_notice_text.js';
@@ -602,6 +603,9 @@ export function isTerminalTaskDetail(record) {
     return TERMINAL_TASK_DETAIL_STATUSES.has(status)
         && !(['completed', 'failed'].includes(status) && OPEN_POST_TASK_SYNTHESIS_STATUSES.has(synthesis));
 }
+
+// An outcome whose post-task work is still open ends nothing.
+const outcomeStillOpen = (outcome) => Boolean(outcome?.root_phase_checkpoint) && !taskDoneIsTerminal(outcome);
 
 // A task_done normally mirrors durable task detail. Keep the detail predicate
 // as the terminality authority; the two aliases below exist only on old event
@@ -1404,7 +1408,7 @@ function summarizeChatLiveEventView(evt, known) {
 
     if (t === 'task_done') return taskTerminalSummary(evt);
     // An in-place revision carries the same outcome as a history reload.
-    if ((t === 'review_late_result' || t === 'task_outcome_updated') && evt.current_outcome) return { ...taskTerminalSummary({ ...evt.current_outcome, task_id: evt.task_id, outcome_final: true }), currentOutcome: true };
+    if ((t === 'review_late_result' || t === 'task_outcome_updated') && evt.current_outcome) return { ...taskTerminalSummary({ ...attestedOutcome(evt), task_id: evt.task_id, outcome_final: !outcomeStillOpen(evt.current_outcome) }), currentOutcome: true };
     if (t === 'task_cost_finalized') {
         const unavailable = evt.cost_accounting_status === 'unavailable';
         const ownCost = unavailable ? 'cost unavailable' : formatLogMoney(accountedUpperBound(evt));
@@ -1462,6 +1466,8 @@ export function getLogTaskGroupId(evt) {
 // Order the stored revision, not this frame's later publication time.
 export function lateOutcomeIsCurrent(record, evt, confirmedAttempt = record?.cardAttempt) {
     const outcome = evt?.current_outcome, revision = isoMicros(outcome?.revision);
+    // An open outcome revises no live card; a repeat it proves reaches the card on its own (standard_retry_notes.js `heard`).
+    if (record && !record.finished && outcomeStillOpen(outcome)) return false;
     if ((evt?.type || evt?.event) === 'task_outcome_updated') {
         // May overtake task_done, but must not create a card or revise a different attempt.
         return Boolean(record && revision && evt.task_id === outcome?.task_id && Number.isInteger(evt.task_attempt)
