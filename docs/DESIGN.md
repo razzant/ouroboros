@@ -2720,10 +2720,13 @@ Engine, model and voice choices come from loaded catalogs; an unavailable choice
 is named, never replaced silently. A conflict with the selected engine's key source
 gets an inline explanation here, even with calls off, and clears when resolved.
 Pause, interruptions, thinking and search appear only where the selected model
-honours them, otherwise its catalog note
-explains why. Instructions apply to the next call. The selected catalog names
-where audio goes and its memory window per session, including the source and
-whether it has been measured. Microphone, speaker, camera and echo/noise/gain
+honours them; otherwise its catalog explains why. Instructions apply to the
+next call. Engine help names who receives audio, supported frames and context
+(including the memory and room messages in the call), or says the destination
+is undeclared. Its accessible description keeps any key conflict alongside
+that help. The memory
+window per session, including the source and whether it has been measured,
+stays with the note below. Microphone, speaker, camera and echo/noise/gain
 choices stay on this client and reach an active call immediately. Local device
 tests release capture on leaving Settings and never take it from a live call.
 

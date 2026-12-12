@@ -127,26 +127,21 @@ def offered_subagents(settings: Mapping[str, Any]) -> ConfiguredSubagentsResolut
     return dataclass_replace(resolution, config=offered)
 
 
-def model_visible_subagent_catalog(settings: Mapping[str, Any]) -> dict[str, Any]:
+def model_visible_subagent_catalog(settings: Mapping[str, Any], *, local_facts: bool = False) -> dict[str, Any]:
     """Project saved, dispatchable rows as facts, without probing or ranking them
     (a switched-on catalog with no rows offers the Main model, :func:`offered_subagents`).
 
-    Facts only: how to choose among rows is the mind's own prose
-    (``prompts/SYSTEM.md`` §Delegation), never a host-authored sentence here.
-    ``subagent_id`` carries the row's handle — the value the tools accept; the
-    stored key and the list fingerprint stay host-side in snapshots.
+    Choice belongs to the mind (``prompts/SYSTEM.md`` §Delegation). ``subagent_id`` is the tool handle;
+    stored keys and roster fingerprints stay host-side. A call may show recorded locality for the
+    offered executor, not its supervisor.
     """
 
     resolution = offered_subagents(settings)
     config = resolution.config
-    if (
-        resolution.source in {SOURCE_INVALID, SOURCE_UNDECIDED}
-        or config is None
-        or not config.enabled
-        or not config.items
-    ):
+    if config is None or not config.enabled or resolution.source in {SOURCE_INVALID, SOURCE_UNDECIDED}:
         return {}
 
+    from ouroboros.model_concurrency import model_has_stated_local_engine
     from ouroboros.remote_placement import catalog_facts, row_runs_on
 
     handles = roster_handles(config, settings)
@@ -169,6 +164,8 @@ def model_visible_subagent_catalog(settings: Mapping[str, Any]) -> dict[str, Any
         }
         if row.route.target_id != handle:  # a bare handle already IS the target
             projected["requested_target" if session else "requested_model"] = row.route.target_id
+        if local_facts and not session and model_has_stated_local_engine(row.route.target_id, settings):
+            projected["local_engine"] = True
         start = row_runs_on(row.subagent_id, row.route, settings, review=row.review_eligible)  # with no request
         if session:
             projected["mutating_access"] = row.access
@@ -195,7 +192,7 @@ def subagents_availability(settings: Mapping[str, Any]) -> str:
     return "unsaved" if offered_subagents(settings).source in {SOURCE_UNDECIDED, SOURCE_INVALID} else "disabled"
 
 
-def current_model_visible_subagent_catalog() -> dict[str, Any]:
+def current_model_visible_subagent_catalog(*, local_facts: bool = False) -> dict[str, Any]:
     """Read the current normalized settings and return the stable catalog."""
 
     from ouroboros.settings_integrity import effective_subagents_mode
@@ -206,7 +203,7 @@ def current_model_visible_subagent_catalog() -> dict[str, Any]:
         return {"source": "unknown", "error": exc.detail}
     if effective_subagents_mode() == "off":
         return {}
-    return model_visible_subagent_catalog(settings)
+    return model_visible_subagent_catalog(settings, local_facts=local_facts)
 
 
 _REVIEW_RULES = {
@@ -449,6 +446,7 @@ def subagent_catalog_section(catalog: Mapping[str, Any]) -> str:
                            heading + f"source={catalog.get('source')}; {catalog['error']}")
     rows = [f"- {row.get('subagent_id', '?')}: {row.get('route_class', '?')}, effort {row.get('effort', '?')}"
             + (", reviews" if row.get("review_eligible") else "")
+            + (", local_engine=true" if row.get("local_engine") else "")
             + ("\n  recommended_use: " + row["recommended_use"] if row.get("recommended_use") else "")
             for row in catalog.get("rows", ())]
     return HostSection("subagents", heading + json.dumps(catalog, ensure_ascii=False, indent=1), heading + "\n".join(rows))

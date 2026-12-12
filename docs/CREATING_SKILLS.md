@@ -2155,7 +2155,10 @@ or an install-basis acceptance) is refused until the field is declared.
 `register_realtime_provider(name, *, route, session, catalog)` publishes an in-process
 provider as `<skill>:<name>`, with the `realtime_provider` permission. `RealtimeRoute`
 names its accounting provider, socket endpoint and model prefix. `ProviderCatalog`
-names models, default, voices, vision, honoured settings and credential setting names;
+names models, default, voices, vision, honoured settings and credential setting names, plus
+one `privacy` sentence naming where the call's audio, any frames and its context go — stated
+as what the vendor receives, not as a closed list of the context's contents, since that varies
+by call; it stands beside the engine choice, permanently, with no separate confirmation.
 `RouteFacts` carries the conversation window, accepted-input evidence, working reserve,
 units (`provider` or `estimator`), source and date. Acceptance never raises or invalidates the window.
 An unknown window stays unknown. Credentials use ordinary `get_settings` grants.
