@@ -6,6 +6,15 @@ order it was written (``memory_view._story_pages``: the trailing zone, by public
 close never enters the settled retellings before it and re-sends the story behind them), with its words whole.
 The old kinds keep their places; a journal without a telling reads byte for byte as before.
 
+What it holds leaves the common view and stays one read below it. Its rows are sealed, as a page's are. A record
+it holds carries ``told_by`` (the telling's id) exactly as a record a selected account tells in its place does,
+so every form that skips a told record skips it: it is not drawn at the top, its human quotes are not carried
+apart, it is not credited as read (``held``: the store's one holder, laid over the accounts' ``told_map``, whose
+answers for the old records stay as they were). With a story, such a record leaves its own room's page too, where
+one line names how many of the room's records my tellings and accounts tell (``told_heading``, ``held_in``); a
+storyless nanny keeps it, and its own room's tellings, on its page. A room whose rows a telling homed elsewhere
+took names that telling (``rooms_of``, ``sealed_line``), as it names a conversation page another room holds.
+
 Where it stands is a fact its write recorded (``over.scope``, ``tools/chronicle_telling._scope``), read here and
 never guessed (``scope_of``): ``conversation`` when everything under it lies in one conversation, ``across``
 otherwise. Every doubt reads as ``across``, the scope whose telling keeps its words whole on every window.
@@ -14,7 +23,7 @@ Only facts of the records. Nothing here reads a file, and nothing here imports `
 """
 from __future__ import annotations
 
-from typing import Any, Dict, List, Mapping
+from typing import Any, Dict, Iterable, List, Mapping, Set
 
 from ouroboros.memory_view_parts import mapping
 
@@ -51,6 +60,52 @@ def facts(record: Mapping[str, Any]) -> Dict[str, Any]:
     notes = sum(ref.startswith("note:") for ref in refs)
     return {"scope": scope_of(record), "holds": {"rows": len(refs) - notes, "notes": notes, "rooms": len(rooms),
                                                  "records": len(over.get("tellings") or ())}}
+
+
+def held(records: Iterable[Mapping[str, Any]]) -> Dict[str, str]:
+    """``record id -> the telling that holds it``, from interpreted records: each record's own ``held_by`` and, for
+    a telling among them, the holder of each record it names (``ChronicleStore._interpret``: the store's one
+    holder as it stands now, never a second precedence here)."""
+    out: Dict[str, str] = {}
+    for record in records:
+        if record.get("held_by"):
+            out[str(record["id"])] = str(record["held_by"])
+        for ref in mapping(record.get("over")).get("tellings") or () if record.get("kind") == "telling" else ():
+            if mapping(ref).get("held_by"):
+                out.setdefault(str(ref["id"]), str(ref["held_by"]))
+    return out
+
+
+def held_in(story: Iterable[Mapping[str, Any]]) -> Dict[str, str]:
+    """``record id -> telling`` for the story entries a telling holds: what a room's page leaves to my story.
+    A view without a story holds none, and so keeps them."""
+    story = list(story)
+    kinds = {entry.get("id"): entry.get("kind") for entry in story}
+    return {entry["id"]: entry["told_by"] for entry in story if kinds.get(entry.get("told_by")) == "telling"}
+
+
+def rooms_of(record: Mapping[str, Any]) -> Set[str]:
+    """The rooms whose rows a record seals: a conversation page's ``covers.rooms``, a telling's ``over.rooms``."""
+    held_rows = record.get("over") if record.get("kind") == "telling" else record.get("covers")
+    return {str(room) for room in mapping(mapping(held_rows).get("rooms"))}
+
+
+def kind_fact(record: Mapping[str, Any]) -> Dict[str, str]:
+    """``{"kind": "telling"}`` on a room's ``sealed_by`` item for a telling; a page's item keeps its keys."""
+    return {"kind": "telling"} if record.get("kind") == "telling" else {}
+
+
+def sealed_line(item: Mapping[str, Any]) -> str:
+    """A room's line for a record homed in another room that took rows here."""
+    how = "rows of this room stand under the telling" if item.get("kind") == "telling" else "sealed with the page"
+    return f"- {how} {item['id']} of {item['label']}: memory_read(node_id='{item['id']}')"
+
+
+def told_heading(told: Iterable[Mapping[str, Any]]) -> str:
+    """The heading over a room's line of records told elsewhere, by who tells them."""
+    told = list(told)
+    who = [word for word, key in (("accounts", "accounts"), ("tellings", "tellings")) if any(item.get(key) for item in told)]
+    return f"### Records of this room my {' and '.join(who) or 'accounts'} tell"
 
 
 def _n(count: int, word: str) -> str:

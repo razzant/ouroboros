@@ -440,7 +440,7 @@ def _story_pages(store: ChronicleStore, label: Callable[..., str], units: Mappin
             "stamp": stamp_summary(record.get("host_stamp")), "fixes": _fixes(store, record, fixes),
             "terminal_links": terminal_links(store.data_root, record, terminal_cache), "quotes": record.get("quotes") or [],
             **tellings.facts(record)}))
-    told = told_map([entry for _key, entry in keyed if entry["kind"] == "account"])
+    told = {**told_map([entry for _key, entry in keyed if entry["kind"] == "account"]), **tellings.held(records)}
     ordered = sorted(keyed, key=lambda pair: (1, pair[0][1]) if pair[1]["kind"] in ("page", "telling") else (0, *pair[0]))
     # The floor spends the oldest covered period first, independently of publication order in B.
     return [{**entry, "floor_order": list(key), **({"told_by": told[entry["id"]]} if entry["id"] in told else {})}
@@ -568,7 +568,8 @@ def _capture_story(store: ChronicleStore, sources: _StorySources, units: List[me
                              "kind": str(unit.refusal.get("kind") or "refused"), "path": str(read.get("path") or ""),
                              **({"source_ref": _portable_ref(response)} if response.get("kind") == "task_source" else {})})
     pages = _story_pages(store, label, {unit.record_id: unit for unit in units}, terminal=sources.terminal)
-    told = told_map([entry for entry in pages if entry["kind"] == "account"])  # a retold record an account tells
+    told = {**told_map([entry for entry in pages if entry["kind"] == "account"]),  # a retold record an account tells
+            **tellings.held(held.values())}  # or a telling holds
     story = [{**entry, "told_by": told[entry["id"]]} if entry["id"] in told else entry for entry in story]
     progress = memory_inventory.legacy_progress(units)  # the helper retelling's alone: a transfer is no block
     open_units = [unit for unit in units if not unit.folded and not (pointers.get(unit.record_id) or {}).get("transfer")]
@@ -814,7 +815,7 @@ def _capture_room(store: ChronicleStore, root: pathlib.Path, spec: ViewSpec, lab
     room = str(spec.room_id)
     records = store.room_records(room)
     whole = {e["id"] for e in story if e.get("kind") == "legacy" and e.get("text") and not e.get("told_by")}
-    teller = told_map([e for e in story if e.get("kind") == "account"])  # the latest shown selections
+    teller = {**told_map([e for e in story if e.get("kind") == "account"]), **tellings.held_in(story)}  # the latest shown selections; my tellings' holds
     told = set(teller)
     told |= {member for record in records if record["kind"] == "part" and record["id"] in told
              for member in store.folded_members(record["id"])}
@@ -830,9 +831,9 @@ def _capture_room(store: ChronicleStore, root: pathlib.Path, spec: ViewSpec, lab
         facts["newest"] = chat_chain.format_address(max(entries, key=lambda entry: entry[2])[0])
     facts["sealed_by"] = [  # S3: a conversation page another room holds (``room_id``, its publisher) seals rows here too
         {"id": record["id"], "revision": record["revision"], "room_id": str(record["room_id"]),
-         "label": str(_mapping(record.get("metadata")).get("room_label") or label(record["room_id"]))}
-        for record in store.room_records(None, kinds=("page",))
-        if str(record["room_id"]) != room and room in _mapping(_mapping(record.get("covers")).get("rooms"))]
+         "label": str(_mapping(record.get("metadata")).get("room_label") or label(record["room_id"])), **tellings.kind_fact(record)}
+        for record in store.room_records(None, kinds=("page", "telling"))
+        if str(record["room_id"]) != room and room in tellings.rooms_of(record)]
     if spec.room_page:
         units = {unit.record_id: unit for unit in memory_inventory.legacy_units(store, root)}
         retold = [record for record in records if record["kind"] in ("legacy", "gap")]
@@ -855,6 +856,7 @@ def _capture_room(store: ChronicleStore, root: pathlib.Path, spec: ViewSpec, lab
                                  "text": str(record.get("current_text") or ""), "revision": record["revision"],
                                  **({"standing": True} if record["folded_into"] in standing else {})}  # every view, a storyless nanny's too (owner, 6 Dec 2026)
                                 for record in (records if spec.story else store.pages_of_room(room)) if record["kind"] in ("page", "part") and record["id"] not in told and (record.get("folded_into") or record["id"] in own)]
+        facts["under_parts"] += [entry for entry in own.values() if entry["kind"] == "telling"]  # a storyless view's own
         facts["notes"] = list(notes.get(room, ()))
         main = room == MAIN_ROOM and spec.role != "nanny"  # Main's page carries the room-less retellings too
         # A folded record is no story entry, so it joins ``told_here`` from the room's own records.
@@ -1101,10 +1103,10 @@ def _retold(item: Mapping[str, Any], short: bool = False) -> str:
 
 def _told_here_line(item: Mapping[str, Any]) -> str:
     """Where this room's records my accounts tell went: their count and span, the accounts and the room's reader."""
-    many = len(item["accounts"]) > 1
+    tellers = " and ".join(f"my {word}{'s' if len(ids) > 1 else ''} {', '.join(ids)}" for word, ids in (
+        ("account", item["accounts"]), ("telling", item.get("tellings") or ())) if ids)
     return (f"- {item['count']} record{'' if item['count'] == 1 else 's'}, {_period(item['span'])}: told in my story by "
-            f"my account{'s' if many else ''} {', '.join(item['accounts'])}; memory_read(room_id='{item['room_id']}') "
-            "lists each with its words and teller")
+            f"{tellers}; memory_read(room_id='{item['room_id']}') lists each with its words and teller")
 
 
 def _repeat_tag(item: Mapping[str, Any]) -> str:
@@ -1289,7 +1291,7 @@ def _story_text(snapshot: MemoryViewSnapshot, gone: Mapping[str, Tuple[str, ...]
                       ("lead" if "lead_rule" in entry else "opening") if entry["id"] in gone.get('F5l', ()) else "whole")
         else:
             lines += part(page_quote_lines(entry, quotes_gone, short=True), "story_quotes", [entry], "counted_record_quotes")
-        told_lines = _told_lines(entry["id"], told)
+        told_lines = [] if entry["kind"] == "telling" else _told_lines(entry["id"], told)  # a telling's own line counts
         if aggregate and entry['id'] in shown and told_lines:
             lines += part([f"Account {entry['id']}; memory_read(node_id='{entry['id']}')"], "teller", [entry], "address")
         lines += part(told_lines, "told_records", [entry], "count")
@@ -1406,7 +1408,7 @@ def _room_runs(room: Mapping[str, Any], gone: Mapping[str, Any], put: Callable[.
             short = item["id"] in retold or item.get("standing", False)
             put(("under", n, short), lambda: [_retold(item, short)], "room_record", [item], "address" if short else "whole")
     if room.get("told"):
-        put(("told",), lambda: ["", "### Records of this room my accounts tell"])
+        put(("told",), lambda: ["", tellings.told_heading(room["told"])])
         for n, item in enumerate(room["told"]):
             put(("told", n), lambda: [_told_here_line(item)], "told_records", [item], "count")
     if room["origins"]:
@@ -1473,8 +1475,7 @@ def _room_runs(room: Mapping[str, Any], gone: Mapping[str, Any], put: Callable[.
         put(("nothing",), lambda: ["", "Nothing open, retold or noted in this room."])
     put(("now",), lambda: ["", "### This room now", _facts_text(room["facts"])], "room_facts", [room["facts"]])
     for n, item in enumerate(room.get("sealed_by") or ()):
-        put(("sealed", n), lambda: [f"- sealed with the page {item['id']} of {item['label']}: memory_read(node_id='{item['id']}')"],
-            "sealed_by", [item], "address")
+        put(("sealed", n), lambda: [tellings.sealed_line(item)], "sealed_by", [item], "address")
 
 
 def render_room(snapshot: MemoryViewSnapshot, level: FloorLevel = FULL_VIEW, *, floor_note: str = "", observe=None, part=_rendered,

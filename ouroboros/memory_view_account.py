@@ -299,9 +299,10 @@ def cited_records(store: ChronicleStore, sources: Any, fixes: Mapping[str, List[
 
 
 def told_here(story: List[Mapping[str, Any]], rooms: Any) -> List[Dict[str, Any]]:
-    """Per room of ``rooms``, the records of that room an account tells (``story`` entries with ``told_by``, and
-    any record folded under a part the caller adds the same way): their count, combined span and the accounts standing
-    in my story that tell them (through accounts they tell in turn); the records stay at readers."""
+    """Per room of ``rooms``, the records of that room an account tells or a telling holds (``story`` entries with
+    ``told_by``, and any record folded under a part the caller adds the same way): their count, combined span and the
+    accounts standing in my story that tell them (through what those tell in turn), with the tellings that do named
+    apart (``tellings``, only where there is one); the records stay at readers."""
     by_id, groups = {entry["id"]: entry for entry in story}, {}
     for entry in story:
         if not entry.get("told_by") or str(entry.get("room_id")) not in rooms:
@@ -309,12 +310,15 @@ def told_here(story: List[Mapping[str, Any]], rooms: Any) -> List[Dict[str, Any]
         chain = [entry["told_by"]]
         while by_id.get(chain[-1], {}).get("told_by") and by_id[chain[-1]]["told_by"] not in chain:
             chain.append(by_id[chain[-1]]["told_by"])
-        group = groups.setdefault(str(entry["room_id"]), {"room_id": str(entry["room_id"]), "accounts": [], "spans": []})
-        group["accounts"] += [] if chain[-1] in group["accounts"] else [chain[-1]]
+        group = groups.setdefault(str(entry["room_id"]), {"room_id": str(entry["room_id"]), "accounts": [], "tellings": [],
+                                                          "spans": []})
+        tellers = group["tellings" if by_id.get(chain[-1], {}).get("kind") == "telling" else "accounts"]
+        tellers += [] if chain[-1] in tellers else [chain[-1]]
         group["spans"].append(entry.get("source_period") or {})
     return [{"room_id": group["room_id"], "accounts": group["accounts"], "count": len(group["spans"]),
              "span": source_time_span([s[key] for s in group["spans"] for key in ("start", "end") if s.get(key)],
-                                      incomplete=any(not s or s.get("incomplete") for s in group["spans"]))}
+                                      incomplete=any(not s or s.get("incomplete") for s in group["spans"])),
+             **({"tellings": group["tellings"]} if group["tellings"] else {})}
             for group in groups.values()]
 
 

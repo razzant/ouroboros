@@ -11,7 +11,7 @@ from ouroboros import memory_view as mv, memory_view_telling as tellings
 from ouroboros.chronicle_store import ChronicleStore
 from tests import _memory_inventory_shared as shared
 from tests.test_chronicle_telling import ctx_for, mind_page, read_rows, say, tell
-from tests.test_memory_view_room import MAIN_TASK, _addr, _install, _view
+from tests.test_memory_view_room import MAIN_TASK, _addr, _install, _section, _view
 
 
 def story_of(root, task=MAIN_TASK, **spec):
@@ -99,3 +99,151 @@ def test_a_telling_over_several_rooms_and_records_names_how_much_it_stands_in_pl
     # Its period is the union of what it stands over: from Main's first taken row to alpha's last.
     assert mv._minute(main[1]["ts"]) in entry["period"] and mv._minute(a[1]["ts"]) in entry["period"]
     assert block(text, page)  # the page it did not read was left: it still stands at the top
+
+
+# --- what a telling holds leaves the common view and stays one read below -------------------------------------
+
+def tops(snapshot):
+    return [entry["id"] for entry in snapshot.story if entry["kind"] != "legacy" and not entry.get("told_by")]
+
+
+def test_a_continuing_close_takes_its_page_and_rows_out_of_the_view_and_the_top_count_stays(tmp_path):
+    """Stage B's first worked example, rendered: a close continues a told matter. The page it stands over leaves
+    the top and its room's page, the rows it took leave the open conversation, and what it did not take stays."""
+    _install(tmp_path)
+    store = ChronicleStore(tmp_path)
+    rows = [say(tmp_path, 30 + n, f"spoken word {n}", direction="in" if n % 2 == 0 else "out") for n in range(6)]
+    quote = {"address": _addr(rows[0]), "text": "spoken word 0", "speaker": "human"}
+    earlier = store.get(mind_page(tmp_path, 1, rows[0], rows[1], "An earlier telling of the matter."))["id"]
+    kept = mind_page(tmp_path, 1, rows[2], rows[2], "Another page, which nothing retells.")
+    assert store.correct(earlier, "With a correction of mine.", shared.MIND).ok
+    before, story_before, room_before = story_of(tmp_path)
+    assert earlier in tops(before) and "spoken word 4" in room_before and "### Records of this room" not in room_before
+    ctx = ctx_for(tmp_path, "close001")
+    from tests.test_memory_reading_follows_delivery import read
+
+    read(ctx, call_id="n1", node_id=earlier)
+    read_rows(ctx, 1, rows[3], rows[4])
+    told = tell(ctx, text="The matter as it stands now.", over=[earlier, {"to": _addr(rows[5])}], quotes=[quote])
+    assert told["ok"] and told["records"] == 1 and told["rows"] == 2
+    snapshot, text, room = story_of(tmp_path)
+    ident = told["node_id"]
+    # The story: the telling stands where the page stood at the top, the page is one read below, the other page stays.
+    assert len(tops(snapshot)) == len(tops(before)) and earlier not in tops(snapshot) and {ident, kept} <= set(tops(snapshot))
+    assert entry_of(snapshot, earlier)["told_by"] == ident and "told_by" not in entry_of(snapshot, kept)
+    assert f" {earlier}\n" not in text and "An earlier telling of the matter." not in text  # not drawn at the top
+    assert block(text, kept) == block(story_before, kept)  # what nothing retells keeps its bytes
+    assert (f"- stands in place of 2 rows of 1 room and 1 record; each with its reader, one read below: "
+            f"memory_read(node_id='{ident}')") in block(text, ident)
+    assert "told through this account" not in text  # no account stands here: the telling's own line counts
+    # The room: the rows it took are no longer open; the one it was not shown is; the page left the room's page to
+    # the story, and one line says how many of the room's records my telling tells.
+    assert "spoken word 3" not in room and "spoken word 4" not in room and "spoken word 5" in room
+    assert snapshot.room["told"] == [{"room_id": "1", "accounts": [], "count": 1, "tellings": [ident],
+                                      "span": entry_of(snapshot, earlier)["source_period"]}]
+    assert "### Records of this room my tellings tell" in room and (
+        f"told in my story by my telling {ident}; memory_read(room_id='1') lists each with its words and teller") in room
+    # One holder decides, the store's: every story entry's teller is its holder there.
+    assert all(store.holder_of(entry["id"]) == entry.get("told_by") for entry in snapshot.story)
+    # Withdrawn, the telling lets go: the page stands at the top and the rows are open again, as before it.
+    assert store.decide(ident, False, shared.MIND, "told wrongly").ok
+    again, story_again, room_again = story_of(tmp_path)
+    assert (story_again, room_again.replace(f"head {again.room['head']}", "head H")) == (
+        story_before, room_before.replace(f"head {before.room['head']}", "head H"))
+
+
+def test_a_telling_homed_elsewhere_is_named_by_the_rooms_whose_rows_and_records_it_took(tmp_path):
+    """Stage B's second worked example, rendered: one telling over rows and pages of several rooms."""
+    from tests.test_memory_reading_follows_delivery import read
+
+    rooms, _rows = _install(tmp_path)
+    alpha, beta = rooms["alpha"], rooms["beta"]
+    a = [say(tmp_path, 30 + n, f"alpha word {n}", room=alpha) for n in range(4)]
+    b = [say(tmp_path, 40 + n, f"beta word {n}", room=beta) for n in range(4)]
+    pages = [mind_page(tmp_path, alpha, a[0], a[1], "Alpha's page."), mind_page(tmp_path, beta, b[0], b[1], "Beta's page.")]
+    task = {"id": "focus1", "type": "task", "chat_id": alpha}
+    untouched, _story, room_before = story_of(tmp_path, task, room_id=str(alpha))
+    assert untouched.room["sealed_by"] == [] and "stand under the telling" not in room_before
+    ctx = ctx_for(tmp_path, "wide0001")
+    for n, page in enumerate(pages):
+        read(ctx, call_id=f"p{n}", node_id=page)
+    read_rows(ctx, alpha, a[2], a[3], "ra")
+    read_rows(ctx, beta, b[2], b[2], "rb")
+    told = tell(ctx, text="Alpha and beta, told once.", room_id="1",
+                over=[*pages, span(a[2], a[3], alpha), span(b[2], b[2], beta)])["node_id"]
+    main, text, _room = story_of(tmp_path)
+    entry = entry_of(main, told)
+    assert entry["scope"] == "across" and entry["holds"] == {"rows": 3, "notes": 0, "rooms": 2, "records": 2}
+    assert "- stands in place of 3 rows of 2 rooms and 2 records; each with its reader" in block(text, told)
+    assert all(entry_of(main, page)["told_by"] == told for page in pages) and "Alpha's page." not in text
+    # Alpha's own view: the telling another room holds is named for the rows it took and for the page it tells.
+    snapshot, _story, room = story_of(tmp_path, task, room_id=str(alpha))
+    assert [(item["id"], item["room_id"], item["kind"]) for item in snapshot.room["sealed_by"]] == [(told, "1", "telling")]
+    assert f"- rows of this room stand under the telling {told} of {entry['label']}: memory_read(node_id='{told}')" in room
+    assert f"told in my story by my telling {told}; memory_read(room_id='{alpha}')" in room
+    # The rows it took left the open conversation; as under a page, a project's root keeps its human's sealed
+    # words whole in their own section: nothing my human said got shorter.
+    assert "alpha word 2" in _section(room, "### My human's words in this project")
+    assert "alpha word 2" not in _section(room, "### Open conversation") and "alpha word 2" in _section(room_before, "### Open conversation")
+    # Beta: the row no selector named stays open; a room it took nothing from names nothing.
+    beta_view, _story, beta_room = story_of(tmp_path, {"id": "focus2", "type": "task", "chat_id": beta}, room_id=str(beta))
+    opened = _section(beta_room, "### Open conversation")
+    assert "beta word 3" in opened and "beta word 2" not in opened
+    assert [item["id"] for item in beta_view.room["sealed_by"]] == [told]
+    assert main.room["sealed_by"] == []  # its own room names no other
+
+
+def test_a_retelling_of_two_accounts_stands_in_their_place_and_they_keep_what_they_tell(tmp_path):
+    """Stage B's third worked example, rendered: the accounts leave the common view, their pages stay under them,
+    and the room's line names the one telling that now stands for all of it."""
+    from tests.test_memory_reading_follows_delivery import read
+
+    _install(tmp_path)
+    store = ChronicleStore(tmp_path)
+    rows = [say(tmp_path, 30 + n, f"word {n}") for n in range(4)]
+    pages = [mind_page(tmp_path, 1, rows[0], rows[1], "First."), mind_page(tmp_path, 1, rows[2], rows[3], "Second.")]
+    accounts = []
+    for page in pages:
+        account = store.publish_account(room_id="1", text=f"Account over {page}.", sources=[page], author=shared.MIND).record["id"]
+        assert store.select_account(account, replaces=[page], author=shared.MIND, reason="told").ok
+        accounts.append(account)
+    before, story_before, _room = story_of(tmp_path)
+    assert tops(before) == accounts and "My accounts across rooms: 2 written, 2 in the common view." in story_before
+    assert [item["accounts"] for item in before.room["told"]] == [accounts]
+    ctx = ctx_for(tmp_path, "retell01")
+    for n, account in enumerate(accounts):
+        read(ctx, call_id=f"a{n}", node_id=account)
+    told = tell(ctx, text="Both stretches as one.", over=accounts)["node_id"]
+    snapshot, text, room = story_of(tmp_path)
+    assert tops(snapshot) == [told] and "### My account across rooms" not in text
+    assert [entry_of(snapshot, ident)["told_by"] for ident in (*accounts, *pages)] == [told, told, *accounts]
+    assert "- stands in place of 2 records; each with its reader" in block(text, told)
+    assert "My accounts across rooms: 2 written, 0 in the common view (the rest one memory_read away)." in text
+    assert snapshot.room["told"][0]["tellings"] == [told] and snapshot.room["told"][0]["accounts"] == []
+    # Four records of this room now stand under it: the two accounts and, through them, the pages they tell.
+    assert "- 4 records, " in room and f"told in my story by my telling {told};" in room
+    assert all(store.holder_of(entry["id"]) == entry.get("told_by") for entry in snapshot.story)
+
+
+def test_a_storyless_nanny_keeps_a_held_record_and_its_rooms_telling_on_its_page(tmp_path):
+    from tests.test_memory_reading_follows_delivery import read
+    from tests.test_memory_view_day0 import _role
+
+    _install(tmp_path)
+    rows = [say(tmp_path, 30 + n, f"word {n}") for n in range(4)]
+    page = mind_page(tmp_path, 1, rows[0], rows[1], "The page a telling will hold.")
+    nanny = {"id": "nan9", "type": "task", "chat_id": 1}
+    _snapshot, _story, before = story_of(tmp_path, nanny, **_role("nanny"))
+    assert "The page a telling will hold." in before
+    ctx = ctx_for(tmp_path, "close001")
+    read(ctx, call_id="n1", node_id=page)
+    read_rows(ctx, 1, rows[2], rows[3])
+    told = tell(ctx, text="The telling over that page.", over=[page, span(rows[2], rows[3])])["node_id"]
+    snapshot, story, room = story_of(tmp_path, nanny, **_role("nanny"))
+    assert story == "" and snapshot.room["told"] == []  # no story: nothing is told elsewhere for this view
+    ids = [item["id"] for item in snapshot.room["under_parts"]]
+    assert ids == [page, told] and "The page a telling will hold." in room and "The telling over that page." in room
+    assert "- stands in place of 2 rows of 1 room and 1 record; each with its reader" in room
+    # A view with the story leaves both to the story.
+    main, _text, main_room = story_of(tmp_path)
+    assert main.room["under_parts"] == [] and "The page a telling will hold." not in main_room
