@@ -285,6 +285,55 @@ def test_a_misspelt_key_inside_tellings_of_is_an_argument_error_and_never_the_wr
     assert here["ok"] and store.holder_of(mine) == here["node_id"]
 
 
+def test_a_record_of_unknown_provenance_lies_across_conversations_alone_with_main_or_under_a_part(tmp_path):
+    """The import files a retelling whose rooms it cannot tell (a mixed era, a flat summary) under the pseudo-room
+    ``legacy`` and calls its provenance unknown. Unknown is never "one conversation": a telling over such a record,
+    alone, beside Main's own, or through a part of that pseudo-room, records it as lying across, and the view
+    keeps the telling whole. A telling written before this, which recorded the pseudo-room as its one conversation,
+    reads as across too. A section whose room is known keeps its conversation."""
+    from ouroboros.memory_view_telling import scope_of as view_scope
+
+    shared.world(tmp_path, activate=False)
+    path = tmp_path / "memory" / "dialogue_blocks.json"
+    blocks = json.loads(path.read_text(encoding="utf-8"))
+    blocks[1] = {"type": "era", "range": "2026-09-02 00:00 - 00:03", "message_count": 4, "content": "A mixed era of four messages."}
+    path.write_text(json.dumps(blocks), encoding="utf-8")
+    store = ChronicleStore(tmp_path)
+    assert store.ensure_activated()["kind"] == "activation"
+    mixed, known = "legacy-b01-rlegacy", "legacy-b00-r1"
+    assert store.get(mixed)["room_id"] == "legacy" and store.get(known)["room_id"] == "1"
+    ctx = ctx_for(tmp_path, "scope001")
+    for n, ident in enumerate((mixed, known)):
+        read(ctx, call_id=f"l{n}", node_id=ident)
+
+    def written(told):
+        assert told["ok"], told
+        record = store.get(told["node_id"])
+        return record["over"]["scope"], view_scope(record)
+
+    alone = tell(ctx, text="The mixed era, in my words.", over=[mixed])
+    assert written(alone) == ({"conversations": [], "across": [mixed]}, "across")
+    assert store.decide(alone["node_id"], False, shared.MIND, "for the next shape").ok
+    beside = tell(ctx, text="The mixed era and old Main.", over=[mixed, known])
+    assert written(beside) == ({"conversations": ["main"], "across": [mixed]}, "across")
+    assert store.decide(beside["node_id"], False, shared.MIND, "for the next shape").ok
+    part = store.publish_part(room_id="legacy", text="The mixed era as a part.", member_ids=[mixed], author=shared.MIND,
+                              expected_sequence=store.room_head("legacy")).record["id"]
+    read(ctx, call_id="part", node_id=part)
+    through = tell(ctx, text="The part of unknown provenance, told.", over=[part])
+    assert written(through) == ({"conversations": [], "across": [part]}, "across")
+    # A telling from before this recorded the pseudo-room as one conversation: read conservatively, and carried so.
+    old = store.publish_telling(room_id="1", text="Recorded before the rule.", author=shared.MIND, rooms={"1": ["row-x"]},
+                                scope={"conversations": ["room:legacy"]}).record
+    assert view_scope(old) == "across"
+    read(ctx, call_id="old", node_id=old["id"])
+    over_old = tell(ctx, text="Over the old one.", over=[old["id"]])
+    assert written(over_old) == ({"conversations": [], "across": [old["id"]]}, "across")
+    # The other direction: a section whose room the import knew lies in that room's conversation.
+    main_only = tell(ctx, text="Old Main, in my words.", over=[known])
+    assert written(main_only) == ({"conversations": ["main"]}, "conversation")
+
+
 def test_a_works_own_rows_and_its_opening_are_its_own_and_a_foreign_works_rows_are_not(tmp_path):
     _install(tmp_path)
     store = ChronicleStore(tmp_path)

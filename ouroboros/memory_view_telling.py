@@ -44,6 +44,9 @@ from ouroboros.memory_view_parts import mapping
 # What a telling across conversations is headed by: its own name, as an account across rooms has one, never
 # the label of the one room it is homed in. A telling within one conversation keeps its home room's label.
 ACROSS_LABEL = "My telling across rooms"
+# The conversation key of the import's pseudo-room (``chronicle_import.LEGACY_ROOM_ID``): retellings whose rooms
+# the import could not tell. Unknown provenance is never one conversation.
+UNKNOWN_KEY = "room:legacy"
 ORDER_LINE = ("My tellings stand among those pages in the order I wrote them; each stands in place of what it retells, "
               "which stays one memory_read below it by the telling's id.")
 
@@ -52,13 +55,15 @@ def scope_of(record: Mapping[str, Any]) -> str:
     """``conversation`` or ``across``, from what the telling's write recorded.
 
     One conversation key and no record under it that lies across conversations (an account, a telling that
-    recorded none) is ``conversation``. A telling from before the fact is ``conversation`` only when it stands
+    recorded none, a record of unknown provenance) is ``conversation``; the key of the import's pseudo-room
+    (``UNKNOWN_KEY``, which a telling written before the rule could record) is no conversation. A telling from before the fact is ``conversation`` only when it stands
     over rows of its own room alone, which lie in one conversation whatever its key; over anything else it is
     ``across``."""
     over = mapping(record.get("over"))
     recorded = over.get("scope")
     if isinstance(recorded, Mapping):
-        return "conversation" if len(recorded.get("conversations") or ()) == 1 and not recorded.get("across") else "across"
+        keys = list(recorded.get("conversations") or ())
+        return "conversation" if len(keys) == 1 and keys[0] != UNKNOWN_KEY and not recorded.get("across") else "across"
     alone = set(mapping(over.get("rooms"))) <= {str(record.get("room_id"))} and not over.get("tellings")
     return "conversation" if alone else "across"
 

@@ -35,6 +35,7 @@ from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 from ouroboros import chat_chain, memory_coverage as coverage, memory_fold_receipt as receipts
 from ouroboros.chronicle_import import LEGACY_ROOM_ID, row_lineage
+from ouroboros.memory_view_telling import UNKNOWN_KEY
 from ouroboros.chronicle_store import ChronicleStore, PublishResult
 from ouroboros.dialogue_provenance import owner_speech, row_class
 from ouroboros.memory_reading import record_of
@@ -134,8 +135,9 @@ def _scope(root: Path, rooms: Mapping[str, Any], taken: List[Tuple[str, Entry]],
     ``conversations``: the conversation of each room it takes rows or notes in and of each record it holds, by the
     key ``{to, conversation: true}`` gathers rooms by (``memory_view_conversations.conversation_of`` over the room's
     open rows, else its sealed ones, as the view reads a room); a telling under it gives the ones it recorded.
-    ``across``: the records under it that belong to no one conversation, an account and a telling that recorded
-    none (through a telling under it, that one's own). ``ts_span`` and ``stream_span``: of the rows it takes;
+    ``across``: the records under it that belong to no one conversation: an account, a telling that recorded
+    none (through a telling under it, that one's own), and a record of the import's pseudo-room, whose provenance
+    is unknown (a mixed era, a flat summary, a part over them). ``ts_span`` and ``stream_span``: of the rows it takes;
     ``rooms``: each room's first and last taken row by stored position, the bounds its rows are read back within."""
     from ouroboros import memory_inventory
     from ouroboros.chronicle_store import source_time_span
@@ -153,13 +155,20 @@ def _scope(root: Path, rooms: Mapping[str, Any], taken: List[Tuple[str, Entry]],
             key = conversation_of(room, rows["open"].get(room) or rows["sealed"].get(room, []), [], projects)[0]
         return key
 
-    keys, across = {key_of(str(room)) for room in rooms}, []
+    # The import's pseudo-room holds retellings whose rooms it could not tell: unknown provenance is no conversation,
+    # so what lies there is named across, as an account is, never under a key of its own.
+    keys = {key_of(str(room)) for room in rooms if str(room) != LEGACY_ROOM_ID}
+    across = [UNKNOWN_KEY] if any(str(room) == LEGACY_ROOM_ID for room in rooms) else []  # a note taken there
     for found in held:
         recorded = found["over"].get("scope") if found["kind"] == "telling" else None
-        if isinstance(recorded, Mapping) and (recorded.get("conversations") or recorded.get("across")):
+        if isinstance(recorded, Mapping) and UNKNOWN_KEY in (recorded.get("conversations") or ()):
+            across.append(str(found["id"]))  # written before the rule: it recorded the pseudo-room as a conversation
+            keys.update(str(key) for key in recorded["conversations"] if key != UNKNOWN_KEY)
+            across += [str(ident) for ident in recorded.get("across") or () if str(ident) not in across]
+        elif isinstance(recorded, Mapping) and (recorded.get("conversations") or recorded.get("across")):
             keys.update(str(key) for key in recorded.get("conversations") or ())
             across += [str(ident) for ident in recorded.get("across") or () if str(ident) not in across]
-        elif found["kind"] in ("account", "telling"):
+        elif found["kind"] in ("account", "telling") or str(found["room_id"]) == LEGACY_ROOM_ID:
             across.append(str(found["id"]))
         else:
             keys.add(key_of(str(found["room_id"])))
