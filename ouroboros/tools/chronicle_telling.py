@@ -22,7 +22,8 @@ A delegated child's or nanny's telling over a record that is neither a legacy se
 offer (the store decides, ``chronicle_rules.offers``): it takes nothing until the integrating mind accepts it, by a
 decision or by naming it in ``accept`` of its own telling.
 The receipt (``memory_fold_receipt.telling_lines``) is read from the committed record alone, so the same call
-again returns the first receipt and writes nothing.
+again returns the first receipt and writes nothing; its reply says so (``repeated``), with the telling it already
+wrote and that more is taken by a new telling standing over that one.
 """
 from __future__ import annotations
 
@@ -169,9 +170,13 @@ def _answer(ctx: Any, result: PublishResult, store: ChronicleStore) -> str:
     """The reply of a saved (or repeated) telling, from its committed record alone."""
     record = result.record or {}
     over, offer = record["over"], bool((record.get("metadata") or {}).get("candidate"))
+    repeated = None
     if result.current_revision is None:  # the same call again: the record as it stands now
         result = result._replace(current_revision=store.interpret([record], sources=False)[0].get("revision"))
-    return _published(ctx, result, offer=offer or None, records=len(over["tellings"]), cites=len(record.get("cite") or ()),
+        # Said in words: what the first receipt left may have been read since, and this call still takes none of it.
+        repeated = (f"this same call already wrote telling {record['id']}: nothing was written or taken now. To take "
+                    f"more, write a new telling that stands over {record['id']} and what is still open")
+    return _published(ctx, result, offer=offer or None, repeated=repeated, records=len(over["tellings"]), cites=len(record.get("cite") or ()),
                       rows=sum(not str(ref).startswith("note:") for refs in over["rooms"].values() for ref in refs),
                       rooms=sorted(over["rooms"]), left=over.get("left"), through_gist=over.get("through_gist"),
                       effect=receipts.fold_receipt(record, lambda: receipts.telling_lines(record),

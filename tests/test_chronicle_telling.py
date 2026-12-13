@@ -213,6 +213,31 @@ def test_a_telling_records_the_conversations_it_stands_over_and_what_lies_across
     assert scope_of(over_plain) == {"conversations": [], "across": [plain.record["id"]]}
 
 
+def test_the_same_call_again_after_reading_what_it_left_says_which_telling_it_wrote_and_how_to_take_more(tmp_path):
+    """A receipt names what was left with its reader; the natural next step is to read it and repeat the call. The
+    repeat is the first telling, by design: its reply says so in words, with that telling's id and that more is
+    taken by a new telling standing over it. A first write says nothing of the kind."""
+    _install(tmp_path)
+    store = ChronicleStore(tmp_path)
+    rows = [say(tmp_path, 30 + n, f"word {n}") for n in range(4)]
+    ctx = ctx_for(tmp_path, "close001")
+    read_rows(ctx, 1, rows[0], rows[1])
+    call = {"text": "The matter as it stands.", "over": [{"from": _addr(rows[0]), "to": _addr(rows[3])}]}
+    first = tell(ctx, **call)
+    assert first["ok"] and first["rows"] == 2 and first["left"]["unread"][0]["count"] == 2 and "repeated" not in first
+    read_rows(ctx, 1, rows[2], rows[3], "rows2")  # what the receipt's reader named
+    after = journal(tmp_path)
+    again = tell(ctx, **call)
+    assert (again["ok"], again["reason"], again["node_id"], again["rows"]) == (True, "unchanged", first["node_id"], 2)
+    assert again["repeated"] == (
+        f"this same call already wrote telling {first['node_id']}: nothing was written or taken now. To take more, "
+        f"write a new telling that stands over {first['node_id']} and what is still open")
+    assert journal(tmp_path) == after and sha(rows[2]) not in store.sealed_row_refs("1")
+    more = tell(ctx, text="The matter, with what came after.",
+                over=[first["node_id"], {"from": _addr(rows[2]), "to": _addr(rows[3])}])
+    assert more["ok"] and (more["rows"], more["records"]) == (2, 1) and "repeated" not in more
+
+
 def test_a_works_own_rows_and_its_opening_are_its_own_and_a_foreign_works_rows_are_not(tmp_path):
     _install(tmp_path)
     store = ChronicleStore(tmp_path)
