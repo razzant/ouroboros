@@ -931,6 +931,7 @@ def test_providerless_history_boot_keeps_unavailable_checkout_on_inline_path(
 
     from ouroboros.gateway import history_reader
     from supervisor import update_merge
+    from tests._room_history_lifespan import wait_for_room_history_stop
 
     srv, root = providerless_history_boot_app
     monkeypatch.setattr(srv, "has_startup_ready_provider", lambda _settings: False)
@@ -957,6 +958,8 @@ def test_providerless_history_boot_keeps_unavailable_checkout_on_inline_path(
         assert response.status_code == 200, response.text
         if phase == "probe_error":
             assert "room_history_reader_fallback cause=checkout_probe_failed" in caplog.text
+    # Exit asks it to stop; the launch thread can still be reaping. This test owns the outer wait.
+    assert wait_for_room_history_stop(instance) == ""
     assert not instance.live_children()
 
 

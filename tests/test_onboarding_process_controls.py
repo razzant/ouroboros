@@ -243,6 +243,11 @@ def test_onboarding_panic_runs_real_panic_marker_and_exit_99(startup_without_con
                             stop_outcome=lambda: stops.append(('daemon',))))
     monkeypatch.setattr('supervisor.workers.kill_workers', lambda **kw: stops.append(('workers', kw)))
     monkeypatch.setattr(server_control.os, '_exit', lambda code: (exits.append(code), panic_finished.set()))
+    # Panic stops the room history reader the module publishes: here this test's own inert one. A reader
+    # an earlier test's server published is that test's to stop and unpublish (#4877), not this Panic's.
+    from ouroboros.gateway import history_reader as room_history
+    reader_stops = []
+    monkeypatch.setattr(room_history, 'reader', SimpleNamespace(stop=lambda: reader_stops.append('requested')))
     # Only this coordinator test opts back in, after all native owners and exit
     # are inert. The outer native_guard also catches swallowed OS calls/aliases.
     monkeypatch.setattr(obj.server, '_execute_panic_stop', obj.execute_panic)
@@ -260,6 +265,7 @@ def test_onboarding_panic_runs_real_panic_marker_and_exit_99(startup_without_con
     assert response.status_code == 200 and response.json() == {'status': 'ok', 'persisted': True}  # saved (#5015)
     assert exits == [99]
     assert (obj.data / 'state/panic_stop.flag').read_text(encoding="utf-8") == 'panic'
+    assert reader_stops == ['requested'], 'Panic requests the room history reader stop exactly once'
     assert stops[0] == ('daemon_request', True)
     assert stops.count(('daemon',)) == 1
     assert [event for event in stops if event[0] == 'native_worker'] == [('native_worker', 4321)]
