@@ -288,7 +288,10 @@ def test_a_cold_continuation_fits_its_start_in_the_effort_it_resumes_on(tmp_path
         window[0] = tokens
         return whole(fit("none"))
 
-    key = json.dumps([vars(core), task, catalog, sol])  # exact fit inputs; the route and none effort are fixed
+    from ouroboros.memory_view import snapshot_json
+
+    key = json.dumps([{**vars(core), "memory_view": snapshot_json(core.memory_view) if core.memory_view else ""},
+                      task, catalog, sol])  # exact fit inputs; the route and none effort are fixed
     edge = _WHOLE_EDGE.get(key)
     if edge is None or holds(edge - 1) or not holds(edge):  # a known edge is proved again in this case's own world
         low, high = 50_000, 100_000  # the first window holding the whole memory in the effort it resumes on

@@ -266,7 +266,7 @@ def test_a_place_turns_helpers_hold_the_place_page_read_its_room_and_pass_its_na
     views = {kind: plan.core.memory_view for kind, plan in plans.items()}
     assert views["carried"].owner_words == views["own facts"].owner_words  # my human's words: unchanged
     assert owner_words._HEADINGS["child"] in views["carried"].owner_words
-    assert "Find the release figures" in views["carried"]["owner_words"]
+    assert "Find the release figures" in views["carried"].owner_words
 
     _result, grandchild = _scheduled(_child_scheduler(world, child))
     assert grandchild["metadata"][CARRIED_NAMES] == names

@@ -2478,7 +2478,7 @@ def test_a_memory_view_the_view_refuses_leaves_the_child_its_default_start_at_my
     shared.world(tmp_path / "world")
     child = {"id": event["task_id"], "chat_id": 1,
              **{key: event[key] for key in ("delegation_role", "memory_view", "story_floor") if key in event}}
-    spec, snapshot, _json = context._capture_memory_view(child, tmp_path / "world", None)
+    spec, snapshot = context._capture_memory_view(child, tmp_path / "world", None)
     assert spec.role == "child" and spec.story is story
     assert snapshot.story_floor == event.get("story_floor", {})
     level = f"my story at my level, about {memory_floor.story_tokens_held(plan, 'max'):,} tokens as I hold it"
