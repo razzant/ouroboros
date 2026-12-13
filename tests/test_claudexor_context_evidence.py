@@ -944,6 +944,14 @@ def test_role_manual_window_above_catalog_is_asserted_not_scope_ack(tmp_path, mo
     assert main_route["options"]["credential_profile_id"] == "account-a"
     assert ce.list_owner_acks(tmp_path) == []
     catalog["value"] = _catalog("account-b", "identity-b", 500_000)
+    # A blank Light inherits Main's sizing assertion, never its account or catalog observation.
+    followed, inherited = resolve_context_fit_route({"model": MODEL, "model_role": "light"}, allow_fetch=True)
+    assert followed["options"]["credential_profile_id"] == "account-b"
+    assert inherited.window_tokens == 1_200_000 and inherited.source == "user_setting"
+    assert inherited.account_window[:2] == (inherited.route_fp, 500_000)
+    assert inherited.route_fp != main.route_fp and ce.list_owner_acks(tmp_path) == []
+    # An explicitly selected Light owns its window even if the two model names coincide.
+    settings["OUROBOROS_MODEL_LIGHT"] = MODEL
     light_route, light = resolve_context_fit_route({"model": MODEL, "model_role": "light"}, allow_fetch=True)
     assert light.window_tokens == 500_000 and light.source == "provider_metadata"
     assert light_route["options"]["credential_profile_id"] == "account-b"
