@@ -41,8 +41,8 @@
   X.pts = (v) => (v >= 0 ? '+' : '−') + Math.abs(v).toFixed(2) + ' pp';
   X.esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]);
 
-  /* A brand mark: the product's own monochrome vectors (Simple Icons, SVGL, Google), the Ouroboros app icon as a tile,
-     and the product's generic harness mark where no brand mark is known (never a letter or an invented logo). */
+  /* A mark: a vendor's own mark in its own colours (marks.js; source and license in LICENSE-brand-marks.txt), the
+     Ouroboros app icon as a tile, and a plain diamond where no vendor mark is known (never a letter or an invented logo). */
   X.mark = function (key, size, cls) {
     const m = MARKS[key] || MARKS.generic;
     cls = cls || '';
@@ -53,8 +53,13 @@
     return `<svg class="mk mk-${k} ${cls}" width="${size}" height="${size}" viewBox="${m.viewBox}" aria-hidden="true">${X.markInner(m, 'currentColor')}</svg>`;
   };
   /* The drawing of a mark: a brand's own colours where its mark has them, one ink where the mark is monochrome. */
+  let drawn = 0;
   X.markInner = function (m, ink) {
-    if (m.inner) return m.mono ? `<g fill="${ink}" fill-rule="evenodd">${m.inner}</g>` : m.inner.replace(/currentColor/g, ink);
+    if (m.inner && m.mono) return `<g fill="${ink}" fill-rule="evenodd">${m.inner}</g>`;
+    if (m.inner) { // a coloured mark may carry gradients: each drawing gets ids of its own
+      const n = ++drawn;
+      return m.inner.replace(/currentColor/g, ink).replace(/ id="([^"]+)"/g, ` id="$1-${n}"`).replace(/url\(#([^)]+)\)/g, `url(#$1-${n})`);
+    }
     return `<path d="${m.path}" fill="${ink}" fill-rule="evenodd"/>`;
   };
   X.hasBrand = (h) => h.mark !== 'generic';
@@ -97,7 +102,8 @@
 
   /* opts: {model, w, h, theme:'dark'|'light', pad:{l,r,t,b}, scale:'log'|'lin', xDomain, yDomain, xTicks, yTicks,
             labels:'auto'|'few'|ids[], frontier:'line'|'steps'|null, shade:bool, ui:1 (font scale), bigOuro:bool,
-            dotR, brandR, ouroSize, valueLabels:bool, axisTitles:bool, xTitle, yTitle, betterHint:bool} */
+            dotR, brandR, ouroSize, valueLabels:bool, axisTitles:bool, xTitle, yTitle, betterHint:bool,
+            labelSlack: px a label may reach left of the plot (default 40 * ui)} */
   X.scatter = function (o) {
     const m = o.model || 'all', W = o.w, H = o.h, ui = o.ui || 1, dark = o.theme !== 'light';
     const pad = Object.assign({ l: 64 * ui, r: 28 * ui, t: 24 * ui, b: 58 * ui }, o.pad || {});
@@ -207,7 +213,7 @@
         ['l', x - r - gap - tw - 22 * ui, y - th / 2 - 18 * ui], ['l', x - r - gap - tw - 22 * ui, y - th / 2 + 18 * ui], ['r', x + r + gap + 26 * ui, y - th / 2 - 22 * ui], ['r', x + r + gap + 26 * ui, y - th / 2 + 22 * ui],
         ['t', x - tw / 2, y - r - gap - th - 24 * ui], ['b', x - tw / 2, y + r + gap + 24 * ui],
       ];
-      const fits = (b) => b.x0 >= W0 - 40 * ui && b.x1 <= W1 + 4 && b.y0 >= H0 - 6 && b.y1 <= H1 + 2;
+      const fits = (b) => b.x0 >= W0 - (o.labelSlack == null ? 40 * ui : o.labelSlack) && b.x1 <= W1 + 4 && b.y0 >= H0 - 6 && b.y1 <= H1 + 2;
       const free = (b) => !boxes.some((q) => !(b.x1 < q.x0 || b.x0 > q.x1 || b.y1 < q.y0 || b.y0 > q.y1));
       let pick = null;
       for (const c of cands) { const b = { x0: c[1] - 3, y0: c[2] - 2, x1: c[1] + tw + 3, y1: c[2] + th + 2 }; if (fits(b) && free(b)) { pick = c; boxes.push(b); break; } }
@@ -228,6 +234,13 @@
   X.bindTips = function (host, m, theme) {
     let tip = host.querySelector('.tip');
     if (!tip) { tip = document.createElement('div'); tip.className = 'tip ' + (theme || ''); host.appendChild(tip); }
+    if (!host.dataset.tips) { // once per plot: a tap anywhere but on a point closes the open tip
+      host.dataset.tips = '1';
+      document.addEventListener('pointerdown', (e) => {
+        const open = host.querySelector('.tip.on');
+        if (open && !(e.target.closest && e.target.closest('.pt'))) open.classList.remove('on');
+      });
+    }
     const svg = host.querySelector('svg.scatter');
     const show = (g) => {
       const h = FH.harnesses.find((x) => x.id === g.dataset.id), st = X.stat(h, m);
@@ -317,7 +330,7 @@ window.FHX.fontsReady = function () {
 window.FHX.fitScatter = function (host, o) {
   const cw = host.clientWidth || 1200, narrow = cw < 720;
   const opts = Object.assign({}, o, narrow
-    ? { w: 720, h: 900, ui: 2.1, labels: 'few', ouroSize: 54, brandR: 15, dotR: 5, pad: { l: 124, r: 34, t: 36, b: 124 } }
+    ? { w: 720, h: 900, ui: 2.1, labels: 'few', ouroSize: 54, brandR: 15, dotR: 5, pad: { l: 150, r: 34, t: 36, b: 124 }, labelSlack: 0 }
     : {});
   return window.FHX.scatter(opts);
 };
@@ -327,7 +340,7 @@ window.FHX.onResize = function (fn) {
   window.addEventListener('resize', () => { clearTimeout(t); t = setTimeout(() => { if (Math.abs(window.innerWidth - w) > 40) { w = window.innerWidth; fn(); } }, 180); });
 };
 
-/* The five per-model cards (used by pages A and B): click opens that model's leaderboard. */
+/* The five per-model cards: a click opens that model's leaderboard. */
 (function () {
   const X = window.FHX;
   X.modelCards = function (el, onPick) {
