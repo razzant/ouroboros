@@ -102,7 +102,8 @@ def require_running_supervisor(state):
 
 
 # The builtin index names each program file by its content version (ouroboros/server_web.py ProgramVersions):
-# one import map, and ``?v=`` on the /static files its own tags name.
+# one import map, and ``?v=`` on the /static files its own tags name. A version is 12 hex of SHA-256 over the
+# file's bytes, a script's over ``text/javascript\0`` first; restated here, never imported from the server.
 _IMPORT_MAP = re.compile(rb'<script type="importmap">(.*?)</script>', re.S)
 _STAMPED = re.compile(rb'(\b(?:src|href)="/static/([^"?#]+))\?v=([0-9a-f]{12})"')
 
@@ -111,7 +112,8 @@ def _without_versions(page: bytes, files: dict) -> bytes:
     """``page`` without the versions it names, each proven to be the digest of this candidate's own file."""
     def version(rel: str) -> bytes:
         entry = files.get("web/" + rel)
-        return hashlib.sha256(entry[0]).hexdigest()[:12].encode() if entry else b""
+        mark = b"text/javascript\0" if rel.lower().endswith((".js", ".mjs")) else b""
+        return hashlib.sha256(mark + entry[0]).hexdigest()[:12].encode() if entry else b""
 
     mapping = _IMPORT_MAP.search(page)
     if mapping:
