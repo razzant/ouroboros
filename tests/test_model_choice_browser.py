@@ -168,8 +168,9 @@ _ROW = """() => {
         neighbours: [...row.querySelectorAll('.chat-capsule:not(.chat-model-mode)')].map((el) => shown(el.querySelector('.chat-capsule-value, .chat-subagents-value'))),
         wide: document.documentElement.scrollWidth - window.innerWidth,
         out: [...row.querySelectorAll('.chat-capsule')].filter((el) => el.getClientRects().length && el.getBoundingClientRect().right > window.innerWidth + 0.5).map((el) => el.className),
-        rows: rows.length, first: rows.slice(0, 2).map((node) => node.dataset.row),
-        top: rows[0] ? [rows[0].querySelector('.chat-model-row-id')?.textContent, rows[0].querySelector('.chat-model-row-tag')?.textContent || ''] : null,
+        rows: rows.length, first: rows.slice(0, 3).map((node) => node.dataset.row),
+        top: rows.slice(0, 2).map((node) => [node.querySelector('.chat-model-row-id')?.textContent,
+            node.querySelector('.chat-model-row-tag')?.textContent || '', node.getAttribute('aria-selected')]),
         fold: fold ? { expanded: fold.getAttribute('aria-expanded'), names: fold.querySelector('.chat-model-row-facts').textContent } : null,
         sources: sheet ? sheet.querySelectorAll('.chat-model-source').length : 0,
         factsOver: sheet ? [...sheet.querySelectorAll('.chat-model-row-facts')]
@@ -212,9 +213,9 @@ def _capsule_walk(page, tag: str, *, finger: bool = False) -> None:
     still(opened, closed, "the sheet open")
     placed(opened, "the sheet open")
     assert opened["inField"] is not finger, (tag, "a mouse starts in the field; a finger's press raises no keyboard", opened)
-    # DESIGN "Composer owner controls": no row follows Main; the chat's model now (Main's, which it follows) is a route.
-    assert opened["first"] == [f"route|{ASTRA}", "sources"] and opened["top"] == ["gpt-6-astra", ""], \
-        (tag, "the chat's model now, then the sources it can lead through, folded", opened)
+    # Following Main is distinct from choosing its current model as this chat's own.
+    assert opened["first"] == ["main", f"route|{ASTRA}", "sources"], (tag, opened)
+    assert opened["top"] == [["Main", "", "true"], ["gpt-6-astra", "", "false"]], (tag, opened)
     assert opened["fold"]["expanded"] == "false" and " + " in opened["fold"]["names"], (tag, opened)
 
     press(".ui-popup.model-sheet .chat-model-sources .chat-model-cell")
@@ -346,7 +347,9 @@ def test_model_choice_on_the_real_server(direct_server_with_data, monkeypatch, t
     server["stop_server"]()
     settings_path = server["data_dir"] / "settings.json"
     settings = json.loads(settings_path.read_text(encoding="utf-8"))
+    # The loopback provider identifies as one local engine. This walk holds two calls on that same server.
     settings.update(OUROBOROS_MODEL=MAIN, OUROBOROS_MODEL_LIGHT=f"{SOURCE}::mock-light", OUROBOROS_MODEL_FALLBACKS=FALLBACK,
+                    OUROBOROS_MODEL_MAX_CONCURRENCY=2,
                     OUROBOROS_TASK_REVIEW_MODE="off", OUROBOROS_SAFETY_MODE="off", OUROBOROS_MAX_WORKERS=2,
                     OUROBOROS_SUBAGENTS=json.dumps({"enabled": False, "items": []}))
     settings_path.write_text(json.dumps(settings), encoding="utf-8")
@@ -479,10 +482,10 @@ def test_model_choice_on_the_real_server(direct_server_with_data, monkeypatch, t
             open_sheet(desk)
             sheet = desk.evaluate(_SHEET)
             seen["main_sheet"] = sheet
-            assert not [row for group in sheet["groups"] for row in group["rows"] if row["row"] == "main"], ("no row follows Main", sheet)
-            # The chat's model now (Main's, which it follows) stands first among the recent ones, chosen.
+            assert _chosen(sheet) == ["main"], ("the chat follows Main in Settings", sheet)
+            # Its current model is the first recent route, available as an independent choice.
             assert sheet["headings"][0] == "Recent" and [(row["id"], row["selected"]) for row in sheet["groups"][1]["rows"]] == \
-                [("mock-main", True), ("mock-picked", False)], ("a room's pick is a recent model everywhere", sheet)
+                [("mock-main", False), ("mock-picked", False)], ("a room's pick is a recent model everywhere", sheet)
             catalog = desk.evaluate("async () => (await fetch('/api/model-catalog', { cache: 'no-store' })).json()")
             assert next(row for row in catalog["items"] if row["value"] == MAIN)["processing_transport"] == ["standard"]
             assert sheet["offered"] == [] and sheet["stop"] == [] and sheet["chosen"] == "" and not sheet["reset"], \
