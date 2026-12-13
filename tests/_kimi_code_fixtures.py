@@ -12,6 +12,7 @@ from ouroboros import __version__, config, net_transport, safety
 from ouroboros.kimi_code import BASE_URL
 from ouroboros.llm import LLMClient
 from ouroboros.usage_accounting import UsageScope, usage_scope
+from tests._socket_seal import block_network_except_socketpair
 
 KEY = 'fixture-kimi-membership-key'
 NAME = 'kimi-code'
@@ -72,7 +73,8 @@ def stub(monkeypatch, tmp_path):
     def no_network(*_args, **_kwargs):
         pytest.fail('network escaped the MockTransport')
 
-    monkeypatch.setattr(socket.socket, 'connect', no_network)
+    monkeypatch.setattr(socket, 'socketpair', getattr(socket, '_fallback_socketpair', socket.socketpair))  # Windows loop path, on every OS
+    block_network_except_socketpair(monkeypatch, no_network)  # Windows builds asyncio's self-pipe through connect
     monkeypatch.setattr(socket, 'getaddrinfo', no_network)
     monkeypatch.setenv('OUROBOROS_DATA_DIR', str(tmp_path))
     monkeypatch.setenv('OUROBOROS_SETTINGS_PATH', str(tmp_path / 'settings.json'))
