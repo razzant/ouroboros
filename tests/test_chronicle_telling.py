@@ -487,6 +487,16 @@ def test_a_helpers_telling_by_task_ids_leaves_the_unstamped_opening_of_running_w
     assert page["ok"] and [ref for ref in store.get(page["node_id"])["covers"]["rows"]] == [sha(weighed)]
     assert store.get(page["node_id"])["metadata"]["coverage_facts"]["left_open"]["running work"]["count"] == 3
     assert store.decide(page["node_id"], False, shared.MIND, "compared").ok
+    # A page over the running work's one row alone, which the helper read: refused, and the refusal does not say the
+    # row was unread or send the helper to read it again; over a row it did not read it says so and names the read.
+    alone = json.loads(_chronicle_write(kid, kind="page", text="The count so far.",
+                                        covers={"from": _addr(started), "to": _addr(started)}))
+    assert not alone["ok"] and alone["reason"] == "not_read" and set(alone["left_open"]) == {"running work"}, alone
+    assert "running work open, read or not" in alone["detail"] and "memory_read" not in alone["detail"]
+    late = say(tmp_path, 34, "one more thing", client_message_id="late-unread")
+    unread = json.loads(_chronicle_write(kid, kind="page", text="The late word.",
+                                         covers={"from": _addr(late), "to": _addr(late)}))
+    assert not unread["ok"] and "running work" not in unread["left_open"] and "memory_read(rows=true)" in unread["detail"]
     # The other direction: the running root closes its own work, opening included.
     root_ctx = ctx_for(tmp_path, "run00001", meta={"origin_message_ref": chat_chain.row_address(opening)})
     closed = tell(root_ctx, text="I am counting the crates.", over=[{"task_ids": ["run00001"]}])

@@ -83,7 +83,7 @@ from ouroboros.dialogue_provenance import (memory_row_header, quote_parts, quote
 from ouroboros.knowledge import focus_signature
 from ouroboros.mark_anchors import anchor_problem, describe as describe_anchor
 from ouroboros import memory_fold_receipt as receipts
-from ouroboros.memory_coverage import NotShown, bound, foldable
+from ouroboros.memory_coverage import RUNNING_LEFT, NotShown, bound, foldable
 from ouroboros.memory_reading import note_listed, note_node, note_read, record_of, row_window_fingerprint
 from ouroboros.memory_view_account import selection_facts, source_change_lines, told_by
 from ouroboros.store import StoreError
@@ -167,10 +167,13 @@ def _write_page(ctx: Any, root: Path, store: ChronicleStore, author: Dict[str, A
                                                             expected_sequence=a["expected_sequence"],
                                                             reader=ctx, **chronicle_lead_metadata())
     except NotShown as exc:
+        unread = set(exc.left) - {RUNNING_LEFT}  # what a read would change; running work stays open even when read
         return _refused(ctx, "not_read", "No page was written: a page seals what its author was shown whole or read, "
                         "its own work's rows, and a finished work's rows through its gist when that gist was shown "
-                        "whole; nothing named here is among them. Read rows with memory_read(rows=true) and notes "
-                        "with memory_read(node_id=…) first", left_open=exc.left)
+                        "whole; no row or note named here can be sealed, and left_open says why for each"
+                        + ("; read rows with memory_read(rows=true) and notes with memory_read(node_id=…) first"
+                           if unread else ": a delegated writer leaves running work open, read or not"),
+                        left_open=exc.left)
     except chat_chain.RowAddressError as exc:
         return _refused(ctx, "target_missing", f"a covers bound does not resolve: {exc.resolution.get('status')}. "
                         + _page_covers_hint(room))
