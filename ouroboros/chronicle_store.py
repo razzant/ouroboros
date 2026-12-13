@@ -79,7 +79,7 @@ from ouroboros.platform_layer import (acquire_exclusive_file_lock, kernel_file_l
 from ouroboros.utils import append_jsonl, assert_test_data_path, utc_now_iso
 
 SCHEMA_VERSION = 5
-# What a story reader lists by default. A telling is listed only where it is asked for by kind, until the view draws it.
+# What a story reader lists by default. A telling is listed where it is asked for by kind, as the view asks.
 STORY_KINDS = ("page", "part", "note", "legacy", "gap", "account")
 # An account or its selection changes the common view, not what one room's story says: neither moves a room head.
 # A telling moves its home room's, as a page does (a conversation page's too, whose rows lie in other rooms).

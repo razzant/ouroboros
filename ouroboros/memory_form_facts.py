@@ -619,7 +619,7 @@ def _holding_room(snapshot, level):
     grouped_ids = {e["id"] for e in aggregated}
     seen.update(grouped_ids)
     if aggregated:
-        hold("story lists", "", "memory_read(story=true, start=0)", label="older pages and parts",
+        hold("story lists", "", "memory_read(story=true, start=0)", label="older " + mv.tellings.counted(aggregated),
              unmarked=sum("lead_rule" not in e for e in aggregated), tokens=held(
                  ("story list", tuple(map(id, aggregated)), tuple(_quotes_gone(snapshot, e, gone) for e in aggregated)),
                  lambda: "\n".join([mv._story_line(aggregated), *(line for e in aggregated for line in

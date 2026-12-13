@@ -824,6 +824,50 @@ def test_a_storyless_page_never_says_an_account_tells_what_a_telling_holds(tmp_p
     assert f"told in my story by my telling {told};" in own and "by my account" not in own
 
 
+def test_the_texts_a_model_reads_about_the_kinds_say_what_the_writers_and_readers_do(tmp_path):
+    """Review wave 1's list of texts that had stopped being true, each checked against the behaviour it describes:
+    an account's unnamed source revision, how a record is said anew, what ``story=true`` lists, what a correction
+    may target, and the name of the story's counted list. Each description is no longer than it was."""
+    import json
+
+    from ouroboros import memory_floor as mf, memory_form_facts as forms
+    from ouroboros.tools.chronicle import _chronicle_write, _memory_read, chronicle_tools
+    from tests.test_memory_reading_follows_delivery import read
+
+    tools = {entry.name: entry.schema for entry in chronicle_tools()}
+    write, reader = (tools[name]["parameters"]["properties"] for name in ("chronicle_write", "memory_read"))
+    sizes = {name: len(json.dumps(schema, ensure_ascii=False)) for name, schema in tools.items()}
+    assert sizes["chronicle_write"] <= 9065 and sizes["memory_read"] <= 5325  # their sizes before these words changed
+    _install(tmp_path)
+    store = ChronicleStore(tmp_path)
+    rows = [say(tmp_path, 30 + n, f"word {n}") for n in range(3)]
+    page = mind_page(tmp_path, 1, rows[0], rows[0], "A page.")
+    ctx = ctx_for(tmp_path, "close001")
+    read(ctx, call_id="p0", node_id=page)
+    fixed = store.correct(page, "A page, corrected after I read it.", shared.MIND).record["id"]
+    # sources: an unnamed revision is the one I read, and a telling is a source like any record.
+    assert "default the current one" not in write["sources"]["description"] and "telling" in write["sources"]["description"]
+    read_rows(ctx, 1, rows[1], rows[1])
+    told = tell(ctx, text="A telling.", over=[span(rows[1], rows[1])])["node_id"]
+    account = json.loads(_chronicle_write(ctx, kind="account", text="An account.", sources=[page, told]))
+    assert account["ok"] and [src["revision"] for src in store.get(account["node_id"])["sources"]] == [page, told] != [fixed, told]
+    # kind: a record is said anew by a telling over it (a part refuses a telling and an account).
+    assert "fold it into a part over it" not in write["kind"]["description"] and "a telling over it" in write["kind"]["description"]
+    # story=true lists tellings, and says so.
+    assert "telling" in reader["story"]["description"] and f"telling; memory_read(node_id='{told}')" in _memory_read(ctx, story=True)
+    # correction: a telling and an account are corrected like the older kinds, and the hint names them.
+    hint = _chronicle_write(ctx, kind="correction", text="x")
+    assert "TOOL_ARG_ERROR" in hint and "telling" in hint and "account" in hint
+    assert json.loads(_chronicle_write(ctx, kind="correction", target_id=told, text="A telling, corrected."))["ok"]
+    # The counted list is named for what it counts.
+    snapshot, _text, _room = story_of(tmp_path)
+    level = mf._elements(snapshot).level({("F5", told), ("F5", page), ("F5a", "story")})
+    assert "story lists, older pages, parts and tellings: " in json.dumps(forms.holding_room(snapshot, level))
+    only_pages = mf._elements(snapshot).level({("F5", page), ("F5a", "story")})
+    held = json.dumps(forms.holding_room(snapshot, only_pages))
+    assert "story lists, older pages and parts: " in held and "older pages, parts and tellings" not in held
+
+
 def test_the_storys_line_of_counts_counts_every_acting_telling_and_none_once_they_are_withdrawn(tmp_path):
     from tests.test_memory_reading_follows_delivery import read
 
