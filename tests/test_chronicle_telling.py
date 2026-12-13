@@ -238,6 +238,28 @@ def test_the_same_call_again_after_reading_what_it_left_says_which_telling_it_wr
     assert more["ok"] and (more["rows"], more["records"]) == (2, 1) and "repeated" not in more
 
 
+def test_a_record_named_in_both_over_and_cite_is_refused_with_its_id_whichever_way_over_names_it(tmp_path):
+    """To stand over a record and to cite it are opposite instructions: one takes it out of the common view, the
+    other leaves it in its place. A call that gives both for one record is refused with that record's id, whether
+    ``over`` names it by id or through its room's unheld records; nothing is written. Disjoint ones work."""
+    _install(tmp_path)
+    store = ChronicleStore(tmp_path)
+    rows = [say(tmp_path, 30 + n, f"word {n}") for n in range(3)]
+    page, other = (mind_page(tmp_path, 1, rows[n], rows[n], f"Page {n}.") for n in range(2))
+    ctx = ctx_for(tmp_path, "close001")
+    for n, record in enumerate(r["id"] for r in store.room_records("1", kinds=("page", "part", "legacy", "telling"))):
+        read(ctx, call_id=f"r{n}", node_id=record)
+    before = journal(tmp_path)
+    for over in ([page], [{"id": page, "revision": page}], [{"tellings_of": {"room_id": "1"}}]):
+        both = tell(ctx, text="Both at once.", over=over, cite=[page])
+        assert (both["ok"], both["reason"], both["conflict_ids"]) == (False, "invalid", [page]), over
+        assert "stood over or cited, not both" in both["detail"]
+    assert journal(tmp_path) == before and store.holder_of(page) is None
+    apart = tell(ctx, text="One taken, one cited.", over=[page], cite=[other])
+    assert apart["ok"] and (apart["records"], apart["cites"]) == (1, 1)
+    assert store.holder_of(page) == apart["node_id"] and store.holder_of(other) is None
+
+
 def test_a_works_own_rows_and_its_opening_are_its_own_and_a_foreign_works_rows_are_not(tmp_path):
     _install(tmp_path)
     store = ChronicleStore(tmp_path)

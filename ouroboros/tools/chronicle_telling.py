@@ -292,8 +292,7 @@ def write_telling(ctx: Any, root: Path, store: ChronicleStore, author: Dict[str,
             if (taken_ref := consider(ref)) is not None and taken_ref["id"] not in {m["id"] for m in members}:
                 members.append(taken_ref)
                 held_records.append(store.get(taken_ref["id"]))
-        cites = [kept for ref in cited if ref["id"] not in {m["id"] for m in members}
-                 and (kept := consider(ref, cited_only=True)) is not None]
+        cites = [kept for ref in cited if (kept := consider(ref, cited_only=True)) is not None]
     except LookupError as exc:
         return _refused(ctx, "target_missing", "No telling was written: over or cite names a record that is not in "
                         "this chronicle", conflict_ids=[str(exc.args[0])])
@@ -312,6 +311,12 @@ def write_telling(ctx: Any, root: Path, store: ChronicleStore, author: Dict[str,
         if unread:
             left.setdefault("unread", []).append({"room": room, "count": unread, "unit": "record",
                                                   "reader": f"memory_read(room_id='{room}', members=true)"})
+    # To stand over a record and to cite it are opposite instructions; neither is dropped for the other, however
+    # ``over`` came to name the record (by id, or among its room's unheld records).
+    both = [ref["id"] for ref in cited if ref["id"] in {m["id"] for m in members}]
+    if both:
+        return _refused(ctx, "invalid", "No telling was written: over and cite both name " + ", ".join(both)
+                        + "; a record is stood over or cited, not both", conflict_ids=both)
     left = {reason: items for reason, items in left.items() if items}
     if not (rooms_out or members) and (over or not cites):
         if left.get("unread"):
