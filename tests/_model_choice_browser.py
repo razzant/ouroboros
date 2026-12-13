@@ -70,12 +70,14 @@ class Provider:
     def marker_of(body: dict) -> str:
         """The request's own work: its newest marker (a room's later work carries the earlier ones in its context).
         The production wire may carry text blocks and host framing, not a bare prompt string; the host context notice
-        lists the other works at hand and is no work's own words (``turn_texts`` cuts it off, every row stays whole)."""
+        lists the other works at hand and is no work's own words (``turn_texts`` cuts it off)."""
+        from ouroboros.llm_messages import TURN_SEPARATOR
         from tests.system_e2e.harness import turn_texts
 
-        # A Reply can carry the quoted message as a separate user row after the new words.
-        rows = (row for row in turn_texts(body) if not row.startswith(("[Reply source from ", "[Full source from ")))
-        markers = re.findall(r"\bROOM_WIRE_[A-Z_]+\b", "\n".join(rows))
+        # A strict template can join the Reply source to the new words, in either order.
+        rows = (row.strip() for text in turn_texts(body) for row in text.split(TURN_SEPARATOR))
+        own = (row for row in rows if not row.startswith(("[Reply source from ", "[Full source from ")))
+        markers = re.findall(r"\bROOM_WIRE_[A-Z_]+\b", "\n".join(own))
         return markers[-1] if markers else ""
 
     def models_of(self, marker: str) -> list:
