@@ -276,10 +276,12 @@ def test_the_emitted_conversation_has_its_own_author_and_one_call_is_one_send(tm
         result = _run(registry, root, "send", args)
     finally:
         lease.release()
-    assert result["is_error"] is True and "tell_task(task_id='other-author'" in result["result"], result
+    assert result["is_error"] is True and "Task other-author is authoring this conversation" in result["result"], result
+    assert "Nothing was sent" in result["result"] and "tell_task" not in result["result"], result
     assert "Mail · Emitted" in result["result"] and prompts == []
+    assert not getattr(registry._ctx, "_place_message_calls", ())
     result = _run(registry, root, "send", args, "c2")
-    assert result["is_error"] is False, result
+    assert result["is_error"] is False and result["result"].startswith("send ran"), result
     noted = [row for row in registry._ctx._place_message_calls if row["text"] == "Answer"]
     assert len(noted) == 1 and noted[0]["conversation_keys"] == [source_key, emitted_key], noted
 

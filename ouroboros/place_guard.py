@@ -11,9 +11,9 @@ asks ``dispatch_refusal`` once per call, the way it asks
   target cannot be attributed is refused while any of that connector's places
   is Silent or Paused, and the reason says so. An explicit account outside all
   applicable place scopes is attributable without becoming a place.
-* One author per conversation: a send into a conversation another turn is
-  authoring is refused with that author's task id (hand the intent over with
-  ``tell_task``).
+* One author per conversation: a competing send is refused before dispatch.
+  The refusal names the author and asks the caller to check after release
+  whether a reply is still needed.
 
 A call reaches places through its declared target and its declared groups
 (``tool_effects.touched_addresses``), resolved once here (``_call_destinations``)
@@ -352,7 +352,7 @@ def dispatch_refusal(ctx: Any, name: str, args: Mapping[str, Any], *, ext_tool: 
 def _author_refusal(ctx: Any, name: str, args: Mapping[str, Any], call: _CallReach) -> str:
     """One author per conversation for words: another live turn's conversation names its author; this run's own
     sends there are noted (``_note_response_call``). Only where the words land holds an author: a group's write or
-    read beside them takes none."""
+    read beside them takes none. A lease proves authorship, not that the note transport can address that author."""
     keys = []
     for reach in call.reaches.values():
         for key in reach.keys:
@@ -360,7 +360,8 @@ def _author_refusal(ctx: Any, name: str, args: Mapping[str, Any], call: _CallRea
             if author and author != getattr(ctx, "task_id", None):
                 place = reach.place
                 return (_PREFIX + f"Task {author} is authoring this conversation in {place.label or place.place_id}. "
-                        f"Hand the intent to it with tell_task(task_id={author!r}, note=...).")
+                        "Nothing was sent. Once that turn releases the conversation, "
+                        "check whether a reply is still needed before trying again.")
             keys.append(key)
     _note_response_call(ctx, name, args, keys, call.effect)
     return ""
