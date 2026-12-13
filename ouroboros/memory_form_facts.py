@@ -594,11 +594,8 @@ def _holding_room(snapshot, level):
     """Disjoint source kinds; untold remote words retain their whole-text price under every form."""
     gone = {step: set(ids) for step, ids in level.addressed}
     totals, ready, without_lead, counts, seen = {}, {}, {}, {}, set()
-    prices = snapshot.__dict__.setdefault("_holding_text_prices", {})
-    def price(text):
-        if text not in prices:
-            prices[text] = (mv.json_chars(text) + 5) // 4 if text else 0
-        return prices[text]
+    def price(text):  # priced and let go: ``held`` keeps a form's number by its source, never its rendered text
+        return (mv.json_chars(text) + 5) // 4 if text else 0
     def hold(kind, text, reader, *, label="", unmarked=0, tokens=None):
         tokens = price(text) if tokens is None else tokens
         if tokens:
