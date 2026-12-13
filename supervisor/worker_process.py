@@ -707,6 +707,9 @@ def run_worker_task(agent: Any, task: dict, *, wid: int, out_q: Any, repo_dir: s
     catalog = getattr(runner, "tools", None)
     if hasattr(catalog, "copy_for"):
         runner.tools = catalog.copy_for(catalog._ctx)
+    from ouroboros import memory_view_job
+
+    memory_view_job.bind_turn(task.get("id"))
     try:
         try:
             with store_timing.metered() as meter:
@@ -759,12 +762,19 @@ def run_worker_task(agent: Any, task: dict, *, wid: int, out_q: Any, repo_dir: s
         task_queue.end_turn()  # after its returned events are stamped: late rows keep the address, the hooks go
         if hasattr(catalog, "copy_for"):
             runner.tools = catalog
-        from ouroboros import memory_view_job
-
         memory_view_job.release_turn()
     _drain_dialogue_retry()
     if task_drive_root != str(drive_root):
         _release_drive_stores(task_drive_root)
+
+
+def attempt_lost(task: dict, error: BaseException) -> bool:
+    """Whether ERROR loses this attempt as its worker's death would (its memory view's job died mid-read) while the
+    queue still owes the task a retry: no terminal is written, and the retry from saved state stands. On the last
+    attempt the same error is the task's own end, with its named reason."""
+    from supervisor.workers import QUEUE_MAX_RETRIES
+
+    return bool(getattr(error, "attempt_lost", False)) and int(task.get("_attempt") or 1) <= QUEUE_MAX_RETRIES
 
 
 def _owner_input_refused(task: dict, error: BaseException) -> bool:
@@ -882,7 +892,7 @@ def _record_task_exception(runner: Any, task: dict, exc: Exception, pool_drive_r
         log.warning("Pause evidence of task %s is unreadable; recovery decides its exception",
                     task.get("id"), exc_info=True)
         return
-    if getattr(exc, "attempt_lost", False):  # its view's job died mid-read: an unrecorded death, as the worker's own
+    if attempt_lost(task, exc):
         return
     try:
         from ouroboros.agent import _task_exception_terminal

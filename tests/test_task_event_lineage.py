@@ -195,6 +195,44 @@ def test_a_turn_binds_its_context_on_its_own_catalog_and_the_worker_keeps_nothin
     assert [held() for held in contexts] == [None, None]
 
 
+def test_a_pool_worker_frees_the_cycles_of_an_ended_turn_before_it_waits_again(tmp_path, monkeypatch):
+    """A turn's context and its catalog copy refer to each other (the context keeps its schema registry, handlers close
+    over the catalog), so dropping the worker's reference leaves them to the cyclic collector, which a context build
+    rests. A pool worker collects at the turn's end: nothing of the turn waits for some later allocation. The server's
+    inline executor runs the same body and does not pay a collection of its whole heap."""
+    import gc
+    import time
+    import weakref
+
+    from ouroboros import memory_view_job
+    from ouroboros.tools.registry import ToolContext, ToolRegistry
+    from supervisor.worker_process import run_worker_task
+
+    (tmp_path / "logs").mkdir()
+    _captured, inner = _capture()
+    agent = SimpleNamespace(tools=ToolRegistry(repo_dir=tmp_path, drive_root=tmp_path))
+    contexts = []
+
+    def handle_task(task):
+        ctx = ToolContext(repo_dir=tmp_path, drive_root=tmp_path)
+        agent.tools.set_context(ctx)
+        ctx._schema_reference_registry = agent.tools  # the cycle a real turn makes
+        contexts.append(weakref.ref(ctx))
+        return []
+
+    agent.handle_task = handle_task
+    task = {"id": "turn", "chat_id": 42, "text": "Work", "_execution_owner": {"kind": "pooled", "lane": "project"}}
+    gc.disable()
+    try:
+        run_worker_task(agent, dict(task), wid=0, out_q=inner, repo_dir=str(tmp_path), drive_root=str(tmp_path))
+        assert contexts[-1]() is not None, "no worker: the cycle waits for the collector"
+        monkeypatch.setattr(memory_view_job, "JOBS_SINCE", time.time())
+        run_worker_task(agent, dict(task), wid=0, out_q=inner, repo_dir=str(tmp_path), drive_root=str(tmp_path))
+        assert [held() for held in contexts] == [None, None]
+    finally:
+        gc.enable()
+
+
 def test_a_pooled_task_publishes_its_start_phases_until_its_first_call(tmp_path):
     """#2862: a pooled root's endpoint feeds the same start-phase producer as a carried turn (``TurnPhaseFrames``):
     one execution, its attempt, forward only, nothing after its body ended and no direct-turn receipt."""

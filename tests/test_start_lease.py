@@ -178,9 +178,10 @@ def test_a_work_that_sleeps_again_keeps_the_same_start(main_call, monkeypatch, t
 @pytest.mark.parametrize("by_hand", [False, True], ids=["its time came", "resumed by hand"])
 def test_a_pool_workers_return_captures_through_its_job_and_sends_its_next_request_once(main_call, monkeypatch, tmp_path,
                                                                                       by_hand):
-    """A cold return and an owner's Resume build their start before the loop takes the grant: in a pool worker that
-    build's capture is a memory-view job, launched under the standing pause as the capture in the worker was, and the
-    return's next request goes out once."""
+    """A cold return and a resumed sleeper build their start before the loop takes the grant: in a pool worker that
+    build's capture is a memory-view job, and the return's next request goes out once. (The harness captures under its
+    own task and root and then stands a synthetic view in the plan: this proves the door, not the same tree's fence;
+    the owner's Pause over the task's own tree is ``tests/test_memory_view_job.py``'s.)"""
     import time
 
     from ouroboros import memory_view_job as job
@@ -195,27 +196,6 @@ def test_a_pool_workers_return_captures_through_its_job_and_sends_its_next_reque
     assert job.LAST_JOB["peak_bytes"] > 0
     assert len(work.sent) - back == 2  # the return's next request, once, then the one after its read
     assert [row["class"] for row in work.rows()].count("first_request") == 1
-
-
-def test_a_new_pause_after_the_resume_still_stops_a_return_whose_capture_was_a_job(main_call, monkeypatch, tmp_path):
-    """The job's launch asks the owner's Pause nothing, as the build never did; the loop does. A Pause pressed after the
-    Resume was granted lets the return's start be built (through its job) and parks the work before any request."""
-    import time
-
-    from ouroboros import budget_pause, memory_view_job as job, owner_pause
-
-    work = Sleeper(main_call, monkeypatch, tmp_path)
-    work.sleeps()
-    monkeypatch.setattr(job, "JOBS_SINCE", time.time())
-    monkeypatch.setattr(job, "LAST_JOB", {})
-    sent = len(work.sent)
-    try:
-        with pytest.raises(budget_pause.BudgetPauseRequested, match="owner_pause"):
-            work.wakes(by_hand=True,
-                       meanwhile=lambda: owner_pause.install_fence(work.root, "task-one", request_id="new-pause"))
-    finally:
-        budget_pause.end_dispatch_fence("task-one")  # the park's own fence is this process's: later tests start clean
-    assert job.LAST_JOB["peak_bytes"] > 0 and len(work.sent) == sent
 
 
 def _narrowed(work, plan):

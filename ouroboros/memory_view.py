@@ -359,6 +359,8 @@ def _activation(store: ChronicleStore, *, activate: bool = True) -> Dict[str, An
     """``{"state": "active"}`` after the one legacy import, else the import's kind and reason."""
     try:
         receipt = store.ensure_activated() if activate else store.activation()
+    except MemoryError:  # never the journal's refusal: no view is drawn without my story for want of memory
+        raise
     except Exception as exc:  # the store's own refusal to open its journal; the view must still render
         log.warning("memory view: the chronicle cannot be activated", exc_info=True)
         return {"state": "journal_unreadable", "reason": f"{type(exc).__name__}: {exc}"}
@@ -986,6 +988,8 @@ def capture_memory_view(drive_root: Any, task: Mapping[str, Any], spec: ViewSpec
                 # Only fold gaps the host already rendered, never similar text inside an owner's message.
                 room["origin_gaps"] = [g for g in room["origin_gaps"] if f"[Host fact: {g}]" not in word_sources["gaps"]]
             mark_reply_protection(room["lane1"], task)  # what stays whole, by identity
+    except MemoryError:
+        raise
     except Exception as exc:  # a journal that turns unreadable mid-capture still leaves a view with its reason
         log.warning("memory view: the chronicle could not be read", exc_info=True)
         return MemoryViewSnapshot(spec=spec, store_status={"state": "journal_unreadable",
