@@ -1,0 +1,75 @@
+# Temporary QA branch only. The next step checks out the product without this workflow.
+name: A2 · exact pre-merge Linux QA
+'on':
+  push:
+    branches: ['qa/a2-linux-54643b9a']
+permissions:
+  contents: read
+jobs:
+  qualify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 265
+    defaults:
+      run:
+        shell: bash
+    env:
+      OUROBOROS_RUN_UI_SMOKE: '1'
+      OUROBOROS_EXPECT_BROWSER_ENGINES: chromium,webkit
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Detach to the frozen product tree, without the QA files
+        run: |
+          set -euo pipefail
+          echo "PLAYWRIGHT_BROWSERS_PATH=$RUNNER_TEMP/a2-browsers" >> "$GITHUB_ENV"
+          mkdir "$RUNNER_TEMP/a2-plan" "$RUNNER_TEMP/a2-safe"
+          cp -- .github/workflows/qa-a2-premerge.yml .qa-a2/{qa_a2.py,cases.json} "$RUNNER_TEMP/a2-plan/"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          python3 -I -S "$RUNNER_TEMP/a2-plan/qa_a2.py" detach "$RUNNER_TEMP/a2-plan/cases.json"
+      - uses: ./.github/actions/setup-python-env
+        timeout-minutes: 15
+        with:
+          interpreter: shipped
+          install-project: 'false'
+      - name: Recollect the exact case IDs before installing browsers
+        id: collect
+        timeout-minutes: 12
+        run: python -I -S "$RUNNER_TEMP/a2-plan/qa_a2.py" verify "$RUNNER_TEMP/a2-plan/cases.json"
+      - name: Check generated inventories
+        timeout-minutes: 8
+        run: python -I -S "$RUNNER_TEMP/a2-plan/qa_a2.py" run "$RUNNER_TEMP/a2-plan/cases.json" inventories
+      - name: Check size and reference books against the actual PR base
+        timeout-minutes: 20
+        if: ${{ !cancelled() && steps.collect.outcome == 'success' }}
+        run: python -I -S "$RUNNER_TEMP/a2-plan/qa_a2.py" run "$RUNNER_TEMP/a2-plan/cases.json" size
+      - name: Check addressed static readers
+        timeout-minutes: 12
+        if: ${{ !cancelled() && steps.collect.outcome == 'success' }}
+        run: python -I -S "$RUNNER_TEMP/a2-plan/qa_a2.py" run "$RUNNER_TEMP/a2-plan/cases.json" static
+      - name: Install pinned Node and Chromium plus Playwright Chromium and WebKit
+        id: browsers
+        if: ${{ !cancelled() && steps.collect.outcome == 'success' }}
+        timeout-minutes: 35
+        run: python -I -S scripts/ci_browser_install.py --attempt-seconds 180 --pinned-node --pinned-chromium chromium webkit
+      - name: Check map layout in the pinned Node runtime
+        if: ${{ !cancelled() && steps.browsers.outcome == 'success' }}
+        timeout-minutes: 8
+        run: python -I -S "$RUNNER_TEMP/a2-plan/qa_a2.py" run "$RUNNER_TEMP/a2-plan/cases.json" layout
+      - name: Check web unit and Node static contracts
+        if: ${{ !cancelled() && steps.browsers.outcome == 'success' }}
+        timeout-minutes: 12
+        run: python -I -S "$RUNNER_TEMP/a2-plan/qa_a2.py" run "$RUNNER_TEMP/a2-plan/cases.json" node
+      - name: Exercise the A2 and adjoining chat journeys on both engines
+        if: ${{ !cancelled() && steps.browsers.outcome == 'success' }}
+        timeout-minutes: 125
+        run: python -I -S "$RUNNER_TEMP/a2-plan/qa_a2.py" run "$RUNNER_TEMP/a2-plan/cases.json" browser
+      - name: Upload only the compact result projections
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: a2-linux-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/a2-safe/*.json
+          if-no-files-found: error
+          retention-days: 7
