@@ -269,8 +269,10 @@
   const X = window.FHX;
   X.DOMAIN = [40, 70];
   X.renderBoard = function (el, o) {
-    const m = o.model || 'all', domain = o.domain || X.DOMAIN, sort = o.sort || 'p';
+    const m = o.model || 'all', domain = o.domain || X.DOMAIN;
+    const sort = matchMedia('(max-width: 760px)').matches ? 'p' : o.sort || 'p'; // the sort header is hidden at this width
     const rows = X.boardRows({ model: m, limit: o.limit, keep: o.keep, sort });
+    const focused = el.contains(document.activeElement) ? document.activeElement.dataset.sort : '';
     const ticks = []; for (let v = domain[0]; v <= domain[1]; v += 10) ticks.push(v);
     const head = `<li class="hd" aria-hidden="false"><span>#</span><span></span><span>Harness</span>
       <span></span>
@@ -288,6 +290,7 @@
     const scale = `<li class="row scale-row" aria-hidden="true" style="min-height:22px"><span></span><span></span><span></span><span class="scale">${ticks.map((t) => `<span style="left:${X.barWidth(t, domain)}%">${t}%</span>`).join('')}</span><span></span><span></span><span></span></li>`;
     X.flip(el, () => { el.innerHTML = head + body + (o.scale === false ? '' : scale); });
     el.querySelectorAll('.hd button').forEach((b) => b.addEventListener('click', () => o.onSort && o.onSort(b.dataset.sort)));
+    if (focused) el.querySelector(`.hd button[data-sort="${focused}"]`).focus();
   };
 
   /* Model capsules: All 5 models + each model, with Ouroboros' rank on that model */
@@ -299,13 +302,16 @@
       return `<li><button type="button" class="cap" data-m="${id}" aria-pressed="${id === current}">${X.esc(X.modelLabel(id))}${rk}</button></li>`;
     }).join('');
     el.querySelectorAll('.cap').forEach((b) => b.addEventListener('click', () => onPick(b.dataset.m)));
+    const on = el.querySelector('.cap[aria-pressed="true"]');
+    if (on && el.scrollWidth > el.clientWidth) el.scrollLeft += on.getBoundingClientRect().left - el.getBoundingClientRect().left - 16;
   };
 })();
 
-/* Text is measured for label placement, so every Inter weight must be loaded before anything is drawn. */
+/* Text is measured for label placement, so every Inter weight is loaded before anything is drawn; a font that fails to load
+   leaves the fallback face, never an empty page. */
 window.FHX.fontsReady = function () {
   if (!document.fonts || !document.fonts.load) return Promise.resolve();
-  return Promise.all(['500', '600', '700', '800', '900'].map((w) => document.fonts.load(w + ' 16px Inter'))).then(() => document.fonts.ready);
+  return Promise.all(['500', '600', '700', '800', '900'].map((w) => document.fonts.load(w + ' 16px Inter'))).then(() => document.fonts.ready).catch(() => {});
 };
 
 /* A scatter sized to its host: a phone gets a taller frame, larger type and fewer labels. */
