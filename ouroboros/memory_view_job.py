@@ -23,6 +23,7 @@ and the job ends itself on every platform once its worker's end of the pipe is g
 """
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import gc
 import hashlib
@@ -304,8 +305,9 @@ def _from_job(root: Any, task: dict, spec: mv.ViewSpec, rendered: Optional[list]
         try:  # its record first, under no lock (a large one waits for its reader); a job that ended at birth
             proc.stdin.write(request)  # says why on its own line, read next
             proc.stdin.flush()
-        except OSError:
-            pass
+        except OSError:  # its record did not reach it: a job still waiting for one ends at this closing
+            with contextlib.suppress(OSError):
+                proc.stdin.close()
         born = proc.stdout.readline()  # no allowance: a start takes what the machine's load makes it take
         if born != b"R\n" or _stopped:
             said = born[2:].decode("utf-8", "replace").strip() if born.startswith(b"N ") else ""

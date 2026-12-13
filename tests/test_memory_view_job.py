@@ -190,6 +190,40 @@ def test_a_diagnostic_relay_that_cannot_be_made_leaves_the_capture_to_this_proce
     assert mv.snapshot_json(held) == mv.snapshot_json(local) and "could not start (RuntimeError" in caplog.text
 
 
+def test_a_record_that_does_not_reach_a_live_job_ends_it_and_the_capture_stays_here(tmp_path, monkeypatch, caplog):
+    """The worker's write of the record fails while the job lives and waits for it: neither waits for the other (the
+    job ends at its closed pipe), and the capture is this process's."""
+    from ouroboros import process_custody
+
+    env, _memory, _rooms = world(tmp_path)
+    root = env.drive_root
+    local = job.held_view(root, dict(_TASK), _spec(root))
+    monkeypatch.setattr(job, "JOBS_SINCE", time.time())
+    monkeypatch.setattr(job, "_ENTRY", ("-c", "import sys; sys.stdin.buffer.readline()"))
+    real = process_custody.spawn_supervised
+
+    class Refusing:
+        def __init__(self, pipe):
+            self.pipe = pipe
+
+        def write(self, _data):
+            raise OSError("fixture: the write failed")
+
+        def __getattr__(self, name):
+            return getattr(self.pipe, name)
+
+    def spawned(*args, **kwargs):
+        proc = real(*args, **kwargs)
+        proc.stdin = Refusing(proc.stdin)
+        return proc
+
+    monkeypatch.setattr(process_custody, "spawn_supervised", spawned)
+    with caplog.at_level(logging.WARNING, logger=job.__name__):
+        held = job.held_view(root, dict(_TASK), _spec(root))
+    assert mv.snapshot_json(held) == mv.snapshot_json(local) and not job._jobs
+    assert "did not come to its read" in caplog.text
+
+
 def test_a_launch_that_is_refused_leaves_the_capture_to_this_process(tmp_path, monkeypatch, caplog):
     from ouroboros import process_custody
     from ouroboros.owner_pause import OwnerPauseRefused
