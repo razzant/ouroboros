@@ -276,6 +276,29 @@ def _promote(record: Dict[str, Any], messages: Sequence[Mapping[str, Any]]) -> N
     record["pending"] = left
 
 
+def reads_staged(ctx: Any) -> bool:
+    """Whether this work holds an exact read no delivery has credited yet. A look only: it takes no lock and creates
+    no record, so a live call's media loop may ask it."""
+    holder = getattr(ctx, "_accumulated_usage", None)
+    if not isinstance(holder, dict):
+        holder = getattr(ctx, "_reading_holder", None)
+    record = holder.get(RECORD) if isinstance(holder, dict) else None
+    return isinstance(record, dict) and bool(record.get("pending"))
+
+
+def note_delivered(ctx: Any, rows: Sequence[Mapping[str, Any]]) -> None:
+    """A proof of delivery that is not an accepted request of the text loop: the rows a live call's adopted
+    connection held when a usable answer of it ended (``live_context_view.record_live_exposure``). The staged reads
+    those rows carry are credited exactly as a request's are (``_promote``): a result not among them stays staged,
+    and one cut short credits only the rows and records it held whole. Nothing a view drew is credited here: these
+    rows do not prove which form of the call's start view its connection carried. A failure credits nothing."""
+    with _LOCK:
+        try:
+            _promote(record_of(ctx), rows)
+        except Exception:
+            log.warning("reading record unavailable; this delivery's reads count nothing", exc_info=True)
+
+
 def _arrivals(ctx: Any) -> Tuple[List[str], List[str]]:
     """``(event ids, message keys)``: the waking event and the place arrivals an answered send covered
     (``reply_anchor``'s covered set), and the waking event's thread snapshot messages."""
