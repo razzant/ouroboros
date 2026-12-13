@@ -286,12 +286,14 @@ def live_extension_fingerprint() -> str:
     """Digest of WHAT this process has live, comparable across processes.
 
     ``generation_digest`` names this process's publication only. Across processes,
-    compare the payload identity and the granted names attached to the load.
-    The empty registry has a digest, unlike an absent marker.
+    compare the payload identity, the installation it was loaded from (the same
+    release installed again is the same bytes in the same folder) and the granted
+    names attached to the load. The empty registry has a digest, unlike an absent marker.
     """
     with _lock:
         rows = [
-            (name, str(bundle.content_hash or ""), str(bundle.skill_dir or ""), sorted(bundle.published_granted_keys))
+            (name, str(bundle.content_hash or ""), str(bundle.skill_dir or ""), sorted(bundle.published_granted_keys),
+             str(bundle.installation or ""))
             for name, bundle in sorted(_extensions.items())
         ]
     payload = json.dumps(rows, ensure_ascii=False, separators=(",", ":"))
@@ -465,7 +467,9 @@ def reviewed_declaration_locked(name: str, bundle: Optional[_ExtensionRegistrati
 
     ``tool`` is the manifest's unique ``tools:`` row for it (``{}`` when none or no bundle);
     ``provides_place`` says whether that publication contributes a place; ``plugin_api`` is the PluginAPI
-    minimum the manifest declares (``1.3`` when it declares none), which a row's ``touches`` require."""
+    minimum the manifest declares (``1.3`` when it declares none), which a row's ``touches`` require;
+    ``payload`` is what this host loaded for that publication, its inventory bucket, content hash and folder
+    (a descriptor's own ``content_hash`` can be a child catalog's words)."""
     from ouroboros.contracts.plugin_api import api_generation
     from ouroboros.extension_surface_names import parse_extension_surface_name
 
@@ -477,7 +481,10 @@ def reviewed_declaration_locked(name: str, bundle: Optional[_ExtensionRegistrati
     return {"tool": copy.deepcopy(matches[0]) if len(matches) == 1 else {},
             "provides_place": any(isinstance(entry, dict) and entry.get("provides") == "place"
                                   for entry in (bundle.contributions if bundle is not None else ())),
-            "plugin_api": api_generation(manifest) if manifest is not None else ""}
+            "plugin_api": api_generation(manifest) if manifest is not None else "",
+            "payload": {"location": str(getattr(getattr(bundle, "loaded_skill", None), "location", "") or ""),
+                        "content_hash": str(getattr(bundle, "content_hash", "") or ""),
+                        "skill_dir": str(getattr(bundle, "skill_dir", "") or "")}}
 
 
 def get_tool_with_generation(name: str) -> tuple[Optional[Dict[str, Any]], str]:

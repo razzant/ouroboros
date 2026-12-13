@@ -136,8 +136,8 @@ def _release_repo_mutation_lock(lock_fh: Any) -> None:
 
 async def api_reset(request: Request) -> JSONResponse:
     """Read the durable outcome or admit a versioned Reset to its restart owner."""
-    from supervisor.state_initialization import (RESET_CONFIRMATION, ResetProtectionUnavailable, confirmation_refusal,
-                                                hand_off_runtime_reset, request_runtime_reset, reset_status)
+    from supervisor.state_initialization import (RESET_CONFIRMATION, ResetProtectionUnavailable, ResetStillConnected,
+        confirmation_refusal, hand_off_runtime_reset, request_runtime_reset, reset_status)
     data_dir = request_drive_root(request)
     if request.method in {"GET", "HEAD"}:
         return JSONResponse(reset_status(data_dir))
@@ -172,8 +172,8 @@ async def api_reset(request: Request) -> JSONResponse:
                 raise
             state.reset_update_lock, lock_fh = lock_fh, None  # held until exit
             return JSONResponse({"status": "requested", "restarting": True, "reset_id": reset_id})
-        except ResetProtectionUnavailable as exc:
-            return json_error(str(exc), 409, reason="reset_protection_unproved")
+        except (ResetProtectionUnavailable, ResetStillConnected) as exc:  # nothing was recorded
+            return json_error(str(exc), 409, reason=exc.reason)
         except Exception as exc:
             return json_exception(exc)
         finally:

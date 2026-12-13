@@ -23,13 +23,14 @@ LOOPBACK = "127.0.0.1"
 TIMEOUT_SEC = 30.0
 
 
-def main_binding() -> dict:
-    """The live ``main`` binding of this data root; ``ConnectionCLIError`` when absent, replaced or unusable."""
+def main_binding(root: Any = None) -> dict:
+    """The live ``main`` binding of this data root, or of ``root`` when a caller names one (a desktop agent's note to
+    the installation that wrote to it); ``ConnectionCLIError`` when absent, replaced or unusable."""
     from ouroboros import server_process
     from ouroboros.launch_roots import data_dir
 
     try:
-        binding = server_process.read_verified_service_binding(data_dir(), "main")
+        binding = server_process.read_verified_service_binding(data_dir() if root is None else root, "main")
         port = binding.get("port")
         if type(port) is not int or not 0 < port < 65536:
             raise ValueError(f"the recorded port {port!r} is not a TCP port")

@@ -42,6 +42,11 @@ _INGRESS_LOCK = threading.Lock()
 LATE_RESULT_DISPATCHER = "late_result"
 AGENT_NOTE_DISPATCHER = "agent_note"
 _PROGRAM_DISPATCHERS = frozenset({AGENT_NOTE_DISPATCHER, LATE_RESULT_DISPATCHER})
+# What a note's row keeps beside its words and recorded author. Its sender's own declarations, which a same-id retry
+# must repeat exactly: the return address, and the digest of a label supplied in another spelling than the recorded one
+# (a row without it says the label was supplied as recorded). Then the host's routing, never compared.
+_NOTE_DECLARED = ("agent_note_origin", "agent_note_label_sha256")
+_NOTE_FIELDS = (*_NOTE_DECLARED, "agent_note_routing")
 # The dispatchers an obligation can name: replayable from the recorded input and the stored row.
 _DISPATCHERS: Dict[str, Callable[..., Any]] = {}
 
@@ -306,7 +311,7 @@ def _chat_record(
         if author:  # the host's own record (``recorded_author``)
             # Older bodies must see a host receipt, never these data as their owner's or system instructions.
             record.update(role="system", system_type="agent_note_received", text="Program message received.",
-                          agent_note_text=text)
+                          agent_note_text=text, **{key: meta[key] for key in _NOTE_FIELDS if meta.get(key)})
             record["declared_author"], record["sender_label"] = author, author_words(author)
             if meta.get("late_report_sha256"):
                 record["late_report_sha256"] = meta["late_report_sha256"]
@@ -521,13 +526,17 @@ from ouroboros.composer_cognition import ModelChoiceChanged, new_work_choice, ac
 
 
 def rejoin_or_refuse(root, row: dict, source: str, logged: str, refs: Any, reply: Optional[dict] = None,
-                    *, execution_transport: Optional[dict] = None, author: Optional[dict] = None, report_digest: str = "") -> None:
+                    *, execution_transport: Optional[dict] = None, author: Optional[dict] = None,
+                    report_digest: str = "", note: Optional[dict] = None) -> None:
     """A redelivered frame may rejoin the accepted row only as the same message of the same source
-    (text, ordered attachment content and the Reply it points at)."""
+    (text, ordered attachment content and the Reply it points at). A program's words are data: they compare
+    character for character, and an agent's note also by what it declared (``note``, its ``_NOTE_FIELDS``)."""
     if row.get("source") != source:
         raise ClientMessageIdConflict("client_message_id is already bound to another source")
     if declared_author(row) != (author or {}):
         raise ClientMessageIdConflict("client_message_id already names another author")
+    if note is not None and any(row.get(key) != note.get(key) for key in _NOTE_DECLARED):
+        raise ClientMessageIdConflict("client_message_id already names a note with another label or return address")
     if (row.get("late_report_sha256") or "") != report_digest:
         raise ClientMessageIdConflict("another result is already recorded")
     if row.get("execution_transport") != execution_transport:
@@ -540,9 +549,8 @@ def rejoin_or_refuse(root, row: dict, source: str, logged: str, refs: Any, reply
         raise RealtimeSetupError("realtime_restart_required", "this call's accepting process ended; start a new call")
     from ouroboros.chat_references import same_reply
     from ouroboros.dialogue_provenance import agent_note_text
-    visible = {**row, "text": agent_note_text(row)} if author else row
-    if (not same_message(visible, logged, refs)
-            or not same_reply(root, row.get("reply_to") or {}, reply or {})):
+    same_words = agent_note_text(row) == logged if author else same_message(row, logged, refs)
+    if not same_words or not same_reply(root, row.get("reply_to") or {}, reply or {}):
         raise ClientMessageIdConflict("client_message_id was already used for a different message")
 
 
@@ -555,14 +563,15 @@ def hand_over(root: Path, chat_id: int, message_id: str, name: Optional[str], *,
 
 
 def accept_local_message(bridge, drive_root, text: str, *, retain_inputs=None, dispatch=None, author=None,
-                         report_digest: str = "", letter_id: str = "", before_accept=None,
+                         label_digest: str = "", report_digest: str = "", letter_id: str = "", before_accept=None,
                          room_echo: bool = False, **message) -> tuple[dict, bool]:
     """Accept a named skill delivery once, then schedule/queue its exact source: ``(row, rejoined)``.
     The ingress lock serializes receipt-before-dispatch. A same-id retry rejoins without dispatch
     unless the row's dispatch is still owed (``pending``: the acceptor died before the handoff):
     then it dispatches, not ``rejoined``. ``retain_inputs`` takes custody of the request's copies
     once a write is attempted or a row is handed over; a refusal before that adopts nothing.
-    ``author``: the host's ``recorded_author`` for an agent's note, written on its row; never request data.
+    ``author``: the host's ``recorded_author`` for an agent's note, written on its row; never request data
+    (``label_digest``: of the label its sender supplied, when recording it changed the spelling).
     """
     from ouroboros.owner_relay import owner_row_source
     from ouroboros.chat_uploads import attachment_placeholder, local_message_words
@@ -591,6 +600,10 @@ def accept_local_message(bridge, drive_root, text: str, *, retain_inputs=None, d
     # A late result's obligation is the actual local routing, not the in-memory put.
     name = LATE_RESULT_DISPATCHER if report_digest else AGENT_NOTE_DISPATCHER if author else dispatcher_name(dispatch)
     claim = uuid.uuid4().hex if name == LATE_RESULT_DISPATCHER else ""
+    note = None
+    if name == AGENT_NOTE_DISPATCHER:
+        note = {**{key: task_metadata[key] for key in _NOTE_FIELDS if task_metadata.get(key)},
+                **({"agent_note_label_sha256": label_digest} if label_digest else {})}
     with _INGRESS_LOCK:
         try:
             row = accepted_chat_message(root, chat_id, message_id)
@@ -634,7 +647,7 @@ def accept_local_message(bridge, drive_root, text: str, *, retain_inputs=None, d
                     message_meta={"attachments": refs, "text_placeholder": placeholder, "reply_to": reply,
                                   **({"late_answer": late_answer} if late_answer else {}), **({"card_press": press} if press else {}),
                                   "execution_transport": (message.get("task_metadata") or {}).get("execution_transport"),
-                                  **({"declared_author": author} if author else {}),
+                                  **({"declared_author": author, **(note or {})} if author else {}),
                                   **({"late_report_sha256": report_digest, "late_report_id": letter_id} if report_digest else {})},
                     dispatch=obligation(name, "" if author else text, message))  # canonical receipt holds program data
             finally:
@@ -650,7 +663,7 @@ def accept_local_message(bridge, drive_root, text: str, *, retain_inputs=None, d
             # The row an earlier delivery landed (or the race lost by a hair): rejoin it, or take its owed dispatch.
             rejoin_or_refuse(root, row, source, logged, refs, reply,
                             execution_transport=(message.get("task_metadata") or {}).get("execution_transport"),
-                            author=author, report_digest=report_digest)
+                            author=author, report_digest=report_digest, note=note)
             if saved_press := late_press_ref(row.get("card_press")):
                 message["task_metadata"] = {**(message.get("task_metadata") or {}), "card_press": saved_press}
             saved_answer = late_answer_ref(row.get("late_answer"))
@@ -797,7 +810,7 @@ def record_inbound_message(bridge, message: dict, *, chat_id: int, user_id: int,
         # A parked inline photo is one of the views: one bubble, never a second photo frame;
         # its text is the row's, placeholder mark included, as history replays it.
         views = attachment_views((message.get("task_metadata") or {}).get("chat_attachments"))
-        bridge.broadcast({
+        frame = {
             "type": "photo" if message.get("image_base64") and not views else "chat", "role": "user",
             "content": text if views else str(message.get("text") or ""),
             "caption": str(message.get("image_caption") or ""), **({"text_placeholder": True} if views and placeholder else {}),
@@ -812,7 +825,9 @@ def record_inbound_message(bridge, message: dict, *, chat_id: int, user_id: int,
             **({"kind": "room_echo"} if author and row.get("kind") == "room_echo" else {}),
             **({"late_report_id": row["late_report_id"]} if author and row.get("late_report_id") else {}),
             **({"subagents_mode": "swarm"} if row and not author and row.get("subagents_mode") == "swarm" else {}),
-        })
+        }
+        message_bus.stamp_project_thread(message_bus.DATA_DIR, frame)
+        bridge.broadcast(frame)
     if row:
         message["_origin_snapshot"] = origin_snapshot(row, message_bus.DATA_DIR)
     return ref

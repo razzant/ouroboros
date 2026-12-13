@@ -298,9 +298,37 @@ def _proven_absent_now(drive_root: Any, name: str) -> bool:
 
 
 class ResetProtectionUnavailable(RuntimeError):
+    reason = "reset_protection_unproved"  # the API's code for this refusal
+
     def __init__(self):
         super().__init__("Reset did not start: this server could not verify that the restart would keep its "
                          "network access protected. No data was changed.")
+
+
+class ResetStillConnected(OSError):
+    """Another program's settings may still run a skill's script that clearing ``state/`` would remove
+    (``skill_uninstall_state.outside_connections_held``): Reset never leaves that program starting a missing script,
+    and never edits its settings itself. ``held``: a profile held by an interrupted Reset runs no skill to ask."""
+    reason = "still_connected"
+
+    def __init__(self, places: list, *, at_boot: bool = False, held: bool = False):
+        named = "; ".join(f"{', '.join(where for other, where in places if other == skill)} (the {skill} skill)"
+                          for skill in dict.fromkeys(skill for skill, _ in places))
+        step = ("Delete its entry there" if held or at_boot else
+                "Ask Ouroboros to disconnect it (the skill must be on), or delete its entry there")
+        super().__init__(f"{'Reset stopped' if at_boot else 'Reset did not start'}: another program may still run "
+                         f"a script Reset would remove: {named}. {step}, then confirm Reset again."
+                         + ("" if at_boot else " No data was changed."))
+
+
+def _require_no_outside_connection(drive_root: pathlib.Path, *, at_boot: bool = False) -> None:
+    """Looked at under each such skill's own lock before the owner's request is recorded, and again at the start that
+    clears, before its first effect: a setup still running at the request may have finished since."""
+    from ouroboros.skill_uninstall_state import outside_connections_held
+
+    with outside_connections_held(drive_root) as places:
+        if places:
+            raise ResetStillConnected(places, at_boot=at_boot, held=read_witness(drive_root)[0] == RESETTING)
 
 
 def request_runtime_reset(drive_root: pathlib.Path, *, launch_protection: Callable[[], str]) -> str:
@@ -314,6 +342,7 @@ def request_runtime_reset(drive_root: pathlib.Path, *, launch_protection: Callab
 
     assert_test_data_path(witness_path(drive_root))
     _require_plain_directory(drive_root / "state")
+    _require_no_outside_connection(drive_root)  # the person can still disconnect it here; nothing is recorded yet
     lock = drive_root / "locks/state.lock"
     fd = acquire_file_lock(lock)
     if fd is None:
@@ -616,6 +645,7 @@ def accept_runtime_reset(drive_root: pathlib.Path, *, boot_protection: Callable[
         if _CLEANUP_DONE_KEY not in reset:
             plan = _reset_footprint(drive_root, reset)
             _require_working_folders_kept(drive_root, reset, plan)
+            _require_no_outside_connection(drive_root, at_boot=True)
             receipt = _clear_runtime_data(drive_root, reset, plan)
             # Commit the proved cleanup before publishing a successor. Re-entry may publish again, never clear again.
             reset[_CLEANUP_DONE_KEY] = {"initialization_id": reset["initialization_id"], **receipt}

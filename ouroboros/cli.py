@@ -378,29 +378,42 @@ def _tasks_watch_command(args: argparse.Namespace) -> int:
     return 0
 
 
-def _note_flags(tokens: List[str]) -> tuple[List[str], List[str]]:
-    """Pull exact ``--from-agent`` flags out of the words before ``--``.
+# A note's flags and the request field each one fills (``origin.<key>`` fills the note's return address;
+# ``--text-file`` the text itself, from a UTF-8 file or stdin, so no shell or ``cmd.exe`` parses its words).
+# ``--workspace-hex`` is ``--workspace`` as the hex of its UTF-8 (an absolute folder in words every shell, ``cmd.exe``
+# included, reads alike); ``--installation`` (or ``-hex``) names no field: it is the data folder of the one Ouroboros
+# that must receive the note (``_note_destination``).
+NOTE_FLAGS = {"--from-agent": "label", "--project": "project_id", "--workspace": "workspace_path",
+              "--idempotency-key": "idempotency_key", "--origin-program": "origin.program",
+              "--origin-session": "origin.session_id", "--correlation-id": "origin.correlation_id",
+              "--origin-hop": "origin.hop", "--text-file": "text_file", "--workspace-hex": "workspace_hex",
+              "--installation": "installation", "--installation-hex": "installation_hex"}
+
+
+def _note_flags(tokens: List[str]) -> tuple[Dict[str, List[str]], List[str]]:
+    """Pull exact note flags (``NOTE_FLAGS``) out of the words before ``--``.
 
     ``argparse.REMAINDER`` keeps a flag placed after the text as a word; parsing it here means an
     option-order mistake names the agent instead of becoming the owner's words. The separator
     and words after it never enter this scan.
     """
-    labels: List[str] = []
+    found: Dict[str, List[str]] = {}
     rest: List[str] = []
     index = 0
     while index < len(tokens):
         token = tokens[index]
-        if token == "--from-agent":
+        flag = token.split("=", 1)[0]
+        if flag in NOTE_FLAGS and "=" in token:
+            found.setdefault(flag, []).append(token.split("=", 1)[1])
+        elif token in NOTE_FLAGS:
             index += 1
-            if index >= len(tokens) or tokens[index] == "--from-agent" or tokens[index].startswith("--from-agent="):
-                raise CLIError("--from-agent needs a label (flags go before the text, then --)")
-            labels.append(tokens[index])
-        elif token.startswith("--from-agent="):
-            labels.append(token.split("=", 1)[1])
+            if index >= len(tokens) or tokens[index].split("=", 1)[0] in NOTE_FLAGS:
+                raise CLIError(f"{token} needs a value (flags go before the text, then --)")
+            found.setdefault(token, []).append(tokens[index])
         else:
             rest.append(token)
         index += 1
-    return labels, rest
+    return found, rest
 
 
 def _chat_send_command(args: argparse.Namespace) -> int:
@@ -410,11 +423,16 @@ def _chat_send_command(args: argparse.Namespace) -> int:
         head, tail = words[:split], words[split + 1:]
     else:
         head, tail = words, []
-    labels, head = _note_flags(head)
-    labels = (args.from_agent or []) + labels
-    if len(labels) > 1:
-        raise CLIError("--from-agent given twice; name the agent once, before the text")
+    flags, head = _note_flags(head)
+    for flag, field in NOTE_FLAGS.items():
+        given = getattr(args, "from_agent" if field == "label" else field.replace(".", "_"), None) or []
+        flags[flag] = list(given) + flags.get(flag, [])
+    if any(len(values) > 1 for values in flags.values()):
+        raise CLIError("a note flag was given twice; give each once, before the text")
+    labels = flags.pop("--from-agent")
     if not labels:
+        if any(flags.values()):
+            raise CLIError(f"{', '.join(f for f, v in flags.items() if v)} need --from-agent; nothing was sent")
         # The owner's own words, exactly as the ordinary 7.x line sent them: a `--` the text already
         # contains is not a separator here and stays in it.
         text = " ".join(args.text).strip()
@@ -428,15 +446,115 @@ def _chat_send_command(args: argparse.Namespace) -> int:
     # An agent's note: literal text (each word's own whitespace kept, no strip), never retried as a
     # command, so a host that refuses it can never record it as the owner's words.
     text = " ".join(head + tail)
+    workspace = _one_path(flags, "--workspace", "--workspace-hex")
+    installation = _one_path(flags, "--installation", "--installation-hex")
+    files = flags.pop("--text-file")
+    if files:
+        if text:
+            raise CLIError("give the note's text after -- or with --text-file, not both; nothing was sent")
+        text = _note_text_file(files[0])
     if not text.strip():
         raise CLIError("chat send requires text")
-    data = _client(args).request("POST", "/api/command", {"text": text, "author": {"kind": "agent", "label": label}})
+    body: Dict[str, Any] = {"text": text, "author": {"kind": "agent", "label": label}}
+    if workspace:
+        body["workspace_path"] = os.path.abspath(_from_caller(*workspace))
+    elif not flags["--project"] and not flags["--correlation-id"] and (folder := _caller_folder()):
+        # A first note without a room goes where its agent works (its folder's open Project, else Main); a note that
+        # answers a letter (``--correlation-id``) keeps the room its recipe names, Main when it names none.
+        body["workspace_path"] = folder
+    for flag, values in flags.items():
+        if values:
+            field = NOTE_FLAGS[flag]
+            if field.startswith("origin."):
+                body.setdefault("origin", {})[field[len("origin."):]] = values[0]
+            else:
+                body[field] = values[0]
+    client = _note_destination(args, installation) if installation else _client(args)
+    data = client.request("POST", "/api/command", body)
     if not (isinstance(data, dict) and data.get("accepted") is True and data.get("row_address")
             and isinstance(data.get("author"), dict) and data["author"].get("kind") == "agent"):
         raise CLIError("this Ouroboros did not acknowledge the agent note (it may predate agent notes); "
                        "acceptance is unconfirmed and it was not resent as the owner's words")
     _print_json(data)
     return 0
+
+
+def _one_path(flags: Dict[str, List[str]], plain: str, encoded: str) -> Optional[tuple[str, str]]:
+    """``(path, flag)`` from a path flag or its UTF-8 hex twin (popped from ``flags``); an encoded one must be
+    absolute, since it exists for a caller that has no folder to be relative to."""
+    given, hexed = flags.pop(plain), flags.pop(encoded)
+    if given and hexed:
+        raise CLIError(f"give {plain} or {encoded}, not both; nothing was sent")
+    if given:
+        return given[0], plain
+    if not hexed:
+        return None
+    try:
+        path = bytes.fromhex(hexed[0]).decode("utf-8")
+    except (ValueError, UnicodeDecodeError):
+        raise CLIError(f"{encoded} is not the hex of a UTF-8 path; nothing was sent") from None
+    if not os.path.isabs(path):
+        raise CLIError(f"{encoded} must name an absolute path; nothing was sent")
+    return path, encoded
+
+
+def _note_destination(args: argparse.Namespace, named: tuple[str, str]) -> Any:
+    """The one Ouroboros whose data folder a note names: that folder's live ``main`` binding, reached the way
+    ``ouroboros link`` reaches its own server (``cli_local_http``: literal ``127.0.0.1``, no proxy, no redirect, on
+    Windows the connection accepted by the recorded process). The calling shell's defaults (``OUROBOROS_URL``, its
+    port file, its app root) never stand in, and ``--url`` is not combined with it, so a letter's return address
+    cannot reach another installation; with no such binding nothing is sent."""
+    from ouroboros import cli_local_http
+
+    if (getattr(args, "url", "") or "").strip():
+        raise CLIError(f"{named[1]} chooses its own server; give it or --url, not both; nothing was sent")
+    root = pathlib.Path(os.path.abspath(_from_caller(*named)))
+    try:
+        binding = cli_local_http.main_binding(root)
+        if binding.get("host") not in (cli_local_http.LOOPBACK, "0.0.0.0"):
+            raise ConnectionCLIError("the main server did not bind IPv4 loopback")
+        return cli_local_http.LocalOwnerClient(binding)
+    except ConnectionCLIError as exc:
+        raise CLIError(f"the Ouroboros of {root} is not reachable ({exc}); nothing was sent") from None
+
+
+def _from_caller(value: str, flag: str) -> str:
+    """A note's path as the shell that typed it meant it. The packaged command runs this CLI inside the managed
+    repository and hands over the folder it was called from; an app too old to do that gets a refusal for a relative
+    path, never that repository's own folder or file."""
+    if os.environ.get("OUROBOROS_PACKAGED_CLI") != "1":
+        return value
+    from ouroboros.packaged_cli import CALLER_DIR_ENV
+
+    caller = os.environ.get(CALLER_DIR_ENV, "")
+    if not caller and not os.path.isabs(value):
+        raise CLIError(f"{flag} {value!r}: this app's command did not say which folder it was called from (an older "
+                       "app does not); give an absolute path; nothing was sent")
+    return os.path.join(caller, value)  # an absolute path stays itself
+
+
+def _caller_folder() -> str:
+    """The folder the command was called from, ``""`` when that is not known: the packaged command's inner CLI runs in
+    the managed repository and knows the caller's folder only when its outer command said it (``_from_caller``)."""
+    if os.environ.get("OUROBOROS_PACKAGED_CLI") == "1":
+        from ouroboros.packaged_cli import CALLER_DIR_ENV
+
+        caller = os.environ.get(CALLER_DIR_ENV, "")
+        return caller if os.path.isabs(caller) else ""
+    try:
+        return os.getcwd()
+    except OSError:  # a folder removed under the shell
+        return ""
+
+
+def _note_text_file(path: str) -> str:
+    """A note's words from a UTF-8 file (``-``: stdin) exactly as written, a leading byte-order mark dropped."""
+    try:
+        data = sys.stdin.buffer.read() if path == "-" else pathlib.Path(
+            _from_caller(os.path.expanduser(path), "--text-file")).read_bytes()
+        return data.decode("utf-8-sig")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise CLIError(f"--text-file {path!r} is not readable UTF-8 text ({exc}); nothing was sent") from None
 
 
 def _chat_history_command(args: argparse.Namespace) -> int:
@@ -755,6 +873,8 @@ def build_parser() -> argparse.ArgumentParser:
     chat_send.add_argument(
         "--from-agent", action="append", metavar="LABEL",
         help="leave the text as a note from this agent (not your own words); flags go before the text, then --")
+    for flag, field in list(NOTE_FLAGS.items())[1:]:  # with --from-agent only: a room, a key, a return address
+        chat_send.add_argument(flag, dest=field.replace(".", "_"), action="append", metavar=field.split(".")[-1].upper())
     chat_send.add_argument("text", nargs=argparse.REMAINDER)
     chat_send.set_defaults(func=_chat_send_command)
     chat_history = chat_sub.add_parser("history")
@@ -1390,4 +1510,8 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    # ``python -m ouroboros.cli`` (as the app's command runs it) makes this file ``__main__``, a second copy of each
+    # class here; the canonical module's ``main`` catches what its helpers raise (``cli_local_http``, ``cli_peer``).
+    from ouroboros.cli import main as canonical_main
+
+    sys.exit(canonical_main())

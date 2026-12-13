@@ -9,6 +9,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import pathlib
+import subprocess
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -123,7 +127,10 @@ def _send(monkeypatch, *, from_agent, text):
     code = args.func(args)
     assert code == 0
     assert len(client.posts) == 1
-    return client.posts[0][2]
+    body = client.posts[0][2]
+    if "author" in body:  # a first note without a room flag names the folder it is sent from (here, the test's)
+        assert body.pop("workspace_path") == os.getcwd()
+    return body
 
 
 def test_cli_note_preserves_literal_whitespace(monkeypatch):
@@ -156,6 +163,114 @@ def test_cli_naming_errors_never_become_owner_words(monkeypatch):
                              (None, ["--from-agent", "A", "--from-agent", "B"])):
         with pytest.raises(cli.CLIError):
             _send(monkeypatch, from_agent=from_agent, text=text)
+
+
+def test_cli_note_to_an_installation_reaches_only_its_live_binding_never_the_shells_defaults(tmp_path, monkeypatch):
+    """A letter's return recipe names the data folder of the Ouroboros that wrote it. Run by the app's earlier outer
+    command (packaged, no caller folder) in a shell whose own defaults name another installation, the note goes to
+    that folder's verified ``main`` binding through ``cli_local_http`` (its own checked connection), or nothing is
+    sent; the shell's ``OUROBOROS_URL``, data folder and port file are never a fallback, and ``--url`` is not mixed
+    in."""
+    from ouroboros import cli_local_http, server_process
+    from ouroboros.packaged_cli import CALLER_DIR_ENV
+
+    root, peer = tmp_path / "origin data Проект", tmp_path / "peer"
+    for name, value in (("OUROBOROS_PACKAGED_CLI", "1"), ("OUROBOROS_URL", "http://127.0.0.1:9"),
+                        ("OUROBOROS_DATA_DIR", str(peer)), ("OUROBOROS_PORT_FILE", str(peer / "server_port"))):
+        monkeypatch.setenv(name, value)
+    monkeypatch.delenv(CALLER_DIR_ENV, raising=False)
+    monkeypatch.chdir(tmp_path)  # stands for the managed repository the inner command runs in
+    read, posts, live = [], [], {root: {"port": 48123, "pid": 4242, "host": "127.0.0.1"}}
+
+    def binding(where, service="main"):
+        read.append((where, service))
+        if where not in live:
+            raise cli.ConnectionCLIError("no live main process is recorded")
+        return live[where]
+
+    def request(self, method, path, body=None):
+        posts.append((self.base_url, self.binding, method, path, body))
+        return {"accepted": True, "row_address": "row:1@t#a", "author": {"kind": "agent"}}
+
+    monkeypatch.setattr(server_process, "read_verified_service_binding", binding)
+    monkeypatch.setattr(cli_local_http.LocalOwnerClient, "request", request)
+    monkeypatch.setattr(cli, "_client", lambda args: pytest.fail("the shell's own destination was used"))
+    monkeypatch.setattr(cli, "_print_json", lambda data: None)
+
+    def send(*flags, url=()):
+        args = cli.build_parser().parse_args([*url, "chat", "send", "--from-agent", "Codex (0a1b2c3d)", *flags,
+                                              "--", "done"])
+        return args.func(args)
+
+    for named in (("--installation-hex", str(root).encode("utf-8").hex()), ("--installation", str(root))):
+        assert send(*named) == 0 and read.pop() == (root, "main")
+        base, used, method, path, body = posts.pop()
+        assert (base, used, method, path) == ("http://127.0.0.1:48123", live[root], "POST", "/api/command")
+        assert body["text"] == "done" and not any("installation" in key for key in body)
+        live[root]["host"] = "0.0.0.0"  # the other permitted bind also covers loopback
+    live[root]["host"] = "192.0.2.1"  # same process and port, but not the interface the client will use
+    with pytest.raises(cli.CLIError, match="IPv4 loopback"):
+        send("--installation", str(root))
+    assert read.pop() == (root, "main") and not posts
+    for flags, url, refusal in (
+            (("--installation", str(tmp_path / "gone")), (), "is not reachable"),  # no live binding: no fallback
+            (("--installation", str(root)), ("--url", "http://127.0.0.1:48123"), "not both"),
+            (("--installation", "."), (), "absolute path"),  # the older outer command names no caller folder
+            (("--installation-hex", "2e"), (), "must name an absolute path"),
+            (("--installation-hex", "zz"), (), "not the hex of a UTF-8 path"),
+            (("--workspace-hex", "2e"), (), "must name an absolute path"),
+            (("--installation", str(root), "--installation-hex", str(root).encode().hex()), (), "not both")):
+        with pytest.raises(cli.CLIError, match=refusal):
+            send(*flags, url=url)
+    assert posts == [] and read == [(tmp_path / "gone", "main")]
+
+
+def test_cli_first_note_without_a_room_goes_where_its_agent_works(tmp_path, monkeypatch):
+    """A first note given no ``--project`` or ``--workspace`` names the folder the command runs in, or the one the
+    app's outer command was called from, never the managed repository its inner command runs in; an explicit room
+    stays itself, and a note answering a letter (``--correlation-id``) keeps the room its recipe names."""
+    from ouroboros.packaged_cli import CALLER_DIR_ENV
+
+    client, work, repo = _Client(), tmp_path / "work Проект", tmp_path / "managed repo"
+    work.mkdir()
+    repo.mkdir()
+    monkeypatch.setattr(cli, "_client", lambda args: client)
+    monkeypatch.setattr(cli, "_print_json", lambda data: None)
+
+    def room(*flags):
+        args = cli.build_parser().parse_args(["chat", "send", "--from-agent", "Build agent", *flags, "--", "done"])
+        assert args.func(args) == 0
+        body = client.posts.pop()[2]
+        return {key: body[key] for key in ("workspace_path", "project_id") if key in body}
+
+    monkeypatch.delenv("OUROBOROS_PACKAGED_CLI", raising=False)
+    monkeypatch.chdir(work)
+    here = os.getcwd()
+    assert os.path.samefile(here, work) and room() == {"workspace_path": here}
+    assert room("--origin-program", "codex", "--origin-session", "s-1") == {"workspace_path": here}
+    assert room("--project", "p-1") == {"project_id": "p-1"}
+    assert room("--workspace", str(repo)) == {"workspace_path": str(repo)}
+    assert room("--correlation-id", "ref-1") == {}  # its recipe named no folder: Main, as it was sent
+    monkeypatch.chdir(repo)
+    monkeypatch.setenv("OUROBOROS_PACKAGED_CLI", "1")
+    monkeypatch.setenv(CALLER_DIR_ENV, str(work))
+    assert room() == {"workspace_path": str(work)}
+    monkeypatch.delenv(CALLER_DIR_ENV)  # an older outer command does not say where it was called from
+    assert room() == {} and client.posts == []
+
+
+def test_the_apps_command_refuses_an_unreachable_installation_in_words_not_a_traceback(tmp_path):
+    """The app's command runs this CLI as ``python -m ouroboros.cli``: the refusal ``cli_local_http`` raises for a
+    data folder with no live server is the class the command catches, so the agent reads why nothing was sent."""
+    from ouroboros.packaged_cli import CALLER_DIR_ENV
+
+    repo, gone = pathlib.Path(__file__).resolve().parents[1], tmp_path / "gone"
+    done = subprocess.run([sys.executable, "-m", "ouroboros.cli", "chat", "send", "--from-agent", "Codex (0a1b2c3d)",
+                           "--installation", str(gone), "--", "done"], cwd=repo, capture_output=True, text=True,
+                          timeout=60, env={**os.environ, "PYTHONPATH": str(repo), "PYTHONDONTWRITEBYTECODE": "1",
+                                           "OUROBOROS_PACKAGED_CLI": "1", CALLER_DIR_ENV: str(tmp_path)})
+    assert done.returncode == 2 and "Traceback" not in done.stderr, done.stderr
+    assert f"the Ouroboros of {gone} is not reachable" in done.stderr and "nothing was sent" in done.stderr
 
 
 # --- the mailbox event carries the author; the transcript names the declared agent ---
