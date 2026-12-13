@@ -52,7 +52,7 @@ from ouroboros.contracts.chat_id_policy import WEB_UI_CHAT_ID
 from ouroboros.dialogue_provenance import (RoomLabelResolver, is_presence_task, memory_row_header, render_memory_row,
                                            render_row_text, stamp_summary, row_class, warm_lineage)
 from ouroboros.memory_view_account import (account_entries, account_lines, accounts_line, fix_map, quote_line as quote_line,
-                                         page_quote_lines, story_quote_rows as story_quote_rows, told_here, told_map)
+                                         page_quote_lines, story_quote_rows as story_quote_rows, told_here, told_here_line, told_map)
 from ouroboros.memory_view_legacy import INDENT, TRANSFER_LABEL, indented as _indented, retelling_status, retold_lines
 from ouroboros.memory_view_marks import _capture_marks, _late_reviews_text, _marks_text, _portable_ref, source_reader
 from ouroboros.memory_view_parts import RoomLines, join_room_parts, mapping as _mapping, placed_pages, rendered as _rendered
@@ -1106,14 +1106,6 @@ def _retold(item: Mapping[str, Any], short: bool = False) -> str:
     return "\n".join([f"{head}\n{_indented(item['text'])}", *(_page_lines(item)[3:] if "stamp" in item else ())])
 
 
-def _told_here_line(item: Mapping[str, Any]) -> str:
-    """Where this room's records my accounts tell went: their count and span, the accounts and the room's reader."""
-    tellers = " and ".join(f"my {word}{'s' if len(ids) > 1 else ''} {', '.join(ids)}" for word, ids in (
-        ("account", item["accounts"]), ("telling", item.get("tellings") or ())) if ids)
-    return (f"- {item['count']} record{'' if item['count'] == 1 else 's'}, {_period(item['span'])}: told in my story by "
-            f"{tellers}; memory_read(room_id='{item['room_id']}') lists each with its words and teller")
-
-
 def _repeat_tag(item: Mapping[str, Any]) -> str:
     n = int(item.get("occurrences") or 1)
     if n <= 1:
@@ -1416,7 +1408,7 @@ def _room_runs(room: Mapping[str, Any], gone: Mapping[str, Any], put: Callable[.
     if room.get("told"):
         put(("told",), lambda: ["", tellings.told_heading(room["told"])])
         for n, item in enumerate(room["told"]):
-            put(("told", n), lambda: [_told_here_line(item)], "told_records", [item], "count")
+            put(("told", n), lambda: [told_here_line(item)], "told_records", [item], "count")
     if room["origins"]:
         put(("origins",), lambda: ["", "### Words that started this work (retention-proof)"])
         for n, item in enumerate(room["origins"]):

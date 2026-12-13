@@ -336,6 +336,15 @@ def told_here(story: List[Mapping[str, Any]], rooms: Any) -> List[Dict[str, Any]
             for group in groups.values()]
 
 
+def told_here_line(item: Mapping[str, Any]) -> str:
+    """One ``told_here`` item as its room's line: where the room's records my accounts and tellings tell went, their
+    count and span, who tells them and the room's reader."""
+    tellers = " and ".join(f"my {word}{'s' if len(ids) > 1 else ''} {', '.join(ids)}" for word, ids in (
+        ("account", item["accounts"]), ("telling", item.get("tellings") or ())) if ids)
+    return (f"- {item['count']} record{'' if item['count'] == 1 else 's'}, {memory_inventory.period_text(item['span'])}: "
+            f"told in my story by {tellers}; memory_read(room_id='{item['room_id']}') lists each with its words and teller")
+
+
 def told_by(store: ChronicleStore, ids: List[str]) -> Dict[str, Optional[str]]:
     """``record id -> account`` that tells it in the common view: ``told_map``, the story's own precedence, over
     only the acting selections that bear on each record (``ChronicleStore.telling_selections``, indexed)."""
