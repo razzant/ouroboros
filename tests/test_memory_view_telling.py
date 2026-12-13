@@ -296,6 +296,64 @@ def test_an_account_a_telling_holds_cannot_be_shown_over_it_and_something_always
     assert set(tops(story_of(tmp_path)[0])) == {held, free, pages[2]}
 
 
+def test_an_account_is_not_shown_in_place_of_a_pending_offer_and_an_offer_never_holds_the_account_that_tells_it(
+        tmp_path, monkeypatch):
+    """The reverse order of the test above. O is a helper's pending offer over account A. Showing A with
+    ``replaces=[O]`` and then accepting O would put O under A and A under O: neither at the top, O's rows sealed.
+    A pending offer does not act and stands nowhere, so a shown selection that replaces one is refused, naming it;
+    and an offer whose own account already tells it (a journal written before this rule) is not accepted until
+    that selection is changed. Replacing acting records, a withdrawn one included as before, and hiding stay free."""
+    import json
+
+    from ouroboros.tools.chronicle import _chronicle_write
+    from tests.test_chronicle_telling import CHILD
+    from tests.test_memory_reading_follows_delivery import read
+
+    _install(tmp_path)
+    store = ChronicleStore(tmp_path)
+    journal = tmp_path / "memory" / "chronicle" / "records.jsonl"
+    rows = [say(tmp_path, 30 + n, f"word {n}") for n in range(6)]
+    pages = [mind_page(tmp_path, 1, rows[2 * n], rows[2 * n + 1], f"Page {n}.") for n in range(3)]
+    account, free = (store.publish_account(room_id="1", text=f"Account over {page}.", sources=[page],
+                                           author=shared.MIND).record["id"] for page in pages[:2])
+    assert store.select_account(account, replaces=[pages[0]], author=shared.MIND, reason="told").ok
+    kid = ctx_for(tmp_path, "kid00001", meta=CHILD)
+    read(kid, call_id="a0", node_id=account)
+    offered = tell(kid, text="The account, said better by a helper.", over=[account])
+    assert offered["ok"] and offered["offer"] is True
+    offer = offered["node_id"]
+    ctx = ctx_for(tmp_path, "root0001")
+    read(ctx, call_id="o0", node_id=offer)  # the parent read the offer, as it must to decide it
+    before = journal.read_bytes()
+    refused = store.select_account(account, replaces=[offer], author=shared.MIND, reason="mine stays on top")
+    assert (refused.ok, refused.reason, refused.conflict_ids) == (False, "invalid", (offer,)), refused
+    by_tool = json.loads(_chronicle_write(ctx, kind="selection", target_id=account, replaces=[offer], reason="x"))
+    assert (by_tool["ok"], by_tool["reason"], by_tool["conflict_ids"]) == (False, "invalid", [offer])
+    assert "pending offer" in by_tool["detail"] and journal.read_bytes() == before
+    # The acceptance side: a journal that already holds such a selection (written before this rule).
+    with monkeypatch.context() as earlier:
+        earlier.setattr(ChronicleStore, "_rule_selection", lambda self, db, record: None)
+        assert store.select_account(account, replaces=[offer], author=shared.MIND, reason="before the rule").ok
+    held = journal.read_bytes()
+    late = store.decide(offer, True, shared.MIND, "I take it")
+    assert (late.ok, late.reason, late.conflict_ids) == (False, "already_held", (account,)), late
+    by_tool = json.loads(_chronicle_write(ctx, kind="decision", target_id=offer, accepted=True, reason="I take it"))
+    assert (by_tool["ok"], by_tool["reason"], by_tool["conflict_ids"]) == (False, "already_held", [account])
+    assert journal.read_bytes() == held and store.holder_of(account) is None
+    assert account in tops(story_of(tmp_path)[0])  # something of the branch stands at the top
+    # The other direction. The account shown without the offer, the offer is taken and stands over it.
+    assert store.select_account(account, replaces=[pages[0]], author=shared.MIND, reason="without the offer").ok
+    assert store.decide(offer, True, shared.MIND, "I take it").ok and store.holder_of(account) == offer
+    assert tops(story_of(tmp_path)[0]) == [pages[1], pages[2], offer]
+    # A free account is shown in place of acting records, the now acting telling and a withdrawn page among them,
+    # and is hidden again.
+    assert store.decide(pages[2], False, shared.MIND, "told wrongly").ok
+    assert store.select_account(free, replaces=[pages[1], offer, pages[2]], author=shared.MIND, reason="all of it").ok
+    assert tops(story_of(tmp_path)[0]) == [free]
+    assert store.select_account(free, replaces=[], shown=False, author=shared.MIND, reason="not in view").ok
+    assert tops(story_of(tmp_path)[0]) == [pages[1], offer]
+
+
 def test_a_storyless_nanny_keeps_a_held_record_and_its_rooms_telling_on_its_page(tmp_path):
     from tests.test_memory_reading_follows_delivery import read
     from tests.test_memory_view_day0 import _role

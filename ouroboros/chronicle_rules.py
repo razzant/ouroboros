@@ -305,6 +305,12 @@ class RecordRules:
         if holders:
             return refuse("already_held", "a record stands under another acting record: to take it, stand over its holder",
                           conflict_ids=self._by_sequence(db, holders))
+        # An offer the account it would hold is already shown in place of (a selection from before that was refused):
+        # taken, each would stand under the other and neither at the top.
+        tellers = set(self._holders(db, str(record.get("id") or ""))) & set(ids)
+        if tellers:
+            return refuse("already_held", "an account this telling would hold is shown in place of it: show that "
+                          "account without it, or hide it, first", conflict_ids=self._by_sequence(db, tellers))
         return None
 
     def _rule_selection(self, db, record):
@@ -325,6 +331,12 @@ class RecordRules:
             return refuse("target_missing", "replaces names records of this chronicle", conflict_ids=missing)
         if not record["shown"]:  # hiding an account takes nothing and is never refused
             return None
+        # A pending offer does not act and stands nowhere: there is nothing of it to show the account in place of,
+        # and an account shown over the offer that would hold it leaves neither at the top once the offer is taken.
+        pending = tuple(str(i) for i in ids if self._status(db, self._get(db, i)) == "candidate")
+        if pending:
+            return refuse("invalid", "replaces names a pending offer, which does not act: accept it first, or leave "
+                          "it out", conflict_ids=pending)
 
         def holders(named):
             return {telling for (telling,) in db.execute(
