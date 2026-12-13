@@ -317,10 +317,10 @@ def _queue_context_fact(task: Dict[str, Any]) -> Dict[str, Any]:
         fact["recorded_max_workers" if key == "max_workers" else key] = (
             snapshot.get(key) if observed == "observed" else None)
     if isinstance(fact["memory_admission"], dict):
-        # Diagnostic macOS VM rates/compressor counts stay with operators in queue_snapshot.json;
-        # the mind receives the admission fields (a copy: the loaded document is the reader cache's).
+        # Diagnostic macOS VM rates/compressor counts and the view job's measured size stay with operators in
+        # queue_snapshot.json; the mind receives the admission fields (a copy: the loaded document is the reader cache's).
         fact["memory_admission"] = {name: value for name, value in fact["memory_admission"].items()
-                                    if name != "vm_measurement"}
+                                    if name not in ("vm_measurement", "view_job_bytes")}
     assignable = snapshot.get("assignable_idle_workers")
     if observed != "observed":
         fact["free_worker_slots"] = None

@@ -279,8 +279,9 @@ def admit(reading: Optional[Reading], counts: Dict[str, Any], slots: Iterable[An
     elif residents is not None and basis not in LOADED:  # a size before any load sizes no burst: the floor only
         starts, why = floor, "worker_size_unproven"
     else:
-        charge = sum(max(0, typical - size) for size in residents or ())
-        # A start is its worker once loaded and, while it loads, the job that reads its view.
+        # A start is its worker once loaded and, while it loads, the job that reads its view: a new start is charged
+        # both, and so is each acting process not yet sized loaded (its job may still be reading).
+        charge = sum(max(0, typical + job - size) for size in residents or ())
         fits = max(0, memory.admission_room_bytes - charge) // (typical + job) - starting
         starts, why = max(floor, fits), "memory_room" if fits > 0 else "memory_full"
     starts = starts if room is None else min(starts, room)

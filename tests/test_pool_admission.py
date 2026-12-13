@@ -958,6 +958,11 @@ def test_an_acting_unsized_process_is_charged_its_growth_to_the_loaded_mean_unti
         idle.rss = {"rss_bytes": GIB // 8, "rss_measure": "current"}
     charge = 2 * GIB - GIB // 8
     assert starts() == 3, "(8 GiB - (2 GiB - 128 MiB)) // 2 GiB"
+    worker.view_job = {"bytes": GIB, "pid": worker.proc.pid, "at": 1.0}  # a start's view job, as a live worker measured it
+    assert starts() == 1, "(8 GiB - (2 + 1 GiB - 128 MiB)) // (2 + 1) GiB: the unsized one's job may still be reading"
+    assert pool_admission.facts()["unsized_charge_bytes"] == charge + GIB
+    del worker.view_job
+    assert starts() == 3
     facts = pool_admission.facts()
     assert (facts["typical_worker_bytes"], facts["typical_basis"], facts["unsized_processes"],
             facts["unsized_charge_bytes"], facts["reason"], facts["read_at"] != "") == (
@@ -1272,6 +1277,10 @@ def test_the_published_facts_reach_the_mind_dated_and_the_worker_never_reads_the
     line = engine_pool_line(tmp_path)
     memory = fact["memory_admission"]
     assert memory == document["memory_admission"] and memory["read_at"]
+    # A view job's measured size is the operator's figure in the snapshot: the mind's text does not change with it.
+    document["memory_admission"]["view_job_bytes"] = 2 * GIB
+    (tmp_path / "state" / "queue_snapshot.json").write_text(json.dumps(document), encoding="utf-8")
+    assert _queue_context_fact({"budget_drive_root": str(tmp_path)})["memory_admission"] == memory
     assert (memory["starts_admitted"], memory["starting_processes"], memory["reason"]) == (3, 0, "memory_room")
     assert fact["recorded_max_workers"] is None and fact["acting_worker_count"] == 1
     # The shipped per-root subagent number is none: the fact says so as null, and the note says what null means.
