@@ -68,12 +68,9 @@
     const sort = opts.sort || 'p';
     if (sort === 'cost') rows = rows.slice().sort((a, b) => a.s.cost - b.s.cost);
     if (sort === 'cache') rows = rows.slice().sort((a, b) => b.s.cache - a.s.cache);
-    let shown = rows;
-    if (opts.limit && opts.limit < rows.length) {
-      shown = rows.slice(0, opts.limit);
-      (opts.keep || []).forEach((id) => { if (!shown.some((r) => r.h.id === id)) { const r = rows.find((x) => x.h.id === id); if (r) shown.push(r); } });
-    }
-    return shown;
+    if (!opts.limit || opts.limit >= rows.length) return rows;
+    const ids = new Set([...rows.slice(0, opts.limit).map((r) => r.h.id), ...(opts.keep || [])]);
+    return rows.filter((r) => ids.has(r.h.id)); // a kept row stands where the chosen order puts it
   };
   X.barWidth = function (v, domain) {
     const [lo, hi] = domain; return Math.max(1.5, Math.min(100, ((v - lo) / (hi - lo)) * 100));
@@ -296,12 +293,14 @@
   /* Model capsules: All 5 models + each model, with Ouroboros' rank on that model */
   X.renderCaps = function (el, current, onPick, withRank) {
     const ids = ['all', ...X.models.map((m) => m.id)];
+    const focused = el.contains(document.activeElement) ? document.activeElement.dataset.m : '';
     el.innerHTML = ids.map((id) => {
       const st = X.standing(id);
       const rk = withRank ? `<span class="cap-rank">#${st.rank}</span>` : '';
       return `<li><button type="button" class="cap" data-m="${id}" aria-pressed="${id === current}">${X.esc(X.modelLabel(id))}${rk}</button></li>`;
     }).join('');
     el.querySelectorAll('.cap').forEach((b) => b.addEventListener('click', () => onPick(b.dataset.m)));
+    if (focused) el.querySelector(`.cap[data-m="${focused}"]`).focus({ preventScroll: true });
     const on = el.querySelector('.cap[aria-pressed="true"]');
     if (on && el.scrollWidth > el.clientWidth) el.scrollLeft += on.getBoundingClientRect().left - el.getBoundingClientRect().left - 16;
   };
@@ -324,6 +323,7 @@ window.FHX.fitScatter = function (host, o) {
 };
 window.FHX.onResize = function (fn) {
   let w = window.innerWidth, t = 0;
+  matchMedia('(max-width: 760px)').addEventListener('change', fn); // the board loses its sort header at this width
   window.addEventListener('resize', () => { clearTimeout(t); t = setTimeout(() => { if (Math.abs(window.innerWidth - w) > 40) { w = window.innerWidth; fn(); } }, 180); });
 };
 
