@@ -19,11 +19,13 @@ read in parts of ``REPLY_PAGE_CHARS`` (``reply_offset``); a part says what it le
 Every step that cannot be taken back (a transport's send, a queue slot, a change to another program's settings) asks
 the call's Stop, Panic and whether the skill is still admitted here (turned off or removed while a call runs, it acts
 no more) immediately before it. Who may be handed a waiting letter (the watcher's epoch and grants, withdrawal, a
-connection's enable and disable) and the watcher's own run are ``authority.Authority``, which this service composes.
+connection's enable and disable, and the target of each road that needs one: the Cursor hook, the Antigravity sidecar)
+and the watcher's own run are ``authority.Authority``, which this service composes; it chooses the road (``_target``).
 """
 from __future__ import annotations
 
 import pathlib
+import re
 import threading
 import time
 from datetime import datetime, timedelta, timezone
@@ -33,7 +35,7 @@ from ouroboros.secret_masking import MaskingFailed
 
 from . import antigravity, claude_code, codex, connect, cursor
 from . import common as c
-from .authority import _SOURCE_GONE, Authority, _over, fence
+from .authority import Authority, _over
 from .notices import Notices
 from .store import (ACTIVE, EXPIRED, FAILED, PENDING_SEND, POSTING, REPLIED, WAITING, Outbox, expired, new_corr_id,
                     now_iso)
@@ -47,6 +49,7 @@ DEFAULT_TTL_SEC = 3600
 LATE_RETRY_SEC = 30
 _ACK_GRACE_SEC = 10  # how long the host has to save a result that holds an answer before the watcher asks it
 LATE_TEXT_MAX = 8000  # the host's report limit
+_VERIFIED = re.compile(r"[0-9a-f]{32}")  # the reference `verify` returns (`antigravity.launch_ref`), nothing else
 REPLY_PAGE_CHARS = c.MAX_REPLY_CHARS  # one read's share of a kept answer; the answer itself is kept whole
 LIST_TEXT_CHARS = 12_000  # one listing's sessions, shared by the programs it covers (the host's page is 15,000)
 _REASONS = {"claude_code": claude_code.REASON_CODE}
@@ -241,15 +244,20 @@ class Service(Notices, Authority):
 
     # -- send ----------------------------------------------------------------------------------------
     def send(self, ctx: Any, program: str, session_id: str, message: str, wait_sec: int = DEFAULT_WAIT_SEC,
-             reply_to_correlation_id: str = "") -> dict:
-        started, notices = time.monotonic(), []
+             reply_to_correlation_id: str = "", verification_ref: str = "") -> dict:
+        started, notices, ref = time.monotonic(), [], _call_ref(ctx)
+        late = {"late_answer": None} if ref else {}  # every result: the host tells no inline answer from an absent one
         wait = _whole_number(wait_sec, DEFAULT_WAIT_SEC, 0, MAX_WAIT_SEC)
         if wait is None:  # read before anything is looked up, connected, changed or sent
-            return _result(c.FAILED, f"wait_sec must be a whole number of seconds from 0 to {MAX_WAIT_SEC}; nothing "
-                                     "was changed or sent")
+            return {**_result(c.FAILED, f"wait_sec must be a whole number of seconds from 0 to {MAX_WAIT_SEC}; "
+                                        "nothing was changed or sent"), **late}
+        given = "" if verification_ref is None else verification_ref  # omitted: an ordinary send
+        if given != "" and not (isinstance(given, str) and _VERIFIED.fullmatch(given)):
+            return {**_result(c.FAILED, "verification_ref is not one that verify returned; nothing was changed or "
+                                        "sent"), **late}
         if not self._may_act():  # before any lookup, connection or setting change
-            return _result(c.FAILED, f"{self._halt()}; nothing was changed or sent")
-        session_id, ref = str(session_id or "").strip(), _call_ref(ctx)
+            return {**_result(c.FAILED, f"{self._halt()}; nothing was changed or sent"), **late}
+        session_id = str(session_id or "").strip()
         previous = self.outbox.get(reply_to_correlation_id) if reply_to_correlation_id else None
         same = (previous or {}).get("program") == program and (previous or {}).get("session_id") == session_id
         profile = str((previous or {}).get("profile") or "") if same and program == "claude_code" else ""
@@ -257,10 +265,11 @@ class Service(Notices, Authority):
         confirmed = previous and (not failed(previous) or previous.get("transport_status") == c.DELIVERED_WAITING)
         unbound = same and program == "claude_code" and not (profile and confirmed)
         result = (_result(c.FAILED, "the earlier Claude letter does not prove delivery in a named profile; nothing sent")
-                  if unbound else self._send(ctx, program, session_id, str(message or ""), wait,
-                                             previous, notices, started, ref, profile))
-        if ref:
-            result.setdefault("late_answer", None)  # the host distinguishes no inline answer from an absent result
+                  if unbound else _result(c.FAILED, "verification_ref goes only with an Antigravity chat; nothing sent")
+                  if given and program != "antigravity" else self._send(
+                      ctx, program, session_id, str(message or ""), wait, previous, notices, started, ref, profile,
+                      given))
+        result = {**late, **result}  # an answer the send itself carries stays
         if reply_to_correlation_id:
             result["reply_to"] = {"correlation_id": reply_to_correlation_id,
                                   "basis": "declared" if unbound or not previous else "our_letter" if same else "other_chat"}
@@ -269,7 +278,8 @@ class Service(Notices, Authority):
         return result
 
     def _send(self, ctx: Any, program: str, session_id: str, message: str, wait_sec: int,
-              previous: Optional[dict], notices: list, started: float, ref: str, profile: str) -> dict:
+              previous: Optional[dict], notices: list, started: float, ref: str, profile: str,
+              verification_ref: str = "") -> dict:
         if program not in c.PROGRAMS:
             return _result(c.FAILED, f"unknown program {program!r}")
         if not message.strip() or len(message) > c.MAX_MESSAGE_CHARS:
@@ -281,7 +291,8 @@ class Service(Notices, Authority):
         if origin.get("unavailable"):  # before any setting change, queue slot or send: no room could take an answer
             return _result(c.FAILED, "this work's Project is closed or its room could not be confirmed "
                                      f"({origin['unavailable']}); nothing was sent")
-        target, refusal, extra = self._target(program, session_id, origin, notices, profile=profile)
+        target, refusal, extra = self._target(program, session_id, origin, notices, profile=profile,
+                                              verification_ref=verification_ref)
         if refusal:
             return {**_result(refusal, extra), **({"reason_code": _REASONS[program]} if
                                                   refusal == c.TRANSPORT_UNVERIFIED and program in _REASONS else {})}
@@ -451,116 +462,20 @@ class Service(Notices, Authority):
         except Exception:
             return False
 
-    def _live_epoch(self) -> str:
-        """The epoch the running watcher answers with right now, '' when it does not answer or may not grant."""
-        answer = fence.ask(self.state_dir, {"op": "ping"})
-        return str(answer.get("epoch") or "") if answer.get("ok") is True else ""
-
-    def _target(self, program: str, session_id: str, origin: dict,
-                notices: list, *, profile: str = "") -> tuple[Optional[dict], str, str]:
+    def _target(self, program: str, session_id: str, origin: dict, notices: list, *, profile: str = "",
+                verification_ref: str = "") -> tuple[Optional[dict], str, str]:
         if program == "claude_code":
             return claude_code.target(session_id, **({"profile": profile} if profile else {}))
         if program == "codex":
             return codex.target(session_id)
         if program == "antigravity":
-            enable = "enable with " + tool_call("desktop_agent_connect",
-                                                "program='antigravity_sidecar', action='enable'")
-            try:
-                declined = self._declined("antigravity_sidecar")
-            except connect.ConnectError as exc:  # the person's choices unread: never sent as if they allowed it
-                return None, c.FAILED, f"{exc}; nothing sent"
-            if declined:  # the person's disable outranks a listener that still runs
-                return None, c.ADAPTER_NOT_CONNECTED, f"the Antigravity sidecar was disabled; {enable}"
-            row, refusal = antigravity.target(session_id, self.state_dir)
-            if refusal == c.ADAPTER_NOT_CONNECTED and self._live_epoch() \
-                    and self._auto_connect("antigravity_sidecar", origin, notices):  # no grant, no setting changed
-                for _ in range(10):
-                    if antigravity.bridge_ready(self.state_dir):
-                        break
-                    time.sleep(1.0)
-                row, refusal = antigravity.target(session_id, self.state_dir)
-            if refusal:
-                return row, refusal, enable if refusal == c.ADAPTER_NOT_CONNECTED else ""
-            epoch = self._live_epoch()
-            if not epoch:
-                return None, c.ADAPTER_NOT_CONNECTED, ("the skill's watcher in the running Ouroboros does not grant "
-                                                       "sends now (stopped, Panic or off); nothing sent")
-            return {**row, "authority_epoch": epoch}, "", ""
+            return self._antigravity_target(session_id, origin, notices, verification_ref)
         row, refusal, reason = cursor.target(session_id)
         if refusal:
             return None, refusal, reason
         if reason:  # Windows' pipe, a socket proven absent or an interface it lacks (cursor.other_road): the hook
             return self._cursor_hook_target(session_id, reason, origin, notices)
         return row, "", ""
-
-    def _auto_connect(self, target: str, origin: dict, notices: list) -> bool:
-        """On first need, add only our entry and back up the old file. ``connect`` checks the person's choices
-        again under lock and asks ``may_act`` at each write. Before replacing a file it records the notice key
-        and room, so startup can tell the owner even if this process dies (``connect.owed_notices``).
-
-        Only real changes, including partial ones, earn one passive notice (``_notice``, no model turn).
-        The result repeats its words and adds the paths, copy and any error. No change: result only."""
-        try:
-            settings = self._settings()
-        except connect.ConnectError as exc:  # the person's choices unread: nothing is connected by itself
-            notices.append({"text": f"Could not connect {target} automatically: {exc}"})
-            return False
-        if not settings.get("auto_connect", True) or target in (settings.get("declined") or []) \
-                or not self._may_act():
-            return False
-        key = f"desktop-agents-settings.{target}.{new_corr_id()}"  # one change, one notice, one key for good
-        owed = {"key": key, **self._settings_room(origin)} if self.notify else None
-        done = connect.run_action(target, "enable", self.state_dir, may_act=self._may_act, automatic=True, owed=owed)
-        ok, facts = done.get("status") == "ok", {"changes": done["changes"]} if done.get("changes") else {}
-        if ok:
-            text = connect.change_notice(target, done)
-        elif facts or done.get("changed"):
-            text = connect.partly_notice(target)
-            facts = {"error": str(done.get("error") or ""), **facts}
-        else:
-            notices.append({"text": f"Could not connect {target} automatically: {done.get('error')}"})
-            return False
-        if text:  # another program's file really changed: told once
-            notices.append({"text": text, "notice": self._notice(origin, key, text[:400]), **facts})
-        return ok
-
-    def _cursor_hook_target(self, session_id: str, reason: str, origin: dict,
-                            notices: list) -> tuple[Optional[dict], str, str]:
-        if refusal := cursor.local_session(session_id):  # before any setting change or queue slot
-            return None, refusal, f"{reason}; Cursor's own records hold no open chat with this exact id"
-        epoch = self._live_epoch()
-        if not epoch:
-            return None, c.ADAPTER_NOT_CONNECTED, (f"{reason}; the skill's watcher in the running Ouroboros does not "
-                                                   "grant hook letters now, so no hook may act")
-        if not connect.cursor_status(self.state_dir).get("enabled"):
-            self._auto_connect("cursor_hooks", origin, notices)
-        if not connect.cursor_status(self.state_dir).get("enabled"):
-            drifted = cursor.lacks(reason)  # by the reason's kind, never a word of the system's own message
-            return None, c.PROTOCOL_UNSUPPORTED if drifted else c.ADAPTER_NOT_CONNECTED, (
-                f"{reason}; next-turn delivery needs "
-                + tool_call("desktop_agent_connect", "program='cursor_hooks', action='enable'"))
-        if self._chat_holds_letter(session_id):
-            return None, c.FAILED, "an earlier Ouroboros message to this chat still waits for its next turn"
-        meta = cursor._meta(session_id)
-        return {"sessionId": session_id, "hook": True, "authority_epoch": epoch, "title": str(meta.get("title") or ""),
-                "workspace": {"workspacePaths": list(meta.get("workspacePaths") or [])}}, "", reason
-
-    def _chat_holds_letter(self, session_id: str) -> bool:
-        """Does the chat still hold a hook letter? A waiting slot whose letter is over (its record ended, or the work
-        that wrote it is proven gone) is withdrawn first, so an obsolete letter never refuses a new one. A letter a
-        hook claimed, one whose work is held and one whose work cannot be read keep the chat."""
-        taken = str((self.outbox.cursor_slot(session_id, claimed=True) or {}).get("corr_id") or "")
-        if taken and (self.outbox.get(taken) or {}).get("state") not in (PENDING_SEND, WAITING):
-            self.outbox.drop_cursor(session_id, taken)  # a claim left behind after its record durably ended
-        corr_id = str((self.outbox.cursor_slot(session_id) or {}).get("corr_id") or "")
-        if corr_id:
-            record = self.outbox.get(corr_id)
-            over = record is None or record.get("state") not in (PENDING_SEND, WAITING)
-            if (over or self._source_state(record) == "gone") \
-                    and self.outbox.withdraw_cursor(session_id, corr_id) and not over:
-                self.outbox.transition(corr_id, states={PENDING_SEND, WAITING}, state=EXPIRED, status=c.FAILED,
-                                       last_error=_SOURCE_GONE)
-        return self.outbox.cursor_pending(session_id)
 
     def _source_state(self, record: dict) -> str:
         """The host's reading of the work that wrote ``record``: '' (its answer would still be taken), 'held' or

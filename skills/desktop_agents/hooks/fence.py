@@ -12,7 +12,8 @@ Every loopback exchange here (the watcher's, and the Antigravity sidecar's throu
 is mutual and never carries the secret: the listener first proves it holds the secret over a fresh nonce of the
 asker's, and only then does the asker send its request, proved over the listener's nonce and the request's exact
 bytes. A file naming a port that another program took over after a restart is answered by nobody who can prove it,
-so that program learns nothing and is believed in nothing (``NotDisclosed``).
+so that program learns nothing and is believed in nothing (``NotDisclosed``); a listener that took the connection
+and proved nothing before the timeout is ``Silent`` (the sidecar answers one connection at a time).
 """
 import hashlib
 import hmac
@@ -34,6 +35,11 @@ _SECRET_RE = re.compile(
 
 class NotDisclosed(Exception):
     """Nothing of the request left this process: no listener, or one that could not prove the secret."""
+
+
+class Silent(NotDisclosed):
+    """A listener took the connection but proved nothing within the timeout: still busy with an earlier one, or a
+    program that never will; nothing of the request left either way."""
 
 
 def _proof(secret, *parts):
@@ -81,8 +87,8 @@ def proven_request(secret, asker_nonce, listener_nonce, line):
 
 def exchange(port, secret, request, timeout):
     """Send one request to the loopback listener on ``port`` once it proved ``secret``; its answer (a dict).
-    ``NotDisclosed`` before anything left: no listener, or one that cannot prove it. After the request left, OSError
-    or ValueError mean an unknown outcome."""
+    ``NotDisclosed`` before anything left: no listener, or one that cannot prove it (``Silent``: none in time). After
+    the request left, OSError or ValueError mean an unknown outcome."""
     mine = secrets.token_hex(16)
     try:
         if not (type(port) is int and 0 < port < 65536 and secret):
@@ -96,6 +102,8 @@ def exchange(port, secret, request, timeout):
             try:
                 write_line(stream, {"hello": mine})
                 answer = read_line(stream)
+            except socket.timeout:
+                raise Silent(f"no proof from port {port} within {timeout:g} s") from None
             except (OSError, ValueError) as exc:
                 raise NotDisclosed(f"no proof from port {port}: {exc}") from None
             theirs = str(answer.get("nonce") or "")

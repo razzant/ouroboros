@@ -3,16 +3,25 @@
 Reading works out of the box. Sending needs the sidecar (registered at first need or by ``desktop_agent_connect``):
 Antigravity itself launches ``hooks/antigravity_sidecar.py``, which sends as an agent message (``agentapi
 send-message``, never ``--as-user``), so the recipient chat records it as a system message, not as its person. The
-skill reaches the sidecar over loopback with the mutual proof of ``hooks/fence.py`` (port and secret in
-``antigravity_bridge.json``), the same on every platform. ``agy /resume`` is never used: it clones the chat into a
-CLI copy instead of writing to the open one. An empty chat (zero steps) is ``session_not_started``.
+skill reaches the sidecar over loopback with the mutual proof of ``hooks/fence.py`` (port, secret and protocol in
+``antigravity_bridge.json``), the same on every platform. Choosing the chat reads that file once (``_bridge``) and
+asks that launch's proven ``ping`` for this ``SIDECAR_PROTOCOL``; the send hands the letter to that same port and
+secret, which a fresh reading of the file may only confirm, never replace with another launch. An update
+replaces the sidecar's file but not the process Antigravity runs: a launch that proves its secret and
+answers with another protocol is ``outdated`` (reopen Antigravity, its copy first brought up to date by the explicit
+enable when it is older: ``reopen_advice``; nothing is written or awaited), one whose port takes the ping and proves
+nothing in time is ``busy`` (it answers one request at a time), and one that proves nothing is not running. ``agy
+/resume`` is never used: it clones the chat into a CLI copy instead of writing to the open one. An empty chat (zero
+steps) is ``session_not_started``.
 
-Our letter in the transcript is only a ``SYSTEM_MESSAGE`` from ``SYSTEM`` whose agent-message wrapper names
-``sender=system`` and carries exactly the letter sent (``_ours``); the answer is the model's own finished text after
+Our letter in the transcript is only a ``SYSTEM_MESSAGE`` from ``SYSTEM`` carrying exactly the letter sent, bare
+or in the agent-message wrapper with ``sender=system`` (``_ours``); the answer is the model's own finished text after
 it (``_model_answer``), and ends at the next input of anyone else (the person, or another agent's message).
 """
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import pathlib
 import re
@@ -24,6 +33,14 @@ from . import common as c
 PROGRAM = "antigravity"
 SIDECAR_ID = "ouroboros-bridge"
 BRIDGE_FILE = "antigravity_bridge.json"
+SIDECAR_PROTOCOL = 2  # hooks/antigravity_sidecar.py's PROTOCOL (a test keeps them equal)
+OUTDATED = "an older Ouroboros bridge still runs inside Antigravity (started before this update)"
+BUSY = ("the Antigravity sidecar took the connection but answered nothing in time (it answers one request at a time, "
+        "so another may still run); try again shortly")
+WRAPPER = ("on Windows this agentapi is a cmd.exe wrapper, which would read the letter as commands; the sidecar needs "
+           "Antigravity's own executable (ANTIGRAVITY_AGENTAPI_EXE) or its agentapi.exe; nothing sent")
+_SIDECAR_COPIES = ("antigravity_sidecar.py", "fence.py")  # what Antigravity runs from the state folder's ``entry/``
+_CODE = re.compile(r"[a-z][a-z0-9_]{0,31}")  # a sidecar's code or mode, shown only in this form
 # The wrapper Antigravity records around an agent message: a preamble, then exactly this block (anchored, whole).
 _WRAPPED = re.compile(r"\A.*?<SYSTEM_MESSAGE>\n\[Message\] timestamp=\S+ sender=(?P<sender>\S+) priority=\S+ "
                       r"content=(?P<body>.*)\n</SYSTEM_MESSAGE>\s*\Z", re.DOTALL)
@@ -85,27 +102,77 @@ def bridge_file(state_dir: pathlib.Path) -> pathlib.Path:
     return pathlib.Path(state_dir) / BRIDGE_FILE
 
 
-def _bridge(state_dir: pathlib.Path) -> tuple[int, str]:
-    """The running sidecar's port and secret as it named them; ValueError/OSError when it names none."""
+def _bridge(state_dir: pathlib.Path) -> tuple[int, str, int]:
+    """The running sidecar's port, secret and protocol as one reading of its file names them (an older launch names
+    no protocol: 1); ValueError/OSError/LookupError/TypeError when it names none."""
     live = json.loads(bridge_file(state_dir).read_text(encoding="utf-8"))
-    return int(live["port"]), str(live["secret"])
+    return int(live["port"]), str(live["secret"]), int(live.get("protocol") or 1)
 
 
-def bridge_ready(state_dir: pathlib.Path) -> bool:
-    """The sidecar answers a proven ping now (a port that another program holds proves nothing)."""
+def bridge_state(state_dir: pathlib.Path, snapshot: Optional[tuple] = None) -> str:
+    """``ready``, ``outdated``, ``busy`` or ``absent`` for the launch ``snapshot`` (else one reading of the file)
+    names: ready when it proves its secret and its ``ping`` and file both name ``SIDECAR_PROTOCOL``; outdated when it
+    proves its secret with another protocol (it still runs the code of before an update); busy when its port took the
+    ping and proved nothing within two seconds (``fence.Silent``: the sidecar answers one request at a time, so it is
+    neither connected again nor used meanwhile); absent when nothing is named or nobody proves it (a launch that
+    ended, or a port another program took)."""
+    fence = c.fence()
     try:
-        port, secret = _bridge(state_dir)
-        return c.fence().exchange(port, secret, {"op": "ping"}, 2.0).get("ok") is True
-    except Exception:  # noqa: BLE001 - not running, stale or unreadable: not ready
-        return False
+        port, secret, named = snapshot or _bridge(state_dir)
+        answer = fence.exchange(port, secret, {"op": "ping"}, 2.0)
+    except fence.Silent:
+        return "busy"
+    except Exception:  # noqa: BLE001 - not running, stale or unreadable: no launch to use
+        return "absent"
+    if answer.get("ok") is not True:
+        return "absent"
+    return "ready" if answer.get("protocol") == SIDECAR_PROTOCOL == named else "outdated"
 
 
-def connected(state_dir: pathlib.Path) -> bool:
-    """A send may go through the sidecar: Antigravity is told to run this installation's own sidecar and the person
-    has not turned it off, here or in Antigravity's settings (``connect.sidecar_registered``, files only), and it
-    answers a proven ping now. A sidecar that still answers after its registration went is never used."""
+def _launch_state(state_dir: pathlib.Path) -> tuple[str, Optional[tuple]]:
+    """Read the bridge file once and ping at most once. Only a ready launch yields its in-memory snapshot
+    (port, secret, protocol) for verify or send; the disposition survives even when no launch may be used."""
+    try:
+        snapshot = _bridge(state_dir)
+    except (OSError, ValueError, LookupError, TypeError):
+        return "absent", None
+    state = bridge_state(state_dir, snapshot)
+    return state, snapshot if state == "ready" else None
+
+
+def ref_matches(row: dict, ref: str) -> bool:
+    """``ref`` is the one ``verify`` returned for this chat through the launch ``target`` chose (an ASCII digest)."""
+    launch = row.get("_launch")
+    return bool(launch) and ref.isascii() and hmac.compare_digest(
+        ref, launch_ref(launch[1], str(row["conversation_id"])))
+
+
+def launch_ref(secret: str, conversation_id: str) -> str:
+    """``verify``'s reference for one chat as one sidecar launch found it: a send that carries it goes only through
+    that launch (its secret never leaves; the reference names nothing else)."""
+    return hmac.new(secret.encode("utf-8"), f"verification|{conversation_id}".encode("utf-8"),
+                    hashlib.sha256).hexdigest()[:32]
+
+
+def _said(answer: dict) -> str:
+    """A sidecar answer's code and launch mode, in that form only."""
+    parts = [str(answer.get(k) or "") for k in ("code", "mode")]
+    return ", ".join(p for p in parts if _CODE.fullmatch(p)) or "no code"
+
+
+def reopen_advice(state_dir: pathlib.Path) -> str:
+    """What brings this version's sidecar while an older launch answers a switched-on registration: Antigravity
+    starts it again from its copy in ``entry/``, so a copy still older than this version (the sidecar was off in
+    Antigravity when the update came, or its refresh failed) is brought up to date by the explicit enable first;
+    reopening alone would start the same old one again."""
     from . import connect  # built on this module, so asked at call time
-    return connect.sidecar_registered(state_dir) and bridge_ready(state_dir)
+    try:
+        stale = any(dest.name in _SIDECAR_COPIES for dest, _ in connect.outdated_copies(state_dir))
+    except OSError:
+        stale = True
+    first = (f"run {connect.tool_name('desktop_agent_connect')}(program='antigravity_sidecar', action='enable') to "
+             "bring its copy up to date, then " if stale else "")
+    return f"{OUTDATED}; {first}quit and reopen Antigravity to start the new one"
 
 
 def discover(state_dir: pathlib.Path, *, include_closed: bool = False, declined: bool = False,
@@ -114,8 +181,11 @@ def discover(state_dir: pathlib.Path, *, include_closed: bool = False, declined:
     id, folder and time a batch at a time past the position (``c.keyset_page``), the folder is chosen among those,
     and only the page's conversations are read whole; their titles and previews are masked after the store is
     closed. A store that cannot be read raises, so the listing says so instead of showing no chats. A sidecar the
-    person disabled (``declined``) or that is not ``connected`` carries nothing, even while an earlier one answers."""
-    ready = not declined and connected(state_dir)
+    person disabled (``declined``), or that Antigravity does not run by its settings (``connect.sidecar_registered``),
+    carries nothing even while an earlier one answers; one that does is as its ping finds it (``bridge_state``)."""
+    from . import connect  # built on this module, so asked at call time
+    bridge = "absent" if declined or not connect.sidecar_registered(state_dir) else bridge_state(state_dir)
+    ready = bridge == "ready"
     db, page, resume, stopped, rows = app_dir() / "conversation_summaries.db", [], None, False, {}
     keys = ("conversation_id", "title", "preview", "step_count", "last_modified_time", "status", "killed",
             "not_fully_idle")
@@ -156,12 +226,13 @@ def discover(state_dir: pathlib.Path, *, include_closed: bool = False, declined:
                          "transport": "agentapi_sidecar",
                          "state": state, "last_active_at": str(row["last_modified_time"] or ""),
                          "preview": c.redact(row["preview"], 200), "_pos": item["_pos"]})
-    return {"installed": installed(), "bridge_status": "sidecar_connected" if ready else
-            ("connect_required" if installed() else "not_installed"), "sessions": sessions, "next": resume,
+    status = {"ready": "sidecar_connected", "outdated": "reopen_antigravity", "busy": "sidecar_busy"}.get(bridge)
+    return {"installed": installed(), "sessions": sessions, "next": resume,
+            "bridge_status": status or ("connect_required" if installed() else "not_installed"),
             **({"scanned": c.SCAN_ROWS} if stopped else {})}
 
 
-_ID = re.compile(r"[A-Za-z0-9-]{1,128}")
+_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,127}")  # an exact id: a folder name, never an option
 
 
 def transcript(conversation_id: str) -> pathlib.Path:
@@ -191,18 +262,28 @@ def read(conversation_id: str, last_n: int, before: Optional[int] = None) -> dic
     return {"state": _state(row), **c.transcript(transcript(conversation_id), _turns, last_n, before)}
 
 
-def target(conversation_id: str, state_dir: pathlib.Path) -> tuple[Optional[dict], str]:
+def target(conversation_id: str, state_dir: pathlib.Path) -> tuple[Optional[dict], str, str]:
+    """``(row, refusal, held)`` for one choice of the chat, looking at the launch once. ``held`` says why a launch that
+    answers this switched-on registration takes no letter, so connecting would change nothing: an older version's
+    (reopen Antigravity, its copy brought up to date first when it is older: ``reopen_advice``) or one still answering
+    another request (``BUSY``); '' otherwise, and always while no registration of this installation is on
+    (connecting adds it)."""
     row = c.first(_summaries("AND conversation_id = ?", (conversation_id,), 1)) if _ID.fullmatch(
         str(conversation_id or "")) else None
     if not row:
-        return None, c.SESSION_NOT_FOUND
+        return None, c.SESSION_NOT_FOUND, ""
     if row.get("killed"):
-        return None, c.SESSION_CLOSED
+        return None, c.SESSION_CLOSED, ""
     if int(row.get("step_count") or 0) == 0:
-        return None, c.SESSION_NOT_STARTED
-    if not connected(state_dir):
-        return None, c.ADAPTER_NOT_CONNECTED
-    return row, ""
+        return None, c.SESSION_NOT_STARTED, ""
+    from . import connect  # built on this module, so asked at call time
+    if not connect.sidecar_registered(state_dir):  # not this installation's switched-on sidecar
+        return None, c.ADAPTER_NOT_CONNECTED, ""
+    state, launch = _launch_state(state_dir)
+    if state == "ready" and launch:
+        return {**row, "_launch": launch}, "", ""
+    why = reopen_advice(state_dir) if state == "outdated" else BUSY if state == "busy" else ""
+    return None, c.ADAPTER_NOT_CONNECTED, f"{why}; nothing was sent" if why else ""
 
 
 def watermark(row: dict) -> dict:
@@ -222,29 +303,78 @@ def _file(path: pathlib.Path) -> Optional[list]:
 
 def send(row: dict, text: str, *, room: str, state_dir: pathlib.Path, corr_id: str, epoch: str,
          timeout: float = 30.0) -> tuple[str, str]:
-    """One request to the sidecar, which sends only after the watcher grants ``corr_id`` of ``epoch``. The letter
-    leaves this process only after the listener proved the sidecar's secret (``fence.exchange``)."""
-    request = {"op": "send", "conversation_id": row["conversation_id"], "text": text, "corr_id": corr_id,
-               "epoch": epoch, "title": f"Message from Ouroboros ({room})"[:120]}
-    fence = c.fence()
+    """One request to the sidecar, which sends only after the watcher grants ``corr_id`` of ``epoch``, and only to the
+    launch ``target`` proved ready (``row["_launch"]``): a fresh reading of the bridge file may confirm that launch
+    but never choose another, and the letter leaves this process only to that port after it proved that secret
+    (``fence.exchange``). Only a refusal before ``agentapi`` started is ``failed`` or not connected; after it started,
+    anything but a confirmed receipt is ``sent_unconfirmed``. Details carry codes, never the program's words, the
+    letter or an exception's text."""
+    fence, conv, launch = c.fence(), str(row["conversation_id"]), row.get("_launch")
+    if not launch:
+        return c.ADAPTER_NOT_CONNECTED, "no Antigravity sidecar launch was chosen for this chat; nothing sent"
     try:
-        port, secret = _bridge(state_dir)
-    except (OSError, ValueError, KeyError, TypeError) as exc:
-        return c.ADAPTER_NOT_CONNECTED, f"Antigravity sidecar not running ({exc}); nothing sent"
+        now = _bridge(state_dir)
+    except (OSError, ValueError, LookupError, TypeError):
+        return c.ADAPTER_NOT_CONNECTED, "the Antigravity sidecar stopped after the chat was chosen; nothing sent"
+    if (now[0], now[2]) != (launch[0], launch[2]) or not hmac.compare_digest(now[1].encode(), launch[1].encode()):
+        return c.ADAPTER_NOT_CONNECTED, ("Antigravity started its sidecar again after the chat was chosen; "
+                                         "verify the new connection; nothing sent")
+    request = {"op": "send", "conversation_id": conv, "text": text, "corr_id": corr_id, "epoch": epoch,
+               "title": f"Message from Ouroboros ({room})"[:120], "protocol": SIDECAR_PROTOCOL}
     try:
-        answer = fence.exchange(port, secret, request, timeout)
-    except fence.NotDisclosed as exc:
-        return c.ADAPTER_NOT_CONNECTED, f"Antigravity sidecar not reachable ({exc}); nothing sent"
+        answer = fence.exchange(launch[0], launch[1], request, timeout)
+    except fence.Silent:
+        return c.ADAPTER_NOT_CONNECTED, f"{BUSY}; nothing sent"
+    except fence.NotDisclosed:
+        return c.ADAPTER_NOT_CONNECTED, "the Antigravity sidecar did not prove itself; nothing sent"
     except (OSError, ValueError):  # the request may have reached the sidecar; no receipt
         return c.SENT_UNCONFIRMED, "no complete sidecar receipt; the letter may have arrived; not resent"
-    if answer.get("ok"):  # agentapi took the letter; the chat's own record of it (``_ours``) is still to come
-        return c.DELIVERED_WAITING, "agentapi accepted the letter; not yet seen in the chat: " + c.redact(
-            answer.get("detail") or "no detail", 300)
-    if answer.get("refused"):  # the grant was refused before agentapi ran: nothing was sent
-        return c.ADAPTER_NOT_CONNECTED, c.redact(answer.get("detail"), 400)
-    if answer.get("outcome_unknown") is True:
-        return c.SENT_UNCONFIRMED, c.redact(answer.get("detail") or "agentapi outcome unknown; not resent", 400)
-    return c.FAILED, c.redact(answer.get("detail") or "agentapi send-message refused", 400)
+    if answer.get("ok") is True and answer.get("outcome") == "accepted":  # the chat's own record is read after it
+        return c.DELIVERED_WAITING, f"agentapi accepted the letter ({_said(answer)})"
+    if answer.get("refused") is True:  # the grant was refused before agentapi ran: nothing was sent
+        return c.ADAPTER_NOT_CONNECTED, ("Ouroboros did not grant this letter (stopped, Panic, skill off or a stale "
+                                         "request); nothing sent")
+    if answer.get("outcome") == "not_started":
+        if answer.get("code") == "cmd_wrapper":
+            return c.UNSUPPORTED, WRAPPER
+        return c.FAILED, f"agentapi could not be started ({_said(answer)}); nothing sent"
+    return c.SENT_UNCONFIRMED, f"agentapi gave no confirmed receipt ({_said(answer)}); the letter may have arrived; " \
+                               "not resent"
+
+
+def verify_chat(conversation_id: str, state_dir: pathlib.Path, epoch: str, *, may_act: Callable[[], bool]) -> dict:
+    """Whether the sidecar Antigravity runs now, of this version, finds one exact chat as a root conversation
+    (``agentapi get-conversation-metadata``, on the watcher's grant): ``{"visible", "code", "mode"?}`` and, when
+    visible, the ``verification_ref`` a send may carry to go only through this launch. Nothing of the chat's metadata
+    is returned; a refusal says nothing was asked. ``may_act`` (the call's Stop, Panic and admission) is asked last,
+    after the pings, immediately before the look (``not_asked``)."""
+    conv = str(conversation_id or "")
+    if not _ID.fullmatch(conv):
+        return {"visible": False, "code": "invalid_session_id"}
+    state, snapshot = _launch_state(state_dir)
+    if state == "outdated":
+        return {"visible": False, "code": "outdated_sidecar", "note": f"{reopen_advice(state_dir)}; nothing was asked"}
+    if state == "busy":
+        return {"visible": False, "code": "sidecar_busy", "note": f"{BUSY}; nothing was asked"}
+    if snapshot is None:
+        return {"visible": False, "code": "sidecar_not_running"}
+    if not may_act():  # read last: the watcher's and the sidecar's pings before it take seconds
+        return {"visible": False, "code": "not_asked"}
+    fence = c.fence()
+    request = {"op": "verify", "conversation_id": conv, "epoch": epoch, "protocol": SIDECAR_PROTOCOL}
+    try:
+        answer = fence.exchange(snapshot[0], snapshot[1], request, 20.0)
+    except fence.Silent:
+        return {"visible": False, "code": "sidecar_busy", "note": f"{BUSY}; nothing was asked"}
+    except fence.NotDisclosed:
+        return {"visible": False, "code": "sidecar_not_running"}
+    except (OSError, ValueError):
+        return {"visible": False, "code": "no_receipt"}
+    code, mode = str(answer.get("code") or ""), str(answer.get("mode") or "")
+    found = {"code": code if _CODE.fullmatch(code) else "no_code", **({"mode": mode} if _CODE.fullmatch(mode) else {})}
+    if answer.get("ok") is True and code == "root_conversation":
+        return {"visible": True, **found, "verification_ref": launch_ref(snapshot[1], conv)}
+    return {"visible": False, **found}
 
 
 def _ours(row: dict, mark: dict) -> bool:
@@ -254,10 +384,10 @@ def _ours(row: dict, mark: dict) -> bool:
     if row.get("type") != "SYSTEM_MESSAGE" or row.get("source") != "SYSTEM":
         return False
     content = str(row.get("content") or "")
-    if "<SYSTEM_MESSAGE>" in content:
-        wrapped = _WRAPPED.fullmatch(content)
-        return bool(wrapped and wrapped.group("sender") == "system" and c.is_our_letter(wrapped.group("body"), mark))
-    return c.is_our_letter(content, mark)
+    if c.is_our_letter(content, mark):  # exactly the letter, even one whose own text names the wrapper's tag
+        return True
+    wrapped = _WRAPPED.fullmatch(content) if "<SYSTEM_MESSAGE>" in content else None
+    return bool(wrapped and wrapped.group("sender") == "system" and c.is_our_letter(wrapped.group("body"), mark))
 
 
 def _anothers_input(row: dict, mark: dict) -> bool:

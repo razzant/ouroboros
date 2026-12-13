@@ -395,7 +395,7 @@ def test_a_disable_inside_the_callers_lock_asks_no_sidecar_and_starts_no_python(
 
     def forbidden(*_args, **_kwargs):
         raise AssertionError("not under the lock")
-    monkeypatch.setattr(cn.antigravity, "bridge_ready", forbidden)
+    monkeypatch.setattr(cn.antigravity, "bridge_state", forbidden)
     monkeypatch.setattr(cn, "hook_interpreter", forbidden)
     with cn.connection_lock(state):  # the caller's save, removal and withdrawal are one step
         for target in BOTH:
@@ -1110,7 +1110,8 @@ def test_the_hook_road_a_listing_shows_is_the_one_a_send_would_take(cn, home, tm
 
 def test_antigravity_sends_only_through_its_own_registered_and_switched_on_sidecar(cn, home, tmp_path, monkeypatch):
     ag, state = cn.antigravity, tmp_path / "state"
-    monkeypatch.setattr(ag, "bridge_ready", lambda _state: True)  # a sidecar answers all along
+    monkeypatch.setattr(ag, "bridge_state", lambda *_: "ready")  # a sidecar answers all along
+    monkeypatch.setattr(ag, "_bridge", lambda _: (1, "test-secret", 2))
     ag.app_dir().mkdir(parents=True)
     with contextlib.closing(sqlite3.connect(ag.app_dir() / "conversation_summaries.db")) as conn, conn:
         conn.execute("CREATE TABLE conversation_summaries (conversation_id TEXT, title TEXT, preview TEXT, step_count"
@@ -1120,7 +1121,7 @@ def test_antigravity_sends_only_through_its_own_registered_and_switched_on_sidec
                      "'CASCADE_RUN_STATUS_IDLE', 0, 0, 0, '')")
 
     def sendable(expected):
-        assert cn.sidecar_registered(state) is expected and ag.connected(state) is expected
+        assert cn.sidecar_registered(state) is expected
         assert ag.discover(state)["sessions"][0]["send_capable"] is expected
         assert (ag.target("agy-1", state)[1] == "") is expected
     sendable(False)  # answering is not being registered
@@ -1149,7 +1150,8 @@ def _sidecar_letter(service, epoch):
                                 return_to={"chat_id": 1}, origin_task_id="abcd1234", room="Main",
                                 pre_send_watermark={}, hop=1, expires_at="2999-01-01T00:00:00+00:00",
                                 idempotency_key="", call_ref="")["corr_id"]
-    return corr, {"op": "grant", "epoch": epoch, "corr_id": corr, "kind": "sidecar", "session_id": "agy-1"}
+    return corr, {"op": "grant", "epoch": epoch, "corr_id": corr, "kind": "sidecar", "session_id": "agy-1",
+                  "protocol": 2}
 
 
 def test_a_letter_prepared_for_a_closed_epoch_is_never_admitted(cn, home, tmp_path):
@@ -1169,7 +1171,7 @@ def test_a_letter_prepared_for_a_closed_epoch_is_never_admitted(cn, home, tmp_pa
     assert service._grant(grant, service.secret)["ok"] is False  # switched off in Antigravity: no ping asked
     assert not service.outbox.get(corr).get("granted_at")
     cn.run_action("antigravity_sidecar", "enable", state)  # the person switches it on again
-    assert service._grant(grant, service.secret) == {"ok": True} and service.outbox.get(corr)["granted_at"]
+    assert service._grant(grant, service.secret)["ok"] is True and service.outbox.get(corr)["granted_at"]
     other = importlib.import_module("desktop_agents.lib.service").Service(state)  # a tool call's own Service
     corr, _ = _sidecar_letter(other, "e-now")
     assert other.epoch == "" and other._admit("antigravity_sidecar", corr, authority_epoch="e-now") is None

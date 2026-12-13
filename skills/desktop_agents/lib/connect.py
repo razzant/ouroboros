@@ -52,8 +52,8 @@ SKILL_DIR = pathlib.Path(__file__).resolve().parents[1]
 ENTRY_FILES = ("cursor_hook.py", "antigravity_sidecar.py", "fence.py")
 FILES = SKILL_OUTSIDE_SETTINGS["desktop_agents"]  # each target's files under the person's home
 TARGETS = tuple(FILES)
-_HOOK_IMPORTS = ("import hashlib, hmac, json, os, pathlib, re, secrets, shutil, signal, socket, subprocess, sys, "
-                 "time")  # everything the hooks import
+_HOOK_IMPORTS = ("import contextlib, hashlib, hmac, json, os, pathlib, re, secrets, shutil, signal, socket, "
+                 "subprocess, sys, time")  # everything the hooks import
 _PS_QUOTES = "'\u2018\u2019\u201a\u201b"  # every character PowerShell reads as a single quote
 LOCK_WAIT_SEC = 5.0  # a change takes milliseconds; a call that would wait longer gives up unchanged
 
@@ -278,7 +278,7 @@ def entry_dir(state_dir: pathlib.Path) -> pathlib.Path:
     return pathlib.Path(state_dir).resolve() / COPIES
 
 
-def _outdated(state_dir: pathlib.Path) -> list:
+def outdated_copies(state_dir: pathlib.Path) -> list:
     """The copies in ``entry/`` that are not this version's hooks, each with its new bytes."""
     copies = [(entry_dir(state_dir) / name, (SKILL_DIR / "hooks" / name).read_bytes()) for name in ENTRY_FILES]
     return [(dest, data) for dest, data in copies if not dest.is_file() or dest.read_bytes() != data]
@@ -287,7 +287,7 @@ def _outdated(state_dir: pathlib.Path) -> list:
 def install_entrypoints(state_dir: pathlib.Path, may_act: Optional[Callable[[], bool]] = None) -> bool:
     """Bring the copies in ``entry/`` to this version's hooks, each put in place only while ``may_act`` allows it;
     True when something was written. A start finishes what a Stop left between two copies (``repair``)."""
-    outdated = _outdated(state_dir)
+    outdated = outdated_copies(state_dir)
     for dest, data in outdated:
         dest.parent.mkdir(parents=True, exist_ok=True)
         tmp = dest.with_name(f"{dest.name}.{uuid.uuid4().hex}.tmp")
@@ -661,9 +661,12 @@ def _as_written(state_dir: pathlib.Path, current: dict) -> bool:
 
 
 def sidecar_status(state_dir: pathlib.Path) -> dict:
-    """``_sidecar_files``, and whether the sidecar Antigravity runs answers now."""
-    facts = _sidecar_files(state_dir)
-    return facts if "error" in facts else {**facts, "socket_ready": antigravity.bridge_ready(state_dir)}
+    """``_sidecar_files``, whether its sidecar answers now, and while it is on ``reopen`` (older) or ``busy``."""
+    bridge = "" if "error" in (facts := _sidecar_files(state_dir)) else antigravity.bridge_state(state_dir)
+    held = {"outdated": "reopen", "busy": "busy"}.get(bridge) if (  # on: by the one reading of the files above
+        facts["enabled"] or facts.get("stale") or "note" in facts) else None
+    return facts if not bridge else {**facts, "socket_ready": bridge == "ready", **(
+        {held: antigravity.reopen_advice(state_dir) if held == "reopen" else antigravity.BUSY} if held else {})}
 
 
 def sidecar_registered(state_dir: pathlib.Path) -> bool:
@@ -809,7 +812,7 @@ def repair(state_dir: pathlib.Path, *, may_act: Optional[Callable[[], bool]] = N
         found = {target: read(state_dir) for target, read in facts.items()}
         return {target: now for target, now in found.items() if now["enabled"] or now.get("stale")}
     try:
-        if active() and _outdated(state_dir):
+        if active() and outdated_copies(state_dir):
             with connection_lock(state_dir):
                 _admit(may_act)
                 if active():  # as it stands under the lock: meanwhile someone may have taken it out or turned it off
@@ -991,7 +994,7 @@ def run_action(target: str, action: str, state_dir: pathlib.Path, *, may_act: Op
     except (OSError, ValueError) as exc:  # a ConnectError wrote nothing; a PartialChange's words name what it wrote
         return {"status": "failed", "target": target, "action": action, "error": str(exc),
                 "changed": bool(getattr(exc, "changed", False))}
-    note = ""
-    if target == "antigravity_sidecar" and action == "enable" and not result.get("socket_ready"):
-        note = "Antigravity loads the sidecar by itself within a few seconds; run verify to confirm."
+    loaded = any(result.get(k) for k in ("socket_ready", "reopen", "busy"))  # a launch is there, busy or not: no hint
+    note = "" if loaded or (target, action) != ("antigravity_sidecar", "enable") else (
+        "Antigravity loads the sidecar by itself within a few seconds; run verify to confirm.")
     return {"status": "ok", "target": target, "action": action, **result, **({"note": note} if note else {})}
