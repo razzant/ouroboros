@@ -13,6 +13,7 @@ Reads union bounded room/task/owner probes; Main excludes Project rooms; below-i
 Separate from current.sqlite waits: store errors, thread handles and header lock tier (PERSIST+FULL/gated WAL).
 ``dialogue_import`` owns cutover, frozen archives and rollback export; text revisions retain all other facts.
 A row's provider thread keeps each element once (``shared``); a reader that consumes it reads it whole.
+A version-4 file may keep a progress row's line as one zlib stream: this body reads it (``body_text``), writes none.
 """
 
 from __future__ import annotations
@@ -26,6 +27,7 @@ import pathlib
 import re
 import sqlite3
 import uuid
+import zlib
 from typing import Any, Callable, Dict, Iterable, Iterator, List, NamedTuple, Optional, Tuple
 
 from ouroboros import room_messages, shared_values, store, store_empty, store_timing
@@ -39,8 +41,9 @@ log = logging.getLogger(__name__)
 STORE_REL = pathlib.Path("state/dialog.sqlite")
 LOCK_NAME = "dialog.lock"  # the name tier's one lock around every access
 IMPORT_LOCK_NAME = "dialog_import.lock"  # creation, cutover, tier changes
-SCHEMA_VERSION = 2  # the file's ``user_version``; a file of any version but these two is refused, never replaced
+SCHEMA_VERSION = 2  # meta.schema_version and the baseline user_version
 SHARED_VERSION = 3  # the same file while a row holds its provider thread by reference: a body that reads none refuses it
+PACKED_VERSION = 4  # the same file where a progress row may be one zlib stream (``body_text``); ``dialogue_unpack`` lowers it
 STREAMS = ("chat", "progress")
 LIVE_REL = {"chat": pathlib.Path("logs/chat.jsonl"), "progress": pathlib.Path("logs/progress.jsonl")}  # the frozen chains
 WAIT_SEC = store.STORE_WAIT_SEC
@@ -163,6 +166,29 @@ def decode(body: str) -> Dict[str, Any]:
     return value if isinstance(value, dict) else {}
 
 
+def body_text(record: Any) -> str:
+    """A stored row's exact line, no newline (a ``_page`` record carries a BLOB as ``body_hex``). A packed progress row
+    keeps it as one complete zlib stream of its UTF-8 JSON object, ``length`` its bytes + 1, no ``ROW_SHA_KEY``; any
+    other BLOB (damage, a trailing or longer stream, another stream's, a line break, other JSON) is ``StoreLost``."""
+    body = record["body"]
+    if isinstance(body, str):
+        return body
+    length, where = record["length"], f"dialogue row {record['stream']}:{record['seq']}"
+    if record["stream"] != "progress" or type(length) is not int or length < 2:
+        raise StoreLost(f"{where}: invalid packed body stream or length")
+    inflate = zlib.decompressobj()
+    try:  # bounded by the row's own length: a longer stream never inflates whole
+        raw = inflate.decompress(bytes.fromhex(record["body_hex"]) if body is None else body, length)
+        text = raw.decode("utf-8")
+        value = json.loads(text)
+    except (zlib.error, ValueError, RecursionError, TypeError, LookupError, OverflowError) as exc:
+        raise StoreLost(f"{where}: packed body unreadable ({exc})") from exc
+    if (not inflate.eof or inflate.unused_data or len(raw) + 1 != length or b"\n" in raw or b"\r" in raw
+            or not isinstance(value, dict) or ROW_SHA_KEY in value):
+        raise StoreLost(f"{where}: packed body is not its progress line")
+    return text
+
+
 def _typed(exc: sqlite3.Error) -> StoreError:
     if isinstance(exc, sqlite3.OperationalError) and store.busy(exc):
         error = StoreBusy(f"dialogue store busy: {exc}{store_timing.busy_note(exc)}", reason="contention")
@@ -197,19 +223,17 @@ def _tier(root: pathlib.Path, identity: Optional[tuple] = None) -> str:
 
 
 def _open(path: pathlib.Path, tier: str, **kwargs: Any) -> sqlite3.Connection:
-    """``store.connect`` plus the schema gate: the header's ``user_version`` is this body's
-    ``SCHEMA_VERSION`` or ``SHARED_VERSION`` or the file is refused typed (``StoreLost``) -- there is
-    no migration of a dialogue store; it is never replaced either."""
+    """``store.connect`` plus the schema gate: a header ``user_version`` this body does not read (``SCHEMA_VERSION``
+    to ``PACKED_VERSION``) is refused typed (``StoreLost``); a dialogue store is never migrated or replaced."""
     conn = store.connect(path, tier, **kwargs)
     try:
-        version = int(conn.execute("PRAGMA user_version").fetchone()[0])
-    except sqlite3.Error:
+        version = conn.execute("PRAGMA user_version").fetchone()[0]
+        if version not in (SCHEMA_VERSION, SHARED_VERSION, PACKED_VERSION):
+            raise StoreLost(f"dialogue store schema {version}, this body reads {SCHEMA_VERSION} to {PACKED_VERSION}, "
+                            f"never replaced: {path}")
+    except (sqlite3.Error, StoreLost):
         conn.close()
         raise
-    if version not in (SCHEMA_VERSION, SHARED_VERSION):
-        conn.close()
-        raise StoreLost(f"dialogue store schema {version}, this body reads {SCHEMA_VERSION} and {SHARED_VERSION}, "
-                        f"never replaced: {path}")
     return conn
 
 
@@ -521,10 +545,10 @@ def _unstamped(row: Dict[str, Any], *also: str) -> Dict[str, Any]:
 # A body reads such rows only when its copy of this module names ``THREAD_FORMAT`` (``store_switch.switch_needs``
 # looks for it): before a body that does not takes the file, every row held by reference is written whole again,
 # from its stream's first one (``SHARED_FROM``, set by ``append``; ``dialogue_import.expand_for_older_body``).
-# Until then the header says ``SHARED_VERSION``, set with the first such row, which a body that reads none refuses
-# typed: an expansion that failed or never ran leaves a refusal, never a thread of references.
+# While references remain the header is at least ``SHARED_VERSION``: a body without support refuses it typed.
+# ``PACKED_VERSION`` (4) survives thread expansion and falls only on explicit unpack.
 SHARED_DDL = "CREATE TABLE IF NOT EXISTS shared (sha256 TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID"
-THREAD_FORMAT = "dialogue_shared_v2"  # v2: the header says SHARED_VERSION while such a row remains
+THREAD_FORMAT = "dialogue_shared_v2"  # thread capability marker, not the SQLite header version
 SHARED_FROM = "shared_from:"  # + stream: the meta key of the coordinate of the stream's first row held by reference
 _MARKER = re.compile(rb', "\$row_sha256": "[0-9a-f]{64}"\}\Z')
 
@@ -636,12 +660,13 @@ def whole_rows(root: Any, rows: Iterable["Row"]) -> List["Row"]:
 def release_shared_version(root: Any) -> int:
     """The header back to ``SCHEMA_VERSION`` once no stream marks a row held by reference (``SHARED_FROM``: the
     rollback expansion removes a stream's mark with its last such row written whole), so a body that reads no
-    reference opens the file again; a mark still held keeps ``SHARED_VERSION``. Returns the version."""
+    reference opens the file again; a mark still held keeps ``SHARED_VERSION``, and ``PACKED_VERSION`` is the unpack's
+    (``dialogue_unpack``) to lower. Returns the version."""
     with transaction(root, write=True) as conn:
         held = conn.execute(f"SELECT 1 FROM meta WHERE key IN ({','.join('?' * len(STREAMS))}) LIMIT 1",
                             [SHARED_FROM + stream for stream in STREAMS]).fetchone()
         version = int(conn.execute("PRAGMA user_version").fetchone()[0])
-        if held is None and version != SCHEMA_VERSION:
+        if held is None and version == SHARED_VERSION:
             conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             version = SCHEMA_VERSION
         return version
@@ -689,7 +714,7 @@ def append(root: Any, stream: str, row: Dict[str, Any], *, dispatch: Optional[Di
             for existing in conn.execute(
                 f"{_SELECT} INDEXED BY dialogue_room_ts WHERE stream=? AND chat_id IS ? AND ts=?",
                 (stream, columns["chat_id"], columns["ts"])):
-                if source_row_id(_unstamped(whole_body(conn, existing["body"]), "reply_attempt")) in same:
+                if source_row_id(_unstamped(whole_body(conn, body_text(existing)), "reply_attempt")) in same:
                     return _receipt(conn, existing)
         if named or notice:
             notice_scope = (columns["direction"], "project_notice") if notice else ()
@@ -723,7 +748,7 @@ def append(root: Any, stream: str, row: Dict[str, Any], *, dispatch: Optional[Di
             conn.execute(SHARED_DDL)
             conn.executemany("INSERT OR IGNORE INTO shared (sha256, value) VALUES (?, ?)", sorted(parts.items()))
             conn.execute("INSERT OR IGNORE INTO meta (key, value) VALUES (?, ?)", (SHARED_FROM + stream, json.dumps(seq)))
-            if conn.execute("PRAGMA user_version").fetchone()[0] != SHARED_VERSION:
+            if conn.execute("PRAGMA user_version").fetchone()[0] < SHARED_VERSION:  # PACKED_VERSION stays
                 conn.execute(f"PRAGMA user_version = {SHARED_VERSION}")
         for chat in others:
             touch_room(conn, chat, None, columns["ts"], 1)
@@ -755,7 +780,7 @@ def revise_text(root: Any, stream: str, seq: int, text: str) -> Dict[str, Any]:
         existing = conn.execute(f"{_SELECT} WHERE stream=? AND seq=?", (stream, seq)).fetchone()
         if existing is None:
             raise ValueError("dialogue row missing for text revision")
-        row = decode(existing["body"])
+        row = decode(body_text(existing))
         resolve = _parts(conn, thread_references(_thread(row))) if ROW_SHA_KEY in row else None
         if row.get("text") != text:
             row["text"] = text
@@ -775,8 +800,8 @@ def revise_text(root: Any, stream: str, seq: int, text: str) -> Dict[str, Any]:
 
 def _receipt(conn: sqlite3.Connection, existing: sqlite3.Row) -> Receipt:
     """The receipt of a row already stored: its row as written (``whole_body``), as a fresh receipt's is."""
-    return Receipt(existing["stream"], existing["seq"], whole_body(conn, existing["body"]), True, existing["dispatch"],
-                   existing["length"])
+    return Receipt(existing["stream"], existing["seq"], whole_body(conn, body_text(existing)), True,
+                   existing["dispatch"], existing["length"])
 
 
 def append_quietly(root: Any, stream: str, row: Dict[str, Any], **kwargs: Any) -> Optional[Receipt]:
@@ -954,9 +979,9 @@ def row_at(root: Any, stream: str, seq: int) -> Optional[Row]:
     return rows_at(root, stream, [seq]).get(int(seq))
 
 
-_PAGE = ("SELECT json_group_array(json_object('stream',stream,'seq',seq,'body',body,'dispatch',dispatch,"
-         "'dispatch_input',dispatch_input,'length',length)) FROM (SELECT stream, seq, body, dispatch, dispatch_input, "
-         "length FROM dialogue ")
+_PAGE = ("SELECT json_group_array(json_object('stream',stream,'seq',seq,'body',CASE WHEN typeof(body)='text' THEN body "
+         "END,'body_hex',CASE WHEN typeof(body)='blob' THEN hex(body) END,'dispatch',dispatch,'dispatch_input',"
+         "dispatch_input,'length',length)) FROM (SELECT stream,seq,body,dispatch,dispatch_input,length FROM dialogue ")
 
 
 def _page(conn: sqlite3.Connection, where: str, params: Tuple[Any, ...]) -> str:
@@ -970,21 +995,19 @@ def _decoded(*pages: str) -> List[Dict[str, Any]]:
     return sorted((record for page in pages for record in json.loads(page)), key=lambda record: record["seq"])
 
 
+def _pages_at(conn: sqlite3.Connection, stream: str, seqs: List[int], size: int = 500) -> List[str]:
+    """The rows of ``stream`` at ``seqs`` as ``_page`` captures: one statement, and ONE step, per ``size``
+    coordinates (``size`` + 1 parameters each)."""
+    return [_page(conn, f"WHERE stream=? AND seq IN ({','.join('?' * len(chunk))})", (stream, *chunk))
+            for chunk in (seqs[start:start + size] for start in range(0, len(seqs), size))]
+
+
 def rows_at(root: Any, stream: str, seqs: Iterable[int]) -> Dict[int, Row]:
     """The rows at many coordinates in one read (a statement per 500): each row found, by coordinate."""
-    wanted, pages = sorted({int(seq) for seq in seqs}), []
+    wanted = sorted({int(seq) for seq in seqs})
     with transaction(root, write=False) as conn:
-        for start in range(0, len(wanted), 500):
-            chunk = wanted[start:start + 500]
-            pages.append(_page(conn, f"WHERE stream=? AND seq IN ({','.join('?' * len(chunk))})", (stream, *chunk)))
+        pages = _pages_at(conn, stream, wanted)
     return {record["seq"]: _row(record) for record in _decoded(*pages)}
-
-
-def rows_between(root: Any, stream: str, lower: int, upper: int) -> List[Row]:
-    """Every row with ``lower <= seq < upper`` in order (a frozen page replayed by its coordinates)."""
-    with transaction(root, write=False) as conn:
-        page = _page(conn, "WHERE stream=? AND seq>=? AND seq<?", (stream, lower, upper))
-    return [_row(record) for record in _decoded(page)]
 
 
 def rows_after(root: Any, stream: str, seq: int, *, limit: int = 1000) -> List[Row]:
@@ -1172,11 +1195,7 @@ def _probe(conn: sqlite3.Connection, stream: str, keys: Iterable[Tuple[str, Any]
         chosen = within_bytes(conn, stream, chosen, max_bytes)
     # Python 3.10 has no getlimit; 999 is the default variable limit at our SQLite 3.24 floor.
     variables = conn.getlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER) if hasattr(conn, "getlimit") else 999
-    pages = []
-    for start in range(0, len(chosen), variables - 1):
-        batch = chosen[start:start + variables - 1]
-        pages.append(_page(conn, f"WHERE stream=? AND seq IN ({','.join('?' for _ in batch)})", (stream, *batch)))
-    return chosen, pages
+    return chosen, _pages_at(conn, stream, chosen, variables - 1)
 
 
 def _probe_seqs(conn: sqlite3.Connection, stream: str, keys: Iterable[Tuple[str, Any]], *, before: Optional[int],
@@ -1225,18 +1244,6 @@ def _probe_seqs(conn: sqlite3.Connection, stream: str, keys: Iterable[Tuple[str,
     return found
 
 
-def room_candidates(root: Any, stream: str, chat_id: int, *, tasks: Iterable[str] = (), origins: Iterable[str] = (),
-                    before: Optional[int] = None, lower: int = 0, limit: int = 200) -> List[Row]:
-    """A room's possible rows, newest first (``project_dialogue.room_membership`` decides each):
-    the rows written to its chat, every row of a task the room rule can place in it (by task,
-    parent or root id) and the owner rows its bindings name (``origin`` = ``<chat>:<client id>``)."""
-    keys: List[Tuple[str, Any]] = [("chat_id", int(chat_id))]
-    for task in tasks:
-        keys.extend((("task_id", task), ("parent_task_id", task), ("root_task_id", task)))
-    keys.extend(("origin", origin) for origin in origins)
-    return probe_rows(root, stream, keys, before=before, lower=lower, limit=limit)
-
-
 def first_room_row(root: Any, chat_id: int, client_message_id: str) -> Optional[Row]:
     """The named physical row if it opens this room's known history. This optional witness never waits."""
     if not present(root):
@@ -1252,24 +1259,6 @@ def first_room_row(root: Any, chat_id: int, client_message_id: str) -> Optional[
             return None
         record = conn.execute(f"{_SELECT} WHERE stream='chat' AND seq=?", (row["seq"],)).fetchone()
     return _row(record)
-
-
-def main_candidates(root: Any, stream: str, *, exclude_chats: Iterable[int], pinned_kinds: Iterable[str] = (),
-                    before: Optional[int] = None, lower: int = 0, limit: int = 200) -> List[Row]:
-    """Main's possible rows, newest first: the rows of every chat no Project owns (the rooms the
-    store knows minus ``exclude_chats``, plus rows without a chat id) and the Project rows of the
-    kinds Main mirrors (``pinned_kinds``: its questions)."""
-    excluded = {int(chat) for chat in exclude_chats}
-    with transaction(root, write=False) as conn:
-        chats = [record["chat_id"] for record in conn.execute("SELECT chat_id FROM rooms ORDER BY chat_id")
-                 if record["chat_id"] not in excluded]
-        keys: List[Tuple[str, Any]] = [("chat_id", chat) for chat in chats] + [("chat_id", None)]
-        if stream == "chat":
-            keys.extend(("telegram_inbound_chat", chat) for chat in excluded)
-            keys.append(("appearance", "room:1"))
-        keys.extend(("kind", kind) for kind in pinned_kinds)
-        probed = _probe(conn, stream, keys, before=before, lower=lower, limit=limit, newest_first=True)
-    return _probed(*probed)
 
 
 def task_rows(root: Any, task_ids: Iterable[str], *, stream: str, after: int = -1,
@@ -1381,7 +1370,6 @@ def legacy_candidates_of(root: Any, pairs: Iterable[Tuple[str, int]]) -> Dict[Tu
     of addresses, then of rows, in ONE step each, as ``_page`` reads a page)."""
     wanted = sorted({(str(gen), int(line)) for gen, line in pairs if gen and line})
     seqs: Dict[Tuple[str, int], List[int]] = {}
-    pages = []
     with transaction(root, write=False) as conn:
         for start in range(0, len(wanted), 250):
             chunk = wanted[start:start + 250]
@@ -1390,10 +1378,7 @@ def legacy_candidates_of(root: Any, pairs: Iterable[Tuple[str, int]]) -> Dict[Tu
                                   [value for pair in chunk for value in pair]).fetchone()[0]
             for gen, line, seq in json.loads(listed or "[]"):
                 seqs.setdefault((gen, line), []).append(seq)
-        found = sorted({seq for listed in seqs.values() for seq in listed})
-        for start in range(0, len(found), 500):
-            chunk = found[start:start + 500]
-            pages.append(_page(conn, f"WHERE stream='chat' AND seq IN ({','.join('?' * len(chunk))})", tuple(chunk)))
+        pages = _pages_at(conn, "chat", sorted({seq for listed in seqs.values() for seq in listed}))
     rows = {record["seq"]: _row(record) for record in _decoded(*pages)}
     return {pair: [rows[seq] for seq in sorted(seqs.get(pair, ())) if seq in rows] for pair in wanted}
 

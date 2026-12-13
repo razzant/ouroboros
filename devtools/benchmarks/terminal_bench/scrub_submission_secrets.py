@@ -37,7 +37,8 @@ secret survives in any persisted form. Secret values are never printed.
 Fail-closed: an ``--env-passthrough`` value that cannot be swept safely (too
 short, or not credential-shaped, so replacing it could rewrite unrelated text)
 aborts the run BEFORE anything is modified — refusing to produce a submission is
-correct, uploading a maybe-scrubbed tree is not.
+correct, uploading a maybe-scrubbed tree is not. So does a ``dialog.sqlite`` that may
+keep rows neither pass reads (``packed_dialogue_stores``) or cannot be read at all.
 
 Usage:
     python scrub_submission_secrets.py --root <job_dir_copy> \
@@ -48,8 +49,13 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
+import shutil
+import sqlite3
+import stat
 import sys
+import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -68,6 +74,9 @@ EXTRA_SECRET_FIELDS = (
     "TELEGRAM_BOT_TOKEN",
 )
 MIN_SECRET_LEN = 8  # ignore trivially short values (avoid mass false rewrites)
+PACKED_DIALOGUE_VERSION = 4  # ``ouroboros.dialogue_store.PACKED_VERSION``: a progress row may be zlib-compressed
+UNPACKED_DIALOGUE_KEY = "progress_unpacked"  # ``ouroboros.dialogue_unpack.UNPACKED_KEY``: a store it rewrote
+DIALOGUE_FILES = ("dialog.sqlite", "dialog.sqlite-wal", "dialog.sqlite-journal", "dialog.sqlite-shm")
 
 
 def harbor_redacted_form(value: str) -> str:
@@ -264,6 +273,8 @@ def _sweep_file(path: Path, secrets: dict[str, str]) -> tuple[int, list[str]]:
     hits = [name for name, value in secrets.items() if value.encode() in raw]
     if not hits:
         return 0, []
+    if path.name in DIALOGUE_FILES:
+        return 0, hits  # SQLite files are not text, even when their bytes happen to decode as UTF-8
     try:
         text = raw.decode("utf-8")
     except UnicodeDecodeError:
@@ -277,6 +288,56 @@ def _sweep_file(path: Path, secrets: dict[str, str]) -> tuple[int, list[str]]:
         text = text.replace(value, f"<REDACTED:{name}>")
     path.write_text(text, encoding="utf-8")
     return replaced, []
+
+
+def packed_dialogue_stores(root: Path) -> list[str]:
+    """Each ``dialog.sqlite`` under ROOT that may hide a secret from a byte scan, judged on a private copy with its WAL
+    and journal (SQLite never opens the pack's files; the scratch is one store's files at a time), or that cannot be
+    read. The judgement covers what the copy reports, not raw residue: compressed bytes another writer left in the
+    free space or a journal of a store at 2 or 3 that ``dialogue_unpack`` never rewrote are not detected."""
+    found = []
+    for folder in sorted({p.parent for p in root.rglob("dialog.sqlite*") if p.name in DIALOGUE_FILES}):
+        path = folder / DIALOGUE_FILES[0]
+        member = path
+        try:
+            with tempfile.TemporaryDirectory() as work:
+                private = Path(work, path.name)
+                for name in DIALOGUE_FILES:
+                    member = folder / name
+                    try:
+                        info = member.lstat()
+                    except FileNotFoundError:
+                        if member == path:  # an orphan companion can itself carry packed pages
+                            raise
+                        continue
+                    if not stat.S_ISREG(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                        raise OSError("not a regular file of the pack")
+                    if name.endswith("-shm"):  # verify it is readable, but let SQLite rebuild its own WAL index
+                        with member.open("rb"):
+                            pass
+                    else:
+                        shutil.copyfile(member, Path(work, name))
+                member = path
+                with contextlib.closing(sqlite3.connect(private.as_uri() + "?mode=rw", uri=True)) as conn:
+                    reason = _opaque_rows(conn)
+        except (OSError, sqlite3.Error):
+            found.append(f"{member} (dialogue store unreadable)")
+        else:
+            if reason:
+                found.append(f"{path} ({reason})")
+    return found
+
+
+def _opaque_rows(conn: sqlite3.Connection) -> str:
+    """Why a byte sweep cannot vouch for this store's rows, or ''; a missing table raises (unreadable)."""
+    version = conn.execute("PRAGMA user_version").fetchone()[0]
+    if not 2 <= version < PACKED_DIALOGUE_VERSION:
+        return f"user_version {version}"
+    if conn.execute("SELECT 1 FROM dialogue WHERE typeof(body)<>'text' LIMIT 1").fetchone():
+        return "a dialogue body that is not text"
+    if conn.execute("SELECT 1 FROM meta WHERE key=?", (UNPACKED_DIALOGUE_KEY,)).fetchone():
+        return "unpacked: its free space and journals may still hold compressed rows"
+    return ""
 
 
 def main() -> int:
@@ -350,6 +411,17 @@ def main() -> int:
             print(f"  {link} -> {target} ({kind})", file=sys.stderr)
         print("  (nothing was modified. Replace each link with a real copy — "
               "`cp -aL`, or `tar --dereference` when building the pack — and re-run.)",
+              file=sys.stderr)
+        return 2
+
+    # A compressed row is the same silent non-coverage: the sweep cannot rewrite it and the
+    # verify pass cannot see into it, so such a store is refused before a byte is written.
+    packed = packed_dialogue_stores(root)
+    if packed:
+        print("REFUSING TO SCRUB: dialogue stores whose rows a byte sweep cannot read:", file=sys.stderr)
+        for line in packed:
+            print(f"  {line}", file=sys.stderr)
+        print("  (nothing was modified. Omit each such store with its -wal, -journal and -shm files.)",
               file=sys.stderr)
         return 2
 

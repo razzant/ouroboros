@@ -37,6 +37,8 @@ back to ``logs/<stream>.jsonl`` in the exact line format. Its coordinate map pre
 identity when revised bodies change physical spans; ``store_switch`` calls it before a root
 is handed to such a body. ``expand_for_older_body(root)`` writes every row held with its thread by
 reference as its exact line again, in the store, for a body that reads the file but not references.
+A packed progress row (``dialogue_store.PACKED_VERSION``) is exported as its line and holds no
+reference; only the offline ``dialogue_unpack`` stores it as text again.
 """
 
 from __future__ import annotations
@@ -407,11 +409,11 @@ def _continues_store(root: pathlib.Path, conn: Any, stream: str, segment: Dict[s
             first = handle.readline()
     except OSError:
         return False
-    stored = conn.execute("SELECT body, length FROM dialogue WHERE stream=? AND seq=?",
+    stored = conn.execute("SELECT stream, seq, body, length FROM dialogue WHERE stream=? AND seq=?",
                           (stream, segment["base"])).fetchone()
     line = next(iter(segment_rows(first, segment["base"])), None)
     return (stored is not None and line is not None and line.row is not None
-            and line.length == stored["length"] and line.row == ds.whole_body(conn, stored["body"]))
+            and line.length == stored["length"] and line.row == ds.whole_body(conn, ds.body_text(stored)))
 
 
 # --- importing segments ----------------------------------------------------------------------
@@ -789,10 +791,11 @@ def _export_stream(root: pathlib.Path, stream: str) -> Dict[str, Any]:
         upper = int(begun["to"]) if begun else int(marks["next_seq"])
         # The rows the files do not hold: appended after ``files_seq`` and not inside an imported segment, each
         # as the exact line it was written as (a provider thread held once is spliced back: ``ds.whole_line``).
-        records = [{"seq": record["seq"], "length": record["length"], "line": ds.whole_line(conn, record["body"])}
+        records = [{"seq": record["seq"], "length": record["length"], "line": ds.whole_line(conn, ds.body_text(record))}
                    for record in conn.execute(
-            "SELECT seq, length, body FROM dialogue WHERE stream=? AND seq>=? AND seq<? AND NOT EXISTS (SELECT 1 FROM import_ledger "
-            "WHERE import_ledger.stream=dialogue.stream AND state='done' AND base<=seq AND seq<base+size) ORDER BY seq",
+            "SELECT stream, seq, length, body FROM dialogue WHERE stream=? AND seq>=? AND seq<? AND NOT EXISTS "
+            "(SELECT 1 FROM import_ledger WHERE import_ledger.stream=dialogue.stream AND state='done' AND base<=seq "
+            "AND seq<base+size) ORDER BY seq",
             (stream, marks["files_seq"], upper)).fetchall()]
     data = b"".join(record["line"].encode("utf-8") + b"\n" for record in records)
     live = root / ds.LIVE_REL[stream]
@@ -892,7 +895,8 @@ def _expand_stream(root: pathlib.Path, stream: str, batch: int) -> Dict[str, Any
         with ds.transaction(root, write=True) as conn:
             lower = ds._meta(conn, key)
             records = [] if lower is None else conn.execute(
-                "SELECT seq, body FROM dialogue WHERE stream=? AND seq>=? AND instr(body, ?) > 0 ORDER BY seq LIMIT ?",
+                "SELECT seq, body FROM dialogue WHERE stream=? AND seq>=? AND typeof(body)='text' "
+                "AND instr(body, ?) > 0 ORDER BY seq LIMIT ?",
                 (stream, int(lower), needle, batch)).fetchall()
             for record in records:
                 line = ds.whole_line(conn, record["body"])
