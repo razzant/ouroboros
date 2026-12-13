@@ -276,11 +276,19 @@ def decision_lines(store: Any, decision: Mapping[str, Any]) -> List[str]:
     if decision.get("accepted"):
         return [f"accepted: {head} is accepted"]
     covers = target.get("covers") if isinstance(target.get("covers"), dict) else {}
-    notes = len([ref for ref in covers.get("rows") or () if str(ref).startswith("note:")])
-    rows = len(covers.get("rows") or ()) - notes
+    over = target.get("over") if kind == "telling" and isinstance(target.get("over"), dict) else {}
+    # A telling keeps what it stands over in ``over`` (rows and notes by ref a room, records by id); a page in ``covers``.
+    refs = [ref for held in (over.get("rooms") or {}).values() for ref in held] if over else list(covers.get("rows") or ())
+    notes = len([ref for ref in refs if str(ref).startswith("note:")])
+    rows = len(refs) - notes
     members = len(covers.get("member_ids") or ())
+    records = len(over.get("tellings") or ())
     released = (f"its {_n(members, 'member')} {'is' if members == 1 else 'are'} released" if kind == "part" else
+                f"as an offer it took none of the {_n(rows, 'row')}, {_n(notes, 'note')} and {_n(records, 'record')} it named"
+                if prior == "candidate" and kind == "telling" else
                 f"as a candidate it sealed none of its {_n(rows, 'row')}" if prior == "candidate" else
-                f"the {_n(rows, 'row')} and {_n(notes, 'note')} it sealed are released")
+                f"the {_n(rows, 'row')} and {_n(notes, 'note')} it sealed are released"
+                + (f", and the {_n(records, 'record')} it stood over {'stands' if records == 1 else 'stand'} in "
+                   f"{'its' if records == 1 else 'their'} own place again" if records else ""))
     status = "rejected" if prior in ("draft", "candidate") else "withdrawn"
     return [f"{status}: {head} is {status}; {released}"]

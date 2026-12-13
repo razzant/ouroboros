@@ -535,6 +535,37 @@ def test_a_decision_accepts_an_offer_only_once_its_decider_read_it(tmp_path):
     assert store.interpret([store.get(offers[1])])[0]["status"] == "rejected" and store.holder_of(pages[1]) is None
 
 
+def test_withdrawing_a_telling_reports_the_rows_notes_and_records_it_let_go(tmp_path):
+    """The decision's receipt counts what the telling stood over, from the telling's own record: rows and notes by
+    ref, records by id. An offer that is rejected took nothing and says so of what it named; a page's and a part's
+    receipts are the bytes they were."""
+    _install(tmp_path)
+    store = ChronicleStore(tmp_path)
+    rows = [say(tmp_path, 30 + n, f"word {n}") for n in range(5)]
+    page = mind_page(tmp_path, 1, rows[0], rows[0], "A page.")
+    ctx = ctx_for(tmp_path, "close001")
+    note = json.loads(_chronicle_write(ctx, kind="note", text="A note of this work."))["node_id"]
+    read(ctx, call_id="p0", node_id=page)
+    read_rows(ctx, 1, rows[1], rows[2])
+    told = tell(ctx, text="The matter.", over=[page, {"from": _addr(rows[1]), "to": _addr(rows[2])}, {"note_ids": [note]}])
+    assert told["ok"] and (told["rows"], told["records"]) == (2, 1), told
+    kid = ctx_for(tmp_path, "kid00001", meta=CHILD)
+    other = mind_page(tmp_path, 1, rows[3], rows[3], "Another page.")
+    read(kid, call_id="p1", node_id=other)
+    offer = tell(kid, text="Another page, said better.", over=[other])["node_id"]
+    plain = mind_page(tmp_path, 1, rows[4], rows[4], "A third page.")
+    gone = json.loads(_chronicle_write(ctx, kind="decision", target_ids=[told["node_id"], offer, plain], accepted=False,
+                                       reason="told wrongly"))
+    assert gone["ok"], gone
+    lines = gone["effect"].split("\n")
+    assert [line.partition(" is ")[2] for line in lines[:3]] == [
+        "withdrawn; the 2 rows and 1 note it sealed are released, and the 1 record it stood over stands in its own place again",
+        "rejected; as an offer it took none of the 0 rows, 0 notes and 1 record it named",
+        "withdrawn; the 1 row and 0 notes it sealed are released"]
+    assert lines[0].startswith(f"withdrawn: the telling {told['node_id']} by ") and store.holder_of(page) is None
+    assert not {sha(rows[1]), sha(rows[2])} & store.sealed_row_refs("1")
+
+
 def test_a_wake_is_told_of_a_telling_a_helpers_draft_and_an_offer_each_as_what_it_is(tmp_path):
     """The journal changes a Background Consciousness wake observes (``memory_inventory.memory_changes``) name a
     telling with what it stands over, a helper's telling as its draft and an offer as an offer that takes nothing
