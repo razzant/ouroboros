@@ -216,6 +216,29 @@ def sections(root, rooms, named):
     return out
 
 
+def _shape(value):
+    """What a failed section looked like, item by item, for a run whose machine cannot be reached (a hosted
+    Windows leg): each item's length and digest, and the first lines of its texts that hold a backslash, a
+    carriage return or a drive letter, the usual marks of a platform's own path or line ending."""
+    def texts(item):
+        if isinstance(item, str):
+            yield item
+        elif isinstance(item, dict):
+            for key in sorted(item):
+                yield from texts(item[key])
+        elif isinstance(item, (list, tuple)):
+            for each in item:
+                yield from texts(each)
+
+    out = []
+    for item in value if isinstance(value, list) else [value]:
+        whole = item if isinstance(item, str) else json.dumps(item, ensure_ascii=False, sort_keys=True, default=str)
+        marked = [line[:200] for text in texts(item) for line in text.split("\n")
+                  if "\\" in line or "\r" in line or re.search(r"\b[A-Za-z]:[\\/]", line)]
+        out.append({"chars": len(whole), "sha": hashlib.sha256(whole.encode("utf-8")).hexdigest()[:10], "marked": marked[:6]})
+    return out
+
+
 def digests(found):
     return {name: hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")).hexdigest()[:20]
             for name, value in found.items()}
@@ -233,4 +256,5 @@ def test_a_journal_without_a_telling_keeps_every_byte_of_its_view(tmp_path, monk
     assert found["main.fit.low.low"][3] and found["main.fit.nano.nano"][3] and found["child.fit.nano.nano"][3]  # tight frames
     assert not ChronicleStore(tmp_path).records(kinds=("telling",))
     got = digests(found)
-    assert got == DAY0, json.dumps({name: digest for name, digest in got.items() if DAY0.get(name) != digest}, indent=1)
+    assert got == DAY0, json.dumps({name: {"digest": digest, "items": _shape(found[name])}
+                                    for name, digest in got.items() if DAY0.get(name) != digest}, indent=1)
