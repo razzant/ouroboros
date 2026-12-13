@@ -340,13 +340,13 @@ def write_telling(ctx: Any, root: Path, store: ChronicleStore, author: Dict[str,
     if not (rooms_out or members) and (over or not cites):
         if left.get("unread"):  # each thing named has its own reason in left: no sentence here speaks for them all
             return _refused(ctx, "not_read", "No telling was written: a telling stands over what its author was shown "
-                            "whole or read; nothing named here can be taken, and left says why for each, with a "
+                            "whole or read; nothing over names can be taken, and left says why for each, with a "
                             "reader for what is unread", left=left)
         holders = list(dict.fromkeys(str(item["holder"]) for item in left.get("held", ())))
         if holders:
             return _refused(ctx, "already_held", "No telling was written: " + (
-                "everything named stands under another acting record; to take it, stand over its holder"
-                if set(left) == {"held"} else "nothing named here can be taken, and left says why for each; what "
+                "everything over names stands under another acting record; to take it, stand over its holder"
+                if set(left) == {"held"} else "nothing over names can be taken, and left says why for each; what "
                 "stands under another acting record is taken by standing over its holder"), conflict_ids=holders, left=left)
         return _refused(ctx, "invalid", "No telling was written: over named nothing that can be taken", left=left)
     # --- publication -------------------------------------------------------------------------------------------

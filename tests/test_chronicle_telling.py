@@ -508,6 +508,7 @@ def test_a_helpers_telling_by_task_ids_leaves_the_unstamped_opening_of_running_w
     noted = store.publish([{"kind": "note", "room_id": "1", "text": "Crate 7 is cracked.", "task_id": "run00001",
                             "author": {**shared.MIND, "task_id": "run00001"}}]).record["id"]
     read(kid, call_id="note1", node_id=noted)
+    assert noted in reading.record_of(kid)["nodes"]  # read whole: what keeps it open is its running work alone
     of_note = json.loads(_chronicle_write(kid, kind="page", text="The cracked crate.", covers={"note_ids": [noted]}))
     assert not of_note["ok"] and of_note["reason"] == "not_read" and "running work" not in of_note["left_open"], of_note
     assert "running work open, read or not, and its notes too" in of_note["detail"]
@@ -516,15 +517,15 @@ def test_a_helpers_telling_by_task_ids_leaves_the_unstamped_opening_of_running_w
     closed = tell(root_ctx, text="I am counting the crates.", over=[{"task_ids": ["run00001"]}])
     assert closed["ok"] and store.get(closed["node_id"])["over"]["rooms"] == {"1": [sha(opening), sha(started), "note:" + noted]}
     # What the root now holds and a newer row of its running work, which the helper read: nothing to take, for two
-    # reasons, and the refusal does not say that everything named stands under another record.
+    # reasons, and the refusal does not say that everything over names stands under another record.
     more = say(tmp_path, 35, "forty so far", direction="out", task_id="run00001", root_task_id="run00001")
     read_rows(kid, 1, more, more, "more1")
     two = tell(kid, text="The count so far.", over=[one, {"from": _addr(more), "to": _addr(more)}])
     assert (two["ok"], two["reason"], two["conflict_ids"]) == (False, "already_held", [closed["node_id"]]), two
-    assert set(two["left"]) == {"held", "running"} and "everything named" not in two["detail"]
-    # The other direction: when everything named is held, it says so.
+    assert set(two["left"]) == {"held", "running"} and "everything over names" not in two["detail"]
+    # The other direction: when everything over names is held, it says so (of over, not of what the call cites).
     all_held = tell(kid, text="The count.", over=[one])
-    assert all_held["reason"] == "already_held" and "everything named stands under another acting record" in all_held["detail"]
+    assert all_held["reason"] == "already_held" and "everything over names stands under another acting record" in all_held["detail"]
 
 
 def test_a_finished_work_is_taken_through_its_gist_only_when_the_gist_was_carried_whole(tmp_path):
