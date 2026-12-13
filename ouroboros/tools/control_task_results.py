@@ -18,6 +18,7 @@ from ouroboros.child_result_handoff import whole_child_id
 from ouroboros.model_sleep import HOLD_NOTE, IN_SLOT_HOLD_NOTE, hold_notice, in_slot_wait, unshown_holds
 from ouroboros.outcomes import normalize_outcome_axes, verification_ledger_view
 from ouroboros.runtime_limits import IDLE_LEASE_MAX_SEC, NESTED_SETTLEMENT_MARGIN_SEC
+from ouroboros.start_lease import COLD_WAKE_WORDS
 from ouroboros.task_results import (
     STATUS_CANCELLED,
     STATUS_COMPLETED,
@@ -1047,7 +1048,7 @@ def await_messages_entry() -> ToolEntry:
             "and points to its review surface. Question "
             "sources are delivered, not answered. mode=warm keeps your process and browser; mode=cold saves your "
             "continuation and releases the process only after the body accepts custody of your bound external runs "
-            "(its wake re-reads everything past the leading system items; local services need warm). Retained "
+            f"({COLD_WAKE_WORDS}; local services need warm). Retained "
             "external runs and live children keep your tree's folder lane. A source already ready answers at once; "
             "so does a named task, unseen by you, held by a stop or a lasting Project "
             "hold (dependency_held, naming it): the same request then sleeps. Sleep is not execution time; an explicit deadline "
@@ -1062,14 +1063,12 @@ def await_messages_entry() -> ToolEntry:
         ),
         "parameters": {"type": "object", "properties": {
             "timeout_sec": {"type": "integer", "description": "Seconds: a sleep's wake time, or the in_slot window."},
-            "mode": {"type": "string", "enum": ["in_slot", "warm", "cold"], "description":
-                     "Omitted: sleep, releasing the process when saved. in_slot keeps it while yielding acting capacity."},
-            "tasks": {"type": "array", "items": {"type": "string"}, "description": "Sleep: task ids whose letter, "
-                      "terminal (any settled status) or host silence notice about them or a descendant wakes you."},
+            "mode": {"type": "string", "enum": ["in_slot", "warm", "cold"], "description": "Omitted: sleep."},
+            "tasks": {"type": "array", "items": {"type": "string"}, "description": "Sleep: task ids to wake on."},
             "runs": {"type": "array", "items": {"type": "string"},
-                     "description": "Sleep: ordinary delegated run ids you own; reviewer runs do not belong here."},
+                     "description": "Sleep: ordinary delegated run ids you own."},
             "services": {"type": "array", "items": {"type": "string"},
-                         "description": "Warm sleep: names of your own running services whose exit wakes you."},
+                         "description": "Warm sleep: names of your own running services."},
             "wake_at": {"type": "string", "description": "Sleep: an absolute ISO-8601 wake time (with timezone). A time your human names for this work's return belongs here."},
             "wake_after_sec": {"type": "integer", "description": "Sleep: wake after this many seconds."},
         }},

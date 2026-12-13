@@ -37,6 +37,13 @@ from ouroboros.task_tree_ledger import TREE_NOTES_HEADING
 log = logging.getLogger(__name__)
 LEASE_KEY = "start_lease"  # beside a chosen cold sleep's continuation (``owner_wait.continuation_state``)
 KEPT = "kept"
+#: What a cold sleep's return can send, as the waiting tool tells it (``tools/control_task_results.py``): these words
+#: state the rule of ``broken_by`` and ``rebind_kept`` and change with it. They promise no more than the rule holds:
+#: a start it cannot verify, or one the window no longer fits, is captured again.
+COLD_WAKE_WORDS = (
+    f"a return under {int(transcript_prefix.ENTRIES_KEPT_SEC // 60)} minutes after your last answered request started "
+    "can reuse that request as its prefix, as a warm wake does, if it still fits and route, account, app run and "
+    "what binds you match; an explicit Resume, a control or an unread instruction captures the start again")
 RETURN_CHANGES_NAME = "ouroboros_return_changes"  # ``return_changes``; a later one replaces it (``context_source_view``)
 
 BIND, TELL, CARRY = "bind", "tell", "carry"
