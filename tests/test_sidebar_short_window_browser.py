@@ -678,8 +678,8 @@ def test_the_version_row_keeps_one_height_and_its_number_never_moves(shell_ui, t
 ])
 def test_a_phone_drawer_keeps_the_version_whole_beside_every_word_from_390(shell_ui, tmp_path, word, progress, width):
     """A phone's foot (owner 8.12, B): the capsule, whole, ends the line on Settings' centre at every phone width. At
-    390 px the version fits beside every state tested, and at 360 px beside the ordinary offer. The narrower drawer
-    can ellipsize the version, but the plain #nav-version keeps the full number as its text and title."""
+    390 px the version fits beside every state tested. A narrower drawer can ellipsize the version only where
+    the text needs more room. The plain #nav-version keeps the full number as its text and title."""
     status = dict(REST, available=True, current_version='7.11.1-alpha.0', latest_version='7.12.0')
     if progress:
         status['update_progress'] = {'operation_id': 'a', 'generation': 'g', 'current_generation': True, **progress}
@@ -695,7 +695,11 @@ def test_a_phone_drawer_keeps_the_version_whole_beside_every_word_from_390(shell
             const text = document.createRange(); text.selectNodeContents(v);
             const edge = parseFloat(getComputedStyle(v).paddingInlineEnd), gear = box(document.querySelector('.nav-rail [data-nav-page="settings"]'));
             const check = document.getElementById('nav-version-check');
+            const style = getComputedStyle(v);
             return {room: box(v).right - edge - box(text).right, gap: n.left - box(text).right, end: m.right - n.right,
+                    textWidth: box(text).width + box(pill.querySelector('.update-pill-words')).width,
+                    ellipsis: style.overflowX === 'hidden' && style.whiteSpace === 'nowrap' && style.textOverflow === 'ellipsis',
+                    boxGap: n.left - box(v).right, start: box(text).left - m.left,
                     middle: (n.top + n.bottom) / 2 - (gear.top + gear.bottom) / 2, cut: pill.scrollWidth - pill.clientWidth,
                     versionCut: v.scrollWidth - v.clientWidth, versionText: v.textContent, versionTitle: v.title,
                     versionHidden: v.closest('[hidden], [aria-hidden="true"]') !== null,
@@ -710,9 +714,17 @@ def test_a_phone_drawer_keeps_the_version_whole_beside_every_word_from_390(shell
     assert facts['checkHidden'] and not facts['versionInCheck'], facts
     assert facts['versionText'] == 'v7.11.1-alpha.0' and facts['versionTitle'] == 'v7.11.1-alpha.0', facts
     assert not facts['versionHidden'], ('the plain version stays in the accessibility tree', facts)
-    # Measured (run-2yqwb3kj): at 390 every word leaves the number whole; at 360 the offer's word does; at 320 even
-    # `Обновить` ellipsizes it, and the version's own text and title above carry it there.
-    if width >= 390 or (width >= 360 and word == 'Обновить'):
+    # At 360 px the system font decides whether the offer fits. Measure the two strings, independently of
+    # the version's flex box. The 75vw drawer pays for the rail (56), end inset (12), name inset (12) and
+    # gap (4). The offer adds its arrow (16), gap (4) and two inset borders (7 + 1 each).
+    whole = width >= 390
+    if word == 'Обновить' and not whole:
+        spare = width * 0.75 - (56 + 12 + 12 + 4) - (16 + 4 + 2 * 8) - facts['textWidth']
+        assert abs(facts['start'] - 12) <= 0.5 and abs(facts['gap'] - (4 + spare)) <= 0.5, facts
+        whole = spare >= -0.05
+        if not whole:
+            assert facts['ellipsis'] and abs(facts['boxGap'] - 4) <= 0.5 and abs(facts['room'] - spare) <= 0.5, facts
+    if whole:
         assert facts['room'] >= -0.05 and facts['gap'] >= 3.5 and facts['versionCut'] <= 0, ('the number stays whole', facts)
 
 
