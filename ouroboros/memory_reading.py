@@ -140,9 +140,11 @@ def record_of(ctx: Any, usage: Optional[Dict[str, Any]] = None) -> Dict[str, Any
 
 
 def _add(record: Dict[str, Any], room: Any = None, *, spans=(), read=(), shas=(), events=(), messages=(),
-         nodes=()) -> None:
+         nodes=(), drawn=()) -> None:
     if room is not None:
         entry = record["rooms"].setdefault(str(room), {})
+        if drawn:  # words of another conversation the view drew whole: shown for a write, never a considering span
+            entry["drawn"] = merged([*entry.get("drawn", ()), *drawn])
         entry["spans"] = merged([*entry.get("spans", ()), *spans])
         entry["read"] = merged([*entry.get("read", ()), *read])
         entry["shas"] = sorted({*entry.get("shas", ()), *(str(s) for s in shas if s)})
@@ -381,6 +383,20 @@ def note_view(ctx: Any, usage: Optional[Dict[str, Any]] = None, messages: Option
                     try:
                         ctx._gists_noted = noted
                     except AttributeError:  # a context that keeps no attribute is searched again next round
+                        pass
+                # The words of my other conversations this level drew whole are shown to this focus, as its own
+                # room's are: a write may stand over them (``memory_coverage._shown_row``). They are kept apart
+                # from ``spans``, which alone the finish stamp carries, so what an act considers does not change.
+                level = (noted, tuple(sorted((step, tuple(ids)) for step, ids in gone.items())))
+                if snapshot.spec.other_conversations and snapshot.conversations and (
+                        not noted or getattr(ctx, "_drawn_noted", None) != level):
+                    from ouroboros.memory_view_conversation_forms import drawn_whole
+
+                    for other, positions in drawn_whole(snapshot, gone).items():
+                        _add(record, other, drawn=[[pos, pos] for pos in positions])
+                    try:
+                        ctx._drawn_noted = level
+                    except AttributeError:
                         pass
                 if snapshot.spec.room_lanes and room.get("room_id"):
                     here = str(room["room_id"])

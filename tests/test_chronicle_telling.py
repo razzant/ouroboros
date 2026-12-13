@@ -459,6 +459,48 @@ def test_a_room_read_credits_each_record_it_returned_whole_and_not_the_stub_of_o
     assert small not in reading.record_of(cut)["nodes"]
 
 
+def test_words_of_another_conversation_the_view_drew_whole_are_shown_for_a_write_and_considered_as_before(tmp_path):
+    """"Shown whole or read" holds for every room: the words of my other conversations that this start's view drew
+    whole are shown to its focus, so it may stand over them without a second delivery of rows already in view. A
+    word the level drew as its address is not. What an act of mine *considers* is untouched: the finish stamp
+    names its own room's spans and its exact reads, and nothing of those drawn words."""
+    rooms, _rows = _install(tmp_path)
+    alpha, store = rooms["alpha"], ChronicleStore(tmp_path)
+    a = [say(tmp_path, 40 + n, f"alpha {n}", room=alpha) for n in range(3)]
+    snapshot = _view(tmp_path, MAIN_TASK)[0]
+    words = {word["address"]: word for group in snapshot.conversations for room in group["rooms"]
+             if room["room_id"] == str(alpha) for word in room["words"]}
+    assert all(_addr(row) in words for row in a), sorted(words)
+    over = [{"room_id": str(alpha), "from": _addr(a[0]), "to": _addr(a[2])}]
+
+    def focus(task, forms=()):
+        ctx = ctx_for(tmp_path, task)
+        ctx.context_fit_plan, ctx.active_context_mode = _ctx(snapshot, forms).context_fit_plan, "max"
+        reading.note_view(ctx, None, [])
+        return ctx
+
+    plain = ctx_for(tmp_path, "main0000")  # no view delivered: nothing of alpha was shown
+    assert tell(plain, text="What alpha said.", over=over)["reason"] == "not_read"
+    whole = focus("main0001")
+    told = tell(whole, text="What alpha said.", over=over)
+    assert told["ok"] and told["rows"] == 3 and "left" not in told, told
+    # Considering is what it was: the stamp carries no span and no read of alpha, with or without this credit.
+    stamp = reading.stamp(reading.record_of(whole))
+    assert stamp["room"] == "1" and "reads" not in stamp and not reading.act_spans(str(alpha), stamp)
+    bare = ctx_for(tmp_path, "main0009")  # the same view with no other conversation in it stamps the same
+    bare.context_fit_plan = _ctx(_view(tmp_path, MAIN_TASK, other_conversations=False)[0]).context_fit_plan
+    bare.active_context_mode = "max"
+    reading.note_view(bare, None, [])
+    assert reading.stamp(reading.record_of(bare)) == stamp
+    assert not reading.record_of(whole)["rooms"].get(str(alpha), {}).get("spans")
+    # The other direction: a word this level drew as its address was not shown, and stays where it stood.
+    assert store.decide(told["node_id"], False, shared.MIND, "to tell it at another level").ok
+    short = focus("main0002", [("F7", [words[_addr(a[1])]["id"]])])
+    partly = tell(short, text="What alpha said, as far as I was shown.", over=over)
+    assert partly["ok"] and store.get(partly["node_id"])["over"]["rooms"] == {str(alpha): [sha(a[0]), sha(a[2])]}
+    assert [(item["count"], item["from"]) for item in partly["left"]["unread"]] == [(1, _addr(a[1]))]
+
+
 def test_a_decision_accepts_an_offer_only_once_its_decider_read_it(tmp_path):
     """An offer is drawn in no view, so to accept one is to put my records under words I must have read: a decision
     that accepts an offer needs it read, as taking it through my own telling does. Rejecting one stays free, and

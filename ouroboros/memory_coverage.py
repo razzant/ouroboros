@@ -33,14 +33,15 @@ class NotShown(ValueError):
 
 def _shown_row(record: Mapping[str, Any], room: str, entry: Tuple[Any, Mapping[str, Any], int], lane: int) -> bool:
     """A row the writer was shown whole or read: read exactly, my human's row by digest, or (a spoken row) inside a
-    span its view drew whole or named by an event or thread message it was given. A task row stands in a view only as
+    span its view drew whole (its own room's ``spans``; another conversation's words drawn whole, ``drawn``) or
+    named by an event or thread message it was given. A task row stands in a view only as
     its task's line: it counts when read."""
     entry_room = (record.get("rooms") or {}).get(room) or {}
     if inside(entry_room.get("read") or (), entry[2]) or str(entry[0].get("row_sha256")) in (entry_room.get("shas") or ()):
         return True
     if lane != 1:
         return False
-    if inside(entry_room.get("spans") or (), entry[2]):
+    if inside(entry_room.get("spans") or (), entry[2]) or inside(entry_room.get("drawn") or (), entry[2]):
         return True
     event, keys = row_keys(entry[1])
     return bool(event) and event in (record.get("events") or ()) or bool(set(keys) & set(record.get("messages") or ()))
